@@ -86,11 +86,11 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-views__loading { display: inline-flex; flex: none; align-items: center; height: var(--control-height); padding-left: var(--space-12); }
 /* A phone's or tablet's one row (compact): the view's name, opening a sheet of views; a client's issue count, opening
    its issues; then width (a tablet), light or dark, and More. */
-.ev-picker { display: inline-flex; flex: 0 1 auto; align-items: center; gap: var(--space-6); min-width: 0; height: var(--control-height); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-text); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: transform 160ms var(--ease-out-strong); }
+.ev-picker { display: inline-flex; flex: 0 1 auto; align-items: center; gap: var(--space-6); min-width: 0; height: var(--control-height); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-text); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: transform 160ms var(--ease-out-strong); }
 .ev-picker:active { transform: scale(.97); }
 .ev-picker > svg { flex: none; width: 14px; height: 14px; color: var(--color-muted); }
 .ev-theme { display: grid; flex: none; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-muted); transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
-.ev-theme[aria-pressed='true'] { background: var(--color-layer-2); color: var(--color-text); }
+.ev-theme[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
 .ev-theme:active { transform: scale(.94); }
 @media (hover: hover) and (pointer: fine) { .ev-theme:hover { color: var(--color-text); } }
 .ev-theme:focus-visible { color: var(--color-text); }
@@ -104,16 +104,16 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 /* The width toggle comes first, so it can leave (both widths shown) without moving anything after it. */
 .ev-toolbar__end { display: flex; flex: none; align-items: center; gap: var(--space-8); margin-left: auto; }
 :is(.ev-more, .ev-details) { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); min-width: var(--control-height); height: var(--control-height); padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-muted); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
-:is(.ev-more[data-active], .ev-details[aria-expanded='true']) { background: var(--color-layer-2); color: var(--color-text); }
+:is(.ev-more[data-active], .ev-details[aria-expanded='true']) { background: var(--color-active-bg); color: var(--color-text); }
 @media (hover: hover) and (pointer: fine) { :is(.ev-more, .ev-details):hover { color: var(--color-text); transition-duration: 0ms, 0ms, 160ms; } }
 :is(.ev-more, .ev-details):focus-visible { color: var(--color-text); }
 :is(.ev-more, .ev-details):active { transform: scale(.97); }
 /* The score's slot holds the widest score (100 · A+), so the button keeps its width while the check runs. */
 .ev-details__count { display: inline-flex; align-items: center; justify-content: flex-end; min-width: 7ch; height: var(--leading-sm); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
-.ev-toggle { display: inline-flex; gap: var(--space-2); padding: var(--space-2); border-radius: var(--radius-sm); background: var(--color-layer-2); }
+.ev-toggle { display: inline-flex; gap: var(--space-2); padding: var(--space-2); border-radius: var(--radius-sm); background: var(--color-control); }
 .ev-toggle > button { position: relative; display: grid; place-items: center; width: 26px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--color-muted); transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
 .ev-toggle > button > svg { width: 14px; height: 14px; }
-.ev-toggle > button:is([aria-checked='true'], [aria-pressed='true']) { background: var(--color-surface); color: var(--color-text); }
+.ev-toggle > button:is([aria-checked='true'], [aria-pressed='true']) { background: var(--color-segment); color: var(--color-text); }
 @media (hover: hover) and (pointer: fine) { .ev-toggle:not([aria-disabled]) > button:hover:not([aria-checked='true'], [aria-pressed='true']) { color: var(--color-text); transition-duration: 0ms; } }
 .ev-toggle:not([aria-disabled]) > button:focus-visible:not([aria-checked='true'], [aria-pressed='true']) { color: var(--color-text); }
 /* The selected segment's glyph has no label to underline: under keyboard focus its chip takes the pressed step. */
@@ -123,7 +123,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-note { font-size: var(--text-xs); line-height: var(--leading-xs); }
 
 .ev-stage { display: flex; flex-direction: column; min-width: 0; }
-.ev[data-fill] .ev-stage { flex: 1 1 0; min-height: 0; border-radius: var(--radius-lg); background: var(--color-layer-2); }
+.ev[data-fill] .ev-stage { flex: 1 1 0; min-height: 0; border-radius: var(--radius-lg); background: var(--color-layer-1); }
 :root[data-theme='dark'] .ev[data-fill] .ev-stage { background: var(--color-deep); }
 .ev-captions { display: flex; flex: none; justify-content: center; gap: var(--space-16); min-height: var(--control-height); margin-bottom: var(--space-8); }
 .ev[data-fill] .email-held { background: var(--color-surface); }
@@ -134,11 +134,11 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-columns { display: flex; align-items: flex-start; justify-content: center; gap: var(--space-16); }
 .ev-column { container-type: inline-size; display: flex; flex: none; flex-direction: column; min-width: 0; }
 .ev-placeholder { width: min(100%, 600px); height: 480px; margin-inline: auto; border-radius: var(--radius-sm); background: var(--color-layer-2); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
-.ev[data-fill] .ev-placeholder { height: 100%; background: var(--color-layer-1); }
+.ev[data-fill] .ev-placeholder { height: 100%; }
 /* A caption: what the column shows; for a client, its issue count (opening the list over its frame). */
 .ev-caption { container-type: inline-size; display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-12); max-width: 100%; min-height: var(--control-height); }
 .ev-caption:not([style]) { flex: 1 1 auto; }
-.ev-caption__label { min-width: 0; overflow: hidden; color: var(--color-muted); text-overflow: ellipsis; white-space: nowrap; }
+.ev-caption__label { min-width: 0; color: var(--color-muted); overflow-wrap: anywhere; }
 .ev-caption__end { display: flex; flex: none; align-items: center; gap: var(--space-12); }
 .ev-caption__issues { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-8); padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-text); font: inherit; text-align: left; white-space: nowrap; }
 .ev-caption__issues::before { content: ''; position: absolute; inset: -8px -6px; }

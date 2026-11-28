@@ -92,10 +92,11 @@ body > div:has(> [data-re-slash-command]) { z-index: 90; }
 .composer-inspector [data-re-inspector-icon-button] { display: grid; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; color: var(--color-muted); }
 /* A colour's swatch: a 16 px chip set off by the hairline the dashboard's swatches have, no ring of the input's own;
    none set, it is the field's own fill with a slash. */
-.composer-inspector [data-re-inspector-color-trigger] { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; cursor: pointer; }
-.composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch-wrapper { padding: 0; }
-.composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch { border: 0; border-radius: var(--radius-xs); box-shadow: inset 0 0 0 1px var(--color-border); }
-.composer-inspector [data-re-inspector-color-trigger]::-moz-color-swatch { border: 0; border-radius: var(--radius-xs); box-shadow: inset 0 0 0 1px var(--color-border); }
+/* The swatch sits in a control's fill, a 2px track around it, so a white or panel-coloured choice still reads. */
+.composer-inspector [data-re-inspector-color-trigger] { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--color-control); cursor: pointer; }
+.composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch-wrapper { padding: var(--space-2); }
+.composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch { border: 0; border-radius: var(--radius-2xs); }
+.composer-inspector [data-re-inspector-color-trigger]::-moz-color-swatch { margin: var(--space-2); border: 0; border-radius: var(--radius-2xs); }
 .composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-webkit-color-swatch { background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--color-muted) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) !important; }
 .composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-moz-color-swatch { background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--color-muted) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) !important; }
 /* A value with a uniform or per-side choice: the value, then the choice at the row's end, one height, 4 px apart. */

@@ -172,8 +172,10 @@
 .ui-cards.logs-table .ui-card__segment:empty { display: none; }
 .ui-cards.logs-table .ui-card__segment:not(:last-child) { flex: none; }
 .ui-cards.logs-table .ui-card__segment:last-child { flex: 1 1 0; }
-/* Long campaign names truncate, so the filter row keeps one height and Export stays on it. */
-.logs-campaign-chip { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+/* The filter reads whole ("Campaign:"); only a long campaign's name after it truncates, so the filter row keeps one
+   height and Export stays on it. The button's title says the name whole. */
+.logs-campaign-chip { display: inline-flex; min-width: 0; max-width: 220px; gap: var(--space-4); white-space: nowrap; }
+.logs-campaign-chip__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* Addresses in rows and cards give way to what follows them (the "+2" of more recipients) instead of pushing it out of the cell. */
 .logs-table :is(td, .ui-card__segment) .private-address > :not(.private-address__value) { flex: none; }
 .logs-table :is(td, .ui-card__segment) .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; }
@@ -218,7 +220,7 @@
 .thread-rows[data-part='after'] { margin-block: var(--space-12) 0; }
 .thread-rows__row { display: grid; grid-template-columns: minmax(0, 180px) minmax(0, 1fr) auto auto; align-items: center; column-gap: var(--space-12); width: 100%; height: 36px; padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text); font: inherit; text-align: left; text-decoration: none; }
 .thread-rows__row[data-focused] { background: var(--color-active-bg); }
-.thread-rows__status { min-width: 0; overflow: hidden; color: var(--color-muted); text-overflow: ellipsis; white-space: nowrap; }
+.thread-rows__status { min-width: 0; color: var(--color-muted); overflow-wrap: anywhere; }
 .thread-rows__more { display: flex; padding-left: var(--space-8); color: var(--color-muted); cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { .thread-rows__row:is(a, button):hover { background: var(--color-hover); } }
 .log-subject > .log-thread { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 18px; padding: 0 var(--space-6); overflow: visible; border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); font-variant-numeric: tabular-nums; line-height: 18px; }
@@ -260,7 +262,8 @@
 .ui-split.logs-split > .ui-split__rail { min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-inline: calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); background: none; }
 .ui-split.logs-split > .ui-split__main { padding-left: 0; }
 .logs-split .ui-facets { gap: var(--space-12); padding-top: 0; }
-.logs-split .ui-facet { height: 26px; }
+.logs-split .ui-facet { min-height: 26px; }
+.logs-split li.ui-facet--slot { height: 26px; }
 .logs-page .logs-table .ui-table thead th { position: sticky; top: 0; z-index: 2; }
 .logs-page .logs-table .ui-table :is(th, td):first-child, .ov-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
 .logs-page .logs-table + .ui-pagination, .logs-page .ui-pagination { min-height: 40px; padding: var(--space-4) 0 0 var(--space-12); }

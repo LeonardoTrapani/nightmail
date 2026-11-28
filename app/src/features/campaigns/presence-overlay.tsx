@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { MousePointer2 } from 'lucide-react'
 import { PRESENCE_COLORS, type Room } from './presence'
 import './presence-overlay.css'
 
@@ -12,7 +13,6 @@ const SHEET = '.campaign-compose-sheet', WORKSPACE = '.campaign-compose-workspac
 const BLOCKS = 'p, h1, h2, h3, h4, li, pre, blockquote'
 // The fields someone can be in, by number: the same list in every browser.
 const FIELDS = ['campaign-name', 'campaign-from-email', 'campaign-reply-to', 'campaign-subject', 'campaign-preview']
-const POINTER = '<svg width="16" height="20" viewBox="0 0 16 20" aria-hidden="true"><path d="M1.5 1.5 L1.5 15.5 L5.2 12.1 L7.8 18.1 L10.3 17 L7.8 11.2 L13 11.2 Z" fill="currentColor" stroke="#fff" stroke-width="1.3" stroke-linejoin="round"/></svg>'
 // What is drawn for a slot, and whose it is: a slot is handed to whoever joins next, so marks go when its person changes.
 type Remote = { id: string; samples: [number, number, number][]; selection: [number, number, number] | null; field: string | null; pointer: HTMLDivElement; marks: HTMLDivElement; drawn: string; bar: HTMLDivElement; drawnBar: string }
 
@@ -50,12 +50,14 @@ function rangeIn(block: Element, from: number, to: number) {
 
 export function PresenceOverlay({ room }: { room: Room }) {
   const layer = useRef<HTMLDivElement>(null)
+  // Lucide's pointer, rendered once out of sight and copied into each person's pointer (they are drawn outside React).
+  const glyph = useRef<HTMLSpanElement>(null)
   const live = useRef(room)
   live.current = room
   const others = room.people.size
   useEffect(() => {
-    const host = layer.current
-    if (!others || !host) return
+    const host = layer.current, arrow = glyph.current?.firstElementChild
+    if (!others || !host || !arrow) return
     const touch = matchMedia('(pointer: coarse)').matches
     // The sheet's area, clipped so nothing is drawn over the bar, and the bar, for someone renaming the campaign.
     const clip = document.createElement('div'), free = document.createElement('div')
@@ -111,7 +113,7 @@ export function PresenceOverlay({ room }: { room: Room }) {
         const color = PRESENCE_COLORS[person?.color ?? 0], name = escape(person?.name ?? '')
         const marks = document.createElement('div'), pointerEl = document.createElement('div')
         pointerEl.className = 'presence-pointer'; pointerEl.style.color = color
-        pointerEl.innerHTML = `${POINTER}<span style="background:${color}">${name}</span>`
+        pointerEl.append(arrow.cloneNode(true)); pointerEl.insertAdjacentHTML('beforeend', `<span style="background:${color}">${name}</span>`)
         const bar = document.createElement('div')
         clip.append(marks, pointerEl); free.append(bar)
         item = { id: person?.id ?? '', samples: [], selection: null, field: null, pointer: pointerEl, marks, drawn: '', bar, drawnBar: '' }
@@ -180,5 +182,5 @@ export function PresenceOverlay({ room }: { room: Room }) {
       host.replaceChildren()
     }
   }, [others > 0])
-  return <div ref={layer} className="presence-layer" aria-hidden="true" />
+  return <><div ref={layer} className="presence-layer" aria-hidden="true" /><span ref={glyph} hidden><MousePointer2 size={20} strokeWidth={1.5} fill="currentColor" aria-hidden="true" focusable={false} /></span></>
 }

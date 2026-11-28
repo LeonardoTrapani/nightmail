@@ -41,7 +41,7 @@
 .next-steps ul { margin: 0; padding: 0; list-style: none; }
 .next-steps li { animation: row-enter 220ms var(--ease-out-strong) both; animation-delay: calc(var(--i, 0) * 40ms); }
 .next-steps li > a { display: flex; align-items: center; gap: var(--space-8); min-height: 36px; color: var(--color-text); text-decoration: none; font-size: var(--text-sm); }
-.next-steps li > a > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.next-steps li > a > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .next-steps li > a .muted { font-size: var(--text-xs); white-space: nowrap; }
 .next-steps li > a svg { flex-shrink: 0; color: var(--color-muted); transition: transform 160ms var(--ease-out-strong); }
 @media (hover: hover) and (pointer: fine) {

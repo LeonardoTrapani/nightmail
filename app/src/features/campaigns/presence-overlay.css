@@ -4,7 +4,9 @@
 .presence-layer__clip { position: fixed; overflow: hidden; }
 .presence-block, .presence-selection, .presence-caret, .presence-tag, .presence-field { position: absolute; }
 .presence-pointer { position: absolute; left: 0; top: 0; opacity: 0; transition: opacity 150ms ease-out; will-change: transform; }
-.presence-pointer svg { display: block; }
+/* Lucide's pointer in the person's colour, outlined in white so it reads over any page; its tip, 3.5px into the 20px
+   glyph, sits on the point. */
+.presence-pointer svg { display: block; stroke: #fff; translate: -3.5px -3.5px; }
 .presence-pointer span, .presence-tag { padding: 0 var(--space-6); border-radius: var(--radius-lg); color: #fff; font-family: var(--font-body); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 16px; letter-spacing: 0; white-space: nowrap; }
 .presence-pointer span { position: absolute; left: 12px; top: 16px; }
 .presence-block { border-radius: var(--radius-xs); }

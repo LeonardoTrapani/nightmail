@@ -25,13 +25,13 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-panel__mark { flex: none; }
 .support-panel__heading { flex: 1; min-width: 0; }
 .support-panel__heading h2 { font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-bold); letter-spacing: -.13px; }
-.support-panel__subtitle { display: flex; align-items: center; gap: var(--space-6); height: var(--leading-xs); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); white-space: nowrap; }
+.support-panel__subtitle { display: flex; align-items: center; gap: var(--space-6); min-height: var(--leading-xs); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .support-panel__subtitle[data-tone='success'] { --dot: var(--color-success-marker); }
 .support-panel__subtitle[data-tone='warning'] { --dot: var(--color-warning-marker); }
 .support-panel__subtitle[data-tone='danger'] { --dot: var(--color-danger-marker); }
 .support-panel__subtitle[data-tone='neutral'] { --dot: var(--color-faint); }
 .support-panel__dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dot); transition: background-color 240ms ease; }
-.support-panel__subtitle-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; animation: support-fade 200ms ease-out; }
+.support-panel__subtitle-text { min-width: 0; overflow-wrap: anywhere; animation: support-fade 200ms ease-out; }
 .support-panel__actions { display: flex; align-items: center; gap: var(--space-2); }
 /* Keyboard focus in the panel is a solid fill: the overlay's own hover step (the panel floats over the page). */
 .support-panel .ui-button--ghost:focus-visible { background: var(--color-overlay-hover, var(--color-hover)); color: var(--color-text); }
@@ -56,7 +56,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-text li + li { margin-top: var(--space-4); }
 .support-text li::marker { color: var(--color-muted); }
 .support-text strong { font-weight: var(--font-weight-bold); }
-.support-text a { color: var(--color-text); text-decoration-color: color-mix(in srgb, var(--color-text) 40%, transparent); text-underline-offset: 3px; }
+.support-text a { color: var(--color-text); text-decoration-color: var(--color-faint); text-underline-offset: 3px; }
 .support-text a:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
 .support-text code { padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-size: var(--text-xs); }
 .support-text pre { padding: var(--space-8) var(--space-12); overflow-wrap: anywhere; white-space: pre-wrap; border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-2)); font-size: var(--text-xs); line-height: 18px; }
@@ -70,7 +70,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-user-images img { display: block; width: 120px; height: 84px; object-fit: cover; object-position: top left; border-radius: var(--radius-sm); background: var(--color-layer-2); }
 .support-user-images__placeholder { display: flex; flex-direction: column; justify-content: center; gap: var(--space-4); width: 120px; height: 84px; padding: var(--space-8) var(--space-12); border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .support-user-images__name { overflow: hidden; color: var(--color-text); text-overflow: ellipsis; white-space: nowrap; }
-.support-user { max-width: 100%; padding: var(--space-6) var(--space-12); border-radius: var(--radius-sm); background: var(--color-layer-2); white-space: pre-wrap; }
+.support-user { max-width: 100%; padding: var(--space-6) var(--space-12); border-radius: var(--radius-sm); background: var(--color-overlay-control); white-space: pre-wrap; }
 .support-failed { display: flex; align-items: center; gap: var(--space-4); color: var(--color-danger); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .support-failed .ui-button { margin-right: calc(-1 * var(--button-pad-x)); }
 /* Under what went to the team as a ticket (the chat couldn't take it): one quiet line, its text read from the left. */
@@ -87,7 +87,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-status__dot, .support-tool__dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--color-text); }
 .support-status__dot { animation: support-breathe 1.4s ease-in-out infinite; }
 .support-status__label { display: grid; flex: 1; min-width: 0; height: 22px; overflow: hidden; }
-.support-status__text { grid-area: 1 / 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.support-status__text { grid-area: 1 / 1; white-space: nowrap;
   background: linear-gradient(90deg, var(--color-muted) 35%, var(--color-text) 50%, var(--color-muted) 65%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
   animation: support-sheen 2.4s linear infinite; }
 .support-status__text[data-entering] { animation: support-roll-in 280ms var(--ease-out-strong) both, support-sheen 2.4s linear infinite; }
@@ -185,6 +185,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-thumb__remove:active { transform: scale(.9); }
 .support-thumb__remove svg { width: 10px; height: 10px; }
 .support-tray__line { display: flex; align-items: center; gap: var(--space-6); margin: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; }
+/* The tray's 24px line (TRAY_LINE in SupportPanel.tsx) holds an upload's state or error on one line. */
 .support-tray__line > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .support-tray__line[data-tone='danger'] { color: var(--color-danger); }
 .support-tray__line[data-tone='done'] .support-tray__mark { color: var(--color-success-marker); }

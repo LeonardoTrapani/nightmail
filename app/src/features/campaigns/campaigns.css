@@ -18,14 +18,14 @@
    beyond that is only functional: controls, chips and fields, and hover, focus and selection. No panel sits in a panel,
    nothing has an edge, and focus is a solid fill, never a ring. ── */
 .campaign-compose-page {
-  --studio-desk: var(--color-layer-1); --studio-raised: var(--color-surface); --studio-raised-hover: #F0F0F0; --studio-raised-pressed: #E0E0E0;
+  --studio-desk: var(--color-layer-1); --studio-raised: var(--color-surface); --studio-raised-hover: var(--color-overlay-hover); --studio-raised-pressed: var(--color-overlay-active);
   /* Anchored menus keep the application theme even when they open from the light email sheet. */
   --campaign-menu-surface: var(--color-overlay-surface); --campaign-menu-text: var(--color-text); --campaign-menu-hover: var(--color-overlay-hover);
   /* The rail's width and the docked Style panel's: the desk keeps room for both, so the sheet stays centred between them. */
   --studio-rail: 44px; --studio-panel: 280px;
   display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--studio-desk); font-family: var(--font-body); font-size: var(--text-md);
 }
-:root[data-theme='dark'] .campaign-compose-page { --studio-desk: var(--color-surface); --studio-raised: var(--color-layer-1); --studio-raised-hover: #2C2C2C; --studio-raised-pressed: #3A3A3A; }
+:root[data-theme='dark'] .campaign-compose-page { --studio-desk: var(--color-surface); --studio-raised: var(--color-layer-1); --studio-raised-hover: var(--color-raised-hover); --studio-raised-pressed: var(--color-raised-active); }
 /* On the light desk (a grey surface) controls take the grey surfaces' control steps (tokens.css, raised-*); on the dark
    desk, the page's own. */
 :root:not([data-theme='dark']) .campaign-compose-page { --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); --color-hover: var(--color-raised-hover); --color-pressed: var(--color-raised-active); --color-active-bg: var(--color-raised-active); }
@@ -40,8 +40,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-compose-page > :is(.ui-alert, .ui-error-state) { margin: var(--space-16) var(--space-16) 0; }
 /* The save status is quiet while all is well: a faint word, no dot. Only a failed or interrupted save, or a newer
    version to choose, speaks up, in its tone with its dot. One width, so a changing word never moves what is beside it. */
-.campaign-sync-status { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-6); width: 128px; flex-shrink: 0; overflow: hidden; color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); white-space: nowrap; }
-.campaign-sync-status > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.campaign-sync-status { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-6); min-width: 128px; flex-shrink: 0; color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); white-space: nowrap; }
 .campaign-sync-status .ui-button.ui-button--ghost { height: 24px; padding: 0 var(--space-6); margin-inline-end: calc(-1 * var(--space-6)); color: inherit; font-size: var(--text-xs); }
 .campaign-sync-dot { display: none; width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: currentColor; }
 .campaign-sync-status[data-actionable] { color: var(--color-warning); }
@@ -171,6 +170,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-summary-link:is(:hover, :focus-visible) { background: var(--color-hover); }
 .campaign-summary-link:is(:hover, :focus-visible) > :last-child { text-decoration-color: currentColor; }
 @media (pointer: coarse) { .campaign-audience-summary > .campaign-summary-line { min-height: 44px; } }
+/* The list's (and segment's) names on one reserved line, so a name arriving never makes it two; the title says it whole. */
 .campaign-audience-source { min-height: 20px; margin: 0; overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
 
 @media (max-width: 1050px) {
@@ -202,7 +202,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-pacing-toggle { margin-inline-start: calc(-1 * var(--space-8)); }
 .campaign-pacing-toggle svg { transition: transform 150ms ease-out; }
 .campaign-pacing-toggle[aria-expanded='true'] svg { transform: rotate(90deg); }
-.campaign-pacing-summary { min-width: 0; overflow: clip; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); }
+.campaign-pacing-summary { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-xs); }
 .campaign-pacing-fields { display: flex; flex-direction: column; gap: var(--space-12); }
 .campaign-pacing-options .ui-field .ui-input { max-width: 240px; }
 /* Review's send estimate: one line's height before the audience is counted, so the stage doesn't move when it arrives. */
@@ -221,7 +221,8 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .template-picker__row { display: flex; flex-direction: column; justify-content: center; gap: var(--space-4); min-height: 53px; padding: var(--space-8); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-text); font: inherit; text-align: left; cursor: pointer; transition: background-color 120ms ease; }
 .template-picker__row:disabled { cursor: default; }
 .template-picker__row:focus-visible { background: var(--color-active-bg); }
-.template-picker__row > .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A template's description (or subject) is free text: one line here, the template itself says it whole. */
+.template-picker__desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (hover: hover) and (pointer: fine) { .template-picker__row:hover:not(:disabled) { background: var(--color-active-bg); } }
 .template-picker .ui-empty-state { border: 0; }
 .template-preview-dialog { width: min(760px, calc(100vw - 32px)); }
@@ -259,7 +260,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .studio-bar .studio-name:not(:focus) { text-overflow: ellipsis; }
 .studio-bar .studio-name:disabled { background: transparent; color: var(--color-text); }
 .studio-name--loading { display: flex; align-items: center; }
-.studio-name__placeholder { overflow: hidden; color: var(--color-muted); text-overflow: ellipsis; white-space: nowrap; }
+.studio-name__placeholder { color: var(--color-muted); white-space: nowrap; }
 .campaign-steps { display: flex; align-items: center; gap: var(--space-8); margin: 0; padding: 0; list-style: none; font-size: var(--text-xs); }
 .campaign-steps > li { display: flex; align-items: center; gap: var(--space-8); margin: 0; color: var(--color-muted); }
 .campaign-steps > li + li::before { content: '›'; color: var(--color-faint); }
@@ -274,7 +275,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .template-compose-page > .ui-page-header { flex-wrap: nowrap; align-items: center; gap: var(--space-12); height: 48px; min-height: 48px; margin: 0; padding: 0 var(--space-12); }
 .template-compose-page > .ui-page-header > .cluster { flex-wrap: nowrap; gap: var(--space-8); min-width: 0; }
 .template-compose-page > .ui-page-header > .cluster:first-child { flex: 1 1 auto; }
-.template-compose-page > .ui-page-header h1 { min-width: 0; overflow: clip; font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-body); text-overflow: ellipsis; white-space: nowrap; }
+.template-compose-page > .ui-page-header h1 { flex: none; font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-body); white-space: nowrap; }
 /* The bar lines up with what sits under it: in the studio, back over the rail's tools (24 px in) and the actions ending on
    the Style panel's 16 px edge; on Review, both ends on its stages' edges (32 px in). Phones keep the sheet's 8 px. */
 @media (min-width: 900px) {
@@ -396,7 +397,6 @@ button.review-stage__head { cursor: pointer; }
 /* A finger gets a 44 px tall target without moving the line. */
 @media (pointer: coarse) { .review-detail a { position: relative; } .review-detail a::after { content: ''; position: absolute; inset: -14px -8px; } }
 .review-actions { display: flex; gap: var(--space-8); }
-.review-stage .ss { max-width: 720px; }
 .review-stage .ui-tabs { align-self: flex-start; }
 .review-stage .ui-field .ui-input { max-width: 320px; }
 @media (max-width: 899px) {

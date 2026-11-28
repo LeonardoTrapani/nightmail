@@ -21,7 +21,7 @@
 .settings-rows { display: flex; flex-direction: column; }
 .settings-row { display: grid; grid-template-columns: minmax(140px, 240px) minmax(0, 1fr); align-items: center; gap: var(--space-24); height: 53px; }
 .settings-row__label { display: flex; flex-direction: column; min-width: 0; }
-.settings-row__label > span { overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
+.settings-row__label > span { overflow-wrap: anywhere; }
 .settings-row__label .muted { font-size: var(--text-xs); line-height: var(--leading-xs); }
 .settings-row__control { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-8); min-width: 0; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* Above a phone, every settings page is a two-column form: a 200px label, then the value or control left-aligned right
@@ -51,7 +51,7 @@
 .settings-address__value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .settings-address > svg { flex: none; color: var(--color-muted); }
 .settings-readonly { min-width: 0; }
-.settings-readonly > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.settings-readonly > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .settings-readonly > svg { flex: none; color: var(--color-muted); }
 .settings-row__error { color: var(--color-danger); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .settings-score b { font-weight: var(--font-weight-bold); }

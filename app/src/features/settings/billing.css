@@ -24,19 +24,24 @@
 @media (hover: hover) and (pointer: fine) { .billing-summary__balance:hover > svg { color: var(--color-text); transform: translateX(2px); } }
 .billing-summary__balance:focus-visible > svg { color: var(--color-text); }
 .billing-summary__card { display: inline-flex; align-items: center; gap: var(--space-8); min-width: 0; }
-.billing-summary__card > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The card on the figure's one line: its brand gives way, so the last four digits (what tells two cards apart) always
+   show; the card's menu says it whole. */
+.billing-summary__card-label { display: flex; min-width: 0; white-space: nowrap; }
+.billing-summary__card-brand { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.billing-summary__card-digits { flex: none; }
 .billing-summary__add-card.ui-button { margin-inline-start: calc(-1 * var(--button-pad-x)); }
 
 /* This month's usage: one row per meter, the label and its price in the settings rows' 200px label column, the count
    and how it stands against the allowance over the bar beside it, the cost on the right; the total under them. Without charging the costs are
    muted: they are what the usage would cost. */
 .billing-usage { display: flex; flex-direction: column; }
-.billing-meter { display: grid; grid-template-columns: 200px minmax(0, 1fr) 96px; grid-template-areas: "label figures cost" "terms bar cost"; grid-template-rows: var(--leading-md) var(--leading-xs); align-items: center; gap: var(--space-6) var(--space-16); padding-block: var(--space-12); }
-.billing-meter__label { grid-area: label; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.billing-meter__terms { grid-area: terms; min-width: 0; overflow: hidden; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); text-overflow: ellipsis; white-space: nowrap; }
+.billing-meter { display: grid; grid-template-columns: 200px minmax(0, 1fr) 96px; grid-template-areas: "label figures cost" "terms bar cost"; grid-template-rows: minmax(var(--leading-md), auto) minmax(var(--leading-xs), auto); align-items: center; gap: var(--space-6) var(--space-16); padding-block: var(--space-12); }
+.billing-meter__label { grid-area: label; min-width: 0; overflow-wrap: anywhere; }
+.billing-meter__terms { grid-area: terms; min-width: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; }
 /* The count and the cost are one line tall whether they hold a skeleton or a figure, so the figure arriving moves nothing. */
 .billing-meter__figures { grid-area: figures; display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); height: var(--leading-md); min-width: 0; font-size: var(--text-xs); white-space: nowrap; }
-.billing-meter__figures > :last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The figure's detail ("of 3,000 included") gives way to the figure on its one line; the meter under it shows the share. */
+.billing-meter__detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .billing-meter__figures b { font-family: var(--font-mono); font-size: var(--text-md); font-weight: var(--font-weight-medium); font-variant-numeric: tabular-nums; }
 .billing-meter__bar.ui-meter { grid-area: bar; height: 4px; border-radius: var(--radius-2xs); }
 .billing-meter__bar.ui-meter > i { border-radius: inherit; }
@@ -150,7 +155,7 @@
   .billing-summary__state { min-height: 20px; } /* a status badge's height (ui.css .ui-status) */
   .billing-summary__facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
   .billing-summary__facts > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
-  .billing-meter { grid-template-columns: minmax(0, 1fr) 96px; grid-template-areas: "label cost" "figures figures" "bar bar" "terms terms"; grid-template-rows: var(--leading-md) var(--leading-md) 8px var(--leading-xs); column-gap: var(--space-12); }
+  .billing-meter { grid-template-columns: minmax(0, 1fr) 96px; grid-template-areas: "label cost" "figures figures" "bar bar" "terms terms"; grid-template-rows: minmax(var(--leading-md), auto) var(--leading-md) 8px minmax(var(--leading-xs), auto); column-gap: var(--space-12); }
   .billing-dollars { width: 104px; }
   .billing-choice { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }

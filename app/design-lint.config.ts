@@ -70,6 +70,9 @@ const config = {
       allow: [
         email,
         { files: ['src/components/EmailFrame.tsx', 'src/components/EmailPreview.tsx'], reason: 'the email itself, rendered as delivered' },
+        { selector: /\.composer-(?:skeleton-canvas|starting)\b/, reason: 'a skeleton on the email\'s sheet, white in both themes (--color-email-surface), where a theme token would turn dark' },
+        { files: ['src/components/AwsLogo.tsx'], reason: 'AWS\'s brand orange in its mark' },
+        { selector: /\.campaign-presence__face\b|\.presence-(?:pointer|tag)\b/, reason: 'each collaborator\'s own colour (PRESENCE_COLORS) with white ink, the same in both themes, as a person\'s colour is theirs everywhere' },
       ],
     },
     'token-space': {
@@ -112,6 +115,7 @@ const config = {
       maxSize: 32,
       allow: [
         { files: ['src/components/NightmailLogo.tsx', 'src/components/AnomalyLogo.tsx'], reason: 'the brand\'s marks' },
+        { files: ['src/components/AwsLogo.tsx'], reason: 'AWS\'s mark, a third party\'s brand (onboarding\'s AWS option): Lucide draws no brands' },
         { files: ['src/styles/ui.css'], selector: /select\.ui-native-select/, reason: 'Lucide\'s chevron-down, drawn in CSS because a native select has no children' },
       ],
     },
@@ -125,6 +129,7 @@ const config = {
       minCapPx: 400,
       notContainers: /(^|[\s>+~(,])(p|li|ol|ul|h[1-6]|dd|dt|label|code|pre|summary|blockquote|input|textarea|select)\b|input|field|search|select|chip|trigger|tooltip|popover|menu|toast|dialog|crumb|caption|label|cm-/,
       allow: [
+        email,
         { selector: /\.campaign-compose-sheet\b|\.studio-notices\b|\.email-text\b/, reason: 'an email at its own width: the composer\'s sheet (680px) and its notices, and an email\'s plain text (800px)' },
         { selector: /\.onboarding-workspace\b/, reason: 'the onboarding header\'s workspace picker: half the header, and a longer name wraps' },
         { selector: /\.onboarding(?:--(?:narrow|choice|wide))?(?![\w-])|\.onboarding-notice(?![\w-])/, reason: 'Ryan: onboarding is a centred reading column (2026-11-25)' },
@@ -139,13 +144,18 @@ const config = {
       // against the CSS selector. Derived from the comments beside each cut in the stylesheets.
       allow: [
         email,
-        { selector: /snippet|subject|preview|__said\b|__body\b|__detail\b|__note\b|-desc\b|__desc\b|sample|recent/, reason: 'message content and free text: snippets, subjects, a server\'s reply, notes and descriptions' },
+        { selector: /snippet|subject|preview|__said\b|__body\b|__detail\b|[_-]note\b|-desc\b|__desc\b|sample|recent/, reason: 'message content and free text: snippets, subjects, a server\'s reply, notes, details and descriptions' },
+        { selector: /__hint\b/, reason: 'a figure\'s or disclosure\'s hint: secondary detail beside a label, which gives way so the label reads whole' },
         { selector: /address|email|sender|recipient|__from\b|__who\b|-who\b|__people\b|-to\b|__to\b|user|people/, reason: 'people and addresses (PrivateAddress cuts a revealed address in place)' },
         { selector: /identifier|[-_]id\b|\bcode\b|__key\b|prefix|token|__link\b|url|host|domain|chain|match|__local\b/, reason: 'IDs, keys, links, hosts and patterns: compared by their ends and copied whole' },
         { selector: /names?\b|__workspace\b|file|attachment|issue|__ritual\b|__first\b|-rule\b|-from\b/, reason: 'names people gave things (a campaign, contact, file, workspace or rule) and who made a change' },
+        { selector: /\.studio-bar__crumb-text\b|\.studio-title\b|\.rule-page \.ui-page-header h1\b|\.campaign-audience-source\b/, reason: 'a campaign\'s, newsletter\'s, list\'s or rule\'s name on an editor\'s or review\'s reserved line; the name field, its title and the list say it whole' },
+        { selector: /\.billing-summary__card-brand\b/, reason: 'a payment card\'s brand gives way on the summary\'s one-line figure, so its last four digits always show; the card\'s menu says it whole' },
+        { selector: /\.ui-select-trigger > span|select\.ui-native-select/, reason: 'a select\'s chosen value on a control\'s one line (a native select cannot wrap); its menu lists every option whole' },
         { selector: /\bdd\b|input|clip\b/, reason: 'a fact\'s value (dd), a field\'s typed value, a cell value Receiving clips to one line (inbound.css)' },
-        { selector: /(^|[\s.-])[\w-]*cell\b|\.ui-table td\b/, reason: 'a table cell\'s value in a fixed column: the row opens it whole' },
-        { selector: /\.ui-card__(title|segment|link)\b|button\.ui-card__link/, reason: 'a phone\'s card shows a row\'s values in a fixed height; the card opens it whole (DataTable)' },
+        { selector: /(^|[\s.-])[\w-]*cell\b|\.ui-table td\b|\.recipe-sentence\b|\.glass-region:not\(\.glass-region--head\)|\.glass-region__place\b|\.dlv-row:not/, reason: 'a table cell\'s value in a fixed column and row (DataTable, a recipe\'s rule, Glass\'s region and deliverability tables): the row or its page says it whole' },
+        { selector: /\.ui-card__(title|segment|link|line)\b|button\.ui-card__link/, reason: 'a phone\'s card shows a row\'s values in a fixed height; the card opens it whole (DataTable)' },
+        { selector: /\.campaign-status-line\b|\.dlv-status\b|\.support-tray__line\b|\.score-card__pending\b/, reason: 'a status message on lines reserved so it arriving or changing moves nothing (a sending campaign\'s wait, VDM\'s read, an upload\'s error in the support tray\'s 24px line, the sender score\'s 64px tile); its title, page or detail says it whole' },
         { selector: /\.standing-banner__/, reason: 'the standing banner reserves its lines so a late reason moves nothing; the page it links says it whole (app.css)' },
       ],
     },

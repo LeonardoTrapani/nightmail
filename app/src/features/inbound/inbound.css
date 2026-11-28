@@ -132,7 +132,6 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .inbound-stack > .data-toolbar { padding-bottom: 0; margin-bottom: calc(var(--space-12) - var(--page-gap)); }
 
 /* Address settings: one column. Aliases are plain rows on the canvas over one input whose domain is fixed. */
-.inbound-settings-form { max-width: 520px; }
 .alias-list { display: grid; margin: 0; padding: 0; list-style: none; }
 .alias-editor { container: aliases / inline-size; }
 .alias-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0 var(--space-8); padding-block: var(--space-6); }
@@ -191,9 +190,9 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .rule-name:focus { background: var(--color-control-focus); }
 .rule-name[aria-invalid] { background: var(--color-control-invalid); }
 .rule-name[aria-invalid]:focus { background: var(--color-control-invalid-focus); }
-.rule-on { display: inline-flex; align-items: center; gap: var(--space-6); max-width: 100%; min-height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-muted); font: inherit; text-align: left; white-space: nowrap; cursor: pointer; }
+.rule-on { display: inline-flex; align-items: center; gap: var(--space-6); max-width: 100%; min-height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-muted); font: inherit; text-align: left; cursor: pointer; }
 .rule-on:disabled { opacity: 1; cursor: default; }
-.rule-on__text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rule-on__text { min-width: 0; overflow-wrap: anywhere; }
 .rule-on > svg { flex: none; }
 .rule-on__address { display: inline-flex; }
 .rule-on__address .rcv-match { font-family: inherit; font-size: inherit; letter-spacing: 0; }
@@ -348,9 +347,9 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
   .app-shell--compact .mailbox-threads { flex: none; overflow: visible; margin: 0; padding: 0 0 var(--space-16); gap: var(--space-6); }
   .app-shell--compact .mailbox-thread-row { padding-inline: var(--space-12); background: var(--color-card); }
   .app-shell--compact .mailbox-thread-row[data-selected] { background: var(--color-active-bg); }
-  /* On a card (layer-1), hover and focus take the next step. */
-  @media (hover: hover) and (pointer: fine) { .app-shell--compact .mailbox-thread-row:not([data-selected]):hover { background: var(--color-layer-2); } }
-  .app-shell--compact .mailbox-thread-row:focus-visible:not([data-selected]) { background: var(--color-layer-2); }
+  /* On a card (layer-1), hover and focus take the raised set's hover step. */
+  @media (hover: hover) and (pointer: fine) { .app-shell--compact .mailbox-thread-row:not([data-selected]):hover { background: var(--color-raised-hover); } }
+  .app-shell--compact .mailbox-thread-row:focus-visible:not([data-selected]) { background: var(--color-raised-hover); }
   .app-shell--compact .mailbox-thread-row[data-selected]:focus-visible { background: var(--color-raised-control-focus); }
   .app-shell--compact .mailbox-thread-row:active { background: var(--color-pressed); }
   .app-shell--compact .mailbox-reader { overflow: visible; }

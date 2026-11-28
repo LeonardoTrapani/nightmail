@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { Bot, Globe, Send, X } from 'lucide-react'
-import { Button, ErrorText, IconButton, useToast } from '../../components/ui'
+import { Bot, Check, Globe, Send, X } from 'lucide-react'
+import { Button, ErrorText, Icon, IconButton, useToast } from '../../components/ui'
 import { useApiDef, useSession, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { resourceOf } from '../../data/invalidation'
@@ -223,7 +223,7 @@ function Step({ index, title, done = false, known, live = false, line, doneLine,
     was.current = done
   }, [done, live])
   return <li className="ov-step" data-done={done || undefined} data-known={known || undefined} style={{ '--i': index } as CSSProperties}>
-    <span ref={mark} className="ov-step__mark" aria-hidden="true"><span>{index + 1}</span><svg viewBox="0 0 12 12"><path d="M2.5 6.3 5 8.7 9.5 3.6" pathLength="1" /></svg></span>
+    <span ref={mark} className="ov-step__mark" aria-hidden="true"><span>{index + 1}</span><Icon icon={Check} size="xs" /></span>
     <span className="ov-step__title">{title}{done && <span className="sr-only"> (done)</span>}</span>
     <span className="ov-step__line"><span data-active={!done || undefined} aria-hidden={done || undefined}>{known ? line : null}</span><span data-active={done || undefined} aria-hidden={!done || undefined}>{done ? doneLine : null}</span></span>
     <span className="ov-step__do" inert={done || !known || undefined}>{action}</span>

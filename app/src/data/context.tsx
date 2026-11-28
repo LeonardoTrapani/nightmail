@@ -163,7 +163,7 @@ const expiry = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeSty
 // apart two workspaces that share a name. The slug is not shown: it is made from the name the workspace began with. An account whose only way in is this invitation has no workspace yet (M9): cancelling signs it out
 // instead, and its button says so.
 function InvitationReview({ invitation, email, firstWorkspace, joining, error, onJoin, onCancel }: { invitation: WorkspaceInvitationPreview; email: string | null; firstWorkspace: boolean; joining: boolean; error: unknown; onJoin: () => void; onCancel: () => void }) {
-  return <main className="page-surface"><PageHeader title={productName} /><div className="stack" style={{maxWidth: 520}}>
+  return <main className="page-surface"><PageHeader title={productName} /><div className="stack">
     <h2>Join this workspace?</h2>
     <dl className="invitation-facts">
       {invitation.workspaceName ? <><dt>Workspace</dt><dd><bdi>{invitation.workspaceName}</bdi></dd></> : null}

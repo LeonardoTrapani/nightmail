@@ -22,17 +22,17 @@
 /* A tile is a flat solid step off the canvas, a stronger one on hover and keyboard focus: no edge line. */
 .recipe-tile { display: flex; align-items: center; gap: var(--space-12); min-height: 48px; padding: var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font: inherit; text-align: left; cursor: pointer; text-decoration: none; transition: background var(--motion-duration), transform 160ms var(--ease-out-strong); }
 .recipe-tile > strong { min-width: 0; font-size: var(--text-sm); font-weight: var(--font-weight-bold); line-height: var(--leading-sm); }
-/* A tile sits on the one surface step (layer-1), so hover and focus take the next one, as a well does. */
-@media (hover: hover) and (pointer: fine) { .recipe-tile:hover { background: var(--color-layer-2); } }
+/* A tile sits on the one surface step (layer-1), so hover and focus take the raised set's hover step. */
+@media (hover: hover) and (pointer: fine) { .recipe-tile:hover { background: var(--color-raised-hover); } }
 .recipe-tile:active { transform: scale(.98); }
-.recipe-tile:focus-visible { background: var(--color-layer-2); text-decoration: none; }
+.recipe-tile:focus-visible { background: var(--color-raised-hover); text-decoration: none; }
 .recipe-tile--skeleton { background: var(--color-layer-1); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
 .recipe-agent-link { justify-self: start; margin-inline-start: calc(-1 * var(--button-pad-x)); color: var(--color-muted); }
 .recipe-advanced .cluster > .recipe-agent-link + .recipe-agent-link { margin-inline-start: 0; }
 .recipe-advanced .recipe-agent-link > svg { margin-right: var(--space-6); }
 
 /* The recipe form: one column, as wide as a comfortable field. */
-.recipe-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-16); max-width: 560px; }
+.recipe-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-16); }
 .recipe-ai { display: flex; align-items: flex-start; gap: var(--space-8); margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); font-variant-numeric: tabular-nums; }
 .recipe-ai > svg { flex: none; height: 1lh; color: var(--color-muted); }
 .recipe-field { gap: var(--space-12); }

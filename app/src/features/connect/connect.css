@@ -1,6 +1,6 @@
 /* /connect (features/connect): the onboarding shell and type, with the facts and grants of one agent to approve. */
 .connect-lead { margin: 0; font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
-.connect-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-8) var(--space-16); margin: 0; padding: var(--space-16) 0; border-block: 1px solid var(--color-border-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
+.connect-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-8) var(--space-16); margin: 0; padding: var(--space-16) 0; font-size: var(--text-sm); line-height: var(--leading-sm); }
 .connect-facts dt { color: var(--color-muted); }
 .connect-facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .connect-facts code { font-size: var(--text-md); font-weight: var(--font-weight-bold); letter-spacing: .08em; }

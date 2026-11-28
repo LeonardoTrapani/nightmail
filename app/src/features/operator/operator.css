@@ -126,16 +126,18 @@ a.op-cluster-rail__row:focus-visible { background: var(--color-hover); text-deco
 .glass-main { display: flex; flex-direction: column; gap: var(--space-24); min-width: 0; container-type: inline-size; }
 .glass-section { display: flex; flex-direction: column; min-width: 0; }
 
-/* Tiles: four to a row on desktop (2×4 for the eight live tiles), two on a phone. 120px: the head, a 28px figure, its hint and a 24px foot. */
+/* Tiles: four to a row on desktop (2×4 for the eight live tiles), two on a phone. At least 120px: the head, a 28px figure,
+   its hint and a 24px foot; a label that wraps on a phone grows every tile in its row alike (the skeleton has the same
+   labels), so loading moves nothing. */
 .glass-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-8); }
 @container (max-width: 559px) { .glass-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .glass-tile__head { letter-spacing: 0; } .glass-tile__figure { font-size: var(--text-figure); } }
-.glass-tile { display: flex; flex-direction: column; min-width: 0; height: 120px; padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }
+.glass-tile { display: flex; flex-direction: column; min-width: 0; min-height: 120px; padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }
 .glass-tile--link { color: inherit; text-decoration: none; }
 @media (hover: hover) and (pointer: fine) { .glass-tile--link:hover { background: var(--color-hover); } }
 .glass-tile--link:focus-visible { background: var(--color-hover); }
 .glass-tile__arrow { flex: none; margin-left: auto; color: var(--color-faint); }
-.glass-tile__head { display: flex; align-items: center; gap: var(--space-8); height: 14px; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 14px; letter-spacing: var(--tracking-label); text-transform: uppercase; white-space: nowrap; }
-.glass-tile__label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.glass-tile__head { display: flex; align-items: center; gap: var(--space-8); min-height: 14px; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 14px; letter-spacing: var(--tracking-label); text-transform: uppercase; white-space: nowrap; }
+.glass-tile__label { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 /* The change is laid out from the head's right edge and pulled back by its own width (a transform), so it never moves a box. */
 .glass-delta { position: relative; flex: 1 0 40px; align-self: stretch; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
 .glass-delta > span { position: absolute; top: 0; left: 100%; transform: translateX(-100%); color: var(--color-faint); }
@@ -158,8 +160,8 @@ a.op-cluster-rail__row:focus-visible { background: var(--color-hover); text-deco
 /* The funnel: six steps in a row (three on a phone), each its figure, its share of the sign-ups and a bar. 72px. */
 .glass-funnel { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
 @container (max-width: 699px) { .glass-funnel { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.glass-funnel > li { display: flex; flex-direction: column; justify-content: space-between; min-width: 0; height: 72px; padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }
-.glass-funnel__label { overflow: hidden; color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.glass-funnel > li { display: flex; flex-direction: column; justify-content: space-between; min-width: 0; min-height: 72px; padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }
+.glass-funnel__label { color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; overflow-wrap: anywhere; }
 .glass-funnel__figure { display: flex; align-items: baseline; gap: var(--space-8); height: 22px; font-family: var(--font-mono); font-size: var(--text-lg); line-height: var(--leading-lg); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .glass-funnel__share { color: var(--color-faint); font-size: var(--text-xs); }
 
@@ -167,8 +169,10 @@ a.op-cluster-rail__row:focus-visible { background: var(--color-hover); text-deco
    lines: its name and rate, its states and when it was checked, its quota. */
 .glass-regions { display: flex; flex-direction: column; min-width: 0; }
 .glass-region { display: grid; grid-template-columns: minmax(150px, 1.3fr) 104px 104px 88px minmax(200px, 2.4fr) 96px; grid-template-areas: 'name sending receiving rate quota checked'; align-items: center; column-gap: var(--space-16); height: 40px; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
-.glass-region > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.glass-region--head { height: 28px; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+.glass-region > * { min-width: 0; }
+.glass-region--head > * { overflow-wrap: anywhere; }
+.glass-region:not(.glass-region--head) > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.glass-region--head { min-height: 28px; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
 .glass-region--head > :nth-child(1) { grid-area: name; } .glass-region--head > :nth-child(2) { grid-area: sending; } .glass-region--head > :nth-child(3) { grid-area: receiving; }
 .glass-region--head > :nth-child(4) { grid-area: rate; } .glass-region--head > :nth-child(5) { grid-area: quota; } .glass-region--head > :nth-child(6) { grid-area: checked; }
 .glass-region__name { grid-area: name; display: flex; align-items: baseline; gap: var(--space-8); }
@@ -203,7 +207,7 @@ a.op-cluster-rail__row:focus-visible { background: var(--color-hover); text-deco
 .glass-ai { grid-column: 1 / -1; container-type: inline-size; }
 .glass-ai .ui-metric { grid-template-columns: max-content minmax(0, 1fr) var(--metric-spark) var(--metric-value); grid-template-areas: 'label facts spark value'; column-gap: var(--space-16); }
 .glass-ai .ui-metric__label { display: contents; }
-.glass-ai .ui-metric__label > span:first-child { grid-area: label; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.glass-ai .ui-metric__label > span:first-child { grid-area: label; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .glass .glass-ai .ui-metric__hint { grid-area: facts; overflow: visible; text-overflow: clip; white-space: nowrap; }
 .glass-ai .ui-metric__spark { grid-area: spark; }
 .glass-ai .ui-metric__value { grid-area: value; }
@@ -219,7 +223,7 @@ a.op-cluster-rail__row:focus-visible { background: var(--color-hover); text-deco
   .glass-ai .ui-metric { --metric-value: 96px; column-gap: var(--space-8); }
 }
 .glass-empty .ui-metric__label { color: var(--color-faint); }
-/* A long hint (an alert's words, a workspace) gives way before the label does; a label longer than its cell ends in an ellipsis. */
+/* A long hint (an alert's words, a workspace) gives way before the label does; a label longer than its cell wraps. */
 .glass .ui-metric__label > span:first-child { flex-shrink: 0; max-width: 100%; }
 .glass .ui-metric__hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .glass-grades { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); align-items: center; height: var(--metric-height, 40px); }
@@ -286,7 +290,9 @@ a.glass-event__link:focus-visible { background: var(--color-well-hover); text-de
 .dlv-row { display: grid; align-items: center; column-gap: var(--space-12); height: 40px; padding: 0 var(--space-8); border-radius: var(--radius-sm); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .dlv-table--providers .dlv-row { grid-template-columns: minmax(104px, 1.2fr) repeat(10, minmax(56px, 1fr)); }
 .dlv-table--vdm .dlv-row { grid-template-columns: minmax(112px, 1.4fr) repeat(7, minmax(64px, 1fr)); }
-.dlv-row > * { height: 20px; min-width: 0; overflow: hidden; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.dlv-row > * { min-height: 20px; min-width: 0; line-height: 20px; }
+.dlv-row--head > * { overflow-wrap: anywhere; }
+.dlv-row:not(.dlv-row--head) > * { height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dlv-row > :not(:first-child) { font-family: var(--font-mono); font-size: var(--text-xs); text-align: right; }
 .dlv-row > [class*='ui-tone--']:not(.ui-tone--neutral) { color: var(--tone-ink); }
 .dlv-row--head { height: 28px; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); letter-spacing: .02em; text-transform: uppercase; }

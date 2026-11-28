@@ -53,7 +53,7 @@
 .settings-fact-wide { grid-column: 1 / -1; }
 /* Webhook headers: plain rows on the surface; values stay masked unless shown, and narrow containers stack each row. */
 .webhook-headers { container: webhook-headers / inline-size; }
-.webhook-headers__current, .webhook-headers__rows { max-width: 640px; margin: 0; padding: 0; list-style: none; }
+.webhook-headers__current, .webhook-headers__rows { margin: 0; padding: 0; list-style: none; }
 .webhook-headers__current { display: flex; flex-direction: column; }
 .webhook-headers__current li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--space-12); min-width: 0; padding-block: var(--space-6); line-height: var(--leading-sm); }
 .webhook-headers__current code { max-width: 100%; overflow-wrap: break-word; }
@@ -123,7 +123,6 @@
 .settings-setup-step { flex: 1; min-width: 0; }
 .settings-setup-step p, .settings-setup-checklist > p { font-size: var(--text-xs); line-height: var(--leading-sm); margin: var(--space-8) 0 0; }
 .settings-setup-status { flex-shrink: 0; }
-.settings-setup-confirmation { max-width: 640px; }
 .settings-setup-confirmation > a { margin-top: var(--space-12); }
 .settings-setup-callback { display: flex; flex-wrap: wrap; gap: var(--space-8); margin-top: var(--space-8); padding-top: var(--space-12); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .settings-key-domains { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -208,7 +207,7 @@
 .activity-changes dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .activity-none { margin: 0; font-size: var(--text-sm); }
 /* A section or page that is for owners and admins, as a member sees it. */
-.admin-only { display: flex; align-items: center; gap: var(--space-12); max-width: 560px; padding: var(--space-16); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.admin-only { display: flex; align-items: center; gap: var(--space-12); padding: var(--space-16); border-radius: var(--radius-lg); background: var(--color-layer-1); }
 .admin-only__icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; border-radius: 50%; background: none; color: var(--color-muted); }
 .admin-only h2 { font-size: var(--text-sm); line-height: var(--leading-sm); font-weight: var(--font-weight-bold); text-wrap: pretty; }
 

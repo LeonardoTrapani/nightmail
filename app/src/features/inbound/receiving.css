@@ -69,7 +69,7 @@
 /* A ghost button that starts a row sits on the column's edge, its label under the text above it. */
 .addr-step__actions > .ui-button--ghost:first-child { margin-inline-start: calc(-1 * var(--button-pad-x, 11px)); }
 .addr-step__actions .ui-select-trigger { min-width: 0; width: 180px; }
-.addr-patterns { display: grid; gap: var(--space-8); max-width: 520px; margin-top: var(--space-8); }
+.addr-patterns { display: grid; gap: var(--space-8); margin-top: var(--space-8); }
 .addr-patterns ul { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .addr-patterns li { display: flex; align-items: center; gap: var(--space-8); min-height: 40px; }
 .addr-patterns li > .rcv-match { flex: 1; }
@@ -154,7 +154,6 @@
 .page-surface > .addr-root[data-tab='mail'] { min-height: 0; }
 .addr-root[data-tab='mail'] > .mailbox-page { flex: 1; min-height: 0; }
 .addr-root > .ui-tabs + .mailbox-page .mailbox-toolbar { padding-top: 0; }
-.addr-facts { max-width: 640px; }
 .addr-danger { padding-top: var(--space-24); }
 
 /* Kinds: one line at every width, whole labels with their counts; the row scrolls sideways when they don't fit. */
@@ -192,7 +191,7 @@
 .flow-item:not(:has(> .flow-item__icon)) { grid-template-columns: minmax(0, 1fr) auto; }
 .flow-item__icon { display: inline-grid; place-items: center; width: 16px; }
 .flow-item__text { display: grid; min-width: 0; }
-.flow-item__main { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); line-height: 20px; }
+.flow-item__main { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-sm); line-height: 20px; }
 .flow-item__note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; }
 .flow-item__aside { display: inline-flex; flex: none; align-items: center; font-size: var(--text-xs); }
 .flow-item__tick { color: var(--color-text); }
@@ -208,7 +207,6 @@
 .flow-sample > summary { width: fit-content; max-width: 100%; overflow: hidden; color: var(--color-muted); font-size: var(--text-sm); line-height: 20px; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .flow-sample__subject { color: var(--color-text); }
 .flow-sample__fields { padding-top: var(--space-12); }
-.addr-flow { max-width: 480px; }
 .flow-skeleton { display: grid; gap: var(--space-24); }
 /* As tall as a box with one item: 8 + 20 + 4 + 40 + 8. */
 .flow-skeleton > span { display: block; height: 80px; border-radius: var(--radius-md); background: var(--color-layer-1); animation: ui-pulse 1.2s ease-in-out infinite alternate; }

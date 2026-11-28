@@ -161,7 +161,7 @@ function UsageMeter({ label, terms, used, free, unit, format = number, cost, una
   return <div className="billing-meter" role="group" aria-label={label}>
     <span className="billing-meter__label">{label}</span>
     <span className="billing-meter__terms">{terms}</span>
-    <span className="billing-meter__figures">{used !== undefined ? <><span><b>{format(used)}</b>{unit && <span className="muted"> {unit}</span>}</span><span className="muted">{detail}</span></>
+    <span className="billing-meter__figures">{used !== undefined ? <><span><b>{format(used)}</b>{unit && <span className="muted"> {unit}</span>}</span><span className="muted billing-meter__detail">{detail}</span></>
       : unavailable ? <span className="muted">Couldn’t load</span> : <Skeleton width={180} height={14} />}</span>
     <Meter className="billing-meter__bar" value={used ?? 0} max={Math.max(used ?? 0, free)} mark={over ? free : undefined} label={`${label}: ${used === undefined ? 'loading' : `${format(used)}, ${format(free)} free`}`} title={over ? `The first ${format(free)} are free` : undefined} />
     <span className="billing-meter__cost">{cost !== null ? usd(cost) : used !== undefined || unavailable ? '—' : <Skeleton width={56} height={16} />}</span>
@@ -229,7 +229,7 @@ function CardControl({ summary: b }: { summary: BillingSummary | undefined }) {
   const card = b.paymentMethod
   if (!card) return <Button variant="ghost" size="sm" className="billing-summary__add-card" loading={busy} onClick={() => void setup()}><CreditCard size={14} aria-hidden="true" />Add a card</Button>
   return <span className="billing-summary__card">
-    <span>{cardLabel(card)}</span>
+    <span className="billing-summary__card-label"><span className="billing-summary__card-brand">{cardBrand(card.brand)}</span><span className="billing-summary__card-digits">{'\u00a0••••\u00a0'}{card.last4}</span></span>
     <DropdownMenu label="Card actions" title={cardLabel(card)} trigger={<IconButton size="sm" label="Card actions"><MoreHorizontal size={16} aria-hidden="true" /></IconButton>} items={[{ label: 'Replace card', onSelect: () => void setup() }, { label: 'Remove card', destructive: true, onSelect: () => setRemoving(true) }]} />
     <ConfirmDialog open={removing} onOpenChange={setRemoving} danger title="Remove this card?" description={`${cardLabel(card)} is removed from Stripe and auto-recharge turns off.`} confirmLabel="Remove card"
       onConfirm={async () => { try { await billingApi.removeCard() } catch (cause) { throw new Error(errorText(cause)) } refresh(); toast('Card removed. Auto-recharge is off.', 'success') }} />

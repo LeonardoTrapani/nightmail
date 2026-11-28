@@ -33,7 +33,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 .nav-group { display: flex; flex-direction: column; gap: var(--space-2); }
 .nav-group__label { display: flex; align-items: center; height: 20px; padding: 0 var(--sidebar-inset); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; user-select: none; }
 /* The footer's Connect your agent and Help (.sidebar-action) are rows of the same kind. */
-:is(.main-navigation a, .sidebar-action) { display: flex; align-items: center; gap: var(--space-8); height: 28px; padding-inline: var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: 18px; text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard); }
+:is(.main-navigation a, .sidebar-action) { display: flex; align-items: center; gap: var(--space-8); min-height: 28px; padding: var(--space-4) var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: 18px; text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard); }
 :is(.main-navigation a, .sidebar-action) > .ui-icon { --icon-size: 15px; color: var(--color-faint); transition: color var(--motion-duration) var(--ease-standard); }
 /* A row's G shortcut shows while the row is pointed at or focused (at once, fading out in 100 ms), never at rest: on every
    row it was noise, and ⌘K lists every page with its shortcut. */
@@ -45,7 +45,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 /* The page you're on: a neutral fill, the brighter text and glyph. */
 .main-navigation a.active { color: var(--color-text); background: var(--color-active-bg); font-weight: var(--font-weight-medium); }
 .main-navigation a.active > .ui-icon { color: var(--color-text); }
-.main-navigation__title, .sidebar-action__title, .more-sheet__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.main-navigation__title, .sidebar-action__title, .more-sheet__title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .main-navigation a[data-locked] > .ui-icon:last-child { --icon-size: 12px; color: var(--color-faint); }
 /* The footer: Connect your agent and Help, legal links, privacy mode, SES's quota (self-hosted), then the sender score
    card (64px) at the bottom; set off from the navigation by space, its rows on the navigation's 8px gutter and inset.
@@ -70,7 +70,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 .topbar__sep { flex: none; color: var(--color-faint); }
 .topbar__section { flex: none; color: var(--color-text); font-weight: var(--font-weight-medium); }
 .command-trigger { display: flex; align-items: center; gap: var(--space-8); width: 100%; height: 28px; padding: 0 var(--space-6) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-faint); font-size: var(--text-md); line-height: 18px; text-align: left; cursor: pointer; transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
-.command-trigger > span { flex: 1; min-width: 0; overflow: hidden; color: var(--color-muted); text-overflow: ellipsis; white-space: nowrap; }
+.command-trigger > span { flex: 1; color: var(--color-muted); white-space: nowrap; }
 /* Its ⌘K cap is set into the field. */
 .command-trigger > .ui-kbd { background: var(--color-kbd-inset); }
 @media (hover: hover) and (pointer: fine) { .command-trigger:hover { background: var(--color-control-hover); color: var(--color-muted); } }
@@ -175,7 +175,7 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .agent-waiting__pulse { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent); animation: agent-waiting-pulse 1.6s ease-in-out infinite; }
 @keyframes agent-waiting-pulse { 50% { opacity: .25; } }
 .agent-waiting__text { flex: 1; min-width: 0; }
-.agent-waiting__text > p { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-waiting__text > p { margin: 0; overflow-wrap: anywhere; }
 .agent-waiting__what { font-weight: var(--font-weight-bold); }
 .agent-waiting__when { color: var(--color-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .agent-waiting__review { flex: none; }
@@ -381,7 +381,7 @@ body:has(.app-shell--compact) .ui-toasts { --toast-offset: 56px; }
 .tab-bar__icon { position: relative; display: grid; place-items: center; width: 44px; height: 26px; transition: transform 160ms var(--ease-out-strong); }
 .tab-bar__icon::before { content: ''; position: absolute; inset: 0; border-radius: var(--radius-sm); background: var(--color-active-bg); opacity: 0; transform: scaleX(.6); transition: opacity 160ms ease-out, transform 240ms var(--ease-out-strong); }
 .tab-bar__icon svg { position: relative; width: 20px; height: 20px; stroke-width: 1.6; }
-.tab-bar__label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-bar__label { max-width: 100%; text-align: center; overflow-wrap: anywhere; }
 .tab-bar__item:is(.active, [data-active]) { color: var(--color-text); font-weight: var(--font-weight-bold); }
 .tab-bar__item:is(.active, [data-active]) .tab-bar__icon::before { opacity: 1; transform: none; }
 .tab-bar__item:active .tab-bar__icon { transform: scale(.92); }
@@ -486,7 +486,7 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(56px + env(safe-area
 .support-trigger[data-unread]::before { opacity: 1; transform: none; }
 .support-panel--error { position: fixed; right: var(--launcher-inset); bottom: calc(var(--launcher-inset) + var(--launcher-size) + var(--space-12)); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - var(--sidebar-width) - 2 * var(--launcher-inset))); height: auto; background: var(--color-surface); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-dialog); overflow: hidden; }
 .support-panel--error.support-panel--sheet { inset: auto 0 calc(var(--tab-bar-height, 0px) + env(safe-area-inset-bottom)); width: auto; border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; }
-.support-panel--error .support-panel__header { display: flex; align-items: center; gap: var(--space-12); height: 56px; padding: 0 var(--space-8) 0 var(--space-16); border-bottom: 1px solid var(--color-border-muted); }
+.support-panel--error .support-panel__header { display: flex; align-items: center; gap: var(--space-12); height: 56px; padding: 0 var(--space-8) 0 var(--space-16); }
 .support-panel--error .support-panel__heading { flex: 1; min-width: 0; }
 .support-panel--error .support-panel__heading h2 { margin: 0; font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-bold); }
 .support-error { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); padding: var(--space-16); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }

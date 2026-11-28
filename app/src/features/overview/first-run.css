@@ -15,7 +15,8 @@
 /* The mark: the step's number on a solid dot; done, the dot fills with the text colour and a check draws itself in. */
 .ov-step__mark { display: inline-grid; grid-row: 1; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--color-raised-control); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 1; font-variant-numeric: tabular-nums; }
 .ov-step__mark > * { grid-area: 1 / 1; }
-.ov-step__mark svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 1; stroke-dashoffset: 1; }
+/* Lucide's check draws on: its path is 22.6 units long in the 24-unit box. */
+.ov-step__mark svg { stroke-dasharray: 23; stroke-dashoffset: 23; }
 .ov-step[data-done] .ov-step__mark { background: var(--color-contrast); color: var(--color-on-contrast); }
 .ov-step[data-done] .ov-step__mark > span { opacity: 0; transform: scale(.5); filter: blur(2px); }
 .ov-step[data-done] .ov-step__mark svg { stroke-dashoffset: 0; }

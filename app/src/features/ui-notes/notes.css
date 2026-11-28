@@ -4,10 +4,10 @@
    outline and the highlight around the element being noted draw a line, on purpose. */
 .uin-layer { display: contents; }
 .uin-outline, .uin-highlight { position: fixed; top: 0; left: 0; z-index: 62; pointer-events: none; border-radius: var(--radius-xs); }
-.uin-outline { outline: 1.5px solid var(--color-accent); outline-offset: 1px; background: color-mix(in srgb, var(--color-accent) 7%, transparent); }
+.uin-outline { outline: 1.5px solid var(--color-accent); outline-offset: 1px; }
 .uin-highlight { outline: 1.5px dashed var(--color-accent); outline-offset: 2px; }
 /* Over a secret (data-sensitive), which can't have a note. */
-.uin-outline[data-blocked] { outline-color: var(--color-danger); background: color-mix(in srgb, var(--color-danger) 7%, transparent); }
+.uin-outline[data-blocked] { outline-color: var(--color-danger); }
 html[data-ui-notes-armed] [data-sensitive], html[data-ui-notes-armed] [data-sensitive] * { cursor: not-allowed !important; }
 .uin-outline[hidden], .uin-highlight[hidden], .uin-pin[hidden] { display: none; }
 html[data-ui-notes-armed], html[data-ui-notes-armed] * { cursor: crosshair !important; }
@@ -34,8 +34,8 @@ html[data-ui-notes-armed], html[data-ui-notes-armed] * { cursor: crosshair !impo
 .uin-panel[data-side='top'] { transform-origin: bottom left; }
 .uin-form { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
 .uin-head { display: flex; align-items: center; gap: var(--space-8); min-width: 0; min-height: 24px; }
-.uin-where { overflow: hidden; font-weight: var(--font-weight-bold); text-overflow: ellipsis; white-space: nowrap; }
-.uin-route, .uin-kind { flex: 1; min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.uin-where { min-width: 0; font-weight: var(--font-weight-bold); overflow-wrap: anywhere; }
+.uin-route, .uin-kind { flex: 1; min-width: 0; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .uin-route { text-align: right; }
 .uin-kind { font-family: var(--font-body); }
 .ui-textarea.uin-text { min-height: 76px; }
