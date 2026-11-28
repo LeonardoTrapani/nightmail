@@ -1,0 +1,17 @@
+{
+  "files": {
+    "api/api.acceptance.test.ts": 53259,
+    "api/tear/access/access.rest.types.ts": 2876,
+    "api/tear/admission/admission.model.ts": 2018,
+    "api/tear/inbox/inbox.model.ts": 1751,
+    "api/tear/safety/workspace-isolation.host.ts": 3569,
+    "app/scripts/cls.mjs": 1711,
+    "app/src/features/home/tv/crt/commercial/show.js": 1946,
+    "gateway/core/src/imap.rs": 2871,
+    "gateway/mailgw/src/remote.rs": 2843,
+    "gateway/tear/src/model.rs": 1940,
+    "support/test/fakes.ts": 1009,
+    "support/test/support.test.ts": 4261
+  },
+  "folders": {}
+}

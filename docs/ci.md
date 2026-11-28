@@ -22,9 +22,9 @@ Every change reaches production through `dev`: a PR merges into `dev`, the dev d
 | Workflow, shared action, CI/deploy script, or dependency lockfile | Everything. Non-queue pushes to dev also run everything. |
 | API code (including the hosted MCP), configuration, migrations or tests | Build (API types, both Worker bundles, pre-merge checks and generated contract/SDK), acceptance, preview and CLS (its fixture runs this API's migrations, server and read limits and seeds its tables with raw SQL). Bundling needs Vite's static assets, not a separate dashboard type-check. |
 | Dashboard including bundled legal Markdown | Dashboard build and pre-merge checks, Worker bundle/preview and CLS. Acceptance also exercises asset-headers, the theme and signed-in scripts, shared lib, data types and Settings helpers. |
-| API code used by the dashboard | Also the dashboard build: `api/openapi.json` (rendered in Docs), and `api/src/{analytics-events,billing/rates,block-style,brand,mcp-clients,ritual-schema,standing-model,webhook-signature-guide}.ts`. The dashboard does not import the generated SDK. |
+| API code used by the dashboard | Also the dashboard build: `api/openapi.json` (rendered in Docs), and `api/src/{analytics-events,billing/rates,block-style,brand,mcp-clients,ritual-schema,standing-model,support-contract,webhook-signature-guide}.ts`. The dashboard does not import the generated SDK. |
 | SDK code | Build (type-check the SDK consumer and regenerate the contract/SDK) and acceptance. |
-| Support Worker | Support, including its bundled system prompt and voice guide. Also selected by its API dependencies: brand, log, billing rates, mail-servers, the output gate, plain text and the production Wrangler config. |
+| Support Worker | Support, including its bundled system prompt and voice guide. Also selected by its API dependencies: brand, log, billing rates, mail-servers, the output gate, plain text, the shared support contract (`support-contract.ts`, which it imports for the platform RPC types) and the production Wrangler config. |
 | Gateway | Rust format, lint and tests. |
 | Other fixture/test inputs | Acceptance for Domain Connect templates, shared AWS policies, the Pulumi receiving alarm, the S3 fixture, `api/README.md`'s executable example or the asserted `docs/mcp-coverage.md`. |
 | Other Markdown/docs | No heavy suites. Nightly still runs the full acceptance and CLS suites on dev. |
@@ -165,6 +165,18 @@ The public price pages (`/pricing` and `/compare/*`, `app/src/features/pricing`)
 **Reports, never fails,** while every rule in `app/design-lint.config.ts` is at level `report`. A rule set to `error` fails here on any violation.
 
 **Fix:** do what the violation's `use` line says. In `app/`, `bun run design-lint <files>` checks only the files you changed, `--rule <id>` one rule, `--json` gives the list to an agent. A sanctioned exception goes in the rule's `allow` list in the config with its reason, or on the CSS line as `/* stylelint-disable-next-line nightmail/<rule> -- <reason> */`.
+
+### Lint (Oxlint + anti-slop)
+
+`.oxlintrc.json` enables Oxlint correctness rules and the synced `anti-slop` pack (`api/scripts/lint/recommended-ts.json`) across `api/src`, `app/src` and `support/src`. Existing diagnostics are grandfathered per file and rule in `api/scripts/lint-baseline.json`. **Fails when** any file introduces a new diagnostic or exceeds its baseline ceiling for a rule.
+
+**Fix:** fix the reported violations instead of raising ceilings or adding inline disables. Run `bun run lint` in `api/` locally, and `bun run lint -- --ratchet` after cleaning up grandfathered violations to tighten the baseline.
+
+### Code organization (file size and folder breadth)
+
+`api/scripts/check-code-org.ts` enforces file line caps (non-test source files warn > 800, cap 1,500; test files cap 1,000) and folder breadth (warn > 40, cap 60 non-test source files per folder). Existing over-cap files and folders live in `api/scripts/code-org-exceptions.json` with ceilings that only go down. **Fails when** any new file or folder crosses its cap or an excepted entry grows above its ceiling.
+
+**Fix:** split new logic into focused modules or capability subfolders instead of growing an excepted file or folder. Run `bun run code-org` in `api/` locally, and `bun run code-org -- --ratchet` after shrinking an excepted entry to tighten or remove its ceiling.
 
 ## Deadlock guard (`acceptance`)
 

@@ -62,7 +62,6 @@ async function prepareStaticStamp(
  * between Tx 1 commit and Tx 2 commit.
  */
 async function finalizeCapture(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
-  const ref = campaignRef(a, row.id);
   const hosted = row.account?.kind === 'shared';
   await runtime.db.transaction(async db => {
     const held = await lockSendScope(db, a.workspaceId, { campaignId: row.id });
@@ -658,7 +657,8 @@ export const runCampaign: JobHandler = async (runtime, payload, job) => {
       } else if (await releaseStep(runtime, a, row, payload) === 'done') return;
       if (Date.now() - started >= RUN_BUDGET_MS) throw new JobDeferred(now(), payload);
     }
-  } catch (error) {
+  } catch (caught) {
+    let error: unknown = caught;
     if (error instanceof JobDeferred || error instanceof ModuleLoadError) throw error;
     if (error instanceof ApiError && error.code === 'AUDIENCE_CAPTURE_BUSY') {
       const busyCount = typeof payload._captureBusy === 'number' && Number.isInteger(payload._captureBusy) ? payload._captureBusy + 1 : 1;

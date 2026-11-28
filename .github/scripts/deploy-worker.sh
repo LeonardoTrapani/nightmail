@@ -228,7 +228,7 @@ printf '%s\n' "${obsolete[@]}" | jq -Rn --argjson existing "$existing" \
 jq -s '.[0] + (.[1] | with_entries(.value=""))' "$secrets_file" "$tmp/remove.json" >"$tmp/upload.json"
 secrets_file="$tmp/upload.json"
 args+=(--secrets-file "$secrets_file")
-# Every log line names the commit it runs (core.ts setLogContext), for the nightly report's 5xx-by-deploy table; Glass
+# Every log line names the commit it runs (log.ts setLogContext), for the nightly report's 5xx-by-deploy table; Glass
 # shows the commit and when it went out.
 if [[ ${DEPLOY_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then args+=(--var "DEPLOY_SHA:$DEPLOY_SHA" --var "DEPLOY_AT:$(date -u +%Y-%m-%dT%H:%M:%SZ)"); fi
 # shellcheck source=/dev/null

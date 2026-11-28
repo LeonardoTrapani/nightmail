@@ -1,0 +1,646 @@
+{
+  "api/src/adapters/feedback-archive.ts": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "api/src/adapters/simulated-ses.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/agent/feedback-triage.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/analytics/routes.ts": {
+    "unicorn(no-new-array)": 1
+  },
+  "api/src/analytics/traffic.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/app.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 5,
+    "unicorn(prefer-string-starts-ends-with)": 2
+  },
+  "api/src/audience/consent.ts": {
+    "anti-slop(no-chained-type-assertions)": 2
+  },
+  "api/src/audience/hygiene/lists.ts": {
+    "eslint(no-useless-escape)": 2
+  },
+  "api/src/audience/imports.ts": {
+    "anti-slop(no-chained-type-assertions)": 4
+  },
+  "api/src/audience/query.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/audience/routes.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "api/src/audience/schemas.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/audience/unsubscribe.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/auth/account-login.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/auth/account-policy.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/auth/audit.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/auth/keys.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/auth/notices.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/auth/signups.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/auth/workspaces.ts": {
+    "eslint(no-unused-vars)": 2
+  },
+  "api/src/billing/cron.ts": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "api/src/billing/notify.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/billing/routes.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/billing/stripe/client.ts": {
+    "anti-slop(no-unknown-returns)": 2,
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "api/src/billing/types.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/billing/usage.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "api/src/brand.ts": {
+    "anti-slop(no-object-parameters)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/campaigns/blocks.ts": {
+    "unicorn(prefer-string-starts-ends-with)": 3
+  },
+  "api/src/campaigns/room.ts": {
+    "anti-slop(no-object-parameters)": 1
+  },
+  "api/src/campaigns/routes.ts": {
+    "unicorn(no-useless-fallback-in-spread)": 1
+  },
+  "api/src/campaigns/run.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/config.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "api/src/core/access.ts": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "api/src/core/errors.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "api/src/core/http.ts": {
+    "unicorn(prefer-string-starts-ends-with)": 1
+  },
+  "api/src/core/idempotency.ts": {
+    "anti-slop(no-reflect-get)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/core/isolate-memory.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "unicorn(no-useless-spread)": 1
+  },
+  "api/src/core/jobs.ts": {
+    "anti-slop(no-unknown-returns)": 4,
+    "anti-slop(no-unsafe-dictionary-type)": 7,
+    "eslint(no-unused-vars)": 1
+  },
+  "api/src/core/read-bounds.ts": {
+    "anti-slop(no-chained-type-assertions)": 6,
+    "unicorn(no-useless-spread)": 1
+  },
+  "api/src/core/ses.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/core/states.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/core/types.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "api/src/db/core.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/db/mailbox.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 6
+  },
+  "api/src/db/operations.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/db/sending.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/docs/openapi-docs.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/docs/schema-fields.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/domains/builtin-domain.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 2,
+    "unicorn(prefer-string-starts-ends-with)": 1
+  },
+  "api/src/domains/overview-setup.ts": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "api/src/domains/receiving/hosts.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/email-preview/css.ts": {
+    "unicorn(prefer-string-starts-ends-with)": 2
+  },
+  "api/src/export-openapi.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/log.ts": {
+    "anti-slop(no-reflect-get)": 1,
+    "anti-slop(no-unknown-returns)": 2,
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/mailbox/events.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mailbox/inbound/overview.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mailbox/inboxes/routes.ts": {
+    "anti-slop(no-chained-type-assertions)": 2
+  },
+  "api/src/mailbox/inboxes/wake.ts": {
+    "unicorn(no-useless-spread)": 1
+  },
+  "api/src/mailbox/ingest/input.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mailbox/ingest/pipeline.ts": {
+    "anti-slop(no-chained-type-assertions)": 2,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 2,
+    "eslint(no-unused-vars)": 1,
+    "eslint(no-useless-escape)": 1,
+    "unicorn(no-useless-spread)": 1
+  },
+  "api/src/mailbox/routes.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mailbox/routing.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mailbox/send.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "api/src/mailbox/setup.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "api/src/mailbox/store.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mcp-clients.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mcp/catalog.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mcp/events.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "api/src/mcp/resources.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/mcp/server.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1,
+    "unicorn(no-useless-spread)": 2
+  },
+  "api/src/mcp/support.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/operator/abuse/alerts.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/operator/alerts.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "api/src/operator/disk-alert.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/operator/glass-deliverability.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/operator/glass.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/operator/health/routes.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/operator/lists.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "api/src/operator/mention.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/operator/routes.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/protocol/submit.ts": {
+    "eslint(no-useless-escape)": 1
+  },
+  "api/src/rituals/engine.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-object-parameters)": 1,
+    "anti-slop(no-unknown-returns)": 2,
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/rituals/pipeline.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/rituals/routes.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/screening/calls.ts": {
+    "anti-slop(no-object-parameters)": 2
+  },
+  "api/src/screening/classifier.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-object-parameters)": 2,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1,
+    "unicorn(no-new-array)": 1,
+    "unicorn(no-useless-spread)": 1
+  },
+  "api/src/screening/comparison.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "api/src/screening/screened-html.ts": {
+    "anti-slop(no-chained-type-assertions)": 2,
+    "unicorn(prefer-string-starts-ends-with)": 2
+  },
+  "api/src/screening/shadow.ts": {
+    "anti-slop(no-object-parameters)": 2,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/sending/admission.ts": {
+    "anti-slop(no-unknown-returns)": 3
+  },
+  "api/src/sending/bounded-html.ts": {
+    "anti-slop(no-chained-type-assertions)": 4,
+    "anti-slop(no-object-parameters)": 2
+  },
+  "api/src/sending/claim.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2,
+    "eslint(no-useless-escape)": 1
+  },
+  "api/src/sending/dispatcher-do.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/sending/events.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3,
+    "unicorn(no-useless-fallback-in-spread)": 1
+  },
+  "api/src/sending/front-door.ts": {
+    "unicorn(no-new-array)": 1
+  },
+  "api/src/sending/linked-images.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "api/src/sending/mime.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/sending/outbound-content.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1,
+    "eslint(no-useless-escape)": 2
+  },
+  "api/src/sending/preview-images.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/sending/quota.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/sending/scheduled.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/sending/schemas.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/ses/byo/credentials.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "api/src/ses/byo/regional.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 4,
+    "unicorn(prefer-string-starts-ends-with)": 2
+  },
+  "api/src/ses/feedback.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 7
+  },
+  "api/src/ses/regions.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "api/src/ses/setup.ts": {
+    "anti-slop(no-unknown-returns)": 2,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/ses/sns-ingress.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/standing/deliverability.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "api/src/standing/engine.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4,
+    "eslint(no-unused-vars)": 1
+  },
+  "api/src/standing/reputation-alerts.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 6
+  },
+  "api/src/support-contract.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "api/src/support/actions.ts": {
+    "anti-slop(no-chained-type-assertions)": 2,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 8
+  },
+  "api/src/support/approvals.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 7
+  },
+  "api/src/support/conversations.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/support/inbox.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "api/src/support/logs.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "api/src/support/platform.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "api/src/support/routes.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 7
+  },
+  "api/src/support/staff-mail.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "api/src/webhooks/endpoints.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2,
+    "eslint(no-useless-escape)": 1
+  },
+  "api/src/worker.ts": {
+    "anti-slop(no-chained-type-assertions)": 6,
+    "anti-slop(no-reflect-get)": 1,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "app/src/App.tsx": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/components/EmailInsight.tsx": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/components/EmailPreview.tsx": {
+    "eslint(no-useless-escape)": 1
+  },
+  "app/src/components/ui/primitives.tsx": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/components/ui/tooltip.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/data/billing.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/data/context.tsx": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/data/invalidation.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/data/live.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "app/src/data/log-facets.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/data/regions.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/data/support.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/data/types.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 8
+  },
+  "app/src/features/audience/segments.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 7
+  },
+  "app/src/features/campaigns/CampaignList.tsx": {
+    "eslint(no-unused-expressions)": 1
+  },
+  "app/src/features/campaigns/EmailComposer.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 6
+  },
+  "app/src/features/campaigns/block-content.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 8
+  },
+  "app/src/features/campaigns/composer-content.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 4
+  },
+  "app/src/features/campaigns/composer-preview.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/campaigns/index.tsx": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/campaigns/merge.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/campaigns/react-email-shim.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "app/src/features/campaigns/skeletons.tsx": {
+    "eslint(no-unused-vars)": 3
+  },
+  "app/src/features/campaigns/templates.tsx": {
+    "eslint(no-unused-expressions)": 2
+  },
+  "app/src/features/docs/index.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 7
+  },
+  "app/src/features/docs/meta.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "app/src/features/docs/openapi.ts": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/features/home/factory/player.ts": {
+    "eslint(no-unused-expressions)": 1
+  },
+  "app/src/features/home/tv/tv.tsx": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/features/inbound/addresses.tsx": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/inbound/builder.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/inbound/recipes.tsx": {
+    "anti-slop(no-unknown-returns)": 2,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/newsletters/index.tsx": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/operator/index.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/operator/notes.tsx": {
+    "anti-slop(no-unknown-returns)": 2
+  },
+  "app/src/features/operator/shared.tsx": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/features/overview/index.tsx": {
+    "unicorn(no-new-array)": 1
+  },
+  "app/src/features/pricing/compare/nylas.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/pricing/docs/alternatives.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/pricing/docs/doc.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/pricing/page/comparison.ts": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/pricing/page/page.tsx": {
+    "eslint(no-unused-vars)": 1
+  },
+  "app/src/features/pricing/readable.ts": {
+    "anti-slop(no-object-parameters)": 1
+  },
+  "app/src/features/pricing/sound.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "app/src/features/pricing/splitflap.tsx": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "app/src/features/settings/activity.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 3,
+    "unicorn(no-useless-spread)": 1,
+    "unicorn(prefer-string-starts-ends-with)": 2
+  },
+  "app/src/features/settings/billing.tsx": {
+    "anti-slop(no-unknown-returns)": 1
+  },
+  "app/src/features/settings/domains.tsx": {
+    "anti-slop(no-unknown-returns)": 2
+  },
+  "app/src/features/settings/webhook-patch.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/support-inbox/conversation.tsx": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/support/demo.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/features/support/store.ts": {
+    "unicorn(no-useless-spread)": 1
+  },
+  "app/src/features/ui-notes/capture.ts": {
+    "anti-slop(no-chained-type-assertions)": 1
+  },
+  "app/src/lib/analytics.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "app/src/lib/countdown.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "app/src/lib/domain.ts": {
+    "eslint(no-useless-escape)": 2
+  },
+  "app/src/lib/flight.ts": {
+    "anti-slop(no-object-parameters)": 2
+  },
+  "app/src/lib/routes.ts": {
+    "anti-slop(no-unknown-returns)": 2
+  },
+  "support/src/agent/harness.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "support/src/agent/opencode.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 5
+  },
+  "support/src/agent/projection.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "support/src/agent/tools.ts": {
+    "anti-slop(no-unknown-returns)": 3,
+    "anti-slop(no-unsafe-dictionary-type)": 10
+  },
+  "support/src/agent/triage.ts": {
+    "anti-slop(no-unknown-returns)": 3,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "support/src/conversation/actions.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "support/src/conversation/chat.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "support/src/conversation/state.ts": {
+    "anti-slop(no-unknown-returns)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 3
+  },
+  "support/src/limits.ts": {
+    "anti-slop(no-chained-type-assertions)": 1,
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "support/src/log.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2
+  },
+  "support/src/nightmail.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 1
+  },
+  "support/src/work.ts": {
+    "anti-slop(no-object-parameters)": 1
+  },
+  "support/src/worker.ts": {
+    "anti-slop(no-unsafe-dictionary-type)": 2,
+    "eslint(no-unused-vars)": 1
+  }
+}
