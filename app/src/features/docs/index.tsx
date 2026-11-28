@@ -1,12 +1,13 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useIsFetching, useQuery } from '@tanstack/react-query'
+import { ArrowUpRight, Braces, ChevronDown, FileText, Package } from 'lucide-react'
 import { Link, Navigate, useLocation, useNavigationType, useParams } from 'react-router'
-import { Alert, EmptyState, ErrorState, Input, SkeletonText, SubNav, Tabs } from '../../components/ui'
+import { Alert, Button, EmptyState, ErrorState, Icon, Input, SkeletonText, SubNav, Tabs } from '../../components/ui'
 import { CopyAction } from '../../components/motion'
 import { useApiDef, useCanonicalOrigin, useSession, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { preferredSendingDomain } from '../../lib/domain'
-import { AgentPromptPanel, agentPrompt, useAgentSetup } from './agent-setup'
+import { AgentSetupStatus, MaskedText, agentPrompt, useAgentSetup } from './agent-setup'
 import { guides, type Guide } from './guides'
 import { SendingLimitsGuide } from '../score/limits'
 import { DocsArticleSkeleton, useDocsAudience } from './frame'
@@ -75,7 +76,7 @@ function SchemaDefinition({ document, input }: {document: Document; input: Schem
     {body.kind === 'fields' ? <FieldList fields={body.fields} /> : <>
       <p className="muted">One of {body.variants.length}:</p>
       <div className="docs-variants">{body.variants.map(variant => <details key={variant.title}>
-        <summary><code>{variant.title}</code><span>{variant.fields.filter(field => !field.path.includes('.')).map(field => field.path).join(', ')}</span></summary>
+        <summary><code>{variant.title}</code><span>{variant.fields.filter(field => !field.path.includes('.')).map(field => field.path).join(', ')}</span><Icon icon={ChevronDown} size="sm" className="docs-chevron" /></summary>
         {variant.description && <p>{variant.description}</p>}
         {variant.fields.length ? <FieldList fields={variant.fields} /> : <p>No fields.</p>}
       </details>)}</div>
@@ -109,7 +110,7 @@ function OperationPage({ document, operation: raw }: {document: Document; operat
     {parameters.length > 0 && <section className="docs-section"><h2>Parameters</h2><div className="docs-field-list">{parameters.map(parameter => <div className="docs-field" key={`${parameter.in}:${parameter.name}`}><div><code>{parameter.name}</code>{parameter.required && <span className="docs-required">required</span>}<span className="docs-type">{parameter.in} · {schemaType(document, parameter.schema)}</span></div>{parameter.description && <p>{parameter.description}</p>}</div>)}</div></section>}
     {body && <section className="docs-section"><h2>Request body</h2><SchemaDefinition document={document} input={body} /></section>}
     <section className="docs-section"><h2>Responses</h2><div className="docs-responses">{responses.map(({ statuses, description, schema }) => schema
-      ? <details key={statuses[0]} open={statuses[0]!.startsWith('2')}><summary><code>{statuses.join(', ')}</code><span>{description}</span></summary><SchemaDefinition document={document} input={schema} /></details>
+      ? <details key={statuses[0]} open={statuses[0]!.startsWith('2')}><summary><code>{statuses.join(', ')}</code><span>{description}</span><Icon icon={ChevronDown} size="sm" className="docs-chevron" /></summary><SchemaDefinition document={document} input={schema} /></details>
       : <div key={statuses[0]} className="docs-response"><code>{statuses.join(', ')}</code><span>{description}</span></div>)}</div></section>
   </article>
 }
@@ -171,18 +172,55 @@ function useAgentPrompt() {
   return { prompt: promptFor(setup ? null : undefined), setup, copy: setup?.copy(promptFor) }
 }
 
-// The first thing on the docs' first page: the prompt that hands the whole setup to a coding agent, with one Copy, as
-// Get started shows it (AgentPromptPanel). An owner's or admin's copy carries a fresh setup token; everyone else's prompt
-// connects with a device code.
+// The overview's rail, beside the article where both fit and under its title where they don't: the prompt that hands the
+// whole setup to a coding agent, and the docs as a program reads them.
+// The prompt's card shows its first six lines, fading out, and opens in place to a box that scrolls; Copy copies all of
+// it either way. An owner's or admin's copy carries a fresh setup token, and the card's line then says whether the agent
+// used it; everyone else's prompt connects with a device code. The collapsed box and the line (every state in one
+// cell) keep their heights, so the workspace's prompt arriving after the page moves nothing.
 function DocsAgentPrompt() {
   const { prompt, setup, copy } = useAgentPrompt()
-  // Signed out there is no workspace: the prompt has this API's address and a device sign-in, nothing of an account.
-  const signedIn = Boolean(useSession()?.identity)
-  return <section id="agent-prompt" className="docs-section docs-agent-prompt" aria-labelledby="docs-agent-prompt" aria-busy={prompt === null || undefined}>
-    <h2 id="docs-agent-prompt">Set up with your agent</h2>
-    <p className="muted">{signedIn ? 'Paste this prompt into your coding agent. It has this workspace’s real values; the API key stays in your environment.' : 'Paste this prompt into your coding agent. It has this API’s address, and the key your agent gets stays in your environment.'}</p>
-    <AgentPromptPanel value={setup && copy ? copy : prompt ?? ''} preview={prompt ?? ''} pending={prompt === null} setup={setup} line="It connects with a device code: an owner or admin approves it." />
+  const [open, setOpen] = useState(false)
+  const [full, setFull] = useState<number | null>(null)
+  const box = useRef<HTMLPreElement>(null)
+  // Open, the box is as tall as the prompt, up to what the window leaves it (docs.css); closed, it is back at its top.
+  useLayoutEffect(() => {
+    if (!open) { box.current?.scrollTo(0, 0); return }
+    const measure = () => setFull(box.current?.scrollHeight ?? null)
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [open, prompt])
+  const pending = prompt === null
+  return <section id="agent-prompt" className="docs-agent" aria-labelledby="docs-agent-prompt" aria-busy={pending || undefined} data-open={open || undefined} style={open && full ? { '--docs-prompt-full': `${full}px` } as CSSProperties : undefined}>
+    <div className="docs-agent__head">
+      <h2 id="docs-agent-prompt">Set up with your agent</h2>
+      <AgentSetupStatus setup={setup} idle={setup ? 'Paste into your coding agent. Each copy adds a one-time setup token.' : 'Paste into your coding agent. An owner or admin approves its key.'} />
+    </div>
+    <div className="docs-agent__window"><pre id="agent-prompt-text" className="docs-agent__prompt" ref={box} tabIndex={open ? 0 : undefined} aria-label="Agent prompt"><code><MaskedText text={prompt ?? ''} /></code></pre></div>
+    <div className="docs-agent__row" data-pending={pending || undefined} inert={pending}>
+      <Button variant="ghost" size="sm" className="docs-agent__more" aria-expanded={open} aria-controls="agent-prompt-text" onClick={() => setOpen(!open)}>
+        {open ? 'Collapse' : 'Show the whole prompt'}<Icon icon={ChevronDown} size="sm" className="docs-chevron" />
+      </Button>
+      <CopyAction value={setup && copy ? copy : prompt ?? ''} label="Copy agent prompt" text="Copy agent prompt" variant="primary" />
+    </div>
   </section>
+}
+
+// The docs as a program reads them: the Markdown reference, the API definition and the SDK's package.
+const machineReadable = [
+  { icon: FileText, file: 'docs.md', name: 'Markdown', href: '/docs.md' },
+  { icon: Braces, file: 'openapi.json', name: 'OpenAPI', href: '/openapi.json' },
+  { icon: Package, file: sdkPackage, name: 'TypeScript SDK', href: `https://www.npmjs.com/package/${sdkPackage}` },
+]
+function DocsRail() {
+  return <aside className="docs-rail" aria-label="Agent setup and machine-readable docs">
+    <DocsAgentPrompt />
+    <nav className="docs-machine" aria-label="Machine-readable">
+      <h2 className="docs-machine__label">Machine-readable</h2>
+      {machineReadable.map(item => <a key={item.href} href={item.href}><Icon icon={item.icon} /><code>{item.file}</code><span>{item.name}</span><Icon icon={ArrowUpRight} size="sm" /></a>)}
+    </nav>
+  </aside>
 }
 
 function DocsOverview({ document, all }: {document: Document; all: Operation[]}) {
@@ -190,21 +228,23 @@ function DocsOverview({ document, all }: {document: Document; all: Operation[]})
   const install = `npm install ${sdkPackage}`
   return <article className="docs-operation docs-overview">
     <header className="docs-operation-header"><h1>{productName} API</h1><p>{document.info.description}</p></header>
-    <DocsAgentPrompt />
-    {document.info['x-quickstart']?.length ? <Quickstart steps={document.info['x-quickstart']} /> : null}
-    <section id="guides" className="docs-section" aria-labelledby="docs-guides"><h2 id="docs-guides">Guides</h2><div className="docs-resource-list">
-      {guides.map(guide => <Link key={guide.id} to={`/docs/${guide.id}`}><strong>{guide.title}</strong><span>{guide.summary}</span></Link>)}
-    </div></section>
-    <section id="sdk" className="docs-section"><h2>TypeScript SDK</h2><p className="muted">Generated client and types, <a href={`https://www.npmjs.com/package/${sdkPackage}`}>published on npm</a>. Call it from a trusted server with an API key.</p><div className="docs-install"><code>{install}</code><CopyAction value={install} label="Copy install command" variant="ghost" size="sm" compact className="developer-copy-icon" /></div></section>
-    <section id="formats" className="docs-section"><h2>Documentation formats</h2><div className="docs-resource-list">
-      <a href="/docs.md"><strong>Markdown reference</strong><span>API index for agents and text tools, with a complete reference per tag.</span></a>
-      <a href="/llms.txt"><strong>Agent index</strong><span>Canonical links to every focused operation page.</span></a>
-      <a href="/openapi.json"><strong>OpenAPI 3.1</strong><span>Machine-readable schemas and generated code examples.</span></a>
-    </div></section>
-    <section id="sending-limits" className="docs-section" aria-labelledby="sending-limits-title"><h2 id="sending-limits-title">How sending limits work</h2><SendingLimitsGuide /></section>
-    <section id="operations" className="docs-section"><h2 className="docs-section-heading">API operations<span>{all.length}</span></h2>
-      <div className="docs-overview-groups">{groups.map(group => <section key={group}><h3>{tagTitle(group)}<span>{all.filter(operation => operation.tag === group).length}</span></h3><div>{all.filter(operation => operation.tag === group).map(operation => <Link key={operation.id} to={operationPath(operation.id)}><span data-method={operation.method}>{operation.method}</span><span>{operation.summary}</span><code>{operation.path}</code></Link>)}</div></section>)}</div>
-    </section>
+    <DocsRail />
+    <div className="docs-overview-body">
+      {document.info['x-quickstart']?.length ? <Quickstart steps={document.info['x-quickstart']} /> : null}
+      <section id="guides" className="docs-section" aria-labelledby="docs-guides"><h2 id="docs-guides">Guides</h2><div className="docs-resource-list">
+        {guides.map(guide => <Link key={guide.id} to={`/docs/${guide.id}`}><strong>{guide.title}</strong><span>{guide.summary}</span></Link>)}
+      </div></section>
+      <section id="sdk" className="docs-section"><h2>TypeScript SDK</h2><p className="muted">Generated client and types, <a href={`https://www.npmjs.com/package/${sdkPackage}`}>published on npm</a>. Call it from a trusted server with an API key.</p><div className="docs-install"><code>{install}</code><CopyAction value={install} label="Copy install command" variant="ghost" size="sm" compact className="developer-copy-icon" /></div></section>
+      <section id="formats" className="docs-section"><h2>Documentation formats</h2><div className="docs-resource-list">
+        <a href="/docs.md"><strong>Markdown reference</strong><span>API index for agents and text tools, with a complete reference per tag.</span></a>
+        <a href="/llms.txt"><strong>Agent index</strong><span>Canonical links to every focused operation page.</span></a>
+        <a href="/openapi.json"><strong>OpenAPI 3.1</strong><span>Machine-readable schemas and generated code examples.</span></a>
+      </div></section>
+      <section id="sending-limits" className="docs-section" aria-labelledby="sending-limits-title"><h2 id="sending-limits-title">How sending limits work</h2><SendingLimitsGuide /></section>
+      <section id="operations" className="docs-section"><h2 className="docs-section-heading">API operations<span>{all.length}</span></h2>
+        <div className="docs-overview-groups">{groups.map(group => <section key={group}><h3>{tagTitle(group)}<span>{all.filter(operation => operation.tag === group).length}</span></h3><div>{all.filter(operation => operation.tag === group).map(operation => <Link key={operation.id} to={operationPath(operation.id)}><span data-method={operation.method}>{operation.method}</span><span>{operation.summary}</span><code>{operation.path}</code></Link>)}</div></section>)}</div>
+      </section>
+    </div>
   </article>
 }
 

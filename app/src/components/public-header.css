@@ -1,0 +1,55 @@
+/* The public pages' bar (PublicHeader.tsx): the wordmark on the page's left edge, the site's sections as borderless
+   pills, then the repository, the theme switch and one action. As tall as the console's command bar (--topbar-height),
+   so /docs keeps its top line signed in or out. No rule draws it: on a surface page it is the surface itself and stays
+   at the window's top. Its controls are the console's: 28 px, and 36 px with a 44 px hit area on touch (ui.css). */
+.public-header { --public-control: var(--control-height); position: sticky; z-index: 5; top: 0; display: flex; align-items: center; gap: var(--space-24); height: var(--topbar-height); padding-inline: var(--space-24); background: var(--color-surface); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-md); }
+@media (pointer: coarse), (max-width: 899px) { .public-header { --public-control: var(--control-height-sm); } }
+.public-header__brand { flex: none; }
+
+/* The sections: the current one is a solid pill, never an underline. Each keeps the width of its medium weight (::before),
+   so the pills stand in the same place on every page. */
+.public-header__nav { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
+.public-header__nav a { position: relative; display: grid; place-items: center; height: var(--public-control); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); text-decoration: none; white-space: nowrap; transition: color var(--motion-duration) var(--ease-standard), background-color var(--motion-duration) var(--ease-standard); }
+.public-header__nav a::before { content: attr(data-label); grid-area: 1 / 1; font-weight: var(--font-weight-medium); visibility: hidden; }
+.public-header__nav a > span { grid-area: 1 / 1; }
+@media (hover: hover) and (pointer: fine) { .public-header__nav a:hover { background: var(--color-hover); color: var(--color-text); } }
+.public-header__nav a:focus-visible { background: var(--color-hover); color: var(--color-text); }
+.public-header__nav a[aria-current] { background: var(--color-active-bg); color: var(--color-text); font-weight: var(--font-weight-medium); }
+
+/* The icons: a page's own control, the repository and the theme switch, each a square of the control's height. */
+.public-header__tools { display: flex; align-items: center; gap: var(--space-4); margin-inline-start: auto; }
+.public-header__icon, .public-header .ui-button.ui-icon-button { position: relative; display: inline-grid; flex: none; place-items: center; width: var(--public-control); height: var(--public-control); padding: 0; border-radius: var(--radius-sm); color: var(--color-muted); transition: color var(--motion-duration) var(--ease-standard), background-color var(--motion-duration) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) { .public-header__icon:hover { background: var(--color-hover); color: var(--color-text); } }
+.public-header__icon:focus-visible { background: var(--color-hover); color: var(--color-text); }
+
+/* The action sits 12 px off the icons. Its label, spinner and wait are laid out in one cell: only the one shown is seen. */
+.public-header__action.ui-button { height: var(--public-control); margin-inline-start: calc(-1 * var(--space-12)); }
+.public-header__label { display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+.public-header__label > span { grid-area: 1 / 1; display: inline-flex; visibility: hidden; }
+.public-header__label > [data-shown] { visibility: visible; }
+
+/* Touch: a pill, an icon and the action keep a 44 px hit area round their 36 px. */
+@media (pointer: coarse), (max-width: 899px) {
+  .public-header__nav a::after, .public-header__icon::after, .public-header__action.ui-button::after { content: ''; position: absolute; inset: calc(-1 * var(--space-4)) 0; }
+  .public-header__action.ui-button { position: relative; }
+}
+
+/* On the room (a page that is dark in either theme) the bar has no fill and goes with the page: the wordmark is the
+   brand's paper, hover and the current section take the room's raised step, and the action is a quiet control whose
+   ink lifts on hover, so the page's own way in stays its primary one. */
+.public-header[data-tone='room'] { --color-logo: var(--paper); --color-text: var(--room-ink); --color-muted: var(--room-soft); --color-hover: var(--room-raised); --color-active-bg: var(--room-raised); --color-pressed: var(--room-raised); --color-control: var(--room-raised); --color-control-hover: var(--room-raised); --color-control-focus: var(--room-raised); --color-control-pressed: var(--room-raised); position: relative; background: none; }
+.public-header[data-tone='room'] .public-header__action { color: var(--room-soft); }
+@media (hover: hover) and (pointer: fine) { .public-header[data-tone='room'] .public-header__action:not(:disabled, [aria-disabled='true']):hover { color: var(--room-ink); } }
+.public-header[data-tone='room'] .public-header__action:focus-visible { color: var(--room-ink); text-decoration: underline; text-underline-offset: 3px; }
+
+/* A phone: two rows of 44 px, the wordmark and the action over the sections and the icons, going with the page. The
+   wordmark's caps drop to 11 px (118 px across), as in the console's own phone bar, and a section's label starts on the
+   wordmark's left edge. */
+@media (max-width: 640px) {
+  .public-header { position: static; display: grid; grid-template: 'brand action' var(--topbar-height) 'nav tools' var(--topbar-height) / minmax(0, 1fr) auto; gap: 0 var(--space-12); height: auto; padding-inline: var(--space-16); }
+  .public-header__brand { grid-area: brand; justify-self: start; height: var(--topbar-height); }
+  .public-header .nightmail-wordmark { --logo-cap: 11px; }
+  .public-header__action.ui-button { grid-area: action; margin-inline-start: 0; }
+  .public-header__nav { grid-area: nav; margin-inline-start: calc(-1 * var(--space-8)); }
+  .public-header__tools { grid-area: tools; justify-self: end; margin-inline: 0 calc(-1 * var(--space-8)); }
+}

@@ -1,16 +1,14 @@
-/* Standalone docs (signed out): a sticky header above the docs frame. The header and the contents column sit on the
-   page's own surface, set apart by spacing and alignment, with no rule or shaded panel around them. */
-.docs-page { --docs-top: 58px; min-height: 100vh; background: var(--color-surface); color: var(--color-text); }
-.docs-header { position: sticky; z-index: 5; top: 0; display: flex; height: var(--docs-top); align-items: center; justify-content: space-between; padding-inline: var(--space-24); background: var(--color-surface); }
-.docs-brand { display: flex; align-items: baseline; gap: var(--space-8); color: inherit; text-decoration: none; }
-.docs-brand strong { font-family: 'OpenTUI Mono', monospace; font-size: var(--text-md); }
-.docs-brand span, .docs-header nav { color: var(--color-muted); }
-.docs-header nav { display: flex; gap: var(--space-20); font-size: var(--text-sm); }
-.docs-header nav a { color: inherit; }
+/* Standalone docs (signed out): the public pages' bar (components/PublicHeader.tsx) above the docs frame. The bar and the
+   contents column sit on the page's own surface, set apart by spacing and alignment, with no rule or shaded panel
+   around them. --docs-top is the bar's height while it stays at the window's top (on a phone it goes with the page). */
+.docs-page { --docs-top: var(--topbar-height); min-height: 100vh; background: var(--color-surface); color: var(--color-text); }
+@media (max-width: 640px) { .docs-page { --docs-top: 0px; } }
 
 /* The docs frame is a SubNav (components/ui/patterns.tsx): the contents beside the page, or a page picker above it where
-   two columns don't fit. Its container also answers the tables' queries (docs.css). */
+   two columns don't fit. Its container also answers the tables' queries (docs.css), and the page's own column answers
+   the overview's (docs-main: its rail stands beside the article where both fit, docs.css). */
 .ui-subnav-frame.docs-frame { container-name: subnav docs; }
+.docs-frame .ui-subnav-main { container: docs-main / inline-size; }
 .docs-nav-loading { padding: var(--space-4) var(--sidebar-inset) 0; }
 .docs-frame .ui-subnav-main [id] { scroll-margin-top: var(--space-16); }
 /* In the dashboard the page fills the panel beside the contents. */
@@ -22,26 +20,23 @@
    so a ch-wide column changed width when the web font arrived (CLS 0.0023 on a cold load). 45em is 72 Inter ch. */
 .docs-operation-header { display: flex; flex-direction: column; gap: var(--space-8); padding-bottom: var(--space-24); }
 /* Sections part by their own padding, no rule between them. */
-.docs-operation-header h1 { margin: 0; font-size: var(--text-display); line-height: 1.2; }
+.docs-operation-header h1 { margin: 0; font-size: var(--text-display); font-weight: var(--font-weight-semibold); line-height: 1.2; letter-spacing: var(--tracking-title); }
 .docs-operation-header > p { max-width: 45em; margin: 0; color: var(--color-muted); line-height: 1.55; }
 .docs-section { display: flex; flex-direction: column; gap: var(--space-12); padding-block: var(--space-24); }
 .docs-operation > .docs-section:last-child { padding-bottom: 0; }
-.docs-section > h2 { margin: 0; font-size: var(--text-lg); }
+.docs-section > h2 { margin: 0; font-size: var(--text-lg); font-weight: var(--font-weight-semibold); line-height: var(--leading-lg); letter-spacing: var(--tracking-heading); }
 @media (max-width: 760px) { .docs-operation-header h1 { font-size: var(--text-xl); } }
 
-/* Standalone: the header says Docs, so the column has no title of its own, and the column and page keep their padding. */
-.docs-page .ui-subnav-layout { --subnav-width: 292px; column-gap: 0; }
+/* Standalone: the bar says Docs, so the column has no title of its own. The contents are 264 px across: their labels
+   stand on the wordmark's left edge (24 px), and the page starts 48 px past them, on one left edge for every page. */
+.docs-page .ui-subnav-layout { --subnav-width: 264px; column-gap: 0; }
 .docs-page .ui-subnav__title { display: none; }
-.docs-page .ui-subnav { top: var(--docs-top); height: calc(100dvh - var(--docs-top)); max-height: none; padding: var(--space-20) var(--space-16) 0 var(--space-24); }
-.docs-page .ui-subnav-main { padding: var(--space-40) clamp(var(--space-28), 7vw, calc(4 * var(--space-24))) calc(2 * var(--space-40)); }
+.docs-page .ui-subnav { top: var(--docs-top); height: calc(100dvh - var(--docs-top)); max-height: none; padding: var(--space-16) var(--space-16) 0 var(--space-24); }
+.docs-page .ui-subnav-main { padding: var(--space-40) var(--space-24) calc(2 * var(--space-40)) calc(2 * var(--space-24)); }
+.docs-page .docs-operation { margin-inline: 0; }
 .docs-page .ui-subnav-main [id] { scroll-margin-top: calc(var(--docs-top) + var(--space-16)); }
 @container subnav (width < 880px) {
   .docs-page .ui-subnav-layout { row-gap: 0; }
   .docs-page .ui-subnav__picker { padding: var(--space-16) var(--space-16) 0; }
   .docs-page .ui-subnav-main { padding: var(--space-28) var(--space-16) var(--space-40); }
 }
-@media (max-width: 760px) {
-  .docs-header { padding-inline: var(--space-16); }
-  .docs-header nav a:not(:last-child) { display: none; }
-}
-@media (pointer: coarse) { .docs-header nav a { display: inline-flex; align-items: center; min-height: 44px; } }

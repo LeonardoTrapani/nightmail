@@ -1,15 +1,16 @@
 import { skipToken, useQuery } from '@tanstack/react-query'
-import { Link, Outlet, useMatch } from 'react-router'
+import { Outlet, useMatch } from 'react-router'
+import { PublicHeader } from '../../components/PublicHeader'
 import { Skeleton, SkeletonText, SubNav } from '../../components/ui'
 import { useOnboardingStage } from '../../data/context'
 import { sessionLikely } from '../../data/live'
 import { ChunkFallback } from '../../lib/preloadable'
 import './frame.css'
-import { productName, sdkPackage } from '../../../../api/src/brand'
 
 // The docs live at /docs, /docs/<guide> and /docs/api/<operationId>. They are public: signed in to a ready workspace
 // they open inside the dashboard like any other page, and everyone else (signed out, still onboarding, search engines,
-// agents) gets the same pages in a standalone layout. One component renders both (index.tsx); only the frame differs.
+// agents) gets the same pages in a standalone layout, under the public pages' bar. One component renders both (index.tsx);
+// only the frame differs.
 export type DocsAudience = 'shell' | 'standalone' | 'checking'
 export function useDocsAudience(): DocsAudience | null {
   const onDocs = useMatch('/docs/*') !== null
@@ -23,7 +24,7 @@ export function useDocsAudience(): DocsAudience | null {
 
 export function DocsStandalone() {
   return <div className="docs-page">
-    <header className="docs-header"><Link className="docs-brand" to="/"><strong>{productName}</strong><span>Docs</span></Link><nav aria-label="Documentation links"><Link to="/docs/mcp">Connect an agent</Link><a href="/docs.md">Markdown</a><a href="/openapi.json">OpenAPI</a><a href={`https://www.npmjs.com/package/${sdkPackage}`}>TypeScript SDK</a><Link to="/overview">Dashboard</Link></nav></header>
+    <PublicHeader section="docs" />
     <ChunkFallback.Provider value={<DocsSkeleton />}><Outlet /></ChunkFallback.Provider>
   </div>
 }

@@ -1,20 +1,24 @@
 .docs-nav-empty { margin: 0; padding-inline: var(--sidebar-inset); font-size: var(--text-sm); }
-/* An operation's row in the contents: its method in a fixed column, then its name. */
-.ui-subnav [data-method] { flex: none; width: 40px; }
-.ui-subnav [data-method], .docs-endpoint [data-method] { font-family: var(--font-mono); font-size: var(--text-label); font-weight: 600; }
-[data-method='get'] { color: var(--color-info); } [data-method='post'] { color: var(--color-success); } [data-method='patch'], [data-method='put'] { color: var(--color-warning); } [data-method='delete'] { color: var(--color-danger); }
+/* An operation's method, in the contents, at the head of its page and in the overview's list: an uppercase mono chip in a
+   fixed 44 px column, so the names beside it stand on one edge. Its ink says the method: the brand's for GET, success
+   for POST, warning for PATCH and PUT, danger for DELETE. On the open page's row, which is filled, the chip is the
+   page's surface. */
+.docs-frame [data-method] { display: inline-grid; flex: none; place-items: center; width: 44px; height: var(--leading-md); border-radius: var(--radius-xs); background: var(--color-layer-1); font-family: var(--font-mono); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 1; letter-spacing: 0; text-transform: uppercase; }
+.ui-subnav [data-method] { align-self: flex-start; }
+.ui-subnav a[aria-current='page'] [data-method] { background: var(--color-surface); }
+[data-method='get'] { color: var(--color-brand-ink); } [data-method='post'] { color: var(--color-success); } [data-method='patch'], [data-method='put'] { color: var(--color-warning); } [data-method='delete'] { color: var(--color-danger); }
 .docs-endpoint { display: flex; align-items: center; gap: var(--space-12); min-width: 0; min-height: 28px; }
 .docs-endpoint > span { flex-shrink: 0; }
 .docs-endpoint > code { min-width: 0; overflow-wrap: anywhere; }
 .docs-section > p { max-width: 45em; margin: 0; font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
 .docs-section > .docs-section-heading { display: flex; gap: var(--space-8); align-items: baseline; }
-.docs-section-heading > span, .docs-overview-groups section > h3 span { color: var(--color-muted); font-family: 'OpenTUI Mono', monospace; font-size: var(--text-xs); font-weight: 400; }
+.docs-section-heading > span, .docs-overview-groups section > h3 span { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 400; }
 .docs-example-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-width: 0; }
 .docs-example-bar > :first-child { min-width: 0; }
 .docs-example-panels { display: grid; min-width: 0; }
 .docs-example-panels > .docs-code { grid-area: 1 / 1; align-self: start; }
 .docs-example-panels > .docs-code:not([data-active]) { visibility: hidden; }
-.docs-code { max-height: 520px; overflow: auto; margin: 0; padding: var(--space-12) var(--space-16); border-radius: var(--radius-sm); background: var(--color-layer-1); font-family: 'OpenTUI Mono', monospace; font-size: var(--text-xs); line-height: var(--leading-sm); tab-size: 2; }
+.docs-code { max-height: 520px; overflow: auto; margin: 0; padding: var(--space-12) var(--space-16); border-radius: var(--radius-sm); background: var(--color-layer-1); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-sm); tab-size: 2; }
 .docs-schema { display: flex; flex-direction: column; gap: var(--space-8); }
 .docs-schema-name { align-self: flex-start; color: var(--color-muted); }
 .docs-schema > p, .docs-schema-inline p { max-width: 47.5em; margin: 0; line-height: 1.5; }
@@ -23,7 +27,7 @@
 .docs-field > div { display: flex; align-items: baseline; gap: var(--space-8); }
 .docs-field p { max-width: 46.5em; margin: var(--space-4) 0 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.45; }
 .docs-required { color: var(--color-danger); font-size: var(--text-xs); }
-.docs-type { margin-left: auto; color: var(--color-muted); font-family: 'OpenTUI Mono', monospace; font-size: var(--text-xs); }
+.docs-type { margin-left: auto; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
 /* Responses: one row per status on the page's surface, 2px apart; a summary fills only on hover, and a schema opens
    under its row. */
 .docs-responses { --docs-status-width: 36px; display: flex; flex-direction: column; gap: var(--space-2); }
@@ -31,18 +35,20 @@
 :is(.docs-responses, .docs-variants) summary { display: flex; cursor: pointer; gap: var(--space-12); align-items: baseline; list-style: none; transition: background-color var(--motion-duration) var(--ease-standard); }
 :is(.docs-responses, .docs-variants) summary:is(:hover, :focus-visible) { background: var(--color-hover); }
 :is(.docs-responses, .docs-variants) summary::-webkit-details-marker { display: none; }
-:is(.docs-responses, .docs-variants) summary::after { content: ''; align-self: center; flex-shrink: 0; width: 10px; height: 10px; margin-left: auto; background: var(--color-muted); mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5l3 3 3-3' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat; transition: transform 150ms; }
-:is(.docs-responses, .docs-variants) details[open] > summary::after { transform: rotate(180deg); }
+/* A row that opens ends in Lucide's chevron, which turns over once it has. */
+.docs-chevron { flex: none; color: var(--color-muted); transition: transform 200ms var(--ease-out-strong); }
+:is(.docs-responses, .docs-variants) summary > .docs-chevron { align-self: center; margin-left: auto; }
+:is(.docs-responses, .docs-variants) details[open] > summary > .docs-chevron { transform: rotate(180deg); }
 .docs-responses summary code { min-width: var(--docs-status-width); }
 .docs-response { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-12); align-items: baseline; }
 .docs-response > code { min-width: var(--docs-status-width); }
 .docs-response > span { flex: 1 1 14em; min-width: 0; }
-@media (prefers-reduced-motion: reduce) { :is(.docs-responses, .docs-variants) summary::after { transition: none; } }
-/* A body's variants: one row each, its title and the fields it takes on one line (cut short where the line ends), its
-   field list under it once opened. */
+@media (prefers-reduced-motion: reduce) { .docs-chevron { transition: none; } }
+/* A body's variants: one row each, its title and the fields it takes (all of them: a long list wraps), its field list
+   under it once opened. */
 .docs-variants { display: flex; flex-direction: column; gap: var(--space-2); }
 .docs-variants summary > code { flex-shrink: 0; }
-.docs-variants summary > span { min-width: 0; overflow: hidden; color: var(--color-muted); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.docs-variants summary > span { min-width: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); overflow-wrap: anywhere; text-wrap: pretty; }
 .docs-variants details > p { max-width: 46.5em; margin: var(--space-4) var(--space-12) 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.45; }
 .docs-variants details > .docs-field-list { margin: 0 0 var(--space-12) var(--space-12); }
 .docs-schema-empty > span { color: var(--color-muted); }
@@ -59,27 +65,72 @@
 .docs-overview-groups section > h3 { display: flex; gap: var(--space-8); align-items: baseline; margin: 0; font-size: var(--text-md); }
 .docs-overview-groups section a { display: grid; grid-template-columns: 44px minmax(0, .7fr) minmax(0, 1fr); gap: var(--space-12); align-items: baseline; padding: var(--space-12) var(--space-8); border-radius: var(--radius-sm); color: inherit; text-decoration: none; transition: background-color var(--motion-duration) var(--ease-standard); }
 .docs-overview-groups section a:is(:hover, :focus-visible) { background: var(--color-hover); }
-.docs-overview-groups section a > span:first-child { font-family: var(--font-mono); font-size: var(--text-label); font-weight: 600; }
 .docs-overview-groups section a code { min-width: 0; color: var(--color-muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .docs-endpoint { gap: var(--space-8); }
   .docs-responses details > .docs-schema, .docs-responses details > .docs-schema-inline { margin-left: var(--space-12); }
   .docs-resource-list a { grid-template-columns: minmax(0, 1fr); }
-  .docs-overview-groups section a { grid-template-columns: 40px minmax(0, 1fr); row-gap: var(--space-4); }
+  .docs-overview-groups section a { grid-template-columns: 44px minmax(0, 1fr); row-gap: var(--space-4); }
   .docs-overview-groups section a code { grid-column: 2; }
 }
-/* The agent prompt, first on the page: its box has a fixed height (twelve lines), so the workspace's prompt arriving after
-   the page never moves what follows; the prompt scrolls inside it. */
-.docs-agent-prompt { padding-top: 0; }
-.docs-agent-prompt .agent-prompt__box { max-width: 60em; height: calc(12 * var(--leading-sm) + 2 * var(--space-12)); }
-@media (max-width: 560px) { .docs-agent-prompt .agent-prompt__box { height: calc(14 * var(--leading-xs) + 2 * var(--space-12)); } }
+/* The overview in three zones: the contents (the frame's), the article at a reading measure, and a rail that stays in view
+   beside it, with the agent prompt and the machine-readable docs. The rail takes 280 to 380 px of what the measure (45em)
+   leaves; where that is under 280 px (the page's column narrower than 904 px: a window under 1240 px signed out) it
+   stands under the page's title at the measure instead, so nothing ever runs off the side. */
+.docs-overview { display: grid; grid-template-columns: minmax(0, 1fr); }
+.docs-overview-body { min-width: 0; }
+.docs-overview-body > .docs-section:first-child { padding-top: var(--space-8); }
+.docs-overview-body > .docs-section:last-child { padding-bottom: 0; }
+.docs-rail { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; max-width: 45em; padding-bottom: var(--space-24); }
+.docs-frame { --docs-rail-top: var(--space-16); --docs-rail-lift: 0px; }
+/* Standalone, the card's first line stands level with the page's title (its padding is above it), 24 px under the bar. */
+.docs-page .docs-frame { --docs-rail-top: calc(var(--docs-top) + var(--space-24)); --docs-rail-lift: var(--space-16); }
+@container docs-main (width >= 904px) {
+  .docs-overview { grid-template: 'head rail' auto 'body rail' 1fr / minmax(0, 1fr) clamp(280px, calc(100% - 45em - var(--space-40)), 380px); column-gap: var(--space-40); }
+  .docs-operation.docs-overview { width: min(100%, 1360px); }
+  .docs-overview > .docs-operation-header { grid-area: head; }
+  .docs-overview-body { grid-area: body; }
+  .docs-rail { grid-area: rail; position: sticky; top: var(--docs-rail-top); align-self: start; margin-top: calc(-1 * var(--docs-rail-lift)); padding-bottom: 0; }
+}
+
+/* Set up with your agent: one solid card, a step off the page, whose controls take the raised set. The prompt shows six
+   whole lines, fading out, and its box is that tall before the prompt arrives; opened, it grows in place to the
+   prompt's height, or to what the window leaves (then it scrolls, its edges fading: components/ui/scroll-fade.tsx). */
+@property --docs-prompt-fade { syntax: '<percentage>'; inherits: false; initial-value: 0%; }
+.docs-agent { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; padding: var(--space-16); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.docs-agent__head { display: flex; flex-direction: column; gap: var(--space-4); }
+.docs-agent__head > h2 { margin: 0; font-size: var(--text-section); font-weight: var(--font-weight-semibold); line-height: var(--leading-section); letter-spacing: var(--tracking-section); }
+.docs-agent__window { --docs-prompt-fade: 60%; height: calc(6 * var(--leading-xs)); overflow: hidden; mask-image: linear-gradient(to bottom, #000 calc(100% - var(--docs-prompt-fade)), transparent); transition: height 240ms var(--ease-out-strong), --docs-prompt-fade 240ms var(--ease-out-strong); }
+.docs-agent[data-open] .docs-agent__window { --docs-prompt-fade: 0%; height: min(var(--docs-prompt-full, 100dvh), max(calc(12 * var(--leading-xs)), calc(100dvh - 24 * var(--leading-xs)))); }
+.docs-agent__prompt { height: 100%; margin: 0; overflow: hidden; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); white-space: pre-wrap; overflow-wrap: anywhere; transition: color var(--motion-duration) var(--ease-standard); }
+.docs-agent[data-open] .docs-agent__prompt { overflow-y: auto; overscroll-behavior: contain; color: var(--color-text); }
+.docs-agent__prompt:focus-visible { color: var(--color-text); }
+.docs-agent__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-8) var(--space-12); }
+.docs-agent__row[data-pending] { visibility: hidden; }
+.ui-button.docs-agent__more { gap: var(--space-4); margin-inline-start: calc(-1 * var(--button-pad-x)); }
+.docs-agent[data-open] .docs-agent__more .docs-chevron { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .docs-agent__window { transition: none; } }
+/* A phone: Copy fills the card's width under the prompt's own button. */
+@media (max-width: 640px) { .docs-agent__row > .copy-action { flex: 1 0 100%; } }
+
+/* Machine-readable: the docs as a program reads them, one row each on the page's surface, filled only on hover. Their
+   icons stand on the card's inner edge. */
+.docs-machine { display: flex; flex-direction: column; gap: var(--space-2); padding-inline: var(--space-8); }
+.docs-machine__label { display: flex; align-items: center; height: 20px; margin: 0 0 var(--space-4); padding-inline: var(--space-8); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-weight: var(--font-weight-regular); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+.docs-machine a { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background-color var(--motion-duration) var(--ease-standard); }
+.docs-machine a > code { color: var(--color-text); font-size: var(--text-xs); }
+.docs-machine a > span { flex: 1; min-width: 0; }
+.docs-machine a > svg { flex: none; }
+.docs-machine a > svg:last-child { color: var(--color-faint); }
+@media (hover: hover) and (pointer: fine) { .docs-machine a:hover { background: var(--color-hover); color: var(--color-text); } }
+.docs-machine a:focus-visible { background: var(--color-hover); color: var(--color-text); }
 
 .docs-quickstart ol { margin: 0; padding-inline-start: var(--space-24); display: flex; flex-direction: column; gap: var(--space-12); max-width: 45em; }
 .docs-quickstart li { text-wrap: pretty; }
 .docs-quickstart-code { display: flex; align-items: flex-start; gap: var(--space-8); margin-top: var(--space-8); min-width: 0; }
 .docs-quickstart-code .docs-code { flex: 1; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Guides: plain tables, numbered steps and a link to the next guide. */
-.docs-eyebrow { color: var(--color-muted); font-family: 'OpenTUI Mono', monospace; font-size: var(--text-xs); }
+.docs-eyebrow { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
 .docs-table-scroll { min-width: 0; overflow-x: auto; }
 /* Tables draw no rules and no stripes: the head is a subtle solid bar (rounded ends, as in the dashboard's tables), and a
    row fills only on hover. */

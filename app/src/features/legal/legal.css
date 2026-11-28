@@ -1,23 +1,23 @@
-/* Legal pages: OpenTUI Mono headings over Inter body text at reading size, a contents column beside the text on wide
-   screens, a collapsible contents list on phones, and plain black-on-white print. Measures are in em, not ch: a ch is
+/* Legal pages: the public pages' bar (components/PublicHeader.tsx), OpenTUI Mono headings over Inter body text at reading
+   size, a rail beside the text on wide screens (the documents, then the open one's contents), the documents as a row of
+   pills over a collapsible contents list on phones, and plain black-on-white print. Measures are in em, not ch: a ch is
    the current font's 0, which differs between the local fallback and Inter (see docs.css). 40em is about 64 Inter ch. */
 /* Proportional figures: the body's tabular ones also widen Inter's hyphen, which reads as a gap in prose ("top - up"). */
-.legal-page { --legal-header: 58px; display: flex; flex-direction: column; min-height: 100dvh; background: var(--color-surface); color: var(--color-text); font-variant-numeric: normal; }
-/* On screen nothing is ruled and nothing is a panel: the header, contents and footer sit on the page's surface, set apart
+/* --legal-header is the bar's height while it stays at the window's top (on a phone it goes with the page). */
+.legal-page { --legal-header: var(--topbar-height); display: flex; flex-direction: column; min-height: 100dvh; background: var(--color-surface); color: var(--color-text); font-variant-numeric: normal; }
+/* On screen nothing is ruled and nothing is a panel: the bar, rail and footer sit on the page's surface, set apart
    by spacing. Blockquotes are solid callouts, tables take a subtle solid head and a hover fill. Print draws its rules. */
-.legal-header { position: sticky; z-index: 5; top: 0; display: flex; align-items: center; gap: var(--space-24); height: var(--legal-header); padding-inline: var(--space-24); background: var(--color-surface); }
-.legal-header .wordmark, .legal-header .theme-toggle { position: relative; inset: auto; }
-.legal-header .theme-toggle { margin-inline-start: auto; }
-.legal-switcher { display: flex; gap: var(--space-4); min-width: 0; font-size: var(--text-sm); }
-.legal-switcher a { display: flex; align-items: center; height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); text-decoration: none; white-space: nowrap; transition: color var(--motion-duration), background-color var(--motion-duration); }
-.legal-switcher a:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-hover); }
-.legal-switcher a[aria-current='page'] { background: var(--color-active-bg); color: var(--color-text); }
-
 .legal-layout { display: grid; flex: 1; grid-template-columns: 248px minmax(0, 1fr); gap: var(--space-40); width: min(100%, 1120px); margin-inline: auto; padding-inline: var(--space-24); }
 .legal-main { flex: 1; min-width: 0; padding-block: var(--space-40) 72px; }
-.legal-index { width: min(100%, 52em); margin-inline: auto; padding-inline: var(--space-24); }
-.legal-toc { --fade-pad-x: var(--focus-reach); position: sticky; top: var(--legal-header); align-self: start; max-height: calc(100dvh - var(--legal-header)); overflow: auto; padding: var(--space-40) var(--focus-reach) var(--space-24); margin-inline: calc(-1 * var(--focus-reach)); }
-.legal-eyebrow { margin-bottom: var(--space-8); padding-inline: var(--space-8); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-xs); }
+/* The rail stays in view beside the text: the documents first (the first of them level with the page's title), then the
+   open document's sections. Each group opens with a mono eyebrow, as the console's and the docs' contents do. */
+.legal-rail { --fade-pad-x: var(--focus-reach); position: sticky; top: var(--legal-header); align-self: start; display: flex; flex-direction: column; gap: var(--space-24); max-height: calc(100dvh - var(--legal-header)); overflow: auto; padding: var(--space-20) var(--focus-reach) var(--space-24); margin-inline: calc(-1 * var(--focus-reach)); }
+.legal-eyebrow { display: flex; align-items: center; height: 20px; margin-bottom: var(--space-2); padding-inline: var(--space-8); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+/* The documents: one row each, the open one a solid pill, never an underline. */
+.legal-docs-list { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.legal-docs-list a { display: flex; align-items: center; min-height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; transition: color var(--motion-duration), background-color var(--motion-duration); }
+.legal-docs-list a:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-hover); }
+.legal-docs-list a[aria-current='page'] { background: var(--color-active-bg); color: var(--color-text); font-weight: var(--font-weight-medium); }
 .legal-toc-list { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
 .legal-toc-list a { display: block; padding: var(--space-4) var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-decoration: none; text-wrap: pretty; transition: color var(--motion-duration), background-color var(--motion-duration); }
 .legal-toc-list a:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-hover); }
@@ -69,7 +69,7 @@
 
 /* The overview: one row per document on the page's surface, filled only on hover, then the addendum (the footer has the
    contacts). */
-.legal-documents { display: flex; flex-direction: column; gap: 2px; margin: 0 0 var(--space-40); padding: 0; list-style: none; }
+.legal-documents { display: flex; flex-direction: column; gap: 2px; margin: 0 calc(-1 * var(--space-16)) var(--space-40); padding: 0; list-style: none; }
 .legal-documents a { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-16); border-radius: var(--radius-sm); color: inherit; text-decoration: none; transition: background-color var(--motion-duration); }
 .legal-documents a:is(:hover, :focus-visible) { background: var(--color-hover); }
 .legal-documents strong { font-family: var(--font-mono); font-size: 15px; font-weight: 700; line-height: 1.4; }
@@ -84,19 +84,20 @@
 .legal-footer a { color: inherit; text-decoration: none; }
 .legal-footer a:is(:hover, :focus-visible) { color: var(--color-text); }
 
-/* Tablets and phones: one column, the header scrolls away, the document list becomes a strip that scrolls sideways,
-   and the contents list folds into a disclosure above the text. */
+/* A window too narrow to centre the page in: the rail's labels stand on the wordmark's left edge (24 px). */
+@media (min-width: 901px) and (max-width: 1168px) { .legal-layout { padding-inline: var(--space-16) var(--space-24); } }
+/* Tablets and phones: one column. The rail stands above the text and goes with the page: the documents become a row of
+   pills that wraps (every one in view, none cut off at the side), and the contents list folds into a disclosure under
+   the title. */
+@media (max-width: 640px) { .legal-page { --legal-header: 0px; } }
 @media (max-width: 900px) {
-  .legal-page { --legal-header: 0px; }
-  .legal-header { position: static; flex-wrap: wrap; row-gap: 0; height: auto; padding: var(--space-8) var(--space-16) 0; }
-  .legal-header .wordmark { height: 44px; }
-  .legal-switcher { order: 3; flex-basis: 100%; margin: calc(-1 * var(--focus-reach)) calc(-1 * var(--space-16)) 0; padding: var(--focus-reach) var(--space-16) var(--space-8); overflow-x: auto; }
-  .legal-switcher a { height: 36px; }
-  .legal-header .theme-toggle { width: 44px; height: 44px; }
   .legal-layout { display: block; padding-inline: var(--space-16); }
-  .legal-index { padding-inline: var(--space-16); }
+  .legal-rail { position: static; max-height: none; overflow: visible; margin-inline: 0; padding: var(--space-16) 0 0; }
+  .legal-eyebrow { padding-inline: 0; }
   .legal-toc { display: none; }
-  .legal-main { padding-block: var(--space-28) var(--space-40); }
+  .legal-docs-list { flex-direction: row; flex-wrap: wrap; gap: var(--space-4); margin-inline: calc(-1 * var(--space-8)); }
+  .legal-docs-list a { min-height: var(--control-height-sm); white-space: nowrap; }
+  .legal-main { padding-block: var(--space-24) var(--space-40); }
   .legal-intro { margin-bottom: var(--space-20); }
   .legal-intro h1 { font-size: 26px; }
   /* The phone's contents: the summary is a control on the page's surface, and the list opens under it unfilled. */
@@ -118,9 +119,9 @@
   @page { margin: 18mm 16mm; }
   :root:has(.legal-page), :root[data-theme='dark']:has(.legal-page) { color-scheme: light; --color-surface: #fff; --color-deep: #fff; --color-text: #000; --color-muted: #333; --color-faint: #555; --color-accent: #000; --color-layer-1: #fff; --color-thead: #fff; --color-border: rgb(0 0 0 / 30%); --color-border-muted: rgb(0 0 0 / 15%); }
   .legal-page { --legal-header: 0px; display: block; }
-  .legal-header { position: static; height: auto; padding: 0 0 12pt; }
-  .legal-switcher, .legal-header .theme-toggle, .legal-toc, .legal-toc-inline, .legal-anchor, .legal-footer nav { display: none !important; }
-  .legal-layout, .legal-index { display: block; width: auto; padding: 0; }
+  .legal-page .public-header { position: static; display: block; height: auto; padding: 0 0 12pt; }
+  .public-header__nav, .public-header__tools, .public-header__action, .legal-rail, .legal-toc-inline, .legal-anchor, .legal-footer nav { display: none !important; }
+  .legal-layout { display: block; width: auto; padding: 0; }
   .legal-main { padding: 0; }
   .legal-article, .legal-body > :is(p, ul, ol, blockquote, h2, h3, h4), .legal-intro > p:not(.legal-dates) { width: auto; max-width: none; }
   .legal-intro h1 { font-size: 20pt; }

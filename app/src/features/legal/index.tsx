@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { Link, NavLink, useLocation, useNavigate, useParams } from 'react-router'
-import { ThemeToggle } from '../../components/ThemeToggle'
+import { PublicHeader } from '../../components/PublicHeader'
 import { EmptyState } from '../../components/ui'
 import { legalLinks } from '../../components/LegalLinks'
 import terms from './content/terms.md'
@@ -8,13 +8,12 @@ import acceptableUse from './content/acceptable-use.md'
 import privacy from './content/privacy.md'
 import subprocessors from './content/subprocessors.md'
 import './legal.css'
-import { NightmailWordmark } from '../../components/NightmailLogo'
 import { addresses, productName } from '../../../../api/src/brand'
 import { useShellTakeover } from '../../lib/shell-takeover'
 
-// Public pages, no sign-in: /legal and one page per document. The documents are Markdown in ./content, rendered to HTML
-// when the dashboard builds (app/legal-markdown.ts). Each page's own file paints it before this code (app/site-pages.ts,
-// prerender.tsx), for a visitor; this page takes the painted one's place (useShellTakeover).
+// Public pages, no sign-in: /legal and one page per document, under the public pages' bar. The documents are Markdown in
+// ./content, rendered to HTML when the dashboard builds (app/legal-markdown.ts). Each page's own file paints it before
+// this code (app/site-pages.ts, prerender.tsx), for a visitor; this page takes the painted one's place (useShellTakeover).
 const documents = { terms, 'acceptable-use': acceptableUse, privacy, subprocessors } as const
 type Slug = keyof typeof documents
 const isSlug = (value: string | undefined): value is Slug => value !== undefined && Object.hasOwn(documents, value)
@@ -48,15 +47,8 @@ export function LegalPage() {
     navigate(href)
   }
   return <div className="legal-page">
-    <header className="legal-header">
-      <Link className="wordmark" to="/" aria-label={`${productName.toLowerCase()} home`}><NightmailWordmark /></Link>
-      <nav className="legal-switcher" aria-label="Legal documents">
-        <NavLink to="/legal" end>Overview</NavLink>
-        {legalLinks.map(([slug, label]) => <NavLink key={slug} to={`/legal/${slug}`}>{label}</NavLink>)}
-      </nav>
-      <ThemeToggle />
-    </header>
-    {doc === undefined ? <LegalIndex /> : current ? <LegalDocumentView key={doc} document={current} onFollow={follow} /> : <main className="legal-main"><EmptyState headingAs="h1" title="Page not found" action={<Link to="/legal">All legal documents</Link>} /></main>}
+    <PublicHeader section="legal" />
+    {doc === undefined ? <LegalIndex /> : current ? <LegalDocumentView key={doc} document={current} onFollow={follow} /> : <LegalLayout><main className="legal-main"><EmptyState headingAs="h1" title="Page not found" action={<Link to="/legal">All legal documents</Link>} /></main></LegalLayout>}
     <footer className="legal-footer">
       <p>{ENTITY} · {ADDRESS}</p>
       <nav aria-label="Legal contacts">{contacts.map(([label, address]) => <a key={address} href={`mailto:${address}`} title={label}>{address}</a>)}</nav>
@@ -64,8 +56,26 @@ export function LegalPage() {
   </div>
 }
 
+// The left rail beside every legal page: the five documents, then (`contents`) the open one's sections. Under 900 px it
+// stands above the page instead, the documents as a row of pills over the page's own contents disclosure.
+function LegalLayout({ contents, children }: { contents?: ReactNode; children: ReactNode }) {
+  return <div className="legal-layout">
+    <div className="legal-rail">
+      <nav className="legal-docs" aria-label="Legal documents">
+        <p className="legal-eyebrow">Legal</p>
+        <ul className="legal-docs-list">
+          <li><NavLink to="/legal" end>Overview</NavLink></li>
+          {legalLinks.map(([slug, label]) => <li key={slug}><NavLink to={`/legal/${slug}`}>{label}</NavLink></li>)}
+        </ul>
+      </nav>
+      {contents}
+    </div>
+    {children}
+  </div>
+}
+
 function LegalIndex() {
-  return <main className="legal-main legal-index">
+  return <LegalLayout><main className="legal-main"><div className="legal-article">
     <div className="legal-intro">
       <h1>Legal</h1>
       <p>{productName} is provided by {ENTITY} These are the terms and policies that apply to it.</p>
@@ -79,18 +89,17 @@ function LegalIndex() {
       <h2 id="legal-dpa">Data Processing Addendum</h2>
       <p>Available to business customers on request: email <a href={`mailto:${addresses.privacy}`}>{addresses.privacy}</a>.</p>
     </section>
-  </main>
+  </div></main></LegalLayout>
 }
 
 function LegalDocumentView({ document: item, onFollow }: { document: typeof terms; onFollow: (event: MouseEvent<HTMLElement>) => void }) {
   const sections = item.headings.filter(heading => heading.depth === 2)
   const active = useActiveSection(sections.map(section => section.id))
   const contents = (className: string, current: string | null) => <ol className={className}>{sections.map(section => <li key={section.id}><a href={`#${section.id}`} aria-current={current === section.id ? 'location' : undefined} dangerouslySetInnerHTML={{ __html: section.html }} /></li>)}</ol>
-  return <div className="legal-layout">
-    <nav className="legal-toc" aria-label="On this page">
-      <p className="legal-eyebrow">On this page</p>
-      {contents('legal-toc-list', active)}
-    </nav>
+  return <LegalLayout contents={<nav className="legal-toc" aria-label="On this page">
+    <p className="legal-eyebrow">On this page</p>
+    {contents('legal-toc-list', active)}
+  </nav>}>
     <main className="legal-main">
       <article className="legal-article" onClick={onFollow}>
         <header className="legal-intro">
@@ -104,7 +113,7 @@ function LegalDocumentView({ document: item, onFollow }: { document: typeof term
         <div className="legal-body" dangerouslySetInnerHTML={{ __html: item.html }} />
       </article>
     </main>
-  </div>
+  </LegalLayout>
 }
 
 // The section being read: the last heading above a line a quarter of the way down the window, from the first frame. (The

@@ -135,15 +135,17 @@ const setupLines: Record<AgentSetupState, (keyName: string) => ReactNode> = {
   replaced: () => 'A newer copy replaced this setup token. Use the prompt you copied last.',
   failed: () => 'Couldn’t add a setup token, so the copied prompt connects with a device code instead.',
 }
-// `idle`: the line before the first copy, where a page words it its own way (onboarding).
-export function AgentSetupStatus({ setup, idle }: { setup: AgentSetup; idle?: ReactNode }) {
-  const { state } = setup, keyName = setup.keyName ?? sampleKey
+// `idle`: the line before the first copy, where a page words it its own way (onboarding, the docs' card). `setup` is
+// null for a reader whose copy carries no setup token: the line stays idle, in the same cell, so it is as tall as an
+// owner's or admin's and nothing moves when the session check says which the reader is.
+export function AgentSetupStatus({ setup, idle }: { setup: AgentSetup | null; idle?: ReactNode }) {
+  const state = setup?.state ?? 'idle', keyName = setup?.keyName ?? sampleKey
   return <div className="agent-setup-status" data-state={state}>
     {(Object.keys(setupLines) as AgentSetupState[]).map(key => <p key={key} data-state={key} data-active={key === state || undefined} aria-hidden={key !== state || undefined}>
       {(key === 'connected' || key === 'waiting') && <span className="agent-setup-status__mark" aria-hidden="true">{key === 'connected' ? <Check size={14} strokeWidth={2.5} /> : <span className="connect-agent__pulse" />}</span>}
       <span>{key === 'idle' && idle ? idle : setupLines[key](key === state ? keyName : sampleKey)}</span>
     </p>)}
-    <span className="sr-only" role="status">{state === 'idle' ? '' : state === 'connected' ? `Your agent connected. Its key is ${keyName}.` : state === 'failed' ? `Couldn’t add a setup token: ${errorText(setup.error)}` : String(setupLines[state](keyName))}</span>
+    <span className="sr-only" role="status">{state === 'idle' ? '' : state === 'connected' ? `Your agent connected. Its key is ${keyName}.` : state === 'failed' ? `Couldn’t add a setup token: ${errorText(setup?.error)}` : String(setupLines[state](keyName))}</span>
   </div>
 }
 

@@ -1400,7 +1400,7 @@ async function measure(browser, job, fx) {
           problems.push(job.firstTouch === 'tab' ? `the “${action}” tab pressed before the app took over isn't the chosen one after (“${now}”)` : `the client picked before the app took over isn't the chosen one after (${now})`);
         });
         // What the painted button copied is what the app's copies: the prompt its box shows.
-        if (job.firstTouch === 'copy' && copied !== false && await page.evaluate(text => document.querySelector('#root .agent-prompt__box code')?.textContent !== text, copiedText)) problems.push('the painted page copied a prompt other than the one the app shows');
+        if (job.firstTouch === 'copy' && copied !== false && await page.evaluate(text => document.querySelector('#root .docs-agent__prompt code')?.textContent !== text, copiedText)) problems.push('the painted page copied a prompt other than the one the app shows');
       }
       if (painted !== null) {
         const app = await words();

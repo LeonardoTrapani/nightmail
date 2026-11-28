@@ -116,6 +116,7 @@ const config = {
       allow: [
         { files: ['src/components/NightmailLogo.tsx', 'src/components/AnomalyLogo.tsx'], reason: 'the brand\'s marks' },
         { files: ['src/components/AwsLogo.tsx'], reason: 'AWS\'s mark, a third party\'s brand (onboarding\'s AWS option): Lucide draws no brands' },
+        { files: ['src/components/GitHubMark.tsx'], reason: 'GitHub\'s mark, for the link to the repository: Lucide carries no brand marks' },
         { files: ['src/styles/ui.css'], selector: /select\.ui-native-select/, reason: 'Lucide\'s chevron-down, drawn in CSS because a native select has no children' },
       ],
     },

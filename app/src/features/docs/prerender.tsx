@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes, useParams } from 'react-router'
 import { productName } from '../../../../api/src/brand'
 import { VisitorData } from '../../data/context'
 import { drawFor, PHONE, TOUCH } from '../../lib/media'
+import { themeSwitches } from '../../lib/painted-theme'
 import { StaticTheme } from '../../lib/theme'
 import { agentPrompt } from './agent-setup'
 import { DocsStandalone } from './frame'
@@ -15,8 +16,9 @@ import { DocsView, legacyPath, operations, pageOf, type Document } from '.'
 // before any of the app's code, which takes this one's place once it's up (index.tsx, useShellTakeover). Rendered in Node
 // at build time, from the API definition the app fetches (api/openapi.json) and the address the build is made for (its
 // examples name it), with the data contexts as a visitor's page has them (no session, no account data, no token):
-// nothing here may need a browser or the API. Drawn in both themes, which must draw the same page, and for each window
-// that draws it differently (a phone's picker in place of tabs), each shown by the page's CSS where it applies (MEDIA_CSS).
+// nothing here may need a browser or the API. Drawn in both themes, which must draw the same page but for the bar's
+// theme switch (drawn for each: lib/painted-theme.ts), and for each window that draws it differently (a phone's picker in
+// place of tabs), each shown by the page's CSS where it applies (MEDIA_CSS).
 export function docsPainter(spec: Document, origin: string) {
   const all = operations(spec)
   function Page() {
@@ -39,9 +41,8 @@ export function docsPainter(spec: Document, origin: string) {
     } finally { drawFor({}); client.clear() }
   }
   return (path: string) => {
-    const light = draw(path, 'light', {})
-    if (draw(path, 'dark', {}) !== light) throw new Error(`${path} isn't drawn the same in both themes.`)
-    const html = withMedia([['wide', light], ['phone-touch', draw(path, 'light', { [PHONE]: true, [TOUCH]: true })], ['phone-fine', draw(path, 'light', { [PHONE]: true })]])
+    const light = draw(path, 'light', {}), themed = themeSwitches(light, draw(path, 'dark', {}), path)
+    const html = withMedia([['wide', themed(light)], ['phone-touch', themed(draw(path, 'light', { [PHONE]: true, [TOUCH]: true }))], ['phone-fine', themed(draw(path, 'light', { [PHONE]: true }))]])
     // The contents keep the open page in view, as DocsView's do from the app's first frame: boot.js scrolls them so.
     if (!html.includes('<div class="ui-subnav__scroll">')) throw new Error(`${path} has no contents column to keep the open page in view.`)
     // The overview's prompt for an agent is a visitor's, never a member's (no setup token, no domain, no address).
@@ -95,7 +96,8 @@ function marked(fragment: string, form: string): string {
   return out
 }
 /** Each copy button (the app's CopyAction) names the element whose text it copies (data-shell-copy), for home/shell/boot.js:
- *  the code it follows, the example's open panel, or the agent prompt's box. A copy button it can't place stops the build. */
+ *  the code it follows, the example's open panel, or the agent prompt's box (which its card shows above the button). A copy
+ *  button it can't place stops the build. */
 function copies(html: string, path: string): string {
   const edits: [number, string][] = []
   let n = 0
@@ -103,7 +105,7 @@ function copies(html: string, path: string): string {
     const label = /aria-label="([^"]*)"/.exec(button[0])?.[1] ?? '', at = button.index!
     let source: number
     if (label === 'Copy code example') source = html.indexOf('<code', html.indexOf('data-active="true"', at))
-    else if (label === 'Copy agent prompt') source = html.indexOf('<code', html.indexOf('agent-prompt__box', at))
+    else if (label === 'Copy agent prompt') { const box = html.lastIndexOf('docs-agent__prompt', at); source = box < 0 ? -1 : html.indexOf('<code', box) }
     else {
       const close = html.lastIndexOf('</code>', at)
       if (close === -1 || !/^(?:<\/(?:pre|span)>)*$/.test(html.slice(close + 7, at))) throw new Error(`${path}: “${label}” follows no code it copies.`)

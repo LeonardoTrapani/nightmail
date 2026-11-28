@@ -10,6 +10,7 @@ import { legalMarkdown, renderLegal } from './legal-markdown.ts'
 import { linkCard, maxLine, shareTitle, withCard, type CardWords } from './link-card.ts'
 import { appFiles, pageCss, paint, paintedCss } from './painted-page.ts'
 import { GUIDE_NAMES } from './src/features/docs/guide-names.ts'
+import { THEME_SWITCH_CSS } from './src/lib/painted-theme.ts'
 import { docsTitle, operationDescription, operationEntries, operationTitle } from './src/features/docs/meta.ts'
 
 // The site's own pages beside the price pages (price-pages.ts), each index.html with its own title, description,
@@ -24,7 +25,8 @@ import { docsTitle, operationDescription, operationEntries, operationTitle } fro
 //   features/legal/content, named and described by its front matter, its card dated by its `updated`. Each document's
 //   Markdown, as this build says its announced changes (legal-markdown.ts), is its twin (legal/<slug>.md), and the index's
 //   is legal.md. Their body isn't the dashboard's: the page
-//   itself is painted in it for a visitor (features/legal/prerender.tsx, painted-page.ts), so a reader, a search engine
+//   itself is painted in it for a visitor (features/legal/prerender.tsx, painted-page.ts; its theme switch drawn for each
+//   theme and the chosen one's shown, src/lib/painted-theme.ts, as a painted docs page's is), so a reader, a search engine
 //   or an agent gets the document's words in the first response. It is drawn by the app's own page from the same
 //   compiled Markdown the app shows (legal-markdown.ts), and the build stops if a document's HTML isn't in it byte for
 //   byte. The app takes its place at the first touch, key or scroll (useShellTakeover). A browser that has signed in
@@ -39,9 +41,6 @@ const legalContent = fileURLToPath(new URL('./src/features/legal/content/', impo
 const legalShell = fileURLToPath(new URL('./src/features/legal/prerender.tsx', import.meta.url))
 const docsShell = fileURLToPath(new URL('./src/features/docs/prerender.tsx', import.meta.url))
 const bootScript = fileURLToPath(new URL('./src/features/home/shell/boot.js', import.meta.url))
-/** A painted legal page shows the theme switch theme.js's theme has (features/legal/prerender.tsx draws one for each); with
- *  no script, the light one. */
-const THEME_SWITCH = 'html:not([data-theme=dark]) #page-shell [data-theme-only=dark],html[data-theme=dark] #page-shell [data-theme-only=light]{display:none}'
 
 /** names: a docs page's own names, without the docs', longest first (a link preview's title falls back to them).
  *  modified: the sitemap's lastmod (YYYY-MM-DD), where the page has a date of its own. */
@@ -152,7 +151,7 @@ export function sitePages({ address }: { address: string | null }): Plugin {
       const docsModule = address ? (await runnerImport<typeof import('./src/features/docs/prerender.tsx')>(docsShell, { root, configFile: false, logLevel: 'error', plugins: [noCss] })).module : null
       const painter = docsModule?.docsPainter(document as never, address!) ?? null
       const reference = new Map(painter ? pages.flatMap(page => page.path === '/docs' || page.path.startsWith('/docs/') ? [[page.path, painter(page.path)] as const] : []) : [])
-      const docsPaint = { shell: 'page-shell', extraCss: docsModule?.MEDIA_CSS, css: [...new Set([files.css.slice(1), ...pageCss(bundle, ['/features/docs/index.tsx'])])].map(file => {
+      const docsPaint = { shell: 'page-shell', extraCss: docsModule ? docsModule.MEDIA_CSS + THEME_SWITCH_CSS : undefined, css: [...new Set([files.css.slice(1), ...pageCss(bundle, ['/features/docs/index.tsx'])])].map(file => {
         const asset = bundle[file]
         if (asset?.type !== 'asset') this.error(`The docs' stylesheet ${file} isn't in the bundle.`)
         return String((asset as { source: string | Uint8Array }).source)
@@ -183,7 +182,7 @@ export function sitePages({ address }: { address: string | null }): Plugin {
           const body = shell.renderLegalShell(page.path)
           // The document the app shows, as the page says it: its compiled Markdown, byte for byte.
           if (page.painted.html !== undefined && !body.includes(page.painted.html)) return this.error(`${page.path} is painted without its document's HTML as legal-markdown.ts compiles it: the app's page and this one would differ.`)
-          html = paint(html, { shell: 'page-shell', body, css: legalCss, extraCss: THEME_SWITCH, keep: '.boot-loader, .legal-page', boot: `/${boot}`, files, members: true, wholeFaces: true })
+          html = paint(html, { shell: 'page-shell', body, css: legalCss, extraCss: THEME_SWITCH_CSS, keep: '.boot-loader, .legal-page', boot: `/${boot}`, files, members: true, wholeFaces: true })
         }
         const drawn = reference.get(page.path)
         if (drawn) {
