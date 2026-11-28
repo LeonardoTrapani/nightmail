@@ -33,8 +33,8 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 .nav-group { display: flex; flex-direction: column; gap: var(--space-2); }
 .nav-group__label { display: flex; align-items: center; height: 20px; padding: 0 var(--sidebar-inset); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; user-select: none; }
 /* The footer's Connect your agent and Help (.sidebar-action) are rows of the same kind. */
-:is(.main-navigation a, .sidebar-action) { display: flex; align-items: center; gap: var(--space-8); min-height: 28px; padding: var(--space-4) var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: 18px; text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard); }
-:is(.main-navigation a, .sidebar-action) > .ui-icon { --icon-size: 15px; color: var(--color-faint); transition: color var(--motion-duration) var(--ease-standard); }
+:is(.main-navigation a, .sidebar-action) { display: flex; align-items: center; gap: var(--space-8); min-height: 28px; padding: var(--space-4) var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: 18px; text-decoration: none; }
+:is(.main-navigation a, .sidebar-action) > .ui-icon { --icon-size: 15px; color: var(--color-faint); }
 /* A row's G shortcut shows while the row is pointed at or focused (at once, fading out in 100 ms), never at rest: on every
    row it was noise, and ⌘K lists every page with its shortcut. */
 .main-navigation a > .ui-shortcut { opacity: 0; transition: opacity 100ms ease-out; }
@@ -45,6 +45,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 /* The page you're on: a neutral fill, the brighter text and glyph. */
 .main-navigation a.active { color: var(--color-text); background: var(--color-active-bg); font-weight: var(--font-weight-medium); }
 .main-navigation a.active > .ui-icon { color: var(--color-text); }
+.main-navigation a.active:focus-visible { background: var(--color-control-pressed); }
 .main-navigation__title, .sidebar-action__title, .more-sheet__title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .main-navigation a[data-locked] > .ui-icon:last-child { --icon-size: 12px; color: var(--color-faint); }
 /* The footer: Connect your agent and Help, legal links, privacy mode, SES's quota (self-hosted), then the sender score
@@ -56,12 +57,13 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 /* Help while the chat is open: the navigation's current-page fill. */
 .sidebar-action[aria-expanded='true'] { color: var(--color-text); background: var(--color-active-bg); }
 .sidebar-action[aria-expanded='true'] > .ui-icon { color: var(--color-text); }
+.sidebar-action[aria-expanded='true']:focus-visible { background: var(--color-control-pressed); }
 .sidebar-footer > .legal-footer-links { padding: 0 var(--sidebar-inset); }
 .sidebar-footer > .privacy-toggle { min-height: 28px; padding: 0 var(--sidebar-inset); border-radius: var(--radius-sm); }
 .sidebar-footer > :is(.sidebar-setup, .sidebar-quota:not(:empty)) { padding: var(--space-8) var(--sidebar-inset); }
 /* The score card's place keeps its height from the first paint; while its code loads it is the card's neutral tile. */
 .sidebar-score-slot { height: 64px; }
-.sidebar-score-slot:empty { border-radius: var(--radius-md); background: var(--score-neutral); }
+.sidebar-score-slot:empty { border-radius: var(--radius-sm); background: var(--score-neutral); }
 /* The command bar, on the frame: where you are (workspace / page), the quick jumper in the middle (a solid field), then
    the search hint and the theme. */
 .topbar { position: fixed; top: 0; right: 0; left: var(--sidebar-width); z-index: 15; display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 380px) minmax(0, 1fr); align-items: center; gap: var(--space-16); height: var(--topbar-height); padding: 0 var(--space-12) 0 var(--space-16); background: var(--color-deep); }
@@ -69,7 +71,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 .topbar__workspace { min-width: 0; overflow: hidden; color: var(--color-muted); text-overflow: ellipsis; }
 .topbar__sep { flex: none; color: var(--color-faint); }
 .topbar__section { flex: none; color: var(--color-text); font-weight: var(--font-weight-medium); }
-.command-trigger { display: flex; align-items: center; gap: var(--space-8); width: 100%; height: 28px; padding: 0 var(--space-6) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-faint); font-size: var(--text-md); line-height: 18px; text-align: left; cursor: pointer; transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
+.command-trigger { display: flex; align-items: center; gap: var(--space-8); width: 100%; height: 28px; padding: 0 var(--space-6) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-faint); font-size: var(--text-md); line-height: 18px; text-align: left; cursor: pointer; }
 .command-trigger > span { flex: 1; color: var(--color-muted); white-space: nowrap; }
 /* Its ⌘K cap is set into the field. */
 .command-trigger > .ui-kbd { background: var(--color-kbd-inset); }
@@ -121,7 +123,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 .quota-label { display: flex; justify-content: space-between; }
 /* Terms, Privacy and the legal overview (components/LegalLinks.tsx), first in the sidebar footer and the More sheet's. */
 .legal-footer-links { display: flex; flex-wrap: wrap; gap: 0 var(--space-12); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
-.legal-footer-links a { padding-block: var(--space-4); color: inherit; text-decoration: none; transition: color var(--motion-duration); }
+.legal-footer-links a { padding-block: var(--space-4); color: inherit; text-decoration: none; }
 .legal-footer-links a:is(:hover, :focus-visible) { color: var(--color-text); }
 /* Privacy mode (components/PrivacyToggle.tsx): the whole row is the button; the switch only shows its state. */
 .privacy-toggle { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); width: 100%; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-text); font: inherit; font-size: var(--text-xs); line-height: var(--leading-xs); text-align: left; cursor: pointer; }
@@ -131,7 +133,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 html[data-privacy='on']:not([data-peek]) .private-field:not(:focus), html[data-privacy='on'][data-peek] .private-field:not(:hover, :focus) { color: transparent; text-shadow: 0 0 .31em var(--color-text); }
 html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder, html[data-privacy='on'][data-peek] .private-field:not(:hover, :focus)::placeholder { color: transparent; text-shadow: 0 0 .31em var(--color-muted); }
 /* "By continuing you agree to…" under a sign-in button. */
-.sign-in-consent a { color: inherit; text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; transition: color var(--motion-duration); }
+.sign-in-consent a { color: inherit; text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; }
 .sign-in-consent a:is(:hover, :focus-visible) { color: var(--color-text); }
 .quota-label span:last-child { color: var(--color-text); }
 .quota-meter { display: block; height: 3px; width: 100%; border: 0; border-radius: var(--radius-2xs); background: var(--color-layer-2); appearance: none; overflow: hidden; }
@@ -389,10 +391,11 @@ body:has(.app-shell--compact) .ui-toasts { --toast-offset: 56px; }
 /* More: the rest of the pages, then Connect your agent, Help and Sign out, then the sidebar's footer (sender score, SES quota). */
 .more-sheet__links { display: flex; flex-direction: column; margin: 0 calc(-1 * var(--focus-reach)); }
 .more-sheet__link:focus-visible { background: var(--color-hover); text-decoration: none; }
-.more-sheet__link { display: flex; align-items: center; gap: var(--space-12); min-height: 52px; padding-inline: calc(var(--space-8) - var(--focus-reach)); border-radius: var(--radius-sm); color: var(--color-text); font-size: var(--text-lg); text-decoration: none; transition: background-color 120ms ease; }
+.more-sheet__link { display: flex; align-items: center; gap: var(--space-12); min-height: 52px; padding-inline: calc(var(--space-8) - var(--focus-reach)); border-radius: var(--radius-sm); color: var(--color-text); font-size: var(--text-lg); text-decoration: none; }
 .more-sheet__lock { margin-left: auto; color: var(--color-faint); }
-.more-sheet__link:active { background: var(--color-pressed); transition-duration: 0ms; }
+.more-sheet__link:active { background: var(--color-pressed); }
 .more-sheet__link.active { background: var(--color-active-bg); font-weight: var(--font-weight-bold); }
+.more-sheet__link.active:focus-visible { background: var(--color-control-pressed); }
 button.more-sheet__link { width: calc(100% + 2 * var(--focus-reach)); margin: 0; border: 0; background: none; font: inherit; font-size: var(--text-lg); text-align: left; cursor: pointer; }
 .more-sheet__actions { margin-top: var(--space-8); }
 .more-sheet__icon { display: grid; place-items: center; width: 28px; color: var(--color-muted); }
@@ -400,6 +403,8 @@ button.more-sheet__link { width: calc(100% + 2 * var(--focus-reach)); margin: 0;
 .more-sheet__footer { display: flex; flex-direction: column; gap: var(--space-12); margin-top: var(--space-16); padding-top: var(--space-8); }
 .more-sheet__footer:not(:has(> :not(.sidebar-quota:empty))) { display: none; }
 .more-sheet__footer .sidebar-score-slot { margin: 0; }
+/* On the sheet the score card takes the overlay's control steps, so it stands above the sheet in either theme. */
+.more-sheet__footer { --score-neutral: var(--color-control); --score-neutral-hover: var(--color-control-hover); --score-neutral-focus: var(--color-control-focus); }
 /* Touch targets: the legal links and privacy mode are full 44px rows here. */
 .more-sheet__footer { gap: 0; }
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
@@ -434,12 +439,24 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(56px + env(safe-area
 
 /* The account and workspace switcher (components/AccountSwitcher.tsx). The trigger is a select trigger: the signed-in
    person's initials, so it reads as the account's menu (Sign out is in it), then the workspace's name, which takes the
-   rest of the width so a name like "Maya Chen's workspace" fits the sidebar; the account's name is in its title and the menu. */
-.account-switcher { width: 100%; gap: var(--space-8); }
+   rest of the width so a name like "Maya Chen's workspace" fits the sidebar; the account's name is in its title and the menu.
+   It sits on the frame with no fill of its own: the frame's hover step when pointed at or focused, its active step while
+   the menu is open. Its initials start at the sidebar's inset, under the wordmark and over the navigation's glyphs. */
+.account-switcher { --color-control: var(--color-transparent); --color-control-hover: var(--color-deep-hover); --color-control-focus: var(--color-transparent); width: 100%; gap: var(--space-8); }
+.account-switcher:focus-visible { --color-control-focus: var(--color-deep-hover); }
+.account-switcher:disabled { background-color: var(--color-transparent); }
+@media (hover: hover) and (pointer: fine) { .account-switcher:hover:not(:disabled) { background-color: var(--color-control-hover); } }
+.account-switcher[data-state='open'] { --color-control-hover: var(--color-deep-active); --color-control-focus: var(--color-deep-active); background-color: var(--color-deep-active); }
 .account-switcher__workspace { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.account-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; border-radius: 50%; background: var(--color-layer-3); color: var(--color-text); font-weight: var(--font-weight-bold); line-height: 1; }
-.account-avatar--md { width: 28px; height: 28px; font-size: var(--text-xs); }
+/* Initials on a small rounded square: in the menu a step off the overlay, on the frame one control step off it, a step
+   stronger as the trigger under it steps. */
+.account-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; border-radius: var(--radius-xs); background: var(--color-layer-3); color: var(--color-text); font-family: var(--font-mono); font-weight: var(--font-weight-semibold); line-height: 1; letter-spacing: 0; }
+.account-avatar--md { width: 28px; height: 28px; border-radius: var(--radius-sm); font-size: var(--text-xs); }
 .account-avatar--sm { width: 20px; height: 20px; font-size: var(--text-label); }
+.account-switcher > .account-avatar { background: var(--color-deep-control); }
+@media (hover: hover) and (pointer: fine) { .account-switcher:hover:not(:disabled) > .account-avatar { background: var(--color-deep-control-focus); } }
+.account-switcher:focus-visible > .account-avatar { background: var(--color-deep-control-focus); }
+.account-switcher[data-state='open'] > .account-avatar { background: var(--color-deep-control-pressed); }
 .account-menu { display: flex; flex-direction: column; width: 288px; max-height: min(480px, var(--radix-dropdown-menu-content-available-height)); }
 .account-menu__group + .account-menu__group { margin-top: var(--space-8); }
 /* Add account and Sign out stay below the list, in view however many accounts and workspaces it holds. */

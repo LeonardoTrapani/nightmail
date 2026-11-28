@@ -15,16 +15,18 @@
 .legal-eyebrow { display: flex; align-items: center; height: 20px; margin-bottom: var(--space-2); padding-inline: var(--space-8); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
 /* The documents: one row each, the open one a solid pill, never an underline. */
 .legal-docs-list { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
-.legal-docs-list a { display: flex; align-items: center; min-height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; transition: color var(--motion-duration), background-color var(--motion-duration); }
+.legal-docs-list a { display: flex; align-items: center; min-height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; }
 .legal-docs-list a:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-hover); }
 .legal-docs-list a[aria-current='page'] { background: var(--color-active-bg); color: var(--color-text); font-weight: var(--font-weight-medium); }
+.legal-docs-list a[aria-current='page']:focus-visible { background: var(--color-control-pressed); }
 .legal-toc-list { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
-.legal-toc-list a { display: block; padding: var(--space-4) var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-decoration: none; text-wrap: pretty; transition: color var(--motion-duration), background-color var(--motion-duration); }
+.legal-toc-list a { display: block; padding: var(--space-4) var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-decoration: none; text-wrap: pretty; }
 .legal-toc-list a:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-hover); }
 /* The section being read (index.tsx). The page painted before the app (prerender.tsx) has none marked: it shows the first,
    as the app does at the top, unless the address names a section (:target), where it shows none until the app knows. */
 .legal-toc-list a[aria-current='location'],
 .legal-layout:not(:has(.legal-body :target)) .legal-toc > .legal-toc-list:not(:has([aria-current])) > li:first-child > a { background: var(--color-active-bg); color: var(--color-text); }
+.legal-toc-list a[aria-current='location']:focus-visible { background: var(--color-control-pressed); }
 .legal-toc-inline { display: none; }
 
 .legal-article { width: min(100%, 52em); }

@@ -91,6 +91,7 @@
 a.op-cluster-rail__row[aria-current='page'] { background: var(--color-active-bg); }
 @media (hover: hover) and (pointer: fine) { a.op-cluster-rail__row:hover { background: var(--color-hover); } }
 a.op-cluster-rail__row:focus-visible { background: var(--color-hover); text-decoration: none; }
+a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--color-control-pressed); }
 .op-cluster-rail__why { flex: 1; color: var(--color-muted); font-size: var(--text-sm); }
 /* Reasons: a label, the count it was judged on and its points, 32px a row, apart by alignment alone. */
 .op-why, .op-links { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); line-height: var(--leading-sm); }

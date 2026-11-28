@@ -235,20 +235,12 @@
   --shadow-button: none;
   --shadow-popover: 0 8px 24px rgb(0 0 0 / 10%), 0 2px 6px rgb(0 0 0 / 6%);
   --shadow-dialog: 0 16px 40px rgb(0 0 0 / 14%), 0 4px 12px rgb(0 0 0 / 6%);
-  /* The sender score card's ramp (features/score/score.css): one hue per score, the deepest red at 25 and below, red-
-     orange at 50, amber at 75 and green from 95, at one lightness and chroma per theme, so every stop keeps the same
-     contrast. Light: ink 9.8:1 and the label
-     5.9:1 on the tile, 5.4:1 on its hover. A score-less tile (loading, before a grade) is neutral, one step off the frame. */
-  --score-hue-poor: 25; --score-hue-mid: 75; --score-hue-high: 150;
-  --score-tile-l: .88; --score-tile-hover-l: .855; --score-tile-c: .055;
-  --score-ink-l: .29; --score-ink-c: .05; --score-soft-l: .42; --score-soft-c: .05;
+  /* The sender score card's fill (features/score/score.css): a control step off the frame, and a step more on hover.
+     Overview sets them to its well where the card sits on the page. */
   --score-neutral: var(--color-deep-control); --score-neutral-hover: var(--color-deep-control-hover);
 }
 
 :root[data-theme='dark'] {
-  /* Dark: ink 10.5:1 and the label 7.1:1 on the tile, 6.3:1 on its hover (above 5:1 with the grain's lighter specks). */
-  --score-tile-l: .34; --score-tile-hover-l: .37; --score-tile-c: .065;
-  --score-ink-l: .97; --score-ink-c: .01; --score-soft-l: .84; --score-soft-c: .035;
   color-scheme: dark;
   --color-brand: #798ABA; /* the same colour as light: 5.5:1 on deep */
   --color-brand-ink: #9DAEFF;

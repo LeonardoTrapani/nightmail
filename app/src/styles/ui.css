@@ -36,14 +36,14 @@ h1, h2, h3 { font-weight: var(--font-weight-regular); }
 :focus, :focus-visible { outline: none; }
 :where(button, summary, [role='button'], [tabindex]:not([tabindex='-1'], [contenteditable], input, textarea, select)):focus-visible { background-color: var(--color-hover); }
 :where(a:not(.ui-button, .ui-tab, .ui-row-link, .ui-card__link)):focus-visible { color: var(--color-text); text-decoration: underline; text-underline-offset: 3px; }
-/* A selected item (the page you're on, a chosen segment or option, a pressed toggle) already wears the strongest fill and
-   the text colour, so keyboard focus on it underlines its label, as on a link. A tab's own line marks it already. */
-:is(a, button):not(.ui-tab):is([aria-current]:not([aria-current='false']), [aria-selected='true'], [aria-pressed='true'], [aria-checked='true'], .active):focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+/* A selected item (the page you're on, a chosen segment or option, a pressed toggle) already wears the selection fill and
+   the text colour: keyboard focus on it takes one solid step past that fill, never an underline (each component sets
+   its own step). A tab's own line marks it already. */
 /* A scroll area pads its edges by --focus-reach (taking it back with a negative margin), so a focused control scrolls
    clear of the edge and its fade; the page does the same. */
 html, .page-surface { scroll-padding-block: var(--focus-reach); }
 ::selection { background: var(--color-active-bg); color: var(--color-text); }
-.ui-button { --button-pad-x: var(--control-pad-x); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: var(--control-height); padding: 0 var(--button-pad-x); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-text); box-shadow: var(--shadow-button); font: inherit; font-weight: var(--font-weight-medium); line-height: var(--leading-sm); white-space: nowrap; text-decoration: none; user-select: none; flex-shrink: 0; transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard), box-shadow var(--motion-duration) var(--ease-standard), opacity var(--motion-duration) var(--ease-standard), transform 160ms var(--ease-out-strong); }
+.ui-button { --button-pad-x: var(--control-pad-x); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: var(--control-height); padding: 0 var(--button-pad-x); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-text); box-shadow: var(--shadow-button); font: inherit; font-weight: var(--font-weight-medium); line-height: var(--leading-sm); white-space: nowrap; text-decoration: none; user-select: none; flex-shrink: 0; transition: opacity var(--motion-duration) var(--ease-standard), transform 160ms var(--ease-out-strong); }
 .ui-button svg { flex-shrink: 0; }
 /* The accent lives on buttons: the primary is the text colour as a solid fill (#111111 with white text on light,
    #F2F2F2 with #111111 text on dark), and link-style ghost actions take the text colour. Secondary buttons stay neutral. */
@@ -68,7 +68,7 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-button--primary:active:not(:disabled, [aria-disabled='true']) { background: var(--color-accent-pressed); }
 .ui-icon-button { width: var(--control-height); padding: 0; }
 .ui-icon-button.ui-button--sm { width: var(--control-height-sm); }
-.ui-input { --input-pad-x: var(--control-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: 0; border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-control); box-shadow: var(--shadow-button); color: var(--color-text); font: inherit; line-height: var(--leading-sm); transition: background var(--motion-duration) var(--ease-standard), box-shadow var(--motion-duration) var(--ease-standard); }
+.ui-input { --input-pad-x: var(--control-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: 0; border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-control); box-shadow: var(--shadow-button); color: var(--color-text); font: inherit; line-height: var(--leading-sm); }
 @media (hover: hover) and (pointer: fine) { .ui-input:hover:not(:disabled):not([aria-invalid='true']):not(:focus) { background-color: var(--color-control-hover); } }
 .ui-input:is(:focus, :focus-visible) { background-color: var(--color-control-focus); }
 .ui-input::placeholder { color: var(--color-muted); opacity: 1; }
@@ -80,7 +80,7 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-input[aria-invalid='true']:is(:focus, :focus-visible) { background-color: var(--color-control-invalid-focus); }
 /* A file field: the native picker button restyled as a small button inside the field. */
 .ui-input[type='file'] { display: flex; align-items: center; height: auto; min-height: var(--control-height); padding: 0; color: var(--color-muted); cursor: pointer; }
-.ui-input[type='file']::file-selector-button { height: calc(var(--control-height) - 2 * var(--space-4)); margin: var(--space-4) var(--space-8) var(--space-4) var(--space-4); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-2); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); cursor: pointer; transition: background var(--motion-duration) var(--ease-standard); }
+.ui-input[type='file']::file-selector-button { height: calc(var(--control-height) - 2 * var(--space-4)); margin: var(--space-4) var(--space-8) var(--space-4) var(--space-4); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-2); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { .ui-input[type='file']:hover::file-selector-button { background: var(--color-layer-3); } }
 /* A search field drops WebKit's own inset; a date reads from the left edge like every other value (iOS centres it). */
 .ui-input::-webkit-search-decoration { -webkit-appearance: none; }
@@ -114,7 +114,7 @@ a.ui-button:focus-visible { text-decoration: none; }
 :is(.ui-popover, .ui-dialog, .ui-sheet) { --color-hover: var(--color-overlay-hover); --color-active-bg: var(--color-overlay-active); --color-pressed: var(--color-overlay-active); --color-control: var(--color-overlay-control); --color-control-hover: var(--color-overlay-control-hover); --color-control-focus: var(--color-overlay-control-focus); --color-control-pressed: var(--color-overlay-control-pressed); }
 .ui-popover-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--focus-reach); margin: calc(-1 * var(--focus-reach)); --fade-pad-x: var(--focus-reach); --fade-pad-y: var(--focus-reach); }
 .ui-select-content { min-width: var(--radix-select-trigger-width); max-height: min(320px, var(--radix-select-content-available-height)); overflow: hidden; }
-.ui-select-item, .ui-menu-item { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); padding: var(--space-4) var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-md); outline: none; cursor: pointer; user-select: none; transition: background var(--motion-duration) var(--ease-standard); }
+.ui-select-item, .ui-menu-item { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); padding: var(--space-4) var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-md); outline: none; cursor: pointer; user-select: none; }
 .ui-select-item[data-disabled], .ui-menu-item[data-disabled] { cursor: not-allowed; }
 .ui-select-item { justify-content: space-between; }
 .ui-select-item:is([data-highlighted], :focus-visible), .ui-menu-item:is([data-highlighted], :focus-visible) { background: var(--color-hover); }
@@ -131,7 +131,7 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-check-field label { cursor: pointer; }
 .ui-check-field:has([disabled]) label { color: var(--color-muted); cursor: not-allowed; }
 /* An unticked box is a solid fill strong enough to read on any surface; ticked, the text colour. Focus is a stronger fill. */
-.ui-checkbox { display: inline-flex; align-items: center; justify-content: center; width: var(--space-16); height: var(--space-16); padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--color-checkbox); flex-shrink: 0; transition: background var(--motion-duration) var(--ease-standard); }
+.ui-checkbox { display: inline-flex; align-items: center; justify-content: center; width: var(--space-16); height: var(--space-16); padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--color-checkbox); flex-shrink: 0; }
 .ui-checkbox[data-state='checked'] { background: var(--color-contrast); color: var(--color-on-contrast); }
 .ui-checkbox > span { display: flex; }
 @media (hover: hover) and (pointer: fine) { .ui-checkbox[data-state='unchecked']:hover:enabled { background: var(--color-checkbox-focus); } }
@@ -150,7 +150,7 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-tab { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: 28px; padding: 0 var(--space-6); border: 0; border-radius: 0; background: var(--color-transparent); color: var(--color-muted); white-space: nowrap; }
 .ui-tab[aria-selected='true'], .ui-tab[aria-current='page'] { color: var(--color-text); background: transparent; }
 .ui-tab:focus-visible { color: var(--color-text); background: var(--color-hover); text-decoration: none; }
-.ui-tab { position: relative; transition: color var(--motion-duration) var(--ease-standard); }
+.ui-tab { position: relative; }
 .ui-tab::after { content: ''; position: absolute; inset: auto 0 0; height: 1px; background: var(--color-text); opacity: 0; transform: scaleX(.4); transition: transform 200ms var(--ease-out-strong), opacity 160ms ease-out; pointer-events: none; }
 .ui-tab[aria-selected='true']::after, .ui-tab[aria-current='page']::after { opacity: 1; transform: none; }
 /* Tabs (role=tablist) draw one marker that slides to the selected tab instead of each tab's own underline. */
@@ -219,15 +219,12 @@ a.ui-tab { text-decoration: none; }
 .ui-table-spacer td { padding: 0; background: none; }
 .ui-table-empty { display: grid; place-items: center; }
 .ui-table__clickable { cursor: pointer; }
-.ui-table__clickable > td { transition: background var(--motion-duration) var(--ease-standard); }
 @media (hover: hover) and (pointer: fine) { .ui-table__clickable:hover > td { background-color: var(--color-hover); } }
 /* Linked rows (DataTable rowHref): the first cell is the row's real link; focusing it highlights the whole row. */
 .ui-row-link { color: inherit; text-decoration: none; outline: none; }
 /* Keyboard focus on a row (Tab, or J and K: lib/row-keys.ts) wears the selected-row fill, so it stands apart from the row
    under the pointer. */
 .ui-table__linked:has(.ui-row-link:focus-visible) > td, .ui-table tr:focus-visible > td { background-color: var(--color-active-bg); }
-/* Moved by the keys, it lands at once, and so does the row it left (the pointer's hover keeps its fade). */
-[data-keyboard] .ui-table__clickable > td, [data-keyboard] .ui-card::before { transition: none; }
 /* A row the keys move to scrolls clear of a sticky table head (Logs) and, on a phone or tablet, of the tab bar. */
 .ui-table tbody tr { scroll-margin-top: calc(28px + var(--row-split)); }
 .app-shell--compact :is(.ui-table tbody tr, .ui-card) { scroll-margin-bottom: calc(var(--tab-bar-height) + env(safe-area-inset-bottom) + var(--space-8)); }
@@ -399,8 +396,8 @@ a.ui-tab { text-decoration: none; }
 .ui-cards { margin-inline: 0; }
 .ui-cards__list { margin: 0; padding: 0; list-style: none; }
 .ui-card { position: relative; isolation: isolate; display: flex; align-items: center; gap: var(--space-12); height: var(--table-row-height); padding: var(--space-12) var(--space-12) calc(var(--space-12) + var(--space-6)); overflow: hidden; animation: row-appear 180ms ease-out; }
-.ui-card::before { content: ''; position: absolute; inset: 0 0 var(--space-6); z-index: -1; border-radius: var(--radius-sm); background: var(--color-card); transition: background-color 120ms ease; pointer-events: none; }
-.ui-card[data-clickable]:active::before { background: var(--color-pressed); transition-duration: 0ms; }
+.ui-card::before { content: ''; position: absolute; inset: 0 0 var(--space-6); z-index: -1; border-radius: var(--radius-sm); background: var(--color-card); pointer-events: none; }
+.ui-card[data-clickable]:active::before { background: var(--color-pressed); }
 .ui-card[data-selected='true']::before { background: var(--color-active-bg); }
 .ui-card__main { display: flex; flex: 1; flex-direction: column; gap: var(--space-4); align-self: flex-start; min-width: 0; }
 .ui-card__head, .ui-card__line { display: flex; align-items: center; gap: var(--space-8); height: 20px; min-width: 0; white-space: nowrap; }
@@ -454,8 +451,8 @@ button.ui-card__link { display: block; max-width: 100%; overflow: hidden; text-o
 /* An action sheet: full-width rows on one solid group (no rules between them), the destructive one in red, Cancel set
    apart. */
 .ui-action-sheet__items { display: flex; flex-direction: column; overflow: hidden; border-radius: var(--radius-sm); background: var(--color-control); }
-.ui-action-sheet__item { display: flex; align-items: center; gap: var(--space-12); width: 100%; min-height: 52px; padding: var(--space-8) var(--space-16); border: 0; background: var(--color-control); color: var(--color-text); font-size: var(--text-lg); line-height: var(--leading-sm); text-align: left; transition: background-color 120ms ease; }
-.ui-action-sheet__item:active:not(:disabled) { background: var(--color-control-pressed); transition-duration: 0ms; }
+.ui-action-sheet__item { display: flex; align-items: center; gap: var(--space-12); width: 100%; min-height: 52px; padding: var(--space-8) var(--space-16); border: 0; background: var(--color-control); color: var(--color-text); font-size: var(--text-lg); line-height: var(--leading-sm); text-align: left; }
+.ui-action-sheet__item:active:not(:disabled) { background: var(--color-control-pressed); }
 .ui-action-sheet__item--danger { color: var(--color-danger); }
 .ui-action-sheet__item:focus-visible { background: var(--color-control-focus); }
 .ui-action-sheet__label { display: flex; flex-direction: column; gap: var(--space-4); }
@@ -540,10 +537,11 @@ select.ui-native-select:disabled { background-color: var(--color-layer-1); }
 .ui-facets__title { display: flex; align-items: center; height: 24px; margin: 0; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-weight: 400; letter-spacing: var(--tracking-label); text-transform: uppercase; }
 .ui-facet { display: grid; grid-template-columns: 6px minmax(0, 1fr) minmax(4ch, auto); align-items: center; gap: var(--space-8); width: calc(100% + 2 * var(--space-6)); min-height: 28px; margin: 0 calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-text); font: inherit; font-size: var(--text-sm); line-height: var(--leading-sm); text-align: left; }
 li.ui-facet--slot { height: 28px; }
-button.ui-facet { cursor: pointer; transition: background var(--motion-duration); }
+button.ui-facet { cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { button.ui-facet:hover { background: var(--color-hover); } }
 button.ui-facet[aria-pressed='true'] { background: var(--color-active-bg); }
 button.ui-facet:focus-visible:not([aria-pressed='true']) { background: var(--color-hover); }
+button.ui-facet[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 .ui-facet[data-empty] { color: var(--color-faint); }
 .ui-facet__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
 .ui-facet__dot.ui-tone--neutral { background: var(--color-series); }
@@ -573,7 +571,7 @@ button.ui-facet:focus-visible:not([aria-pressed='true']) { background: var(--col
 /* Waterfall: 28px rows, a dot, the name and the time since the first event; no rules, a solid fill under the pointer
    (the row reaches 6px into its gutter, so the dots stay on the text's edge). */
 .ui-waterfall { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
-.ui-waterfall__row { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; align-items: center; gap: var(--space-12); height: var(--row-height-dense); margin-inline: calc(-1 * var(--space-6)); padding-inline: var(--space-6); border-radius: var(--radius-xs); transition: background var(--motion-duration) var(--ease-standard); }
+.ui-waterfall__row { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; align-items: center; gap: var(--space-12); height: var(--row-height-dense); margin-inline: calc(-1 * var(--space-6)); padding-inline: var(--space-6); border-radius: var(--radius-xs); }
 @media (hover: hover) and (pointer: fine) { .ui-waterfall__row:hover { background: var(--color-hover); } }
 .ui-waterfall__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
 .ui-waterfall__row.ui-tone--neutral .ui-waterfall__dot { background: var(--color-series-strong); }
@@ -650,10 +648,11 @@ button.ui-facet:focus-visible:not([aria-pressed='true']) { background: var(--col
 .ui-subnav nav { display: flex; flex-direction: column; gap: var(--space-8); }
 .ui-subnav__group { display: flex; flex-direction: column; gap: var(--space-2); }
 .ui-subnav__label { display: flex; align-items: center; height: 20px; margin: 0; padding: 0 var(--sidebar-inset); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-weight: var(--font-weight-regular); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; user-select: none; }
-.ui-subnav a { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); padding: calc((var(--control-height) - var(--leading-md)) / 2) var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard); }
+.ui-subnav a { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); padding: calc((var(--control-height) - var(--leading-md)) / 2) var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; }
 @media (hover: hover) and (pointer: fine) { .ui-subnav a:hover { color: var(--color-text); background: var(--color-hover); } }
 .ui-subnav a:focus-visible { color: var(--color-text); background: var(--color-hover); text-decoration: none; }
 .ui-subnav a[aria-current='page'] { color: var(--color-text); background: var(--color-active-bg); font-weight: var(--font-weight-medium); }
+.ui-subnav a[aria-current='page']:focus-visible { background: var(--color-control-pressed); }
 .ui-subnav__text { flex: 1; min-width: 0; text-wrap: pretty; }
 .ui-subnav a > svg { flex: none; color: var(--color-faint); }
 .ui-subnav__picker { display: none; grid-area: picker; min-width: 0; }
@@ -677,7 +676,7 @@ button.ui-facet:focus-visible:not([aria-pressed='true']) { background: var(--col
    and focus and always on a touch screen. The button's place is kept either way, so revealing it moves nothing. */
 .ui-identifier { display: inline-flex; align-items: center; gap: var(--space-4); max-width: 100%; min-width: 0; vertical-align: top; }
 .ui-identifier__value { min-width: 0; overflow: clip; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.ui-identifier .ui-icon-button { width: 24px; height: 24px; margin-block: calc(-1 * var(--space-2)); opacity: 0; transition: opacity var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
+.ui-identifier .ui-icon-button { width: 24px; height: 24px; margin-block: calc(-1 * var(--space-2)); opacity: 0; transition: opacity var(--motion-duration) var(--ease-standard); }
 .ui-identifier:is(:hover, :focus-within) .ui-icon-button, .ui-identifier .ui-icon-button:focus-visible { opacity: 1; }
 @media (hover: none), (pointer: coarse) { .ui-identifier .ui-icon-button { opacity: 1; } }
 

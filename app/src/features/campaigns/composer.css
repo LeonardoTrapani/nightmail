@@ -8,6 +8,7 @@
 .composer-tools > * { flex-shrink: 0; }
 .composer-tools .cluster { flex-wrap: nowrap; gap: var(--space-4); }
 .composer-tools .ui-button--ghost[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
+.composer-tools .ui-button--ghost[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 .composer-history { margin-left: auto; }
 /* On touch every tool is a full 44px target. */
 @media (pointer: coarse) {
