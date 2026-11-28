@@ -10,8 +10,8 @@ import { billMath, count, formatCount, money, nightmail, nightmailBill, ucOf, ve
 // uses: page/page.css): the site's bar, then the answer as the verdict, Nightmail's monthly bill at the reader's numbers,
 // with the rate and the free allowance under it and the way in. Then the numbers themselves (emails sent and received a
 // month, contacts) with the three sizes that set them, and the table they price: Nightmail's row, then a row for each
-// other service with a price read at those numbers (compare/index.ts, OFFERS), each with its plan, its price and a bar
-// on one scale, and a link to its comparison; how the bill adds up; the terms; and every comparison. The numbers are in
+// other service with a price read at those numbers (compare/index.ts, OFFERS), cheapest first, each with its plan, its
+// price and a bar on one scale, and a link to its comparison; how the bill adds up; the terms; and every comparison. The numbers are in
 // the address (/pricing?sent=…&received=…&contacts=…; &teammates=… too, for the services that charge by the seat), so a
 // link opens the calculator on them. Every Nightmail figure carries the usage it prices (Ours), which the pre-merge
 // check reads back. Nothing here imports a stylesheet or needs a browser, so that check and the build
@@ -24,7 +24,7 @@ const FIELDS = [
 ] as const
 type Field = (typeof FIELDS)[number]['key']
 type Values = Record<Field, string>
-const DEFAULT = PRESETS[1]!.usage
+const DEFAULT = PRESETS[0]!.usage
 /** The heading keeps at least this many characters' room (its type is sized by its longest line: page.css), so the
  *  usual bills don't resize it; a longer one steps it down. */
 const HEADING_ROOM = 22
@@ -51,7 +51,7 @@ export function PricingCalculator({ start, header }: { start?: Start; header?: R
     setValues(next)
     setParams(new URLSearchParams([...FIELDS.map(({ key }) => [key, String(count(next[key]))]), ...seats === null ? [] : [['teammates', String(count(seats))]]]), { replace: true, preventScrollReset: true })
   }
-  const bill = nightmailBill(u.sent, u.received), floor = yearlyFloor(bill.uc), rows = vendorRows(OFFERS, u)
+  const bill = nightmailBill(u.sent, u.received), floor = yearlyFloor(bill.uc), rows = vendorRows(OFFERS, u).sort((a, b) => a.cents - b.cents)
   const top = [bill.uc, ...rows.map(row => ucOf(row.cents))].reduce((a, b) => b > a ? b : a, 0n)
   const share = (uc: bigint) => top === 0n ? 0 : Number(uc) / Number(top)
   const emails = u.sent + u.received, lines = [`${productName} ${bill.text} a month.`, `For ${formatCount(emails)} ${emails === 1 ? 'email' : 'emails'}.`]

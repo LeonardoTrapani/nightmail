@@ -1,4 +1,4 @@
-import { comparisonOf, type Comparison, type Entry } from '../prices.ts'
+import { comparisonOf, type Comparison, type Entry, type Offer } from '../prices.ts'
 import { agentIdentity } from './agent-identity.ts'
 import { agentmail } from './agentmail.ts'
 import { ahasend } from './ahasend.ts'
@@ -51,8 +51,11 @@ export const ENTRIES: Entry[] = [
 export const COMPARISONS: Comparison[] = ENTRIES.map(comparisonOf)
 /** The comparisons by slug, as the pages and the pre-merge check look them up. */
 export const comparisons: Record<string, Comparison> = Object.fromEntries(COMPARISONS.map(c => [c.slug, c]))
-/** The vendors the calculator (/pricing) prices, a row each, in this order. */
-export const OFFERS = [mailchimp.offer, resend.offer, resendMarketing] as const
+/** The services the calculator (/pricing) prices, a row each (it sorts them by price at the reader's numbers): every
+ *  developer email API and newsletter service that charges by the email sent or by the contact, and Resend's marketing
+ *  plans. Agent inbox services charge by the inbox and receiving-only ones by the email received, neither of which the
+ *  calculator's numbers set, so they have their comparisons but no row. */
+export const OFFERS: readonly Offer[] = [...ENTRIES.filter(entry => entry.model.per === 'email' || entry.model.per === 'contact').map(entry => entry.offer), resendMarketing]
 /** The calculator's three sizes: the Mailchimp comparison's, so it opens on figures that were checked. */
 export const PRESETS = (['Small', 'Medium', 'Large'] as const).map((name, i) => ({ name, usage: comparisons.mailchimp!.sizes[i]! }))
 export { resendOverage, resendReceived }

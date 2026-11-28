@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { heldImageSource } from '../lib/held-image'
 
 // One sandboxed frame per column of the preview (the email as sent and each emulated client). A frame follows the
@@ -10,7 +10,8 @@ import { heldImageSource } from '../lib/held-image'
 // cropped to that span (the empty margins around a 600 px email in an 800 px window) and scaled to fit its column.
 // Each frame has one colour scheme, light or dark, its document's (the email as sent has its light and dark media
 // queries settled for it: components/EmailPreview.tsx), never the dashboard's or the system's.
-export const FRAME_WIDTH = { desktop: 800, mobile: 390 } as const
+// The phone width is an iPhone's, 375 CSS px: the canvas a phone mail app lays an email out in.
+export const FRAME_WIDTH = { desktop: 800, mobile: 375 } as const
 export type FrameDevice = keyof typeof FRAME_WIDTH
 export type FrameScheme = 'light' | 'dark'
 // An emulation drops remote images' src (the API's previewEmail): each shows as the quiet tile the email as sent shows for
@@ -157,21 +158,35 @@ export function useFrameSizes(requests: readonly { doc: string | null; width: nu
   return keys.map(key => key ? sizes.get(key) : undefined)
 }
 
-type Layer = { id: number; doc: string; scheme: FrameScheme; size: FrameSize; loaded: boolean }
+type Layer = { id: number; doc: string; scheme: FrameScheme; size: FrameSize; scale: number; loaded: boolean }
 let layerIds = 0
 /**
  * A document in a box `scale` times its shown span, cropped to it. A new document (another client, the other theme)
- * loads over the last one, which stays until it has, then fades in; the box eases to its size.
+ * loads behind the one on screen, which stays on top until the new one has loaded and painted; then they swap in one
+ * frame, with no fade and nothing blank between, and the box eases to the new size. Each layer keeps its own size and
+ * scale, so the one on screen holds still while the next (a 600px table at .625 after a 375px email at 1) loads.
+ * Pending (the next columns still on their way) dims the frame only once it lasts, so a quick switch never dims.
  */
 export function EmailFrame({ doc, scheme, size, scale, title, pending = false }: { doc: string; scheme: FrameScheme; size: FrameSize; scale: number; title: string; pending?: boolean }) {
-  const [layers, setLayers] = useState<Layer[]>(() => [{ id: ++layerIds, doc, scheme, size, loaded: false }])
+  const [layers, setLayers] = useState<Layer[]>(() => [{ id: ++layerIds, doc, scheme, size, scale, loaded: false }])
   const top = layers[layers.length - 1]
-  if (top.doc !== doc || top.scheme !== scheme) setLayers([...layers.filter(layer => layer.loaded).slice(-1), { id: ++layerIds, doc, scheme, size, loaded: false }])
-  else if (top.size !== size) setLayers(layers.map(layer => layer === top ? { ...layer, size } : layer))
-  const loaded = (id: number) => setLayers(list => { const index = list.findIndex(layer => layer.id === id); return index < 0 ? list : [{ ...list[index], loaded: true }, ...list.slice(index + 1)] })
-  return <div className="email-frame" data-pending={pending || undefined} data-first={!layers.some(layer => layer.loaded) || undefined}
-    style={{ width: Math.round(shownWidth(top.size) * scale), height: Math.round(top.size.height * scale) }}>
-    {layers.map(layer => <iframe key={layer.id} title={title} srcDoc={layer.doc} sandbox="" referrerPolicy="no-referrer" data-loaded={layer.loaded || undefined} onLoad={() => loaded(layer.id)}
-      style={{ colorScheme: layer.scheme, width: layer.size.width, height: layer.size.height, transform: `translateX(${-layer.size.left * scale}px) scale(${scale})` }} />)}
+  if (top.doc !== doc || top.scheme !== scheme) setLayers([...layers.filter(layer => layer.loaded).slice(-1), { id: ++layerIds, doc, scheme, size, scale, loaded: false }])
+  else if (top.size !== size || top.scale !== scale) setLayers(layers.map(layer => layer === top ? { ...layer, size, scale } : layer))
+  const shown = [...layers].reverse().find(layer => layer.loaded) ?? top
+  // Two frames after load, the new document has laid out and painted behind the shown one, so the swap shows it whole.
+  const frames = useRef(new Map<number, number>())
+  useEffect(() => () => { for (const frame of frames.current.values()) cancelAnimationFrame(frame) }, [])
+  const loaded = (id: number) => {
+    cancelAnimationFrame(frames.current.get(id) ?? 0)
+    frames.current.set(id, requestAnimationFrame(() => frames.current.set(id, requestAnimationFrame(() => {
+      frames.current.delete(id)
+      setLayers(list => { const index = list.findIndex(layer => layer.id === id); return index < 0 ? list : [{ ...list[index], loaded: true }, ...list.slice(index + 1)] })
+    }))))
+  }
+  return <div className="email-frame" data-pending={pending || shown !== top || undefined} data-first={!layers.some(layer => layer.loaded) || undefined}
+    style={{ width: Math.round(shownWidth(shown.size) * shown.scale), height: Math.round(shown.size.height * shown.scale) }}>
+    {layers.map(layer => <iframe key={layer.id} title={title} srcDoc={layer.doc} sandbox="" referrerPolicy="no-referrer" data-shown={layer === shown || undefined}
+      aria-hidden={layer === shown ? undefined : true} tabIndex={layer === shown ? undefined : -1} onLoad={() => loaded(layer.id)}
+      style={{ colorScheme: layer.scheme, width: layer.size.width, height: layer.size.height, transform: `translateX(${-layer.size.left * layer.scale}px) scale(${layer.scale})` }} />)}
   </div>
 }

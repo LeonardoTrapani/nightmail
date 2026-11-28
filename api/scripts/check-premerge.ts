@@ -312,7 +312,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
     const terms = ['$' + perThousandUsd(RATES.emailUc) + ' per 1,000', n(RATES.freeSentEmails) + ' sent and ' + n(RATES.freeReceivedEmails) + ' received free', dollarsOf(RATES.storageUcPerGbMonth) + ' per GB a month after ' + Number(RATES.freeStorageBytes / 1_000_000_000n) + ' GB free',
       'past ' + STORAGE_AFTER_DAYS + ' days', 'Top-ups start at ' + minTopUp + ' and expire ' + CREDIT.expiresAfterMonths + ' months after purchase']
     for (const { input, path, html } of out.calculator) {
-      const page = text(html), want = { sent: typed(input.sent ?? '100000'), received: typed(input.received ?? '0') }
+      const page = text(html), want = { sent: typed(input.sent ?? '20000'), received: typed(input.received ?? '0') }
       checkFigures(`The calculator at ${path}`, html, 4)
       const total = figures(html)[0]
       if (total && (total.sent !== want.sent || total.received !== want.received)) fail('Price pages', `The calculator at ${path} priced ${n(total.sent)} sent and ${n(total.received)} received, not the ${n(want.sent)} and ${n(want.received)} typed.`, file)

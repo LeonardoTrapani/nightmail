@@ -13,11 +13,11 @@ const PRICES = 'https://bird.com/pricing/email.md'
 // bird.com/docs/knowledge-base/billing/plans-and-pricing). A month costs its deposit or its emails, whichever is more.
 // Two plans can be the cheapest here: Email Startup ($15 deposit, $0.40 per 1,000) and Email Growth 100 ($100 deposit,
 // $0.39 per 1,000), each costing its deposit or its emails, whichever is more; Growth 250's rate is higher, and each
-// Scale plan's deposit ($1,000 and up) is at least what the other two charge up to 2,500,000. At 10,000 Startup's $15
-// deposit is the month. So 'points': only these sizes.
+// Scale plan's deposit ($1,000 and up) is at least what the other two charge up to 2,500,000. At 10,000 and 20,000
+// Startup's $15 deposit is the month. So 'points': only these sizes.
 const RATES = '| Monthly balance deposit | $15 | $100 | $250 | $1,000 | $2,500 | $5,000 | $10,000 | | Transactional email rate per 1,000 | $0.40 | $0.39 | $0.45 | $0.35 | $0.30 | $0.25 | $0.20 |'
 const plan = (deposit: number, rate: number) => (size: number): Tier => ({ size, cents: Math.max(deposit, size / 1000 * rate), source: read(PRICES, RATES) })
-const SIZES = [10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000]
+const SIZES = [10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000]
 const offer: Offer = {
   id: 'bird', vendor: 'Bird', name: 'Bird', pricing: BIRD, checked: CHECKED, unit: 'emails', ladder: 'points',
   counts: 'emails sent, from a monthly deposit',

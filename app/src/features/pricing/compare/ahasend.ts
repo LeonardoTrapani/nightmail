@@ -14,7 +14,7 @@ const PRICES = 'https://ahasend.com/pricing.md'
 const RATES = read(PRICES, 'Pro … $10 / €9 / £8 per month, includes 25,000 emails per month. … 25,000 to 1,000,000 emails: $10 / €9 / £8 base, plus $0.50 / €0.45 / £0.40 per 1000 emails')
 const pro = (size: number): Tier => ({ size, cents: 1_000 + Math.max(0, size - 25_000) / 1000 * 50, source: RATES })
 const free = read(PRICES, 'Includes 1000 emails per month, up to a maximum of 1000 emails. … Yes: 3 domains (Limited to 3 sending domains in the free plan)')
-const SIZES = [10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
+const SIZES = [10_000, 20_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
 const offer: Offer = {
   id: 'ahasend', vendor: 'AhaSend', name: 'AhaSend', pricing: AHASEND, checked: CHECKED, unit: 'emails', ladder: 'points',
   counts: 'emails sent and received',

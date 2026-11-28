@@ -122,9 +122,11 @@ type Fit = { tier: Tier; cents: number; extra: number } | 'no' | 'unknown'
 // the extra units it sells on top, where it does), the emails and the seats. On a 'points' offer only a size that was
 // read (or one below a plan's smallest tier) has one, and when that tier's sends are too few, the bigger tier that would
 // hold them wasn't read.
+/** Whether a plan sells to this many seats and this size at all, before any tier. */
+const admits = (plan: Plan, size: number, u: Usage) =>
+  !(plan.seats && plan.seats.count !== null && u.seats > plan.seats.count) && !(plan.max && size > plan.max.size)
 function fit(offer: Offer, plan: Plan, size: number, u: Usage): Fit {
-  if (plan.seats && plan.seats.count !== null && u.seats > plan.seats.count) return 'no'
-  if (plan.max && size > plan.max.size) return 'no'
+  if (!admits(plan, size, u)) return 'no'
   const holds = (t: Tier) => (t.sends === undefined || u.sent <= t.sends) && (t.receives === undefined || u.received <= t.receives) && (t.emails === undefined || u.sent + u.received <= t.emails)
   if (offer.ladder === 'complete') {
     const options = plan.tiers.filter(holds).flatMap(tier => {
@@ -147,16 +149,17 @@ export function quote(offer: Offer, u: Usage): Quote {
   const priced = fits.flatMap(({ plan, fit }) => typeof fit === 'object' ? [{ plan, ...fit }] : []).sort((a, b) => a.cents - b.cents)
   const best = priced[0]
   // A $0 plan is the cheapest whatever the unknowns cost; otherwise an unknown plan might be cheaper.
-  if (best && (best.cents === 0 || !fits.some(f => f.fit === 'unknown'))) return { kind: 'price', plan: best.plan, tier: best.tier, cents: best.cents, extra: best.extra, payg: payg(offer, size, best.cents) }
+  if (best && (best.cents === 0 || !fits.some(f => f.fit === 'unknown'))) return { kind: 'price', plan: best.plan, tier: best.tier, cents: best.cents, extra: best.extra, payg: payg(offer, size, u, best.cents) }
   if (!best && offer.beyond && fits.every(f => f.fit === 'no')) return { kind: 'unpublished', ...offer.beyond }
   return { kind: 'unchecked' }
 }
 // Opting into pay-as-you-go instead: a smaller paid tier plus its overage buckets, when that costs less. Only within the
-// sizes the vendor's tiers reach: past them its page names no price.
-function payg(offer: Offer, size: number, price: number) {
+// sizes the vendor's tiers reach: past them its page names no price. A plan that doesn't take the seats or the size
+// (SendGrid Essentials and its one teammate) sells no pay-as-you-go either.
+function payg(offer: Offer, size: number, u: Usage, price: number) {
   let found: { plan: Plan; tier: Tier; buckets: number; cents: number } | null = null
   if (offer.ladder !== 'complete' || size > Math.max(...offer.plans.flatMap(plan => plan.tiers.map(t => t.size)))) return null
-  for (const plan of offer.plans) for (const tier of plan.tiers) {
+  for (const plan of offer.plans.filter(plan => admits(plan, size, u))) for (const tier of plan.tiers) {
     if (tier.overage === undefined || tier.size >= size) continue
     const buckets = Math.ceil((size - tier.size) / 1000), total = tier.cents + buckets * tier.overage
     if (total < price && (!found || total < found.cents)) found = { plan, tier, buckets, cents: total }

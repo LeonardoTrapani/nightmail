@@ -94,6 +94,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-theme:active { transform: scale(.94); }
 @media (hover: hover) and (pointer: fine) { .ev-theme:hover { color: var(--color-text); } }
 .ev-theme:focus-visible { color: var(--color-text); }
+.ev-theme[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 .ev-issues-button { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-8); height: var(--control-height); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text); font: inherit; white-space: nowrap; }
 .ev-issues-button > svg { width: 14px; height: 14px; color: var(--color-success); }
 .ev-picker-sheet .ui-action-sheet__label { flex: 1 1 auto; min-width: 0; }
@@ -107,6 +108,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 :is(.ev-more[data-active], .ev-details[aria-expanded='true']) { background: var(--color-active-bg); color: var(--color-text); }
 @media (hover: hover) and (pointer: fine) { :is(.ev-more, .ev-details):hover { color: var(--color-text); transition-duration: 0ms, 0ms, 160ms; } }
 :is(.ev-more, .ev-details):focus-visible { color: var(--color-text); }
+:is(.ev-more[data-active], .ev-details[aria-expanded='true']):focus-visible { background: var(--color-control-pressed); }
 :is(.ev-more, .ev-details):active { transform: scale(.97); }
 /* The score's slot holds the widest score (100 · A+), so the button keeps its width while the check runs. */
 .ev-details__count { display: inline-flex; align-items: center; justify-content: flex-end; min-width: 7ch; height: var(--leading-sm); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
@@ -159,14 +161,17 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
   .ei-issues__link { grid-column: 2 / -1; justify-self: start; }
 }
 
-/* A frame: its email's height before it loads, the next document fading in over the last. The email is its own sheet:
-   no edge line; it reads by the matte or surface around it. Keyboard focus on it brightens its caption instead. */
+/* A frame: its email's height before it loads, the next document loading behind the shown one (data-shown, on top and
+   opaque with the frame's own fill, so nothing shows through) until it swaps in, whole, with no fade. The email is its
+   own sheet: no edge line; it reads by the matte or surface around it. Keyboard focus on it brightens its caption
+   instead. Pending washes the frame toward its fill only after 150ms, so a quick switch never dims, and clears at once. */
 .email-frame { position: relative; flex: none; box-sizing: content-box; overflow: clip; border-radius: var(--radius-sm); background: var(--color-layer-1); transition: width 200ms var(--ease-out-strong), height 200ms var(--ease-out-strong); }
 .email-frame[data-first] { transition: none; }
 .ev:has(iframe:focus-visible) .ev-caption__label { color: var(--color-text); }
-.email-frame iframe { position: absolute; top: 0; left: 0; display: block; border: 0; outline: 0; background: transparent; transform-origin: 0 0; opacity: 0; transition: opacity 200ms ease-out; }
-.email-frame iframe[data-loaded] { opacity: 1; }
-.email-frame[data-pending] iframe[data-loaded] { opacity: .5; }
+.email-frame iframe { position: absolute; top: 0; left: 0; display: block; border: 0; outline: 0; background: transparent; transform-origin: 0 0; }
+.email-frame iframe[data-shown] { z-index: 1; background: var(--color-layer-1); }
+.email-frame::after { content: ''; position: absolute; inset: 0; z-index: 2; background: var(--color-layer-1); opacity: 0; pointer-events: none; }
+.email-frame[data-pending]::after { opacity: .5; transition: opacity 150ms ease-out 150ms; }
 .email-frame--empty { display: grid; place-items: center; height: 160px; }
 /* The source and the plain text: the email's own text on its own surface; the source in mono. */
 .email-source, .email-text { margin: 0; padding: var(--space-16); border-radius: var(--radius-sm); white-space: pre-wrap; overflow-wrap: anywhere; }

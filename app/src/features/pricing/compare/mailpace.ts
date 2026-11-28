@@ -17,7 +17,7 @@ const CALCULATOR: Record<number, string> = {
   1_000_000: '1,000,000 emails => $1,000.00 … The first 10,000 emails $10.00 The next 990,000 emails $990.00',
 }
 const scaling = (size: number): Tier => ({ size, cents: 1_000 + (size - 10_000) / 1000 * 100, source: CALCULATOR[size] ? read(MAILPACE, CALCULATOR[size]) : RATE })
-const SIZES = [10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
+const SIZES = [10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
 const offer: Offer = {
   id: 'mailpace', vendor: 'MailPace', name: 'MailPace', pricing: MAILPACE, checked: CHECKED, unit: 'emails', ladder: 'points',
   counts: 'emails sent and received',

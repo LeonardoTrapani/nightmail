@@ -8,7 +8,9 @@ import { useRegionCatalog, useRegionDiscovery } from '../../data/regions'
 import { accountStatus, ratePercent, rateStatus } from '../../lib/reputation'
 import { campaignEditable, pendingEmailStatuses, type Campaign, type ChartPoint, type LogEntry, type Overview, type SesDiscovery, type TimeRange } from '../../data/types'
 import { DataTable, EmptyState, ErrorState, Icon, PageHeader, SectionHeader, Select, StatusBadge, Tabs } from '../../components/ui'
-import { Crossfade, useMorph, useTween } from '../../components/motion'
+import { RollingNumber } from '@kitlangton/rolling-number/react'
+import '@kitlangton/rolling-number/styles.css'
+import { Crossfade, useMorph } from '../../components/motion'
 import { date, label, number, percent } from '../../lib/format'
 import { NextSteps, SidebarScore, StandingCard, useNextSteps, useSenderScore } from '../score'
 // `logColumns` here are Overview's compact set of Logs' columns (skeletons.tsx).
@@ -155,41 +157,50 @@ const swap = 200
 // Four figures in one ruled strip, each a link to the mail it counts: Logs' sent mail with that status, over the same
 // range and stream. Emails and Delivered carry their buckets as inline sparkbars; a rate names its limit beside the
 // figure and carries a 20-cell gauge that ends there (5% bounces, 0.1% complaints; each cell a twentieth of it): the
-// data blue below half the limit, amber from half, red at it. Every number tweens (tabular figures; a hint is laid out
-// from its right edge, so a new value moves nothing) and the bars morph or crossfade.
+// data blue below half the limit, amber from half, red at it. Every number rolls to a new value (never on first paint:
+// tabular mono figures; a hint is laid out from its right edge, so a new value moves nothing) and the bars morph or
+// crossfade.
 export const BOUNCE_LINE = 0.05, COMPLAINT_LINE = 0.001
 // An hour's rate counts only with enough mail for it to mean something: one bounce in four emails is not a trend.
 const BAND_VOLUME = 20
 type Zone = 'ok' | 'near' | 'over'
 const zone = (rate: number, limit: number): Zone => rate >= limit ? 'over' : rate >= limit / 2 ? 'near' : 'ok'
 const hourRate = (part: number, sent: number) => sent >= BAND_VOLUME ? part / sent : 0
-// A rate too small for two decimals keeps a third, so one complaint never reads as 0.00%.
-const rateText = (rate: number) => rate > 0 && rate < 0.0001 ? percent(rate, 3) : percent(rate)
+// A rate at its own precision: none at 0% and 100%, else `digits` decimals (one for delivered and bounced, two for
+// complaints, whose limit is 0.1%), and more where it would round to zero, so one complaint never reads as 0%.
+function rateDigits(rate: number, digits: number) {
+  if (rate <= 0 || rate >= 1) return 0
+  while (digits < 4 && Math.round(rate * 10 ** (digits + 2)) === 0) digits++
+  return digits
+}
+const rateFormat = (rate: number, digits: number): Intl.NumberFormatOptions => { const d = rateDigits(rate, digits); return { style: 'percent', minimumFractionDigits: d, maximumFractionDigits: d } }
+const rateText = (rate: number, digits = 1) => new Intl.NumberFormat('en-US', rateFormat(rate, digits)).format(rate)
+const ROLL = 450
+const COUNT: Intl.NumberFormatOptions = {}, CHANGE: Intl.NumberFormatOptions = { style: 'percent', maximumFractionDigits: 0, signDisplay: 'exceptZero' }
 const limitText = (limit: number) => percent(limit, limit < 0.01 ? 1 : 0)
 // No mail in the period: the four wells are one quiet well that says so in their place (a new workspace's: none yet).
 const periods: Record<TimeRange, string> = { '24h': 'the last 24 hours', '7d': 'the last 7 days', '30d': 'the last 30 days' }
 function Facts({ data, range, stream, fresh }: { data: Overview; range: TimeRange; stream: 'all' | 'transactional' | 'marketing'; fresh: boolean }) {
-  const sent = useTween(data.sent, swap), delivered = useTween(data.sent ? data.delivered / data.sent : 0, swap), bounced = useTween(data.sent ? data.bounced / data.sent : 0, swap), complaints = useTween(data.sent ? data.complaints / data.sent : 0, swap)
-  const deliveredCount = useTween(data.delivered, swap), bouncedCount = useTween(data.bounced, swap), complaintCount = useTween(data.complaints, swap)
-  const change = useTween(data.previousSent ? (data.sent - data.previousSent) / data.previousSent : undefined, swap)
   const to = (status?: string) => logsHref(`/logs?view=sent${status ? `&status=${status}` : ''}${stream === 'all' ? '' : `&stream=${stream}`}`, range)
   const warm = () => void preloadRouteChunk('/logs')
+  const of = (part: number) => data.sent ? part / data.sent : 0
+  const change = data.previousSent ? (data.sent - data.previousSent) / data.previousSent : null
   const tiles = [
-    { title: factTitles[0], to: to(), hint: data.previousSent ? `${change >= 0 ? '+' : ''}${percent(change, 0)}` : '', value: number(Math.round(sent)), columns: data.points.map(p => p.sent), tone: 'sent' as const },
-    { title: factTitles[1], to: to('delivered'), hint: number(Math.round(deliveredCount)), value: data.sent ? percent(delivered) : '—', columns: data.points.map(p => p.delivered), tone: 'delivered' as const },
-    { title: factTitles[2], to: to('bounced'), hint: number(Math.round(bouncedCount)), value: data.sent ? rateText(bounced) : '—', rate: data.sent ? data.bounced / data.sent : 0, limit: BOUNCE_LINE },
-    { title: factTitles[3], to: to('complained'), hint: number(Math.round(complaintCount)), value: data.sent ? rateText(complaints) : '—', rate: data.sent ? data.complaints / data.sent : 0, limit: COMPLAINT_LINE },
+    { title: factTitles[0], to: to(), hint: change === null ? null : { value: change, format: CHANGE }, value: data.sent, format: COUNT, columns: data.points.map(p => p.sent), tone: 'sent' as const },
+    { title: factTitles[1], to: to('delivered'), hint: { value: data.delivered, format: COUNT }, value: of(data.delivered), format: rateFormat(of(data.delivered), 1), columns: data.points.map(p => p.delivered), tone: 'delivered' as const },
+    { title: factTitles[2], to: to('bounced'), hint: { value: data.bounced, format: COUNT }, value: of(data.bounced), format: rateFormat(of(data.bounced), 1), rate: of(data.bounced), limit: BOUNCE_LINE, digits: 1 },
+    { title: factTitles[3], to: to('complained'), hint: { value: data.complaints, format: COUNT }, value: of(data.complaints), format: rateFormat(of(data.complaints), 2), rate: of(data.complaints), limit: COMPLAINT_LINE, digits: 2 },
   ]
   if (!data.sent) return <div className="ov-kpi ov-kpi--empty" role="status"><div className="ov-kpi__head"><span>{factTitles[0]}</span></div><p>{fresh ? 'No emails yet.' : `No ${stream === 'all' ? '' : `${stream} `}emails in ${periods[range]}.`}</p></div>
   return <>{tiles.map(tile => <Link key={tile.title} to={tile.to} className="ov-kpi" data-zone={tile.limit === undefined ? undefined : zone(tile.rate, tile.limit)} onPointerEnter={warm} onFocus={warm}>
-    <div className="ov-kpi__head"><span>{tile.title}</span><span className="ov-kpi__hint"><span>{tile.hint}</span></span></div>
-    <div className="ov-kpi__value"><span className="ov-kpi__figure">{tile.value}</span>{tile.limit !== undefined && <span className="ov-kpi__limit">· {limitText(tile.limit)} max</span>}</div>
-    {tile.limit === undefined ? <Crossfade id={buckets(data.points)} className="ov-kpi__spark"><Columns values={tile.columns} tone={tile.tone} /></Crossfade> : <div className="ov-kpi__spark ov-kpi__spark--gauge"><Gauge rate={tile.rate} limit={tile.limit} label={`${tile.title} rate`} /></div>}
+    <div className="ov-kpi__head"><span>{tile.title}</span><span className="ov-kpi__hint">{tile.hint && <RollingNumber value={tile.hint.value} locales="en-US" format={tile.hint.format} duration={ROLL} />}</span></div>
+    <div className="ov-kpi__value"><RollingNumber className="ov-kpi__figure" value={tile.value} locales="en-US" format={tile.format} duration={ROLL} />{tile.limit !== undefined && <span className="ov-kpi__limit">· {limitText(tile.limit)} max</span>}</div>
+    {tile.limit === undefined ? <Crossfade id={buckets(data.points)} className="ov-kpi__spark"><Columns values={tile.columns} tone={tile.tone} /></Crossfade> : <div className="ov-kpi__spark ov-kpi__spark--gauge"><Gauge rate={tile.rate} limit={tile.limit} digits={tile.digits} label={`${tile.title} rate`} /></div>}
   </Link>)}</>
 }
-function Gauge({ rate, limit, label }: { rate: number; limit: number; label: string }) {
+function Gauge({ rate, limit, digits, label }: { rate: number; limit: number; digits: number; label: string }) {
   const lit = rate > 0 ? Math.min(20, Math.max(1, Math.ceil(rate / limit * 20))) : 0
-  return <span className="ov-gauge" data-zone={zone(rate, limit)} role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={limit} aria-valuenow={rate} aria-valuetext={`${rateText(rate)} of a ${limitText(limit)} limit`}>{Array.from({ length: 20 }, (_, i) => <i key={i} data-on={i < lit || undefined} />)}</span>
+  return <span className="ov-gauge" data-zone={zone(rate, limit)} role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={limit} aria-valuenow={rate} aria-valuetext={`${rateText(rate, digits)} of a ${limitText(limit)} limit`}>{Array.from({ length: 20 }, (_, i) => <i key={i} data-on={i < lit || undefined} />)}</span>
 }
 // Group granular buckets (144–180 points) into up to 24 crisp bars for the KPI mini-sparkbars.
 function downsample(values: number[], bars = 24) {
@@ -208,10 +219,11 @@ function Columns({ values: raw, tone }: { values: number[]; tone: 'sent' | 'deli
 }
 
 function Chart({ data, stale }: { data: Overview; stale: boolean }) {
+  const display = displayBuckets(data.points)
   return <section className="ov-chart" aria-label="Sending activity" data-stale={stale || undefined}>
     <div className="ov-chart__head"><span className="ov-label">Activity</span><span className="ov-legend" aria-hidden="true" data-hidden={!data.sent || undefined}><span><i className="ov-key--sent" />Emails</span><span><i className="ov-key--bounces" />Bounced</span><span><i className="ov-key--complaints" />Complaints</span></span></div>
     {/* Nothing to draw: the period's time axis alone, since the figures above already say there was no mail. */}
-    <Crossfade id={data.sent ? buckets(data.points) : 'empty'} className="ov-chart__plot"><ActivityChart data={data} empty={!data.sent} /></Crossfade>
+    <Crossfade id={data.sent ? buckets(display.points) : 'empty'} className="ov-chart__plot"><ActivityChart data={data} points={display.points} step={display.step} empty={!data.sent} /></Crossfade>
   </section>
 }
 
@@ -264,11 +276,6 @@ function ReputationSummary({ report, regionId }: { report: SesDiscovery | undefi
 }
 
 // Three whole-number steps with ~10% headroom so peaks breathe cleanly below the top gridline.
-// Light 3-bucket centered smoothing [0.25, 0.5, 0.25] for display only (tooltip always reads raw bucket counts).
-function smoothSeries(values: number[]) {
-  if (values.length < 4) return values
-  return values.map((v, i) => i === 0 ? 0.75 * v + 0.25 * values[1] : i === values.length - 1 ? 0.25 * values[i - 1] + 0.75 * v : 0.25 * values[i - 1] + 0.5 * v + 0.25 * values[i + 1])
-}
 function niceMax(value: number) {
   const padded = Math.max(1, value) * 1.1
   const raw = padded / 3, base = 10 ** Math.floor(Math.log10(raw))
@@ -285,8 +292,26 @@ const HOUR = 3_600_000, DAY = 86_400_000
 const bucketOf = (points: ChartPoint[]) => points.length > 1 ? Math.max(60_000, Date.parse(points[1].at) - Date.parse(points[0].at)) : HOUR
 const clock = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
 const day = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
-function bucketLabel(points: ChartPoint[], i: number, domainStart: number, domainEnd: number) {
-  const step = bucketOf(points), start = Math.max(domainStart, Date.parse(points[i].at)), end = Math.min(domainEnd, Date.parse(points[i].at) + step)
+// The API's buckets (ten minutes over 24h, an hour over 7d, four over 30d) are too fine to read as a line: a quiet day
+// draws as a row of spikes. The chart sums them into at most MAX_SHOWN buckets on round UTC steps (30 minutes, 3 hours,
+// 12 hours), and its curve, readout and labels all read those, so what it draws is what the readout says.
+const SHOWN_STEPS = [30, 60, 120, 180, 240, 360, 720, 1440].map(minutes => minutes * 60_000), MAX_SHOWN = 60
+function displayBuckets(points: ChartPoint[]): { points: ChartPoint[]; step: number } {
+  const raw = bucketOf(points)
+  const step = points.length <= MAX_SHOWN ? raw : SHOWN_STEPS.find(s => s >= raw && s % raw === 0 && (points.length - 1) * raw / s <= MAX_SHOWN) ?? raw
+  if (step === raw) return { points, step }
+  const out: ChartPoint[] = []
+  let key = NaN
+  for (const p of points) {
+    const k = Math.floor(Date.parse(p.at) / step)
+    if (k !== key) { key = k; out.push({ at: new Date(k * step).toISOString(), sent: 0, delivered: 0, bounced: 0, complaints: 0 }) }
+    const into = out[out.length - 1]
+    into.sent += p.sent; into.delivered += p.delivered; into.bounced += p.bounced; into.complaints += p.complaints
+  }
+  return { points: out, step }
+}
+function bucketLabel(points: ChartPoint[], step: number, i: number, domainStart: number, domainEnd: number) {
+  const start = Math.max(domainStart, Date.parse(points[i].at)), end = Math.min(domainEnd, Date.parse(points[i].at) + step)
   if (step >= DAY) return day(start)
   return `${day(start)}, ${clock(start)}–${clock(end)} UTC`
 }
@@ -344,11 +369,11 @@ function Line({ xs, ys, minY, maxY, tone, keep = () => true }: { xs: number[]; y
   return path ? <path d={path} className={`ov-line ov-line--${tone}`} /> : null
 }
 // The activity chart: spans the exact [periodStart, periodEnd] window end to end (left edge to right edge "Now"), with
-// missing buckets zero-filled so there are no gaps or cutoffs. Emails draw as a smooth monotone line with a subtle wash
-// scaled strictly to visible data; bounces and complaints appear as count-scaled baseline markers only in buckets where
-// they are > 0, and a hover crosshair + readout inspect exact raw bucket counts. New counts over the same buckets morph.
-function ActivityChart({ data, empty = false }: { data: Overview; empty?: boolean }) {
-  const target = data.points
+// missing buckets zero-filled so there are no gaps or cutoffs. Emails draw as a monotone line (never below zero, never
+// past a peak) over a wash that fades to nothing at the baseline; bounces and complaints appear as count-scaled
+// baseline markers only in buckets where they are > 0, and a hover crosshair + readout inspect each bucket's counts.
+// New counts over the same buckets morph.
+function ActivityChart({ data, points: target, step, empty = false }: { data: Overview; points: ChartPoint[]; step: number; empty?: boolean }) {
   const washId = useId()
   const [active, setActive] = useState<number | null>(null)
   // The buckets are one tab stop (the last one focused, else the newest); the arrow keys, Home and End step between them.
@@ -364,12 +389,8 @@ function ActivityChart({ data, empty = false }: { data: Overview; empty?: boolea
     return () => observer.disconnect()
   }, [])
   const n = target.length
-  const step = bucketOf(target)
   const rawSent = target.map(p => p.sent)
-  // Smooth 10-minute buckets (24h) lightly for display only; keep 1h/4h spikes exact and tooltip always raw.
-  const plotSent = step < HOUR ? smoothSeries(rawSent) : rawSent
-  const visibleSentMax = Math.max(0, ...plotSent)
-  const shown = useMorph([...plotSent, niceMax(visibleSentMax)], swap)
+  const shown = useMorph([...rawSent, niceMax(Math.max(0, ...rawSent))], swap)
   if (!n && !empty) return <EmptyState title="No activity" />
   const sent = shown.slice(0, n), max = Math.max(1, shown[n])
   const compact = width < 520, height = 135, top = 10, bottom = height - 22, left = compact ? 38 : 48, right = width - (compact ? 26 : 36)
@@ -396,23 +417,27 @@ function ActivityChart({ data, empty = false }: { data: Overview; empty?: boolea
     setActive(nearest(event.clientX, box.left))
   }
   const dot = (x: number, y: number, tone: string, key: string, r = 2.75) => <circle key={key} cx={x} cy={y} r={r} className={`ov-dot ov-dot--${tone}`} />
+  // Rules and the crosshair sit on the pixel grid, so a 1px line is one device pixel wide, not two half-lit ones.
+  const crisp = (v: number) => Math.round(v) + .5
+  const ticks = domainTicks(domainStart, domainEnd, left, right, compact ? 64 : 84).map(t => <text key={t.key} x={t.x} y={height - 6} textAnchor={t.anchor} className="chart-label">{t.text}</text>)
   const point = active === null ? undefined : target[active]
   if (empty) return <div ref={container} className="ov-activity">
     <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="No emails in this period">
-      <line x1={left} x2={right} y1={bottom} y2={bottom} className="chart-grid chart-grid--base" />
-      {domainTicks(domainStart, domainEnd, left, right, compact ? 64 : 84).map(t => <text key={t.key} x={t.x} y={height - 6} textAnchor={t.anchor} className="chart-label">{t.text}</text>)}
+      <line x1={left} x2={right} y1={crisp(bottom)} y2={crisp(bottom)} className="chart-grid chart-grid--base" />
+      {ticks}
     </svg>
   </div>
   const washPath = n > 1 ? `M ${xs[0].toFixed(2)} ${bottom} L ${xs[0].toFixed(2)} ${emailsY[0].toFixed(2)} ${monotone(xs, emailsY, top, bottom).join(' ')} L ${xs[lastIdx].toFixed(2)} ${bottom} Z` : ''
   return <div ref={container} className="ov-activity" onMouseLeave={() => setActive(null)} onPointerDown={scrub} onPointerMove={scrub}>
     <svg viewBox={`0 0 ${width} ${height}`} role="group" aria-label="Emails per bucket; bounces and complaints marked on the baseline where present">
       <defs>
-        <linearGradient id={washId} x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={washId} gradientUnits="userSpaceOnUse" x1="0" y1={top} x2="0" y2={bottom}>
           <stop offset="0%" className="ov-wash-stop ov-wash-stop--top" />
+          <stop offset="55%" className="ov-wash-stop ov-wash-stop--mid" />
           <stop offset="100%" className="ov-wash-stop ov-wash-stop--bot" />
         </linearGradient>
       </defs>
-      {[0, 1, 2, 3].map(i => { const y = top + i * (bottom - top) / 3; return <g key={i}><line x1={left} x2={right} y1={y} y2={y} className={i === 3 ? 'chart-grid chart-grid--base' : 'chart-grid'} /><text x={left - 8} y={y + 3.5} textAnchor="end" className="chart-label">{axisNumber(max * (1 - i / 3), compact)}</text></g> })}
+      {[0, 1, 2, 3].map(i => { const y = top + i * (bottom - top) / 3; return <g key={i}><line x1={left} x2={right} y1={crisp(y)} y2={crisp(y)} className={i === 3 ? 'chart-grid chart-grid--base' : 'chart-grid'} /><text x={left - 8} y={y + 3.5} textAnchor="end" className="chart-label">{axisNumber(max * (1 - i / 3), compact)}</text></g> })}
       {washPath && <path d={washPath} fill={`url(#${washId})`} className="ov-wash" />}
       <Line xs={xs} ys={emailsY} minY={top} maxY={bottom} tone="sent" />
       {target.map((p, i) => <g key={p.at}>
@@ -421,21 +446,22 @@ function ActivityChart({ data, empty = false }: { data: Overview; empty?: boolea
       </g>)}
       {active === null && <text x={right + 8} y={emailsY[lastIdx] + 3.5} className="chart-label ov-end ov-end--sent">{axisNumber(target[lastIdx].sent, compact)}</text>}
       {active !== null && <g>
-        <line x1={xs[active]} x2={xs[active]} y1={top} y2={bottom} className="ov-crosshair" />
-        {dot(xs[active], emailsY[active], 'sent', 'e', 3.25)}
+        <line x1={crisp(xs[active])} x2={crisp(xs[active])} y1={top} y2={bottom} className="ov-crosshair" />
+        <circle cx={xs[active]} cy={emailsY[active]} r={7} className="ov-halo" />
+        {dot(xs[active], emailsY[active], 'sent', 'e', 3.5)}
         {target[active].bounced > 0 && dot(xs[active], bottom - 3.5, 'bounces', 'b', Math.max(3.4, pipRadius(target[active].bounced, 2.3, 4.4)))}
         {target[active].complaints > 0 && dot(xs[active], target[active].bounced > 0 ? bottom - 11 : bottom - 3.5, 'complaints', 'c', Math.max(3.6, pipRadius(target[active].complaints, 2.8, 4.8)))}
       </g>}
-      {domainTicks(domainStart, domainEnd, left, right, compact ? 64 : 84).map(t => <text key={t.key} x={t.x} y={height - 6} textAnchor={t.anchor} className="chart-label">{t.text}</text>)}
+      {ticks}
       {target.map((p, i) => {
         const x0 = i === 0 ? left : (xs[i - 1] + xs[i]) / 2, x1 = i === lastIdx ? right : (xs[i] + xs[i + 1]) / 2
         return <rect key={p.at} x={x0} y={0} width={Math.max(1, x1 - x0)} height={bottom} fill="transparent" data-point={i} tabIndex={i === Math.min(stop ?? lastIdx, lastIdx) ? 0 : -1} role="button"
-          aria-label={`${bucketLabel(target, i, domainStart, domainEnd)}: ${number(p.sent)} emails, ${p.sent ? percent(p.delivered / p.sent, 1) : '—'} delivered, ${p.bounced} bounced, ${p.complaints} complaints`}
+          aria-label={`${bucketLabel(target, step, i, domainStart, domainEnd)}: ${number(p.sent)} emails, ${number(p.delivered)} delivered, ${number(p.bounced)} bounced, ${number(p.complaints)} complaints`}
           onMouseEnter={() => setActive(i)} onFocus={() => { setActive(i); setStop(i) }} onBlur={() => setActive(null)}
           onKeyDown={event => { const next = event.key === 'ArrowRight' ? Math.min(lastIdx, i + 1) : event.key === 'ArrowLeft' ? Math.max(0, i - 1) : event.key === 'Home' ? 0 : event.key === 'End' ? lastIdx : null; if (next === null) return; event.preventDefault(); event.currentTarget.parentElement?.querySelector<SVGElement>(`[data-point="${next}"]`)?.focus() }} />
       })}
     </svg>
-    {point && active !== null && <Readout point={point} label={bucketLabel(target, active, domainStart, domainEnd)} style={readoutAt(xs[active], width, compact ? 176 : 220)} />}
+    {point && active !== null && <Readout point={point} label={bucketLabel(target, step, active, domainStart, domainEnd)} compact={compact} style={readoutAt(xs[active], width, compact ? 196 : 228)} />}
   </div>
 }
 // One readout beside the crosshair, on the side with room for it and never past the plot's edges.
@@ -443,12 +469,19 @@ function readoutAt(x: number, width: number, readout: number): CSSProperties {
   const after = x + 12
   return { left: Math.max(0, Math.min(width - readout, after + readout <= width ? after : x - 12 - readout)), width: readout }
 }
-function Readout({ point: p, label, style }: { point: ChartPoint; label: string; style: CSSProperties }) {
-  const bounceRate = p.sent ? p.bounced / p.sent : 0
-  return <div className="ov-readout" role="status" style={style}><strong>{label}</strong>
-    <span><i className="ov-key--sent" />Emails<b>{number(p.sent)}</b></span>
-    <span><i className="ov-key--delivered" />Delivered<b>{p.sent ? percent(p.delivered / p.sent, 1) : '—'}</b></span>
-    <span><i className="ov-key--bounces" />Bounced<b>{number(p.bounced)}<em data-zone={zone(hourRate(p.bounced, p.sent), BOUNCE_LINE)}>{p.sent ? percent(bounceRate, 1) : '—'}</em></b></span>
-    <span><i className="ov-key--complaints" />Complaints<b>{number(p.complaints)}</b></span>
+// Four rows in fixed columns: the key, the name, the count and its share of the emails sent, each figure right-aligned
+// in tabular mono so the digits line up down the column. A bucket with no mail has counts of 0 and no shares.
+function Readout({ point: p, label, compact, style }: { point: ChartPoint; label: string; compact: boolean; style: CSSProperties }) {
+  const share = (part: number, digits: number) => p.sent ? rateText(part / p.sent, digits) : ''
+  const rows = [
+    { key: 'sent', name: 'Emails', count: p.sent, share: '' },
+    { key: 'delivered', name: 'Delivered', count: p.delivered, share: share(p.delivered, 1) },
+    { key: 'bounces', name: 'Bounced', count: p.bounced, share: share(p.bounced, 1), zone: zone(hourRate(p.bounced, p.sent), BOUNCE_LINE) },
+    { key: 'complaints', name: 'Complaints', count: p.complaints, share: share(p.complaints, 2), zone: zone(hourRate(p.complaints, p.sent), COMPLAINT_LINE) },
+  ]
+  return <div className={compact ? 'ov-readout ov-readout--compact' : 'ov-readout'} role="status" style={style}><strong>{label}</strong>
+    <div className="ov-readout__rows">{rows.map(row => <Fragment key={row.key}>
+      <i className={`ov-key--${row.key}`} /><span>{row.name}</span><b>{number(row.count)}</b><em data-zone={row.share && row.zone !== 'ok' ? row.zone : undefined}>{row.share}</em>
+    </Fragment>)}</div>
   </div>
 }
