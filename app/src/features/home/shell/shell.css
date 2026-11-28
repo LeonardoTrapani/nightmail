@@ -35,7 +35,7 @@ html[data-shell='off'] #home-shell { display: none; }
 /* Until the poster is in: the same picture, small and soft (first.avif), under it. */
 #home-shell .hs-first { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
 #home-shell .fac-consent a { text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; }
-/* A browser that has had a dashboard gets its button (the hero has no strip under it then); pressed before the
+/* A browser that has signed in (theme.js: data-member) gets its button (the hero has no strip under it then); pressed before the
    page's code is in, Get started shows it is on its way. */
 #home-shell .fac-cta.hs-member, html[data-member] #home-shell .fac-cta.hs-visitor, html[data-member] #home-shell .fac-under { display: none; }
 html[data-member] #home-shell .fac-cta.hs-member { display: flex; }

@@ -1,16 +1,23 @@
-/* A public price page (page.tsx): the homepage television's type and colours (home/tv/tv.css, whose airmail label
-   this uses) on its room's dark, whatever the system's theme, with the dashboard's 53 px table rows. Flat: no light
-   behind the words. app/price-pages.ts inlines what a page uses of this, tv.css and the app's stylesheet. */
+/* A public price page (page.tsx): the homepage television's type (home/tv/tv.css, whose airmail label this uses) on the
+   room, the dark the brand keeps in either theme (tokens.css: --room-*), under the site's bar in its room tone
+   (components/PublicHeader.tsx). Borderless, as the console is: a table's head and its marked row are solid bars, a
+   row or a question under the pointer takes the room's raised step, and nothing is ruled off. Flat: no light behind
+   the words. app/price-pages.ts inlines what a page uses of this, tv.css and the app's stylesheet. */
 :root:has(.pp) { color-scheme: dark; }
-:root:has(.pp) body { background: #050607; }
+:root:has(.pp) body { background: var(--room-deep); }
 .pp {
-  --bg: #050607;
-  --ink: #ECEBE8;
-  --soft: #C2C1BD;
-  --faint: #8C8B88;
-  --ours: #9DAEFF;
-  --line: rgb(236 235 232 / 11%);
-  --bar: rgb(40 62 200 / 26%);
+  /* The brand's ink as the dark theme has it, whatever the system's theme: the room is dark in both. */
+  --color-brand-ink: #9DAEFF;
+  --bg: var(--room-deep);
+  --ink: var(--room-ink);
+  --soft: var(--room-soft);
+  --faint: var(--room-faint);
+  --ours: var(--color-brand-ink);
+  --raised: var(--room-raised);
+  --bar: var(--color-brand-bar);
+  /* How far a bar (a table's head, a row, a question) reaches past the column either side, so its words keep the
+     column's edges. */
+  --bleed: 12px;
   /* The label's sizes are the set's (tv.css, --h and --table): a page lays it out as if beside a set this tall. */
   --h: 560px;
   --table: .155;
@@ -22,30 +29,33 @@
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
 }
-/* The wordmark in the page's own colours, whatever the system's theme gives the dashboard's (app.css, --color-logo). */
-.pp .nightmail-logo { color: inherit; }
-.pp a { color: inherit; text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; text-decoration-color: rgb(236 235 232 / 35%); }
-@media (hover: hover) { .pp a:hover { text-decoration-color: currentColor; } }
+/* The page's links are underlined words (the bar's are its own: public-header.css). */
+.pp a:where(:not(.public-header *)) { color: inherit; text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; text-decoration-color: color-mix(in srgb, var(--ink) 35%, transparent); }
+@media (hover: hover) { .pp a:where(:not(.public-header *)):hover { text-decoration-color: currentColor; } }
 /* Focus shows the hover cue, never a ring (the homepage's rule, and the console's). */
 .pp :focus-visible { outline: none; }
-.pp a:focus-visible { color: var(--ink); text-decoration-color: currentColor; }
+.pp a:where(:not(.public-header *)):focus-visible { color: var(--ink); text-decoration-color: currentColor; }
 
-/* Where the page sits, in the corner: the wordmark (home), then the crumbs, each carrying the slash before it. */
-.pp-top { box-sizing: border-box; max-width: calc(720px + 48px); margin: 0 auto; padding: 12px 24px 0; }
-.pp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; margin: 0; padding: 0; list-style: none; color: var(--faint); font: 700 12px / 1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
-.pp-crumbs li { display: inline-flex; align-items: center; gap: 10px; white-space: nowrap; }
+/* Where the page sits: one small line over the verdict, on the column's left edge, each crumb carrying the slash before
+   it and the page's own a step brighter. Home is the bar's wordmark. A crumb's link takes a thumb's press round its
+   word. */
+.pp-top { box-sizing: border-box; max-width: calc(720px + 48px); margin: 0 auto; padding: 42px 24px 0; }
+.pp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1ch; margin: 0; padding: 0; list-style: none; color: var(--faint); font: 400 11px / 14px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
+.pp-crumbs li { display: inline-flex; align-items: center; gap: 1ch; white-space: nowrap; }
 .pp-crumbs li + li::before { content: '/'; }
-.pp .pp-crumbs a { display: inline-flex; align-items: center; min-height: 44px; color: var(--soft); text-decoration: none; }
-.pp-crumbs [aria-current] { color: var(--ink); }
-.pp-crumbs .nightmail-wordmark { --logo-cap: 12px; }
+.pp .pp-crumbs a { position: relative; text-decoration: none; transition: color 150ms; }
+.pp .pp-crumbs a::after { content: ''; position: absolute; inset: -15px -6px; }
+@media (hover: hover) { .pp .pp-crumbs a:hover { color: var(--ink); } }
+.pp-crumbs [aria-current] { color: var(--soft); }
 
 .pp-col { box-sizing: border-box; max-width: calc(720px + 48px); margin: 0 auto; padding: 0 24px; }
 
 /* The verdict: its lines in the television's type (the set's on-screen caps), the first in the screen's periwinkle,
    the size and the day under them a step above the table's labels, then the way in. */
-.pp-hero { padding-top: 56px; }
-/* As large as the longest line fits the column, at most 64 px: an OpenTUI Mono capital is .6 of the size wide. */
-.pp-verdict { margin: 0; font: 700 clamp(22px, calc(min(100vw - 40px, 720px) / (var(--chars, 14) * .62)), 64px) / 1.06 var(--font-mono); letter-spacing: -.01em; text-transform: uppercase; text-wrap: balance; }
+.pp-hero { padding-top: 12px; }
+/* As large as the longest line fits the column (a phone's is the window less 16 px either side), at most 64 px: an
+   OpenTUI Mono capital is .6 of the size wide. */
+.pp-verdict { margin: 0; font: 700 clamp(22px, calc(min(100vw - 32px, 720px) / (var(--chars, 14) * .62)), 64px) / 1.06 var(--font-mono); letter-spacing: -.01em; text-transform: uppercase; text-wrap: balance; }
 .pp-line { display: block; }
 .pp-line[data-lead] { color: var(--ours); }
 /* The verdict as the television draws its type (home/tv/tv.tsx, the tube's shader, FRAG), still and in CSS, only on
@@ -66,15 +76,19 @@
 .pp-parts > span { position: relative; padding-left: 3ch; text-wrap: balance; }
 .pp-parts .pp-dot { position: absolute; top: 0; left: 0; width: 3ch; text-align: center; }
 .pp-way { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 28px; }
+/* Painted, the way in is there for a visitor and for someone signed in (page.tsx, Way), and the one for this browser is shown. */
+html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way[data-reader='visitor'] { display: none; }
 /* The airmail label at an ordinary button's size: 44 px tall in all, a thumb's press, the button itself (its striped
    edge is its own border, so the whole label takes the press), the edge 4 px, thinned with the height (the homepage's
-   is 1.25% of the set's height: tv.css, .chyp), its words 15 px. The stripes are tv.css's: red, paper, blue, paper. */
-.pp .pp-label { display: inline-grid; width: auto; padding: 0; background: none; box-shadow: 0 2px 5px rgb(0 0 0 / 70%); }
-.pp .pp-label .chyp-go { box-sizing: border-box; height: 44px; padding: 0 14px; border: 4px solid #F6F1E3; border-image: repeating-linear-gradient(-45deg, #D23B2D 0 5px, #F6F1E3 0 10px, #2F4FA8 0 15px, #F6F1E3 0 20px) 4; font-size: 15px; letter-spacing: .02em; word-spacing: -.12em; text-decoration: none; color: #0A0B0F; }
+   is 1.25% of the set's height: tv.css, .chyp), its words 15 px. The stripes are tv.css's: red, paper, blue, paper.
+   The paper is the brand's object paper and the words its ink (--color-logo, set here so it is the ink in either
+   theme: on the dark theme's own it would be paper on paper). */
+.pp .pp-label { --color-logo: #0A0B0F; display: inline-grid; width: auto; padding: 0; background: none; box-shadow: 0 2px 5px rgb(0 0 0 / 70%); }
+.pp .pp-label .chyp-go { box-sizing: border-box; height: 44px; padding: 0 14px; border: 4px solid var(--paper-object); border-image: repeating-linear-gradient(-45deg, #D23B2D 0 5px, var(--paper-object) 0 10px, #2F4FA8 0 15px, var(--paper-object) 0 20px) 4; font-size: 15px; letter-spacing: .02em; word-spacing: -.12em; text-decoration: none; color: var(--color-logo); }
 /* Join the waitlist and Open dashboard, the longer wordings, a step smaller (as tv.css sets them on the homepage). */
 .pp .pp-label .chyp-go .srt-cta-wait, .pp .pp-label a.chyp-go { font-size: 13px; }
 .pp-consent { margin: 0; color: var(--faint); font-size: 12px; line-height: 16px; text-wrap: balance; }
-.pp .pp-consent a { text-decoration-color: rgb(140 139 136 / 50%); }
+.pp .pp-consent a { text-decoration-color: color-mix(in srgb, var(--faint) 50%, transparent); }
 
 /* The page under the verdict. The first section (the price table) follows it closely; the rest are spaced apart. */
 .pp-section { margin-top: 56px; }
@@ -83,33 +97,37 @@
 .pp-p { margin: 12px 0 0; text-wrap: pretty; }
 .pp-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 0; padding-left: 1.1em; text-wrap: pretty; }
 
-/* A table: the dashboard's 53 px rows, figures in the page's mono, Nightmail's in periwinkle, the size the verdict
-   quotes under the set's blue bar, what the figures assume under it. */
-.pp-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+/* A table, borderless as the console's are: 52 px rows with no rule between them, figures in the page's mono,
+   Nightmail's in periwinkle; its head a solid bar a step off the room, the size the verdict quotes under the brand's
+   bar, a row under the pointer on the room's raised step; what the figures assume under it. Every bar has rounded ends
+   and reaches --bleed past the column either side (the table is that much wider, and its end cells padded by it), so
+   the words in a row's first and last cells keep the column's edges. */
+.pp-table { width: calc(100% + 2 * var(--bleed)); margin-inline: calc(-1 * var(--bleed)); border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
 .pp-table + .pp-table { margin-top: 32px; }
-.pp-table caption { caption-side: bottom; padding-top: 12px; color: var(--faint); font-size: 12px; line-height: 18px; text-align: left; text-wrap: pretty; }
-.pp-table th, .pp-table td { height: 53px; padding: 0 12px; border-bottom: 1px solid var(--line); font: 700 15px / 1.2 var(--font-mono); text-align: left; }
+.pp-table caption { caption-side: bottom; padding: 12px var(--bleed) 0; color: var(--faint); font-size: 12px; line-height: 18px; text-align: left; text-wrap: pretty; }
+.pp-table th, .pp-table td { box-sizing: border-box; height: 52px; padding: 0 12px; font: 700 15px / 1.2 var(--font-mono); text-align: left; transition: background-color 150ms; }
+.pp-table tr > :first-child { padding-left: var(--bleed); border-radius: var(--radius-sm) 0 0 var(--radius-sm); }
+.pp-table tr > :last-child { padding-right: var(--bleed); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
 .pp-table [data-align='end'] { text-align: right; white-space: nowrap; }
-.pp-table thead th { height: 36px; color: var(--faint); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+/* The head: a 32 px bar, 4 px clear of the first row (drawn behind each cell's words, in a cell 4 px taller). */
+.pp-table thead th { position: relative; z-index: 0; height: 36px; padding-bottom: 4px; color: var(--faint); font: 400 11px / 14px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
+.pp-table thead th::before { content: ''; position: absolute; z-index: -1; inset: 0 0 4px; border-radius: inherit; background: var(--raised); }
 .pp-table tbody th { text-transform: uppercase; letter-spacing: .02em; }
-.pp-table th:first-child { padding-left: 0; }
-.pp-table th:last-child, .pp-table td:last-child { padding-right: 0; }
 .pp-table [data-ours], .pp-table tr:has([data-nightmail-sent]) > * { color: var(--ours); }
 .pp-table thead [data-ours] { color: var(--faint); }
-/* The bar reaches a little past the column either side, so the row's words keep the column's edges. */
-.pp-table tr[data-mark] > * { background: var(--bar); }
-.pp-table tr[data-mark] > :first-child { box-shadow: -12px 0 0 var(--bar); }
-.pp-table tr[data-mark] > :last-child { box-shadow: 12px 0 0 var(--bar); }
 .pp-table td[data-last] { color: var(--soft); font: 400 14px / 1.3 var(--font-body); }
 /* A service's name is its row's link, as tall as a thumb's press. */
 .pp .pp-table tbody a { display: flex; align-items: center; min-height: 44px; text-decoration: none; }
-@media (hover: hover) { .pp-table tbody tr:has(a:hover) > * { background: var(--bar); } }
-.pp-table tbody tr:has(a:focus-visible) > * { background: var(--bar); }
+@media (hover: hover) { .pp-table tbody tr:hover > * { background: var(--raised); } }
+.pp-table tbody tr:has(a:focus-visible) > * { background: var(--raised); }
+.pp-table tbody tr[data-mark] > * { background: var(--bar); }
 
-/* The questions, for agents and crawlers: closed rows that open on a tap or a key. */
-.pp-qa { border-bottom: 1px solid var(--line); }
-.pp-qa:first-of-type { border-top: 1px solid var(--line); }
-.pp-qa summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 44px; padding: 8px 0; cursor: pointer; list-style: none; -webkit-tap-highlight-color: transparent; }
+/* The questions, for agents and crawlers: closed rows that open on a tap or a key, each a bar under the pointer as a
+   table's rows are, with nothing ruled between them. */
+.pp-qa { margin-inline: calc(-1 * var(--bleed)); }
+.pp-qa summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 44px; padding: 8px var(--bleed); border-radius: var(--radius-sm); cursor: pointer; list-style: none; transition: background-color 150ms; -webkit-tap-highlight-color: transparent; }
+@media (hover: hover) { .pp-qa summary:hover { background: var(--raised); } }
+.pp-qa summary:focus-visible { background: var(--raised); }
 .pp-qa summary::-webkit-details-marker { display: none; }
 .pp-qa summary::after { content: '+'; content: '+' / ''; flex: none; color: var(--faint); font: 700 15px / 1 var(--font-mono); }
 .pp-qa[open] summary::after { content: '−'; content: '−' / ''; }
@@ -118,15 +136,15 @@
 .pp-qa p a { overflow-wrap: anywhere; }
 @media (hover: hover) { .pp-qa summary:hover :is(h3, .pp-qa-q) { color: var(--ink); } }
 .pp-qa summary:focus-visible :is(h3, .pp-qa-q), .pp-qa[open] :is(h3, .pp-qa-q) { color: var(--ink); }
-/* How a page compared, closed, straight under its table: one more row, the table's last rule its top edge. */
-.pp-qa.pp-method { margin-top: 0; border-top: 0; }
+/* How a page compared, closed, straight under its table: one more row. */
+.pp-qa.pp-method { margin-top: 4px; }
 .pp-method p { overflow-wrap: anywhere; }
-.pp-qa p { margin: 0 0 14px; color: var(--soft); font-size: 14px; line-height: 1.55; text-wrap: pretty; }
+.pp-qa p { margin: 0 var(--bleed) 14px; color: var(--soft); font-size: 14px; line-height: 1.55; text-wrap: pretty; }
 /* The facts under the table: one line each. */
 #facts .pp-list { gap: 6px; margin: 0; }
 #facts .pp-list li { padding-left: .2em; }
 #facts .pp-list li::marker { color: var(--ours); }
-.pp-print { margin-top: 48px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--faint); font-size: 12px; line-height: 18px; }
+.pp-print { margin-top: 48px; color: var(--faint); font-size: 12px; line-height: 18px; }
 .pp-print p { margin: 0; overflow-wrap: anywhere; }
 .pp-print p + p { margin-top: 6px; }
 /* The page's related pages and the site's, one quiet row of links (wrapping), each on one line. */
@@ -148,45 +166,42 @@
 .pp-tube li[data-ours] { color: #9DAEFF; }
 
 @media (max-width: 640px) {
-  .pp-top { padding: 4px 20px 0; }
-  .pp-crumbs .nightmail-wordmark { --logo-cap: 11px; }
-  /* The page's own crumb is its heading here: read out, not shown, so the trail stays on one line. */
-  .pp-crumbs li:nth-child(n + 3):last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .pp-col, .pp-end { padding-inline: 20px; }
-  .pp-hero { padding-top: 28px; }
+  /* A phone: the column starts on the bar's left edge, 16 px in, and a bar reaches 8 px past it. */
+  .pp { --bleed: 8px; }
+  .pp-top { padding: 20px 16px 0; }
+  .pp-col, .pp-end { padding-inline: 16px; }
   .pp-caption { margin-top: 10px; font-size: 12px; }
   .pp-way { margin-top: 22px; }
   .pp-section { margin-top: 48px; }
   .pp-hero + .pp-section { margin-top: 32px; }
   .pp-table th, .pp-table td { padding: 0 8px; font-size: 14px; }
-  .pp-table th:first-child { padding-left: 0; }
-  .pp-table th:last-child, .pp-table td:last-child { padding-right: 0; }
   .pp-table tbody th { font-size: 13px; line-height: 1.25; }
   /* A table with a plan's name in its last column: each row a grid, the plan's name under the two prices. */
   .pp-table[data-fold] { display: flex; flex-direction: column; }
   .pp-table[data-fold] caption { order: 2; }
   .pp-table[data-fold] thead, .pp-table[data-fold] tbody { display: block; }
-  /* Each row its own grid, its two figure columns a fixed width so they line up from row to row. */
-  .pp-table[data-fold] tr { display: grid; grid-template-columns: minmax(0, 1fr) 5.2em 6.4em; column-gap: 16px; align-items: center; min-height: 53px; border-bottom: 1px solid var(--line); }
+  /* Each row its own grid and its own bar, its two figure columns a fixed width so they line up from row to row. */
+  .pp-table[data-fold] tr { display: grid; grid-template-columns: minmax(0, 1fr) 5.2em 6.4em; column-gap: 16px; align-items: center; min-height: 52px; padding-inline: var(--bleed); border-radius: var(--radius-sm); transition: background-color 150ms; }
   .pp-table[data-fold] thead th { white-space: normal; line-height: 1.25; }
-  .pp-table[data-fold] tr[data-mark] { background: var(--bar); box-shadow: -8px 0 0 var(--bar), 8px 0 0 var(--bar); }
-  .pp-table[data-fold] tr[data-mark] > * { background: none; box-shadow: none; }
-  .pp-table[data-fold] thead tr { min-height: 36px; }
-  .pp-table[data-fold] th, .pp-table[data-fold] td { height: auto; padding: 0; border: 0; }
-  .pp-table[data-fold] tbody tr:has([data-last]:not(:empty)) { padding: 9px 0; }
+  .pp-table[data-fold] thead th::before { content: none; }
+  .pp-table[data-fold] thead tr { min-height: 32px; margin-bottom: 4px; padding-block: 4px; background: var(--raised); }
+  .pp-table[data-fold] th, .pp-table[data-fold] td { height: auto; padding: 0; border-radius: 0; }
+  .pp-table[data-fold] tbody tr > * { background: none; }
+  .pp-table[data-fold] tbody tr:has(a:focus-visible) { background: var(--raised); }
+  .pp-table[data-fold] tbody tr[data-mark] { background: var(--bar); }
+  .pp-table[data-fold] tbody tr:has([data-last]:not(:empty)) { padding-block: 9px; }
   .pp-table[data-fold] [data-last] { grid-column: 2 / -1; text-align: right; color: var(--faint); font-size: 12px; line-height: 16px; }
   .pp-table[data-fold] td[data-last]:empty, .pp-table[data-fold] thead [data-last] { display: none; }
   .pp .pp-stage { padding: 0 20px; }
   .pp .pp-stage .chy-col { --h: calc((100vw - 20px) / 1.3587); padding-top: 8px; }
   .pp .pp-stage .chy-set { left: 0; }
   .pp-end nav { gap: 0 16px; }
-  .pp-table:not([data-fold]) tr[data-mark] > :first-child { box-shadow: -8px 0 0 var(--bar); }
-  .pp-table:not([data-fold]) tr[data-mark] > :last-child { box-shadow: 8px 0 0 var(--bar); }
 }
+@media (max-width: 640px) and (hover: hover) { .pp-table[data-fold] tbody tr:not([data-mark]):hover { background: var(--raised); } }
 @media (max-width: 400px) {
   /* The narrowest phones: a table of several sizes in a step smaller type. */
   .pp-table:not([data-fold]) th, .pp-table:not([data-fold]) td { padding: 0 5px; font-size: 12px; }
-  .pp-table:not([data-fold]) th:first-child { padding-left: 0; }
-  .pp-table:not([data-fold]) th:last-child, .pp-table:not([data-fold]) td:last-child { padding-right: 0; }
+  .pp-table:not([data-fold]) tr > :first-child { padding-left: var(--bleed); }
+  .pp-table:not([data-fold]) tr > :last-child { padding-right: var(--bleed); }
   .pp-table:not([data-fold]) thead th { font-size: 10px; }
 }

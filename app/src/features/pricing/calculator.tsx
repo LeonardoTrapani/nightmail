@@ -103,9 +103,9 @@ export function PricingBoard({ start }: { start?: Start }) {
         {PRESETS.map(p => <button key={p.name} type="button" className="cb-preset" aria-pressed={preset === p}
           onClick={() => { play('key'); change(Object.fromEntries(FIELDS.map(({ key }) => [key, formatCount(p.size[key])])) as Values) }}>{p.name}</button>)}
       </div>
-      {start?.button('cb-key cb-key-start')}
+      {start?.member ? <>{start.button('cb-key cb-key-start hs-visitor')}{start.member('cb-key cb-key-start hs-member')}</> : start?.button('cb-key cb-key-start')}
     </div>
-    {start && !start.signedIn && <><SignInConsent className="cb-consent cb-consent-hero" /><WaitlistLine className="cb-consent cb-consent-hero cb-full" full={start.full} /></>}
+    {start && !start.signedIn && <><SignInConsent className={`cb-consent cb-consent-hero${start.member ? ' hs-visitor' : ''}`} /><WaitlistLine className={`cb-consent cb-consent-hero cb-full${start.member ? ' hs-visitor' : ''}`} full={start.full} /></>}
     <div className="cb-print">
       <p>Nightmail charges {nightmail.perThousand} per 1,000 emails sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month.</p>
       <Terms floor={floor} />

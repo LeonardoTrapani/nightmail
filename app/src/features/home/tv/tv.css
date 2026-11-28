@@ -22,13 +22,15 @@
 :root:has(.chy) body { background: #050607; }
 /* Nothing on this page shows a focus ring (Ryan's call: a ring round a photographed object breaks the picture). */
 .chy :focus, .chy :focus-visible { outline: none; }
-/* The source, in the page's top right corner, clear of the picture: GitHub's mark in the terms line's grey, with a
-   thumb's room round it. */
-.chy-github { position: absolute; z-index: 3; top: calc(12px + env(safe-area-inset-top, 0px)); right: calc(14px + env(safe-area-inset-right, 0px)); display: grid; place-items: center; width: 40px; height: 40px; color: var(--faint); transition: color .15s; -webkit-tap-highlight-color: transparent; }
-.chy-github svg { width: 20px; height: 20px; }
-.chy-github:active { color: var(--ink); }
-@media (hover: hover) { .chy-github:hover { color: var(--ink); } }
-.chy-col { --table: .155; --h: min((100dvh - 112px) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; max-width: 48rem; margin: 0 auto; padding: 24px 0 20px; text-align: center; }
+/* The site's bar (components/PublicHeader.tsx, its room tone) lies across the top of the room, over the page: the page
+   keeps its one screen, and the set stands clear of the bar (--bar, its height: one row, two on a phone), under the
+   remote when that is carried up there. Only its controls take a press. The set is as tall as leaves room for the bar,
+   the table's front edge, the way in's line and the two lines of terms under it (--h's 106 px, with the page's own
+   edges), so the whole page is one screen. */
+.chy > .public-header[data-tone] { position: absolute; z-index: 3; inset: env(safe-area-inset-top, 0px) 0 auto; pointer-events: none; }
+.chy > .public-header > * { pointer-events: auto; }
+.chy-col { --table: .155; --bar: 0px; --h: min((100dvh - 106px - var(--bar)) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; max-width: 48rem; margin: 0 auto; padding: calc(var(--bar) + 12px) 0 20px; text-align: center; }
+.chy-home .chy-col { --bar: var(--topbar-height); }
 
 
 /* The scene is one photograph: the television on its table in a dark room, lit by its own screen, the glass open so
@@ -41,7 +43,7 @@
 /* A press on the homepage's set (its glass or its cabinet) changes the channel: it takes a tap without a phone's
    double-tap zoom or grey flash, and a quick run of presses selects nothing. (Not /compare's still copy of the set,
    pricing/page/set.tsx, which is a picture.) */
-main.chy .chy-set { cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
+.chy-home .chy-set { cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
 .chy-set > span { position: absolute; pointer-events: none; }
 /* The wall is the page itself: plain, with the screen's light on it as one smooth pool behind the set. */
 .chy-glow { inset: -42% -52% -24%; background: radial-gradient(closest-side at 46% 50%, rgb(var(--tint, 96 124 190) / 26%), rgb(var(--tint, 96 124 190) / 13%) 36%, rgb(var(--tint, 96 124 190) / 4%) 68%, transparent); opacity: min(var(--light), 1.3); }
@@ -142,10 +144,9 @@ main.chy .chy-set { cursor: pointer; touch-action: manipulation; -webkit-tap-hig
 @media (max-width: 640px) {
   .chy { padding: 0 20px 24px; }
   /* the page's foot padding is part of the first screen, so the page does not scroll by it */
-  /* the set starts under the mark in the corner, which is smaller here */
-  .chy-col { --h: calc((100vw - 20px) / 1.3587); min-height: calc(100dvh - 24px); justify-content: flex-start; padding-top: calc(38px + env(safe-area-inset-top, 0px)); }
-  .chy-github { top: calc(0px + env(safe-area-inset-top, 0px)); right: calc(4px + env(safe-area-inset-right, 0px)); }
-  .chy-github svg { width: 18px; height: 18px; }
+  /* the set starts under the bar, which is two rows here */
+  .chy-col { --h: calc((100vw - 20px) / 1.3587); min-height: calc(100dvh - 24px); justify-content: flex-start; padding-top: calc(var(--bar) + env(safe-area-inset-top, 0px)); }
+  .chy-home .chy-col { --bar: calc(2 * var(--topbar-height) + 4px); }
   .chy-set { left: 0; }
   /* The rest of the screen is shared out, so none of it is left empty at the foot: the way in stands in the middle of
      what is under the table (the empty first item balances the terms line), and the terms are at the foot. The
@@ -155,9 +156,12 @@ main.chy .chy-set { cursor: pointer; touch-action: manipulation; -webkit-tap-hig
   .chy-notice { position: absolute; top: calc(100% + 10px); left: 0; right: 0; min-height: 0; }
   .chy-under::before { content: ''; }
 }
-/* The shortest phones: the gaps close up a little, so the page still fits its screen with the mark above the set. */
-@media (max-width: 640px) and (max-height: 600px) {
-  .chy-under { gap: 46px; }
+/* A short screen (a phone's browser with its own bars showing): the way in stands straight under the table, with
+   nothing above it to balance the terms, and the gap closes up to the notice's two lines, so the page still fits its
+   screen with the bar's two rows above the set. */
+@media (max-width: 640px) and (max-height: 750px) {
+  .chy-under { gap: 44px; }
+  .chy-under::before { content: none; }
   .chy-notice { top: calc(100% + 6px); }
 }
 

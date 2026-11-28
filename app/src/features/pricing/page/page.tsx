@@ -1,12 +1,13 @@
 import { Fragment, type CSSProperties, type ReactNode } from 'react'
 import { SignInConsent } from '../../../components/LegalLinks'
-import { NightmailWordmark } from '../../../components/NightmailLogo'
 import type { Start } from '../board'
 import { dayOf, type Source } from '../prices'
 import { answerRuns, linesOf, plain, type Block, type Inline, type PageDoc, type Question, type Table, type Text } from './shape'
 
 // A public price page, drawn from its data (shape.ts): a comparison (comparison.ts), the comparisons' index (hub.ts), or
-// any page made in that shape. The verdict first, in the homepage television's type and colours on its room's dark: the
+// any page made in that shape. The site's bar across the top (`header`: view.tsx and prerender.tsx give it, the public
+// pages' own in its room tone), then where the page sits, a small line over the verdict. The verdict, in the homepage
+// television's type and colours on its room's dark: the
 // heading's lines, Nightmail's in the screen's periwinkle, a small caption with the size and the day, and the way in, the
 // television's airmail label at an ordinary button's size with the sign-in terms under it. Then the page's sections (the
 // first, the price table, straight under the verdict, its heading for screen readers only), the questions, the related
@@ -40,13 +41,16 @@ function Caption({ text }: { text: Text }) {
  *  (home/tv/tv.css, .chyp) at an ordinary button's size. Painted (page/prerender.tsx) it is a visitor's Get started; the
  *  app's (view.tsx) signs in with the page's focus, says Join the waitlist when no place is open (home/signups-open.ts),
  *  and is Open dashboard for someone signed in. Under it for a visitor, only the terms signing in agrees to: the button's
- *  own words say when it is a waitlist. */
+ *  own words say when it is a waitlist. Painted, the page can't tell its reader, so it has the way in twice (start.member):
+ *  a visitor's with the terms, and a member's without, and shows the one for this browser (page.css, by public/theme.js's
+ *  data-member), so the app's page taking its place moves nothing under it. */
 function Way({ start }: { start?: Start }) {
   if (!start) return null
-  return <div className="pp-way">
-    <div className="chyp chyp-under pp-label">{start.button('chyp-go')}</div>
-    {!start.signedIn && <SignInConsent className="pp-consent" />}
+  const way = (button: ReactNode, terms: boolean, reader?: 'visitor' | 'member') => <div className="pp-way" data-reader={reader}>
+    <div className="chyp chyp-under pp-label">{button}</div>
+    {terms && <SignInConsent className="pp-consent" />}
   </div>
+  return start.member ? <>{way(start.button('chyp-go'), true, 'visitor')}{way(start.member('chyp-go'), false, 'member')}</> : way(start.button('chyp-go'), !start.signedIn)
 }
 
 /** The trademark sentence: in a page's "How we compared" where it has one, else in its small print. */
@@ -59,12 +63,13 @@ function Heading({ doc, id }: { doc: PageDoc; id?: string }) {
   return <h1 id={id} className="pp-verdict" style={{ '--chars': chars } as CSSProperties}>{lines.map((line, i) => <span key={i} className="pp-line" data-lead={lines.length > 1 && i === 0 ? '' : undefined}>{i > 0 && ' '}<Run text={line} /></span>)}</h1>
 }
 
-/** Where the page sits: the wordmark (home), then each crumb; a crumb carries the slash before it, so a line never ends
- *  on one. */
+/** Where the page sits, the line over the verdict: each crumb after home (the bar's wordmark is the way there); a crumb
+ *  carries the slash before it, so a line never ends on one. */
 function Crumbs({ doc }: { doc: PageDoc }) {
-  return <header className="pp-top"><nav aria-label="Breadcrumb"><ol className="pp-crumbs">{doc.crumbs.map((crumb, i) => <li key={crumb.path}>
-    {i === 0 ? <a href="/" aria-label="nightmail home"><NightmailWordmark /></a> : i === doc.crumbs.length - 1 ? <span aria-current="page">{crumb.name}</span> : <a href={crumb.path}>{crumb.name}</a>}
-  </li>)}</ol></nav></header>
+  const crumbs = doc.crumbs.slice(1)
+  return <nav className="pp-top" aria-label="Breadcrumb"><ol className="pp-crumbs">{crumbs.map((crumb, i) => <li key={crumb.path}>
+    {i === crumbs.length - 1 ? <span aria-current="page">{crumb.name}</span> : <a href={crumb.path}>{crumb.name}</a>}
+  </li>)}</ol></nav>
 }
 
 /** A table: figures right-aligned in the page's mono, a row marked under the screen's blue bar (the size the verdict
@@ -100,14 +105,15 @@ function Checked({ sources }: { sources: Source[] }) {
   return <p>{days.map((day, d) => { const on = pages.filter(source => source.checked === day); return <Fragment key={day}>{`${d === 0 ? 'Checked ' : '; '}${dayOf(day)} on `}{on.map((source, i) => <Fragment key={source.url}>{join(i, on.length)}<a href={source.url} target="_blank" rel="noopener noreferrer">{pageName(source.url)}</a></Fragment>)}</Fragment> })}.</p>
 }
 
-// (Home is the wordmark at the top; API docs last, the first to go when a row would pass six.)
+// (Home is the bar's wordmark; API docs last, the first to go when a row would pass six.)
 const SITE_LINKS = [{ title: 'Pricing', path: '/pricing' }, { title: 'Compare', path: '/compare' }, { title: 'Terms', path: '/legal/terms' }, { title: 'Privacy', path: '/legal/privacy' }, { title: 'API docs', path: '/docs' }]
 
-export function PricePageView({ doc, set, start }: { doc: PageDoc; set?: ReactNode; start?: Start }) {
+export function PricePageView({ doc, set, start, header }: { doc: PageDoc; set?: ReactNode; start?: Start; header?: ReactNode }) {
   const method = doc.sections.flatMap(section => section.blocks).find(block => block.kind === 'table' && block.method), folded = method !== undefined
   // At most six, the page's own related pages first; /compare keeps all of its own (the index of the vendor and use pages).
   const links = [...doc.related, ...SITE_LINKS].filter((link, i, all) => link.path !== doc.path && all.findIndex(other => other.path === link.path) === i).slice(0, doc.path === '/compare' ? undefined : 6)
   return <div className="pp" data-set={set ? '' : undefined}>
+    {header}
     <Crumbs doc={doc} />
     {set}
     <main className="pp-col">

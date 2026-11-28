@@ -86,9 +86,10 @@ function homeShell(): Plugin {
       if (entry.length !== 1 || styles.length !== 1 || !html.includes('<script src="/theme.js"></script>') || !html.includes('<div id="root"></div>')) return this.error('index.html is not shaped as home.html expects: one entry module and one stylesheet, theme.js, #root.')
 
       // The page as the app first renders it for a visitor. For someone signed in it differs only in the way in (Open
-      // dashboard: home/start.tsx's DashboardLink, which needs the app's data to render, so it is written out here) and
-      // the line under the table (tv.tsx: the visitor's, from its Pricing link on). Both are in the page, and theme.js's
-      // data-member (a browser that has had a dashboard) picks the one shown.
+      // dashboard: home/start.tsx's DashboardLink, which needs the app's data to render, so it is written out here),
+      // the line under the table (tv.tsx: the visitor's, from its Pricing link on) and the bar's action (which
+      // components/PublicHeader.tsx draws both of itself, with no session). Both are in the page, and theme.js's
+      // data-member (a browser that has likely signed in) picks the one shown.
       const { module: tv } = await runnerImport<typeof import('./src/features/home/tv/tv.tsx')>(TV, { root, configFile: false, logLevel: 'error', plugins: [renderOnly] })
       const [{ createElement }, { renderToStaticMarkup }, { MemoryRouter }] = await Promise.all([import('react'), import('react-dom/server'), import('react-router')])
       const visitor: HomeStart = { signedIn: false, onSignIn() {}, onSignInIntent() {}, busy: false, waitUntil: null }

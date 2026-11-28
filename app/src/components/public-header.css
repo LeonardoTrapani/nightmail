@@ -16,8 +16,11 @@
 .public-header__nav a:focus-visible { background: var(--color-hover); color: var(--color-text); }
 .public-header__nav a[aria-current] { background: var(--color-active-bg); color: var(--color-text); font-weight: var(--font-weight-medium); }
 
-/* The icons: a page's own control, the repository and the theme switch, each a square of the control's height. */
+/* The icons: a page's own control (a button: a price page's Sound, which takes the ink while it is on), the repository
+   and the theme switch, each a square of the control's height. */
 .public-header__tools { display: flex; align-items: center; gap: var(--space-4); margin-inline-start: auto; }
+button.public-header__icon { border: 0; background: none; }
+button.public-header__icon[aria-pressed='true'] { color: var(--color-text); }
 .public-header__icon, .public-header .ui-button.ui-icon-button { position: relative; display: inline-grid; flex: none; place-items: center; width: var(--public-control); height: var(--public-control); padding: 0; border-radius: var(--radius-sm); color: var(--color-muted); transition: color var(--motion-duration) var(--ease-standard), background-color var(--motion-duration) var(--ease-standard); }
 @media (hover: hover) and (pointer: fine) { .public-header__icon:hover { background: var(--color-hover); color: var(--color-text); } }
 .public-header__icon:focus-visible { background: var(--color-hover); color: var(--color-text); }
@@ -27,6 +30,9 @@
 .public-header__label { display: grid; place-items: center; font-variant-numeric: tabular-nums; }
 .public-header__label > span { grid-area: 1 / 1; display: inline-flex; visibility: hidden; }
 .public-header__label > [data-shown] { visibility: visible; }
+/* A page painted at build time has both actions (PublicHeader.tsx), and shows the one for its reader: Open dashboard
+   where this browser has signed in (public/theme.js, data-member), Get started for anyone else. */
+html:not([data-member]) .public-header__action[data-reader='member'], html[data-member] .public-header__action[data-reader='visitor'] { display: none; }
 
 /* Touch: a pill, an icon and the action keep a 44 px hit area round their 36 px. */
 @media (pointer: coarse), (max-width: 899px) {

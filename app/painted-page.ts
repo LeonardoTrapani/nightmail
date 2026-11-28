@@ -1,4 +1,4 @@
-import type { Rollup } from 'vite'
+import type { Plugin, Rollup } from 'vite'
 import { pruneCss, usedNames } from './critical-css.ts'
 
 // A public page painted from its HTML alone before any of the app's code: the price pages (price-pages.ts) and the legal
@@ -8,6 +8,14 @@ import { pruneCss, usedNames } from './critical-css.ts'
 // or after 8 s, and the app's page then takes the painted one's place (lib/shell-takeover.ts), in the same frame and at
 // the same place. Where theme.js turns the shell off (html[data-shell=off]: an address it doesn't show, or for a page
 // that asks it, a browser that has signed in), the app draws the page from the start, as on any other page.
+
+/** Where a page is drawn at build time, its stylesheets are the bundle's (paint inlines them), not modules: Vite's
+ *  module runner has no CSS pipeline. */
+export const noCss: Plugin = {
+  name: 'nightmail:no-css', enforce: 'pre',
+  resolveId: source => /\.css(?:\?|$)/.test(source) ? '\0no-css' : null,
+  load: id => id === '\0no-css' ? 'export default ""' : null,
+}
 
 /** Over the app's own page until it takes over, and not at all where theme.js turned it off. Unseen until all of it has
  *  arrived (#root follows it): drawn while its HTML streams in, its rows would grow as the rest arrived. Chrome doesn't

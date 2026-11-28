@@ -5,6 +5,7 @@
 // dashboard for someone signed in. (board.tsx stays free of
 // the session and the dashboard's prefetching, so the pre-merge check can render it.)
 import { useSession } from '../../data/context'
+import { sessionLikely } from '../../data/live'
 import type { HomeStart } from '../home'
 import { StartButton } from '../home/start'
 import { useSignupsFull } from '../home/signups-open'
@@ -17,7 +18,8 @@ export { BoardEnd } from './scene'
 
 export function PriceScene({ comparison, frame }: { comparison?: Comparison | null; frame?: string | null }) {
   const session = useSession()
-  const start: HomeStart = session?.identity ? { signedIn: true }
+  const signedIn = Boolean(session && (session.identity || sessionLikely()))
+  const start: HomeStart = signedIn ? { signedIn: true }
     : { signedIn: false, onSignIn: () => session?.signIn(comparison?.focus), onSignInIntent: event => session?.signInIntent(event, comparison?.focus), busy: session?.signingIn ?? false, waitUntil: session?.signInWaitUntil ?? null }
   const full = useSignupsFull(!start.signedIn)
   const way: Start = { signedIn: start.signedIn, full, button: className => <StartButton start={start} className={className} /> }

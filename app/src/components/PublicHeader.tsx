@@ -26,7 +26,7 @@ const sections: { id: PublicSection; label: string; to: string }[] = [
  * `section`: the one this page is in. `tone`: `surface` for a page in the theme's own surface; `room` for one that is
  * dark in either theme, where the bar has no fill, the wordmark is the brand's paper, there is no theme switch and the
  * action is a quiet control, so the page's own way in stays its primary one. `extra`: a page's own control, before the
- * icons (a price page's Sound).
+ * icons (a price page's Sound: a `public-header__icon` button).
  */
 export function PublicHeader({ section, tone = 'surface', extra }: { section?: PublicSection; tone?: 'surface' | 'room'; extra?: ReactNode }) {
   const session = useSession()
@@ -45,7 +45,11 @@ export function PublicHeader({ section, tone = 'surface', extra }: { section?: P
       <a className="public-header__icon" href={repositoryUrl} target="_blank" rel="noopener" aria-label={`${productName} on GitHub`} title={`${productName} on GitHub`}><GitHubMark /></a>
       {tone === 'surface' && <ThemeToggle />}
     </div>
-    {signedIn ? <DashboardLink className={action} /> : <GetStarted className={action} />}
+    {/* Drawn at build time (a painted page: app/painted-page.ts, app/home-tv.ts) there is no session to tell the reader
+        by, so both actions are in the page and the one for this reader is shown (public-header.css, by public/theme.js's
+        data-member): the bar is laid out once for either, and the app's bar taking its place moves nothing. */}
+    {session === null ? <><GetStarted className={action} reader="visitor" /><a className={action} href="/overview" data-reader="member">Open dashboard</a></>
+      : signedIn ? <DashboardLink className={action} /> : <GetStarted className={action} />}
   </header>
 }
 
@@ -58,12 +62,13 @@ function DashboardLink({ className }: { className: string }) {
 // A visitor's way in: it signs in, back to this page. Its label, the spinner while a sign-in starts and the wait after a
 // refused start (data/context.tsx, signInWaitUntil) share one cell, so the button keeps its width. Busy or held it is
 // unavailable but not disabled, so it keeps keyboard focus and its name; a press is ignored. Drawn at build time it has
-// no session: the page's boot script holds a press on it for the app's own button (home/shell/boot.js).
-function GetStarted({ className }: { className: string }) {
+// no session: the page's boot script holds a press on it for the app's own button (home/shell/boot.js, and the
+// television homepage's home/tv/shell/boot.js).
+function GetStarted({ className, reader }: { className: string; reader?: 'visitor' }) {
   const session = useSession()
   const left = useSecondsLeft(session?.signInWaitUntil), busy = session?.signingIn ?? false
   const shown = left ? 'wait' : busy ? 'busy' : 'idle'
-  return <button type="button" className={className} data-analytics="sign-in/public-header" aria-disabled={shown !== 'idle' || undefined} aria-busy={busy || undefined} aria-label={shown === 'idle' ? undefined : 'Get started'}
+  return <button type="button" className={className} data-reader={reader} data-analytics="sign-in/public-header" aria-disabled={shown !== 'idle' || undefined} aria-busy={busy || undefined} aria-label={shown === 'idle' ? undefined : 'Get started'}
     onClick={shown === 'idle' ? () => session?.signIn() : undefined} onPointerDown={event => session?.signInIntent(event)}>
     <span className="public-header__label">
       <span data-shown={shown === 'idle' || undefined}>Get started</span>

@@ -1,7 +1,6 @@
 import { lazy, use, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
-import { Link, NavLink, useLocation, useSearchParams } from 'react-router'
-import { ThemeToggle } from '../../components/ThemeToggle'
-import { NightmailWordmark } from '../../components/NightmailLogo'
+import { Link, useLocation, useSearchParams } from 'react-router'
+import { PublicHeader } from '../../components/PublicHeader'
 import { EmptyState } from '../../components/ui'
 import { useShellTakeover as usePaintedTakeover } from '../../lib/shell-takeover'
 import { productName } from '../../../../api/src/brand'
@@ -28,14 +27,12 @@ export const fontsReady = Promise.race([
   new Promise(resolve => setTimeout(resolve, 3000)),
 ]).catch(() => {})
 
-const pageLinks = (label: (page: (typeof PRICE_PAGES)[number]) => string) => PRICE_PAGES.filter(page => !page.doc).map(page => <NavLink key={page.path} to={page.path} end>{label(page)}</NavLink>)
-
 /** The app's page under #root: a scene or plain frame (.price-page), or a page drawn from its data (page/page.tsx, .pp),
  *  which takes over from the one each price page's own file paints before this code (app/price-pages.ts, #price-shell). */
 const APP_PAGE = '#root .price-page, #root .pp'
 export const useShellTakeover = () => usePaintedTakeover('price-shell', APP_PAGE)
-/** A price page's frame: a scene (frame.tsx), or for a comparison that doesn't exist, a bar along the top (the
- *  wordmark, the price pages and the theme) over one plain column. title: the tab's whole title. */
+/** A price page's frame: a scene (frame.tsx), or for a comparison that doesn't exist, the site's bar (the public pages'
+ *  own, in Pricing) over one plain column. title: the tab's whole title. */
 function PriceFrame({ title, children, end, scene }: { title: string; children: ReactNode; end?: ReactNode; scene?: boolean }) {
   use(fontsReady)
   useEffect(() => { document.title = title }, [title])
@@ -44,11 +41,7 @@ function PriceFrame({ title, children, end, scene }: { title: string; children: 
   useLayoutEffect(() => { if (opened.current || !painted) window.scrollTo(0, 0); opened.current = true }, [title, painted])
   if (scene) return <SceneFrame end={end}>{children}</SceneFrame>
   return <div className="price-page">
-    <header className="price-header">
-      <Link className="wordmark" to="/" aria-label={`${productName.toLowerCase()} home`}><NightmailWordmark /></Link>
-      <nav className="price-switcher" aria-label="Price pages">{pageLinks(page => page.path === '/pricing' ? 'Calculator' : page.title.replace(`${productName} `, ''))}</nav>
-      <ThemeToggle />
-    </header>
+    <PublicHeader section="pricing" />
     <main className="price-main" id="price-main" tabIndex={-1}>{children}</main>
     <footer className="price-footer">
       <p>Product names belong to their owners and only identify their products. {productName} isn’t affiliated with them.</p>

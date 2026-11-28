@@ -1,7 +1,8 @@
 // The dashboard's design rules, checked by scripts/design-lint (bun run design-lint). Each rule says why it exists and
 // what to use instead, from tokens.css, ui.css and components/ui; the allowlists below are the exceptions the design
-// system itself makes, each with its reason. A rule at level 'report' prints and never fails; set it to 'error' to make
-// the pre-merge check (api/scripts/check-premerge.ts) fail on it. Inline, a CSS line can opt out with
+// system itself makes, each with its reason. Every rule is at level 'error': the pre-merge check
+// (api/scripts/check-premerge.ts) and CI fail on a violation. (A new rule can start at 'report', which prints and never
+// fails, until the code it finds is fixed.) Inline, a CSS line can opt out with
 // `/* stylelint-disable-next-line nightmail/<rule> -- <reason> */`.
 
 /** Files by glob (relative to app/), a CSS rule by its selector, or both. */
@@ -29,7 +30,7 @@ const config = {
   ignore,
   rules: {
     borderless: {
-      level: 'report',
+      level: 'error',
       title: 'No borders or outlines on surfaces',
       why: 'The console is borderless: an area is a solid surface a step off what is under it, a control a solid fill; no hairline, outline or 1px inset shadow draws either (tokens.css, Borderless).',
       use: 'Remove the line. Part areas by a solid step (background: var(--color-layer-1)) or by space (gap: var(--space-12)); show a picked or selected state with a fill (var(--color-active-bg), var(--color-contrast) on a picked control).',
@@ -50,7 +51,7 @@ const config = {
       allow: [email],
     },
     'one-surface-step': {
-      level: 'report',
+      level: 'error',
       title: 'At most one surface step',
       why: 'An area sits on the canvas or one step off it (--color-layer-1 and its aliases: well, card, thead, matte, a tone\'s -bg); a second shade only appears when a panel sits in a panel (tokens.css).',
       use: 'An area: var(--color-layer-1) (or --color-well, --color-card). A control: var(--color-control). A state: the scope\'s var(--color-hover), var(--color-active-bg) or var(--color-pressed). Inside a layer-1 surface, sit on it directly; its controls already take the raised set (app.css).',
@@ -62,7 +63,7 @@ const config = {
       ],
     },
     'token-color': {
-      level: 'report',
+      level: 'error',
       title: 'Colours from tokens',
       // A scope that sets a token again (--color-surface: #FFFFFF on the composer's light email sheet) is not checked.
       why: 'Every colour is a solid token from tokens.css, so both themes and every scope (deep, raised, overlay) stay in step; hue appears only as status inks, markers and chart series.',
@@ -98,14 +99,14 @@ const config = {
       allow: [email],
     },
     'font-family': {
-      level: 'report',
+      level: 'error',
       title: 'Inter and OpenTUI Mono only',
       why: 'The dashboard sets Inter for the interface and OpenTUI Mono for data, through the font tokens and their metric-matched fallbacks.',
       use: 'var(--font-body) (Inter) or var(--font-mono) (OpenTUI Mono); inherit to follow the parent.',
       allow: [email],
     },
     'lucide-icons': {
-      level: 'report',
+      level: 'error',
       title: 'Icons from lucide-react',
       why: 'Every glyph is a static Lucide icon on one size and stroke scale (components/ui/icon.tsx); other packs and hand-drawn SVGs draw at other weights.',
       use: 'Import the glyph from lucide-react and render <Icon icon={Glyph} size="md" /> (components/ui/icon.tsx).',
@@ -121,7 +122,7 @@ const config = {
       ],
     },
     'page-full-width': {
-      level: 'report',
+      level: 'error',
       title: 'Pages run full width',
       why: 'Every dashboard page runs the full width of the canvas (Settings, Billing, domain detail, forms); a cap leaves a page in a column with empty space beside it.',
       use: 'Remove the max-width and let the block fill the page. Keep a reading measure on prose itself (max-width in ch on the <p>).',
@@ -137,7 +138,7 @@ const config = {
       ],
     },
     'no-label-truncation': {
-      level: 'report',
+      level: 'error',
       title: 'Labels are never truncated',
       why: 'A label (navigation, a tab, a field\'s or fact\'s name, a status, a title, a button) reads whole: an ellipsis hides what a control does.',
       use: 'Let the label wrap (drop white-space: nowrap and text-overflow; overflow-wrap: anywhere) or give it room. Long data has components of its own: Identifier for IDs, PrivateAddress for addresses.',

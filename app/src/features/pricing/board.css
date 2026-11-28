@@ -6,7 +6,9 @@
    Every picture is its own file (?no-inline): the build inlines the homepage's kit for its own lazy stylesheet
    (vite.config.ts), and inlined here they would make this stylesheet a quarter of a megabyte. */
 .price-page--board {
-  --cb-paper: oklch(0.955 0.014 92); --cb-text-2: oklch(0.79 0.014 268); --cb-mine: oklch(0.79 0.085 269);
+  /* The brand's own: its paper, and its ink as the dark theme has it (the scene is dark in either theme). */
+  --color-brand-ink: #9DAEFF;
+  --cb-paper: var(--paper); --cb-text-2: oklch(0.79 0.014 268); --cb-mine: var(--color-brand-ink);
   --cb-ease: cubic-bezier(.22, 1, .36, 1); --cb-gutter: 32px;
   /* The scene's tones, darkest to lightest: the wall's shadow, the board's face, a slot, a tile, an edge, a fill, a label, a glyph. */
   --cb-wall: rgb(20 20 20); --cb-face: oklch(0.215 0.006 262); --cb-slot: oklch(0.27 0.005 262); --cb-slot-edge: oklch(0.51 0.006 262);
@@ -19,14 +21,12 @@
   --color-text: var(--cb-paper); --color-muted: var(--cb-text-2); --color-faint: oklch(0.63 0.016 268); --color-border-muted: oklch(1 0 0 / 12%); --color-border: oklch(1 0 0 / 14%); --color-border-strong: oklch(1 0 0 / 32%); --color-hover: oklch(1 0 0 / 6%); --color-focus: var(--cb-mine);
   --srt-name: var(--cb-paper); --srt-text: var(--cb-paper); --srt-text-3: oklch(0.66 0.014 268); --srt-safe-l: env(safe-area-inset-left, 0px); --srt-safe-r: env(safe-area-inset-right, 0px); --srt-ease: var(--cb-ease);
   background: var(--cb-wall); color: var(--cb-paper); color-scheme: dark; -webkit-font-smoothing: antialiased; }
-/* No bar: the scene runs to the window's top edge. The wordmark is a quiet link in its corner, over the wall; the other
-   price pages are in the page's end (board.tsx, BoardEnd). */
+/* The scene runs to the window's top edge, and the site's bar (frame.tsx: components/PublicHeader.tsx in its room tone,
+   the sound switch among its icons) lies over the wall: only its controls take a press, so the lamp's cord behind it
+   still does. The other price pages are in the page's end (board.tsx, BoardEnd). */
 .price-page--board { position: relative; }
-.price-corner { position: absolute; z-index: 5; top: 0; left: 0; display: flex; padding: 22px max(28px, env(safe-area-inset-left)); }
-.price-corner .wordmark { height: 32px; color: var(--cb-paper); opacity: .86; transition: opacity 150ms var(--cb-ease); }
-.price-corner .nightmail-logo { color: inherit; }
-@media (hover: hover) and (pointer: fine) { .price-corner .wordmark:hover { opacity: 1; } }
-.price-corner .wordmark:focus-visible { outline: var(--focus-width) solid var(--cb-mine); outline-offset: 6px; opacity: 1; }
+.price-page--board > .public-header[data-tone] { position: absolute; z-index: 5; inset: 0 0 auto; pointer-events: none; }
+.price-page--board > .public-header > * { pointer-events: auto; }
 .price-page--board .price-main { width: 100%; padding: 0; }
 .price-page--board .price-main:focus { outline: none; }
 .cb-wrap { width: min(100% - 2 * var(--cb-gutter), 1120px); margin-inline: auto; }
@@ -54,11 +54,6 @@
 .cb-dark { position: absolute; inset: 0; display: block; background: rgb(6 6 8 / 84%); opacity: 0; }
 /* What a click on the lamp lands on (board.tsx): the shade and its cord, over the stage, with nothing else there. */
 .cb-lamp-hit { position: absolute; z-index: 2; top: 0; left: 50%; display: block; width: 150px; height: 176px; translate: -50% 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-/* The sound switch, in the scene's top corner across from the wordmark. */
-.cb-sound { position: absolute; z-index: 5; top: 18px; right: max(20px, env(safe-area-inset-right)); display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border: 0; border-radius: 20px; background: none; color: var(--cb-paper); font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; opacity: .8; cursor: pointer; transition: opacity 150ms var(--cb-ease), background-color 150ms var(--cb-ease); }
-@media (hover: hover) and (pointer: fine) { .cb-sound:hover { opacity: 1; background: oklch(1 0 0 / 7%); } }
-.cb-sound:focus-visible { outline: var(--focus-width) solid var(--cb-mine); outline-offset: 2px; opacity: 1; }
-.cb-sound[aria-pressed='false'] { opacity: .6; }
 .cb-stage > .cb-wrap { display: grid; justify-items: center; text-align: center; }
 /* (20em: a one-line headline stays one line in its fallback font too, the longest, “Nightmail costs less than SendGrid”, 19.1em there.) */
 .cb-title { max-width: 20em; margin-top: 184px; color: var(--cb-paper); font-family: var(--font-body); font-size: clamp(36px, 1.9cqw + 20px, 60px); font-weight: 600; font-variation-settings: 'opsz' 32; line-height: 1.04; letter-spacing: -.03em; text-wrap: balance; }
@@ -167,8 +162,8 @@
 .cb-console .cb-key { box-shadow: 0 0 0 6px rgb(30 33 40 / 9%), 0 -3px 0 6px rgb(30 33 40 / 9%), 0 3px 0 6px rgb(255 255 255 / 30%); }
 .cb-hall[data-frame='steel'] .cb-console .cb-key { box-shadow: none; }
 .cb-try:focus-visible { outline: var(--focus-width) solid var(--cb-mine); outline-offset: 2px; border-radius: 2px; }
-/* Links keep the board's ring too, now that ui.css drops the dashboard's global one. */
-.price-page--board a:focus-visible { outline: var(--focus-width) solid var(--cb-mine); outline-offset: 2px; border-radius: 2px; }
+/* Links keep the board's ring too, now that ui.css drops the dashboard's global one (the bar's show its own cue). */
+.price-page--board a:where(:not(.public-header *)):focus-visible { outline: var(--focus-width) solid var(--cb-mine); outline-offset: 2px; border-radius: 2px; }
 /* The homepage's lit key (page.css .srt-cta), in the console: its top and left side show; pressed it goes in flush. */
 .cb-key { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 224px; height: 56px; padding: 3px 0 0 2px; border: 0; background: none; color: var(--srt-on-cta); font-family: var(--font-body); font-size: 18px; font-weight: 600; line-height: 1; letter-spacing: -.012em; text-decoration: none; white-space: nowrap; cursor: pointer; }
 .cb-key::before { content: ''; position: absolute; inset: 3px 0 0 2px; background: var(--srt-cta); box-shadow: 0 -2px 0 var(--srt-cta-top), -1px 0 0 var(--srt-cta-side), -1px -2px 0 var(--srt-cta-side), 2px 3px 4px rgb(0 0 0 / 22%); outline: 1px solid var(--srt-cta-edge); outline-offset: -5px; transition: background-color 150ms var(--cb-ease), translate 90ms var(--cb-ease), box-shadow 90ms var(--cb-ease); }
@@ -417,18 +412,17 @@
   .price-page--board { --cb-gutter: 16px; }
   .cb-stage { padding: 0 0 72px; }
   .cb-backdrop { background-image: url('./board/wall-828.avif?no-inline'); }
-  .cb-lamp { width: 112px; height: 116px; }
-  .cb-lamp-hit { width: 100px; height: 116px; }
-  .cb-pool { top: 72px; height: 460px; transform-origin: 50% -72px; }
-  .cb-sound { top: 10px; right: max(4px, env(safe-area-inset-right)); justify-content: center; width: 44px; height: 44px; padding: 0; }
-  .cb-sound span { display: none; }
+  /* The bar is two rows here, and the sections' row would cross the lamp: it hangs a row lower, on that much more cord
+     (the top of its picture again, above it), swinging from the window's top edge as before, and the headline starts a
+     row lower with it. */
+  .cb-lamp { top: var(--topbar-height); width: 112px; height: 116px; transform-origin: 50% calc(-1 * var(--topbar-height)); }
+  .cb-lamp::before { content: ''; position: absolute; bottom: 100%; left: 0; width: 100%; height: var(--topbar-height); background: url('./board/lamp.webp?no-inline') center top / 100% 160px no-repeat; }
+  .cb-lamp-hit { width: 100px; height: calc(116px + var(--topbar-height)); }
+  .cb-pool { top: calc(72px + var(--topbar-height)); height: 460px; transform-origin: 50% calc(-72px - var(--topbar-height)); }
   .cb-bolt { --b: 12px; }
   .ft-panel > .cb-bolts { --b: 10px; inset: 6px; }
   .cb-console > .cb-bolts { inset: -12px; }
-  .price-corner { padding: 18px max(16px, env(safe-area-inset-left)); }
-  .price-corner .wordmark { height: 24px; }
-  .price-corner .nightmail-wordmark { --logo-cap: 11px; }
-  .cb-title { margin-top: 128px; padding-inline: 4px; font-size: 32px; }
+  .cb-title { margin-top: calc(128px + var(--topbar-height)); padding-inline: 4px; font-size: 32px; }
   .cb-hang { width: min(56%, 520px); height: 24px; margin-top: 18px; }
   .cb-hang i::before { display: none; }
   .cb-board { --frame: 18px; }

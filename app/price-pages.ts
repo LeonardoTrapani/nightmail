@@ -5,7 +5,7 @@ import { runnerImport, type Plugin } from 'vite'
 import { productName, publicOrigin as canonicalOrigin } from '../api/src/brand.ts'
 import { CRAWL_DISALLOW, isPublicPage, SITE_ROOT_PAGES } from '../api/src/docs/site-index.ts'
 import { linkCard, shareTitle, withCard } from './link-card.ts'
-import { appFiles, FIRST_FONTS, pageCss, paint } from './painted-page.ts'
+import { appFiles, FIRST_FONTS, noCss, pageCss, paint } from './painted-page.ts'
 import { ENTRIES } from './src/features/pricing/compare/index.ts'
 import { docProblems } from './src/features/pricing/docs/index.ts'
 import { PRICE_LINKS, PRICE_PAGES_LIVE } from './src/features/pricing/live.ts'
@@ -95,12 +95,12 @@ export function pricePages(words: Pick<typeof readable, 'llmsFull' | 'markdownFi
       const boot = `/${this.getFileName(this.emitFile({ type: 'asset', name: 'home-boot.js', source: readFileSync(bootScript) }))}`
       for (const font of FIRST_FONTS) if (!existsSync(resolve(publicDir, font.url.slice(1)))) return this.error(`public${font.url} is missing (features/pricing/fonts/README.md makes it).`)
       const moondust = { x1: fileOf('pricing/board/moondust-384.avif'), x2: fileOf('pricing/board/moondust-768.avif') }
-      const { module: prerender } = await runnerImport<typeof import('./src/features/pricing/prerender.tsx')>(prerenderModule, { root, configFile: false, logLevel: 'error' })
+      const { module: prerender } = await runnerImport<typeof import('./src/features/pricing/prerender.tsx')>(prerenderModule, { root, configFile: false, logLevel: 'error', plugins: [noCss] })
       // With the new look: the pages drawn from their data, the CSS they load in the app (page/view.tsx: page.css and the
       // television's tv.css), and the set's photograph for /compare drawn with it.
       // (The vendors' pricing pages, docs/, are drawn so in every build.)
       const drawn = verdict || PRICE_PAGES.some(page => page.doc) ? {
-        render: (await runnerImport<typeof import('./src/features/pricing/page/prerender.tsx')>(pagesModule, { root, configFile: false, logLevel: 'error' })).module.renderPage,
+        render: (await runnerImport<typeof import('./src/features/pricing/page/prerender.tsx')>(pagesModule, { root, configFile: false, logLevel: 'error', plugins: [noCss] })).module.renderPage,
         css: [...new Set([files.css.slice(1), ...pageCss(bundle, ['/features/pricing/page/view.tsx'])])].map(file => {
           const asset = bundle[file]
           if (asset?.type !== 'asset') this.error(`The price pages' stylesheet ${file} isn't in the bundle.`)

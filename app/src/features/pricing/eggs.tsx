@@ -52,12 +52,14 @@ export function keySound(event: { type: string; key?: string; target: EventTarge
   play(sound)
 }
 
-/** The switch for the page's sounds: a speaker in the scene's top corner, remembered between visits. */
+/** The switch for the page's sounds: a speaker among the bar's icons (frame.tsx gives it to PublicHeader, whose icon it
+ *  is: a square of the bar's control height), remembered between visits. */
 export function SoundSwitch() {
   const [on, setOn] = useState(soundOn)
   useEffect(() => onSoundChange(setOn), [])
-  return <button type="button" className="cb-sound" aria-pressed={on} aria-label="Sound effects" title={on ? 'Sound on' : 'Sound off'}
+  const Glyph = on ? Volume2 : VolumeX
+  return <button type="button" className="public-header__icon" aria-pressed={on} aria-label="Sound effects" title={on ? 'Sound on' : 'Sound off'}
     onClick={() => { setSoundOn(!on); if (!on) window.setTimeout(() => play('tick'), 0) }}>
-    {on ? <Volume2 size={18} strokeWidth={1.8} aria-hidden="true" /> : <VolumeX size={18} strokeWidth={1.8} aria-hidden="true" />}<span aria-hidden="true">Sound</span>
+    <Glyph size={16} strokeWidth={1.5} aria-hidden="true" />
   </button>
 }

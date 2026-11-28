@@ -1,17 +1,10 @@
-/* The price pages' frame outside the scene (a comparison that doesn't exist: the legal pages' header and type, one
-   centred column) and the small print's pieces the scene uses too (notes, the day a figure was read, citations, facts,
+/* The price pages' frame outside the scene (a comparison that doesn't exist: the public pages' bar, components/
+   PublicHeader.tsx, over one centred column) and the small print's pieces the scene uses too (notes, the day a figure was read, citations, facts,
    Nightmail's terms). The pages themselves are board.css's scene. */
 html:has(.price-page) { scrollbar-gutter: stable; }
-.price-page { --price-header: 58px; display: flex; flex-direction: column; min-height: 100dvh; background: var(--color-surface); color: var(--color-text); }
+.price-page { display: flex; flex-direction: column; min-height: 100dvh; background: var(--color-surface); color: var(--color-text); }
 /* The scene's <i>s are its bolts, cells and lamp, never words: upright, so no italic face is fetched for them. */
 .price-page i { font-style: normal; }
-.price-header { position: sticky; z-index: 5; top: 0; display: flex; align-items: center; gap: var(--space-24); height: var(--price-header); padding-inline: var(--space-24); border-bottom: 1px solid var(--color-border); background: var(--color-surface); }
-.price-header .wordmark, .price-header .theme-toggle { position: relative; inset: auto; }
-.price-header .theme-toggle { margin-inline-start: auto; }
-.price-switcher { display: flex; gap: var(--space-4); min-width: 0; font-size: var(--text-sm); }
-.price-switcher a { display: flex; align-items: center; height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); text-decoration: none; white-space: nowrap; transition: color var(--motion-duration), background-color var(--motion-duration); }
-.price-switcher a:hover { color: var(--color-text); }
-.price-switcher a[aria-current='page'] { background: var(--color-active-bg); color: var(--color-text); }
 
 .price-main { flex: 1; width: min(100%, 1040px); margin-inline: auto; padding: var(--space-40) var(--space-24) 72px; }
 .price-note { margin-top: var(--space-12); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); font-variant-numeric: normal; }
@@ -37,16 +30,10 @@ html:has(.price-page) { scrollbar-gutter: stable; }
 
 
 
-.price-footer { padding: var(--space-20) var(--space-24); border-top: 1px solid var(--color-border); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
+.price-footer { padding: var(--space-20) var(--space-24); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 
-/* Tablets and phones: the header as on the legal pages, and one column. */
+/* Tablets and phones: one column. */
 @media (max-width: 900px) {
-  .price-page { --price-header: 0px; }
-  .price-header { position: static; flex-wrap: wrap; row-gap: 0; height: auto; padding: var(--space-8) var(--space-16) 0; }
-  .price-header .wordmark { height: 44px; }
-  .price-switcher { order: 3; flex-basis: 100%; margin: calc(-1 * var(--focus-reach)) calc(-1 * var(--space-16)) 0; padding: var(--focus-reach) var(--space-16) var(--space-8); overflow-x: auto; }
-  .price-switcher a { height: 36px; }
-  .price-header .theme-toggle { width: 44px; height: 44px; }
   .price-main { padding: var(--space-28) var(--space-16) var(--space-40); }
   .price-footer { padding: var(--space-16); }
 }

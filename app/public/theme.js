@@ -19,14 +19,26 @@
   }
 })()
 
+// A page painted at build time (home.html, app/home-shell.ts; app/painted-page.ts's pages) can't tell its reader, so what
+// differs for someone signed in is in it twice: the homepage's way in, and the public bar's action (components/
+// PublicHeader.tsx). Where this browser has signed in, as far as data/live.ts's sessionLikely can tell (the same test),
+// it is marked (data-member) before the first paint and the page's CSS shows the member's, Open dashboard, so the app
+// taking over moves nothing.
+;(() => {
+  const set = document.currentScript?.dataset
+  if (set?.home === undefined && set?.plain === undefined) return
+  try {
+    const hint = localStorage.getItem('nightmail.session')
+    if (hint === 'in' || (hint === null && (localStorage.getItem('nightmail.dashboard-ready') !== null || sessionStorage.getItem('nightmail.account') !== null))) document.documentElement.dataset.member = ''
+  } catch {}
+})()
+
 // home.html's first screen (app/home-shell.ts) is the plain homepage's: off at any other address, and where "/" shows
-// something else (an invitation, another account, ?home=); with the member's button where this browser has had a
-// dashboard ready. (Only home.html's script tag has data-home.)
+// something else (an invitation, another account, ?home=). (Only home.html's script tag has data-home.)
 ;(() => {
   if (!document.currentScript?.hasAttribute('data-home')) return
-  const root = document.documentElement, query = new URLSearchParams(location.search)
-  if (location.pathname !== '/' || ['invitation', 'account', 'home'].some(name => query.has(name))) { root.dataset.shell = 'off'; return }
-  try { if (localStorage.getItem('nightmail.dashboard-ready')) root.dataset.member = '' } catch {}
+  const query = new URLSearchParams(location.search)
+  if (location.pathname !== '/' || ['invitation', 'account', 'home'].some(name => query.has(name))) document.documentElement.dataset.shell = 'off'
 })()
 
 // A painted page (app/painted-page.ts: the price pages, the legal and docs pages) is drawn at build time for its
@@ -35,8 +47,7 @@
 // script tag names (data-plain). A tracking key (utm_*, ref, a click ID) is read by no page, so it never does: whoever
 // follows a tagged link, crawler or reader, gets the same painted page. A page painted for an address (data-origin: the
 // docs pages, whose examples name it) is the app's anywhere else. A page painted for visitors (data-members) is the
-// app's from the start too where this browser has signed in, as far as data/live.ts sessionLikely can tell, so a member
-// gets the app as before.
+// app's from the start too where this browser has signed in (data-member, above), so a member gets the app as before.
 ;(() => {
   const set = document.currentScript?.dataset
   if (set?.plain === undefined) return
@@ -50,10 +61,7 @@
     try { id = decodeURIComponent(location.hash.slice(1)) } catch {}
     if (!set.anchors.split(' ').includes(id)) document.documentElement.dataset.shell = 'off'
   }
-  if (set.members === undefined) return
-  let hint = null, likely = false
-  try { hint = localStorage.getItem('nightmail.session'); likely = hint === 'in' || (hint === null && (localStorage.getItem('nightmail.dashboard-ready') !== null || sessionStorage.getItem('nightmail.account') !== null)) } catch {}
-  if (likely) document.documentElement.dataset.shell = 'off'
+  if (set.members !== undefined && document.documentElement.dataset.member !== undefined) document.documentElement.dataset.shell = 'off'
 })()
 
 ;(() => {
