@@ -1,4 +1,4 @@
-import { cpSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runnerImport, type Plugin, type Rollup } from 'vite'
@@ -8,17 +8,13 @@ import type { HomeStart } from './src/features/home/index.tsx'
 import { jsonLd, structuredData } from './src/features/home/tv/readable.ts'
 import { DESCRIPTION, TITLE } from './src/features/home/tv/said.ts'
 
-// The television homepage (features/home/tv) in place of the factory's (home-shell.ts), in a build made with
-// VITE_HOME=tv (vite.config.ts; the deploy sets it for the dev stage, .github/workflows/deploy.yml). It changes:
-// - the app's homepage and its first picture (televisionHome's swap, below): the rest of the app imports them from
-//   features/home/index.tsx and first-picture.ts, the factory's, and with the television those imports resolve to
-//   tv/home.tsx and tv/first-picture.ts instead, so the factory's homepage is not in this build, and nothing of the
-//   television is in a build without it;
-// - home.html's first screen (homeShell, below) and its files' cache rules (televisionFirstFiles);
-// - index.html's description and its link preview's picture and words (words and picture, below);
-// - what the Markdown twins and the structured data say of the homepage and the product (tv/readable.ts, which
-//   vite.config.ts gives price-pages.ts too);
-// - /commercial/: the sound and fonts of the broadcast on channel 8 (broadcast, below), which only this build has.
+// The homepage (features/home: a television playing what email costs, tv/tv.tsx) in the build:
+// - home.html's first screen (homeShell, below) and its files' cache rules (homeFirstFiles);
+// - index.html's description, which a link preview and a search result quote (words, below; the preview's picture is
+//   public/og.png, the television);
+// - /commercial/: the sound and fonts of the broadcast on channel 8 (broadcast, below).
+// What the Markdown twins and the structured data say of the homepage and the product is tv/readable.ts, which
+// price-pages.ts writes.
 
 // home.html: the homepage's first screen, painted from the HTML alone. A hosted installation's Worker answers "/" with
 // it (api/src/worker.ts); every other path, and "/" on a self-hosted one, gets index.html as before. It is index.html
@@ -138,8 +134,8 @@ function homeShell(): Plugin {
         .replace(/<title>[^<]*<\/title>/, `<title>${name}</title>`)
         .replace(/(<meta (?:property="og:title"|name="twitter:title") content=")[^"]*/g, `$1${name}`)
         // (Served only at the hosted site's "/", so it can name its address: the sitemap lists it, app/price-pages.ts.)
-        .replace(/<!-- Link previews\.[^>]*-->/, `<!-- Link previews: the homepage's own (app/home-shell.ts). -->\n    <meta property="og:url" content="${publicOrigin}/" />\n    <link rel="canonical" href="${publicOrigin}/" />`)
-        // Its Markdown twin and structured data (features/pricing/readable.ts; price-pages.ts writes index.md).
+        .replace(/<!-- Link previews\.[^>]*-->/, `<!-- Link previews: the homepage's own (app/home-tv.ts). -->\n    <meta property="og:url" content="${publicOrigin}/" />\n    <link rel="canonical" href="${publicOrigin}/" />`)
+        // Its Markdown twin and structured data (tv/readable.ts; price-pages.ts writes index.md).
         .replace(/<link rel="alternate" type="text\/markdown" href="[^"]*" title="[^"]*" \/>/, `<link rel="alternate" type="text/markdown" href="${publicOrigin}/index.md" title="${productName}, in Markdown" />`)
         .replace('<link rel="manifest" href="/site.webmanifest" />', `<link rel="manifest" href="/site.webmanifest" />\n    <script type="application/ld+json">${jsonLd(structuredData('home'))}</script>`)
         // Nothing is drawn until the whole first screen has arrived (#root follows it; Chrome, other browsers ignore it).
@@ -167,62 +163,31 @@ function pageCss(bundle: Rollup.OutputBundle, module: string) {
 
 /** The files home.html needs for its first screen, for the cache rules (asset-headers.ts): first in line. Its boot
  *  script, the set's photograph and the tape's still from the build, and its two fonts (public/fonts). */
-export const televisionFirstFiles = (files: string[]) => [...files.filter(name => /^assets\/(?:home-boot-[\w-]+\.js|(?:scene|still)-[\w-]+\.webp)$/.test(name)), ...FIRST_FONTS.map(font => `fonts/${font.file}`)]
+export const homeFirstFiles = (files: string[]) => [...files.filter(name => /^assets\/(?:home-boot-[\w-]+\.js|(?:scene|still)-[\w-]+\.webp)$/.test(name)), ...FIRST_FONTS.map(font => `fonts/${font.file}`)]
 
-/** What the rest of the app imports of the homepage (data/context.tsx) and its first picture (App.tsx), as the
- *  television's: an import of either from outside features/home resolves to its stand-in. */
-const SWAP = new Map([[at('index.tsx'), at('tv/home.tsx')], [at('first-picture.ts'), at('tv/first-picture.ts')]])
-const swap: Plugin = {
-  name: 'nightmail:television-swap', enforce: 'pre',
-  async resolveId(source, importer, options) {
-    if (!importer || importer.startsWith(at('')) || !/(?:^|\/)(?:home|index|first-picture)(?:\.tsx?)?$/.test(source)) return null
-    const found = await this.resolve(source, importer, { ...options, skipSelf: true })
-    return found && (SWAP.get(found.id) ?? found)
-  },
-}
-
-/** index.html's description (said.ts) and its link preview's (og.png, below) words: the television's. */
-const ALT = 'A 1980s television on a table in a dark room, playing what 50,000 emails a month cost on Nightmail ($9) and on SendGrid, Resend, SMTP2GO, Mailgun, MailerSend and Postmark ($20 to $55).'
+/** index.html's description (said.ts), in every page made from it that doesn't set its own: the price the homepage
+ *  pitches, from the billing code. */
 const words: Plugin = {
-  name: 'nightmail:television-words',
+  name: 'nightmail:home-words',
   transformIndexHtml(html) {
-    for (const [meta, value] of [['name="description"', DESCRIPTION], ['property="og:description"', DESCRIPTION], ['name="twitter:description"', DESCRIPTION], ['property="og:image:alt"', ALT], ['name="twitter:image:alt"', ALT]] as const) {
+    for (const meta of ['name="description"', 'property="og:description"', 'name="twitter:description"']) {
       const pattern = new RegExp(`(<meta ${meta} content=")[^"]*`)
-      if (!pattern.test(html)) throw new Error(`index.html has no <meta ${meta}> for the television's words.`)
-      html = html.replace(pattern, (_match, start: string) => start + value)
+      if (!pattern.test(html)) throw new Error(`index.html has no <meta ${meta}> for the homepage's words.`)
+      html = html.replace(pattern, (_match, start: string) => start + DESCRIPTION)
     }
     return html
   },
 }
 
-/** The link preview's picture, /og.png (index.html): the television's (tv/og.png) over public/og.png, the factory's, as
- *  brandedBootScript fills theme.js (vite.config.ts): written over the copy in the build, and served by the dev server. */
-const picture = (): Plugin => {
-  const og = at('tv/og.png')
-  let outDir = ''
-  return {
-    name: 'nightmail:television-picture',
-    configResolved(config) { outDir = resolve(config.root, config.build.outDir) },
-    configureServer(server) {
-      server.middlewares.use((request, response, next) => {
-        if (request.url?.split('?')[0] !== '/og.png') return next()
-        response.setHeader('Content-Type', 'image/png')
-        response.end(readFileSync(og))
-      })
-    },
-    writeBundle() { writeFileSync(resolve(outDir, 'og.png'), readFileSync(og)) },
-  }
-}
-
 /** The sound and fonts of channel 8's broadcast (tv/crt/commercial/public), which its player fetches from /commercial/
- *  on that key's first press (commercial/play.js). They are kept out of app/public so that a build without the
- *  television does not carry them: copied into this build, and served by the dev server. */
+ *  on that key's first press (commercial/play.js). They are kept with the television's code, not in app/public: copied
+ *  into the build, and served by the dev server. */
 const TYPES: Record<string, string> = { '.mp3': 'audio/mpeg', '.json': 'application/json', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8' }
 const broadcast = (): Plugin => {
   const files = at('tv/crt/commercial/public')
   let outDir = ''
   return {
-    name: 'nightmail:television-broadcast',
+    name: 'nightmail:home-broadcast',
     configResolved(config) { outDir = resolve(config.root, config.build.outDir) },
     configureServer(server) {
       server.middlewares.use('/commercial', (request, response, next) => {
@@ -237,5 +202,5 @@ const broadcast = (): Plugin => {
   }
 }
 
-/** The plugins that make the television the homepage, in homeShell's place (vite.config.ts). */
-export const televisionHome = (): Plugin[] => [swap, words, picture(), broadcast(), homeShell()]
+/** The homepage's plugins (vite.config.ts). */
+export const homePage = (): Plugin[] => [words, broadcast(), homeShell()]

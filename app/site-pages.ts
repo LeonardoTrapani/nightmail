@@ -8,7 +8,7 @@ import { describeBody, NO_FIELD_BODIES, responseRows } from '../api/src/docs/sch
 import { isPublicPage, RENAMED_OPERATIONS } from '../api/src/docs/site-index.ts'
 import { legalMarkdown, renderLegal } from './legal-markdown.ts'
 import { linkCard, maxLine, shareTitle, withCard, type CardWords } from './link-card.ts'
-import { appFiles, noCss, pageCss, paint, paintedCss } from './painted-page.ts'
+import { appFiles, bootScript, noCss, pageCss, paint, paintedCss } from './painted-page.ts'
 import { GUIDE_NAMES } from './src/features/docs/guide-names.ts'
 import { THEME_SWITCH_CSS } from './src/lib/painted-theme.ts'
 import { docsTitle, operationDescription, operationEntries, operationTitle } from './src/features/docs/meta.ts'
@@ -40,7 +40,6 @@ const openApi = fileURLToPath(new URL('../api/openapi.json', import.meta.url))
 const legalContent = fileURLToPath(new URL('./src/features/legal/content/', import.meta.url))
 const legalShell = fileURLToPath(new URL('./src/features/legal/prerender.tsx', import.meta.url))
 const docsShell = fileURLToPath(new URL('./src/features/docs/prerender.tsx', import.meta.url))
-const bootScript = fileURLToPath(new URL('./src/features/home/shell/boot.js', import.meta.url))
 
 /** names: a docs page's own names, without the docs', longest first (a link preview's title falls back to them).
  *  modified: the sitemap's lastmod (YYYY-MM-DD), where the page has a date of its own. */
@@ -127,10 +126,10 @@ export function sitePages({ address }: { address: string | null }): Plugin {
       // app, and the page drawn by the app's own components (prerender.tsx, with the same Markdown plugin as the app's build).
       const files = appFiles(source)
       if (!files) return this.error('index.html is not shaped as a painted page expects: one entry module and one stylesheet, and #root.')
-      // The boot script the price pages load (the television homepage has its own of the same name).
+      // The boot script the price pages load (painted-boot.js; the homepage has its own, home-boot.js).
       const bootSource = readFileSync(bootScript, 'utf8'), text = (source: string | Uint8Array) => typeof source === 'string' ? source : new TextDecoder().decode(source)
       const boot = Object.values(bundle).find(file => file.type === 'asset' && text(file.source) === bootSource)?.fileName
-        ?? this.getFileName(this.emitFile({ type: 'asset', name: 'home-boot.js', source: bootSource }))
+        ?? this.getFileName(this.emitFile({ type: 'asset', name: 'page-boot.js', source: bootSource }))
       const legalCss = [...new Set([files.css.slice(1), ...pageCss(bundle, ['/features/legal/index.tsx'])])].map(file => {
         const asset = bundle[file]
         if (asset?.type !== 'asset') this.error(`The legal pages' stylesheet ${file} isn't in the bundle.`)

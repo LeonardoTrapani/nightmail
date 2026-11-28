@@ -62,8 +62,8 @@ function DashboardLink({ className }: { className: string }) {
 // A visitor's way in: it signs in, back to this page. Its label, the spinner while a sign-in starts and the wait after a
 // refused start (data/context.tsx, signInWaitUntil) share one cell, so the button keeps its width. Busy or held it is
 // unavailable but not disabled, so it keeps keyboard focus and its name; a press is ignored. Drawn at build time it has
-// no session: the page's boot script holds a press on it for the app's own button (home/shell/boot.js, and the
-// television homepage's home/tv/shell/boot.js).
+// no session: the page's boot script holds a press on it for the app's own button (app/painted-boot.js, and the
+// homepage's features/home/tv/shell/boot.js).
 function GetStarted({ className, reader }: { className: string; reader?: 'visitor' }) {
   const session = useSession()
   const left = useSecondsLeft(session?.signInWaitUntil), busy = session?.signingIn ?? false

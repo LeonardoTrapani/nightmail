@@ -49,7 +49,7 @@ export function docsPainter(spec: Document, origin: string) {
     if (path === '/docs' && !textOf(html).includes(agentPrompt({ origin, domain: undefined, email: null, multiTenant: false }))) throw new Error('/docs is painted without a visitor\u2019s agent prompt.')
     // The example's tabs underline the chosen one with a marker the app places by measuring it (ui/primitives.tsx, Tabs);
     // without the marker's class, the tab's own underline (ui.css) draws the same line in the same place. The phone's page
-    // picker goes to the page picked before the app is up, and a copy button copies what it shows (home/shell/boot.js).
+    // picker goes to the page picked before the app is up, and a copy button copies what it shows (app/painted-boot.js).
     const marked = copies(html.replace('<div class="ui-subnav__scroll">', '<div class="ui-subnav__scroll" data-shell-reveal="[aria-current=&quot;page&quot;]">')
       .replaceAll('class="ui-tabs ui-tabs--marker"', 'class="ui-tabs"')
       .replace('<div class="ui-subnav__picker"><select class="ui-input ui-select-trigger ui-native-select"', '<div class="ui-subnav__picker"><select class="ui-input ui-select-trigger ui-native-select" data-shell-navigate=""'), path)
@@ -95,7 +95,7 @@ function marked(fragment: string, form: string): string {
   if (depth !== 0) throw new Error('A window\u2019s form of a page leaves an element open.')
   return out
 }
-/** Each copy button (the app's CopyAction) names the element whose text it copies (data-shell-copy), for home/shell/boot.js:
+/** Each copy button (the app's CopyAction) names the element whose text it copies (data-shell-copy), for app/painted-boot.js:
  *  the code it follows, the example's open panel, or the agent prompt's box (which its card shows above the button). A copy
  *  button it can't place stops the build. */
 function copies(html: string, path: string): string {

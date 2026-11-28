@@ -1,6 +1,6 @@
 // (With extensions: the build's config imports this file, price-pages.ts.)
 import { productName, publicOrigin } from '../../../../api/src/brand.ts'
-import { COMPARISONS, OFFERS } from './compare/index.ts'
+import { COMPARISONS, OFFERS, PRESETS } from './compare/index.ts'
 import { docGraph, docMarkdown } from './docs/doc.ts'
 import { ownPages } from './docs/registry.ts'
 import { PRICE_PAGES, type PricePage } from './pages.ts'
@@ -11,7 +11,7 @@ import { FIRST_STEP, PANEL_IDS, PANELS } from './panels.ts'
 import { billMath, claim, dayOf, formatCount, listOf, money, nightmail, nightmailBill, opening, shownSources, sourceNote, sourcesOf, theirPrice, vendorRows, type Comparison, type Usage } from './prices.ts'
 
 // What the public pages say, for readers that aren't browsers (app/price-pages.ts writes each file): a Markdown twin of
-// the homepage (/index.md), the calculator (/pricing.md) and each comparison (/compare/<slug>.md) with the same facts
+// the homepage (/index.md, with home/tv/readable.ts's lead and sections), the calculator (/pricing.md) and each comparison (/compare/<slug>.md) with the same facts
 // as the page, their structured data (JSON-LD), llms.txt's lines for them and llms-full.txt. All of it is made from
 // the same data as the pages (prices.ts, compare/, panels.ts), so it can't say something the page doesn't.
 
@@ -79,17 +79,15 @@ export function comparisonMarkdown(c: Comparison): string {
   ].join('\n\n') + '\n'
 }
 
-/** The calculator's three sizes (content.tsx, PRESETS: Small, Medium and Large, the Mailchimp comparison's). */
-const PRESETS: [string, Usage][] = (['Small', 'Medium', 'Large'] as const).map((name, i) => [name, COMPARISONS.find(c => c.slug === 'mailchimp')!.sizes[i]!])
 export function pricingMarkdown(): string {
   const vendors = [...new Set(OFFERS.map(offer => offer.name))]
-  const rows = PRESETS.map(([name, u]) => {
+  const rows = PRESETS.map(({ name, usage: u }) => {
     const priced = vendorRows(OFFERS, u)
     return [name, formatCount(u.sent), formatCount(u.received), formatCount(u.contacts), formatCount(u.seats), nightmailBill(u.sent, u.received).text,
       ...vendors.map(vendor => { const row = priced.find(r => r.offer.name === vendor); return row ? `${money(row.cents)} (${row.plan})` : 'no price read' })]
   })
   const checked = [...new Map(OFFERS.map(offer => [offer.pricing, offer.checked])).entries()].map(([page, day]) => `[${host(page)}](${page}) on ${dayOf(day)}`)
-  const [, medium] = PRESETS[1]!, bill = nightmailBill(medium.sent, medium.received)
+  const medium = PRESETS[1]!.usage, bill = nightmailBill(medium.sent, medium.received)
   return [
     `# ${productName} price calculator`,
     `> What ${productName} costs at your size, beside ${listOf(vendors)}: ${price}. Contacts and teammates are free.`,
@@ -108,9 +106,8 @@ export function pricingMarkdown(): string {
   ].join('\n\n') + '\n'
 }
 
-/** The homepage's twin, /index.md: the factory homepage's lead, or another's with more sections after its address (the
- *  television's: home/tv/readable.ts). */
-export function homeMarkdown(lead = `${productName} is an email API on Amazon SES: send, receive and reply on your own domains. ${nightmail.perThousand} per 1,000 emails, sent or received via API. Free every month: ${free}.`, more: string[] = []): string {
+/** The homepage's twin, /index.md: its lead and its own sections (home/tv/readable.ts), then what every page says. */
+export function homeMarkdown(lead: string, more: string[]): string {
   return [
     `# ${productName}`,
     `> ${lead}`,
@@ -128,10 +125,10 @@ export function homeMarkdown(lead = `${productName} is an email API on Amazon SE
   ].join('\n\n') + '\n'
 }
 
-/** Each public page's Markdown twin, by its file in the build: a pricing page's is its data's (docs/doc.ts). */
+/** Each price page's Markdown twin, by its file in the build: a pricing page's is its data's (docs/doc.ts). (The
+ *  homepage's is home/tv/readable.ts's, which lists it with these.) */
 export function markdownFiles(): { file: string; source: string }[] {
   return [
-    { file: 'index.md', source: homeMarkdown() },
     ...PRICE_PAGES.map(page => ({ file: markdownPath(page.path).slice(1), source: page.doc ? docMarkdown(page.doc) : page.comparison ? comparisonMarkdown(page.comparison) : pricingMarkdown() })),
   ]
 }
@@ -152,7 +149,7 @@ export function llmsSiteIndex(more: string[] = []): string {
 /** llms-full.txt: every page's Markdown twin, one after another, without the list of the other pages each twin ends with
  *  (the calculator's Comparisons, a comparison's More): the homepage's Compared lists them once; and the line on how to
  *  start (start.ts) once, at the top, not in every twin. */
-export function llmsFull(files = markdownFiles()): string {
+export function llmsFull(files: { file: string; source: string }[]): string {
   const own = (source: string) => source.trim().replace(/\n## (?:More|Comparisons)\n[\s\S]*$/, '').replaceAll(`\n\n${START}`, '')
   return [`# ${productName}: the website in full`, `> The homepage, the price calculator and every comparison, as Markdown. ${productName} charges ${price}. API documentation: ${url('/docs.md')}.`, START, ...files.map(({ source }) => own(source).replace(/^# /, '## ').replace(/\n(#{2,5}) /g, '\n#$1 '))].join('\n\n') + '\n'
 }

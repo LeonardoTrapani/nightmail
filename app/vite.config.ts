@@ -4,16 +4,13 @@ import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defineConfig, loadEnv, type Plugin } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { MAX_RULES, withFileRules } from './asset-headers.ts'
 import { legalMarkdown } from './legal-markdown.ts'
-import { homeFirstFiles, homeShell } from './home-shell.ts'
-import { televisionFirstFiles, televisionHome } from './home-tv.ts'
-import { priceFirstFiles, pricePages, verdictApp } from './price-pages.ts'
+import { homeFirstFiles, homePage } from './home-tv.ts'
+import { priceFirstFiles, pricePages } from './price-pages.ts'
 import { sitePages } from './site-pages.ts'
-import { VERDICT_PAGES } from './src/features/pricing/page/switch.ts'
-import * as televisionWords from './src/features/home/tv/readable.ts'
 import { headerPrefix, publicOrigin as hostedOrigin } from '../api/src/brand.ts'
 import { PUBLIC_PAGE } from '../api/src/docs/site-index.ts'
 
@@ -28,7 +25,7 @@ const slimReactEmail: Plugin = {
 // dist/_headers for Cloudflare: public/_headers, then a cache rule for each built file under assets/ and each font
 // (asset-headers.ts explains why they are listed by name). The files every page loads come first, because past
 // Cloudflare's rule limit the rest only revalidate.
-const fileHeaders = (homeFirst: (files: string[]) => string[]): Plugin => {
+const fileHeaders = (): Plugin => {
   let publicDir = '', outDir = ''
   return {
     name: 'nightmail:file-headers', apply: 'build',
@@ -41,9 +38,9 @@ const fileHeaders = (homeFirst: (files: string[]) => string[]): Plugin => {
         first.add(name)
         if (file.type === 'chunk') for (const dependency of [...file.imports, ...file.viteMetadata?.importedCss ?? []]) add(dependency)
       }
-      // The dashboard's entry, then what the homepage's first screen loads (home-shell.ts, or home-tv.ts), then the price pages' (price-pages.ts).
+      // The dashboard's entry, then what the homepage's first screen loads (home-tv.ts), then the price pages' (price-pages.ts).
       for (const file of Object.values(bundle)) if (file.type === 'chunk' && file.isEntry && file.name === 'index') add(file.fileName)
-      for (const file of homeFirst(Object.keys(bundle))) if (file.startsWith('fonts/')) first.add(file); else add(file)
+      for (const file of homeFirstFiles(Object.keys(bundle))) if (file.startsWith('fonts/')) first.add(file); else add(file)
       for (const file of priceFirstFiles(Object.keys(bundle))) add(file)
       const fonts = readdirSync(resolve(publicDir, 'fonts')).sort().map(name => `fonts/${name}`)
       const { headers, uncached } = withFileRules(readFileSync(resolve(publicDir, '_headers'), 'utf8'), [...first, ...fonts, ...Object.keys(bundle).sort()])
@@ -101,7 +98,7 @@ const brandedBootScript = (): Plugin => {
   }
 }
 
-// Inject before homeShell/pricePages copy index.html, so a static document needs no React for collection.
+// Inject before homePage/pricePages copy index.html, so a static document needs no React for collection.
 const publicBeacon: Plugin = {
   name: 'nightmail:public-beacon',
   transformIndexHtml(html) {
@@ -112,7 +109,7 @@ const publicBeacon: Plugin = {
     return html.replace('</body>', '<script>' + js + '</script></body>')
   },
   // Every page the build writes carries it byte for byte (its CSP hash allows only these bytes), the pages made from
-  // index.html included (home-shell.ts, price-pages.ts; inlineScriptsKept checks that they change nothing of it).
+  // index.html included (home-tv.ts, price-pages.ts; inlineScriptsKept checks that they change nothing of it).
   writeBundle(_options, bundle) {
     const tag = '<script>' + readFileSync(new URL('./public-beacon.js', import.meta.url), 'utf8').trim() + '</script>'
     const missing = Object.values(bundle).filter(file => file.type === 'asset' && file.fileName.endsWith('.html') && !String(file.source).includes(tag)).map(file => file.fileName)
@@ -132,23 +129,15 @@ const inlineScriptsKept = (): Plugin => ({
   } },
 })
 
-// The homepage a build has (features/home): the factory's, or with VITE_HOME=tv the television (home-tv.ts says what that
-// changes). The deploy sets it per stage (.github/workflows/deploy.yml). The dev server also reads it from app/.env.local;
-// a build reads only its own environment, so an env file left on a machine can't change what a build ships.
-const isTelevision = (command: string, mode: string) => (command === 'serve' ? loadEnv(mode, fileURLToPath(new URL('.', import.meta.url)), 'VITE_HOME') : process.env).VITE_HOME === 'tv'
-
-export default defineConfig(({ command, mode }) => {
-  const tv = isTelevision(command, mode)
-  return {
-    // VITE_DESIGN_SHEET is always a literal, set or not, so a build without it folds the design sheet's gate to false and
-    // drops its chunk (src/lib/design-sheet.ts).
-    define: { __NIGHTMAIL_BUILD__: JSON.stringify(buildSha), 'import.meta.env.VITE_DESIGN_SHEET': JSON.stringify(process.env.VITE_DESIGN_SHEET ?? '') },
-    // (The homepage's station kit is inlined whatever its size: it is one lazily loaded stylesheet, features/home/machines.tsx.)
-    build: { assetsInlineLimit: file => file.includes('/features/home/kit/') || undefined, rolldownOptions: { input: { index: fileURLToPath(new URL('./index.html', import.meta.url)) } } },
-    plugins: [slimReactEmail, legalMarkdown(), react(), fileHeaders(tv ? televisionFirstFiles : homeFirstFiles), publicOrigin, brandedBootScript(), publicBeacon, ...tv ? televisionHome() : [homeShell()], pricePages(tv ? televisionWords : undefined, VERDICT_PAGES), ...VERDICT_PAGES ? [verdictApp()] : [], sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null }), inlineScriptsKept()],
-    server: {
-      host: '127.0.0.1', port: 5173, strictPort: true,
-      proxy: Object.fromEntries(['/v1', '/api/auth', '/mcp', '/.well-known', '/unsubscribe', '/health', '/openapi.json', '/internal'].map(path => [path, {target: 'http://127.0.0.1:8793', changeOrigin: false}])),
-    },
-  }
+// (VITE_HOME, which once chose between two homepages, is read by nothing: the workflows that still set it change no build.)
+export default defineConfig({
+  // VITE_DESIGN_SHEET is always a literal, set or not, so a build without it folds the design sheet's gate to false and
+  // drops its chunk (src/lib/design-sheet.ts).
+  define: { __NIGHTMAIL_BUILD__: JSON.stringify(buildSha), 'import.meta.env.VITE_DESIGN_SHEET': JSON.stringify(process.env.VITE_DESIGN_SHEET ?? '') },
+  build: { rolldownOptions: { input: { index: fileURLToPath(new URL('./index.html', import.meta.url)) } } },
+  plugins: [slimReactEmail, legalMarkdown(), react(), fileHeaders(), publicOrigin, brandedBootScript(), publicBeacon, ...homePage(), pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null }), inlineScriptsKept()],
+  server: {
+    host: '127.0.0.1', port: 5173, strictPort: true,
+    proxy: Object.fromEntries(['/v1', '/api/auth', '/mcp', '/.well-known', '/unsubscribe', '/health', '/openapi.json', '/internal'].map(path => [path, {target: 'http://127.0.0.1:8793', changeOrigin: false}])),
+  },
 })

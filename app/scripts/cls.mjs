@@ -14,8 +14,8 @@
 //   CLS_SHOTS=1        screenshot every page, not only failing ones
 //   CLS_PHONE=0        skip the phone pass
 //   CLS_FONTS=late     deliver web fonts 1.8 s late, to measure the fallback-to-web-font swap
-//   CLS_HOME=tv        measure the television homepage instead (below), over app/dist-tv: build it first with
-//                      VITE_HOME=tv ./node_modules/.bin/vite build --outDir dist-tv
+//   CLS_HOME=tv        measure only the homepage's pages (below), on desktop and phone, over a build in app/dist-tv:
+//                      ./node_modules/.bin/vite build --outDir dist-tv
 // Writes .cls/report.json (every shift with its source elements), .cls/summary.md (also appended to
 // $GITHUB_STEP_SUMMARY) and a screenshot per failing page with the shifted elements outlined (with CLS_HOME=tv, in .cls/tv).
 //
@@ -28,16 +28,16 @@
 // greeting streams in to its end; in-app, the chat stays open on Overview while the sidebar link goes to Logs (on a
 // phone, where the chat is a sheet over the page, the tab bar's link closes it).
 //
-// The homepage's machine, running, takes every core software WebGL can have (12 on a laptop, in SwiftShader): beside
-// other pages on CI's 4-core runner, their page.goto ran past 60 s (Nov 16). Signed out measures it running `alone`,
-// after every other page, one at a time. Pages that only start from the homepage, or show it as Signed out does with
-// another button, see it `still` (reduced motion: the same layout, one frame drawn).
+// The homepage's television (features/home/tv), playing, takes every core software WebGL can have (12 on a laptop, in
+// SwiftShader): beside other pages on CI's 4-core runner, their page.goto ran past 60 s (Nov 16). Signed out measures it
+// playing `alone`, after every other page, one at a time. Pages that only start from the homepage, or show it as Signed
+// out does with another button, see it `still` (reduced motion: the same layout, one frame drawn). Its first screen
+// comes from home.html (home-tv.ts) and the app takes over by itself (tv/shell/boot.js: once the first pictures are in,
+// or after 8 s), with no input: a load waits for that takeover, so it is measured too.
 //
-// The television homepage (features/home/tv) is "/" in a build made with VITE_HOME=tv: the dev stage's (deploy.yml), not
-// production's. CLS_HOME=tv measures its pages alone, on desktop and phone, over that build (app/dist-tv; ci.yml runs it
-// in one shard after the rest): signed out, playing `alone` as the factory does; signed in and its button to Overview,
-// `still`. Its first screen comes from home.html (home-tv.ts) and the app takes over by itself (tv/shell/boot.js: once
-// the first pictures are in, or after 8 s), with no input: a load waits for that takeover, so it is measured too.
+// CLS_HOME=tv measures the homepage's pages alone, each on desktop and on a phone, over a second build (app/dist-tv;
+// ci.yml runs it in one shard after the rest, from when a build chose its homepage with VITE_HOME): signed out, playing
+// `alone`; signed in and its button to Overview, `still`.
 //
 // Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` opens its dialog (a bottom
 // sheet on a phone), and the measurement covers the load and the open dialog together, once its entrance has ended.
@@ -62,9 +62,6 @@ import { chromium } from 'playwright-core';
 import { liveSource, seed, start } from './cls-fixture.mjs';
 import { isPublicPage } from '../../api/src/docs/site-index.ts';
 
-// The comparisons' look this build has: from their data unless VITE_PRICE_PAGES=board (features/pricing/page/switch.ts
-// reads the same variable).
-const verdictPages = process.env.VITE_PRICE_PAGES !== 'board'
 const LIMIT = 0.001, JOB_TIMEOUT_MS = 90_000;
 const television = process.env.CLS_HOME === 'tv';
 const app = resolve(dirname(fileURLToPath(import.meta.url)), '..'), repo = resolve(app, '..'), out = join(app, '.cls', television ? 'tv' : '');
@@ -310,7 +307,7 @@ const pages = ids => [
   // and one opened at its example.
   ['Docs · signed out operation far down', '/docs/api/receiveSesSnsEvent', { user: null }],
   ['Docs · signed out operation at its example', '/docs/api/createInboxAppPassword#docs-example-title', { user: null }],
-  // What a reader does before the app takes over is kept (lib/shell-takeover.ts, home/shell/boot.js): the contents they
+  // What a reader does before the app takes over is kept (lib/shell-takeover.ts, app/painted-boot.js): the contents they
   // scrolled stay where they left them, and a pick in the phone's page picker goes to that page.
   ['Docs · signed out operation, contents scrolled first', '/docs/api/sendEmail', { user: null, firstTouch: 'contents' }],
   ['Docs · signed out operation, picked on a phone', '/docs/api/sendEmail', { user: null, firstTouch: 'pick', phoneOnly: true }],
@@ -391,31 +388,18 @@ const pages = ids => [
   ['Legal · acceptable use', '/legal/acceptable-use', { user: null, from: '/legal/terms' }],
   ['Legal · privacy', '/legal/privacy', { user: null, from: '/legal' }],
   ['Legal · subprocessors', '/legal/subprocessors', { user: null, from: '/legal/privacy' }],
-  // The price pages (features/pricing), public and linked from the homepage: signed out, cold and from one another
-  // (their header's links), the calculator also at its large size and signed in.
-  // With the comparisons drawn from their data (every build but VITE_PRICE_PAGES=board: features/pricing/page/switch.ts) a
-  // comparison is a page of its own HTML with no app, so nothing reaches the calculator from it in the app's own
-  // navigation (it is measured cold), the steel frame is the boards' alone, and there is /compare, with and without the
-  // homepage's television over it.
-  ...verdictPages ? [
-    ['Pricing', '/pricing', { user: null }],
-    ['Pricing · large', '/pricing?sent=400000&received=0&contacts=100000&teammates=3', { user: null }],
-    ['Pricing · signed in', '/pricing', {}],
-    ['Compare · Mailchimp', '/compare/mailchimp', { user: null, from: '/pricing', click: 'vs Mailchimp' }],
-    ['Compare · Resend', '/compare/resend', { user: null, from: '/pricing', click: 'vs Resend' }],
-    // Signed in, the page painted for a visitor gives way to Open dashboard and no terms line.
-    ['Compare · Resend · signed in', '/compare/resend', {}],
-    ['Compare', '/compare', { user: null }],
-    ['Compare · with the set', '/compare/with-set', { user: null }],
-  ] : [
-    ['Pricing', '/pricing', { user: null, from: '/compare/mailchimp', click: 'Pricing' }],
-    ['Pricing · large', '/pricing?sent=400000&received=0&contacts=100000&teammates=3', { user: null }],
-    ['Pricing · signed in', '/pricing', {}],
-    ['Compare · Mailchimp', '/compare/mailchimp', { user: null, from: '/pricing', click: 'vs Mailchimp' }],
-    // The board's frame in the homepage's steel, while its concrete waits for a yes (features/pricing/board.tsx).
-    ['Compare · Mailchimp · steel frame', '/compare/mailchimp?frame=steel', { user: null }],
-    ['Compare · Resend', '/compare/resend', { user: null, from: '/compare/mailchimp', click: 'vs Resend' }],
-  ],
+  // The price pages (features/pricing), public and linked from the homepage: the calculator signed out, at its large
+  // size (an address with numbers is the app's from the start) and signed in; a comparison cold, signed in (the page
+  // painted for a visitor gives way to Open dashboard and no terms line) and from the calculator's table in the app's
+  // own navigation; and /compare, with and without the homepage's television over it.
+  ['Pricing', '/pricing', { user: null }],
+  ['Pricing · large', '/pricing?sent=400000&received=0&contacts=100000&teammates=3', { user: null }],
+  ['Pricing · signed in', '/pricing', {}],
+  ['Compare · Mailchimp', '/compare/mailchimp', { user: null, from: '/pricing', click: 'Mailchimp' }],
+  ['Compare · Resend', '/compare/resend', { user: null, from: '/pricing', click: 'Resend' }],
+  ['Compare · Resend · signed in', '/compare/resend', {}],
+  ['Compare', '/compare', { user: null }],
+  ['Compare · with the set', '/compare/with-set', { user: null }],
   // The vendors' pricing pages (features/pricing/docs/), each its own HTML drawn from its data (page/), measured cold; an
   // unknown vendor's is not found.
   ['Pricing · SendGrid', '/pricing/sendgrid', { user: null }],
@@ -438,7 +422,7 @@ const pages = ids => [
   ['Email API prices · near miss', '/cheapest-email-api/nothing', { user: null, notFound: true }],
   ['Alternatives · unknown vendor', '/alternatives/nobody', { user: null, notFound: true }],
   ['Pricing · unknown vendor', '/pricing/nobody', { user: null, notFound: true }],
-  // The other comparisons, from the calculator's Compare line.
+  // The other comparisons, from the calculator's list of every comparison.
   ['Compare · AgentMail', '/compare/agentmail', { user: null, from: '/pricing', click: 'AgentMail' }],
   ['Compare · Bird', '/compare/bird', { user: null, from: '/pricing', click: 'Bird' }],
   ['Compare · Mailgun', '/compare/mailgun', { user: null, from: '/pricing', click: 'Mailgun' }],
@@ -527,7 +511,7 @@ const pages = ids => [
   ['Support · continue email · signed out', `/support/continue/${ids.outConversation}/${ids.outMessage}`, { user: null, dialog: 'Answer me by email instead' }],
 ];
 
-// The television homepage's pages (CLS_HOME=tv, above), each also in the phone pass.
+// The homepage's pages (CLS_HOME=tv, above), each also in the phone pass.
 const televisionPages = [
   ['Signed out · television', '/', { user: null, alone: true }],
   ['Homepage · signed in · television', '/', { still: true }],
@@ -699,7 +683,6 @@ const phonePages = new Set([
   'Email API prices',
   'Free email API plans',
   'Compare · Mailchimp',
-  'Compare · Mailchimp · steel frame',
   'Compare · Resend',
   'Compare · AgentMail',
   'Compare · Bird',
@@ -1310,7 +1293,7 @@ async function measure(browser, job, fx) {
     await settle(page, net);
     // An old address is the app's from the start, which moves it to the page it names now.
     if (job.lands && new URL(page.url()).pathname !== job.lands) problems.push(`${job.path} ended at ${new URL(page.url()).pathname}, not ${job.lands}`);
-    if (television && await page.evaluate(() => !!document.getElementById('home-shell'))) {
+    if (await page.evaluate(() => !!document.getElementById('home-shell'))) {
       await page.waitForFunction(() => !document.getElementById('home-shell'), null, { timeout: 30_000 }).catch(() => problems.push('the app never took over from the homepage\'s first screen'));
       await settle(page, net);
     }

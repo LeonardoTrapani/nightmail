@@ -250,7 +250,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
 // 9. Price pages (app/src/features/pricing). Every Nightmail figure the pages show must be what the billing rates
 // (src/billing/rates.ts) charge for the usage beside it, and every competitor figure in the pages' data must name the
 // vendor's page it was read on, the day and the text. The pages are rendered as React renders them for a browser (in a
-// child process with the app's JSX settings), at their own sizes and at inputs a visitor might type.
+// child process with the app's JSX settings): the calculator at inputs a visitor might type, every other page from its data.
 {
   const before = failed, file = 'app/src/features/pricing/compare/index.ts'
   const { RATES, CREDIT, BILLING_LIMITS, STORAGE_AFTER_DAYS, dollars, perThousandUsd } = await import('../src/billing/rates.js')
@@ -274,26 +274,24 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
     { sent: 'abc', received: '-5', contacts: '1e9', teammates: '' }, { sent: '99999999999999', received: '1,234,567', contacts: '0.5', teammates: '99999999999' },
   ]
   const script = [
-    "import { createElement as h, Fragment } from 'react'", "import { renderToStaticMarkup } from 'react-dom/server'", "import { MemoryRouter } from 'react-router'",
-    "const scene = await import('./src/features/pricing/scene.tsx'), prices = await import('./src/features/pricing/prices.ts'), compare = await import('./src/features/pricing/compare/index.ts'), view = await import('./src/features/pricing/page/page.tsx'), page = await import('./src/features/pricing/page/comparison.ts')",
+    "import { createElement as h } from 'react'", "import { renderToStaticMarkup } from 'react-dom/server'", "import { MemoryRouter } from 'react-router'",
+    "const { PricingCalculator } = await import('./src/features/pricing/calculator.tsx'), prices = await import('./src/features/pricing/prices.ts'), compare = await import('./src/features/pricing/compare/index.ts'), view = await import('./src/features/pricing/page/page.tsx'), page = await import('./src/features/pricing/page/comparison.ts')",
     'const at = (path, element) => renderToStaticMarkup(h(MemoryRouter, { initialEntries: [path] }, element))',
-    `const calculator = ${JSON.stringify(inputs)}.map(input => { const path = '/pricing?' + new URLSearchParams(input); return { input, path, html: at(path, h(scene.Scene, {})) } })`,
-    // Each comparison's page, both ways it is drawn: as a board (scene.tsx: the board in its hall, and the page's end, whose
-    // Sources has its small print) and from its data (page/page.tsx, from page/comparison.ts: its verdict, its table of
-    // every size, its small print; the dev stage's, VITE_PRICE_PAGES=verdict). And every size its fader can reach, with the
-    // competitor's price there.
-    "const boards = Object.entries(compare.comparisons).flatMap(([id, c]) => [{ id, html: at('/compare/' + id, h(Fragment, null, h(scene.Scene, { comparison: c }), h(scene.BoardEnd, { comparison: c }))) }, { id: id + ' (verdict)', html: at('/compare/' + id, h(view.PricePageView, { doc: page.comparisonDoc(c) })) }])",
+    `const calculator = ${JSON.stringify(inputs)}.map(input => { const path = '/pricing?' + new URLSearchParams(input); return { input, path, html: at(path, h(PricingCalculator, {})) } })`,
+    // Each comparison's page, drawn from its data (page/page.tsx, from page/comparison.ts: its verdict, its table of every
+    // size, its small print). And every size its table can list, with the competitor's price there.
+    "const comparisons = Object.entries(compare.comparisons).map(([id, c]) => ({ id, html: at('/compare/' + id, h(view.PricePageView, { doc: page.comparisonDoc(c) })) }))",
     "const reach = Object.entries(compare.comparisons).map(([id, c]) => ({ id, sizes: prices.reachable(c).map(size => { const u = c.use(size), t = prices.theirPrice(c.offer, u); return { size, sent: u.sent, received: u.received, theirs: t ? t.cents : null } }) }))",
     // Each vendor's pricing page (docs/), drawn from its data as the build draws it.
     "const docs = (await import('./src/features/pricing/pages.ts')).PRICE_PAGES.filter(p => p.doc).map(p => ({ path: p.path, html: at(p.path, h(view.PricePageView, { doc: p.doc })) }))",
-    'const { OFFERS, comparisons, resendOverage, resendReceived } = compare',
+    'const { OFFERS, resendOverage, resendReceived } = compare',
     // Every form the pages write the days their prices were read in (docs/alternatives.ts, checkedOn), so the day check
     // below is tested against the function itself.
     "const { checkedOn } = await import('./src/features/pricing/docs/alternatives.ts')",
     "const days = [['2026-11-25'], ['2026-11-25', '2026-11-26'], ['2026-11-30', '2026-12-01'], ['2026-12-31', '2027-01-01']].map(span => checkedOn(span))",
-    "process.stdout.write(JSON.stringify({ days, calculator, boards, reach, docs, data: { OFFERS, comparisons, resendOverage, resendReceived } }, (_k, v) => typeof v === 'bigint' ? String(v) : v))",
+    "process.stdout.write(JSON.stringify({ days, calculator, comparisons, reach, docs, data: { OFFERS, comparisons: compare.comparisons, resendOverage, resendReceived } }, (_k, v) => typeof v === 'bigint' ? String(v) : v))",
   ].join('\n')
-  type Rendered = { days: string[]; calculator: { input: Record<string, string>; path: string; html: string }[]; boards: { id: string; html: string }[]; docs: { path: string; html: string }[]; reach: { id: string; sizes: { size: number; sent: number; received: number; theirs: number | null }[] }[]; data: unknown }
+  type Rendered = { days: string[]; calculator: { input: Record<string, string>; path: string; html: string }[]; comparisons: { id: string; html: string }[]; docs: { path: string; html: string }[]; reach: { id: string; sizes: { size: number; sent: number; received: number; theirs: number | null }[] }[]; data: unknown }
   let out: Rendered | null = null
   try {
     out = JSON.parse(execFileSync('node', ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', script], { cwd: new URL('app/', root), encoding: 'utf8', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'pipe'] })) as Rendered
@@ -306,7 +304,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
     const figures = (html: string) => [...html.matchAll(/data-nightmail-sent="(\d+)" data-nightmail-received="(\d+)">([^<]*)</g)].map(m => ({ sent: Number(m[1]), received: Number(m[2]), shown: m[3]! }))
     const checkFigures = (where: string, html: string, least: number) => {
       const found = figures(html)
-      if (found.length < least) fail('Price pages', `${where} shows ${found.length} Nightmail figures marked with the usage they price, not at least ${least}: mark each with data-nightmail-sent and data-nightmail-received (content.tsx, Ours).`, file)
+      if (found.length < least) fail('Price pages', `${where} shows ${found.length} Nightmail figures marked with the usage they price, not at least ${least}: mark each with data-nightmail-sent and data-nightmail-received (calculator.tsx's Ours; page/shape.ts's Inline).`, file)
       for (const f of found) if (f.shown !== dollarsOf(charged(f.sent, f.received))) fail('Price pages', `${where} shows ${f.shown} for ${n(f.sent)} sent and ${n(f.received)} received; src/billing/rates.ts charges ${dollarsOf(charged(f.sent, f.received))}.`, file)
     }
     // The rates and terms the pages quote, as the billing code has them.
@@ -348,19 +346,22 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
       if (typeof source.checked !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(source.checked) || Number.isNaN(Date.parse(source.checked)) || source.checked > today) fail('Price pages', `${at} has no valid day it was checked (YYYY-MM-DD, not in the future).`, file)
       if (typeof source.quote !== 'string' || source.quote.trim().length < 8) fail('Price pages', `${at} doesn't quote the text it was read from.`, file)
     }
-    // On the calculator, each competitor row with a price names the day it was checked and links the vendor's page (a
-    // row with none links it).
+    // On the calculator, each competitor's row (data-offer names its offer) links its comparison, and the page names the
+    // day its price was checked beside a link to the vendor's pricing page.
     const dated = /Checked \d{1,2} \w{3} \d{4} on <a href="https:\/\//
-    for (const { path, html } of out.calculator) for (const row of html.split(/(?=<li [^>]*data-offer=)/).slice(1).map(part => part.split('</li>')[0]!))
-      if (!(/Not checked/.test(row) ? /See <a href="https:\/\//.test(row) : dated.test(row))) fail('Price pages', `A competitor row on the calculator at ${path} has no date and link to the vendor's page: ${text(row).slice(0, 80)}`, file)
-    // A comparison's page: every size its fader can reach is one the competitor's page prices, and Nightmail costs less
+    const offers = (out.data as { OFFERS: { id: string; pricing: string }[] }).OFFERS
+    for (const { path, html } of out.calculator) for (const row of html.split(/(?=<tr [^>]*data-offer=)/).slice(1).map(part => part.split('</tr>')[0]!)) {
+      const offer = offers.find(o => o.id === /data-offer="([^"]+)"/.exec(row)?.[1])
+      if (!offer || !/<a href="\/compare\/[a-z0-9-]+"/.test(row) || !dated.test(html) || !html.includes(`<a href="${offer.pricing.replaceAll('&', '&amp;')}"`)) fail('Price pages', `A competitor row on the calculator at ${path} has no link to its comparison, or the page no date and link to the vendor's page: ${text(row).slice(0, 80)}`, file)
+    }
+    // A comparison's page: every size its table can list is one the competitor's page prices, and Nightmail costs less
     // there (a size where it doesn't must not be offered); its Nightmail figure is the billed price for the emails a
     // month written beside it, the competitor's price is dated and linked, and the terms are in its small print.
     for (const { id, sizes } of out.reach) for (const s of sizes) {
       if (s.theirs === null) fail('Price pages', `The ${id} control reaches ${n(s.size)}, a size ${id}'s page doesn't price: take it out of the comparison's steps (compare/${id}.ts).`, file)
       else if (charged(s.sent, s.received) >= BigInt(s.theirs) * 1_000_000n) fail('Price pages', `The ${id} control reaches ${n(s.size)}, where Nightmail (${dollarsOf(charged(s.sent, s.received))}) isn't cheaper than ${id} (${dollarsOf(BigInt(s.theirs) * 1_000_000n)}): the control must not offer it (compare/${id}.ts, steps).`, file)
     }
-    for (const { id, html } of out.boards) {
+    for (const { id, html } of out.comparisons) {
       const page = text(html), where = `Nightmail vs ${id}`
       checkFigures(where, html, 1)
       // The emails a month beside each figure: sent, received (a comparison of receiving), or (a comparison of inboxes) both.
@@ -388,7 +389,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
       if (!CHECKED_DAYS.test(page) || !(!path.startsWith('/pricing/') ? /<a href="\/compare\/[a-z0-9-]+"/ : /<a href="https:\/\//).test(html)) fail('Price pages', `${path} doesn't give the day its prices were checked and a link to the vendor's page.`, file)
       if (/\bNaN\b|undefined|Infinity/.test(page)) fail('Price pages', `${path} shows NaN, undefined or Infinity.`, file)
     }
-    if (failed === before) console.log(`Price pages: ${out.calculator.length} calculator inputs, ${out.boards.length} comparison pages (each as a board and from its data) and ${out.docs.length} pages of vendors and uses (pricing, alternatives, email for AI agents, email API prices, free plans) match src/billing/rates.ts; ${sources.length} competitor sources have a link, a day and a quote.`)
+    if (failed === before) console.log(`Price pages: ${out.calculator.length} calculator inputs, ${out.comparisons.length} comparison pages and ${out.docs.length} pages of vendors and uses (pricing, alternatives, email for AI agents, email API prices, free plans) match src/billing/rates.ts; ${sources.length} competitor sources have a link, a day and a quote.`)
   }
 }
 

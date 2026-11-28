@@ -53,4 +53,6 @@ export const COMPARISONS: Comparison[] = ENTRIES.map(comparisonOf)
 export const comparisons: Record<string, Comparison> = Object.fromEntries(COMPARISONS.map(c => [c.slug, c]))
 /** The vendors the calculator (/pricing) prices, a row each, in this order. */
 export const OFFERS = [mailchimp.offer, resend.offer, resendMarketing] as const
+/** The calculator's three sizes: the Mailchimp comparison's, so it opens on figures that were checked. */
+export const PRESETS = (['Small', 'Medium', 'Large'] as const).map((name, i) => ({ name, usage: comparisons.mailchimp!.sizes[i]! }))
 export { resendOverage, resendReceived }

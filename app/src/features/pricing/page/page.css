@@ -1,4 +1,4 @@
-/* A public price page (page.tsx): the homepage television's type (home/tv/tv.css, whose airmail label this uses) on the
+/* A public price page (page.tsx, and the calculator: ../calculator.tsx, at this file's end): the homepage television's type (home/tv/tv.css, whose airmail label this uses) on the
    room, the dark the brand keeps in either theme (tokens.css: --room-*), under the site's bar in its room tone
    (components/PublicHeader.tsx). Borderless, as the console is: a table's head and its marked row are solid bars, a
    row or a question under the pointer takes the room's raised step, and nothing is ruled off. Flat: no light behind
@@ -140,10 +140,10 @@ html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way
 .pp-qa.pp-method { margin-top: 4px; }
 .pp-method p { overflow-wrap: anywhere; }
 .pp-qa p { margin: 0 var(--bleed) 14px; color: var(--soft); font-size: 14px; line-height: 1.55; text-wrap: pretty; }
-/* The facts under the table: one line each. */
-#facts .pp-list { gap: 6px; margin: 0; }
-#facts .pp-list li { padding-left: .2em; }
-#facts .pp-list li::marker { color: var(--ours); }
+/* The facts under the table, and the calculator's terms: one line each. */
+:is(#facts, #terms) .pp-list { gap: 6px; margin: 0; }
+:is(#facts, #terms) .pp-list li { padding-left: .2em; }
+:is(#facts, #terms) .pp-list li::marker { color: var(--ours); }
 .pp-print { margin-top: 48px; color: var(--faint); font-size: 12px; line-height: 18px; }
 .pp-print p { margin: 0; overflow-wrap: anywhere; }
 .pp-print p + p { margin-top: 6px; }
@@ -200,8 +200,104 @@ html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way
 @media (max-width: 640px) and (hover: hover) { .pp-table[data-fold] tbody tr:not([data-mark]):hover { background: var(--raised); } }
 @media (max-width: 400px) {
   /* The narrowest phones: a table of several sizes in a step smaller type. */
-  .pp-table:not([data-fold]) th, .pp-table:not([data-fold]) td { padding: 0 5px; font-size: 12px; }
-  .pp-table:not([data-fold]) tr > :first-child { padding-left: var(--bleed); }
-  .pp-table:not([data-fold]) tr > :last-child { padding-right: var(--bleed); }
-  .pp-table:not([data-fold]) thead th { font-size: 10px; }
+  .pp-table:not([data-fold], .pc-table) th, .pp-table:not([data-fold], .pc-table) td { padding: 0 5px; font-size: 12px; }
+  .pp-table:not([data-fold], .pc-table) tr > :first-child { padding-left: var(--bleed); }
+  .pp-table:not([data-fold], .pc-table) tr > :last-child { padding-right: var(--bleed); }
+  .pp-table:not([data-fold], .pc-table) thead th { font-size: 10px; }
 }
+
+/* The calculator (../calculator.tsx): a price page whose verdict is the reader's own bill. Under it, the numbers: three
+   fields and the sizes that set them, on one bar a step off the room (the room's surface), each field a step off that
+   (raised), with nothing ruled round either; the bar reaches --bleed past the column as a table's bars do, so the
+   fields' edges are the column's. Then the table those numbers price, the bill's arithmetic, the terms and every
+   comparison. */
+.pc { --field-focus: oklch(0.25 0.014 265); --meter: color-mix(in oklab, var(--ours) 42%, var(--room-deep)); }
+.pc-bar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-inline: calc(-1 * var(--bleed)); padding: var(--bleed); border-radius: var(--radius-lg); background: var(--room-surface); }
+/* A field: its label over the number, the whole box the press. The number is the page's mono, tabular, 20 px (above the
+   16 px under which a phone zooms into a field). Focus is the field a step lighter and its label brighter, never a ring. */
+.pc-field { display: grid; gap: 2px; min-width: 0; padding: 10px 12px 8px; border-radius: var(--radius-sm); background: var(--raised); cursor: text; transition: background-color 150ms; }
+.pc-label { color: var(--faint); font: 400 11px / 14px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; transition: color 150ms; }
+.pc-input { width: 100%; min-width: 0; height: 28px; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; color: var(--ink); caret-color: var(--ours); font: 700 20px / 28px var(--font-mono); font-variant-numeric: tabular-nums; letter-spacing: -.01em; appearance: none; }
+.pc-input::selection { background: var(--bar); color: var(--ours); }
+.pc-field:focus-within { background: var(--field-focus); }
+.pc-field:focus-within .pc-label { color: var(--soft); }
+@media (hover: hover) { .pc-field:hover .pc-label { color: var(--soft); } }
+/* The sizes: one row of quiet keys under the fields, the one the numbers match under the brand's bar. */
+.pc-presets { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+.pc-preset { position: relative; height: 32px; padding: 0 12px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--faint); font: 700 12px / 1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; transition: background-color 150ms, color 150ms; }
+@media (hover: hover) { .pc-preset:hover { background: var(--raised); color: var(--ink); } }
+.pc-preset:focus-visible { background: var(--raised); color: var(--ink); }
+.pc-preset[aria-pressed='true'] { background: var(--bar); color: var(--ours); }
+/* A thumb's press round each 32 px key. */
+@media (pointer: coarse) { .pc-preset::after { content: ''; position: absolute; inset: -6px 0; } }
+
+/* The table: a comparison's (.pp-table), its rows a service, its plan, a bar and its price, as the homepage's
+   television draws its comparison: the bars stand against the prices and share one scale, the dearest price a full
+   bar, Nightmail's in the screen's periwinkle and the others' in the same blue dimmed (which still reads on a row under
+   the pointer). */
+.pc-table { margin-top: 16px; }
+.pc-table td[data-last] { white-space: nowrap; }
+.pc-table .pc-meter { width: 100%; min-width: 96px; }
+.pc-meter span { display: block; width: calc(var(--share) * 100%); min-width: 2px; height: 8px; margin-left: auto; border-radius: var(--radius-2xs); background: var(--meter); transition: width 320ms cubic-bezier(.23, 1, .32, 1); }
+.pc-meter span[data-none] { min-width: 0; }
+.pc-table tr[data-mark] .pc-meter span { background: var(--ours); }
+@media (prefers-reduced-motion: reduce) { .pc-meter span { transition: none; } }
+
+/* How the bill adds up: a meter a row, its name, its arithmetic and what it comes to, on the table's own grid. */
+.pc-math { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 0 24px; margin: 0; }
+.pc-math > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; min-height: 40px; }
+.pc-math dt { color: var(--faint); font: 400 11px / 14px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
+.pc-math dd { margin: 0; color: var(--soft); font-size: 14px; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.pc-math dd:last-child { color: var(--ours); font: 700 15px / 1.2 var(--font-mono); text-align: right; }
+
+/* Every comparison, by its group: names on one quiet wrapping line each, a name a step brighter under the pointer. Each
+   reaches 8 px past its word either side, and the line that far past the column, so the words keep the column's edge. */
+.pc-group + .pc-group { margin-top: 16px; }
+.pc-group h3 { margin: 0 0 2px; color: var(--faint); font: 400 11px / 14px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
+.pc-links { display: flex; flex-wrap: wrap; gap: 0 4px; margin: 0 -8px; padding: 0; list-style: none; }
+.pp .pc-links a { display: inline-flex; align-items: center; height: 32px; padding: 0 8px; border-radius: var(--radius-sm); color: var(--soft); font-size: 14px; text-decoration: none; white-space: nowrap; transition: background-color 150ms, color 150ms; }
+@media (hover: hover) { .pp .pc-links a:hover { background: var(--raised); color: var(--ink); } }
+.pp .pc-links a:focus-visible { background: var(--raised); color: var(--ink); }
+
+/* An address with no price page (view.tsx): the heading alone, at the verdict's place, over the pages' links. */
+.pp-missing { padding-top: 96px; }
+
+@media (max-width: 640px) {
+  /* A phone: the fields stacked, each a thumb's press and more; the sizes 44 px keys across the bar. */
+  .pc-bar { grid-template-columns: minmax(0, 1fr); }
+  .pc-presets { gap: 8px; }
+  .pc-preset { flex: 1; height: 44px; }
+  .pc-preset::after { content: none; }
+  /* The table's rows: the service and its price on one line, its plan under its name, and the bar under both. */
+  .pc-table { display: block; }
+  .pc-table thead, .pc-table tbody { display: block; }
+  .pc-table tr { display: grid; grid-template: 'name price' auto 'plan price' auto 'meter meter' auto / minmax(0, 1fr) auto; column-gap: 16px; align-items: center; padding: 10px var(--bleed) 12px; border-radius: var(--radius-sm); transition: background-color 150ms; }
+  .pc-table th, .pc-table td, .pc-table thead th { height: auto; padding: 0; border-radius: 0; }
+  .pc-table tr > :first-child, .pc-table tr > :last-child { padding-inline: 0; border-radius: 0; }
+  .pc-table tbody tr > * { background: none; }
+  .pc-table tbody th { grid-area: name; }
+  .pp .pc-table tbody a { min-height: 0; }
+  .pp .pc-table tbody a::after { content: ''; position: absolute; inset: 0; }
+  .pc-table tbody tr { position: relative; min-height: 56px; }
+  .pc-table td[data-last] { grid-area: plan; color: var(--faint); font-size: 12px; line-height: 16px; white-space: normal; }
+  .pc-table [data-align='end'] { grid-area: price; }
+  .pc-table .pc-meter { grid-area: meter; width: auto; min-width: 0; padding-top: 8px; }
+  .pc-meter span { height: 6px; }
+  .pc-table tbody tr:has(a:focus-visible) { background: var(--raised); }
+  .pc-table tbody tr[data-mark] { background: var(--bar); }
+  /* The head: the same bar, its two labels over the name and the price. */
+  .pc-table thead tr { grid-template: 'name price' auto / minmax(0, 1fr) auto; min-height: 32px; margin-bottom: 4px; padding-block: 0; background: var(--raised); }
+  .pc-table thead th::before { content: none; }
+  .pc-table thead [data-last], .pc-table thead .pc-meter { display: none; }
+  /* The bill: a meter's name and what it comes to on one line, its arithmetic under them. */
+  .pc-math { grid-template-columns: minmax(0, 1fr) max-content; }
+  .pc-math > div { grid-template-areas: 'name sum' 'math math'; padding-block: 8px; }
+  .pc-math dt { grid-area: name; }
+  .pc-math dd { grid-area: math; }
+  .pc-math dd:last-child { grid-area: sum; }
+  /* Every comparison: a thumb's press a name. */
+  .pp .pc-links a { height: 44px; }
+  .pp-missing { padding-top: 56px; }
+}
+@media (max-width: 640px) and (hover: hover) { .pc-table tbody tr:not([data-mark]):hover { background: var(--raised); } }
+

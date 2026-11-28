@@ -1,114 +1,145 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router'
-import { SignInConsent } from '../../components/LegalLinks'
-import { WaitlistLine } from '../home/get-started'
-import { Cells, CELLS, Claim, keys, Mark, opensPainted, useHall, type Start } from './board'
-import { calculatorPath, CheckedPages, Ours, PRESETS, sizeOf, Terms, type Field } from './content'
-import { Bolts } from './eggs'
-import { play } from './sound'
-import { FlapRow } from './splitflap'
-import { COMPARISONS, OFFERS } from './compare'
-import { billMath, count, formatCount, money, nightmail, nightmailBill, ucOf, vendorRows, yearlyFloor, type Usage } from './prices'
+import { productName } from '../../../../api/src/brand'
+import { COMPARISONS, OFFERS, PRESETS } from './compare'
+import { GROUPS } from './page/comparison'
+import { Caption, Checked, SITE_LINKS, TRADEMARKS, Way, type Start } from './page/page'
+import { billMath, count, formatCount, money, nightmail, nightmailBill, ucOf, vendorRows, yearlyFloor, type Offer, type Usage } from './prices'
 
-// The price calculator (/pricing) in the comparisons' hall (board.tsx, Hall): the board is the answer and the console
-// is where the reader sets their numbers. On the board, Nightmail's price for those numbers on large split-flap tiles
-// beside the wordmark, then a row for each other vendor with a price read for them (its name, its plan and its price)
-// and under each price its bar, all on one scale; the board's small print has Nightmail's arithmetic, what the other
-// prices are and the day they were read, and the way to each comparison. A vendor with no price read for the numbers
-// leaves its row blank, so the board keeps its shape. On the console: the four numbers in windows cut into the
-// concrete, the three sizes as keys (Small, Medium and Large, the Mailchimp comparison's), and Get started; under it,
-// Nightmail's pricing terms. Every Nightmail figure carries the usage it prices (Ours), which the pre-merge check reads
-// back. (No styles imported here, so the pre-merge check can render it: board.css.)
+// The price calculator (/pricing), a price page like the comparisons (page/page.tsx, whose frame, type and table this
+// uses: page/page.css): the site's bar, then the answer as the verdict, Nightmail's monthly bill at the reader's numbers,
+// with the rate and the free allowance under it and the way in. Then the numbers themselves (emails sent and received a
+// month, contacts) with the three sizes that set them, and the table they price: Nightmail's row, then a row for each
+// other service with a price read at those numbers (compare/index.ts, OFFERS), each with its plan, its price and a bar
+// on one scale, and a link to its comparison; how the bill adds up; the terms; and every comparison. The numbers are in
+// the address (/pricing?sent=…&received=…&contacts=…; &teammates=… too, for the services that charge by the seat), so a
+// link opens the calculator on them. Every Nightmail figure carries the usage it prices (Ours), which the pre-merge
+// check reads back. Nothing here imports a stylesheet or needs a browser, so that check and the build
+// (page/prerender.tsx) can render it.
 
 const FIELDS = [
   { key: 'sent', label: 'Sent a month', name: 'Emails sent a month' },
   { key: 'received', label: 'Received a month', name: 'Emails received a month' },
   { key: 'contacts', label: 'Contacts', name: 'Contacts' },
-  { key: 'teammates', label: 'Teammates', name: 'Teammates' },
 ] as const
+type Field = (typeof FIELDS)[number]['key']
 type Values = Record<Field, string>
-const DEFAULT = PRESETS[1]!.size
+const DEFAULT = PRESETS[1]!.usage
+/** The heading keeps at least this many characters' room (its type is sized by its longest line: page.css), so the
+ *  usual bills don't resize it; a longer one steps it down. */
+const HEADING_ROOM = 22
 
-/** The rooms the tiles keep, so nothing moves as the numbers do: a vendor's widest price (its pay-as-you-go prices stay
- *  under its last tier's, so the widest is a cent short of that), the longest name; Nightmail's price and the emails
- *  counted keep at least the room of the usual sizes and grow only past them. */
-const VENDOR = Math.max(...OFFERS.map(offer => offer.vendor.length))
-const THEIRS = Math.max(...OFFERS.flatMap(offer => offer.plans.flatMap(plan => plan.tiers.map(tier => money(tier.cents).length))), ...OFFERS.map(offer => money(Math.max(...offer.plans.flatMap(plan => plan.tiers.map(tier => tier.cents))) - 10).length))
-const OURS = 7, COUNTED = 9
+/** A Nightmail figure, marked with the usage it prices (api/scripts/check-premerge.ts reads it back). */
+function Ours({ sent, received, children }: { sent: number; received: number; children: string }) {
+  return <span data-nightmail-sent={sent} data-nightmail-received={received}>{children}</span>
+}
+/** A service's comparison: its own, or for a second offer of a vendor's (Resend's marketing plans) the vendor's. */
+const comparisonPath = (offer: Offer) => (COMPARISONS.find(c => c.offer === offer) ?? COMPARISONS.find(c => c.offer.vendor === offer.vendor))!.path
+/** A price's bar: its share of the dearest price in the table. */
+const Meter = ({ share }: { share: number }) => <td className="pc-meter" aria-hidden="true"><span data-none={share === 0 ? '' : undefined} style={{ '--share': share } as CSSProperties} /></td>
 
-/** The calculator's headline, board and console, on the numbers in the address (/pricing?sent=…&received=…&contacts=…&teammates=…). */
-export function PricingBoard({ start }: { start?: Start }) {
+/** The calculator, on the numbers in the address. start: the way in (page/view.tsx, page/prerender.tsx); header: the
+ *  site's bar. */
+export function PricingCalculator({ start, header }: { start?: Start; header?: ReactNode }) {
   const [params, setParams] = useSearchParams()
   const [values, setValues] = useState<Values>(() => Object.fromEntries(FIELDS.map(({ key }) => [key, formatCount(params.has(key) ? count(params.get(key)) : DEFAULT[key])])) as Values)
-  const u: Usage = { sent: count(values.sent), received: count(values.received), contacts: count(values.contacts), seats: count(values.teammates) }
-  const size = sizeOf(u), preset = PRESETS.find(p => FIELDS.every(({ key }) => p.size[key] === size[key]))
-  const change = (next: Values) => {
+  const u: Usage = { sent: count(values.sent), received: count(values.received), contacts: count(values.contacts), seats: params.has('teammates') ? count(params.get('teammates')) : DEFAULT.seats }
+  const preset = PRESETS.find(p => FIELDS.every(({ key }) => p.usage[key] === u[key]) && p.usage.seats === u.seats)
+  // What the reader types is in the address at once, so the page can be linked as it stands. A size sets its own
+  // teammates; typing keeps the address's.
+  const change = (next: Values, seats = params.get('teammates')) => {
     setValues(next)
-    setParams(Object.fromEntries(FIELDS.map(({ key }) => [key, String(count(next[key]))])), { replace: true, preventScrollReset: true })
+    setParams(new URLSearchParams([...FIELDS.map(({ key }) => [key, String(count(next[key]))]), ...seats === null ? [] : [['teammates', String(count(seats))]]]), { replace: true, preventScrollReset: true })
   }
   const bill = nightmailBill(u.sent, u.received), floor = yearlyFloor(bill.uc), rows = vendorRows(OFFERS, u)
   const top = [bill.uc, ...rows.map(row => ucOf(row.cents))].reduce((a, b) => b > a ? b : a, 0n)
-  const lit = (uc: bigint) => uc === 0n || top === 0n ? 0 : Math.max(1, Math.round(CELLS * Number(uc) / Number(top)))
-  const counted = formatCount(u.sent + u.received), slots = OFFERS.map((_, i) => rows[i])
-  const { refresh, resend, sounding } = useHall()
-  const [painted] = useState(opensPainted), settled = useRef(false), settle = !settled.current && !painted
-  useEffect(() => { settled.current = true }, [])
-  const flaps = { settle, refresh, sound: sounding }
-  // What a screen reader hears, once the reader stops typing for a moment (the board itself is pictures of figures).
-  const summary = <>{formatCount(u.sent)} emails sent and {formatCount(u.received)} received a month, {formatCount(u.contacts)} contacts and {formatCount(u.seats)} teammates: Nightmail <Ours sent={u.sent} received={u.received}>{bill.text}</Ours> a month{rows.map(row => `; ${row.offer.vendor} ${row.plan} ${money(row.cents)}`).join('')}.</>
-  const [said, setSaid] = useState(summary), key = calculatorPath(u)
-  useEffect(() => { const timer = setTimeout(() => setSaid(summary), 700); return () => clearTimeout(timer) }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
-  return <>
-    <h1 id="cb-title" className="cb-title"><Claim text="What Nightmail costs at your size" /></h1>
-    <div className="cb-hang" aria-hidden="true"><i /><i /></div>
-    <div className="cb-board cb-board-calc" onClick={resend}>
-      <Bolts />
-      <div className="cb-face">
-        <p className="sr-only" aria-live="polite">{said}</p>
-        <p className="cb-head" aria-hidden="true"><span>A month at</span><FlapRow key={`c${Math.max(COUNTED, counted.length)}`} text={counted} width={Math.max(COUNTED, counted.length)} end className="cb-small" x={[.36, .58]} {...flaps} /><span>emails</span></p>
-        <div className="cb-row cb-mine" aria-hidden="true"><Mark className="cb-mark-board" /><FlapRow key={`n${Math.max(OURS, bill.text.length)}`} text={bill.text} width={Math.max(OURS, bill.text.length)} end className="cb-price" size="big" x={[.72, 1]} row={1} {...flaps} /></div>
-        <Cells lit={lit(bill.uc)} mine settle={settle} />
-        {slots.map((row, i) => <div key={i} className="cb-other" aria-hidden="true">
-          <div className="cb-row">
-            <span className="cb-who"><FlapRow text={row?.offer.vendor ?? ''} width={VENDOR} className="cb-name" size="name" x={[0, .3]} row={2 + i} {...flaps} /><span className="cb-plan">{row?.plan}</span></span>
-            <FlapRow text={row ? money(row.cents) : ''} width={THEIRS} end className="cb-price cb-price-other" size="big" x={[.72, 1]} row={2 + i} {...flaps} />
+  const share = (uc: bigint) => top === 0n ? 0 : Number(uc) / Number(top)
+  const emails = u.sent + u.received, lines = [`${productName} ${bill.text} a month.`, `For ${formatCount(emails)} ${emails === 1 ? 'email' : 'emails'}.`]
+  // What a screen reader hears, once the reader stops typing for a moment.
+  const summary = `${formatCount(u.sent)} emails sent and ${formatCount(u.received)} received a month, ${formatCount(u.contacts)} contacts: ${productName} ${bill.text} a month${rows.map(row => `; ${row.offer.vendor} ${row.plan} ${money(row.cents)}`).join('')}.`
+  const [said, setSaid] = useState(summary)
+  useEffect(() => { const timer = setTimeout(() => setSaid(summary), 700); return () => clearTimeout(timer) }, [summary])
+  return <div className="pp pc">
+    {header}
+    <nav className="pp-top" aria-label="Breadcrumb"><ol className="pp-crumbs"><li><span aria-current="page">Pricing</span></li></ol></nav>
+    <main className="pp-col">
+      <section className="pp-hero" aria-labelledby="pp-h1">
+        <h1 id="pp-h1" className="pp-verdict" style={{ '--chars': Math.max(HEADING_ROOM, ...lines.map(line => line.length)) } as CSSProperties}>
+          <span className="pp-line" data-lead="">{productName} <Ours sent={u.sent} received={u.received}>{bill.text}</Ours> a month.</span>
+          <span className="pp-line"> {lines[1]}</span>
+        </h1>
+        <p className="pp-caption"><Caption text={[`${nightmail.perThousand} per 1,000 emails · ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month`]} /></p>
+        <Way start={start} />
+      </section>
+
+      <section id="month" className="pp-section" aria-labelledby="month-title">
+        <h2 id="month-title" className="sr-only">A month at your numbers</h2>
+        <div className="pc-bar" role="group" aria-label="Your numbers">
+          {FIELDS.map(({ key, label, name }) => <label key={key} className="pc-field">
+            <span className="pc-label">{label}</span>
+            <input className="pc-input" name={key} aria-label={name} inputMode="numeric" autoComplete="off" spellCheck={false} maxLength={14} value={values[key]}
+              onChange={event => change({ ...values, [key]: event.target.value })}
+              onBlur={() => { const tidy = formatCount(count(values[key])); if (tidy !== values[key]) setValues({ ...values, [key]: tidy }) }} />
+          </label>)}
+          <div className="pc-presets" role="group" aria-label="Sizes">
+            {PRESETS.map(p => <button key={p.name} type="button" className="pc-preset" aria-pressed={preset === p}
+              onClick={() => change(Object.fromEntries(FIELDS.map(({ key }) => [key, formatCount(p.usage[key])])) as Values, null)}>{p.name}</button>)}
           </div>
-          <Cells lit={row ? lit(ucOf(row.cents)) : 0} settle={settle} />
-        </div>)}
-        {/* The small print: Nightmail's arithmetic; each vendor's plan, with its comparison; when the prices were read. */}
-        <div className="cb-foot cb-foot-calc">
-          <p>
-            <span>Sent: {billMath(bill.sent)} = <Ours sent={u.sent} received={0}>{bill.sent.text}</Ours></span>
-            <span>Received: {billMath(bill.received)} = <Ours sent={0} received={u.received}>{bill.received.text}</Ours></span>
-            <span>Contacts and teammates: no charge, <Ours sent={0} received={0}>{nightmailBill(0, 0).text}</Ours></span>
-          </p>
-          <p>
-            <span>Each vendor’s cheapest plan, list price</span>
-            <span>{rows.length ? <CheckedPages offers={rows.map(row => row.offer)} /> : '\u00a0'}</span>
-            <span>Compare: {COMPARISONS.map((comparison, i) => <span key={comparison.path}>{i > 0 && ' · '}<Link to={comparison.path}>{comparison.vendor}</Link></span>)}</span>
-          </p>
         </div>
-      </div>
-    </div>
-    {/* The console: the reader's four numbers, the three sizes, and Get started. */}
-    <div className="cb-console cb-console-calc" role="group" aria-label="Your numbers" {...keys}>
-      <Bolts />
-      {FIELDS.map(({ key, label, name }) => <label key={key} className="cb-field">
-        <span className="cb-stencil" aria-hidden="true">{label}</span><span className="sr-only">{name}</span>
-        <input className="cb-input" name={key} inputMode="numeric" autoComplete="off" spellCheck={false} maxLength={14} value={values[key]}
-          onChange={event => change({ ...values, [key]: event.target.value })}
-          onBlur={() => { const tidy = formatCount(count(values[key])); if (tidy !== values[key]) setValues({ ...values, [key]: tidy }) }} />
-      </label>)}
-      <div className="cb-presets" role="group" aria-label="Sizes">
-        {PRESETS.map(p => <button key={p.name} type="button" className="cb-preset" aria-pressed={preset === p}
-          onClick={() => { play('key'); change(Object.fromEntries(FIELDS.map(({ key }) => [key, formatCount(p.size[key])])) as Values) }}>{p.name}</button>)}
-      </div>
-      {start?.member ? <>{start.button('cb-key cb-key-start hs-visitor')}{start.member('cb-key cb-key-start hs-member')}</> : start?.button('cb-key cb-key-start')}
-    </div>
-    {start && !start.signedIn && <><SignInConsent className={`cb-consent cb-consent-hero${start.member ? ' hs-visitor' : ''}`} /><WaitlistLine className={`cb-consent cb-consent-hero cb-full${start.member ? ' hs-visitor' : ''}`} full={start.full} /></>}
-    <div className="cb-print">
-      <p>Nightmail charges {nightmail.perThousand} per 1,000 emails sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month.</p>
-      <Terms floor={floor} />
-    </div>
-  </>
+        <p className="sr-only" aria-live="polite">{said}</p>
+        <table className="pp-table pc-table">
+          <thead><tr><th scope="col">Service</th><th scope="col" data-last="">Plan</th><th className="pc-meter" aria-hidden="true" /><th scope="col" data-align="end">A month</th></tr></thead>
+          <tbody>
+            <tr data-mark="">
+              <th scope="row">{productName}</th>
+              <td data-last="">No plan</td>
+              <Meter share={share(bill.uc)} />
+              <td data-align="end"><Ours sent={u.sent} received={u.received}>{bill.text}</Ours></td>
+            </tr>
+            {rows.map(row => <tr key={row.offer.id} data-offer={row.offer.id}>
+              <th scope="row"><Link to={comparisonPath(row.offer)}>{row.offer.vendor}</Link></th>
+              <td data-last="">{row.plan}</td>
+              <Meter share={share(ucOf(row.cents))} />
+              <td data-align="end">{money(row.cents)}</td>
+            </tr>)}
+          </tbody>
+        </table>
+        {/* What makes the figures honest, closed, as under a comparison's table. */}
+        <details className="pp-qa pp-method"><summary><span className="pp-qa-q">How we compared</span></summary>
+          <p>Each service’s cheapest plan that holds these numbers and {formatCount(u.seats)} {u.seats === 1 ? 'teammate' : 'teammates'}, or pay-as-you-go where that costs less: list prices before tax, monthly billing, no promotions. A service with no price read at these numbers isn’t listed.</p>
+          {rows.length > 0 && <Checked sources={rows.map(row => ({ url: row.offer.pricing, checked: row.offer.checked }))} />}
+          <p>{TRADEMARKS}</p>
+        </details>
+      </section>
+
+      <section id="bill" className="pp-section" aria-labelledby="bill-title">
+        <h2 id="bill-title" className="pp-h2">The bill</h2>
+        <dl className="pc-math">
+          <div><dt>Sent</dt><dd>{billMath(bill.sent)}</dd><dd><Ours sent={u.sent} received={0}>{bill.sent.text}</Ours></dd></div>
+          <div><dt>Received</dt><dd>{billMath(bill.received)}</dd><dd><Ours sent={0} received={u.received}>{bill.received.text}</Ours></dd></div>
+          <div><dt>Contacts and teammates</dt><dd>No charge</dd><dd><Ours sent={0} received={0}>{nightmailBill(0, 0).text}</Ours></dd></div>
+        </dl>
+      </section>
+
+      <section id="terms" className="pp-section" aria-labelledby="terms-title">
+        <h2 id="terms-title" className="pp-h2">Terms</h2>
+        <ul className="pp-list">
+          <li>{nightmail.perThousand} per 1,000 emails, sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month.</li>
+          <li>Paid from prepaid credit. Top-ups start at {nightmail.minTopUp} and expire {nightmail.expiresAfterMonths} months after purchase.{floor && ` At this size that’s at least ${floor} a year.`}</li>
+          <li>Received mail kept past {nightmail.storageAfterDays} days: {nightmail.storagePerGb} per GB a month after {nightmail.freeStorageGb} GB free.</li>
+        </ul>
+      </section>
+
+      <section id="comparisons" className="pp-section" aria-labelledby="comparisons-title">
+        <h2 id="comparisons-title" className="pp-h2">Every comparison</h2>
+        {GROUPS.map(group => <div key={group.id} className="pc-group">
+          <h3>{group.title}</h3>
+          <ul className="pc-links">{COMPARISONS.filter(c => c.focus === group.focus).map(c => <li key={c.slug}><Link to={c.path}>{c.offer.vendor}</Link></li>)}</ul>
+        </div>)}
+      </section>
+    </main>
+    <footer className="pp-end"><nav aria-label="More pages">
+      {SITE_LINKS.filter(link => link.path !== '/pricing').map(link => <a key={link.path} href={link.path}>{link.title}</a>)}
+    </nav></footer>
+  </div>
 }

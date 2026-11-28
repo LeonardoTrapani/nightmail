@@ -1,18 +1,18 @@
 // (With extensions: the build's config imports this file, home-tv.ts.)
 import { apiKeyEnv, productName, publicOrigin, sdkPackage } from '../../../../../api/src/brand.ts'
-import * as factory from '../../pricing/readable.ts'
+import * as pricing from '../../pricing/readable.ts'
 import { formatCount, listOf, nightmail } from '../../pricing/prices.ts'
 import { ASSUME, MONTHS, OPENING, RIVALS, usd, VOLUMES } from './data.ts'
 import { DESCRIPTION, LEAD, QUESTIONS, TITLE } from './said.ts'
 
-// What the public pages say for readers that aren't browsers (pricing/readable.ts) when the homepage is the television
-// (VITE_HOME=tv: home-tv.ts, and price-pages.ts for the files it writes). Its Markdown twin leads with the price of
+// What the homepage says for readers that aren't browsers, with what the price pages say (pricing/readable.ts):
+// price-pages.ts writes the files, home-tv.ts home.html's structured data. Its Markdown twin leads with the price of
 // sending, then has the steps its "Copy for your agent" points agents to and the comparison its tape plays; the product
-// in every page's structured data is pitched on that price, sent or received; the rest is the factory homepage's.
+// in every page's structured data is pitched on that price, sent or received.
 export { jsonLd } from '../../pricing/readable.ts'
 
 const url = (path: string) => publicOrigin + path
-const { table, trademarks } = factory
+const { table, trademarks } = pricing
 
 /** The billing code's price, for mail sent and received, with both free allowances. */
 const pricePitch = () => `${nightmail.perThousand} per 1,000 emails, sent or received, after ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month`
@@ -52,15 +52,15 @@ function homeComparison() {
 const questions = () => [`## Questions`, ...QUESTIONS.map(item => `### ${item.question}\n\n${item.answer}`)].join('\n\n')
 
 /** The homepage's twin, /index.md. */
-export const homeMarkdown = () => factory.homeMarkdown(`${LEAD} Below, what a month of sending costs on it and on ${listOf(RIVALS.map(rival => rival.name))}.`, [agentSteps(), homeComparison(), questions()])
+export const homeMarkdown = () => pricing.homeMarkdown(`${LEAD} Below, what a month of sending costs on it and on ${listOf(RIVALS.map(rival => rival.name))}.`, [agentSteps(), homeComparison(), questions()])
 
-/** Each public page's Markdown twin (the homepage's is this one), and llms-full.txt made of them. */
-export const markdownFiles = () => factory.markdownFiles().map(({ file, source }) => ({ file, source: file === 'index.md' ? homeMarkdown() : source }))
-export const llmsFull = () => factory.llmsFull(markdownFiles())
+/** Each public page's Markdown twin, the homepage's first, and llms-full.txt made of them. */
+export const markdownFiles = () => [{ file: 'index.md', source: homeMarkdown() }, ...pricing.markdownFiles()]
+export const llmsFull = () => pricing.llmsFull(markdownFiles())
 
 /** A page's JSON-LD, with the product described by what the homepage pitches. */
-export function structuredData(page: Parameters<typeof factory.structuredData>[0]): object {
-  const data = factory.structuredData(page) as { '@graph': { '@id'?: string; description?: string; offers?: { description?: string } }[] }
+export function structuredData(page: Parameters<typeof pricing.structuredData>[0]): object {
+  const data = pricing.structuredData(page) as { '@graph': { '@id'?: string; description?: string; offers?: { description?: string } }[] }
   const app = data['@graph'].find(node => node['@id'] === url('/#app'))
   if (!app?.offers) throw new Error('The structured data has no product to describe (pricing/readable.ts, app).')
   app.description = `An email API on Amazon SES that sends and receives transactional and marketing email: ${pricePitch()}.`

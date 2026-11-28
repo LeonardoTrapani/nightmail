@@ -2,7 +2,7 @@
 import { checkedOn, dayOf, formatCount, listOf, money, nightmail, nightmailBill, theirPrice, ucOf, type Comparison, type Usage } from './prices.ts'
 
 // The questions a comparison's page answers, made from its data alone: the one source for every page that shows them
-// (board.tsx's Questions, the Markdown twin and the FAQPage: readable.ts), and for any other page about the same
+// (page/page.tsx's Questions, the Markdown twin and the FAQPage: readable.ts), and for any other page about the same
 // vendor. Every figure is the board's own (theirPrice and nightmailBill at the entry's sizes), with the day and the page
 // the vendor's prices were read on; Nightmail's terms come from the billing code. No opinion and no superlative, and
 // nothing about a provider the page doesn't compare (Ryan, A294).

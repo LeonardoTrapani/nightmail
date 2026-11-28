@@ -5,8 +5,8 @@ import { focusInPlace } from '../components/ui/scroll-fade'
  *  CSS) goes as the app's page is first drawn, in the same frame and at the same place, so nothing moves and nothing the
  *  reader did is undone: the page's scroll stays, every box they scrolled (the contents, a code block sideways) is where
  *  they left it, their focus moves to the same control here, their selection selects the same words, the rows they
- *  opened stay open, what they typed or slid is set here, and a button they pressed while the app loaded (home/shell/
- *  boot.js holds it) is pressed here. A painted picker the reader has open (a native select's list) is theirs until they
+ *  opened stay open, what they typed or slid is set here, and a button they pressed while the app loaded (app/painted-boot.js
+ *  holds it) is pressed here. A painted picker the reader has open (a native select's list) is theirs until they
  *  close it: boot.js follows their pick, and the takeover waits for it (only while it is open, which every current
  *  browser can tell, :open; where one can't, while it has focus, for 30 s at most).
  *  shell: the shell's id; page: the app's page under #root; ready: whether the app's page has all it shows (a reference

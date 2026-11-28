@@ -1,13 +1,17 @@
+import { fileURLToPath } from 'node:url'
 import type { Plugin, Rollup } from 'vite'
 import { pruneCss, usedNames } from './critical-css.ts'
 
 // A public page painted from its HTML alone before any of the app's code: the price pages (price-pages.ts) and the legal
 // pages (site-pages.ts). The page is drawn at build time from the components the app draws it with, in a shell over
 // #root with the CSS it needs inlined (critical-css.ts) and the first fonts. The app's stylesheet and modules are out of
-// the page: the boot script (home/shell/boot.js) starts them at the reader's first touch, key or scroll (a press held)
+// the page: the boot script (painted-boot.js) starts them at the reader's first touch, key or scroll (a press held)
 // or after 8 s, and the app's page then takes the painted one's place (lib/shell-takeover.ts), in the same frame and at
 // the same place. Where theme.js turns the shell off (html[data-shell=off]: an address it doesn't show, or for a page
 // that asks it, a browser that has signed in), the app draws the page from the start, as on any other page.
+
+/** The boot script's source (painted-boot.js); a build emits it once, as page-boot.js, for every painted page. */
+export const bootScript = fileURLToPath(new URL('./painted-boot.js', import.meta.url))
 
 /** Where a page is drawn at build time, its stylesheets are the bundle's (paint inlines them), not modules: Vite's
  *  module runner has no CSS pipeline. */
@@ -30,7 +34,7 @@ export const BASIC = 'U+0020-007E,U+00A0,U+00A9,U+00AB,U+00AE,U+00B7,U+00BB,U+00
 export const FIRST_FONTS = [{ family: 'Inter', file: 'inter-basic.woff2', weight: '100 900' }, { family: 'OpenTUI Mono', file: 'opentui-regular-basic.woff2', weight: '400' }, { family: 'OpenTUI Mono', file: 'opentui-bold-basic.woff2', weight: '700' }].map(font => ({ ...font, url: `/fonts/${font.file}` }))
 export const firstFaces = FIRST_FONTS.map(font => `@font-face{font-family:'${font.family}';src:url(${font.url}) format('woff2');font-style:normal;font-weight:${font.weight};font-display:swap;unicode-range:${BASIC}}`).join('')
 /** What a script may set before the app is up, which the page's CSS may select: public/theme.js on <html> before the first
- *  paint, and home/shell/boot.js on a copy button it has copied with (data-copied, as the app's CopyAction). */
+ *  paint, and painted-boot.js on a copy button it has copied with (data-copied, as the app's CopyAction). */
 export const THEME_ATTRIBUTES = ['data-theme', 'data-shell', 'data-member', 'data-overview-panel', 'style', 'data-copied']
 export const WHOLE_FACES = /@font-face\{font-family:(?:Inter|OpenTUI Mono|"Inter"|"OpenTUI Mono");[^}]*\}/g
 

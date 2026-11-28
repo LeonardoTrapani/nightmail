@@ -15,7 +15,7 @@ Each file comes in a light version (`-light`, ink `#0a0a0a`, for a pale backgrou
 | `app/public/brand/nightmail-lockup-24-*.svg` | the lockup under 32 px tall, with the small stamp |
 | `app/public/favicon.svg`, `favicon-dark.svg` | the tab icon: the stamp's crescent on a rounded tile, for a browser's pale and dark themes |
 | `app/public/favicon.ico`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png` | the tab icon for browsers without vectors, and the home-screen icons |
-| `app/public/og.png` | the link-preview card: a fixed file, which still shows the old lockup and wordmark until it is re-rendered |
+| `app/public/og.png` | the link-preview card: a fixed file, the homepage's television playing its comparison |
 | `app/src/lib/marks.ts` | the wordmark's and both stamps' outlines, as the app draws them |
 | `app/src/components/NightmailLogo.tsx` | `NightmailWordmark` (the wordmark) and `NightmailMark` (the stamp), each one inline SVG that follows the theme |
 
@@ -32,7 +32,7 @@ Use PNGs in email, because many mail clients don't show SVG. No email Nightmail 
 
 In the app the marks are one outline coloured by the theme, so they take the app's own ink and paper, the colours its text and pages are set in. A standalone file is seen outside the app, so it keeps the set's colours exactly. The two are a hair apart; never mix them in one picture.
 
-The marks are set in ink on a pale ground and paper on a dark one, and in nothing else. The app icons are the paper stamp on a full square of ink. The periwinkle `--color-brand` (`#798ABA`) is an accent on the homepage's machine, not a logo colour.
+The marks are set in ink on a pale ground and paper on a dark one, and in nothing else. The app icons are the paper stamp on a full square of ink. The periwinkle `--color-brand` (`#798ABA`) is an accent on the homepage and the price pages, not a logo colour.
 
 ## Construction
 
@@ -58,7 +58,6 @@ Measured from the SVGs.
 - **Onboarding:** 13 px, at the head of the page.
 - **The public pages' bar** (`components/PublicHeader.tsx`: the television homepage, the price and compare pages, the docs signed out and the legal pages): 12 px, so 129 px across, its first stem 24 px from the window's left edge, in the theme's ink or paper (`--color-logo`). On a page that is dark in either theme (the bar's `room` tone: the television homepage, the price and compare pages) it is the brand's paper, `--paper`. On a phone (under 640 px) it is 11 px, as in the dashboard's phone bar, and stands 16 px in.
 - **Support chat:** `NightmailMark` at 18 px beside the agent's name, so the small drawing (`NightmailMark` takes it for any `size` under 32).
-- **Homepage (the factory's):** there is no header and no stamp. The wordmark stands across the page's end as solids cut off by the page's edge (`features/home/end-band.tsx`), raised from its outline. The rendered machine above it (`features/home/factory/`: `first.avif` and the posters, for desktop and phone, and the video segments on the media bucket) and `og.png` still carry the old wordmark in lights until they are re-rendered.
 - **The wordmark's box** is set in CSS before it draws (`.nightmail-wordmark` in `styles/app.css`: the cap height, and 10.72 times it across), so nothing moves when it does.
 
 ## Favicon and app icons
@@ -74,4 +73,4 @@ Measured from the SVGs.
 - Recolour them outside ink and paper, or add gradients, outlines, shadows or glows.
 - Fill the stamp's window with anything but its own ground.
 - Set the moon alone anywhere but the tab icon.
-- Crop the marks. The homepage's end band, cut off by the page's edge as a poster's is, is the one exception; there the wordmark is given depth, its face stays the outline itself and its sides take a darker tone.
+- Crop the marks.

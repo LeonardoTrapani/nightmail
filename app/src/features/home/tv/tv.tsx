@@ -624,7 +624,7 @@ function CopyForAgent() {
 // After the terms (or alone, for someone signed in): the full price list, the API's docs and the agent's way in.
 const More = ({ lead }: { lead?: boolean }) => <>{lead && <span aria-hidden="true"> · </span>}<a href="/pricing">Pricing</a><span aria-hidden="true"> · </span><a href="/docs">API docs</a><span aria-hidden="true"> · </span><CopyForAgent /></>
 
-/** home.html's first screen (app/home-shell.ts: this page as first rendered, with a still of the tape behind the glass),
+/** home.html's first screen (app/home-tv.ts: this page as first rendered, with a still of the tape behind the glass),
  *  over this one until now: it goes, handing its focus on to the same control here (the label, or the glass). */
 function takeOver(set: HTMLElement | null) {
   const shell = document.getElementById('home-shell')

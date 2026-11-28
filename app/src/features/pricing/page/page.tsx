@@ -1,6 +1,5 @@
 import { Fragment, type CSSProperties, type ReactNode } from 'react'
 import { SignInConsent } from '../../../components/LegalLinks'
-import type { Start } from '../board'
 import { dayOf, type Source } from '../prices'
 import { answerRuns, linesOf, plain, type Block, type Inline, type PageDoc, type Question, type Table, type Text } from './shape'
 
@@ -32,19 +31,25 @@ function Answer({ item }: { item: Question }) {
   return <>{answerRuns(item).map((run, i) => typeof run === 'string' ? run : <a key={i} href={run.href}>{run.text}</a>)}</>
 }
 
-function Caption({ text }: { text: Text }) {
+export function Caption({ text }: { text: Text }) {
   const parts = text.length === 1 && typeof text[0] === 'string' ? text[0].split(' · ') : []
   return parts.length < 2 ? <Run text={text} /> : <span className="pp-parts">{parts.map((part, i) => <span key={i}>{i > 0 && <span className="pp-dot">{' · '}</span>}{part}</span>)}</span>
 }
 
-/** The way in, the price pages' own (board.tsx, Start): the homepage's button in the television's airmail label
+/** A price page's way in, as its view gives it (view.tsx: the homepage's Get started, or Open dashboard for someone
+ *  signed in), drawn in a class of the page's. Without it (the pre-merge check's render) the page has no button. full: no
+ *  place is open, so a visitor's way in joins the waitlist (home/signups-open.ts). member: drawn at build time
+ *  (prerender.tsx), where the reader isn't known, the way in for someone signed in too. */
+export type Start = { signedIn: boolean; full?: boolean; button: (className: string) => ReactNode; member?: (className: string) => ReactNode }
+
+/** The way in: the homepage's button in the television's airmail label
  *  (home/tv/tv.css, .chyp) at an ordinary button's size. Painted (page/prerender.tsx) it is a visitor's Get started; the
  *  app's (view.tsx) signs in with the page's focus, says Join the waitlist when no place is open (home/signups-open.ts),
  *  and is Open dashboard for someone signed in. Under it for a visitor, only the terms signing in agrees to: the button's
  *  own words say when it is a waitlist. Painted, the page can't tell its reader, so it has the way in twice (start.member):
  *  a visitor's with the terms, and a member's without, and shows the one for this browser (page.css, by public/theme.js's
  *  data-member), so the app's page taking its place moves nothing under it. */
-function Way({ start }: { start?: Start }) {
+export function Way({ start }: { start?: Start }) {
   if (!start) return null
   const way = (button: ReactNode, terms: boolean, reader?: 'visitor' | 'member') => <div className="pp-way" data-reader={reader}>
     <div className="chyp chyp-under pp-label">{button}</div>
@@ -54,7 +59,7 @@ function Way({ start }: { start?: Start }) {
 }
 
 /** The trademark sentence: in a page's "How we compared" where it has one, else in its small print. */
-const TRADEMARKS = 'Product names belong to their owners and only identify their products. Nightmail isn’t affiliated with them.'
+export const TRADEMARKS = 'Product names belong to their owners and only identify their products. Nightmail isn’t affiliated with them.'
 
 /** The heading: each line its own, the first of several in the screen's periwinkle (a verdict leads with Nightmail's),
  *  set as large as its longest line fits the column (--chars, page.css). */
@@ -97,7 +102,7 @@ function BlockView({ block, sources }: { block: Block; sources?: Source[] }) {
 }
 
 /** The pages read, by day: "Checked 25 Nov 2026 on resend.com/pricing." */
-function Checked({ sources }: { sources: Source[] }) {
+export function Checked({ sources }: { sources: Pick<Source, 'url' | 'checked'>[] }) {
   const pages = [...new Map(sources.map(source => [source.url, source])).values()]
   const days = [...new Set(pages.map(source => source.checked))].sort()
   const join = (i: number, n: number) => i === 0 ? '' : i === n - 1 ? ' and ' : ', '
@@ -106,7 +111,7 @@ function Checked({ sources }: { sources: Source[] }) {
 }
 
 // (Home is the bar's wordmark; API docs last, the first to go when a row would pass six.)
-const SITE_LINKS = [{ title: 'Pricing', path: '/pricing' }, { title: 'Compare', path: '/compare' }, { title: 'Terms', path: '/legal/terms' }, { title: 'Privacy', path: '/legal/privacy' }, { title: 'API docs', path: '/docs' }]
+export const SITE_LINKS = [{ title: 'Pricing', path: '/pricing' }, { title: 'Compare', path: '/compare' }, { title: 'Terms', path: '/legal/terms' }, { title: 'Privacy', path: '/legal/privacy' }, { title: 'API docs', path: '/docs' }]
 
 export function PricePageView({ doc, set, start, header }: { doc: PageDoc; set?: ReactNode; start?: Start; header?: ReactNode }) {
   const method = doc.sections.flatMap(section => section.blocks).find(block => block.kind === 'table' && block.method), folded = method !== undefined

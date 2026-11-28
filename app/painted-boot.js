@@ -1,17 +1,16 @@
-// A public page's first screen before the app (home.html, home-shell.ts; the price pages, price-pages.ts): it starts the
-// app's code at a touch, key or scroll, a press of a button, or after 8 s, and on the homepage once the first picture is
-// in and the page is idle, so nothing else takes the picture's bandwidth; it holds a press for the page to act on; and
-// it gives way at once to anything the app shows other than the page itself. The page itself takes over from it
-// (features/home/factory-home.tsx, features/pricing/index.tsx). Its script tag names the app's files (data-css,
-// data-preload, data-entry) and the page's: data-shell, the first screen's id (home-shell); data-wait, the first
-// picture (.fac-poster), or none to wait for the reader; data-keep, what the app may show over it in the meantime
-// (.boot-loader, .fac-page); data-press, the buttons whose press is held (the homepage's Get started, button.fac-cta,
-// shown pressed at once). The app's stylesheet goes in before the page's own CSS ([data-shell-css]: inlined, or a
-// stylesheet painted pages share) where there is one, so it can't restyle the painted page while the app loads. Where
-// theme.js turned the first screen off (html[data-shell=off]: an address it doesn't show), the app starts at once.
+// A painted page's first screen before the app (painted-page.ts: the price pages, price-pages.ts; the legal and docs
+// pages, site-pages.ts): it starts the app's code at a touch, key or scroll, a press of a button, or after 8 s; it holds
+// a press for the page to act on; and it gives way at once to anything the app shows other than the page itself. The
+// page itself takes over from it (lib/shell-takeover.ts). Its script tag names the app's files (data-css, data-preload,
+// data-entry) and the page's: data-shell, the painted page's id; data-keep, what the app may show under it in the
+// meantime (its spinner, and its own page); data-press, the buttons whose press is held. The app's stylesheet goes in
+// before the page's own CSS ([data-shell-css]: inlined, or a stylesheet painted pages share), so it can't restyle the
+// painted page while the app loads. Where theme.js turned the painted page off (html[data-shell=off]: an address it
+// doesn't show), the app starts at once. (The homepage's first screen has a boot script of its own:
+// src/features/home/tv/shell/boot.js.)
 ;(() => {
   const me = document.currentScript, set = me.dataset, root = document.getElementById('root')
-  const shell = document.getElementById(set.shell || 'home-shell'), keep = set.keep || '.boot-loader, .fac-page'
+  const shell = document.getElementById(set.shell)
   let started = false, sheet = null
   const add = (tag, props, before = null) => document.head.insertBefore(Object.assign(document.createElement(tag), props), before)
   const start = () => {
@@ -23,9 +22,9 @@
     const entry = () => add('script', { type: 'module', src: set.entry, crossOrigin: '' })
     css.addEventListener('load', entry, { once: true }); css.addEventListener('error', entry, { once: true })
   }
-  // With the first screen off, its inlined CSS (a cut-down copy of the app's) goes once the app's stylesheet is in, before
+  // With the painted page off, its inlined CSS (a cut-down copy of the app's) goes once the app's stylesheet is in, before
   // the app draws anything, so the app runs on its own stylesheet. The first fonts' faces stay, as where the app takes over
-  // from the first screen: this page preloads those fonts and not the app's whole ones, which text drawn before they
+  // from the painted page: this page preloads those fonts and not the app's whole ones, which text drawn before they
   // arrive would move for. They are the same fonts cut down, so a glyph is the same either way.
   if (!shell || !root || document.documentElement.dataset.shell === 'off') {
     if (shell) shell.remove()
@@ -61,28 +60,19 @@
       start()
       return
     }
-    const button = event.target instanceof Element && event.target.closest(set.press || 'button.fac-cta')
+    const button = event.target instanceof Element && event.target.closest(set.press)
     if (!button) return
     window.__nightmailShellPress = button
-    if (!set.press) { window.__nightmailHomeStart = true; button.setAttribute('aria-busy', 'true'); button.dataset.busy = '' }
     start()
   })
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) addEventListener(type, start, { once: true, passive: true })
-  // (Once the picture has been painted too: two frames on, so the app's files never start before the first screen shows.)
-  const idle = () => { if ('requestIdleCallback' in window) requestIdleCallback(start, { timeout: 1000 }); else setTimeout(start, 200) }
-  const later = () => requestAnimationFrame(() => requestAnimationFrame(idle))
-  if (set.wait !== 'none') {
-    const picture = [...shell.querySelectorAll(set.wait || '.fac-poster')].find(img => img.getClientRects().length)
-    if (!picture || picture.complete) later()
-    else { picture.addEventListener('load', later, { once: true }); picture.addEventListener('error', later, { once: true }) }
-  }
   setTimeout(start, 8000)
 
-  // Anything but the page (and the moment's spinner before it) replaces the first screen at once.
+  // Anything but the page (and the moment's spinner before it) replaces the painted page at once.
   new MutationObserver((_, observer) => {
     const first = root.firstElementChild
     if (!shell.isConnected) return observer.disconnect()
-    if (!first || first.matches(keep)) return
+    if (!first || first.matches(set.keep)) return
     shell.remove(); observer.disconnect()
   }).observe(root, { childList: true })
 })()

@@ -19,7 +19,7 @@
   }
 })()
 
-// A page painted at build time (home.html, app/home-shell.ts; app/painted-page.ts's pages) can't tell its reader, so what
+// A page painted at build time (home.html, app/home-tv.ts; app/painted-page.ts's pages) can't tell its reader, so what
 // differs for someone signed in is in it twice: the homepage's way in, and the public bar's action (components/
 // PublicHeader.tsx). Where this browser has signed in, as far as data/live.ts's sessionLikely can tell (the same test),
 // it is marked (data-member) before the first paint and the page's CSS shows the member's, Open dashboard, so the app
@@ -33,7 +33,7 @@
   } catch {}
 })()
 
-// home.html's first screen (app/home-shell.ts) is the plain homepage's: off at any other address, and where "/" shows
+// home.html's first screen (app/home-tv.ts) is the plain homepage's: off at any other address, and where "/" shows
 // something else (an invitation, another account, ?home=). (Only home.html's script tag has data-home.)
 ;(() => {
   if (!document.currentScript?.hasAttribute('data-home')) return
@@ -42,7 +42,7 @@
 })()
 
 // A painted page (app/painted-page.ts: the price pages, the legal and docs pages) is drawn at build time for its
-// plain address, so the app draws it instead, from the start (home/shell/boot.js), wherever the address could change what
+// plain address, so the app draws it instead, from the start (app/painted-boot.js), wherever the address could change what
 // it shows: a query key the app may read (the calculator's sizes, ?auth=, ?invitation=, ?account=), or the hash its
 // script tag names (data-plain). A tracking key (utm_*, ref, a click ID) is read by no page, so it never does: whoever
 // follows a tagged link, crawler or reader, gets the same painted page. A page painted for an address (data-origin: the

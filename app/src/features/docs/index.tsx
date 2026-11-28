@@ -319,7 +319,7 @@ export function DocsView({ spec, all, page, missing, title, site, inShell, pendi
   const active = pathOf(page)
   const current = page.kind === 'operation' ? all.find(operation => operation.id === page.id) : undefined
   // The contents keep the open page in view: a deep link to an operation far down the list shows where it is, from the
-  // first frame (a painted page's contents are kept so too: home/shell/boot.js, data-shell-reveal).
+  // first frame (a painted page's contents are kept so too: app/painted-boot.js, data-shell-reveal).
   const contents = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const box = contents.current, item = box?.querySelector('[aria-current="page"]')

@@ -1,5 +1,5 @@
-// The television homepage's first screen before the app (home.html, home-tv.ts; features/home/shell/boot.js is the
-// factory's, and the price pages'): it starts the app's code at a touch, key or scroll, a press of a button, or after
+// The homepage's first screen before the app (home.html, home-tv.ts; the painted pages have their own boot script,
+// app/painted-boot.js): it starts the app's code at a touch, key or scroll, a press of a button, or after
 // 8 s, and once the first screen's pictures are in and the page is idle, so nothing else takes their bandwidth; it
 // holds a press for the page to act on; and it gives way at once to anything the app shows other than the page itself.
 // The page itself takes over from it (tv.tsx, takeOver). Its script tag names the app's files (data-css, data-preload,

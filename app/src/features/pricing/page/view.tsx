@@ -1,28 +1,29 @@
 import { useMemo } from 'react'
+import { Link } from 'react-router'
 import { PublicHeader } from '../../../components/PublicHeader'
 import { useSession } from '../../../data/context'
 import { sessionLikely } from '../../../data/live'
 import type { HomeStart } from '../../home'
 import { StartButton } from '../../home/start'
 import { useSignupsFull } from '../../home/signups-open'
-import type { Start } from '../board'
+import { PricingCalculator } from '../calculator'
 import type { Comparison } from '../prices'
 import { comparisonDoc } from './comparison'
 import { hubDoc } from './hub'
-import { PricePageView } from './page'
+import { PricePageView, SITE_LINKS, type Start } from './page'
 import type { PageDoc } from './shape'
 import { Television } from './set'
 import '../../home/tv/tv.css'
 import './page.css'
 
-// The public price pages drawn by page.tsx, as the app shows them (pricing.tsx: taking over from the page's painted HTML,
-// app/price-pages.ts, or reached from another of the app's pages), with the site's bar (PublicHeader, in Pricing, on the
-// room) and their styles: page.css, and the television's
-// (home/tv/tv.css) for the airmail label and the set. The way in is every price page's (board-page.tsx's, the pricing
-// pages' doc-page.tsx's): the homepage's Get started, which signs in with the page's focus and opens Overview, says Join
-// the waitlist when no place is open, and is Open dashboard for someone signed in.
+// The public price pages as the app shows them (../index.tsx: taking over from the page's painted HTML,
+// app/price-pages.ts, or reached from another of the app's pages): the calculator (../calculator.tsx) and the pages
+// drawn from their data (page.tsx), with the site's bar (PublicHeader, in Pricing, on the room) and their styles:
+// page.css, and the television's (home/tv/tv.css) for the airmail label and the set. The way in is the same on each: the
+// homepage's Get started, which signs in with the page's focus and opens Overview, says Join the waitlist when no place
+// is open, and is Open dashboard for someone signed in.
 
-function useStart(focus: PageDoc['focus']): Start {
+function useStart(focus?: PageDoc['focus']): Start {
   const session = useSession()
   const signedIn = Boolean(session && (session.identity || sessionLikely()))
   const start: HomeStart = signedIn ? { signedIn: true }
@@ -46,4 +47,19 @@ export function DocView({ doc }: { doc: PageDoc }) {
 export function HubView({ set }: { set?: boolean }) {
   const doc = useMemo(hubDoc, []), start = useStart(doc.focus)
   return <PricePageView doc={doc} start={start} header={header} set={set ? <Television doc={doc} /> : undefined} />
+}
+/** The calculator (/pricing). */
+export function CalculatorView() {
+  return <PricingCalculator start={useStart()} header={header} />
+}
+/** An address under the price pages with no page: said in the pages' own frame, with the ways on. */
+export function NotFoundView() {
+  return <div className="pp">
+    {header}
+    <main className="pp-col"><section className="pp-hero pp-missing" aria-labelledby="pp-h1">
+      <h1 id="pp-h1" className="pp-verdict"><span className="pp-line">Page not found</span></h1>
+      <p className="pp-caption">No price page has this address.</p>
+    </section></main>
+    <footer className="pp-end"><nav aria-label="More pages">{SITE_LINKS.map(link => <Link key={link.path} to={link.path}>{link.title}</Link>)}</nav></footer>
+  </div>
 }

@@ -168,7 +168,7 @@ const paygName = (offer: Offer, plan: Plan) => `${plan.name}${offer.payg ?? ', p
 /** A plan as the price names it: with the extra units bought on top ("Pro + 950 accounts"). */
 const planName = (q: Extract<Quote, { kind: 'price' }>) => q.extra ? `${q.plan.name} + ${formatCount(q.extra)} ${q.tier.extra!.name}` : q.plan.name
 
-/** A vendor's line on the calculator's board, as a buyer would pay it: its cheapest plan that holds the numbers, or
+/** A vendor's row on the calculator (calculator.tsx), as a buyer would pay it: its cheapest plan that holds the numbers, or
  *  pay-as-you-go where that costs less. Vendors with no price read for the numbers have none. */
 export type VendorRow = { offer: Offer; plan: string; cents: number }
 export function vendorRows(offers: readonly Offer[], u: Usage): VendorRow[] {
@@ -197,9 +197,9 @@ export type Row = Fact | { text: string; short?: string; note?: string; line?: L
 /** A claim about Nightmail and the competitor's own page for the other half of it: text is the two sentences together. */
 export const fact = (short: string, ours: string, note: string, source: Source, line?: Line | Line[]): Fact => ({ short, note, text: `${ours} ${note}`, ...line === undefined ? {} : { line }, source })
 
-/** The panels of "Also in the box" (panels.ts, features.tsx), in a comparison's reading order. */
+/** The panels of "Also in the box" (panels.ts), in a comparison's reading order. */
 export type PanelId = 'send' | 'campaign' | 'contacts' | 'team' | 'free' | 'receive' | 'agent' | 'route' | 'domain' | 'ready' | 'hygiene'
-/** How many panels a comparison shows: the wall's slots (features.tsx). */
+/** How many panels a comparison lists. */
 export const PANEL_SLOTS = 7
 
 /** One competitor, as its comparison page (/compare/<slug>) and everything made from it say: the page, its Markdown
