@@ -128,7 +128,9 @@ jobs:
             # The first parent already includes every earlier entry. Only the PR merged in as the
             # second parent can waive a break introduced between that base and this queue commit.
             BASE=$(git rev-parse "$head^1"); ALLOWED=false
-            if ! git diff --quiet "$BASE" "$head" -- api/openapi.json && [[ $QUEUE_REF =~ ^refs/heads/gh-readonly-queue/dev/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            # x-nightmail-permission is only in the registered spec: it reaches neither openapi.json (hidden
+            # routes) nor sdk/src, so a permission change shows up here only as operation-permissions.ts.
+            if ! git diff --quiet "$BASE" "$head" -- api/openapi.json sdk/src api/src/core/operation-permissions.ts && [[ $QUEUE_REF =~ ^refs/heads/gh-readonly-queue/dev/pr-([0-9]+)-[0-9a-f]+$ ]]; then
               entry=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}")
               ALLOWED=$(jq -r --arg head "$(git rev-parse "$head^2")" '.base.ref == "dev" and .head.sha == $head and any(.labels[]; .name == "api-breaking")' <<< "$entry")
             fi
@@ -145,8 +147,17 @@ jobs:
               done
             fi
           fi
-          git show "$BASE:api/openapi.json" > "$RUNNER_TEMP/base.json"
-          git show "$head:api/openapi.json" > "$RUNNER_TEMP/head.json"
+          # The full registered contract the SDK is generated from (dist/openapi-sdk.json), not only the public
+          # openapi.json: it also has the dashboard's operations, which @nightmail/sdk ships. Built at each commit;
+          # docs:check above already exported it for this checkout.
+          registered() {
+            if [[ $2 == "$GITHUB_SHA" && -f api/dist/openapi-sdk.json ]]; then cp api/dist/openapi-sdk.json "$RUNNER_TEMP/$1.json"; return; fi
+            git worktree add --detach "$RUNNER_TEMP/contract-$1" "$2" >/dev/null
+            (cd "$RUNNER_TEMP/contract-$1/api" && bun install --frozen-lockfile >/dev/null && bun run openapi --sdk >/dev/null)
+            cp "$RUNNER_TEMP/contract-$1/api/dist/openapi-sdk.json" "$RUNNER_TEMP/$1.json"
+          }
+          registered base "$BASE"
+          registered head "$head"
           args=(); if [[ $ALLOWED == true ]]; then args+=(--allow-breaking); fi
           node api/scripts/check-api-contract.mjs "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" "${args[@]}"
 

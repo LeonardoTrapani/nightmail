@@ -10,7 +10,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { getPath } from 'hono/utils/url';
 import { actor, agentSetupRefusal, filteredInboxPasswords, mailboxRoute, memberRefused, receivingConsentRoute, unrestrictedRoute } from './core/access.js';
 import { budgetExhausted, id, secureResponse, timed } from './core/http.js';
-import { restrictedArea, ApiError, apiFailureBody, describeApiFailure, denied, requiredHeader, requiredHeaderValue, requiredOf, unrestrictedRequired, databaseCodeOf, lazyModule, logError, ModuleLoadError, wrapModuleLoad } from './core/errors.js';
+import { restrictedArea, ApiError, apiFailureBody, describeApiFailure, denied, recordOperation, requiredHeader, requiredHeaderValue, requiredOf, unrestrictedRequired, databaseCodeOf, lazyModule, logError, ModuleLoadError, wrapModuleLoad } from './core/errors.js';
 import { errorCodeOf, log } from './log.js';
 import { newRequestId } from './core/types.js';
 import { SECURITY_HEADERS } from './core/security-headers.js';
@@ -22,7 +22,7 @@ import { countEnqueued } from './core/jobs.js';
 import { noticeResponse, noticeText, retiringOperations } from './docs/deprecation.js';
 import { countRequest } from './operator/health/counters.js';
 import { SLOW_REQUEST_MS } from './log.js';
-import { authenticatedCreates } from './core/idempotency.js';
+import { authenticatedCreates, createKeyRoute, withIdempotencyKey } from './core/idempotency.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { addresses, clientIpHeader, headerPrefix, healthService, productName, requestHeaderNames } from './brand.js';
 import { FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN } from './core/capabilities.js';
@@ -294,6 +294,9 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   const rawOpenapi = app.openapi;
   app.openapi = ((route, handler, hook) => {
     if (allowPath && !allowPath(route.path)) return app;
+    if (route.operationId) recordOperation(route.method, route.path, route.operationId);
+    // A create the Idempotency-Key middleware covers says so in its contract, which is what the MCP tool's idempotencyKey reads.
+    if (route.method.toUpperCase() === 'POST' && createKeyRoute(route.path)) route = { ...route, request: { ...route.request, headers: withIdempotencyKey(route.request?.headers) } };
     const replacement = retiringOperations.get(route.operationId ?? '');
     if (route.operationId && replacement !== undefined) {
       retiringRoutes.set(route.method.toUpperCase() + ' ' + route.path.replace(/\{([^}]+)\}/g, ':$1'), route.operationId);

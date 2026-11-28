@@ -8,7 +8,7 @@ export function actor(c: Ctx, action: Permission | 'editContent' = 'read'): Acto
   // original permission contract: send alone does not delegate contact or template management.
   const permission = action === 'editContent' ? (c.env.config.multiTenant && value?.credential === 'dashboard' ? 'send' : 'manage') : action;
   if (!value || (!value.permissions.includes('manage') && !value.permissions.includes(permission))) throw value?.credential === 'apiKey'
-    ? missingPermission(value, permission, requiredOf(c, action)) : denied('PERMISSION_DENIED', `This operation requires ${permission} permission.`, requiredOf(c, action));
+    ? missingPermission(value, permission, requiredOf(c)) : denied('PERMISSION_DENIED', `This operation requires ${permission} permission.`, requiredOf(c));
   return value;
 }
 /**
@@ -27,7 +27,7 @@ export function missingPermission(a: Pick<Actor, 'permissions' | 'domains' | 'cr
  * listing asks lastingRefusal of the same routes (keyAdminRoute, receivingAdminRoute, lastingRoute).
  */
 export function lasting(c: Ctx, what: string) {
-  const refusal = lastingRefusal(c.get('actor'), what, requiredOf(c, 'manage'));
+  const refusal = lastingRefusal(c.get('actor'), what, requiredOf(c));
   if (refusal) throw refusal;
 }
 export const lastingRefusal = (a: Actor | undefined, what: string, need: Required = {}) => a?.credential === 'agentToken'

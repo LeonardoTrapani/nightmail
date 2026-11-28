@@ -11,7 +11,7 @@
 // withRegionSettings adds one single-row read on hosted regional sending only.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
-import { ApiError, denied, errors } from '../../core/errors.js';
+import { ApiError, denied, requiredOf, errors } from '../../core/errors.js';
 import { response } from '../../core/http.js';
 import { webhookUrlHint } from '../../core/access.js';
 import type { App, Ctx, MailboxAccess } from '../../core/types.js';
@@ -376,7 +376,7 @@ export function registerInboundOverview(app: App, deps: Deps) {
     responses: { 200: response(z.object({ data: z.array(OverviewEndpoint), nextCursor: z.string().nullable() }).openapi('InboundEndpointPage')), ...errors },
   }), async c => {
     const value = deps.access(c, 'read'), w = value.workspaceId, q = c.req.valid('query'), after = decodeEndpoint(q.cursor);
-    if (!value.admin) throw denied('ADMIN_REQUIRED', 'Endpoints cover every address in the workspace. Use an owner or admin session, or an API key with manage permission on all domains.', { permission: 'receivingRules', level: 'read', scope: 'workspace' });
+    if (!value.admin) throw denied('ADMIN_REQUIRED', 'Endpoints cover every address in the workspace. Use an owner or admin session, or an API key with manage permission on all domains.', { ...requiredOf(c), scope: 'workspace' });
     const result = (await c.env.db.execute<{ config: Partial<Config> | null; programs: Programs | null; rows: ListedEndpoint[] }>(sql`/* inbound endpoints */
       WITH page AS (SELECT ${endpointColumns()} FROM mailbox_webhooks h WHERE h.workspace_id=${w}
           AND (${q.addressId ?? null}::text IS NULL OR (h.type='webhook' AND h.event_types ? 'message.received' AND (h.mailbox_ids IS NULL OR h.mailbox_ids ? ${q.addressId ?? ''})))

@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import { auditContext, auditInsert, recordAudit, type AuditContext } from '../../auth/audit.js';
-import { ApiError, denied, errors, logError, ModuleLoadError, notFound, wrapModuleLoad } from '../../core/errors.js';
+import { ApiError, denied, requiredOf, errors, logError, ModuleLoadError, notFound, wrapModuleLoad } from '../../core/errors.js';
 import { assertSesConfigured, isSimulatedSes } from '../../core/ses.js';
 import { id, json, response } from '../../core/http.js';
 import { log } from '../../log.js';
@@ -56,7 +56,7 @@ type Row = { id: string; stack_name?: string | null; workspace_id: string; kind:
 function owner(c: Ctx) {
   if (!c.env.config.multiTenant) return notFound('Endpoint');
   const a = c.get('actor');
-  if (a.credential !== 'dashboard' || (a.role !== 'owner' && a.role !== 'admin')) throw denied('PERMISSION_DENIED', 'Use an owner or admin dashboard session to manage sending connections.', { permission: 'configuration', level: 'write', credential: 'dashboard', person: 'admin' });
+  if (a.credential !== 'dashboard' || (a.role !== 'owner' && a.role !== 'admin')) throw denied('PERMISSION_DENIED', 'Use an owner or admin dashboard session to manage sending connections.', { ...requiredOf(c), credential: 'dashboard' });
   return a.workspaceId;
 }
 function template(runtime: Runtime) {

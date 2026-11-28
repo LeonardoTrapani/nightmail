@@ -164,7 +164,14 @@ export const MAILBOX_CREATES = [
   /^\/v1\/inbound\/(?:addresses|webhooks)$/,
   /^\/v1\/inbound\/domains\/[^/]+\/subdomains$/,
 ];
-/** Whether POST <path> is covered by the create Idempotency-Key middleware (matching app.ts/mailbox.ts partitioning). */
+/** A route's declared headers with Idempotency-Key among them. */
+export function withIdempotencyKey(headers: unknown): z.ZodObject {
+  if (headers === undefined) return IdempotencyHeaders;
+  if (!(headers instanceof z.ZodObject)) throw new Error('Declare a create route\'s headers as one object.');
+  return Object.keys(headers.shape).some(name => name.toLowerCase() === 'idempotency-key') ? headers : headers.extend(IdempotencyHeaders.shape);
+}
+/** Whether POST <path> (a concrete path or an OpenAPI template) is covered by the create Idempotency-Key middleware
+ *  (matching app.ts/mailbox.ts partitioning). app.ts declares the header on each such route, as idempotent()'s routes declare it themselves. */
 export const createKeyRoute = (path: string) => (mailboxRoute(path) ? MAILBOX_CREATES : AUTHENTICATED_CREATES).some(p => p.test(path));
 // Field names that hold credentials at any depth (createInbox nests its key under credential.secret).
 // "key" is not one: addresses and webhooks use it for their routing key.

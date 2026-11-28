@@ -27,7 +27,7 @@ export const WebhookHeaders = z.array(z.object({
   if (headers.reduce((size, h) => size + h.name.length + Buffer.byteLength(h.value), 0) > 8192) ctx.addIssue({ code: 'custom', message: 'Header names and values exceed 8 KiB.' });
 }).describe(`Write-only custom HTTP request headers, e.g. Authorization. Up to 10 unique names (case-insensitive) and 8192 UTF-8 bytes of names and values. Omit on update to keep, supply the complete list to replace, or [] to clear. Transport, Cookie and ${productName} delivery headers are reserved.`);
 export const WebhookHeaderViews = z.array(z.object({ name: z.string(), hint: z.string().optional(), updatedAt: z.string().datetime().optional() })).describe('Configured names only for readers. Managers also see a masked hint and the time the header list was last replaced.');
-export function workspaceActor(c: Ctx, permission: Permission = 'read') { const a = actor(c, permission); if (a.domains.length) throw unrestrictedRequired(a, restrictedArea(c.req.path), requiredOf(c, permission)); return a; }
+export function workspaceActor(c: Ctx, permission: Permission = 'read') { const a = actor(c, permission); if (a.domains.length) throw unrestrictedRequired(a, restrictedArea(c.req.path), requiredOf(c)); return a; }
 // Like API keys, webhooks are set up, changed and removed by lasting credentials: a temporary agent token reads them and
 // their deliveries, and can test or retry a delivery, but does not create, change or delete them or read their signing
 // secrets.
