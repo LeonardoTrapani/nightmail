@@ -1,7 +1,7 @@
 # List hygiene: sources, licenses and checks
 
 List hygiene flags contacts whose address looks like a spam trap or can't reach a person, when a contact is created or
-imported and in an hourly pass over every contact (`api/src/list-hygiene.ts`). Campaigns and marketing sends skip a
+imported and in an hourly pass over every contact (`api/src/audience/hygiene/lists.ts`). Campaigns and marketing sends skip a
 flagged contact unless its owner allows it; transactional mail is never refused, only warned about.
 
 ## Open lists
@@ -29,19 +29,19 @@ Only permissively licensed sources. No GPL list is fetched or vendored.
 | [tompec/public-email-providers-domains](https://github.com/tompec/public-email-providers-domains) (`data/domains.json`) | MIT | real providers: never disposable |
 
 The disposable list is the union of the four disposable sources, less an allowlist kept in
-`api/src/hygiene-sources.ts` (`ALLOWED`: the large providers, privacy relays such as duck.com, Firefox Relay, SimpleLogin
+`api/src/audience/hygiene/sources.ts` (`ALLOWED`: the large providers, privacy relays such as duck.com, Firefox Relay, SimpleLogin
 and Proton Pass, and real providers some lists carry), less the providers list, and less the providers in the vendored
 snapshot, which stay allowed even if the providers source later drops them. A domain under a listed one
 (`sub.mailinator.com`) is disposable too.
 
 Only RFC 2142 and no-reply names (abuse@, postmaster@, noreply@, unsubscribe@ …) make a contact risky (`role`). The synced
-role list (info@, sales@ …) only counts in the audience statistics (`api/src/deliverability.ts`).
+role list (info@, sales@ …) only counts in the audience statistics (`api/src/standing/deliverability.ts`).
 
 ## Domain checks
 
 Each recipient domain is checked once a day at most, never per address and never over SMTP: one MX query over DNS over
 HTTPS (`NIGHTMAIL_HYGIENE_DNS`; Hosted defaults to Cloudflare's resolver, self-hosted installations to none), and an
-A/AAAA query when there is no MX (`api/src/mail-dns.ts`). The verdict is cached in `hygiene_mail_domains`.
+A/AAAA query when there is no MX (`api/src/audience/hygiene/mail-dns.ts`). The verdict is cached in `hygiene_mail_domains`.
 
 - **no_mail_domain:** NXDOMAIN, a null MX (`0 .`, RFC 7505), or no MX and no address.
 - A shared mail server does not classify its domains as disposable; only the domain lists above do.

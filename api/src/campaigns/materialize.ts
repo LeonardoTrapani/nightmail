@@ -5,15 +5,15 @@ import type { Runtime, Actor, DbExecutor } from '../core/types.js';
 import { redactCapabilityText, ApiError } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
-import { JobDeferred } from '../jobs.js';
-import { countScreened } from '../states.js';
-import type { CampaignScreen, ScreenResult } from '../screen.js';
-import { sendingConnections, type SendingBinding } from '../domain-claims.js';
-import { type ProbationReason, probationReason } from '../hosted-sending.js';
+import { JobDeferred } from '../core/jobs.js';
+import { countScreened } from '../core/states.js';
+import type { CampaignScreen, ScreenResult } from '../screening/classifier.js';
+import { sendingConnections, type SendingBinding } from '../domains/claims.js';
+import { type ProbationReason, probationReason } from '../sending/hosted-sending.js';
 import { type emails, type ReviewedRecipient, type EmailSnapshot, type CampaignDraft, type attachments, campaigns, campaignReviews } from '../db/sending.js';
-import { linkOrigin } from '../link-domains.js';
-import { canonical } from '../idempotency.js';
-import type { AdmissionMail } from '../admission.js';
+import { linkOrigin } from '../domains/link-domains.js';
+import { canonical } from '../core/idempotency.js';
+import type { AdmissionMail } from '../sending/admission.js';
 import { EmailContent, CAMPAIGN_PREPARE_ROWS, CAMPAIGN_CHUNK_BYTES, loadOpsUnsub, CAMPAIGN_RENDERER_VERSION, limitsTable, sharedConnection, campaignWhere, loadParse5, unsubscribePlaceholder, loadScreen } from '../sending/schemas.js';
 import { checkedDispatchAttachments, FEEDBACK_LAG_FRESH_MS } from '../sending/events.js';
 import { campaignMessage } from './views.js';
@@ -29,7 +29,7 @@ export async function visibleEmailContent(runtime: Runtime,a: Actor,row: typeof 
   // Raw MIME can hide tokens inside encodings/folding; only managers receive that opaque content.
   const visible = (value: string | undefined) => value === undefined ? null : manage ? value : redactCapabilityText(value);
   // Sealed Nightmail notices (forward confirmations, sign-in links) carry a capability meant only for the recipient: withheld from every reader.
-  if (row.snapshot.sealed) { const { sealCapabilities } = await import('../mailbox-send.js'); return EmailContent.parse({ untrustedContent, subject: visible(s.subject), html: s.html === undefined ? null : visible(sealCapabilities(s.html)), text: s.text === undefined ? null : visible(sealCapabilities(s.text)), raw: null, attachments: s.attachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated }); }
+  if (row.snapshot.sealed) { const { sealCapabilities } = await import('../mailbox/send.js'); return EmailContent.parse({ untrustedContent, subject: visible(s.subject), html: s.html === undefined ? null : visible(sealCapabilities(s.html)), text: s.text === undefined ? null : visible(sealCapabilities(s.text)), raw: null, attachments: s.attachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated }); }
   return EmailContent.parse({ untrustedContent, subject: visible(s.subject), html: visible(s.html), text: visible(s.text), raw: manage ? s.raw ?? s.mime ?? null : null, attachments: s.attachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated });
 }
 export async function recipientChunk(db: DbExecutor, reviewId: string, cursor: number, limit = CAMPAIGN_PREPARE_ROWS) {
@@ -93,13 +93,13 @@ export async function materializeCampaignEmail(runtime: Runtime, a: Actor, mail:
   const origin = mail.snapshot.linkOrigin ?? (mail.snapshot.unsubscribeUrl ? new URL(mail.snapshot.unsubscribeUrl).origin : undefined) ?? review.draft.linkOrigin ?? await linkOrigin(runtime, runtime.db, a.workspaceId, review.draft.from);
   // A retried row (throttled requeue) reuses the link it was first rendered with, so every attempt sends the same message.
   const reused = mail.snapshot.unsubscribeUrl?.startsWith(`${origin}/unsubscribe/`) ? mail.snapshot.unsubscribeUrl : undefined;
-  // Its link is about the campaign's topic (src/topics.ts), when it has one: its one-click opts out of that topic alone.
+  // Its link is about the campaign's topic (src/audience/topics.ts), when it has one: its one-click opts out of that topic alone.
   const topicId = review.draft.topicId ?? null;
   const unsubscribe = reused
     ? { url: reused, record: { tokenHash: await digest(reused.slice(reused.lastIndexOf('/') + 1)), workspaceId: a.workspaceId, email: customer.to[0]!.trim().toLowerCase(), topicId } }
     : await (await loadOpsUnsub()).createUnsubscribeLink(origin, a.workspaceId, customer.to[0]!, topicId);
   const page = review.draft.unsubscribePageUrl;
-  // Its inline pictures are linked from the same host as its unsubscribe link (src/linked-images.ts).
+  // Its inline pictures are linked from the same host as its unsubscribe link (src/sending/linked-images.ts).
   const snapshot = { ...withoutLegacyFonts(withUnsubscribe(runtime, customer, unsubscribe.url, { ...review.draft, linkOrigin: origin })), linkOrigin: origin };
   sizeCheck(snapshot, rows);
   // Persist only the compact stub plus the unsubscribe URL: the body is reproducible from the frozen review and
@@ -192,9 +192,9 @@ export async function campaignCopy(runtime: Runtime, draft: CampaignDraft, rende
 export type CampaignScreenRef = { workspaceId: string; campaignId: string; reviewId: string };
 export type CopyVerdict = (ScreenResult & { key: string }) | { refused: ApiError } | null;
 /**
- * Verdicts for campaign copies, each keyed by the copy as it is delivered (src/screen.ts copyKey), with its own
+ * Verdicts for campaign copies, each keyed by the copy as it is delivered (src/screening/classifier.ts copyKey), with its own
  * unsubscribe link set back to the placeholder (screenedAs). Each distinct copy is screened as a single message is
- * (src/screen.ts screenInput), once: a verdict is durable per campaign and key (sending_campaign_screens), copies with
+ * (src/screening/classifier.ts screenInput), once: a verdict is durable per campaign and key (sending_campaign_screens), copies with
  * the same key share it, a relaunch of the same campaign reuses it, and an interrupted screen resumes at its next
  * request. Every request is charged to the review's budget before it is made, whether or not it succeeds, so a retry
  * asks only for what is left. Returns, per copy, its verdict, the refusal of a copy over the campaign limit, or null when
@@ -211,7 +211,7 @@ export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef,
     WHERE workspace_id=${ref.workspaceId} AND campaign_id=${ref.campaignId} AND copy_hash IN (SELECT jsonb_array_elements_text(${JSON.stringify(hashes)}::jsonb))`)).rows : []).map(row => [row.copy_hash, row]));
   let rows = await select([...distinct.keys()]);
   // Only a copy without a verdict is read: measured (one over the campaign limit is refused), and its requests built.
-  const inputs = new Map<string, import('../screen.js').ScreenInput>(), refusals = new Map<string, ApiError>();
+  const inputs = new Map<string, import('../screening/classifier.js').ScreenInput>(), refusals = new Map<string, ApiError>();
   for (const [key, copy] of distinct) {
     if (rows.get(key)?.judged) continue;
     try { inputs.set(key, await screen.screenInput(runtime, copy)); }
@@ -262,7 +262,7 @@ export function generatedUnsubscribeUrl(origin: string, value: string): string {
   return value;
 }
 /**
- * A campaign copy as it is keyed and screened (src/screen.ts copyKey): the customer's copy byte for byte, with the slots
+ * A campaign copy as it is keyed and screened (src/screening/classifier.ts copyKey): the customer's copy byte for byte, with the slots
  * Nightmail adds to it (the unsubscribe footer's link and the List-Unsubscribe headers, marketingFooter) generated for
  * the placeholder link. The copy is delivered with the same slots generated for the recipient's own link
  * (withUnsubscribe), from the same customer copy, so the two differ only there: nothing is ever found or replaced in the
@@ -302,7 +302,7 @@ export async function screenCampaignStep(runtime: Runtime, a: Actor, row: RunRow
   await runtime.db.execute(sql`UPDATE sending_campaign_reviews SET screen_budget=${(Math.max(row.total, 1) + 10) * screen.chunksFor(limits.campaignBytes)} WHERE workspace_id=${a.workspaceId} AND id=${row.reviewId} AND screen_budget IS NULL`);
   const own = await campaignCopy(runtime, row.review.draft, row.review.rendered, row.review.version);
   let verdict: CopyVerdict;
-  try { [verdict] = await campaignVerdicts(runtime, screenRef(a, row), [rules ? (await import('../screened-html.js')).hostedCopy(own, rules === 'probation') : own], Date.now() + SCREEN_BUDGET_MS); }
+  try { [verdict] = await campaignVerdicts(runtime, screenRef(a, row), [rules ? (await import('../screening/screened-html.js')).hostedCopy(own, rules === 'probation') : own], Date.now() + SCREEN_BUDGET_MS); }
   catch (error) { return screenOutage(runtime, a, row, state, error); }
   if (!verdict) return;
   if ('refused' in verdict) throw verdict.refused;
@@ -319,7 +319,7 @@ export async function screenCampaignStep(runtime: Runtime, a: Actor, row: RunRow
 export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state: CampaignScreen, through: number): Promise<CampaignScreen> {
   const { draft, rendered, version } = row.review, started = Date.now(), ref = screenRef(a, row), screen = await loadScreen();
   const assets = await attachmentRows(runtime.db, a, draft.attachments);
-  const probationCopy = campaignRules(runtime, row) === 'probation' ? (await import('../screened-html.js')).probationCopy : undefined;
+  const probationCopy = campaignRules(runtime, row) === 'probation' ? (await import('../screening/screened-html.js')).probationCopy : undefined;
   // Copies that are the same up to their recipient share one screen: by a digest of the copy, never the copy itself.
   const forms = new Map<string, Promise<CopyVerdict>>();
   const verdictOf = async (recipient: ReviewedRecipient) => {

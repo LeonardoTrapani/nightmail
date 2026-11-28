@@ -3,15 +3,15 @@ import type { Runtime, Actor } from '../core/types.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
-import { wakeWebhooks } from '../jobs.js';
-import { countScreened, terminalColumns, terminalEvents, finishCampaigns } from '../states.js';
+import { wakeWebhooks } from '../core/jobs.js';
+import { countScreened, terminalColumns, terminalEvents, finishCampaigns } from '../core/states.js';
 import { productName } from '../brand.js';
-import type { CampaignScreen } from '../screen.js';
-import { sendingConnections } from '../domain-claims.js';
-import type { ReadyConnection } from '../provider-credentials.js';
-import { probationReason } from '../hosted-sending.js';
+import type { CampaignScreen } from '../screening/classifier.js';
+import { sendingConnections } from '../domains/claims.js';
+import type { ReadyConnection } from '../ses/byo/credentials.js';
+import { probationReason } from './hosted-sending.js';
 import type { EmailStatus, EmailSnapshot, CampaignDraft, ReviewedRecipient, emails } from '../db/sending.js';
-import { idempotencyKey } from '../idempotency.js';
+import { idempotencyKey } from '../core/idempotency.js';
 import { loadScreen, BatchInput } from './schemas.js';
 import { materializeCampaignEmail, campaignVerdicts } from '../campaigns/materialize.js';
 import { resolveHostedContentPolicy, sharedFormatRefusal, attachmentRows, verifiedAttachment } from './mime.js';
@@ -19,7 +19,7 @@ import { flushScreenObservability, admitEmails } from './front-door.js';
 import { LINK_RECORD_RECHECK_MS } from '../campaigns/run.js';
 
 /**
- * One of Nightmail's own account emails (src/account-notices.ts) from the platform workspace, through the ordinary
+ * One of Nightmail's own account emails (src/auth/notices.ts) from the platform workspace, through the ordinary
  * admission path: one transactional email per recipient, deduplicated by the idempotency key, charged to that workspace
  * like any send, with the product's name as the sender's. Its origin names the committed row it is about: standing:<event id>, billing:<notice id> or
  * notice:<account notice id>. It dispatches only from the configured platform workspace and only while that row exists
@@ -141,7 +141,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
             WHERE workspace_id = ${wid} AND id = ${id} AND dispatch_version = ${ver} AND status IN ('queued', 'scheduled') AND NOT screened`);
           return;
         }
-        const delivery = rules ? await import('../screened-html.js') : undefined;
+        const delivery = rules ? await import('../screening/screened-html.js') : undefined;
         let copy = { ...materialized.keyed, to: [] as string[] };
         if (delivery) copy = delivery.hostedCopy(copy, rules === 'probation');
         const [verdict] = await campaignVerdicts(scopedRt, { workspaceId: wid, campaignId: r.campaign_id, reviewId: r.review_id }, [copy], Date.now() + 8000);
@@ -158,7 +158,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
       let copy = snapshot;
       if (rules) {
-        const delivery = await import('../screened-html.js');
+        const delivery = await import('../screening/screened-html.js');
         copy = delivery.hostedCopy(snapshot, rules === 'probation');
         if (snapshot.attachments.length) {
           const attRows = await attachmentRows(runtime.db, a, snapshot.attachments);

@@ -18,8 +18,8 @@ const { table, trademarks } = factory
 const pricePitch = () => `${nightmail.perThousand} per 1,000 emails, sent or received, after ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month`
 
 /** The homepage's steps for an agent asked to set up sending (its "Copy for your agent" points here): the device flow for
- *  its own key (api/src/agent-setup.ts, the same one the dashboard's agent prompt falls back to), the docs, a first send
- *  from the workspace's built-in domain (api/src/builtin-domain.ts) and the person's own domain after it. */
+ *  its own key (api/src/agent/setup.ts, the same one the dashboard's agent prompt falls back to), the docs, a first send
+ *  from the workspace's built-in domain (api/src/domains/builtin-domain.ts) and the person's own domain after it. */
 function agentSteps() {
   return [
     `## For agents: set up sending`,

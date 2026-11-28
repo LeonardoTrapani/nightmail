@@ -1,5 +1,5 @@
 import { CREDIT, perThousandUsd, RATES, STORAGE_AFTER_DAYS, usd } from '../../../../api/src/billing/rates.ts'
-import type { WorkspaceFocus } from '../../../../api/src/workspace-focus.ts'
+import type { WorkspaceFocus } from '../../../../api/src/auth/workspace-focus.ts'
 import { ALTERNATIVES_VENDORS, PRICING_VENDORS } from './docs/registry.ts'
 
 // The price pages' arithmetic (features/pricing): Nightmail's prices, from the billing code (api/src/billing/rates.ts) so a
@@ -211,7 +211,7 @@ export type Entry = {
   vendor: string
   /** Another name buyers search the vendor by, beside it in the search result's title and description (searchWords). */
   aka?: string
-  /** Who the page is for, as onboarding asks it (api/src/workspace-focus.ts): its Get started signs in with ?focus=. */
+  /** Who the page is for, as onboarding asks it (api/src/auth/workspace-focus.ts): its Get started signs in with ?focus=. */
   focus: WorkspaceFocus
   /** How the vendor charges and its price points, each with its source. */
   offer: Offer

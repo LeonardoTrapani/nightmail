@@ -30,16 +30,16 @@ export type TimelineKind = 'standing' | 'limit' | 'quarantine' | 'release' | 'te
 export interface OperatorTimelineItem { at: string; kind: TimelineKind; title: string; detail: unknown }
 /** workspaceId 'platform': a change to no one workspace (an operator role, a person's billing, the sign-up limit). */
 export interface OperatorAction { at: string; workspaceId: string; action: string; operatorId: string | null; operatorEmail: string | null; via: string | null; reason: string | null; ticketRef: string | null; requestId: string | null; before: unknown; after: unknown; details: unknown }
-/** The sign-up limit (api/src/signups.ts) and what fills it: accounts that signed up, places held for waiting addresses, and the rest. */
+/** The sign-up limit (api/src/auth/signups.ts) and what fills it: accounts that signed up, places held for waiting addresses, and the rest. */
 export interface SignupPlaces { limit: number; signedUp: number; held: number; waiting: number; open: number }
 /** How a raise gives out the places it adds: held for the oldest waiting addresses (each emailed), or open to anyone. */
 export type SignupRaise = 'hold' | 'open'
 /** One workspace on the Sign-ups tab. standing is pause while its sending is paused, and null without hosted sending. */
 export interface WorkspaceSummary { id: string; name: string; createdAt: string; owner: string | null; domain: string | null; domains: number; sent: number; standing: StandingStep | null }
-/** One address on the waitlist: a verified sign-in nothing admitted yet (api/src/account-login.ts). */
+/** One address on the waitlist: a verified sign-in nothing admitted yet (api/src/auth/account-login.ts). */
 export interface WaitlistEntry { email: string; name: string | null; attempts: number; firstAt: string; lastAt: string; /** When a raise of the sign-up limit held a place for it. */ letInAt: string | null; /** The email saying it can sign in. */ emailed: 'queued' | 'sent' | 'failed' | null }
 /**
- * Health (GET /v1/operator/health, api/src/health.ts): the alerts that are open and what the minute tick last measured.
+ * Health (GET /v1/operator/health, api/src/operator/health/routes.ts): the alerts that are open and what the minute tick last measured.
  * IDs and counts only. A section is null when its probe failed on the last tick: unknown, not fine.
  */
 export interface HealthAlert { key: string; kind: string; label: string; severity: 'critical' | 'warning'; value: number; unit: string; words: string; since: string; sentAt: string | null; runbook: string }
@@ -55,7 +55,7 @@ export interface OperatorHealth {
   database: { connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number; diskBytes: number | null } | null
 }
 /**
- * Glass (GET /v1/operator/glass, api/src/glass.ts): everything going on in the installation in one read, cached 5 s.
+ * Glass (GET /v1/operator/glass, api/src/operator/glass.ts): everything going on in the installation in one read, cached 5 s.
  * A Day is a rolling 24 hours (the current hour and the 23 before it) and the 24 hours before those.
  * Money is integer micro-cents as strings; a Count stopped at its cap when atLeast.
  */
@@ -87,7 +87,7 @@ export interface Glass {
     deploy: { sha: string | null; at: string | null } }
   visitors: { views: number; day: GlassDay; visitors: GlassCount; hourly: number[]; referrers: { host: string; views: number }[]; through: string | null }
 }
-/** Glass's Deliverability board (GET /v1/operator/glass/deliverability, api/src/glass-deliverability.ts): our mail by
+/** Glass's Deliverability board (GET /v1/operator/glass/deliverability, api/src/operator/glass-deliverability.ts): our mail by
  *  mailbox provider, kind and region for a period and the one before (cube), the period by bucket (series), each pool
  *  region's SES health and Amazon VDM estimates, Spamhaus DBL, standing and the workspaces with the most complaints and
  *  bounces. Cached 30 s; the page filters the cube itself. */
@@ -136,7 +136,7 @@ export interface OperatorListRow {
   campaignId: string; campaignName: string; workspaceId: string; workspaceName: string; launchedAt: string; recipients: number; state: string
   measure: { sampled: number; exact: boolean; band: ListRiskBand | null; factors: { code: string; level: 'elevated' | 'high' }[]; values: Record<string, number>
     counts: { flagged: number; deadDomains: number; unengaged: number; unengagedBase: number; neverMailed: number; softFailing: number; proven?: number }
-    // The band by the first rule, kept beside it for comparison (api/src/list-risk.ts previous).
+    // The band by the first rule, kept beside it for comparison (api/src/audience/hygiene/risk.ts previous).
     previous?: { flaggedSource: number | null; band: ListRiskBand | null; factors: { code: string; level: 'elevated' | 'high' }[] } } | null
   review: { verdict: string; required: string | null; reasons: string[] } | null
   outcome: { accepted: number; delivered: number; bounced: number; complained: number; probe: 'passed' | 'quarantined' | 'none'; pauseCode: string | null

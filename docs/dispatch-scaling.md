@@ -43,7 +43,7 @@ The previous audit-fix build took **46** calls for campaign dispatch and finish.
 
 ### Send admission: one decision (2026-11-17)
 
-Every kind of send is decided by one SQL function, `send_admission` (migration 323): direct and batch sends, self-hosted and stored-template sends, mailbox sends, campaign tests, campaign launch, preparation and release. It returns the first rule that refuses, with its code and item, so TypeScript (`api/src/admission.ts`) only turns that into the API's error; no rule is re-run to explain a refusal. A campaign test or stored-template send with an Idempotency-Key claims it first, pending and committed, before it reads or renders the draft or template (`idempotent` with `prepare`); the transaction that writes the email runs the admission statement and completes the claim. A duplicate meanwhile is `IDEMPOTENCY_IN_PROGRESS`, and a retry replays the receipt even after the source changed. The claim, BEGIN, the completion and COMMIT are the extra calls. Its limits come from `api/src/send-limits.ts` as parameters. The query-budget fixture `every kind of send is admitted by one statement after authentication` asserts the direct-send rows below; the campaign and inbound rows come from the existing fixtures. Calls include authentication.
+Every kind of send is decided by one SQL function, `send_admission` (migration 323): direct and batch sends, self-hosted and stored-template sends, mailbox sends, campaign tests, campaign launch, preparation and release. It returns the first rule that refuses, with its code and item, so TypeScript (`api/src/sending/admission.ts`) only turns that into the API's error; no rule is re-run to explain a refusal. A campaign test or stored-template send with an Idempotency-Key claims it first, pending and committed, before it reads or renders the draft or template (`idempotent` with `prepare`); the transaction that writes the email runs the admission statement and completes the claim. A duplicate meanwhile is `IDEMPOTENCY_IN_PROGRESS`, and a retry replays the receipt even after the source changed. The claim, BEGIN, the completion and COMMIT are the extra calls. Its limits come from `api/src/sending/limits.ts` as parameters. The query-budget fixture `every kind of send is admitted by one statement after authentication` asserts the direct-send rows below; the campaign and inbound rows come from the existing fixtures. Calls include authentication.
 
 | Path | Calls before → after |
 |---|---:|
@@ -139,7 +139,7 @@ Commits `be8076e` → `7f82248` on `main`.
 
 ### 3.2 Hosts
 - **Cloudflare:** `DispatcherShard` Durable Object per `environment:region:shard/count`
-  (`api/src/dispatcher-do.ts`), `locationHint: 'enam'`; landed in EWR/IAD/ATL with 6–24 ms database
+  (`api/src/sending/dispatcher-do.ts`), `locationHint: 'enam'`; landed in EWR/IAD/ATL with 6–24 ms database
   round trips. Alarm loop runs 45 s then re-arms; keeps its `pg` pool (max 4) and pacing state across
   alarms, persists the gate to DO storage so eviction never bursts. Woken by API sends
   (`Actor.dispatchTargets`), campaign expansion, and the minute cron. Logs `DISPATCHER_PLACEMENT`

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { SECURITY_HEADERS } from '../api/src/security-headers.ts'
+import { SECURITY_HEADERS } from '../api/src/core/security-headers.ts'
 import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -15,7 +15,7 @@ import { sitePages } from './site-pages.ts'
 import { VERDICT_PAGES } from './src/features/pricing/page/switch.ts'
 import * as televisionWords from './src/features/home/tv/readable.ts'
 import { headerPrefix, publicOrigin as hostedOrigin } from '../api/src/brand.ts'
-import { PUBLIC_PAGE } from '../api/src/site-index.ts'
+import { PUBLIC_PAGE } from '../api/src/docs/site-index.ts'
 
 // @react-email/editor's own "react-email" imports resolve to a slim shim (src/features/campaigns/react-email-shim.ts
 // explains why); everything else, the shim included, gets the real package.

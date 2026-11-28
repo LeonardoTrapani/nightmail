@@ -2,7 +2,7 @@ import { request } from './live'
 import { productName } from '../../../api/src/brand'
 import { mcpServerUrl } from '../../../api/src/mcp-clients'
 
-// A staff member's agents in the support inbox (/v1/operator/support-agents, api/src/support-agents.ts): an agent signed
+// A staff member's agents in the support inbox (/v1/operator/support-agents, api/src/support/agents.ts): an agent signed
 // in over MCP as an operator asks with a code and a link; its person approves it here, from a staff session, and sees and
 // revokes what they approved.
 export interface SupportAgentConnection { connectionId: string; /** The connection's own claim, never verified. */ client: string | null; profile: string | null; connectedAt: string }

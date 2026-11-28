@@ -11,7 +11,7 @@ import { analytics } from '../../lib/analytics'
 import { AgentPromptPanel, MaskedText, agentPrompt, useAgentSetup } from '../docs/agent-setup'
 import { TestSentLine, TestSentSizer, sendLanguages, sendSnippets, useTestSend } from '../docs/first-send'
 import { useDomain } from '../settings/domain-records'
-import { BUILTIN_CAPS, BUILTIN_UNSUPPORTED, builtinLimitsText } from '../../../../api/src/builtin-limits'
+import { BUILTIN_CAPS, BUILTIN_UNSUPPORTED, builtinLimitsText } from '../../../../api/src/domains/builtin-limits'
 import { Kbd, useStepKeys } from './keys'
 import '../docs/developer.css'
 

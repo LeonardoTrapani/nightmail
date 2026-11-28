@@ -1,8 +1,8 @@
 // Offline, no workspace access, no real recipients. Both controls use the *same* young sender as the fixtures.
 import { emailPreviewCorpus } from './email-preview-corpus.js';
-import { checkMail } from '../src/sendability.js';
-import type { CheckMail } from '../src/sendability-schema.js';
-import type { CheckContext } from '../src/sendability-context.js';
+import { checkMail } from '../src/sending/sendability/check.js';
+import type { CheckMail } from '../src/sending/sendability/schema.js';
+import type { CheckContext } from '../src/sending/sendability/context.js';
 
 const ctx:CheckContext={domain:{verified:true,dkim:true,fromSpf:true,spf:false,mailFrom:false,dmarc:'reject',rua:false,ageDays:4,pool:'probation'},
   standing:{score:null,warmup:true,accepted:33,bounced:0,complained:0,daily:100}};

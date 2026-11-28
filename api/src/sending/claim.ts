@@ -10,20 +10,20 @@ import { checkedDispatchAttachments, originAllowed, approvedOriginUser, statusFo
 import { resolveHostedContentPolicy, sharedFormatRefusal, verifiedAttachment, sizeCheck, inlineMessage } from './mime.js';
 import { materializeCampaignEmail } from '../campaigns/materialize.js';
 import { recipientIneligibleReasonSql } from './front-door.js';
-import { type TenantState, pauseCampaign, terminalColumns, terminalEvents, finishCampaigns, reopenQueuedCampaigns, operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../states.js';
-import { receivingPolicy } from '../mailbox-ingest-input.js';
-import { tieAllows } from '../approval-ties.js';
-import { principal } from '../mail-gateway.js';
-import { sendingConnections, regionalSender, verifiedClaim } from '../domain-claims.js';
-import { claimsOnly } from '../send-scope.js';
-import { heldStream, probationReason } from '../hosted-sending.js';
-import { credentialFingerprint, discoveryTarget } from '../ses-region-state.js';
-import { setupResources, POOL_INSTALLATION, mxResourceName } from '../ses-setup.js';
-import { type ReadyConnection, forDelivery } from '../provider-credentials.js';
-import { wakeWebhooks } from '../jobs.js';
-import type { CampaignScreen } from '../screen.js';
-import { SEND_LIMITS } from '../send-limits.js';
-import { linkInlineImages } from '../linked-images.js';
+import { type TenantState, pauseCampaign, terminalColumns, terminalEvents, finishCampaigns, reopenQueuedCampaigns, operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../core/states.js';
+import { receivingPolicy } from '../mailbox/ingest/input.js';
+import { tieAllows } from '../mcp/approval-ties.js';
+import { principal } from '../protocol/gateway.js';
+import { sendingConnections, regionalSender, verifiedClaim } from '../domains/claims.js';
+import { claimsOnly } from './scope.js';
+import { heldStream, probationReason } from './hosted-sending.js';
+import { credentialFingerprint, discoveryTarget } from '../ses/region-state.js';
+import { setupResources, POOL_INSTALLATION, mxResourceName } from '../ses/setup.js';
+import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
+import { wakeWebhooks } from '../core/jobs.js';
+import type { CampaignScreen } from '../screening/classifier.js';
+import { SEND_LIMITS } from './limits.js';
+import { linkInlineImages } from './linked-images.js';
 import { servedDomains } from '../brand.js';
 import { type DispatchTransport, type GateState, type Leased, mailColumns, type Owner, type Review, type Mail, INLINE_SNAPSHOT_BYTES, type LeaseQuota, type Prepared, CLAIM_LOCK_MS, CLAIM_BUSY_MS, type Outcome, requeued, rankJson, sleep } from './quota.js';
 
@@ -249,7 +249,7 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   // room never calls an external classifier. Deferred campaigns and any pre-deploy rows still apply local in-memory
   // hostedCopy / attachment checks here.
   const { rules } = policy;
-  const delivery=rules ? await import('../screened-html.js') : undefined;
+  const delivery=rules ? await import('../screening/screened-html.js') : undefined;
   if (delivery && (mail.snapshot.deferredCampaign || s.screenVerdict?.rules !== rules)) s = delivery.hostedCopy(s, rules==='probation');
   let parts: Attachment[] = [];
   rows ??= checkedDispatchAttachments(s.attachments, await loadAttachments(mail));
@@ -266,8 +266,8 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
     parts.push({ FileName: shown.filename, RawContent: body, ContentType: shown.contentType, ContentDisposition: shown.inline ? 'INLINE' : 'ATTACHMENT', ContentTransferEncoding: 'BASE64', ...(contentId ? { ContentId: contentId } : {}) });
   }
   // A campaign's mail, and its test, links its inline pictures from the host of its links (s.linkOrigin: the link domain on
-  // Hosted, PUBLIC_URL without link hosts) rather than carrying them, after the checks above (src/linked-images.ts). Never
-  // from Hosted's own domain (src/link-domains.ts never gives it one); without an origin they stay attached. An email sent
+  // Hosted, PUBLIC_URL without link hosts) rather than carrying them, after the checks above (src/sending/linked-images.ts). Never
+  // from Hosted's own domain (src/domains/link-domains.ts never gives it one); without an origin they stay attached. An email sent
   // through the API keeps the parts its caller attached.
   const imageOrigin = s.linkOrigin && !(runtime.config.multiTenant && servedDomains.includes(new URL(s.linkOrigin).hostname)) ? s.linkOrigin : undefined;
   if (runtime.config.linkedImages && imageOrigin && s.html && !s.mime && !s.raw && (mail.campaignId || s.testCampaignId) && rows.some(row => row.disposition === 'inline')) {
@@ -275,7 +275,7 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
     if (linked.size) {
       // A test's pictures on the link domain: its use lets the link domain serve them (a campaign's release records its own).
       const host = new URL(imageOrigin).hostname;
-      if (s.testCampaignId && host === runtime.config.linkHost) await (await import('../link-domains.js')).recordLinkUse(runtime.db, a.workspaceId, host, 0);
+      if (s.testCampaignId && host === runtime.config.linkHost) await (await import('../domains/link-domains.js')).recordLinkUse(runtime.db, a.workspaceId, host, 0);
       s = { ...s, html };
       parts = parts.filter((_, i) => !linked.has(files[i]!.row.id));
       rows = rows.filter(row => !linked.has(row.id));
@@ -357,7 +357,7 @@ export async function claimGroup(runtime: Runtime, prepared: Prepared[], origins
     actor_key_id: item.mail.actorKeyId, sender: item.snapshot.from.toLowerCase(), mcp_allowed: item.mail.actorKeyId.startsWith('mcp_') && origins.get(mcpOrigin(item)) === true,
     feedback_topic: item.owner.feedbackTopic, binding:item.review?.draft.binding ?? item.mail.snapshot.binding, destinations: [...item.snapshot.to, ...item.snapshot.cc, ...item.snapshot.bcc].map(email => email.toLowerCase()),
     hosted:!!item.owner.tenantName,marketing: item.snapshot.kind === 'marketing', notice: item.review?.draft.requiredNotice === true,
-    // The topic it is about (src/topics.ts): a campaign's, frozen in its review, or a marketing send's own.
+    // The topic it is about (src/audience/topics.ts): a campaign's, frozen in its review, or a marketing send's own.
     topic_id: item.snapshot.kind !== 'marketing' || item.review?.draft.requiredNotice ? null : (item.review ? item.review.draft.topicId : item.snapshot.topicId) ?? null, held_stream: item.snapshot.kind !== 'transactional' || !!item.mail.campaignId || !!item.snapshot.bulk, reply_authors: item.snapshot.replyAuthors, snapshot: item.stored ?? null,
     token_hash: item.unsubscribe?.tokenHash ?? null, token_email: item.unsubscribe?.email ?? null, token_page: item.unsubscribe?.page ?? null,
     event_id: rowId('event'), external_id: `attempt-start:${item.mail.id}:${item.mail.dispatchVersion}`, attempt: item.mail.dispatchVersion + 1,

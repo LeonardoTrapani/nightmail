@@ -74,7 +74,7 @@ function scrub(value: unknown, depth = 0): unknown {
   } catch { return '[object]'; } // A proxy that throws from getPrototypeOf, ownKeys or a revoked proxy.
 }
 // One listener for error-level lines that carry a code and are not request lines: the health counters
-// (src/health-counters.ts) count them by code, so a job or a dispatcher that keeps failing is a number, not a search.
+// (src/operator/health/counters.ts) count them by code, so a job or a dispatcher that keeps failing is a number, not a search.
 let errorLine: ((code: string) => void) | undefined;
 export const onErrorLine = (listener: (code: string) => void) => { errorLine = listener; };
 /** What `log` writes when a line cannot be built: logging never throws into a request. */

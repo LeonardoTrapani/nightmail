@@ -3,8 +3,8 @@ import { sql } from 'drizzle-orm';
 import type { MiddlewareHandler } from 'hono';
 import { allowMalformedSns, snsIngress } from './core/http.js';
 import { notFound } from './core/errors.js';
-import { boundRequestBody } from './request-body.js';
-import { reserveMemory, runInMemoryScope, type MemoryLease } from './isolate-memory.js';
+import { boundRequestBody } from './core/request-body.js';
+import { reserveMemory, runInMemoryScope, type MemoryLease } from './core/isolate-memory.js';
 import { IMPORT_PREVIEW_RATE_PER_MINUTE, importPreviewReservationBytes } from './audience/schemas.js';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { getPath } from 'hono/utils/url';
@@ -13,22 +13,22 @@ import { budgetExhausted, id, secureResponse, timed } from './core/http.js';
 import { restrictedArea, ApiError, apiFailureBody, describeApiFailure, denied, requiredHeader, requiredHeaderValue, requiredOf, unrestrictedRequired, databaseCodeOf, lazyModule, logError, ModuleLoadError, wrapModuleLoad } from './core/errors.js';
 import { errorCodeOf, log } from './log.js';
 import { newRequestId } from './core/types.js';
-import { SECURITY_HEADERS } from './security-headers.js';
+import { SECURITY_HEADERS } from './core/security-headers.js';
 import type { App, Runtime } from './core/types.js';
 import type { AppEnv, Ctx } from './core/types.js';
-import { authenticate, registerAuth, requireReceivingConsent } from './auth.js';
-import { withRegionSettings } from './ses-region-state.js';
-import { countEnqueued } from './jobs.js';
-import { noticeResponse, noticeText, retiringOperations } from './deprecation.js';
-import { countRequest } from './health-counters.js';
+import { authenticate, registerAuth, requireReceivingConsent } from './auth/keys.js';
+import { withRegionSettings } from './ses/region-state.js';
+import { countEnqueued } from './core/jobs.js';
+import { noticeResponse, noticeText, retiringOperations } from './docs/deprecation.js';
+import { countRequest } from './operator/health/counters.js';
 import { SLOW_REQUEST_MS } from './log.js';
-import { authenticatedCreates } from './idempotency.js';
-import { oldDashboardReference } from './dashboard-reference.js';
+import { authenticatedCreates } from './core/idempotency.js';
+import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { addresses, clientIpHeader, headerPrefix, healthService, productName, requestHeaderNames } from './brand.js';
-import { FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN } from './capabilities.js';
+import { FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN } from './core/capabilities.js';
 
 type RouteGroup = 'linked-images' | 'analytics' | 'disk-alert' | 'auth-ui' | 'mcp' | 'auth' | 'agent-setup' | 'feedback' | 'operator' | 'support' | 'audience' | 'audience-query' | 'newsletters' | 'templates' | 'sending-emails' | 'sending-other' | 'ops-domains' | 'ops-events' | 'ops-other' | 'ses-regions' | 'mailbox' | 'workspaces' | 'provider-connections' | 'public-stats' | 'overview' | 'billing';
-// Internal areas: /v1/operator/* answers only Nightmail operators and /v1/support/* only support grants (src/support.ts).
+// Internal areas: /v1/operator/* answers only Nightmail operators and /v1/support/* only support grants (src/support/routes.ts).
 const operatorPath = (pathname: string) => pathname === '/v1/operator' || pathname.startsWith('/v1/operator/');
 const supportPath = (pathname: string) => pathname === '/v1/support' || pathname.startsWith('/v1/support/');
 function routeGroupFor(pathname: string): RouteGroup | null {
@@ -82,42 +82,42 @@ const groupRegistrars: Partial<Record<RouteGroup, Promise<(app: App) => void>>> 
 function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: App) => void> {
   return groupRegistrars[group] ??= wrapModuleLoad(async () => {
     switch (group) {
-      case 'linked-images': return (await import('./linked-images.js')).registerLinkedImages;
-      case 'analytics': return (await import('./analytics.js')).registerAnalytics;
-      case 'disk-alert': return (await import('./disk-alert.js')).registerDiskAlert;
+      case 'linked-images': return (await import('./sending/linked-images.js')).registerLinkedImages;
+      case 'analytics': return (await import('./analytics/routes.js')).registerAnalytics;
+      case 'disk-alert': return (await import('./operator/disk-alert.js')).registerDiskAlert;
       case 'auth': return registerAuth;
-      case 'agent-setup': return (await import('./agent-setup.js')).registerAgentSetup;
-      case 'feedback': return (await import('./feedback.js')).registerFeedback;
+      case 'agent-setup': return (await import('./agent/setup.js')).registerAgentSetup;
+      case 'feedback': return (await import('./agent/feedback.js')).registerFeedback;
       case 'auth-ui': {
-        const [{ registerMcpAuth }, { registerDashboardAuth }] = await Promise.all([import('./mcp-auth.js'), import('./dashboard-auth.js')]);
+        const [{ registerMcpAuth }, { registerDashboardAuth }] = await Promise.all([import('./mcp/auth.js'), import('./auth/dashboard-session.js')]);
         return (target: App) => { registerMcpAuth(target); registerDashboardAuth(target); };
       }
       case 'audience': {
-        const [{ registerAudience }, { registerTopics }] = await Promise.all([import('./audience/routes.js'), import('./topics.js')]);
+        const [{ registerAudience }, { registerTopics }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js')]);
         return (target: App) => { registerAudience(target); registerTopics(target); };
       }
-      case 'audience-query': return (await import('./audience-query.js')).registerAudienceQuery;
-      case 'newsletters': return (await import('./newsletters.js')).registerNewsletters;
-      case 'templates': return (await import('./templates.js')).registerTemplates;
+      case 'audience-query': return (await import('./audience/query.js')).registerAudienceQuery;
+      case 'newsletters': return (await import('./campaigns/newsletters.js')).registerNewsletters;
+      case 'templates': return (await import('./sending/templates.js')).registerTemplates;
       case 'sending-emails':
       case 'sending-other': return (await import('./sending/routes.js')).registerSending;
       case 'ops-domains':
       case 'ops-events':
       case 'ops-other': return (await import('./webhooks/operations.js')).registerOperations;
-      case 'ses-regions': return (await import('./ses-regions.js')).registerSesRegions;
-      case 'mailbox': return (await import('./mailbox.js')).registerMailbox;
-      case 'workspaces': return (await import('./workspaces.js')).registerWorkspaces;
-      case 'provider-connections': return (await import('./provider-connections.js')).registerProviderConnections;
-      case 'public-stats': return (await import('./public-stats.js')).registerPublicStats;
-      case 'overview': return (await import('./overview-setup.js')).registerOverviewSetup;
+      case 'ses-regions': return (await import('./ses/regions.js')).registerSesRegions;
+      case 'mailbox': return (await import('./mailbox/routes.js')).registerMailbox;
+      case 'workspaces': return (await import('./auth/workspaces.js')).registerWorkspaces;
+      case 'provider-connections': return (await import('./ses/byo/connections.js')).registerProviderConnections;
+      case 'public-stats': return (await import('./analytics/public-stats.js')).registerPublicStats;
+      case 'overview': return (await import('./domains/overview-setup.js')).registerOverviewSetup;
       case 'operator':
       case 'support': {
-        const [{ registerOperator }, { registerAudit }, { registerSupport, registerSupportOperator }, { registerSupportConversations }, { registerSupportInbox }, { registerUiNotes }] = await Promise.all([import('./operator.js'), import('./audit.js'), import('./support.js'), import('./support-conversations.js'), import('./support-inbox.js'), import('./ui-notes.js')]);
-        const [{ registerSupportNotes }, { registerSupportActions }, { registerAbuse }, { registerAbuseAlerts }, { registerHealth }, { registerGlass }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await Promise.all([import('./support-notes.js'), import('./support-actions.js'), import('./abuse-clusters.js'), import('./abuse-alerts.js'), import('./health.js'), import('./glass.js'), import('./support-staff-mail.js'), import('./feedback-triage.js'), import('./support-agents.js')]);
+        const [{ registerOperator }, { registerAudit }, { registerSupport, registerSupportOperator }, { registerSupportConversations }, { registerSupportInbox }, { registerUiNotes }] = await Promise.all([import('./operator/routes.js'), import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js')]);
+        const [{ registerSupportNotes }, { registerSupportActions }, { registerAbuse }, { registerAbuseAlerts }, { registerHealth }, { registerGlass }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]);
         return (target: App) => { registerOperator(target); registerHealth(target); registerGlass(target); registerAbuse(target); registerAbuseAlerts(target); registerAudit(target); registerSupport(target); registerSupportOperator(target); registerSupportConversations(target); registerSupportInbox(target); registerUiNotes(target); registerSupportNotes(target); registerSupportActions(target); registerSupportStaffMail(target); registerFeedbackTriage(target); registerSupportAgents(target); };
       }
       case 'billing': {
-        const [{ registerBilling }, { registerStripeWebhook }] = await Promise.all([import('./billing/routes.js'), import('./billing/stripe-webhook.js')]);
+        const [{ registerBilling }, { registerStripeWebhook }] = await Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js')]);
         return (target: App) => { registerBilling(target); registerStripeWebhook(target); };
       }
     }
@@ -167,7 +167,7 @@ export function unmatchedTemplate(path: string) {
   const template = `/${shown.join('/')}${segments.length > 12 ? '/…' : ''}`;
   return template.length > UNMATCHED_MAX ? `${template.slice(0, UNMATCHED_MAX)}…` : template;
 }
-// A forward recipient's emailed links (src/endpoints.ts), the only credential their routes take.
+// A forward recipient's emailed links (src/webhooks/endpoints.ts), the only credential their routes take.
 const FORWARD_LINK = new RegExp(`^/v1/forwarding/(?:confirm/${FORWARD_CONFIRM_TOKEN.source}|stop/${FORWARD_STOP_TOKEN.source})$`);
 const UNMATCHED_MAX = 200;
 type RouteRow = { method: string; template: string; segments: (string | null)[] };
@@ -227,7 +227,7 @@ function principalOf(c: Ctx, route: string) {
 }
 // One line per request: what the nightly report (scripts/nightly-report.ts) counts. Successes are sampled (core.log).
 // A request that took SLOW_REQUEST_MS or longer is marked `slow` and always written (src/log.ts), like every 5xx. Each
-// request is also counted for the health tick (src/health-counters.ts): its route's latency, its workspace's reads, its
+// request is also counted for the health tick (src/operator/health/counters.ts): its route's latency, its workspace's reads, its
 // error code and SQLSTATE, so those exist without a log search. Counting is in memory; the Worker (src/worker.ts) and the
 // Node server (src/server.ts) write the counts afterwards, on their own, so nothing here waits for or schedules that.
 function logRequest(c: Ctx, durationMs: number, retiringRoutes: ReadonlyMap<string, string>) {
@@ -309,7 +309,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     const enqueued = await countEnqueued(next);
     // Auth handlers return native Responses, so apply correlation/cache policy after dispatch too. The public docs
     // (OpenAPI, Markdown, llms.txt) keep the five-minute public cache their routes set, whether sign-ups are open
-    // (public-stats.ts) its minute, and a linked campaign image (src/linked-images.ts) its year; everything else is no-store.
+    // (public-stats.ts) its minute, and a linked campaign image (src/sending/linked-images.ts) its year; everything else is no-store.
     const publicDoc = c.res.headers.get('cache-control')?.startsWith('public, ') && (c.req.method === 'GET' && c.res.status === 200 && /^\/(?:openapi\.json|llms\.txt|docs\.md|docs\/(?:operations|tags)\/|v1\/public\/signups$)/.test(c.req.path)
       || ['GET', 'HEAD'].includes(c.req.method) && [200, 304].includes(c.res.status) && c.req.path.startsWith('/i/'));
     c.header('x-request-id', requestId); if (!publicDoc && !c.res.headers.get('cache-control')?.includes('no-store')) c.header('cache-control','no-store');
@@ -339,15 +339,15 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   });
   app.use('/v1/*', async (c, next) => {
     // Operators and support grants only: every other caller gets the same 403 for any path here, real or not.
-    if (operatorPath(c.req.path)) return (await wrapModuleLoad(() => import('./support.js'))).operatorGate(c, next);
-    if (supportPath(c.req.path)) return (await wrapModuleLoad(() => import('./support.js'))).supportGate(c, next);
+    if (operatorPath(c.req.path)) return (await wrapModuleLoad(() => import('./support/routes.js'))).operatorGate(c, next);
+    if (supportPath(c.req.path)) return (await wrapModuleLoad(() => import('./support/routes.js'))).supportGate(c, next);
     if (c.req.path === '/v1/public/support-keys') return next();
     // Inbound authenticates its own address-scoped keys as well as live administrators.
     if (/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) || c.req.path.startsWith('/v1/inbound/') || filteredInboxPasswords(c) || c.req.method === 'GET' && c.req.path.startsWith('/v1/objects/')) return next();
-    // A UI note's screenshot link is its own short-lived credential (src/ui-notes.ts), as is a stored preview's (src/preview-images.ts).
+    // A UI note's screenshot link is its own short-lived credential (src/operator/ui-notes.ts), as is a stored preview's (src/sending/preview-images.ts).
     if (['GET', 'HEAD'].includes(c.req.method) && /^\/v1\/preview-images\/[^/]+$/.test(c.req.path)) return next();
     if (c.req.method === 'GET' && /^\/v1\/ui-notes\/screenshots\/[^/]+$/.test(c.req.path)) return next();
-    // An agent's setup token and device code are its credentials (src/agent-setup.ts); the routes check them themselves.
+    // An agent's setup token and device code are its credentials (src/agent/setup.ts); the routes check them themselves.
     if (c.req.method === 'POST' && /^\/v1\/agent\/(?:setup|device|device\/token)$/.test(c.req.path)) return next();
     // The homepage's installation-wide aggregates, and whether sign-ups are open, are public; neither returns anything
     // workspace-scoped.
@@ -365,7 +365,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     if (c.req.method === 'POST' && /^\/v1\/support-conversations\/[^/]+\/sign-in-link$/.test(c.req.path)) return next();
     // Being answered by email instead takes only the emailed link: the holder reads the conversation's mailbox (signed in or not).
     if (c.req.method === 'POST' && /^\/v1\/support-conversations\/[^/]+\/answer-by-email$/.test(c.req.path)) return next();
-    // A support action is confirmed by the person it was proposed to, in its own workspace (src/support-actions.ts).
+    // A support action is confirmed by the person it was proposed to, in its own workspace (src/support/actions.ts).
     if (c.req.method === 'GET' ? /^\/v1\/support-actions\/[^/]+$/.test(c.req.path) : c.req.method === 'POST' && /^\/v1\/support-actions\/[^/]+\/(?:confirm|decline)$/.test(c.req.path)) return next();
     // Provider redirects cannot carry a workspace header. This route authenticates the OIDC
     // session itself, then authorizes and selects the workspace from the signed return token.
@@ -465,8 +465,8 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     c.set('failure', { code: responseError.code, field, databaseCode: databaseCodeOf(error), origin: responseError.origin, attachmentTypes: responseError.attachmentTypes, reason: responseError.logReason });
     // Best effort, and never this request's failure: limitReached and dailyLimitAlert log what they could not queue.
     if (responseError.limitReachedFor) {
-      await (await import('./account-notices.js')).limitReached(c.env, responseError.limitReachedFor).catch(() => {});
-      await (await import('./operator-alerts.js')).dailyLimitAlert(c.env, responseError.limitReachedFor).catch(() => {});
+      await (await import('./auth/notices.js')).limitReached(c.env, responseError.limitReachedFor).catch(() => {});
+      await (await import('./operator/alerts.js')).dailyLimitAlert(c.env, responseError.limitReachedFor).catch(() => {});
     }
     if (!known && responseError.status >= 500) logError(error, { requestId, route: routeOf(c), code: responseError.code, status: responseError.status });
     if (responseError.required) c.header(requiredHeader, requiredHeaderValue(responseError.required));
@@ -507,7 +507,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
       return c.json({ status: 'unready', service: healthService, multiTenant: c.env.config.multiTenant, database: 'unavailable' }, 503);
     }
   });
-  app.get('/health/receiving', async c => {const h=await (await import('./receiving-health.js')).cachedHealth(c.env);return c.json(h,h.status==='ok'?200:503);});
+  app.get('/health/receiving', async c => {const h=await (await import('./domains/receiving/health.js')).cachedHealth(c.env);return c.json(h,h.status==='ok'?200:503);});
   app.get('/openapi.json', async c => { const { doc } = await loadDocs(); c.header('cache-control', 'public, max-age=300'); return c.json(doc); });
   const markdown = (c: Ctx, value: string) => { c.header('content-type', 'text/markdown; charset=utf-8'); c.header('cache-control', 'public, max-age=300'); return c.body(value); };
   app.get('/llms.txt', async c => { const { doc, createLlmsText } = await loadDocs(); return markdown(c, createLlmsText(doc)); });
@@ -521,7 +521,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
 }
 
 export async function createOpenApiApp(): Promise<App> {
-  const full = createShell(lazyModule(() => import('./openapi-docs.js').then(({ createOpenApiDocument, createLlmsText, createMarkdownDocs, createTagMarkdownDocs }) => ({
+  const full = createShell(lazyModule(() => import('./docs/openapi-docs.js').then(({ createOpenApiDocument, createLlmsText, createMarkdownDocs, createTagMarkdownDocs }) => ({
     doc: createOpenApiDocument(full), createLlmsText, createMarkdownDocs, createTagMarkdownDocs,
   }))), true);
   const [
@@ -530,18 +530,18 @@ export async function createOpenApiApp(): Promise<App> {
     { registerMailbox }, { registerWorkspaces }, { registerProviderConnections }, { registerMcp }, { registerPublicStats }, { registerOverviewSetup }, { registerOperator },
     { registerAudit }, { registerSupport, registerSupportOperator }, { registerSupportConversations }, { registerSupportInbox }, { registerUiNotes },
   ] = await wrapModuleLoad(() => Promise.all([
-    import('./mcp-auth.js'), import('./dashboard-auth.js'), import('./audience/routes.js'), import('./audience-query.js'),
-    import('./templates.js'), import('./sending/routes.js'), import('./webhooks/operations.js'), import('./ses-regions.js'),
-    import('./mailbox.js'), import('./workspaces.js'), import('./provider-connections.js'), import('./mcp.js'), import('./public-stats.js'), import('./overview-setup.js'), import('./operator.js'),
-    import('./audit.js'), import('./support.js'), import('./support-conversations.js'), import('./support-inbox.js'), import('./ui-notes.js'),
+    import('./mcp/auth.js'), import('./auth/dashboard-session.js'), import('./audience/routes.js'), import('./audience/query.js'),
+    import('./sending/templates.js'), import('./sending/routes.js'), import('./webhooks/operations.js'), import('./ses/regions.js'),
+    import('./mailbox/routes.js'), import('./auth/workspaces.js'), import('./ses/byo/connections.js'), import('./mcp/server.js'), import('./analytics/public-stats.js'), import('./domains/overview-setup.js'), import('./operator/routes.js'),
+    import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js'),
   ]));
-  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe-webhook.js'), import('./newsletters.js'), import('./agent-setup.js'), import('./feedback.js'), import('./topics.js')]));
+  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js')]));
   registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerAudienceQuery(full); registerNewsletters(full);
   registerTemplates(full); registerSending(full); registerOperations(full); registerSesRegions(full); registerMailbox(full);
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);
   registerBilling(full); registerStripeWebhook(full); registerFeedback(full);
-  const [{ registerSupportNotes }, { registerSupportActions }, { registerAnalytics }, { registerAbuse }, { registerAbuseAlerts }, { registerDiskAlert }, { registerHealth }, { registerGlass }, { registerLinkedImages }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await wrapModuleLoad(() => Promise.all([import('./support-notes.js'), import('./support-actions.js'), import('./analytics.js'), import('./abuse-clusters.js'), import('./abuse-alerts.js'), import('./disk-alert.js'), import('./health.js'), import('./glass.js'), import('./linked-images.js'), import('./support-staff-mail.js'), import('./feedback-triage.js'), import('./support-agents.js')]));
+  const [{ registerSupportNotes }, { registerSupportActions }, { registerAnalytics }, { registerAbuse }, { registerAbuseAlerts }, { registerDiskAlert }, { registerHealth }, { registerGlass }, { registerLinkedImages }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await wrapModuleLoad(() => Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./analytics/routes.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/disk-alert.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./sending/linked-images.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]));
   registerSupportNotes(full); registerSupportActions(full); registerSupportStaffMail(full); registerFeedbackTriage(full); registerSupportAgents(full); registerAnalytics(full); registerAbuse(full); registerAbuseAlerts(full); registerDiskAlert(full); registerHealth(full); registerGlass(full); registerLinkedImages(full);
   return full;
 }
@@ -550,7 +550,7 @@ export type HttpApp = Pick<App, 'fetch'>;
 
 export function createApp(options: { fallback?: MiddlewareHandler<AppEnv> } = {}): HttpApp {
   const getFullApp = lazyModule(() => createOpenApiApp());
-  const loadDocs = lazyModule(() => Promise.all([getFullApp(), import('./openapi-docs.js')]).then(([full, { createOpenApiDocument, createLlmsText, createMarkdownDocs, createTagMarkdownDocs }]) => ({
+  const loadDocs = lazyModule(() => Promise.all([getFullApp(), import('./docs/openapi-docs.js')]).then(([full, { createOpenApiDocument, createLlmsText, createMarkdownDocs, createTagMarkdownDocs }]) => ({
     doc: createOpenApiDocument(full), createLlmsText, createMarkdownDocs, createTagMarkdownDocs,
   })));
   let base: App | undefined;

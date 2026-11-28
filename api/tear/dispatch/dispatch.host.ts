@@ -90,7 +90,7 @@ const [
   import("../../src/sending/dispatcher.ts"), import("../../src/sending/quota.ts"),
   import("../../src/dispatch.ts"),
   import("@aws-sdk/client-sesv2"),
-  import("../../src/ses-region-state.ts"),
+  import("../../src/ses/region-state.ts"),
 ]);
 
 type GateState = import("../../src/sending/quota.ts").GateState;

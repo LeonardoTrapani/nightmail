@@ -4,12 +4,12 @@ import { actor, actorMailAccess, dashboardSession } from '../core/access.js';
 import { ApiError, requiredOf, unrestrictedRequired, errors, notFound } from '../core/errors.js';
 import { json, response, security } from '../core/http.js';
 import type { Actor, App, Ctx, DbExecutor } from '../core/types.js';
-import { mutate, operatorActor, operatorRequestHash, type OperatorAudit, type OperatorIdentity } from '../operator.js';
-import { operatorContext, recordAudit } from '../audit.js';
+import { mutate, operatorActor, operatorRequestHash, type OperatorAudit, type OperatorIdentity } from '../operator/routes.js';
+import { operatorContext, recordAudit } from '../auth/audit.js';
 import { MicroCentsJson } from './money.js';
 import { BILLING_LIMITS, CREDIT, dollars } from './rates.js';
 import { readBilling } from './state.js';
-import { chargeSavedCardTopUp, createCardSetup, createCheckoutTopUp, getPayment, listPayments, refundTopUp, removePaymentMethod, setAutoRecharge } from './stripe.js';
+import { chargeSavedCardTopUp, createCardSetup, createCheckoutTopUp, getPayment, listPayments, refundTopUp, removePaymentMethod, setAutoRecharge } from './stripe/client.js';
 import type { BillingPosition, LedgerKind } from './types.js';
 import { productName } from '../brand.js';
 

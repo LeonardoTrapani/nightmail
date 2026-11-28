@@ -1,12 +1,12 @@
 // Refreshes generated/hygiene-snapshot.json, the vendored fallback of list hygiene's lists (the union of the sources in
-// src/hygiene-sources.ts, less the allowlist), from the same sources and checks as the nightly sync.
+// src/audience/hygiene/sources.ts, less the allowlist), from the same sources and checks as the nightly sync.
 // Usage, from api/: node --import tsx scripts/update-hygiene-snapshot.ts
 // Commit the regenerated file. Nightmail uses it only until the nightly sync has stored lists, or while every sync fails.
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildLists, fetchSource, SOURCES } from '../src/hygiene-sources.js';
+import { buildLists, fetchSource, SOURCES } from '../src/audience/hygiene/sources.js';
 
 const fetched = [];
 for (const source of SOURCES) {

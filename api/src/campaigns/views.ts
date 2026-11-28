@@ -1,5 +1,5 @@
-import { cachedDashboardRead } from '../dashboard-cache.js';
-import { talliesEnabled } from '../sending-tallies.js';
+import { cachedDashboardRead } from '../auth/dashboard-cache.js';
+import { talliesEnabled } from '../sending/tallies.js';
 import type { z } from '@hono/zod-openapi';
 import { sql, getTableColumns, and, inArray } from 'drizzle-orm';
 import { AudienceSpec } from '../core/http.js';
@@ -7,13 +7,13 @@ import type { Actor, Runtime, DbExecutor, Ctx } from '../core/types.js';
 import { senderDomainAllowed } from '../core/access.js';
 import { redactCapabilityText, ApiError, logError, schemaIssues, platformMessage, wrapModuleLoad, notFound, denied, describeApiFailure, apiFailureBody } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
-import { type CampaignState, campaignEditable, CAMPAIGN_ACTIVE, CAMPAIGN_RUNNING } from '../states.js';
-import { roomName } from '../campaign-room-protocol.js';
-import { realDestination, CAMPAIGN_TESTS } from '../hosted-sending.js';
+import { type CampaignState, campaignEditable, CAMPAIGN_ACTIVE, CAMPAIGN_RUNNING } from '../core/states.js';
+import { roomName } from './room-protocol.js';
+import { realDestination, CAMPAIGN_TESTS } from '../sending/hosted-sending.js';
 import { emails, type EmailStatus, campaigns, type CampaignDraft, type ReviewedRecipient } from '../db/sending.js';
-import { postalAddressOf } from '../outbound-content.js';
-import { linkReview, linkChoice, foundLinkOrigin } from '../link-domains.js';
-import { type CheckMail, splitMailbox } from '../sendability-schema.js';
+import { postalAddressOf } from '../sending/outbound-content.js';
+import { linkReview, linkChoice, foundLinkOrigin } from '../domains/link-domains.js';
+import { type CheckMail, splitMailbox } from '../sending/sendability/schema.js';
 import { type RampAt, rampStart, RAMP, estimateFinish, judgeReadiness, rampLines, type ReadinessReason, LEGACY_READINESS_REASONS, LEGACY_REASON } from '../standing-model.js';
 import { sentUntrustedContent, Email, type CampaignDraftSummary, scope, type StoppedDomain, emptyCounts, deliveryView, SendEstimate, limitsTable, sharedConnection, DAY_MS, CampaignReadiness, loadCampaignBlocks, campaignWhere, AudienceCounts, unsubscribePlaceholder, CAMPAIGN_RENDERER_VERSION, loadParse5, SendInput, campaignSendRegion } from '../sending/schemas.js';
 import { activeFeedbackLag } from '../sending/events.js';
@@ -88,7 +88,7 @@ export async function campaignViews<T extends CampaignRow>(runtime: Runtime, a: 
   const lag = rows.some(row => row.reviewId && ['preparing', 'sending', 'paused'].includes(row.state))
     ? await activeFeedbackLag(db).catch(() => null)
     : null;
-  // Recipient domains a campaign stopped sending to (src/send-guards.ts), for its sender: one read by the table's key.
+  // Recipient domains a campaign stopped sending to (src/sending/guards.ts), for its sender: one read by the table's key.
   const stopped = new Map<string, StoppedDomain[]>();
   const launched = rows.filter(row => row.reviewId).map(row => row.id);
   if (launched.length) for (const item of (await db.execute<StoppedDomain & { campaign_id: string }>(sql`SELECT campaign_id, domain,
@@ -175,10 +175,10 @@ export async function sendReadiness(runtime: Runtime, db: DbExecutor, a: Actor, 
 }
 async function reviewSend(runtime: Runtime, db: DbExecutor, a: Actor, row: { id: string; draft: CampaignDraft }, audience: ReviewedAudience, tuned: boolean) {
   const domain = (row.draft.from.split('@')[1] ?? '').toLowerCase(), listId = row.draft.audience?.listId ?? null, r = RAMP.readiness, c = RAMP.check;
-  // Where this campaign's links go (src/link-domains.ts): a blocklist lists the link domain as readily as the sender's.
+  // Where this campaign's links go (src/domains/link-domains.ts): a blocklist lists the link domain as readily as the sender's.
   const links = await linkReview(runtime, db, a.workspaceId, row.draft.from), linkHost = links.origin ? new URL(links.origin).hostname.toLowerCase() : null;
   // Clean: within the ramp check's bounce and complaint lines, no reply named a blocklist in the days it went out, and the
-  // delivery history has counted it (src/delivery-history.ts), so a send not counted yet is never taken for clean.
+  // delivery history has counted it (src/standing/delivery-history.ts), so a send not counted yet is never taken for clean.
   // Without the private ramp lines (NIGHTMAIL_RAMP) the review is today's: clean is the bounce and complaint lines alone.
   const clean = sql`bounced<=accepted*${c.bounceRate}::float8 AND (complained<${c.complaints}::int OR complained<=accepted*${c.complaintRate}::float8)${tuned ? sql` AND NOT blocked AND counted` : sql``}`;
   const [f] = (await db.execute<{ first_seen: string | null; dmarc: string | null; mail_from: string | null; ws_largest: number; dom_largest: number; dom_clean: number;
@@ -221,8 +221,8 @@ async function reviewSend(runtime: Runtime, db: DbExecutor, a: Actor, row: { id:
       coalesce((SELECT max_send_rate FROM ${limitsTable(runtime)} WHERE workspace_id=${a.workspaceId} AND region=${row.draft.region}),0)::float8 AS rate,
       ${runtime.config.multiTenant ? sharedConnection(a.workspaceId) : sql`false`} AS hosted`)).rows;
   const live = !!f!.hosted && !isSimulatedSes(runtime), ageDays = f!.first_seen ? Math.floor((Date.now() - Date.parse(f!.first_seen)) / DAY_MS) : null;
-  // How old the From domain and the domain its links go on are on the internet (src/domain-age.ts), apart from how long they have sent here.
-  const age = await wrapModuleLoad(() => import('../domain-age.js'));
+  // How old the From domain and the domain its links go on are on the internet (src/domains/age.ts), apart from how long they have sent here.
+  const age = await wrapModuleLoad(() => import('../domains/age.js'));
   const fromRoot = await age.registrableRoot(domain), linkRoot = await age.registrableRoot(links.origin ? new URL(links.origin).hostname : null);
   const registered = await age.registeredDays(db, [fromRoot, linkRoot]), reg = fromRoot ? registered.get(fromRoot) ?? null : null;
   const link = linkRoot && linkRoot !== fromRoot ? { name: linkRoot, registeredAt: registered.get(linkRoot)?.at ?? null, registeredDays: registered.get(linkRoot)?.days ?? null } : null;
@@ -280,13 +280,13 @@ async function reviewSend(runtime: Runtime, db: DbExecutor, a: Actor, row: { id:
     plan: batches.length > 1 ? { batches, seconds: seconds === null ? null : Math.round(seconds / 1000), firstBatch: judged.firstBatch } : null,
     required: judged.requiredBy ? { by: judged.requiredBy === 'NEW_REGISTRATION' ? 'NEW_DOMAIN' : judged.requiredBy === 'BLOCKLISTED' ? 'SIZE_JUMP' : judged.requiredBy, reason: judged.requiredBy, maxPerDay: first } : null });
 }
-/** An agent (API key or MCP) read or saved this draft: anyone with it open sees it for two minutes (src/campaign-room.ts),
+/** An agent (API key or MCP) read or saved this draft: anyone with it open sees it for two minutes (src/campaigns/room.ts),
  *  and a save (saved: its revision) shows on their pages at once, with the agent's name. In the background, only where
  *  rooms exist (the Worker), and only for a campaign that can still be edited. People are in the room through their own
  *  socket, and their tab tells it they saved. */
 export function agentVisit(c: Ctx, a: Actor, campaign: typeof campaigns.$inferSelect, saved?: number) {
   if (!c.env.campaignRooms || !(a.credential === 'apiKey' || a.credential === 'mcp' || a.credential === 'agentToken') || campaign.archivedAt || !campaignEditable(campaign)) return;
-  c.env.campaignRooms.visit(roomName(a.workspaceId, campaign.id), a.keyId, runtime => import('../ritual-version.js').then(({ credentialName }) => credentialName(runtime.db, a)), saved);
+  c.env.campaignRooms.visit(roomName(a.workspaceId, campaign.id), a.keyId, runtime => import('../rituals/version.js').then(({ credentialName }) => credentialName(runtime.db, a)), saved);
 }
 export function editable(row: typeof campaigns.$inferSelect, revision?: number) {
   if (row.archivedAt) throw new ApiError(409, 'CAMPAIGN_ARCHIVED', 'Restore this campaign before editing, reviewing or sending it.');
@@ -313,7 +313,7 @@ export async function renderCampaignContent(runtime: Runtime, draft: Pick<Campai
  *  while it is still editable (campaignEditable). */
 export async function campaignWithFooter(runtime: Runtime, a: Actor, campaignId: string): Promise<{ row: typeof campaigns.$inferSelect; footer: Footer }> {
   const frozen = sql`${campaigns.reviewId} IS NOT NULL AND NOT (${campaigns.state}='draft' OR (${campaigns.state}='failed' AND ${campaigns.expanded}=0))`;
-  // The link host its copies use (src/link-domains.ts): the one its launch froze, else the sender's active one now.
+  // The link host its copies use (src/domains/link-domains.ts): the one its launch froze, else the sender's active one now.
   const sender = sql`lower(split_part(${campaigns.draft}->>'from','@',2))`;
   const [found] = await runtime.db.select({ row: campaigns, address: sql<string | null>`CASE WHEN ${frozen}
       THEN (SELECT r.draft->>'postalAddress' FROM sending_campaign_reviews r WHERE r.workspace_id=${a.workspaceId} AND r.id=${campaigns.reviewId})
@@ -322,7 +322,7 @@ export async function campaignWithFooter(runtime: Runtime, a: Actor, campaignId:
       (SELECT 'https://'||h.hostname FROM link_hosts h WHERE h.workspace_id=${a.workspaceId} AND h.status='active' AND (h.domain=${sender} OR right(${sender},length(h.domain)+1)='.'||h.domain) ORDER BY length(h.domain) DESC LIMIT 1))` })
     .from(campaigns).where(campaignWhere(a, campaignId));
   if (!found) return notFound('Campaign');
-  // Without one, the link domain its copies would link on now, unless the workspace is paused (src/link-domains.ts): its
+  // Without one, the link domain its copies would link on now, unless the workspace is paused (src/domains/link-domains.ts): its
   // tests and previews show it. Nothing is recorded: a test is transactional, and its copies record as they are released.
   const link = found.link ?? (runtime.config.linkHost && !found.row.draft.requiredNotice
     ? (await linkChoice(runtime, runtime.db, a.workspaceId, found.row.draft.from).catch(() => null))?.origin : undefined);
@@ -360,7 +360,7 @@ export async function advisoryCheck(runtime: Runtime, a: Actor, mail: CheckMail,
   const domain = splitMailbox(mail.from).address.split('@').at(-1)!.toLowerCase();
   // Name the domain only when the caller sent it: a stored email's or campaign's sender is named by ID.
   if (!senderDomainAllowed(a.domains, domain)) throw denied('DOMAIN_NOT_ALLOWED', 'The From domain is outside this key’s scope.', { permission: 'sendEmail', level: 'on', ...(source === 'draft' ? { scope: `domain:${domain}` as const } : {}) }, 'from');
-  const [{ checkMail }, { checkContext }] = await Promise.all([wrapModuleLoad(() => import('../sendability.js')), wrapModuleLoad(() => import('../sendability-context.js'))]);
+  const [{ checkMail }, { checkContext }] = await Promise.all([wrapModuleLoad(() => import('../sending/sendability/check.js')), wrapModuleLoad(() => import('../sending/sendability/context.js'))]);
   const context = await checkContext(runtime, a, domain);
   return checkMail(mail, source === 'campaign' ? { ...context, screenLimitBytes: runtime.config.screenLimits.campaignBytes } : context);
 }

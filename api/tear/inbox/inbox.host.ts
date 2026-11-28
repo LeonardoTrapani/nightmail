@@ -67,12 +67,12 @@ const [
   { ingestInput },
 ] = await Promise.all([
   import("../../src/app.ts"),
-  import("../../src/auth.ts"),
+  import("../../src/auth/keys.ts"),
   import("../../src/adapters/node.ts"),
-  import("../../src/mailbox-ingest-store.ts"),
-  import("../../src/mailbox-receipts.ts"),
-  import("../../src/mailbox-store.ts"),
-  import("../../src/mailbox-ingest-input.ts"),
+  import("../../src/mailbox/ingest/store.ts"),
+  import("../../src/mailbox/ingest/receipts.ts"),
+  import("../../src/mailbox/store.ts"),
+  import("../../src/mailbox/ingest/input.ts"),
 ]);
 
 const instance = nodeRuntime({

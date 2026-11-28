@@ -1,6 +1,6 @@
 import type { SESv2Client } from '@aws-sdk/client-sesv2';
-import type { ReadyConnection } from '../provider-credentials.js';
-import { addSesBodySplice } from '../ses-body.js';
+import type { ReadyConnection } from '../ses/byo/credentials.js';
+import { addSesBodySplice } from '../ses/body.js';
 import type { Runtime } from './types.js';
 import { ApiError, lazyModule, wrapModuleLoad } from './errors.js';
 
@@ -31,7 +31,7 @@ export function taggedEmailId(message: unknown): string | undefined {
   const value = Array.isArray(tag) ? tag[0] : undefined;
   return typeof value === 'string' && /^email_[a-z0-9]{8,64}$/.test(value) ? value : undefined;
 }
-const loadSesClientDeps = lazyModule(() => Promise.all([import('@aws-sdk/client-sesv2'), import('@smithy/fetch-http-handler'), import('../provider-credentials.js')]));
+const loadSesClientDeps = lazyModule(() => Promise.all([import('@aws-sdk/client-sesv2'), import('@smithy/fetch-http-handler'), import('../ses/byo/credentials.js')]));
 export async function preloadSesTransport(multiTenant = false) {
   const [sesv2, { FetchHttpHandler }, creds] = await wrapModuleLoad(() => loadSesClientDeps());
   if (multiTenant) await wrapModuleLoad(() => creds.loadStsSdk());

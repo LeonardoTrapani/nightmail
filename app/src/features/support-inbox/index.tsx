@@ -15,7 +15,7 @@ import { channelOf, InboxTabs, InboxToolbar, inboxColumnDefs, SupportInboxSkelet
 export { SupportConversationPage } from './conversation'
 
 // The support inbox (lazy, /support): Nightmail staff triage every support conversation. Needs you (the default) is
-// what only a person can move forward, most urgent first (api/src/support-inbox.ts); All is every conversation. Each row
+// what only a person can move forward, most urgent first (api/src/support/inbox.ts); All is every conversation. Each row
 // previews the last message itself.
 // A conversation opens as a chat (conversation.tsx). Keyboard first: j and k move, Enter or o opens, Esc goes back,
 // r replies, n adds a note, e marks done (and moves on; Undo on its toast), h hands back, u marks read or unread,
@@ -30,7 +30,7 @@ const lastActivity = (c: SupportConversation) => c.lastMessageAt ?? c.createdAt
 // ---------------------------------------------------------------- cells
 
 const ChannelIcon = ({ channel }: { channel: SupportConversation['channel'] }) => channel === 'email' ? <Mail size={14} aria-label="Email" /> : channel === 'agent_feedback' ? <Bot size={14} aria-label="Agent feedback" /> : <MessageSquare size={14} aria-label="Chat" />
-/** Who filed agent feedback, short, from its Filed by (api/src/feedback.ts): the API key's name, the MCP sign-in's app and
+/** Who filed agent feedback, short, from its Filed by (api/src/agent/feedback.ts): the API key's name, the MCP sign-in's app and
  *  person, the agent token's purpose. An address stays behind the blur-addresses setting. */
 function Filer({ text }: { text: string }) {
   const quoted = /"([^"]+)"/.exec(text)?.[1], email = /\bby (\S+@\S+)$|\bof (\S+@\S+)$/.exec(text), address = email?.[1] ?? email?.[2]

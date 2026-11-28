@@ -8,7 +8,7 @@ use smtp_proto::{AUTH_LOGIN, AUTH_PLAIN, MAIL_BODY_7BIT, MAIL_BODY_8BITMIME, Req
 use zeroize::Zeroizing;
 
 /// The largest message on the wire (SIZE): 25 MiB of attachments, base64 with line breaks, is about 34.3 MiB, and the
-/// rest leaves room for the text and headers. The API's limit is the same (`api/src/mailbox-ingest.ts` SMTP_WIRE_LIMIT).
+/// rest leaves room for the text and headers. The API's limit is the same (`api/src/mailbox/ingest/pipeline.ts` SMTP_WIRE_LIMIT).
 pub const MAX_SIZE: usize = 36 << 20;
 /// Recipients per transaction, the minimum RFC 5321 4.5.3.1.8 asks a server to take. The API sends them to SES in
 /// messages of up to 50.

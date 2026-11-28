@@ -178,9 +178,9 @@ const [
   import("../../src/config.ts"),
   import("../../src/adapters/storage.ts"),
   import("../../src/sending/dispatcher.ts"), import("../../src/sending/quota.ts"),
-  import("../../src/jobs.ts"),
+  import("../../src/core/jobs.ts"),
   import("../../src/sending/jobs.ts"), import("../../src/sending/events.ts"), import("../../src/sending/schemas.ts"),
-  import("../../src/ses-region-state.ts"),
+  import("../../src/ses/region-state.ts"),
   import("@aws-sdk/client-sesv2"),
 ]);
 

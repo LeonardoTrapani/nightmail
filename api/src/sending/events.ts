@@ -1,7 +1,7 @@
-import { EMAIL_OUTCOME_BITS } from '../email-outcomes.js';
+import { EMAIL_OUTCOME_BITS } from './outcomes.js';
 import { sql, type SQL, and, eq } from 'drizzle-orm';
 import { apiKeys } from '../db/core.js';
-import { receivingPolicy } from '../mailbox-ingest-input.js';
+import { receivingPolicy } from '../mailbox/ingest/input.js';
 import { mergeSuppression } from '../db/audience.js';
 import { rowId } from '../core/http.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
@@ -9,10 +9,10 @@ import { senderDomainAllowed } from '../core/access.js';
 import { wrapModuleLoad } from '../core/errors.js';
 import { simulatedTopic, isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
-import { operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../states.js';
+import { operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../core/states.js';
 import { mailboxKeys, mailboxAddresses } from '../db/mailbox.js';
 import type { EmailStatus, emailEvents, EmailSnapshot, attachments } from '../db/sending.js';
-import { withRedactedReply } from '../deliverability.js';
+import { withRedactedReply } from '../standing/deliverability.js';
 import { now } from './schemas.js';
 import { validateAttachmentRows, distinctAttachmentIds } from './mime.js';
 
@@ -329,7 +329,7 @@ export async function originAllowed(runtime: Runtime, db: DbExecutor, mail: { wo
     return !!owner && (!key.mailboxIds || key.mailboxIds.includes(owner.mailboxId));
   }
   if (mail.actorKeyId.startsWith('mcp_')) {
-    const grant = await (await wrapModuleLoad(() => import('../mcp-auth.js'))).getMcpGrantActor(runtime, mail.actorKeyId, mail.workspaceId, db, 'lasting');
+    const grant = await (await wrapModuleLoad(() => import('../mcp/auth.js'))).getMcpGrantActor(runtime, mail.actorKeyId, mail.workspaceId, db, 'lasting');
     return !!grant && (!mail.campaignId || grant.role !== 'member') && grant.workspaceId === mail.workspaceId &&
       (grant.permissions.includes('manage') || grant.permissions.includes('send')) &&
       senderDomainAllowed(grant.domains, mail.snapshot.from.split('@')[1]!);

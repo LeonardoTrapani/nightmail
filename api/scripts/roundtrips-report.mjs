@@ -54,7 +54,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
  const [action,...files]=process.argv.slice(2);
  if(action==='inventory') {
    const {createOpenApiApp}=await import('../src/app.js'), app=await createOpenApiApp();
-   const {createRegisteredDocument}=await import('../src/openapi-docs.js');
+   const {createRegisteredDocument}=await import('../src/docs/openapi-docs.js');
    const open=createRegisteredDocument(app), rows=new Map();
    for(const [route,pathItem] of Object.entries(open.paths)) for(const [v,o] of Object.entries(pathItem)) {
      const method=v.toUpperCase(); if(!verbs.has(method) || !o.operationId) continue;

@@ -8,7 +8,7 @@ import { DELIVERABILITY_WINDOWS, DeliverabilityBoard, DeliverabilityControls, de
 import { delta, points, rateText, since, Tick, type Periods } from './glass'
 
 // Glass's Deliverability board (/glass?view=deliverability): is the platform's mail getting into mailboxes, opened and
-// clicked, by mailbox provider, for a period beside the one before. One read a period (api/src/glass-deliverability.ts),
+// clicked, by mailbox provider, for a period beside the one before. One read a period (api/src/operator/glass-deliverability.ts),
 // again every minute; the page filters it by stream and region itself, so a filter answers at once and moves nothing.
 const REFRESH_MS = 60_000
 const providers: MailProvider[] = ['gmail', 'microsoft', 'yahoo', 'apple', 'proton', 'gmx', 'other']

@@ -9,7 +9,7 @@ import { ApiError } from '../core/errors.js';
 import { log } from '../log.js';
 import type { Runtime, WebhookFetch } from '../core/types.js';
 import { s3Storage } from './storage.js';
-import { InboxWaiters, MAX_WATCH_MS, onlyWhenWoken, readNotice, type InboxWake } from '../inbox-wake.js';
+import { InboxWaiters, MAX_WATCH_MS, onlyWhenWoken, readNotice, type InboxWake } from '../mailbox/inboxes/wake.js';
 
 // Node can reach loopback, RFC1918, link-local (cloud metadata), CGNAT, ULA and other non-global
 // ranges, so a webhook host is checked at connect time, after DNS, where rebinding cannot help.
@@ -101,7 +101,7 @@ export function nodeLogFacetLane(runtime:Runtime, connectionString:string|undefi
     if(stopping)return;
     if(inflight.has(slot)){again.add(slot);return;}
     const independent=get();
-    const work=import('../log-facet-fold.js').then(m=>m.foldLogFacetSlot(independent,slot))
+    const work=import('../logs/fold.js').then(m=>m.foldLogFacetSlot(independent,slot))
       .catch(()=>log('warn',{code:'LOG_FACET_SLOT_FAILED',jobId:slot})).finally(()=>{
         inflight.delete(slot);
         // A newly admitted run can reuse this PK while the previous promise is settling.
@@ -116,7 +116,7 @@ export function nodeLogFacetLane(runtime:Runtime, connectionString:string|undefi
     // of promises or connections when many hosted dashboards navigate at once.
     if(aggregates.size>=2)return;
     const independent=get();
-    const work=import('../log-facet-aggregate-worker.js').then(async m=>{await m.runFacetAggregateTurn(independent.db,workspace);})
+    const work=import('../logs/worker.js').then(async m=>{await m.runFacetAggregateTurn(independent.db,workspace);})
       .catch(()=>log('warn',{code:'LOG_FACET_AGGREGATE_FAILED',workspaceId:workspace})).finally(()=>{
         aggregates.delete(workspace);if(repeatAggregate.delete(workspace))aggregate(workspace);
       });

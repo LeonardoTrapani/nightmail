@@ -111,7 +111,7 @@ export function AppShell() {
   const provisioning = current?.provisionStatus === 'pending' || current?.provisionStatus === 'running'
   const needsProvisioning = Boolean(current && !provisioning && (current.discoveryStatus === 'needs_provisioning' || (discovery.data && !discovery.data.provisioned)))
   const navigate = useNavigate()
-  // The first-grade email's button (api/src/notices.ts) opens the sender score explainer: /overview#sender-score, once.
+  // The first-grade email's button (api/src/auth/customer-notices.ts) opens the sender score explainer: /overview#sender-score, once.
   useEffect(() => {
     if (location.hash !== '#sender-score') return
     openScoreAbout()

@@ -7,7 +7,7 @@ import { socketUrl } from '../../data/live'
 import { useMediaQuery } from '../../lib/media'
 import './presence.css'
 
-// Who else has this campaign open, from its room (api/src/campaign-room.ts): people with its Write or Review page open,
+// Who else has this campaign open, from its room (api/src/campaigns/room.ts): people with its Write or Review page open,
 // and agents that read or saved it in the last two minutes. One socket per page, which the room answers only when
 // someone joins or leaves; alone, it is a hibernated connection and a ping every 30 s the runtime answers for it. People
 // are known by a key the room gives them (never a user ID), and an agent's name only to those who see API keys.

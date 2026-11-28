@@ -16,35 +16,35 @@
   {
     "label": "admission-1",
     "checker": "admission",
-    "file": "api/src/mailbox-ingest.ts",
+    "file": "api/src/mailbox/ingest/pipeline.ts",
     "old": "const INGEST_OUTAGE_MS = 48 * 3600_000;",
     "neu": "const INGEST_OUTAGE_MS = 72 * 3600_000;"
   },
   {
     "label": "admission-2",
     "checker": "admission",
-    "file": "api/src/auth.ts",
+    "file": "api/src/auth/keys.ts",
     "old": "  if (used <= maxRequests) return;",
     "neu": "  if (used < maxRequests) return;"
   },
   {
     "label": "inbox-P1",
     "checker": "inbox",
-    "file": "api/src/inbox-folders.ts",
+    "file": "api/src/mailbox/inboxes/folders.ts",
     "old": "FROM inbox_vanished WHERE inbox_id=b.id AND modseq>${since}::bigint",
     "neu": "FROM inbox_vanished WHERE inbox_id=b.id AND modseq>=${since}::bigint"
   },
   {
     "label": "inbox-P2",
     "checker": "inbox",
-    "file": "api/src/mailbox-receipts.ts",
+    "file": "api/src/mailbox/ingest/receipts.ts",
     "old": "AND r.status<>'failed' AND NOT r.recipients @> excluded.recipients",
     "neu": "AND r.status<>'failed'"
   },
   {
     "label": "access-1",
     "checker": "access",
-    "file": "api/src/idempotency.ts",
+    "file": "api/src/core/idempotency.ts",
     "old": "Date.parse(state.createdAt!) >= 600_000",
     "neu": "Date.parse(state.createdAt!) > 600_000"
   },
@@ -58,14 +58,14 @@
   {
     "label": "delivery-P1",
     "checker": "delivery",
-    "file": "api/src/inbound-webhook.ts",
+    "file": "api/src/mailbox/inbound/webhook.ts",
     "old": "{'Idempotency-Key':h.delivery_id}",
     "neu": "{'Idempotency-Key':event.id}"
   },
   {
     "label": "delivery-P2",
     "checker": "delivery",
-    "file": "api/src/mailbox-events.ts",
+    "file": "api/src/mailbox/events.ts",
     "old": "greatest(r.attempt_count,coalesce(a.attempts,0))",
     "neu": "r.attempt_count"
   },
@@ -150,7 +150,7 @@
   {
     "label": "iso-1-support-imports-unscoped",
     "checker": "workspace-isolation",
-    "file": "api/src/deliverability.ts",
+    "file": "api/src/standing/deliverability.ts",
     "old": "      WHERE workspace_id = ${wid} AND status = 'committed' AND created_at >= now() - interval '90 days'",
     "neu": "      WHERE status = 'committed' AND created_at >= now() - interval '90 days'"
   },
@@ -164,7 +164,7 @@
   {
     "label": "iso-3-webhook-foreign-addresses",
     "checker": "workspace-isolation",
-    "file": "api/src/endpoints.ts",
+    "file": "api/src/webhooks/endpoints.ts",
     "old": "    checkScope(spec.addressIds, eventTypes, spec.format);\n    await ownAddresses(tx, w, spec.addressIds);",
     "neu": "    checkScope(spec.addressIds, eventTypes, spec.format);"
   },
@@ -185,49 +185,49 @@
   {
     "label": "billing-1-mismatch-keeps-recharge",
     "checker": "billing",
-    "file": "api/src/billing/stripe.ts",
+    "file": "api/src/billing/stripe/client.ts",
     "old": "      if (a.kind === 'recharge') await stopRecharge(tx, a, account, code, message);",
     "neu": "      if (a.kind === 'recharge') await tx.execute(sql`UPDATE billing_accounts SET recharge_pending_attempt=NULL, updated_at=now() WHERE workspace_id=${a.workspace_id} AND recharge_pending_attempt=${attemptId}`);"
   },
   {
     "label": "billing-2-inquiry-no-reversal",
     "checker": "billing",
-    "file": "api/src/billing/stripe.ts",
+    "file": "api/src/billing/stripe/client.ts",
     "old": "  if (dispute.status !== 'won' && dispute.status !== 'warning_closed') return;",
     "neu": "  if (dispute.status !== 'won') return;"
   },
   {
     "label": "billing-3-dispute-debits-uncredited",
     "checker": "billing",
-    "file": "api/src/billing/stripe.ts",
+    "file": "api/src/billing/stripe/client.ts",
     "old": "    const left = a.status === 'succeeded' ? BigInt(a.amount_uc) - BigInt(a.refunded_uc) : 0n, credited = left > 0n ? left : 0n;",
     "neu": "    const left = BigInt(a.amount_uc) - BigInt(a.refunded_uc), credited = left > 0n ? left : 0n;"
   },
   {
     "label": "byo-1-provision-infinite-defer",
     "checker": "byo-regional",
-    "file": "api/src/byo-regional.ts",
+    "file": "api/src/ses/byo/regional.ts",
     "old": "    if (err.retryable && retries<MAX_ATTEMPTS) {",
     "neu": "    if (err.retryable) {"
   },
   {
     "label": "byo-2-disconnecting-allows-mutations",
     "checker": "byo-regional",
-    "file": "api/src/byo-regional.ts",
+    "file": "api/src/ses/byo/regional.ts",
     "old": "  if (c.state==='disconnecting') throw conflict('CONNECTION_DISCONNECTING','Regional cleanup is in progress.');",
     "neu": "  // disconnecting guard removed"
   },
   {
     "label": "byo-3-mid-disconnect-pause-bypass",
     "checker": "byo-regional",
-    "file": "api/src/provider-connections.ts",
+    "file": "api/src/ses/byo/connections.ts",
     "old": "        if (fenced.paused_at || fenced.pause_reason) throw new ApiError(409, 'HOSTED_SENDING_PAUSED', fenced.pause_reason ?? 'Sending is paused for this workspace.');",
     "neu": "        // mid-disconnect pause guard removed"
   },
   {
     "label": "byo-4-v5-disconnect-pause-bypass",
     "checker": "byo-regional",
-    "file": "api/src/byo-regional.ts",
+    "file": "api/src/ses/byo/regional.ts",
     "old": "        if (c.paused_at || c.pause_reason) return 'paused';",
     "neu": "        // pause guard removed"
   }

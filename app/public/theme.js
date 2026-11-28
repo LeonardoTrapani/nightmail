@@ -81,7 +81,7 @@ try { if (localStorage.getItem('nightmail.overview-panel') === 'hidden') documen
   let account = null, workspace = null, ready = null, session = null
   try { account = sessionStorage.getItem('nightmail.account'); workspace = account && localStorage.getItem('nightmail.workspace:' + account); ready = localStorage.getItem('nightmail.dashboard-ready'); session = localStorage.getItem('nightmail.session') } catch {}
   // A visitor on a public page with no trace of a session here isn't asked about one (data/live.ts, sessionLikely). The
-  // pages are api/src/site-index.ts's PUBLIC_PAGE, filled in by vite.config.ts, as data/live.ts's asksOnlyIfLikely reads them.
+  // pages are api/src/docs/site-index.ts's PUBLIC_PAGE, filled in by vite.config.ts, as data/live.ts's asksOnlyIfLikely reads them.
   const marketing = new RegExp('%PUBLIC_PAGE%').test(path)
   const visitor = marketing && session !== 'in' && (session === 'out' || (ready === null && account === null))
   const header = '%HEADER_PREFIX%' // api/src/brand.ts's headerPrefix, filled in by vite.config.ts

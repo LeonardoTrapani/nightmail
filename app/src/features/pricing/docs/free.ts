@@ -1,6 +1,6 @@
 // (With extensions: the build's config imports this file, through pages.ts.)
 import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
-import { BUILTIN_CAPS } from '../../../../../api/src/builtin-limits.ts'
+import { BUILTIN_CAPS } from '../../../../../api/src/domains/builtin-limits.ts'
 import { EVALUATION, GROWTH } from '../../../../../api/src/standing-model.ts'
 import { formatCount, listOf, nightmail, shownSources, type Comparison, type Source } from '../prices.ts'
 import { ORDERED } from '../page/comparison.ts'

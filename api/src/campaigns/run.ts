@@ -1,4 +1,4 @@
-import { stopDeadDomains, planWindowHealthy, planHeldWhy, stoppedDomains } from '../send-guards.js';
+import { stopDeadDomains, planWindowHealthy, planHeldWhy, stoppedDomains } from '../sending/guards.js';
 import { sql, and, isNotNull, inArray } from 'drizzle-orm';
 import { Buffer } from 'node:buffer';
 import { digest, AudienceSpec, rowId } from '../core/http.js';
@@ -6,14 +6,14 @@ import type { Runtime, Actor, JobHandler } from '../core/types.js';
 import { ApiError, wrapModuleLoad, ModuleLoadError } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
-import { JobDeferred, MAX_ATTEMPTS, wakeWebhooks } from '../jobs.js';
-import { runningState, recordPrepared, finishCampaigns, holdCampaign, quarantineCampaign, pauseCampaign, restartRampWindow, skipProbe, waitProbe, clearProbe, noteHealthChecked, setRamp, recordExpanded, CAMPAIGN_RUNNING, startSending, failCampaign } from '../states.js';
-import { lockSendScope } from '../send-scope.js';
+import { JobDeferred, MAX_ATTEMPTS, wakeWebhooks } from '../core/jobs.js';
+import { runningState, recordPrepared, finishCampaigns, holdCampaign, quarantineCampaign, pauseCampaign, restartRampWindow, skipProbe, waitProbe, clearProbe, noteHealthChecked, setRamp, recordExpanded, CAMPAIGN_RUNNING, startSending, failCampaign } from '../core/states.js';
+import { lockSendScope } from '../sending/scope.js';
 import { type CampaignDraft, emails } from '../db/sending.js';
-import { validMailAddressSql, postalAddressOf } from '../outbound-content.js';
-import { linkChoice, linkAllowance, recordLinkUse } from '../link-domains.js';
-import { canonical } from '../idempotency.js';
-import { admission, actorJson, admitted, type Admitted, type Refused, type Released } from '../admission.js';
+import { validMailAddressSql, postalAddressOf } from '../sending/outbound-content.js';
+import { linkChoice, linkAllowance, recordLinkUse } from '../domains/link-domains.js';
+import { canonical } from '../core/idempotency.js';
+import { admission, actorJson, admitted, type Admitted, type Refused, type Released } from '../sending/admission.js';
 import { RATES } from '../billing/money.js';
 import { rampLines, rampStart, RAMP, RAMP_HOUR_MS } from '../standing-model.js';
 import { loadParse5, unsubscribePlaceholder, findCampaign, loadScreen, probeSize, captureTimedOut, CAMPAIGN_PREPARE_BYTES, campaignBuffer, workspaceBuffer, QUOTA_REFRESH_MS, sesDailyReserve, customerCredits, CAMPAIGN_EXPAND_ROWS, drainDelayMs, dailyCap, DAY_MS, PROBE, AUTO_PAUSE, firstBatchWait, RAMP_CHECK, RELEASE_INTERVAL_MS, RELEASE_BURST_MS, limitsTable, scope, now } from '../sending/schemas.js';
@@ -328,7 +328,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     throw new JobDeferred(until, payload);
   };
   // A campaign whose review froze no link host (launched before link hosts, or on the link domain) asks each release
-  // (src/link-domains.ts). With none to use (the workspace paused, or with own link hosts only, none active), it waits
+  // (src/domains/link-domains.ts). With none to use (the workspace paused, or with own link hosts only, none active), it waits
   // without releasing anyone and looks again every 15 minutes; a domain's own host turning active wakes it at once
   // (wakeLinkRecordHolds). On the link domain, the release records its recipients there.
   let releaseOrigin = row.review.draft.requiredNotice ? undefined : row.review.draft.linkOrigin;
@@ -377,13 +377,13 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     const paused = await runtime.db.transaction(async tx => {
       const moved = await tx.execute(hosted ? quarantineCampaign(ref, unhealthy) : pauseCampaign(ref, unhealthy));
       if (moved.rows.length && rampStep !== undefined) await tx.execute(restartRampWindow(ref));
-      if (moved.rows.length && hosted) await (await wrapModuleLoad(() => import('../standing.js'))).applyChange(tx, { workspaceId: a.workspaceId, actor: { kind: 'system', via: 'job' }, kind: 'quarantine',
+      if (moved.rows.length && hosted) await (await wrapModuleLoad(() => import('../standing/engine.js'))).applyChange(tx, { workspaceId: a.workspaceId, actor: { kind: 'system', via: 'job' }, kind: 'quarantine',
         details: { campaignId: row.id, campaignName: row.draft.name ?? row.id, code: unhealthy.code, message: unhealthy.message } });
       return moved;
     });
     if (paused.rows.length) log('warn', { code: 'CAMPAIGN_AUTO_PAUSED', campaignId: row.id, reason: unhealthy.code, ...rampStep === undefined ? {} : { rampStep: rampStep + 1 } });
-    // A blocklist is everyone's problem on a shared pool: one operator alert (src/operator-alerts.ts).
-    if (paused.rows.length && unhealthy.code === 'BLOCKLISTED') await (await wrapModuleLoad(() => import('../operator-alerts.js'))).blocklistAlert(runtime.db, a.workspaceId, row.id);
+    // A blocklist is everyone's problem on a shared pool: one operator alert (src/operator/alerts.ts).
+    if (paused.rows.length && unhealthy.code === 'BLOCKLISTED') await (await wrapModuleLoad(() => import('../operator/alerts.js'))).blocklistAlert(runtime.db, a.workspaceId, row.id);
     return 'done' as const;
   };
   // The list probe: release only the probe, wait for its feedback, then check it before releasing the rest. A sender in
@@ -427,7 +427,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   if (row.autoPause && (!row.healthCheckedAt || nowMs - Date.parse(row.healthCheckedAt) >= AUTO_PAUSE.intervalMs)) {
     const unhealthy = await campaignHealth(runtime.db, a, row, hosted, undefined, guardLines);
     if (unhealthy) return quarantine(unhealthy);
-    // Recipient domains this campaign's mail mostly bounced at lately: the rest there is skipped (src/send-guards.ts).
+    // Recipient domains this campaign's mail mostly bounced at lately: the rest there is skipped (src/sending/guards.ts).
     await stopDeadDomains(runtime.db, a.workspaceId, row.id, guardLines).catch(() => log('warn', { code: 'CAMPAIGN_DOMAIN_STOP_FAILED', campaignId: row.id }));
     await runtime.db.execute(noteHealthChecked(ref));
   }
@@ -498,7 +498,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     if (screened <= 0) return 'again';
   }
   const draft = row.review.draft, limits_ = limitsTable(runtime);
-  // A plan opens its next batch only after a healthy day (src/send-guards.ts, when the setting turns it on). Judged here,
+  // A plan opens its next batch only after a healthy day (src/sending/guards.ts, when the setting turns it on). Judged here,
   // before the send locks: the release below holds the workspace's admission row, which every send waits on. Judged a few
   // minutes early too, so a day that ends while this step runs still has its judgement.
   const judged = guardLines.planHealth && row.pacePlan?.length && row.windowStartedAt && Date.now() - Date.parse(row.windowStartedAt) >= DAY_MS - 10 * 60_000
@@ -600,7 +600,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     // The review owns its assets. Only one variable-size bind per release page; no
     // per-recipient headers, base content, asset IDs, or denormalized attachment links.
     const prepared=recipients.map(r=>({id:rowId('email'),ordinal:r.ordinal,address:r.recipient.email,subject:r.subject??draft.subject}));
-    // On the link domain: the release's recipients are recorded there (src/link-domains.ts recordLinkUse).
+    // On the link domain: the release's recipients are recorded there (src/domains/link-domains.ts recordLinkUse).
     if (runtime.config.linkHost && releaseOrigin === `https://${runtime.config.linkHost}` && prepared.length) await recordLinkUse(db, a.workspaceId, runtime.config.linkHost, prepared.length);
     const tpl = row.review.screen?.template;
     const stub={kind:'marketing',deferredCampaign:true,...(!draft.linkOrigin && releaseOrigin ? {linkOrigin:releaseOrigin} : {}),...(tpl ? { screenVerdict: { status: 'passed', spam: tpl.spam, model: tpl.model, digest: tpl.key } } : {})};

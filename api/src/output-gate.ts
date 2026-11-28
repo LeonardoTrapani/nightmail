@@ -5,7 +5,7 @@ import { addresses, hostedHosts, productName, repositoryUrl, supportHost } from 
 // replaced and a ticket filed; a tripped email reply is held and a ticket filed. Rules only, no model: it does not catch
 // another customer's story retold in prose.
 // One implementation, shared: the support Worker re-exports it (support/src/gate.ts), and a staff member's agent's
-// replies pass it before they are queued (src/support-inbox.ts).
+// replies pass it before they are queued (src/support/inbox.ts).
 
 export type GateScope = {
   /** The customer's own address(es); the support address is always allowed. */

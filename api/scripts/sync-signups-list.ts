@@ -1,4 +1,4 @@
-// Operator-only: writes the sign-ups list (src/signups.ts) again from the start. Every waitlist row and every sign-up
+// Operator-only: writes the sign-ups list (src/auth/signups.ts) again from the start. Every waitlist row and every sign-up
 // recorded with its mailbox is marked due, and the installation's runner writes them within minutes, 100 at a time. The
 // first sync needs none of this: rows start due. Use it after pointing NIGHTMAIL_SIGNUPS_LIST_ID at another list.
 //

@@ -1,11 +1,11 @@
 import { pruneCss, usedNames } from './critical-css.ts'
-import { dashboardNoticeHtml, dashboardNoticeStyles, dashboardReference } from '../api/src/dashboard-reference.ts'
+import { dashboardNoticeHtml, dashboardNoticeStyles, dashboardReference } from '../api/src/docs/dashboard-reference.ts'
 import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { runnerImport, type Plugin } from 'vite'
 import { productName, publicOrigin } from '../api/src/brand.ts'
-import { describeBody, NO_FIELD_BODIES, responseRows } from '../api/src/schema-fields.ts'
-import { isPublicPage, RENAMED_OPERATIONS } from '../api/src/site-index.ts'
+import { describeBody, NO_FIELD_BODIES, responseRows } from '../api/src/docs/schema-fields.ts'
+import { isPublicPage, RENAMED_OPERATIONS } from '../api/src/docs/site-index.ts'
 import { legalMarkdown, renderLegal } from './legal-markdown.ts'
 import { linkCard, maxLine, shareTitle, withCard, type CardWords } from './link-card.ts'
 import { appFiles, pageCss, paint, paintedCss } from './painted-page.ts'
@@ -30,7 +30,7 @@ import { docsTitle, operationDescription, operationEntries, operationTitle } fro
 //   byte. The app takes its place at the first touch, key or scroll (useShellTakeover). A browser that has signed in
 //   gets the app from the start, as before (public/theme.js, data-members).
 // Each is listed in sitemap.xml (below). Workers Assets and api/src/server.ts serve each file at its address; an
-// operation or a legal document with no page is not found (api/src/site-index.ts). The canonical address names the hosted site on every stage, as the price pages' does;
+// operation or a legal document with no page is not found (api/src/docs/site-index.ts). The canonical address names the hosted site on every stage, as the price pages' does;
 // the card is fetched from the stage's own host, as index.html's is; a stage on another host still asks not to be
 // indexed (vite.config.ts, publicOrigin).
 const attr = (value: string) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
@@ -61,7 +61,7 @@ const reactText = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&
 const operationParameters = (operation: { operation: Record<string, any>; pathItem: Record<string, any> }) =>
   [...(Array.isArray(operation.pathItem.parameters) ? operation.pathItem.parameters : []), ...(Array.isArray(operation.operation.parameters) ? operation.operation.parameters : [])].flatMap(parameter => typeof parameter?.name === 'string' ? [parameter.name as string] : [])
 
-/** An operation's bodies as its page lists them (api/src/schema-fields.ts, which its Markdown copy lists the same way):
+/** An operation's bodies as its page lists them (api/src/docs/schema-fields.ts, which its Markdown copy lists the same way):
  *  every field and variant the page must name, and any body it would show by name only, with no fields, which stops the
  *  build (but for the request bodies that have none, NO_FIELD_BODIES). */
 function bodies(document: Record<string, any>, operation: { id: string; operation: Record<string, any> }) {
@@ -129,9 +129,9 @@ export function sitePages({ address }: { address: string | null }): Plugin {
           card: { name: `legal-${doc.slug}`, lines: titleLines(doc.title), caption: `Updated ${doc.updated}.` }, painted: { html: doc.html },
           twin: [`# ${doc.title}`, `Canonical page: ${publicOrigin}/legal/${doc.slug}`, `Updated ${doc.updated}. Effective ${doc.effective}.`, doc.body].join('\n\n') + '\n' })),
       ]
-      // Each is a public page, where a visitor isn't asked for a session (api/src/site-index.ts, PUBLIC_PAGE).
+      // Each is a public page, where a visitor isn't asked for a session (api/src/docs/site-index.ts, PUBLIC_PAGE).
       const unlisted = pages.filter(page => !isPublicPage(page.path)).map(page => page.path)
-      if (unlisted.length) return this.error(`api/src/site-index.ts's PUBLIC_PAGE leaves out ${unlisted.join(', ')}: a visitor would be asked for a session there.`)
+      if (unlisted.length) return this.error(`api/src/docs/site-index.ts's PUBLIC_PAGE leaves out ${unlisted.join(', ')}: a visitor would be asked for a session there.`)
       // The painted pages: the app's files out of them (the boot script starts them), the CSS the legal page loads in the
       // app, and the page drawn by the app's own components (prerender.tsx, with the same Markdown plugin as the app's build).
       const files = appFiles(source)
@@ -195,7 +195,7 @@ export function sitePages({ address }: { address: string | null }): Plugin {
           if (missing !== undefined) return this.error(`${page.path} is painted without “${missing}”, which its own copy says.`)
           if (operation) {
             const { names, nameOnly } = bodies(document, operation)
-            if (nameOnly.length) return this.error(`${page.path} shows ${nameOnly.join(' and ')} by name only, with none of its fields: list them (api/src/schema-fields.ts), or add the operation to NO_FIELD_BODIES if the body truly has none.`)
+            if (nameOnly.length) return this.error(`${page.path} shows ${nameOnly.join(' and ')} by name only, with none of its fields: list them (api/src/docs/schema-fields.ts), or add the operation to NO_FIELD_BODIES if the body truly has none.`)
             const unnamed = names.find(name => !drawn.html.includes(`<code>${reactText(name)}</code>`))
             if (unnamed !== undefined) return this.error(`${page.path} is painted without its body's “${unnamed}”, which its Markdown copy lists.`)
           }
@@ -221,7 +221,7 @@ export function sitePages({ address }: { address: string | null }): Plugin {
         if (bundle[`docs/api/${id}.html`] || bundle[`docs/operations/${id}.md`]) this.error(`Unexpected dashboard reference asset: ${id}`)
       }
       // An old name redirects to its new page (site-index.ts): the page must exist, and the old name must be no operation's.
-      for (const [old, now] of Object.entries(RENAMED_OPERATIONS)) if (!pages.some(page => page.path === `/docs/api/${now}`) || pages.some(page => page.path === `/docs/api/${old}`)) this.error(`RENAMED_OPERATIONS (api/src/site-index.ts) sends ${old} to ${now}, which has no reference page, or ${old} is an operation again.`)
+      for (const [old, now] of Object.entries(RENAMED_OPERATIONS)) if (!pages.some(page => page.path === `/docs/api/${now}`) || pages.some(page => page.path === `/docs/api/${old}`)) this.error(`RENAMED_OPERATIONS (api/src/docs/site-index.ts) sends ${old} to ${now}, which has no reference page, or ${old} is an operation again.`)
       if (!pages.some(page => page.path === '/docs/api/sendEmail')) this.error(`The docs pages have no sendEmail: api/openapi.json isn't ${productName}'s API definition.`)
       if (!pages.some(page => page.path === '/legal/terms')) this.error('The legal pages have no terms: features/legal/content has no terms.md.')
     } },

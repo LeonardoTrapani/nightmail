@@ -1,4 +1,4 @@
-import { approvalTie } from '../approval-ties.js';
+import { approvalTie } from '../mcp/approval-ties.js';
 import { z } from '@hono/zod-openapi';
 import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
@@ -8,9 +8,9 @@ import { unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiEr
 import { digest, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
-import { JobDeferred, enqueue } from '../jobs.js';
-import { retryAfterMs } from '../ritual-retry.js';
-import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox-events.js';
+import { JobDeferred, enqueue } from '../core/jobs.js';
+import { retryAfterMs } from '../rituals/retry.js';
+import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox/events.js';
 import { endpoints } from '../db/mailbox.js';
 import { webhooks, type PublishedEvent, eventTypes, events, deliveries } from '../db/operations.js';
 import { productName } from '../brand.js';
@@ -43,7 +43,7 @@ export function webhookManager(c: Ctx) {
 // write and then holds the webhook. It is taken before the webhook row, the order a removal takes the two in.
 export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string) {
   if (!a.grantId) return;
-  const { getMcpGrantActor, approvalUse } = await wrapModuleLoad(() => import('../mcp-auth.js'));
+  const { getMcpGrantActor, approvalUse } = await wrapModuleLoad(() => import('../mcp/auth.js'));
   const grant = await getMcpGrantActor(c.env, 'mcp_' + a.grantId, a.workspaceId, tx, approvalUse(a));
   if (grant?.workspaceId !== a.workspaceId || !grant.permissions.includes('manage')) throw new ApiError(401, 'AUTH_INVALID', 'The MCP approval behind this request was revoked while it ran. Nothing was changed.');
   await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId}) ON CONFLICT DO NOTHING`);

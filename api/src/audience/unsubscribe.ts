@@ -4,11 +4,11 @@ import { errors, notFound, wrapModuleLoad } from '../core/errors.js';
 import { randomSecret, digest, chargeBudget } from '../core/http.js';
 import type { App, Ctx } from '../core/types.js';
 import { unsubscribeTokens } from '../db/operations.js';
-import { unsubscribePageLink } from '../outbound-content.js';
-import { servesWorkspace } from '../link-domains.js';
+import { unsubscribePageLink } from '../sending/outbound-content.js';
+import { servesWorkspace } from '../domains/link-domains.js';
 
-/** A new unsubscribe link on `origin`, the mail's link host (src/link-domains.ts), and the token record that makes it work.
- *  `topicId`: the topic of the mail (src/topics.ts), which the link then unsubscribes from alone. */
+/** A new unsubscribe link on `origin`, the mail's link host (src/domains/link-domains.ts), and the token record that makes it work.
+ *  `topicId`: the topic of the mail (src/audience/topics.ts), which the link then unsubscribes from alone. */
 export async function createUnsubscribeLink(origin: string, workspaceId: string, email: string, topicId: string | null = null) {
   const token = randomSecret('u_');
   return { url: `${origin.replace(/\/$/, '')}/unsubscribe/${token}`, record: { tokenHash: await digest(token), workspaceId, email: email.trim().toLowerCase(), topicId } };
@@ -43,7 +43,7 @@ export function registerUnsubscribe(app: App) {
     // A page's host may contain & and quotes (a URL host allows them): written as text, never markup.
     const destination = token.pageUrl ? ` After unsubscribing, you’ll continue to ${escapeText(new URL(token.pageUrl).host)}.` : '';
     const audience = await wrapModuleLoad(() => import('./consent.js'));
-    // What this link may show (src/topics.ts): the workspace's topics and this address's choices, never its address or
+    // What this link may show (src/audience/topics.ts): the workspace's topics and this address's choices, never its address or
     // anyone else's. A workspace without topics, on a link without one, keeps the plain confirmation.
     const prefs = await audience.linkPreferences(c.env.db, token.workspaceId, token.email, token.topicId);
     const linked = prefs.linked, named = linked ? escapeText(linked.name) : '';

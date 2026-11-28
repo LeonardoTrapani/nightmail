@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
 import { log } from '../src/log.js';
-import { setOperatorRole, type OperatorRole } from '../src/operator-identity.js';
+import { setOperatorRole, type OperatorRole } from '../src/operator/identity.js';
 
 // Grants or removes a Nightmail platform operator role (the /operator area and /v1/operator/*). Operators are Anomaly staff,
 // never a workspace role: nobody can grant it from the dashboard. The person is named by issuer subject, never by

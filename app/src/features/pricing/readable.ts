@@ -136,7 +136,7 @@ export function markdownFiles(): { file: string; source: string }[] {
   ]
 }
 
-/** llms.txt's lines for the site's own pages (the API puts them under its title: api/src/site-index.ts). */
+/** llms.txt's lines for the site's own pages (the API puts them under its title: api/src/docs/site-index.ts). */
 /** more: lines for the site's other pages (price-pages.ts: /compare, when the build has it). */
 export function llmsSiteIndex(more: string[] = []): string {
   return [

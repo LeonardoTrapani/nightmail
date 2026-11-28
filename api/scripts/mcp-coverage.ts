@@ -1,7 +1,7 @@
 /** Regenerates docs/mcp-coverage.md from the hosted MCP catalog. The acceptance suite fails when the file is stale. */
 import { writeFile } from 'node:fs/promises';
 import { createOpenApiApp } from '../src/app.js';
-import { buildMcpCatalog, coverageMarkdown } from '../src/mcp-catalog.js';
+import { buildMcpCatalog, coverageMarkdown } from '../src/mcp/catalog.js';
 
 const app = await createOpenApiApp();
 const spec = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: 'Nightmail API', version: '0.1.0' } });

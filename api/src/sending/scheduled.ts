@@ -4,13 +4,13 @@ import type { JobHandler, Runtime } from '../core/types.js';
 import { ApiError } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
-import { retryDatabaseFailures, JobDeferred, MAX_ATTEMPTS, wakeWebhooks } from '../jobs.js';
-import { terminalColumns, terminalEvents, failScheduledRelease } from '../states.js';
-import { hostedCost } from '../hosted-sending.js';
+import { retryDatabaseFailures, JobDeferred, MAX_ATTEMPTS, wakeWebhooks } from '../core/jobs.js';
+import { terminalColumns, terminalEvents, failScheduledRelease } from '../core/states.js';
+import { hostedCost } from './hosted-sending.js';
 import { emails } from '../db/sending.js';
-import { linkAllowance, recordLinkUse } from '../link-domains.js';
-import { type AdmissionMail, admission, actorJson, charges, type Admitted, type Refused, shadowBilling } from '../admission.js';
-import { SEND_LIMITS, contentBytes } from '../send-limits.js';
+import { linkAllowance, recordLinkUse } from '../domains/link-domains.js';
+import { type AdmissionMail, admission, actorJson, charges, type Admitted, type Refused, shadowBilling } from './admission.js';
+import { SEND_LIMITS, contentBytes } from './limits.js';
 import { resolveHostedContentPolicy } from './mime.js';
 
 // ── Scheduled single sends (sendEmail scheduledAt) ──

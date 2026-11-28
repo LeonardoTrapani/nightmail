@@ -1,5 +1,5 @@
 import { jsonb, pgTable, primaryKey, text, timestamp } from 'drizzle-orm/pg-core';
-import type { SesDiscovery } from '../ses-setup.js';
+import type { SesDiscovery } from '../ses/setup.js';
 
 export const sesSettings = pgTable('ses_installation_settings', {
   workspaceId: text('workspace_id').primaryKey(),

@@ -105,7 +105,7 @@ export function SupportConversationPage() {
 }
 
 /**
- * A decision a staff email linked to (?approval=…&token=…, api/src/support-approvals.ts), ready to confirm. Opening the
+ * A decision a staff email linked to (?approval=…&token=…, api/src/support/approvals.ts), ready to confirm. Opening the
  * link did nothing: only Approve here (the operator role) runs it. Not now leaves it waiting; Decline closes it.
  */
 function ApprovalPrompt({ conversationId, canAct }: { conversationId: string; canAct: boolean }) {
@@ -176,7 +176,7 @@ const toCustomer = (m: SupportMessage) => m.author === 'system' && (m.kind === '
 const ticketNote = (m: SupportMessage) => m.author === 'system' && m.kind === 'ticket_note'
 function describe(m: SupportMessage, c: SupportConversation) {
   const note = (m.kind === 'note' && (m.author === 'staff' || m.author === 'agent')) || ticketNote(m)
-  // An agent's report that asks something (verification agent, api/src/feedback-triage.ts): its first message is the agent's words, not the person's.
+  // An agent's report that asks something (verification agent, api/src/agent/feedback-triage.ts): its first message is the agent's words, not the person's.
   const author = m.author === 'customer' && m.kind === 'agent_report' ? 'Their agent' : m.author === 'customer' ? c.customer?.name ?? m.email?.from.name ?? (c.channel === 'agent_feedback' ? 'Agent’s report' : 'Customer')
     : m.author === 'agent' ? note ? 'Triage agent' : 'Nightmail AI' : ticketNote(m) ? 'Nightmail AI' : m.author === 'system' ? productName : m.staff?.name ?? m.emailFrom ?? 'Staff'
   const role: Role = note ? 'note' : held(m) ? 'draft' : m.author === 'customer' ? 'customer' : m.author === 'staff' ? 'staff' : 'agent'
@@ -383,13 +383,13 @@ function Files({ conversationId, files }: { conversationId: string; files: Suppo
 }
 
 // What happened besides the messages, in words, for Activity.
-/** A safe action the agent took on its own (api/src/support-actions.ts), in words, with what it acted on. */
+/** A safe action the agent took on its own (api/src/support/actions.ts), in words, with what it acted on. */
 const actionWords: Record<string, string> = { verify_domain: 'The agent re-checked DNS for', recheck_receiving_host: 'The agent re-checked the MX of', resend_forward: 'The agent resent the forward confirmation for' }
 function eventText(e: SupportEvent, c: SupportConversation): string {
   const who = e.by ? e.by.name ?? 'Staff' : null, d = e.details as Record<string, string | boolean | null | undefined>
   switch (e.kind) {
     case 'opened': return c.channel === 'agent_feedback' || c.verification === 'agent' ? 'Filed by an agent' : `Opened by ${c.channel === 'email' ? 'email' : 'chat'}`
-    // reason chat_unavailable: the dashboard filed a message the support chat couldn't take (api/src/support-conversations.ts fileChatTicket).
+    // reason chat_unavailable: the dashboard filed a message the support chat couldn't take (api/src/support/conversations.ts fileChatTicket).
     case 'ticket': return d.by === 'nightmail' ? `${d.reason === 'chat_unavailable' ? 'Filed: the chat couldn’t answer' : 'Ticket opened: this needs a person'}${d.severity ? ` · ${d.severity}` : ''}` : `The agent filed a ticket${d.type ? ` · ${label(String(d.type))}` : ''}${d.severity ? ` · ${d.severity}` : ''}`
     case 'priority': return `Priority ${d.from ?? '—'} → ${d.to ?? '—'}`
     case 'paused': return d.by === 'ticket' ? 'Handed to you: the agent stopped for the ticket' : d.reply ? `${who ?? 'Staff'} replied and took over from the agent` : `${who ?? 'Staff'} paused the agent`
@@ -431,7 +431,7 @@ type ComposeMode = 'reply' | 'note'
 const Composer = forwardRef<ComposerHandle, { detail: SupportDetail; actions: Actions }>(function Composer({ detail, actions }, ref) {
   const c = detail.conversation, identity = useSession()?.identity, user = identity?.id ?? ''
   const draft = useSyncExternalStore(subscribeInboxDrafts, () => inboxDraft(user, c.id)), text = draft?.text ?? ''
-  // Closed, or agent feedback (api/src/feedback.ts, filed by an agent's credential): nobody to reply to, so notes only.
+  // Closed, or agent feedback (api/src/agent/feedback.ts, filed by an agent's credential): nobody to reply to, so notes only.
   // A reply being written when the conversation closed is stranded: it stays a reply that can't be sent (Send and Enter
   // do nothing) until staff choose to keep it as a note. The mode never changes by itself, in either direction.
   const feedback = c.channel === 'agent_feedback', closed = c.status === 'closed' || feedback
@@ -522,7 +522,7 @@ function AiSummary({ brief, subject }: { brief: SupportBrief; subject: string })
 }
 
 
-// A ticket Nightmail opened because the conversation needed a person (api/src/support-staff-mail.ts) is type staff.
+// A ticket Nightmail opened because the conversation needed a person (api/src/support/staff-mail.ts) is type staff.
 const ticketText = (c: SupportConversation) => !c.ticket ? null : `${[c.ticket.severity, c.ticket.type && (c.ticket.type === 'staff' ? 'needs a person' : label(c.ticket.type))].filter(Boolean).join(' ') || 'Ticket'}${c.ticket.resolvedAt ? ' · resolved' : ''}`
 /** One line for how the person was verified (keeps read-only and unverified states unmistakable without repeating Proof, Access and DMARC). */
 function verifiedRow(c: SupportDetail['conversation'], hasUser: boolean): ReactNode {

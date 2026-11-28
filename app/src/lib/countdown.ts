@@ -1,5 +1,5 @@
 import { useEffect, useReducer } from 'react'
-import { AUTH_STATE_SECONDS } from '../../../api/src/auth-state'
+import { AUTH_STATE_SECONDS } from '../../../api/src/auth/state'
 
 // A wait ends on two clocks, and is over when either says so: performance.now()'s, which a change to the system clock
 // can't move, and the system clock's, which keeps running while the device sleeps (Chrome on macOS, Linux and Android

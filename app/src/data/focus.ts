@@ -1,12 +1,12 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { WORKSPACE_FOCUS, type WorkspaceFocus } from '../../../api/src/workspace-focus.js'
+import { WORKSPACE_FOCUS, type WorkspaceFocus } from '../../../api/src/auth/workspace-focus.js'
 import { analytics } from '../lib/analytics'
 import { useToast } from '../components/ui'
 import { request } from './live'
 import type { LandingFocus } from './landing-focus'
 import type { Identity, WorkspaceSettings } from './types'
 
-// What the workspace is here for (api/src/workspace-focus.ts): Settings sets it, or a landing link's focus as onboarding
+// What the workspace is here for (api/src/auth/workspace-focus.ts): Settings sets it, or a landing link's focus as onboarding
 // opens.
 export { WORKSPACE_FOCUS, type WorkspaceFocus }
 export const focusLabels: Record<WorkspaceFocus, string> = { marketing: 'Marketing emails', newsletter: 'Newsletter', developer: 'Developer emails', agents: 'Agent inboxes', personal: 'An inbox for myself' }

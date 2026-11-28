@@ -7,7 +7,7 @@
   "account_id": "15d29c8639fd3733b1b5486a2acfd968",
   "workers_dev": false,
   // */* on nightmailedge.com: the link domain (links.nightmailedge.com, and customers' own link hosts when those are on)
-  // reaches this Worker, which answers only links there (src/link-hosts.ts). Wrangler replaces the Worker's routes on each
+  // reaches this Worker, which answers only links there (src/domains/link-hosts.ts). Wrangler replaces the Worker's routes on each
   // deploy, so the route lives here, and the deploy token's zones include nightmailedge.com (anomalyco/secrets config.ts).
   "routes": [{ "pattern": "nightmail.dev", "custom_domain": true }, { "pattern": "bane.mx", "custom_domain": true }, { "pattern": "events.nightmail.dev", "custom_domain": true },
     { "pattern": "*/*", "zone_name": "nightmailedge.com" }],
@@ -28,10 +28,10 @@
     "BYO_EVENTS_ORIGIN": "https://events.nightmail.dev",
     "NIGHTMAIL_MAIL_STORE": "r2",
     "PUBLIC_URL": "https://nightmail.dev",
-    // The link domain (src/link-domains.ts): every customer's campaign and marketing links go here. A name of the
+    // The link domain (src/domains/link-domains.ts): every customer's campaign and marketing links go here. A name of the
     // nightmailedge.com zone, served by the */* route.
     // Not an off switch: without it (and without own link hosts), production refuses campaign and marketing mail rather
-    // than put customers' links on nightmail.dev (src/link-domains.ts ownOrigin).
+    // than put customers' links on nightmail.dev (src/domains/link-domains.ts ownOrigin).
     "NIGHTMAIL_LINK_HOST": "links.nightmailedge.com",
     // Own link hosts (a domain's links.<domain>, a custom hostname of that zone) only for the workspaces listed:
     // Cloudflare's custom hostname quota doesn't allow one per customer, so nobody else is shown the record or takes a
@@ -41,7 +41,7 @@
     "NIGHTMAIL_LINK_SAAS_ZONE_ID": "7b0d7306312182f66e12368f93efbb96",
     "NIGHTMAIL_LINK_SAAS_TARGET": "cname.nightmailedge.com",
     "NIGHTMAIL_LINK_HOST_WORKSPACES": "ws_90b0696c835f49fbaa9396fb726e9fe2",
-    // How fast the link domain warms up (src/link-domains.ts): recipients a day on its first day, at full volume, the day it
+    // How fast the link domain warms up (src/domains/link-domains.ts): recipients a day on its first day, at full volume, the day it
     // reaches full volume, and the most one workspace may use of a day, in percent.
     "NIGHTMAIL_LINK_WARMUP": "2000:100000:36:25",
     // Mail apps connect to imap.nightmail.dev and smtp.nightmail.dev (the gateway certificate names both). Shown only
@@ -56,42 +56,42 @@
     "SES_FEEDBACK_URL": "https://nightmail.dev/v1/events/ses",
     "ACCOUNT_ISSUER": "https://account.anoma.ly",
     // Sign-in at the account service with GitHub, Google, an emailed link or code, or an email and password (its chooser
-    // offers what it has for this client); nothing else is accepted. Only Google can be staff (api/src/account-policy.ts).
+    // offers what it has for this client); nothing else is accepted. Only Google can be staff (api/src/auth/account-policy.ts).
     "ACCOUNT_REQUIRED_ACR": "urn:anomaly:acr:github urn:anomaly:acr:google urn:anomaly:acr:email urn:anomaly:acr:password",
     // MCP asks for nightmail:* scopes, on both hosts; bane:* grants are still accepted until the cutover.
     "OAUTH_SCOPE_PREFIX": "nightmail",
     // Staff sign-up: the Google Workspace domain (hd) of the sign-in's provider identity, never an address. Only a
     // Google sign-in is staff; GitHub signs in members and existing users.
     "AUTH_STAFF_GOOGLE_DOMAINS": "anoma.ly,vogel.dev",
-    // Staff UI notes (src/ui-notes.ts) for these issuer subjects only, who must also be operators: Ryan alone.
+    // Staff UI notes (src/operator/ui-notes.ts) for these issuer subjects only, who must also be operators: Ryan alone.
     "UI_NOTES_SUBJECTS": "https://account.anoma.ly 0YLDsWUOonmIl3RQqb3yHQ",
     // Dashboard usage analytics (docs/analytics.md): batches go to the ANALYTICS bucket, never Postgres. "off" discards them.
     "DASHBOARD_ANALYTICS": "on",
-    // Staff members' agents in the support inbox (src/support-agents.ts): an operator's MCP sign-in lists the support
+    // Staff members' agents in the support inbox (src/support/agents.ts): an operator's MCP sign-in lists the support
     // tools, and each connection works only once its person approves it from a staff dashboard session (Operator →
     // Agents). "off" refuses every agent at once, approvals included.
     "SUPPORT_AGENT_ACCESS": "on",
-    // The domain setup reminder email (src/domain-setup.ts). On since 2026-11-24 (Ryan approved, Statusglass A89).
+    // The domain setup reminder email (src/domains/setup.ts). On since 2026-11-24 (Ryan approved, Statusglass A89).
     // The DNS check and the dashboard's banner run either way.
     "DOMAIN_SETUP_REMINDER": "on",
-    // The email to a new workspace with no domain an hour after sign-up (src/domain-setup.ts). On since 2026-11-24 (A89).
+    // The email to a new workspace with no domain an hour after sign-up (src/domains/setup.ts). On since 2026-11-24 (A89).
     "NO_DOMAIN_REMINDER": "on",
-    // Built-in <name>-xx.nightmail.email domain for every workspace (src/builtin-domain.ts). On since 2026-11-25 (Ryan approved, Statusglass A112).
+    // Built-in <name>-xx.nightmail.email domain for every workspace (src/domains/builtin-domain.ts). On since 2026-11-25 (Ryan approved, Statusglass A112).
     // Unset it to stop built-in sending and receiving at once (kill switch).
     "NIGHTMAIL_BUILTIN_DOMAIN": "nightmail.email",
     // Built-in domains send only to workspace members' own verified sign-in addresses for now: nightmail.email is a new
     // domain, and mail from a domain that young is what blocklists act on first.
     "NIGHTMAIL_BUILTIN_SEND_SCOPE": "members",
     // Meanwhile a reply may go once to someone outside the workspace who wrote to it and passed authentication
-    // (src/builtin-domain.ts): at most this many a workspace a day, and to one person a day from all workspaces together.
+    // (src/domains/builtin-domain.ts): at most this many a workspace a day, and to one person a day from all workspaces together.
     "NIGHTMAIL_BUILTIN_REPLIES": "5,2",
     // Such replies to our support (NIGHTMAIL_SUPPORT_ADDRESS_IDS) skip the per-person count above, so they have a total of
     // their own: at most this many a day from all workspaces together, well inside support's shared daily intake.
     "NIGHTMAIL_BUILTIN_SUPPORT_REPLIES": "300",
-    // Abuse monitoring (src/abuse.ts) records from this instant on, monitor-only.
+    // Abuse monitoring (src/operator/abuse/monitor.ts) records from this instant on, monitor-only.
     "NIGHTMAIL_ABUSE_MONITORING": "2026-11-21T15:30:00Z",
     // Urgent operator cards (a pause, Amazon's pause or account status, a high abuse alert, a held link domain) mention
-    // this Slack user, so Slack notifies their phone (src/operator-mention.ts). A user ID, not a secret; empty: no mention.
+    // this Slack user, so Slack notifies their phone (src/operator/mention.ts). A user ID, not a secret; empty: no mention.
     "OPERATOR_SLACK_MENTION": "U0A960VPPMX",
     "ACCOUNT_CLIENT_ID": "bane-production",
     "MULTI_TENANT": "true",
@@ -100,7 +100,7 @@
     "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE": "ws_90b0696c835f49fbaa9396fb726e9fe2",
     // Owner notices (standing, billing) by email, from the adopted platform domain through the platform workspace above.
     "NIGHTMAIL_NOTIFY_FROM": "system@nightmail.dev",
-    // Every waitlist join and sign-up is kept as a contact in this list of the platform workspace above (src/signups.ts).
+    // Every waitlist join and sign-up is kept as a contact in this list of the platform workspace above (src/auth/signups.ts).
     "NIGHTMAIL_SIGNUPS_LIST_ID": "lst_e665f46fedd040e5b0fcc009a9eb11c3",
     "NIGHTMAIL_REGIONAL_SENDING": "true",
     "NIGHTMAIL_TRUSTED_POOL": "true",
@@ -138,12 +138,12 @@
     // The support agent (support/): Nightmail wakes its /hooks/nightmail-wake on this origin, and "Contact support" returns this URL.
     // The handoff's Ed25519 key is the NIGHTMAIL_SUPPORT_SIGNING_KEY secret (also read as BANE_SUPPORT_SIGNING_KEY).
     "NIGHTMAIL_SUPPORT_URL": "https://support.nightmail.dev/chat",
-    // Email support conversations (src/support-conversations.ts): mail to support@nightmail.dev. On since 2026-11-25 (Ryan approved).
+    // Email support conversations (src/support/conversations.ts): mail to support@nightmail.dev. On since 2026-11-25 (Ryan approved).
     "NIGHTMAIL_SUPPORT_ADDRESS_IDS": "mbx_8969af953f9148ef9deb3cfee54bfe37",
     // PlanetScale PS-160 disk capacity in GiB so health.ts opens database-disk at 75% (warn) / 90% (critical) independently of external webhooks.
     "DATABASE_DISK_GB": "150"
   },
-  // CAMPAIGN_ROOMS: one per campaign, who has it open in the dashboard (src/campaign-room.ts).
+  // CAMPAIGN_ROOMS: one per campaign, who has it open in the dashboard (src/campaigns/room.ts).
   "durable_objects": { "bindings": [{ "name": "DISPATCHER", "class_name": "DispatcherShard" }, { "name": "CAMPAIGN_ROOMS", "class_name": "CampaignRoom" }] },
   // Run HTTP requests next to the bane-prod database (PlanetScale aws-us-east-2), as production does.
   "placement": { "region": "aws:us-east-2" },
@@ -161,7 +161,7 @@
       { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "nightmail-prod-feedback-dlq" },
       { "binding": "FEEDBACK_QUEUE", "queue": "nightmail-prod-feedback-v2" },
       { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "nightmail-prod-feedback-priority" },
-      // The second classifier in the content screen's shadow (src/screen-shadow.ts). Nothing is sent to it without JEVF_API_KEY.
+      // The second classifier in the content screen's shadow (src/screening/shadow.ts). Nothing is sent to it without JEVF_API_KEY.
       { "binding": "JEVF_QUEUE", "queue": "nightmail-prod-jevf" }
     ],
     "consumers": [
@@ -187,9 +187,9 @@
   "ratelimits": [
     { "name": "ADMISSION", "namespace_id": "8793301", "simple": { "limit": 6000, "period": 60 } },
     { "name": "SNS_CERT_MISSES", "namespace_id": "8793302", "simple": { "limit": 60, "period": 60 } },
-    // Analytics batches per client address a minute (src/analytics.ts ANALYTICS_BATCHES_PER_MINUTE).
+    // Analytics batches per client address a minute (src/analytics/routes.ts ANALYTICS_BATCHES_PER_MINUTE).
     { "name": "ANALYTICS_INGEST", "namespace_id": "8793303", "simple": { "limit": 60, "period": 60 } },
-    // Database disk cards a minute per storage threshold (src/disk-alert.ts).
+    // Database disk cards a minute per storage threshold (src/operator/disk-alert.ts).
     { "name": "DISK_ALERT", "namespace_id": "8793304", "simple": { "limit": 1, "period": 60 } }
   ],
   "observability": {

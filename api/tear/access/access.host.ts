@@ -74,10 +74,10 @@ const { drizzle } = await import("drizzle-orm/node-postgres");
 const { createApp, createOpenApiApp } = await import("../../src/app.ts");
 const { loadConfig } = await import("../../src/config.ts");
 const { s3Storage } = await import("../../src/adapters/storage.ts");
-const { resourceInventory } = await import("../../src/mcp-resources.ts");
-const { buildMcpCatalog } = await import("../../src/mcp-catalog.ts");
-const { dispatchAsActor } = await import("../../src/auth.ts");
-const { getMcpGrantActor } = await import("../../src/mcp-auth.ts");
+const { resourceInventory } = await import("../../src/mcp/resources.ts");
+const { buildMcpCatalog } = await import("../../src/mcp/catalog.ts");
+const { dispatchAsActor } = await import("../../src/auth/keys.ts");
+const { getMcpGrantActor } = await import("../../src/mcp/auth.ts");
 
 // ---------- gated pool ----------
 type Label = "auth" | "claim" | "handler" | "record" | "release";

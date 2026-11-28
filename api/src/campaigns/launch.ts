@@ -1,21 +1,21 @@
-import { queueListRisk } from '../list-risk-lines.js';
-import { talliesEnabled } from '../sending-tallies.js';
-import { emailDelivered } from '../email-outcomes.js';
-import { recordAudit } from '../audit.js';
+import { queueListRisk } from '../audience/hygiene/risk-lines.js';
+import { talliesEnabled } from '../sending/tallies.js';
+import { emailDelivered } from '../sending/outcomes.js';
+import { recordAudit } from '../auth/audit.js';
 import type { z } from '@hono/zod-openapi';
 import { sql, and, eq, inArray } from 'drizzle-orm';
 import { id, digest } from '../core/http.js';
 import type { Actor, Runtime, DbExecutor, JobHandler, Ctx } from '../core/types.js';
 import { ApiError, denied, wrapModuleLoad } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
-import { retryDatabaseFailures, wakeWebhooks, JobDeferred } from '../jobs.js';
-import { campaignReserved, terminalColumns, terminalEvents, cancelCampaign, retireCampaignRun, launchCampaign, queueCampaignRun } from '../states.js';
-import { type SendScope, lockSendScope } from '../send-scope.js';
+import { retryDatabaseFailures, wakeWebhooks, JobDeferred } from '../core/jobs.js';
+import { campaignReserved, terminalColumns, terminalEvents, cancelCampaign, retireCampaignRun, launchCampaign, queueCampaignRun } from '../core/states.js';
+import { type SendScope, lockSendScope } from '../sending/scope.js';
 import { type campaigns, emails, campaignReviews, attachmentLinks } from '../db/sending.js';
-import { postalAddressRequired } from '../outbound-content.js';
-import { linkChoice } from '../link-domains.js';
-import { canonical } from '../idempotency.js';
-import { admission, actorJson, admitted, type Refused, type Admitted, refusal } from '../admission.js';
+import { postalAddressRequired } from '../sending/outbound-content.js';
+import { linkChoice } from '../domains/link-domains.js';
+import { canonical } from '../core/idempotency.js';
+import { admission, actorJson, admitted, type Refused, type Admitted, refusal } from '../sending/admission.js';
 import { scope, type Pacing, type ConsentConfirmation, findCampaign, readyCampaign, loadScreen, campaignSendRegion, sharedConnection, probeSize, captureTimedOut, now, CAMPAIGN_RENDERER_VERSION } from '../sending/schemas.js';
 import { queueCampaignStats } from './stats.js';
 import { editable, renderCampaignContent, sendReadiness } from './views.js';
@@ -136,7 +136,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   try { const check = await decide('none'); if (!check.allowed) throw refusal(runtime, check, local); }
   finally { await db.execute(sql`ROLLBACK TO SAVEPOINT launch_check`); await db.execute(sql`RELEASE SAVEPOINT launch_check`); }
   if (!postalAddress) throw postalAddressRequired();
-  // The host of the links Nightmail adds (src/link-domains.ts), frozen in the review like the postal address, so every
+  // The host of the links Nightmail adds (src/domains/link-domains.ts), frozen in the review like the postal address, so every
   // copy of this launch links the same one. Refused here, after the sender's own checks, when the workspace is paused (or,
   // with own link hosts only, the domain has none active). The link domain is never frozen: each copy asks when it is made,
   // so a pause stops the rest at once, and a domain whose own link host turns active moves to it. A required notice has no
@@ -148,7 +148,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const smallList = await audienceMod.isSmallAudienceList(db, a, draft.audience.listId);
   let judgedRecipients: number | undefined;
   let queued: number;
-  // Contacts the send skips as risky (src/list-hygiene.ts): exact for a captured audience, from list counts for a whole large list.
+  // Contacts the send skips as risky (src/audience/hygiene/lists.ts): exact for a captured audience, from list counts for a whole large list.
   let risky: { total: number; byReason: Record<string, number> } | null = null;
   let capturedAt: string | null = null;
   let capturedCount: number | null = null;
@@ -191,7 +191,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const reviewed={...row.draft,...route.binding ? {region:route.region,binding:route.binding} : {},postalAddress,...links ? {linkOrigin:links} : {}};
   const contentHash = await digest(canonical({ version: 2, draft: reviewed, rendered }));
   await db.insert(campaignReviews).values({ id: reviewId, rendererVersion: CAMPAIGN_RENDERER_VERSION, workspaceId: a.workspaceId, campaignId, revision: row.revision, draft: reviewed, contentHash, rendered, capturedAt, capturedCount, staticPrepared: false });
-  // The list-risk measure of a marketing campaign's list, recorded on this review by a job (src/list-risk.ts); it decides nothing.
+  // The list-risk measure of a marketing campaign's list, recorded on this review by a job (src/audience/hygiene/risk.ts); it decides nothing.
   if (!draft.requiredNotice && draft.audience?.listId) await db.execute(queueListRisk(a.workspaceId, campaignId, reviewId, draft.audience.listId,
     readiness ? { verdict: readiness.verdict, required: readiness.required?.reason ?? readiness.required?.by ?? null, reasons: (readiness.findings ?? readiness.reasons).map(reason => reason.code) } : null));
   await reserveCampaign(runtime, db, held, a, a.keyId, queued);

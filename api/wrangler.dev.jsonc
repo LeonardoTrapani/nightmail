@@ -30,27 +30,27 @@
     "SES_FEEDBACK_URL": "https://dev.nightmail.dev/v1/events/ses",
     "ACCOUNT_ISSUER": "https://account.dev.anoma.ly",
     // Sign-in at the account service with GitHub, Google, an emailed link or code, or an email and password (its chooser
-    // offers what it has for this client); nothing else is accepted. Only Google can be staff (api/src/account-policy.ts).
+    // offers what it has for this client); nothing else is accepted. Only Google can be staff (api/src/auth/account-policy.ts).
     "ACCOUNT_REQUIRED_ACR": "urn:anomaly:acr:github urn:anomaly:acr:google urn:anomaly:acr:email urn:anomaly:acr:password",
     // MCP asks for nightmail:* scopes, on both hosts; bane:* grants are still accepted until the cutover.
     "OAUTH_SCOPE_PREFIX": "nightmail",
     // Staff sign-up: the Google Workspace domain (hd) of the sign-in's provider identity, never an address. Only a
     // Google sign-in is staff; GitHub signs in members and existing users.
     "AUTH_STAFF_GOOGLE_DOMAINS": "anoma.ly,vogel.dev",
-    // Staff UI notes (src/ui-notes.ts): off on dev until Ryan's account.dev.anoma.ly subject is listed here.
+    // Staff UI notes (src/operator/ui-notes.ts): off on dev until Ryan's account.dev.anoma.ly subject is listed here.
     "UI_NOTES_SUBJECTS": "",
     // Dashboard usage analytics (docs/analytics.md): batches go to the ANALYTICS bucket, never Postgres. "off" discards them.
     "DASHBOARD_ANALYTICS": "on",
-    // Staff members' agents in the support inbox (src/support-agents.ts): an operator's MCP sign-in lists the support
+    // Staff members' agents in the support inbox (src/support/agents.ts): an operator's MCP sign-in lists the support
     // tools, and each connection works only once its person approves it from a staff dashboard session (Operator →
     // Agents). "off" refuses every agent at once, approvals included.
     "SUPPORT_AGENT_ACCESS": "on",
-    // The domain setup reminder email (src/domain-setup.ts). Off: turning it on sends real email to customers.
+    // The domain setup reminder email (src/domains/setup.ts). Off: turning it on sends real email to customers.
     // The DNS check and the dashboard's banner run either way.
     "DOMAIN_SETUP_REMINDER": "off",
-    // The email to a new workspace with no domain an hour after sign-up (src/domain-setup.ts). Off for the same reason.
+    // The email to a new workspace with no domain an hour after sign-up (src/domains/setup.ts). Off for the same reason.
     "NO_DOMAIN_REMINDER": "off",
-    // Abuse monitoring (src/abuse.ts) records from this instant on, never earlier (dev holds synthetic data only). Remove
+    // Abuse monitoring (src/operator/abuse/monitor.ts) records from this instant on, never earlier (dev holds synthetic data only). Remove
     // to turn it off; expiry still runs. To turn it on again, set a new instant: one in the past starts from the next run.
     "NIGHTMAIL_ABUSE_MONITORING": "2026-11-23T00:00:00Z",
     // The same as production, so a dev deploy checks both values first (an invalid one shows on Operator → Health). Both
@@ -102,7 +102,7 @@
     // The handoff's Ed25519 key is the NIGHTMAIL_SUPPORT_SIGNING_KEY secret (also read as BANE_SUPPORT_SIGNING_KEY).
     "NIGHTMAIL_SUPPORT_URL": "https://support.dev.nightmail.dev/chat"
   },
-  // CAMPAIGN_ROOMS: one per campaign, who has it open in the dashboard (src/campaign-room.ts).
+  // CAMPAIGN_ROOMS: one per campaign, who has it open in the dashboard (src/campaigns/room.ts).
   "durable_objects": { "bindings": [{ "name": "DISPATCHER", "class_name": "DispatcherShard" }, { "name": "CAMPAIGN_ROOMS", "class_name": "CampaignRoom" }] },
   // Run HTTP requests next to the nightmail/dev database (PlanetScale aws-us-east-2).
   "placement": { "region": "aws:us-east-2" },
@@ -121,7 +121,7 @@
       { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "nightmail-dev-feedback-dlq" },
       { "binding": "FEEDBACK_QUEUE", "queue": "nightmail-dev-feedback-v2" },
       { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "nightmail-dev-feedback-priority" },
-      // The second classifier in the content screen's shadow (src/screen-shadow.ts). Nothing is sent to it without JEVF_API_KEY.
+      // The second classifier in the content screen's shadow (src/screening/shadow.ts). Nothing is sent to it without JEVF_API_KEY.
       { "binding": "JEVF_QUEUE", "queue": "nightmail-dev-jevf" }
     ],
     "consumers": [
@@ -147,9 +147,9 @@
   "ratelimits": [
     { "name": "ADMISSION", "namespace_id": "8794001", "simple": { "limit": 6000, "period": 60 } },
     { "name": "SNS_CERT_MISSES", "namespace_id": "8794002", "simple": { "limit": 60, "period": 60 } },
-    // Analytics batches per client address a minute (src/analytics.ts ANALYTICS_BATCHES_PER_MINUTE).
+    // Analytics batches per client address a minute (src/analytics/routes.ts ANALYTICS_BATCHES_PER_MINUTE).
     { "name": "ANALYTICS_INGEST", "namespace_id": "8794003", "simple": { "limit": 60, "period": 60 } },
-    // Database disk cards a minute per storage threshold (src/disk-alert.ts).
+    // Database disk cards a minute per storage threshold (src/operator/disk-alert.ts).
     { "name": "DISK_ALERT", "namespace_id": "8794004", "simple": { "limit": 1, "period": 60 } }
   ],
   "observability": {

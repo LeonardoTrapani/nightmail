@@ -1,6 +1,6 @@
 /** Offline layout emulation, not a security sanitizer for use outside a sandboxed iframe. */
 import { html as spec, type DefaultTreeAdapterMap } from 'parse5';
-import { boundedHtmlFragment } from '../bounded-html.js';
+import { boundedHtmlFragment } from '../sending/bounded-html.js';
 import { collectCss, color, declarations, namePrefix, stylesheet, wrapperClass, type CssContext } from './css.js';
 import { clients, features, support, type Client } from './support.js';
 

@@ -7,10 +7,10 @@ import type { Runtime, Actor } from '../core/types.js';
 import { emails, type CampaignDraft, type ReviewedRecipient, type EmailSnapshot } from '../db/sending.js';
 import { rank } from './events.js';
 import { customerCredits, QUOTA_REFRESH_MS, sesDailyReserve } from './schemas.js';
-import { sendingConnections } from '../domain-claims.js';
-import { type ReadyConnection, forDelivery } from '../provider-credentials.js';
-import { shareFullAlert } from '../operator-alerts.js';
-import type { CampaignScreen } from '../screen.js';
+import { sendingConnections } from '../domains/claims.js';
+import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
+import { shareFullAlert } from '../operator/alerts.js';
+import type { CampaignScreen } from '../screening/classifier.js';
 import type { DispatcherOptions } from './dispatcher.js';
 import type { AttachmentRow } from './claim.js';
 
@@ -35,7 +35,7 @@ export function loadDispatchTransport(runtime: Runtime): Promise<DispatchTranspo
 
 export type Mail = typeof emails.$inferSelect;
 export type Review = { version:number; draft: CampaignDraft; rendered: { html?: string; text?: string }; assets:AttachmentRow[]; contentHash: string | null; recipient: ReviewedRecipient; screen?: CampaignScreen | null; reviewHash?: string };
-// `probation`: a Hosted sender still in its evaluation, growth pace or below good standing (src/hosted-sending.ts probationReason).
+// `probation`: a Hosted sender still in its evaluation, growth pace or below good standing (src/sending/hosted-sending.ts probationReason).
 // `customer`: an outside workspace on the shared account (Hosted, live, not exempt), whose marketing waits for the customer share.
 export type Owner = { runtime: Runtime; a: Actor; ses: SESv2Client; transport: DispatchTransport; sendClient?:(domainId:string)=>SESv2Client; poolTier?: string | null; legacyNames?: boolean | null; probation?:boolean; customer?: boolean; tenantName?: string; feedbackTopic?: string };
 export type LeaseQuota = { rate: number; max: number; sent: number; customer: number; checked: string; age_ms: number };
@@ -79,7 +79,7 @@ export const STORAGE_MS = 15000, STORAGE_MAX_MS = 300000;
 // SES per-second throttling: from 2 s doubling to 5 min, jittered. It never rejects accepted mail: the account is busy, not refusing it.
 export const THROTTLE_MS = 2000, THROTTLE_MAX_MS = 300000;
 /** ±25% of ms, never past capMs, so work that failed together does not come back together. At the cap the waits spread
- *  over its last quarter instead of piling on it (as retryDelay does, src/ritual-retry.ts). */
+ *  over its last quarter instead of piling on it (as retryDelay does, src/rituals/retry.ts). */
 export const jittered = (ms: number, capMs: number) => {
   const lo = Math.min(0.75 * ms, 0.75 * capMs), hi = Math.min(1.25 * ms, capMs);
   return Math.round(lo + (hi - lo) * Math.random());
@@ -162,7 +162,7 @@ export async function ensureQuota(owner: Pick<Owner, 'runtime'|'ses'|'transport'
     if (full(q.max24HourSend, customerSent)) {
       const share = Math.floor(q.max24HourSend * percent / 100);
       log('error', { code: 'HOSTED_CUSTOMER_SHARE_FULL', accountId: account, region, used: customerSent, share, percent });
-      // The operators' Slack hears once, when the share fills (src/operator-alerts.ts); it never fails this refresh.
+      // The operators' Slack hears once, when the share fills (src/operator/alerts.ts); it never fails this refresh.
       if (!was || !full(Number(was.max ?? 0), Number(was.customer))) await shareFullAlert(runtime, customerSent, share);
     }
     return observeQuota(gate, { ...q, customerSent, checkedAt: Date.parse(saved.rows[0]!.checked) }, refreshMs);

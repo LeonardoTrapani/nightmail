@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
 import { log } from '../src/log.js';
-import { pauseHostedByOperator } from '../src/states.js';
+import { pauseHostedByOperator } from '../src/core/states.js';
 
 // Pauses a Hosted workspace after an operator's review, with the reason in hosted_operator_audit in the same statement.
 // The hourly check never pauses an exempt (first-party) workspace; this is how an operator does. Undo it with

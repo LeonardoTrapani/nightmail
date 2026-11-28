@@ -1,6 +1,6 @@
 // Shared support platform RPC & operator support inbox contract (zero external dependencies).
 // Imported directly by api/, support/ (which builds without api/node_modules), and app/.
-// api/src/support-inbox.ts and api/src/support-platform.ts assert compile-time lockstep with the Zod schemas and RPC implementation.
+// api/src/support/inbox.ts and api/src/support/platform.ts assert compile-time lockstep with the Zod schemas and RPC implementation.
 
 /** The ticket types the support platform files. */
 export const TICKET_TYPES = ['billing', 'bug', 'deliverability', 'account', 'abuse_report', 'privacy', 'legal', 'feature_request', 'other'] as const;
@@ -17,7 +17,7 @@ export type TriageReason = (typeof TRIAGE_REASONS)[number];
 
 export type SupportAuthor = 'customer' | 'agent' | 'staff' | 'system';
 export type SupportDelivery = 'queued' | 'sent' | 'failed' | 'held';
-/** agent_feedback: a report an agent filed with sendFeedback (api/src/feedback.ts); nobody to reply to. */
+/** agent_feedback: a report an agent filed with sendFeedback (api/src/agent/feedback.ts); nobody to reply to. */
 export type SupportChannel = 'chat' | 'email' | 'agent_feedback';
 export type SupportMode = 'member' | 'non_member' | 'pending_signin' | 'unverified';
 export type SupportVerification = 'handoff' | 'dmarc' | 'signin' | 'none' | 'agent';
@@ -54,11 +54,11 @@ export type ConversationEvidence = { kind: 'handoff'; token: string } | { kind: 
 export type RegisteredConversation = {
   id: string; channel: 'chat' | 'email'; mode: SupportMode; verification: SupportVerification;
   status: SupportStatus; workspaceId: string | null; contentShared: boolean; created: boolean;
-  /** Email only: the message passed the sender checks a general answer needs (api/src/support-conversations.ts emailEvidence). */
+  /** Email only: the message passed the sender checks a general answer needs (api/src/support/conversations.ts emailEvidence). */
   generalAnswer?: boolean;
 };
 
-/** A transcript entry the support platform mirrors into the inbox (api/src/support-inbox.ts). Staff replies come from the inbox. */
+/** A transcript entry the support platform mirrors into the inbox (api/src/support/inbox.ts). Staff replies come from the inbox. */
 export type MirroredMessage = {
   id: string; author: 'customer' | 'agent' | 'system'; kind?: string | null; text: string;
   tools?: { label: string; ok: boolean }[]; attachments?: string[];
@@ -83,7 +83,7 @@ export type InboxState = {
 /** A staff reply waiting for delivery. */
 export type OutboxReply = { id: string; conversationId: string; channel: 'chat' | 'email'; text: string; staffName: string | null; createdAt: string };
 
-/** An email whose sender asked, from its sign-in link, to be answered by email instead (api/src/support-conversations.ts releaseGeneralAnswer). */
+/** An email whose sender asked, from its sign-in link, to be answered by email instead (api/src/support/conversations.ts releaseGeneralAnswer). */
 export type GeneralAnswerDue = { conversationId: string; messageId: string; requestedAt: string };
 
 /**
@@ -96,15 +96,15 @@ export type FiledConversation = {
   page: string | null; requestIds: string[]; messages: { id: string; text: string; at: string }[];
 };
 
-/** A staff email the support platform sends (api/src/support-staff-mail.ts): a new thread, or a reply in threadId under replyToMessageId. */
+/** A staff email the support platform sends (api/src/support/staff-mail.ts): a new thread, or a reply in threadId under replyToMessageId. */
 export type StaffEmail = { key: string; threadId: string | null; replyToMessageId: string | null; subject: string; text: string; html: string };
 
-/** Why a reply to a staff email became no note (api/src/support-staff-mail.ts). */
+/** Why a reply to a staff email became no note (api/src/support/staff-mail.ts). */
 export type StaffReplyIgnored = 'unverified' | 'not_staff' | 'no_conversation' | 'empty' | 'automated' | 'limited';
-/** What Nightmail made of a reply to a staff email (api/src/support-staff-mail.ts staffReply). */
+/** What Nightmail made of a reply to a staff email (api/src/support/staff-mail.ts staffReply). */
 export type StaffReply = { reply: false } | { reply: true; notes: number; ignored: StaffReplyIgnored | null };
 
-/** An agent feedback report the triage agent reads (api/src/feedback-triage.ts): text is untrusted, as its filer wrote it. */
+/** An agent feedback report the triage agent reads (api/src/agent/feedback-triage.ts): text is untrusted, as its filer wrote it. */
 export type FeedbackReport = { conversationId: string; ticketId: string; filedAt: string; operation: string | null; requestId: string | null; text: string };
 /** The triage agent's note on a report: its words, a suggested classification, and earlier reports from the same workspace. */
 export type TriageNoteInput = { summary: string; cause: string; classification: 'bug' | 'docs_gap' | 'neither' | 'question'; duplicates: string[] };
@@ -161,7 +161,7 @@ export type SupportEmailFull = {
 export type SupportMessage = {
   id: string; seq: number; author: SupportAuthor; kind: string | null; text: string;
   tools: { label: string; ok: boolean }[]; attachments: string[];
-  /** viaAgent: their own agent wrote it for them (api/src/support-agents.ts); the customer never sees this. */
+  /** viaAgent: their own agent wrote it for them (api/src/support/agents.ts); the customer never sees this. */
   staff: { userId: string; name: string | null; viaAgent: boolean } | null;
   /** A note that came by email (a staff member's reply to a staff email): the verified address it came from. */
   emailFrom: string | null; delivery: SupportDelivery | null; heldReason: HeldReason | null;
@@ -174,7 +174,7 @@ export type SupportEvent = {
   id: string; kind: SupportEventKind; by: { userId: string; name: string | null } | null; details: Record<string, unknown>; at: string;
 };
 
-/** A one-click decision a staff email linked to (api/src/support-approvals.ts): only a signed-in operator's confirm runs it. */
+/** A one-click decision a staff email linked to (api/src/support/approvals.ts): only a signed-in operator's confirm runs it. */
 export type SupportApproval = {
   id: string; conversationId: string; kind: string; label: string; effect: string; risky: boolean;
   /** An agent's risky proposal: its exact target in Nightmail's words, with its numbers. */
@@ -221,7 +221,7 @@ export type SupportDetail = {
     threadId: string | null; page: string | null; contentWorkspaceId: string | null;
     evidence: {
       handoff: string | null; message: string | null; dmarc: string | null; dkimAligned: boolean | null; claimedAt: string | null;
-      /** Agent feedback: the key, sign-in or token that filed it (api/src/feedback.ts), and its ID. */
+      /** Agent feedback: the key, sign-in or token that filed it (api/src/agent/feedback.ts), and its ID. */
       filedBy: string | null; credentialId: string | null;
     };
   };

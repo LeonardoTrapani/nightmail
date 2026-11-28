@@ -1,4 +1,4 @@
-import { matchesAdoption } from '../adopted-identity.js';
+import { matchesAdoption } from './adopted-identity.js';
 import { z } from '@hono/zod-openapi';
 import { type SQL, sql, or, eq, like, and, inArray, lt, desc, isNull } from 'drizzle-orm';
 import type { GetEmailIdentityCommandOutput } from '@aws-sdk/client-sesv2';
@@ -7,26 +7,26 @@ import { lazyModule, denied, ModuleLoadError, ApiError, notFound, wrapModuleLoad
 import { assertSharedAccount, getSes, preloadSesTransport, assertSesConfigured, region } from '../core/ses.js';
 import { log } from '../log.js';
 import type { Actor, DbExecutor, Runtime, Config, JobHandler, Ctx } from '../core/types.js';
-import { JobDeferred } from '../jobs.js';
-import { type ClaimState, type TenantState, type ProofLabel, type IdentityFacts, type ReceivingSetup, domainHosts, receivingSetup, poolReceives, connectionReady, PROOF_LABELS, proofRecordName, hostRemoved, type ClaimEvidence, hostGraceStart, type HostEvidence, checkedHostStatus, transitionClaim, applyClaim, type HostWrite, hostRoutes, LOST_GRACE_MS } from '../states.js';
+import { JobDeferred } from '../core/jobs.js';
+import { type ClaimState, type TenantState, type ProofLabel, type IdentityFacts, type ReceivingSetup, domainHosts, receivingSetup, poolReceives, connectionReady, PROOF_LABELS, proofRecordName, hostRemoved, type ClaimEvidence, hostGraceStart, type HostEvidence, checkedHostStatus, transitionClaim, applyClaim, type HostWrite, hostRoutes, LOST_GRACE_MS } from '../core/states.js';
 import { sesRegions } from '../db/ses-regions.js';
-import { getRegionSettings } from '../ses-region-state.js';
-import { platformDomainOwner, platformHosts, releasedClaimCleanup, domainQuota } from '../domain-claims.js';
-import { loadRegistries } from '../domain-registry.js';
-import { type DmarcObservation, dmarcView, tryObserveDmarc, localDmarc } from '../dmarc.js';
-import { type ReadyConnection, workspaceConnection, forDelivery } from '../provider-credentials.js';
-import { byoEnabled } from '../byo-pilot.js';
-import { claimTenantName, mxOwnerTag, POOL_INSTALLATION } from '../ses-setup.js';
-import type { SetupCheck } from '../record-check.js';
+import { getRegionSettings } from '../ses/region-state.js';
+import { platformDomainOwner, platformHosts, releasedClaimCleanup, domainQuota } from './claims.js';
+import { loadRegistries } from './registry.js';
+import { type DmarcObservation, dmarcView, tryObserveDmarc, localDmarc } from './dmarc.js';
+import { type ReadyConnection, workspaceConnection, forDelivery } from '../ses/byo/credentials.js';
+import { byoEnabled } from '../ses/byo/pilot.js';
+import { claimTenantName, mxOwnerTag, POOL_INSTALLATION } from '../ses/setup.js';
+import type { SetupCheck } from './record-check.js';
 import { type MxReport, mailboxDomains } from '../db/mailbox.js';
-import { expectedMx } from '../mailbox-dns.js';
-import { dohQuery } from '../public-dns.js';
-import { type ReceivingHostRow, establishedHost, baneRecordUse, defaultReceivingHost, baneRecordIssue, type DomainObservation, hostOwners, takenIssue, type ReceivingIssue, refusedCodes, observeReceiving } from '../receiving-host.js';
+import { expectedMx } from '../mailbox/dns.js';
+import { dohQuery } from './public-dns.js';
+import { type ReceivingHostRow, establishedHost, baneRecordUse, defaultReceivingHost, baneRecordIssue, type DomainObservation, hostOwners, takenIssue, type ReceivingIssue, refusedCodes, observeReceiving } from './receiving/host.js';
 import { domains, domainClaims } from '../db/operations.js';
 import { productName } from '../brand.js';
-import { BUILTIN_UNSUPPORTED, BUILTIN_CAPS, builtinLimitsText } from '../builtin-limits.js';
-import { tagKey, hasTags } from '../resource-tags.js';
-import { withLinkRecords, ownLinkHosts } from '../link-domains.js';
+import { BUILTIN_UNSUPPORTED, BUILTIN_CAPS, builtinLimitsText } from './builtin-limits.js';
+import { tagKey, hasTags } from '../core/resource-tags.js';
+import { withLinkRecords, ownLinkHosts } from './link-domains.js';
 import { scoped } from '../webhooks/crypto.js';
 
 type Sesv2Mod = typeof import('@aws-sdk/client-sesv2');
@@ -319,9 +319,9 @@ async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,ses:Ide
   // The grace after its DNS records went missing has run out: mail from the domain is refused from here on, and its
   // owners are told once (an identity that SES revoked or lost is another story, and has no email).
   if (row.sending_state==='lost' && next.claim.sending_state==='pending' && !evidence.definitive && !evidence.unavailable && !evidence.sendingRevoked)
-    await (await wrapModuleLoad(() => import('../account-notices.js'))).domainUnverified(db,wid,{id:row.id,name:row.name,lostSince:row.lost_since ? String(row.lost_since) : null});
+    await (await wrapModuleLoad(() => import('../auth/notices.js'))).domainUnverified(db,wid,{id:row.id,name:row.name,lostSince:row.lost_since ? String(row.lost_since) : null});
   if (row.connection.legacy===false) return next.claim;
-  if (byo && (next.claim.receiving_host!==row.receiving_host || next.hosts.some((s,i)=>s.status==='provisioning' || hostRoutes(s.status)!==hostRoutes(input[i]!.status)))) await (await wrapModuleLoad(() => import('../mailbox-setup.js'))).queueReconcile(db,wid,row.region);
+  if (byo && (next.claim.receiving_host!==row.receiving_host || next.hosts.some((s,i)=>s.status==='provisioning' || hostRoutes(s.status)!==hostRoutes(input[i]!.status)))) await (await wrapModuleLoad(() => import('../mailbox/setup.js'))).queueReconcile(db,wid,row.region);
   return next.claim;
 }
 const receivingHostConflict=(error:unknown)=>{
@@ -468,7 +468,7 @@ export async function expireDomainClaims(runtime:Runtime,deadline:number) {
           if (row.connection?.kind==='shared') await deleteClaimIdentity(runtime,row.workspace_id,{...row,region:row.connection.region,connection:row.connection});
           await releaseClaim(db,row.workspace_id,row);
           // A proven name the workspace held is gone: its owners and admins are told (an abandoned setup is not).
-          if (!row.expired) await (await wrapModuleLoad(() => import('../account-notices.js'))).domainReleased(db,row.workspace_id,{name:row.name,token:row.token});
+          if (!row.expired) await (await wrapModuleLoad(() => import('../auth/notices.js'))).domainReleased(db,row.workspace_id,{name:row.name,token:row.token});
           return true;
         });
         if (!found) break;
@@ -542,7 +542,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       preloadSesTransport(runtime.config.multiTenant),
       loadOperationsSesv2(),
       loadRegistries(),
-      ...(row.connection.kind==='byo' ? [wrapModuleLoad(() => import('../mailbox-setup.js'))] : []),
+      ...(row.connection.kind==='byo' ? [wrapModuleLoad(() => import('../mailbox/setup.js'))] : []),
     ]);
     // Reserve the next GetEmailIdentity across workers, not per workspace or per invocation.
     const lane='domain.verify:'+(row.connection.kind==='shared'?'platform':row.connection.aws_account_id);
@@ -723,7 +723,7 @@ type DomainQuery = { limit: number; region?: string; refresh: 'true' | 'false'; 
 /** One page of domains as listDomains returns it. Hosted: one statement. Self-hosted: two with refresh=false, otherwise one plus an SES read per domain. */
 export async function domainPage(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typeof DomainPage>> {
   const page = await domainRows(c, a, q);
-  // Each domain's link record (src/link-domains.ts), so Overview's domains are listDomains' own.
+  // Each domain's link record (src/domains/link-domains.ts), so Overview's domains are listDomains' own.
   await withLinkRecords(c.env, a.workspaceId, page.data);
   return page;
 }
@@ -756,7 +756,7 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
   return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };
 }
 
-/** Every domain a domain route returns, with its link record after its sending records (src/link-domains.ts): one read
+/** Every domain a domain route returns, with its link record after its sending records (src/domains/link-domains.ts): one read
  *  per response, while link hosts are on for the workspace. It is not part of whether a domain is ready, so no route's own logic needs it. */
 export const domainLinkRecords = async (c: Ctx, next: () => Promise<void>) => {
   await next();

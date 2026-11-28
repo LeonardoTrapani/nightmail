@@ -3,8 +3,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
-import { mailboxResources } from '../src/mailbox-setup.js';
-import { POOL_INSTALLATION, poolTenantName } from '../src/ses-setup.js';
+import { mailboxResources } from '../src/mailbox/setup.js';
+import { POOL_INSTALLATION, poolTenantName } from '../src/ses/setup.js';
 
 const sha = (text:string) => createHash('sha256').update(text).digest('hex');
 const str = {type:'string'} as const, flag = {type:'boolean'} as const;

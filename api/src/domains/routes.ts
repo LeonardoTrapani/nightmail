@@ -1,7 +1,7 @@
-import { DASHBOARD_CACHE_NOTE, dashboardRead } from '../dashboard-cache.js';
-import { talliesEnabled } from '../sending-tallies.js';
-import { emailAccepted, emailDelivered, emailBounced, emailComplained, emailHas } from '../email-outcomes.js';
-import { auditInsert, auditContext, recordAudit } from '../audit.js';
+import { DASHBOARD_CACHE_NOTE, dashboardRead } from '../auth/dashboard-cache.js';
+import { talliesEnabled } from '../sending/tallies.js';
+import { emailAccepted, emailDelivered, emailBounced, emailComplained, emailHas } from '../sending/outcomes.js';
+import { auditInsert, auditContext, recordAudit } from '../auth/audit.js';
 import { z, createRoute } from '@hono/zod-openapi';
 import { sql, and, eq, isNull, gte, lt } from 'drizzle-orm';
 import type { GetEmailIdentityCommandOutput } from '@aws-sdk/client-sesv2';
@@ -10,21 +10,21 @@ import { ApiError, notFound, denied, errors, wrapModuleLoad, ModuleLoadError } f
 import { getSes, preloadSesTransport, assertSesConfigured, region } from '../core/ses.js';
 import { security, response, json, PageQuery, id, IdParams, readLimitNote, budgetedRead, readLimit } from '../core/http.js';
 import type { Runtime, Ctx, App } from '../core/types.js';
-import { identityOnly, type IdentityFacts } from '../states.js';
-import { WORKSPACE_FOCUS, type WorkspaceFocus } from '../workspace-focus.js';
-import { SETUP_LIMITS, SETUP_SENDER } from '../setup-email.js';
+import { identityOnly, type IdentityFacts } from '../core/states.js';
+import { WORKSPACE_FOCUS, type WorkspaceFocus } from '../auth/workspace-focus.js';
+import { SETUP_LIMITS, SETUP_SENDER } from '../ses/setup-email.js';
 import { emails } from '../db/sending.js';
-import { withRegionSettings } from '../ses-region-state.js';
-import { claimName, reserveClaim, domainName, reservedPlatformName } from '../domain-claims.js';
-import { loadRegistries } from '../domain-registry.js';
-import { groupIds, discover, pendingGroups, signedApply, verifyReturn } from '../domain-connect.js';
-import { localDmarc } from '../dmarc.js';
+import { withRegionSettings } from '../ses/region-state.js';
+import { claimName, reserveClaim, domainName, reservedPlatformName } from './claims.js';
+import { loadRegistries } from './registry.js';
+import { groupIds, discover, pendingGroups, signedApply, verifyReturn } from './connect.js';
+import { localDmarc } from './dmarc.js';
 import { mailboxDomains } from '../db/mailbox.js';
-import { establishedHost, inspectReceivingHost } from '../receiving-host.js';
+import { establishedHost, inspectReceivingHost } from './receiving/host.js';
 import { domains } from '../db/operations.js';
 import { productName, requestHeaderNames } from '../brand.js';
-import { PostalAddress, postalAddressText } from '../outbound-content.js';
-import { withLinkRecords, checkLinkHost, forgetLinkHost } from '../link-domains.js';
+import { PostalAddress, postalAddressText } from '../sending/outbound-content.js';
+import { withLinkRecords, checkLinkHost, forgetLinkHost } from './link-domains.js';
 import { type DomainRef, sesCall, readiness, domainLinkRecords, account, DomainPage, domainPage, domainReader, domainSchema, allowedDomain, type Readiness, noDnsIssue, loadOperationsSesv2, derivedReadiness, recoverIdentity, identityQuotaAlert, releaseClaim, sesFacts, recheckJob, hostedDomain, ownsIdentity, unavailableDomain, dnsUnavailable, hostedDomainSelect, verifyHostedDomain, deleteClaimIdentity, identityJournalEntry } from './hosted.js';
 import { workspaceActor, scoped } from '../webhooks/crypto.js';
 
@@ -98,7 +98,7 @@ export function registerDomainsAndSettings(app: App) {
     // Hosted, one NS lookup beside the claim (two seconds, cached): a name nobody serves DNS for is added all the same,
     // and the answer says so. A resolver error or timeout says nothing. Hosted, it is stored as the domain's first setup check, so
     // reads, Check now and the background check carry it until DNS answers.
-    const noDns = c.env.config.domainNsCheck ? wrapModuleLoad(() => import('../record-check.js')).then(m => m.noDnsAt(input.name), () => false) : Promise.resolve(false);
+    const noDns = c.env.config.domainNsCheck ? wrapModuleLoad(() => import('./record-check.js')).then(m => m.noDnsAt(input.name), () => false) : Promise.resolve(false);
     const created = async (report: Readiness, claimToken?: string) => {
       if (!await noDns) return c.json(report, 201);
       if (claimToken) await c.env.db.execute(sql`UPDATE domain_claims SET setup_check=${JSON.stringify({ checkedAt: new Date().toISOString(), host: null, noDns: true, records: [] })}::jsonb
@@ -106,7 +106,7 @@ export function registerDomainsAndSettings(app: App) {
       return c.json({ ...report, dnsIssue: noDnsIssue(report.name) }, 201);
     };
     if (c.env.config.multiTenant) {
-      const pending=await (await wrapModuleLoad(() => import('../byo-regional.js'))).newRegionalDomain(c.env,a.workspaceId,input.name,a.credential==='dashboard' && (a.role==='owner' || a.role==='admin'),input.region,c.req.header('Idempotency-Key'));
+      const pending=await (await wrapModuleLoad(() => import('../ses/byo/regional.js'))).newRegionalDomain(c.env,a.workspaceId,input.name,a.credential==='dashboard' && (a.role==='owner' || a.role==='admin'),input.region,c.req.header('Idempotency-Key'));
       if (pending) {a.wakeJobs=1;return c.json(pending,202);}
       await Promise.all([preloadSesTransport(true), loadOperationsSesv2(), loadRegistries()]);
       // A new claim and its audit row are one statement; a retried or reconnected claim writes none.
@@ -219,7 +219,7 @@ export function registerDomainsAndSettings(app: App) {
     // Once the domain receives somewhere (or the owner removed its own host), a chosen host goes beside the others.
     const established=establishedHost(row), own=row.hosts.find(h=>h.own);
     if (established || own?.status==='disabled' || (host!==null && row.hosts.some(h=>h.host===host && h.status!=='disabled'))) {
-      if (host!==null && host!==established) await (await wrapModuleLoad(() => import('../receiving-hosts.js'))).addChosenHost(c,a.workspaceId,row,host,confirm).catch((e:unknown)=>{
+      if (host!==null && host!==established) await (await wrapModuleLoad(() => import('./receiving/hosts.js'))).addChosenHost(c,a.workspaceId,row,host,confirm).catch((e:unknown)=>{
         if (e instanceof ApiError && e.field==='name') throw new ApiError(e.status,e.code,e.message,'host',e.retryable);
         throw e;
       });
@@ -295,7 +295,7 @@ export function registerDomainsAndSettings(app: App) {
     if(!claim || claim.domainId!==id || (state!==undefined && state!==token)) return back();
     // A session that ended while the user was at the provider also goes back; the dashboard asks them to sign in.
     // The return is a navigation without the tab's X-Nightmail-Account: act as the initiating account's own session.
-    const { verifiedDashboardUser } = await wrapModuleLoad(() => import('../dashboard-auth.js'));
+    const { verifiedDashboardUser } = await wrapModuleLoad(() => import('../auth/dashboard-session.js'));
     const headers=new Headers(c.req.raw.headers); headers.set(requestHeaderNames('account')[0]!,claim.userId);
     const user=await verifiedDashboardUser(c.env,headers).catch((e:unknown)=>{ if(e instanceof ApiError && (e.status===401 || e.status===403)) return null; throw e; });
     if(!user || claim.userId!==user.userId) return back();
@@ -313,10 +313,10 @@ export function registerDomainsAndSettings(app: App) {
     // Check now: what public DNS shows now for each pending record, and where the zone is hosted. A Hosted domain the
     // background check already follows (a stored check, domain-setup.ts) keeps this answer, so its banner moves with it.
     const checked = async (report: Readiness) => {
-      // The domain's link record is checked with it (src/link-domains.ts); domainLinkRecords adds it to the answer.
+      // The domain's link record is checked with it (src/domains/link-domains.ts); domainLinkRecords adds it to the answer.
       await checkLinkHost(c.env, a.workspaceId, report.name);
       const stored = c.env.config.multiTenant && report.sending === 'pending' && report.dnsHost !== undefined;
-      const check = await (await wrapModuleLoad(() => import('../record-check.js'))).checkSetup(report);
+      const check = await (await wrapModuleLoad(() => import('./record-check.js'))).checkSetup(report);
       if (check.records.length) { report.dnsHost = check.host; report.dnsIssue = check.noDns ? noDnsIssue(report.name) : null; }
       if (stored) await c.env.db.execute(sql`UPDATE domain_claims SET setup_check=${JSON.stringify(check)}::jsonb WHERE workspace_id=${a.workspaceId} AND name=${report.name} AND sending_state='pending' AND setup_check IS NOT NULL`);
       return report;
@@ -354,7 +354,7 @@ export function registerDomainsAndSettings(app: App) {
           WHERE connection_id=${row.connection.id} AND region=${row.region} AND NOT legacy`);
       }
       await releaseClaim(db,a.workspaceId,row);
-      if (row.connection.kind==='byo' && row.receiving_host) await (await wrapModuleLoad(() => import('../mailbox-setup.js'))).queueReconcile(db,a.workspaceId,row.region);
+      if (row.connection.kind==='byo' && row.receiving_host) await (await wrapModuleLoad(() => import('../mailbox/setup.js'))).queueReconcile(db,a.workspaceId,row.region);
       await recordAudit(db,c,{action:'domain.delete',workspaceId:a.workspaceId,target:{type:'domain',id:row.id},before:{name:row.name,region:row.region,receivingHost:row.receiving_host}});
       return row.name;
     });

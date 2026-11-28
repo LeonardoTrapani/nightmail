@@ -1,9 +1,9 @@
 # Operations: what each alert means and where to look
 
-Nightmail measures itself once a minute (`api/src/health.ts`) and says when something falls behind: on the
+Nightmail measures itself once a minute (`api/src/operator/health/routes.ts`) and says when something falls behind: on the
 Operator area's **Health** tab (`/operator?view=health`; on a self-hosted installation, the sidebar's Health
 page), as Slack cards on `OPERATOR_SLACK_WEBHOOK_URL`, and as JSON for a program. Every threshold is in
-`api/src/health-thresholds.ts`, each with why. This page was written from the incidents of 23 November 2026.
+`api/src/operator/health/thresholds.ts`, each with why. This page was written from the incidents of 23 November 2026.
 
 ## How an alert reaches you
 
@@ -357,7 +357,7 @@ An item could not be folded, grouped or scored because of its data. Health shows
 Inspect the SQLSTATE or validation class, attempt count and due time: `SELECT stage,failures,reason,first_failed_at,retry_after FROM abuse_work_versions WHERE failures>0 ORDER BY retry_after;` This table may retain historical versions; Health counts only current outstanding ones. A failed item becomes due after 15 minutes, then 30, then every hour. Under contention the oldest due retries share 32 reusable permits per stage (16 each for grouping and scoring), each usable once per 15 minutes. New work needs no permit. No manual reset or new sign-in is needed.
 
 ### support-ai-cost
-The support AI's model calls cost more than `SUPPORT_AI.dailyLineUsd` (`api/src/health-thresholds.ts`) since midnight UTC.
+The support AI's model calls cost more than `SUPPORT_AI.dailyLineUsd` (`api/src/operator/health/thresholds.ts`) since midnight UTC.
 A warning: nothing stops answering (the support platform's daily turn caps, `support/src/limits.ts`, do that). The
 operators' Slack gets one card that UTC day; the alert clears when the day ends.
 

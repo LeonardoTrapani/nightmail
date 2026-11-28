@@ -1,6 +1,6 @@
 // Live view of rules, routes and endpoints: while one of their pages is open, it learns of a save made elsewhere
 // (an agent over MCP, an API key, another tab) without a reload. One long poll on GET /v1/rules/version
-// (api/src/ritual-version.ts), paused while the tab is hidden; if long requests are cut short on the way, it polls
+// (api/src/rituals/version.ts), paused while the tab is hidden; if long requests are cut short on the way, it polls
 // every 4 s instead.
 import { useEffect, useRef } from 'react'
 import { currentScope, isAbortError, isCurrentScope, request } from '../../data/live'

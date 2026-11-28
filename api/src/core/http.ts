@@ -1,7 +1,7 @@
 import { z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { log } from '../log.js';
-import { SECURITY_HEADERS } from '../security-headers.js';
+import { SECURITY_HEADERS } from './security-headers.js';
 import type { Runtime, DbExecutor, Ctx } from './types.js';
 import { ApiError } from './errors.js';
 

@@ -22,12 +22,12 @@ import { RAMP } from '../../../../api/src/standing-model'
 type Feature = { face: 'screen' | 'object'; show: ReactNode }
 
 const TEAM = [['Dana', 'Owner'], ['Zahir', 'Admin'], ['Bertram', 'Member'], ['Mina', 'Member']] as const
-// The workspace's built-in domain (api/src/builtin-domain.ts), then a domain's records as the product lists them
+// The workspace's built-in domain (api/src/domains/builtin-domain.ts), then a domain's records as the product lists them
 // (api/src/domains/hosted.ts, readiness): three DKIM CNAMEs, MAIL FROM's SPF, the DMARC it checks for, and the MX that receives.
 const RECORDS = [['Built-in', 'acme-k7.nightmail.email'], ['DKIM', 'x7k2._domainkey'], ['DKIM', 'p4qd._domainkey'], ['SPF', 'email'], ['DMARC', '_dmarc'], ['MX', 'acme.example']] as const
 // A campaign's review (api/src/campaigns/views.ts, readiness) and the first hours of the ramp (api/src/standing-model.ts, RAMP).
 const READY = [['DMARC', 'acme.example', '✓'], ['List', 'risky addresses skipped', '✓'], ...RAMP.steps.slice(0, 3).map((step, i) => [`Hour ${i + 1}`, `${formatCount(step.ceilingPerHour)} recipients`, i < 2 ? '✓' : '…'])] as const
-// What list hygiene flags (api/src/list-hygiene.ts, RISKS): campaigns skip those, and send to the rest.
+// What list hygiene flags (api/src/audience/hygiene/lists.ts, RISKS): campaigns skip those, and send to the rest.
 // (On acme.example, the page's other screens' domain: example.com and example.net are the CLS gate's seeded mailboxes,
 // which a page may not spell out.)
 const HYGIENE = [['OK', 'dana@acme.example', '✓'], ['Typo', 'zahir@gmial.com', 'skip'], ['Temp', 'k9@mailinator.com', 'skip'], ['Dead', 'old@acme.example', 'skip'], ['OK', 'mina@acme.example', '✓']] as const

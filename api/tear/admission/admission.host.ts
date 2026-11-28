@@ -68,14 +68,14 @@ const [
 ] = await Promise.all([
   import("../../src/app.ts"),
   import("../../src/adapters/node.ts"),
-  import("../../src/mailbox-receipts.ts"),
+  import("../../src/mailbox/ingest/receipts.ts"),
   import("../../scripts/set-hosted-limits.ts"),
   import("../../scripts/set-workspace-exemption.ts"),
-  import("../../src/states.ts"),
+  import("../../src/core/states.ts"),
   import("../../src/core/http.ts"),
-  import("../../src/maintenance.ts"),
+  import("../../src/core/maintenance.ts"),
   import("../../src/dispatch.ts"),
-  import("../../src/mailbox-ingest.ts"),
+  import("../../src/mailbox/ingest/pipeline.ts"),
 ]);
 
 // No egress: object storage points at a closed loopback port and fetch refuses every call.

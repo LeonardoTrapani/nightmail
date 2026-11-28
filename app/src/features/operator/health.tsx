@@ -5,7 +5,7 @@ import { ago, label, number, shortDateTime } from '../../lib/format'
 import { HealthFacts, healthColumnDefs } from './skeletons'
 
 // Operator → Health (and a self-hosted installation's Health page): is anything falling behind right now? It reads the
-// rollup the minute tick wrote (api/src/health.ts) and asks again every half minute; nothing here measures anything.
+// rollup the minute tick wrote (api/src/operator/health/routes.ts) and asks again every half minute; nothing here measures anything.
 // The alerts that are open come first, then every queue, job type, running campaign, route, error code and the
 // database as last measured. IDs and counts only.
 type Row = { id: string; area: string; what: string; now: string; detail: string; state: 'critical' | 'warning' | 'ok' }

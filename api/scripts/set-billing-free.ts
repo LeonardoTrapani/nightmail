@@ -3,7 +3,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
-import { auditInsert, systemContext } from '../src/audit.js';
+import { auditInsert, systemContext } from '../src/auth/audit.js';
 import { log } from '../src/log.js';
 
 const usage = `Usage:

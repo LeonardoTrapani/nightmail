@@ -1,7 +1,7 @@
 //! A deterministic in-process fake of Nightmail's internal mail RPC (`POST /internal/v1/mail`),
 //! served over loopback HTTP so the gateway's real signed `reqwest` path runs unchanged.
 //!
-//! It re-implements the phase-2 SQL contract the gateway relies on (`api/src/mail-gateway.ts`,
+//! It re-implements the phase-2 SQL contract the gateway relies on (`api/src/protocol/gateway.ts`,
 //! `mailgw_mutate`, `inbox_mutate`, `inbox_edit_folder`, `mailgw_append`, the snapshot query):
 //! one inbox-wide MODSEQ per mutated UID, shared message flags with per-entry `\Deleted`,
 //! tombstones with a pruning floor, deleted custom folders' last copies moved to Trash,
@@ -1126,7 +1126,7 @@ async fn serve_connection(
     }
 }
 
-/// An IMAP keyword: an RFC 3501 atom of at most 64 characters, not one of delivery's labels (api/src/mail-gateway.ts KEYWORD).
+/// An IMAP keyword: an RFC 3501 atom of at most 64 characters, not one of delivery's labels (api/src/protocol/gateway.ts KEYWORD).
 fn keyword(x: &str) -> bool {
     !x.is_empty()
         && x.len() <= 64

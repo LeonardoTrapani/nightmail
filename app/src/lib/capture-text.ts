@@ -5,7 +5,7 @@ import { ownSecretPattern } from '../../../api/src/brand.js'
 // (lib/private-address.ts), and anything that looks like a credential removed. Secret-bearing screens are also marked
 // data-sensitive, and a note can't be left inside one; this is the second line, for a secret shown anywhere else.
 // No React here, so the API acceptance suite can test it. The API runs the same patterns again before storing
-// (api/src/ui-notes.ts).
+// (api/src/operator/ui-notes.ts).
 
 // Nightmail's own credentials (API, inbox, notes, support and agent keys), webhook signing secrets, Stripe keys and object
 // IDs, app passwords, JWTs, AWS access keys and bearer headers.

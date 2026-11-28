@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
-import { retiringOperations } from '../src/deprecation.js';
+import { retiringOperations } from '../src/docs/deprecation.js';
 
 const stage = process.argv[2];
 if (stage !== 'production' && stage !== 'dev') throw new Error('Usage: bun scripts/deprecated-usage.ts production|dev');

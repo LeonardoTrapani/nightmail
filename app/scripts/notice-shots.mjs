@@ -67,7 +67,7 @@ async function sheet(file, html, width) {
   await sheetContext.close()
 }
 const four = name => ['-desktop', '-desktop-dark'].map(suffix => image(name + suffix + '.png', 380)).join('') + ['-phone', '-phone-dark'].map(suffix => image(name + suffix + '.png', 186)).join('')
-await sheet('contact-sheet.png', sheetPage('Customer emails', 'Each account email in Apple Mail on a desktop and an iPhone, light and dark, built by src/notices.ts and rendered by the product’s own client emulation. Sample workspace: Driftwood.',
+await sheet('contact-sheet.png', sheetPage('Customer emails', 'Each account email in Apple Mail on a desktop and an iPhone, light and dark, built by src/auth/customer-notices.ts and rendered by the product’s own client emulation. Sample workspace: Driftwood.',
   `<div class="grid">${emails.map(email => item(email.title, 'To ' + email.to, four(email.name))).join('')}</div>`), 2520)
 const clientShots = shots.filter(shot => shot.file.startsWith('client-'))
 await sheet('clients-sheet.png', sheetPage('The paused email in other clients', 'Its text part as a text-only client shows it, and its HTML part in Gmail, Outlook, Yahoo Mail and Samsung Email.',

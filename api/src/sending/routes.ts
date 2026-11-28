@@ -5,21 +5,21 @@ import type { App, DbExecutor, Actor, Ctx } from '../core/types.js';
 import { actor, actorMailAccess } from '../core/access.js';
 import { errors, ApiError, denied, wrapModuleLoad, notFound, redactCapabilityText, unrestrictedRequired } from '../core/errors.js';
 import { region } from '../core/ses.js';
-import { wakeWebhooks, enqueue } from '../jobs.js';
-import { terminalColumns, terminalEvents } from '../states.js';
+import { wakeWebhooks, enqueue } from '../core/jobs.js';
+import { terminalColumns, terminalEvents } from '../core/states.js';
 import { productName, requestHeader, headerPrefix } from '../brand.js';
-import { EmailThread, threadBlock, sentThreadId, type RawThread, threadView } from '../thread-view.js';
+import { EmailThread, threadBlock, sentThreadId, type RawThread, threadView } from '../mailbox/inbound/thread-view.js';
 import { emails, type EmailStatus, emailEvents, attachmentLinks, attachments } from '../db/sending.js';
-import { mib, MAX_JSON_ATTACHMENT_BYTES, AttachmentUpload, decodeBase64, AttachmentMetadata, metadataInvalid, invalidMetadataFields, MAX_ATTACHMENT_BYTES, fileTooLarge } from '../outbound-content.js';
-import { CheckInput, CheckResult, type CheckMail } from '../sendability-schema.js';
-import { SendIdempotencyHeaders, idempotent, IdempotencyHeaders } from '../idempotency.js';
-import { registerPreviewImages } from '../preview-images.js';
-import { SEND_LIMITS } from '../send-limits.js';
-import { responseByteLimit, assertResponseWithinLimit, withMemory, reserveMemory } from '../isolate-memory.js';
-import { buildBoundedPageJson, withBoundedRead, streamBase64JsonResponse } from '../read-bounds.js';
-import { recipientWarnings } from '../list-hygiene.js';
-import { BUILTIN_NOTE } from '../builtin-domain.js';
-import { UPLOAD_HEADERS } from '../attachment-limits.js';
+import { mib, MAX_JSON_ATTACHMENT_BYTES, AttachmentUpload, decodeBase64, AttachmentMetadata, metadataInvalid, invalidMetadataFields, MAX_ATTACHMENT_BYTES, fileTooLarge } from './outbound-content.js';
+import { CheckInput, CheckResult, type CheckMail } from './sendability/schema.js';
+import { SendIdempotencyHeaders, idempotent, IdempotencyHeaders } from '../core/idempotency.js';
+import { registerPreviewImages } from './preview-images.js';
+import { SEND_LIMITS } from './limits.js';
+import { responseByteLimit, assertResponseWithinLimit, withMemory, reserveMemory } from '../core/isolate-memory.js';
+import { buildBoundedPageJson, withBoundedRead, streamBase64JsonResponse } from '../core/read-bounds.js';
+import { recipientWarnings } from '../audience/hygiene/lists.js';
+import { BUILTIN_NOTE } from '../domains/builtin-domain.js';
+import { UPLOAD_HEADERS } from './attachment-limits.js';
 import { findEmail, SCREEN_LIMIT_NOTE, RAMP_NOTE, ATTACHMENT_NOTE, SingleSendInput, SingleReceipt, normalizeSender, keyed, sendRecipients, BatchInput, BatchReceipt, batchContent, batchMemory, EmailPreviewInput, EmailPreviews, loadEmailPreview, READ_LIMIT, EmailQuery, Email, pageBinding, EMAIL_LIST_MAX_BYTES, mailWhere, sentUntrustedContent, EmailContent, Event, visibleEmailEvent, LARGE_READ_RESERVE_THRESHOLD, scope, ScheduledAt, AttachmentInfo, Removed } from './schemas.js';
 import { campaignAdvisory, campaignWithFooter, advisoryCheck, emailView, listedSubject, emailColumns } from '../campaigns/views.js';
 import { sentCampaignEmail, sentCampaignContent, visibleEmailContent } from '../campaigns/materialize.js';
@@ -57,7 +57,7 @@ export function registerSending(app: App) {
     if (replyAddressId) {
       if (a.domains.length || !a.permissions.includes('manage')) throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
       if (input.html) await validateHtmlUrls(input.html);
-      const { finishMailboxArchive, trackedAttachments, queueTrackedMailboxSend } = await wrapModuleLoad(() => import('../mailbox-send.js'));
+      const { finishMailboxArchive, trackedAttachments, queueTrackedMailboxSend } = await wrapModuleLoad(() => import('../mailbox/send.js'));
       let files:Awaited<ReturnType<typeof trackedAttachments>>=[];
       const result = await idempotent(c.env.db, keyed(c, a), input, tx => queueTrackedMailboxSend(c.env, tx, a, replyAddressId, input, input.replyAddressId ? 'replyAddressId' : 'replyMailboxId',files),{prepare:input.attachments.length ? async()=>{files=await trackedAttachments(c.env,a,replyAddressId,input);} : undefined});
       if(input.attachments.length)await finishMailboxArchive(c.env,a.workspaceId,result.mailboxMessageId);
@@ -280,7 +280,7 @@ export function registerSending(app: App) {
     assertResponseWithinLimit(c.req.raw, Math.ceil(row!.size / 3) * 4 + 512);
     // The file counts against the isolate's self-reclaiming budget (isolate-memory.ts) until read, canceled, or past
     // its idle/hard deadline, and streams out base64 a chunk at a time so the file is the only large buffer.
-    let lease: import('../isolate-memory.js').MemoryLease;
+    let lease: import('../core/isolate-memory.js').MemoryLease;
     try {
       lease = await reserveMemory(row!.size * 1.15 + 1024 * 1024, { route: 'attachment.download', workspaceId: a.workspaceId, signal: c.req.raw.signal, idleMs: attachmentDownload.idleMs, maxMs: attachmentDownload.readMs });
     } catch (error) {

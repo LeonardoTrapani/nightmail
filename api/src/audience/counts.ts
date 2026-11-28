@@ -4,10 +4,10 @@ import type { Actor, DbExecutor, Database } from '../core/types.js';
 import { notFound, ApiError } from '../core/errors.js';
 import { type AudienceSpec, statementTimedOut } from '../core/http.js';
 import { contacts } from '../db/audience.js';
-import { type TopicRule, topicChoiceReaches, topicChoiceJoin } from '../topics.js';
-import { validMailAddressSql } from '../outbound-content.js';
+import { type TopicRule, topicChoiceReaches, topicChoiceJoin } from './topics.js';
+import { validMailAddressSql } from '../sending/outbound-content.js';
 import { RAMP } from '../standing-model.js';
-import { skippedRisk, RISKS, type Risk, riskCounts, type RiskCounts } from '../list-hygiene.js';
+import { skippedRisk, RISKS, type Risk, riskCounts, type RiskCounts } from './hygiene/lists.js';
 import { scope } from './schemas.js';
 import { audienceConditions } from './segments.js';
 
@@ -47,10 +47,10 @@ export async function countNeverMailed(db: DbExecutor, identity: Actor, spec: z.
   });
 }
 // Who a campaign may reach: subscribers, or for a required notice everyone who is not suppressed (bounced, complained),
-// people who unsubscribed from marketing or never subscribed included. A campaign with a topic (src/topics.ts) reaches the
+// people who unsubscribed from marketing or never subscribed included. A campaign with a topic (src/audience/topics.ts) reaches the
 // subscribers who didn't opt out of it (or, for a topic nobody gets by default, opted in), read from its choices joined
 // beside each contact (topicJoin, in the statement's FROM); a required notice has none.
-// Contacts flagged as risky are skipped unless their owner allowed them (src/list-hygiene.ts), whatever the campaign.
+// Contacts flagged as risky are skipped unless their owner allowed them (src/audience/hygiene/lists.ts), whatever the campaign.
 const consented = (requiredNotice: boolean, topic?: TopicRule | null) => requiredNotice ? sql`true`
   : topic ? sql`(${contacts.marketingConsent} = 'subscribed' AND ${topicChoiceReaches(topic)})` : sql`${contacts.marketingConsent} = 'subscribed'`;
 const topicJoin = (topic?: TopicRule | null) => topicChoiceJoin(topic, sql`${contacts.workspaceId}`, sql`${contacts.id}`);

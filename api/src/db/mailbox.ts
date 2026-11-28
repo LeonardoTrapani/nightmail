@@ -1,6 +1,6 @@
 import { bigint, bigserial, boolean, customType, index, integer, smallint,jsonb, pgTable, primaryKey, text, timestamp, unique, uniqueIndex } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
-import type { HostStatus } from '../states.js';
+import type { HostStatus } from '../core/states.js';
 
 /** Workspace-wide readers may see durable mail, but not an ended inbox's mail while GC drains. */
 export function retainedMail(probe: 'exists' | 'perMessage' = 'exists') {
@@ -55,7 +55,7 @@ export const mailboxDomains = pgTable('mailbox_domains', {
   // One row is one receiving host of a domain (its host is coalesce(receiving_host,name)). The domain's first row has no
   // parent; every further host (the root, reply., acme. ...) points at it and shares its SES domain. Hosted: when a routing
   // host's MX went missing (two-hour grace) and the last DNS issue found there.
-  lostSince: ts('lost_since'), issue: jsonb('issue').$type<import('../receiving-host.js').ReceivingIssue | null>(),
+  lostSince: ts('lost_since'), issue: jsonb('issue').$type<import('../domains/receiving/host.js').ReceivingIssue | null>(),
   parentId: text('parent_id'), acceptSubdomains: boolean('accept_subdomains').notNull().default(false),
   metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
   createdAt: ts('created_at').notNull().defaultNow(), updatedAt: ts('updated_at').notNull().defaultNow(),
@@ -84,7 +84,7 @@ export const mailThreads = pgTable('mail_threads', {
 });
 
 export const mailMessages = pgTable('mail_messages', {
-  mime:jsonb('mime').$type<import('../mailbox-mime-index.js').MimePart>(),
+  mime:jsonb('mime').$type<import('../mailbox/mime-index.js').MimePart>(),
   lifecycle:text('lifecycle').notNull().default('default'),
   id: text('id').primaryKey(), ...scope(), direction: text('direction').$type<'inbound' | 'outbound'>().notNull(), threadId: text('thread_id').notNull(),
   region: text('region'), domainId: text('domain_id'), sesMessageId: text('ses_message_id'), sendingEmailId: text('sending_email_id'),

@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createOpenApiApp } from './app.js';
-import { createRegisteredDocument, publicDocument } from './openapi-docs.js';
+import { createRegisteredDocument, publicDocument } from './docs/openapi-docs.js';
 const document = createRegisteredDocument(await createOpenApiApp());
 const published = publicDocument(document);
 if (process.argv.includes('--sdk')) {

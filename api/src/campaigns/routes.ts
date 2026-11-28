@@ -1,6 +1,6 @@
-import { blocklistWindow, campaignBlocklistReplies } from '../send-guards.js';
-import { mailRevision } from '../dashboard-cache.js';
-import { recordAudit } from '../audit.js';
+import { blocklistWindow, campaignBlocklistReplies } from '../sending/guards.js';
+import { mailRevision } from '../auth/dashboard-cache.js';
+import { recordAudit } from '../auth/audit.js';
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, and, isNotNull, isNull, eq, desc } from 'drizzle-orm';
 import { security, json, response, id, page, readCursor, literalSearch, timed, nextCursor, digest, readLimitNote, IdParams, budgetedRead, readLimit, AudienceSpec, chargeRenderBudget } from '../core/http.js';
@@ -8,18 +8,18 @@ import type { App, Ctx } from '../core/types.js';
 import { actor } from '../core/access.js';
 import { errors, wrapModuleLoad, ApiError, denied, notFound } from '../core/errors.js';
 import { region } from '../core/ses.js';
-import { wakeWebhooks } from '../jobs.js';
-import { CAMPAIGN_ACTIVE, reviseCampaign, campaignEditable, campaignResumable, runningState, resumeCampaign, clearProbe, restrictToDelivered, queueCampaignRun, setCampaignPacing, wakeCampaignRun, unscheduleCampaign, retireCampaignRun, rescheduleCampaign } from '../states.js';
-import { roomName, ADMISSION_MS } from '../campaign-room-protocol.js';
-import { lockSendScope } from '../send-scope.js';
-import { CAMPAIGN_TESTS, hostedCost } from '../hosted-sending.js';
+import { wakeWebhooks } from '../core/jobs.js';
+import { CAMPAIGN_ACTIVE, reviseCampaign, campaignEditable, campaignResumable, runningState, resumeCampaign, clearProbe, restrictToDelivered, queueCampaignRun, setCampaignPacing, wakeCampaignRun, unscheduleCampaign, retireCampaignRun, rescheduleCampaign } from '../core/states.js';
+import { roomName, ADMISSION_MS } from './room-protocol.js';
+import { lockSendScope } from '../sending/scope.js';
+import { CAMPAIGN_TESTS, hostedCost } from '../sending/hosted-sending.js';
 import { campaigns, attachmentLinks, campaignReviews } from '../db/sending.js';
-import { foundLinkOrigin } from '../link-domains.js';
-import { IdempotencyHeaders, idempotent, SendIdempotencyHeaders } from '../idempotency.js';
-import { PREVIEW_ROUTE_NOTE, previewResponses, refuseHead, renderPreview } from '../preview-images.js';
-import { QUARANTINE_CODES } from '../admission.js';
-import { assertResponseWithinLimit } from '../isolate-memory.js';
-import { withBoundedRead } from '../read-bounds.js';
+import { foundLinkOrigin } from '../domains/link-domains.js';
+import { IdempotencyHeaders, idempotent, SendIdempotencyHeaders } from '../core/idempotency.js';
+import { PREVIEW_ROUTE_NOTE, previewResponses, refuseHead, renderPreview } from '../sending/preview-images.js';
+import { QUARANTINE_CODES } from '../sending/admission.js';
+import { assertResponseWithinLimit } from '../core/isolate-memory.js';
+import { withBoundedRead } from '../core/read-bounds.js';
 import { rampLines } from '../standing-model.js';
 import { CampaignCreate, Campaign, keyed, draftRegion, draftSender, draftAudience, emptyCounts, campaignReplay, CampaignQuery, CampaignSummary, pageBinding, campaignWhere, READ_LIMIT, findCampaign, LARGE_READ_RESERVE_THRESHOLD, STATS_NOTE, CampaignStats, CampaignContentGuide, loadCampaignBlocks, CampaignPreview, AudienceCounts, CampaignPreviewImage, CampaignState, CampaignUpdate, scope, CampaignArchive, now, Removed, screenBytes, SCREEN, TestCampaign, Receipt, unsubscribePlaceholder, CAMPAIGN_POSTAL_NOTE, CAMPAIGN_SCREEN_NOTE, CAMPAIGN_CAPTURE_NOTE, CampaignSend, CampaignQueued, CampaignSchedule, CampaignCanceled, type CampaignChange, sendingOnly, controlCampaign, pausing, sharedConnection } from '../sending/schemas.js';
 import { statsDue, storedStats, queueCampaignsStats, listedStats, queueCampaignStats, campaignStats } from './stats.js';
@@ -33,7 +33,7 @@ export function registerCampaigns(app: App) {
     const a = actor(c, 'send'); const input = c.req.valid('json');
     await assertBlockContent(input.html);
     const result = await idempotent(c.env.db, keyed(c, a), input, async db => {
-      const campaignId = id('campaign'); const source = input.templateId ? await (await wrapModuleLoad(() => import('../templates.js'))).instantiateTemplate(c.env, db, a, input.templateId) : null;
+      const campaignId = id('campaign'); const source = input.templateId ? await (await wrapModuleLoad(() => import('../sending/templates.js'))).instantiateTemplate(c.env, db, a, input.templateId) : null;
       const draft = { name: input.name, from: input.from, ...(input.fromName ?? source?.draft.fromName ? { fromName: input.fromName ?? source?.draft.fromName } : {}), ...(input.previewText ?? source?.draft.previewText ? { previewText: input.previewText ?? source?.draft.previewText } : {}), replyTo: input.replyTo.length ? input.replyTo : source?.draft.replyTo ?? [], ...await draftRegion(c.env,db,a,input), subject: input.subject || source?.draft.subject || '', attachments: [...new Set([...(source?.draft.attachments ?? []), ...input.attachments])], tracking: input.tracking ?? source?.draft.tracking ?? true, audience: input.audience, defaults: { ...(source?.draft.defaults ?? {}), ...input.defaults }, ...(input.html ?? source?.draft.html ? { html: input.html ?? source?.draft.html } : {}), ...(input.unsubscribePageUrl ?? source?.draft.unsubscribePageUrl ? { unsubscribePageUrl: input.unsubscribePageUrl ?? source?.draft.unsubscribePageUrl } : {}), ...(input.topicId ? { topicId: input.topicId } : {}), ...(input.requiredNotice ? { requiredNotice: true } : {}) };
       draftSender(c.env, a, draft);
       await draftAudience(db, a, draft.audience);
@@ -73,7 +73,7 @@ export function registerCampaigns(app: App) {
     const views = await timed(c, 'campaign-counts-db', () => campaignViews(c.env, a, listed.map(({ stats: _stats, tracking: _tracking, ...row }) => row), { origin: new URL(c.req.url).origin }));
     return c.json({ data: views.map((row, i) => CampaignSummary.parse({ ...row, stats: listedStats(listed[i]!) })), nextCursor: nextCursor(rows, q.limit, binding) }, 200);
   });
-  // The dashboard's campaign room (src/campaign-room.ts): a WebSocket that shows who else has the campaign open. Not part of
+  // The dashboard's campaign room (src/campaigns/room.ts): a WebSocket that shows who else has the campaign open. Not part of
   // the public API, and people only: agents appear through their own reads and saves (agentVisit). A browser's WebSocket
   // carries no headers of its own, so the Worker takes its account and workspace from this URL's query (worker.ts).
   app.get('/v1/campaigns/:id/room', async c => {
@@ -83,7 +83,7 @@ export function registerCampaigns(app: App) {
     const a = actor(c);
     if (a.credential !== 'dashboard') throw denied('DASHBOARD_AUTH_REQUIRED', 'Use a signed-in dashboard session.', { credential: 'dashboard' });
     // Cookies ride along on any site's WebSocket to this host, so only the dashboard's own pages may open one.
-    (await import('../account-login.js')).requireDashboardOrigin(c.env, c.req.raw);
+    (await import('../auth/account-login.js')).requireDashboardOrigin(c.env, c.req.raw);
     const campaignId = c.req.param('id');
     const [row] = await c.env.db.select({ id: campaigns.id }).from(campaigns).where(campaignWhere(a, campaignId)).limit(1);
     if (!row) notFound('Campaign');
@@ -218,7 +218,7 @@ export function registerCampaigns(app: App) {
       await admitCampaignTest(c.env, a, input.to);
       // The footer as recipients get it, its link the placeholder on the link host they get: a test is transactional,
       // without List-Unsubscribe, and refused as the launch would be when there is no link host.
-      // Its pictures are linked from that host too, as recipients' are (src/linked-images.ts); a required notice's stay attached.
+      // Its pictures are linked from that host too, as recipients' are (src/sending/linked-images.ts); a required notice's stay attached.
       const origin = footer.requiredNotice ? undefined : foundLinkOrigin(c.env.config, a.workspaceId, row.draft.from, footer.linkOrigin);
       const snapshot = { ...message, testCampaignId: campaignId, ...origin ? { linkOrigin: origin } : {} };
       footerParts(snapshot, unsubscribePlaceholder(origin ?? c.env.config.publicUrl), footer);

@@ -21,7 +21,7 @@ import './continue.css'
 // from (masked) and the way through: one press emails a sign-in link there (POST …/sign-in-link), never anywhere else,
 // and only when an account has that address. The answer never says which, so the page says only what happens if there is
 // one. The link opens this page again with ?link=…, which signs in at once, the account service showing its chooser; the
-// sign-in proves the mailbox when its account's address is the one the link went to (api/src/account-login.ts), and the
+// sign-in proves the mailbox when its account's address is the one the link went to (api/src/auth/account-login.ts), and the
 // page, back in this tab, confirms the email without another press. Another account signed in here stays signed in.
 //
 // Whoever opens this page holds the link support emailed to the conversation's address, so they read that mailbox: signed

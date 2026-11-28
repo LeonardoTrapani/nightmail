@@ -1,5 +1,5 @@
 // Makes NIGHTMAIL_POSTMASTER_CREDENTIALS: an OAuth grant (postmaster.traffic.readonly) for Glass's Gmail Postmaster Tools reads
-// (src/glass-deliverability.ts). Needs a Google Cloud project with the Gmail Postmaster Tools API enabled and a
+// (src/operator/glass-deliverability.ts). Needs a Google Cloud project with the Gmail Postmaster Tools API enabled and a
 // "Desktop app" OAuth client in it. Sign in as the Google account that verified the domains in Postmaster Tools.
 //   POSTMASTER_CLIENT_ID=… POSTMASTER_CLIENT_SECRET=… node --import tsx scripts/postmaster-auth.ts <out.json> [domain…]
 // It prints a consent link, waits for Google to send the browser back to 127.0.0.1, writes {clientId, clientSecret,
@@ -38,7 +38,7 @@ const token = await res.json() as { access_token?: string; refresh_token?: strin
 if (!res.ok || !token.refresh_token) throw new Error(`Google gave no refresh token (${token.error ?? res.status}).`);
 writeFileSync(out, JSON.stringify({ clientId, clientSecret, refreshToken: token.refresh_token }), { mode: 0o600 });
 console.log(`Wrote ${out}.`);
-// One week of Gmail's spam rate for each domain asked about (the same query src/glass-deliverability.ts makes).
+// One week of Gmail's spam rate for each domain asked about (the same query src/operator/glass-deliverability.ts makes).
 const day = (d: Date) => ({ year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() });
 for (const domain of domains) {
   const res = await fetch(`https://gmailpostmastertools.googleapis.com/v2/domains/${encodeURIComponent(domain)}/domainStats:query`, { method: 'POST',

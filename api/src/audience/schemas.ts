@@ -5,11 +5,11 @@ import type { Ctx, Actor, DbExecutor } from '../core/types.js';
 import { databaseCodeOf, ApiError, notFound } from '../core/errors.js';
 import { PageQuery } from '../core/http.js';
 import { PropertyRule, type SegmentRule, imports, contacts, lists, segments } from '../db/audience.js';
-import { ContactTopic } from '../topics.js';
-import { PAGE_MAX_BYTES, utf8Bytes, withBoundedRead } from '../read-bounds.js';
-import { mailAddress } from '../outbound-content.js';
-import { SEND_LIMITS } from '../send-limits.js';
-import { RiskReason, contactRisk, RiskBreakdown, noRisks } from '../list-hygiene.js';
+import { ContactTopic } from './topics.js';
+import { PAGE_MAX_BYTES, utf8Bytes, withBoundedRead } from '../core/read-bounds.js';
+import { mailAddress } from '../sending/outbound-content.js';
+import { SEND_LIMITS } from '../sending/limits.js';
+import { RiskReason, contactRisk, RiskBreakdown, noRisks } from './hygiene/lists.js';
 
 export const CONTACT_PROPERTIES_MAX_KEYS = 50;
 export const CONTACT_PROPERTIES_MAX_BYTES = 16 * 1024;
@@ -86,7 +86,7 @@ export const ConsentInput = z.object({ status: z.enum(['subscribed', 'unsubscrib
 const ImportRowSchema = z.object({ row: z.number().int(), email: z.string(), name: z.string().optional(), properties: Properties, risk: RiskReason.optional().describe('What the address says about it, if anything: the contact is imported and flagged, and campaigns skip it.') });
 const ImportErrorSchema = z.object({ row: z.number().int(), field: z.string(), message: z.string() });
 export const Import = z.object({ id: z.string(), ...Scope, listId: z.string().nullable(), status: z.enum(['preview', 'committed']), rows: z.array(ImportRowSchema), errors: z.array(ImportErrorSchema), imported: z.number().int(), rowsRetained: z.boolean().describe('false once committed row payloads are no longer kept after the retention window (rows is then [] while imported keeps the count).'), risky: RiskBreakdown.nullable().describe('Rows flagged as risky. At preview, what the addresses say; once committed, the imported contacts campaigns skip, addresses that bounced elsewhere included. null for imports from before list hygiene.'), errorsRetained: z.boolean().describe('false once per-row error details are no longer kept after the retention window (errors is then []).'), ...Dates }).openapi('AudienceImport');
-// How long a preview looks up domains it hasn't checked before (src/list-hygiene.ts domainRisks).
+// How long a preview looks up domains it hasn't checked before (src/audience/hygiene/lists.ts domainRisks).
 export const IMPORT_DNS_MS = 3_000;
 export const IMPORT_MAX_BYTES = 5 * 1024 * 1024, IMPORT_MAX_ROWS = 50_000, IMPORT_OPEN_PREVIEW_CAP = 50, IMPORT_SAMPLE_CONTACT_IDS = 2000;
 export const IMPORT_PREVIEW_RATE_PER_MINUTE = 40;
@@ -113,7 +113,7 @@ export function scope(table: { workspaceId: AnyPgColumn }, identity: Pick<Actor,
 export function scopeValues(identity: Pick<Actor, 'workspaceId'>) { return { workspaceId: identity.workspaceId }; }
 export function paginate<T extends { id: string }>(rows: T[], limit: number) { return { data: rows.slice(0, limit), nextCursor: rows.length > limit ? rows[limit - 1]!.id : null }; }
 export async function findContact(db: DbExecutor, identity: Actor, contactId: string) { const [row] = await db.select().from(contacts).where(and(scope(contacts, identity), eq(contacts.id, contactId), isNull(contacts.deletedAt))).limit(1); return row ?? notFound('Contact'); }
-// A list's own fields, as list routes return them: a newsletter's sender and reader count (src/newsletters.ts) are not.
+// A list's own fields, as list routes return them: a newsletter's sender and reader count (src/campaigns/newsletters.ts) are not.
 export const listColumns = { id: lists.id, workspaceId: lists.workspaceId, name: lists.name, description: lists.description, createdAt: lists.createdAt, updatedAt: lists.updatedAt };
 export async function findList(db: DbExecutor, identity: Actor, listId: string) { const [row] = await db.select(listColumns).from(lists).where(and(scope(lists, identity), eq(lists.id, listId))).limit(1); return row ?? notFound('List'); }
 export async function lockLists(tx: DbExecutor, identity: Pick<Actor, 'workspaceId'>, listIds: string[]) {

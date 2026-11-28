@@ -43,7 +43,7 @@ pub struct Principal {
     workspace: String,
     account: String,
     addresses: Vec<String>,
-    /// A send-only API key (api/src/protocol-relay.ts): the sender domains it may use, with their subdomains. Its
+    /// A send-only API key (api/src/protocol/relay.ts): the sender domains it may use, with their subdomains. Its
     /// `inbox` is the key's ID and it has no folders.
     #[serde(default)]
     domains: Vec<String>,
@@ -453,7 +453,7 @@ fn store_error(status: u16, code: &str) -> store::Error {
 }
 /// The SMTP answer to a refused submission. A refused attachment's answer is the API's own words, which name the file
 /// and say why, so the mail app shows its user something to act on. The API records the same answer for support
-/// (`api/src/smtp-refusals.ts` smtpReply mirrors this mapping): change both together.
+/// (`api/src/protocol/smtp-refusals.ts` smtpReply mirrors this mapping): change both together.
 fn submit_error(status: u16, error: &Value) -> SubmitError {
     let code = error["code"].as_str().unwrap_or_default();
     match (status, code) {
@@ -1585,7 +1585,7 @@ impl Submitter for Store {
         self.spool.as_mut().is_some_and(|s| s.write(chunk))
     }
     /// The message streams to the API as the request body, with the envelope in x-bane-submit; both are signed, and the
-    /// signature names the kind (api/src/protocol-admission.ts).
+    /// signature names the kind (api/src/protocol/admission.ts).
     fn submit(&mut self, s: Submission<'_>) -> Result<Sent, SubmitError> {
         let spool = self.spool.take();
         let api = &self.api;
@@ -2076,7 +2076,7 @@ mod tests {
     fn reply(script: &Script, head: &str, body: &[u8]) -> (u16, String) {
         let meta = header(head, "x-bane-submit");
         if !meta.is_empty() {
-            // Checked as api/src/protocol-admission.ts checks it.
+            // Checked as api/src/protocol/admission.ts checks it.
             let mut mac = Hmac::<Sha256>::new_from_slice("k".repeat(32).as_bytes()).unwrap();
             mac.update(
                 format!(
@@ -2522,7 +2522,7 @@ mod tests {
     }
 
     /// A submission streams the message as the body, its envelope in x-bane-submit, signed as the API checks it
-    /// (api/src/protocol-admission.ts). The reply says when the inbox had no room for the Sent copy; a refused
+    /// (api/src/protocol/admission.ts). The reply says when the inbox had no room for the Sent copy; a refused
     /// signature (an older API while a deploy runs) is a temporary failure; a refused folder edit answers its own code.
     #[test]
     fn a_submission_streams_signed_and_refusals_answer_their_codes() {

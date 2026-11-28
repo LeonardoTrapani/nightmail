@@ -2,9 +2,9 @@ import {sql} from 'drizzle-orm';
 import {nodeRuntime} from '../src/adapters/node.js';
 import {requirePlatformAccount} from '../src/config.js';
 import type { Runtime } from '../src/core/types.js';
-import {caller,platformCredentials} from '../src/provider-credentials.js';
-import {mailboxResources,preparePoolReceiving} from '../src/mailbox-setup.js';
-import {POOL_INSTALLATION} from '../src/ses-setup.js';
+import {caller,platformCredentials} from '../src/ses/byo/credentials.js';
+import {mailboxResources,preparePoolReceiving} from '../src/mailbox/setup.js';
+import {POOL_INSTALLATION} from '../src/ses/setup.js';
 
 export async function reconcileReadyPool(runtime:Runtime){
   const region='us-east-2',account=requirePlatformAccount(runtime.config.platformAccount);

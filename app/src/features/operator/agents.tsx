@@ -11,7 +11,7 @@ import { agentColumnDefs, AgentsHeader, AgentsLead, StaffOnly } from './skeleton
 import { when } from './shared'
 
 // Your agents (/operator/agents, from the support inbox's menu): the agents you approved to work the support inbox as you
-// (api/src/support-agents.ts), and where an agent's link lands. An agent signed in over MCP asks first, with a code and
+// (api/src/support/agents.ts), and where an agent's link lands. An agent signed in over MCP asks first, with a code and
 // /operator/agents?code=…; the dialog opens over the list once the request has loaded (so nothing moves) and approves or
 // denies it. Only your own connections, from this staff session. Copy for your agent copies the prompt that starts it.
 const CODE = /^[BCDFGHJKLMNPQRSTVWXZ]{8}$/

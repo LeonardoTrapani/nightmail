@@ -141,7 +141,7 @@ export async function start(repo, { dist = 'app/dist', log = () => {}, servers =
     const envFor = (port, publicOrigin = `http://127.0.0.1:${port}`) => ({
       PATH: process.env.PATH, HOME: home, DATABASE_URL: url.href, PUBLIC_URL: publicOrigin, API_BASE_URL: publicOrigin, HOST: '127.0.0.1', PORT: String(port),
       MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', API_RATE_LIMIT_PER_MINUTE: '100000',
-      // Built-in domains (api/src/builtin-domain.ts): the workspaces seeded with one below show it in onboarding, Domains and Overview.
+      // Built-in domains (api/src/domains/builtin-domain.ts): the workspaces seeded with one below show it in onboarding, Domains and Overview.
       NIGHTMAIL_BUILTIN_DOMAIN: 'nightmail.email',
       // Dana (an operator) may use staff UI notes; nobody else in the fixture can.
       UI_NOTES_SUBJECTS: 'https://account.anoma.ly user_dana', SUPPORT_AGENT_ACCESS: 'on', BANE_HOSTED_SCREEN: 'false', NIGHTMAIL_HYGIENE_LISTS: 'off', NIGHTMAIL_HYGIENE_DNS: 'off', ENABLE_LIVE_SES: 'false', AWS_EC2_METADATA_DISABLED: 'true',
@@ -371,7 +371,7 @@ async function builtin(db, workspaceId, conn, label, { pending = false } = {}) {
   return { id, name };
 }
 
-// A domain added two hours ago whose records never went live, as the background DNS check (api/src/domain-setup.ts) left
+// A domain added two hours ago whose records never went live, as the background DNS check (api/src/domains/setup.ts) left
 // it: the TXT and one DKIM CNAME missing at Cloudflare. Its page and Overview show the setup banner.
 // `correct`: its ownership is proven and every DKIM CNAME is in public DNS, but SES hasn't looked again yet.
 // `noDns`: nobody serves DNS for it (a typo): every record missing and the check's noDns, so its page says to check the name.
@@ -603,7 +603,7 @@ async function supportInbox(db, webhookId) {
       NULL,NULL,'active',NULL,NULL,now()-interval '6 minutes',2,1,0.0410,0,now()-interval '8 minutes',NULL)`,
     [chat, email, stranger, closed, supportId('tkt', 'samdkim', 16), supportId('tkt', 'samlimit', 16), keys]);
   await db.query(`UPDATE support_conversations SET ticket_at = created_at + interval '2 minutes' WHERE ticket_id IS NOT NULL AND id = ANY($1)`, [[chat, closed]]);
-  // What those turns cost (api/src/support-ai-cost.ts): today's rows, and the closed chat's three days ago, for Glass's Support AI cost.
+  // What those turns cost (api/src/support/ai-cost.ts): today's rows, and the closed chat's three days ago, for Glass's Support AI cost.
   await db.query(`INSERT INTO support_ai_usage(at,conversation_id,agent,turns,cost_usd) VALUES (now()-interval '12 minutes',$1,'support',4,0.1840),
     (now()-interval '25 minutes',$2,'support',1,0.0610),(now()-interval '3 days',$3,'support',2,0.0920),(now()-interval '6 minutes',$4,'support',1,0.0410)`, [chat, email, closed, keys]);
   const line = (id, conversation, seq, author, text, minutes, extra = {}) => db.query(`INSERT INTO support_messages(id,conversation_id,seq,author,kind,text,tools,staff_user_id,delivery,delivered_at,held_reason,source_message_id,created_at)
@@ -618,7 +618,7 @@ async function supportInbox(db, webhookId) {
   await line(msg('samfive'), chat, 5, 'staff', 'I added a note to your ticket. Our DNS check also ran against an old resolver; I re-ran it and it should turn green shortly.', 12, { kind: 'reply', staff: 'user_dana', delivery: 'sent' });
   await line(msg('samnote'), chat, 6, 'staff', 'Their agency’s DNS host caches for a day. If it is still pending tomorrow, check the resolver fix shipped.', 11, { kind: 'note', staff: 'user_dana' });
   await line(msg('samsix'), chat, 7, 'customer', 'Still pending here. Is there anything else I should change?', 4);
-  // Dana's reply went through her agent (api/src/support-agents.ts): the thread says "via agent" after her name.
+  // Dana's reply went through her agent (api/src/support/agents.ts): the thread says "via agent" after her name.
   await db.query("UPDATE support_messages SET agent_approval_id = 'sag_' || repeat('a', 26) WHERE id = $1", [msg('samfive')]);
   await db.query(`UPDATE support_conversations SET ticket_brief = $2 WHERE id = $1`, [chat, JSON.stringify({ title: 'DKIM will not verify for mail.northwind.example', summary: 'Sam added the missing s3._domainkey CNAME, but the domain still shows pending a day later. DNS is managed by their agency.', ask: 'Why is DKIM still pending after adding the record?', recommendation: 'Re-run the DNS check against a fresh resolver; if the record resolves, verify the domain by hand.' })]);
   const happened = (conversation, kind, minutes, user, details) => db.query('INSERT INTO support_events(conversation_id,kind,user_id,details,created_at) VALUES ($1,$2,$3,$4::jsonb,now()-$5::float8*interval \'1 minute\')', [conversation, kind, user, JSON.stringify(details), minutes]);
@@ -660,7 +660,7 @@ async function supportInbox(db, webhookId) {
   await db.query(`INSERT INTO support_actions(id,conversation_id,user_id,workspace_id,kind,target,summary,parts,created_at,expires_at)
     VALUES ($1,$2,'user_dana','ws_northwind','test_webhook',$3,$4,$5,now()-interval '45 minutes',now()+interval '23 hours 15 minutes')`,
     [action, danaChat, JSON.stringify({ webhookId }), parts.template.replace(/\{([a-z]+)\}/g, (_, name) => JSON.stringify(parts.labels[name])), JSON.stringify(parts)]);
-  // Agent feedback (api/src/feedback.ts): two reports an agent filed with sendFeedback, from Northwind's API key and from
+  // Agent feedback (api/src/agent/feedback.ts): two reports an agent filed with sendFeedback, from Northwind's API key and from
   // an MCP sign-in at Harbor Supply. Nobody to reply to: open tickets, so both need staff.
   const feedback = [[conv('northwindfeedback'), 'ws_northwind', 'apiKey', 'key_cls_feedback', 'the API key "Production"', 'The 422 for a missing from address said "invalid input" without naming the field.', 'sendEmail', 18],
     [conv('harborfeedback'), 'ws_harbor', 'mcp', 'key_cls_mcp', 'an MCP sign-in from "OpenCode" by rae@harborsupply.example', 'listContacts paged past the last contact and returned the first page again.', 'listContacts', 9]];
@@ -964,7 +964,7 @@ export async function seed(fx) {
   const rae = await fx.signIn('rae', 'rae@harborsupply.example', 'Rae Lind', { id: 'ws_harbor', name: 'Harbor Supply' });
   // Rae is an operator too, but not in UI_NOTES_SUBJECTS: no UI notes anywhere for her (cls.mjs checks).
   await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES('user_rae','operator','CLS fixture: an operator without UI notes')");
-  // Both signed in with Google Workspace: staff tools need that session (api/src/operator.ts).
+  // Both signed in with Google Workspace: staff tools need that session (api/src/operator/routes.ts).
   await db.query("UPDATE nightmail_sessions SET staff=true WHERE user_id IN ('user_dana','user_rae')");
   const harborConn = await hosted(db, 'ws_harbor');
   await domain(db, 'ws_harbor', harborConn, 'harborsupply.example', { mailFrom: true });
@@ -978,7 +978,7 @@ export async function seed(fx) {
 
   await billing(db);
   const newsletterIds = await newsletters(fx);
-  // Operator → Lists: the latest sent issue carries the list-risk measure its launch recorded (src/list-risk.ts) and what the review said.
+  // Operator → Lists: the latest sent issue carries the list-risk measure its launch recorded (src/audience/hygiene/risk.ts) and what the review said.
   await db.query("UPDATE sending_campaigns SET simulated=false WHERE id=$1", [newsletterIds.issueSent]);
   await db.query("UPDATE sending_campaign_reviews SET list_risk=$2::jsonb WHERE campaign_id=$1", [newsletterIds.issueSent, JSON.stringify({ version: 2, at: ago(3 * 1440), listId: newsletterIds.newsletter,
     sampled: 3200, exact: true, counts: { flagged: 21, deadDomains: 4, unengaged: 0, unengagedBase: 0, neverMailed: 140, softFailing: 2, proven: 3010, byReason: { invalid: 0, disposable: 12, typo_domain: 5, role: 4, dead: 0, no_mail_domain: 0 } },
@@ -1075,11 +1075,11 @@ export async function seed(fx) {
   // fixture approval's token was issued now, so it is active (nightmail_approval_active: 30 days after its newest token).
   const mcp = 'mcp_at_cls_fixture';
   await db.query("INSERT INTO nightmail_resource_grants(id,issuer,subject,user_id,client_id,workspace_id,permissions,expires_at,issued_at,profile) VALUES($1,'https://account.anoma.ly','user_dana','user_dana','opencode',NULL,'{read,send}',now()+interval '1 day',floor(extract(epoch FROM now()))::bigint,'work')", [mcp]);
-  // The same connection approved for the support inbox (api/src/support-agents.ts), and a second sign-in of it asking with a
+  // The same connection approved for the support inbox (api/src/support/agents.ts), and a second sign-in of it asking with a
   // code: Operator → Agents lists the one and opens the other's approval from its link.
   await db.query("INSERT INTO support_agent_approvals(id,grant_id,consent,user_id,expires_at,last_used_at) VALUES('sag_' || repeat('a',26),$1,'cls-consent-1','user_dana',now()+interval '30 days',now()-interval '5 minutes')", [mcp]);
   await db.query("INSERT INTO support_agent_requests(id,user_code,grant_id,consent,user_id,expires_at) VALUES('cls-agent-request','GHJKLMNP',$1,'cls-consent-2','user_dana',now()+interval '14 minutes')", [mcp]);
-  // An agent waiting at /connect with its device code (api/src/agent-setup.ts): Connect · agent code approves or denies it.
+  // An agent waiting at /connect with its device code (api/src/agent/setup.ts): Connect · agent code approves or denies it.
   await db.query("INSERT INTO agent_setups(id,kind,secret_hash,user_code,client_name,expires_at) VALUES ($1,'device',repeat('0',64),'BCDFGHJK','OpenCode',now()+interval '1 day')", ['ags_' + 'c'.repeat(32)]);
   // Uma's agent came back to a spent setup token and asked her with a device code: her pages show it waiting for her.
   await db.query("INSERT INTO agent_setups(id,kind,secret_hash,user_code,client_name,expires_at,for_workspace_id,for_user_id,for_prompt_copied_at) VALUES ($1,'device',repeat('0',64),'DFGHJKLM','Devin',now()+interval '14 minutes','ws_builtin','user_uma',now()-interval '6 hours')", ['ags_' + 'd'.repeat(32)]);
@@ -1109,7 +1109,7 @@ export async function seed(fx) {
     [owner('user_kai', 'ws_live'), owner('user_rae', 'ws_harbor'), { a: 'user:user_kai', b: 'user:user_rae', kinds: { provider: 1 } }], [{ code: 'MULTI_ACCOUNT', points: 25, count: 2 }, { code: 'SENDER_STANDING', points: 15, count: 1 }], 9);
   await db.query(`INSERT INTO billing_usage_hourly(workspace_id,hour,meter,quantity) VALUES ('ws_new',date_trunc('hour',now(),'UTC'),'send',4200),('ws_new',date_trunc('hour',now(),'UTC'),'receive',310),('ws_live',date_trunc('hour',now(),'UTC'),'send',1800)
     ON CONFLICT (workspace_id,hour,meter,rate_version) DO UPDATE SET quantity=excluded.quantity`);
-  // The messages as src/abuse-alerts.ts builds them: a level and its mark, counts, reasons in fixed words, workspace IDs
+  // The messages as src/operator/abuse/alerts.ts builds them: a level and its mark, counts, reasons in fixed words, workspace IDs
   // and a link to the cluster. The oldest was watched by Dana; two stored by one run (at one instant) wait for their
   // post, high first; four went stale before they were posted, one for each reason; one failed, one is unconfirmed.
   const card = (head, why, band = head.startsWith('High') ? 'high' : 'review', cluster = abuseCluster) => ({ text: head, unfurl_links: false, unfurl_media: false, blocks: [
@@ -1135,7 +1135,7 @@ export async function seed(fx) {
   // Slack refused one on every try (red), and didn't answer either post of another (amber, never Sent's green).
   await alert(9, abuseCluster, 'review', 65, 'grew', 'Review risk 65: 3 related accounts (new member)', 'the same payment card', 'failed', null, 4 * hours);
   await alert('a', abuseCluster, 'high', 90, 'raised', 'High risk 90: 3 related accounts (risk raised)', 'the same payment card; near-identical mail; disputed payments', 'unconfirmed', null, 2 * hours);
-  // Operator · Health: what a minute tick wrote (api/src/health.ts) on a bad afternoon, and the alerts it holds: a
+  // Operator · Health: what a minute tick wrote (api/src/operator/health/routes.ts) on a bad afternoon, and the alerts it holds: a
   // queue and a job type behind, a pile of failed jobs, a campaign that will take twelve hours, a 45-second request.
   // Synthetic like the abuse rows: the fixture runs no job runner, so nothing overwrites it.
   await db.query(`UPDATE health_state SET rollup=$1::jsonb,generated_at=now(),tick_at=now()`, ["{\"queues\":[{\"name\":\"feedback\",\"depth\":158000,\"oldestSeconds\":1200,\"behind\":true},{\"name\":\"feedback-dlq\",\"depth\":0,\"oldestSeconds\":0,\"behind\":false},{\"name\":\"legacy-feedback-dlq\",\"depth\":0,\"oldestSeconds\":0,\"behind\":false},{\"name\":\"webhooks\",\"depth\":12,\"oldestSeconds\":3,\"behind\":false},{\"name\":\"work\",\"depth\":4,\"oldestSeconds\":1,\"behind\":false}],\"jobs\":[{\"type\":\"mailbox.ingest\",\"pending\":1883,\"oldestSeconds\":780,\"failed\":0,\"error\":null,\"behind\":true},{\"type\":\"mailbox.recoverStaging\",\"pending\":0,\"oldestSeconds\":0,\"failed\":1639,\"error\":\"MAILBOX_STAGING_ENVELOPE_UNKNOWN\",\"behind\":true},{\"type\":\"campaign.run\",\"pending\":1,\"oldestSeconds\":4,\"failed\":0,\"error\":null,\"behind\":false}],\"campaigns\":[{\"id\":\"cmp_cls_health_long\",\"workspaceId\":\"ws_northwind\",\"state\":\"sending\",\"total\":1800000,\"released\":412800,\"rate\":32,\"acceptedRate\":31.6,\"entitled\":160,\"account\":160,\"planned\":40,\"etaSeconds\":43350,\"waiting\":null,\"settled\":388000,\"bounceRate\":0.012,\"behind\":true},{\"id\":\"cmp_cls_health_wait\",\"workspaceId\":\"ws_harbor\",\"state\":\"sending\",\"total\":52000,\"released\":20000,\"rate\":null,\"acceptedRate\":null,\"entitled\":40,\"account\":160,\"planned\":40,\"etaSeconds\":null,\"waiting\":\"hosted_daily_quota\",\"settled\":19400,\"bounceRate\":0.021,\"behind\":false}],\"feedbackLagSeconds\":1200,\"routes\":[{\"route\":\"POST /v1/campaigns/:id/send\",\"count\":3,\"errors\":0,\"p50Ms\":250,\"p95Ms\":45000,\"slowestMs\":45000,\"behind\":true},{\"route\":\"GET /v1/campaigns/:id/stats\",\"count\":45210,\"errors\":0,\"p50Ms\":10,\"p95Ms\":25,\"slowestMs\":310,\"behind\":true},{\"route\":\"POST /v1/emails/send\",\"count\":9120,\"errors\":4,\"p50Ms\":50,\"p95Ms\":250,\"slowestMs\":1900,\"behind\":false},{\"route\":\"GET /v1/emails\",\"count\":640,\"errors\":0,\"p50Ms\":25,\"p95Ms\":100,\"slowestMs\":420,\"behind\":false}],\"errors\":[{\"kind\":\"error\",\"code\":\"MAILBOX_STAGING_ENVELOPE_UNKNOWN\",\"count\":9},{\"kind\":\"code\",\"code\":\"DATABASE_UNAVAILABLE\",\"count\":4},{\"kind\":\"sqlstate\",\"code\":\"57014\",\"count\":4}],\"requests\":{\"count\":55310,\"errors\":4},\"database\":{\"connections\":61,\"maxConnections\":100,\"longTransactions\":1,\"oldestTransactionSeconds\":95,\"slowQueries\":0,\"lockWaits\":2,\"sizeBytes\":105656195481.6,\"diskBytes\":161061273600},\"memory\":{\"streaks\":{},\"campaigns\":{},\"failed\":[]}}"]);

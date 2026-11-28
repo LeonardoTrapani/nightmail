@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
-// Whether a new person can sign up now (api/src/public-stats.ts, GET /v1/public/signups, cached for a minute): when no
+// Whether a new person can sign up now (api/src/analytics/public-stats.ts, GET /v1/public/signups, cached for a minute): when no
 // place is open, a visitor's way in says Join the waitlist. Asked once a page load, by the first visitor's button that
 // shows; until it answers, and if it fails, sign-ups count as open, as the page was painted.
 let full = false, asked = false

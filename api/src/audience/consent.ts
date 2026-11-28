@@ -6,9 +6,9 @@ import { ApiError } from '../core/errors.js';
 import { rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { lists, contacts, listMembers, listCounts, consentAudit } from '../db/audience.js';
-import { enqueue } from '../jobs.js';
-import { recordTopicChoices, topicStates } from '../topics.js';
-import { skippedRisk, type Risk, staticRiskSql, peekHygieneLists, hygieneLists } from '../list-hygiene.js';
+import { enqueue } from '../core/jobs.js';
+import { recordTopicChoices, topicStates } from './topics.js';
+import { skippedRisk, type Risk, staticRiskSql, peekHygieneLists, hygieneLists } from './hygiene/lists.js';
 import { type listColumns, scope, Email, type ContactQuery, CONTACT_LIST_IDS_PAGE_MAX, contactBody, AUDIENCE_READ_MAX_BYTES, scopeValues, ContactInput, PropertiesInput } from './schemas.js';
 import { inList } from './segments.js';
 

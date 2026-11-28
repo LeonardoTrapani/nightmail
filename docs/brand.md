@@ -21,7 +21,7 @@ Each file comes in a light version (`-light`, ink `#0a0a0a`, for a pale backgrou
 
 `node scripts/brand-assets.mjs` in `app/` builds `favicon.svg`, `favicon-dark.svg`, `favicon.ico` and the four home-screen icons from the stamp files in `app/public/brand/` (the tab icon from the stamp's moon). Run it after changing a mark.
 
-Use PNGs in email, because many mail clients don't show SVG. No email Nightmail sends carries a logo today (account notices are words and one button, `api/src/notices.ts`). One that does should take a PNG of the light lockup or stamp, at twice its size in the message, on its own paper (`#fafafa`) rectangle with at least half the cap height of padding round it, so a client that darkens the message does not leave ink on a dark canvas.
+Use PNGs in email, because many mail clients don't show SVG. No email Nightmail sends carries a logo today (account notices are words and one button, `api/src/auth/customer-notices.ts`). One that does should take a PNG of the light lockup or stamp, at twice its size in the message, on its own paper (`#fafafa`) rectangle with at least half the cap height of padding round it, so a client that darkens the message does not leave ink on a dark canvas.
 
 ## Colour
 

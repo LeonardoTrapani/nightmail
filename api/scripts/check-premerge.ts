@@ -204,16 +204,16 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
   let hits = 0;
   for (const path of scanned) readFileSync(new URL(path, api), 'utf8').split('\n').forEach((text, i) => {
     if (text.includes('premerge-identity: allowed')) return;
-    for (const [pattern, why] of forbidden) if (pattern.test(text)) hits++, fail('Identity', `${text.match(pattern)![0]} ${why}. Identity is (issuer, subject): admit or link a person by subject (see api/src/account-policy.ts), never by address.`, `api/${path}`, i + 1);
+    for (const [pattern, why] of forbidden) if (pattern.test(text)) hits++, fail('Identity', `${text.match(pattern)![0]} ${why}. Identity is (issuer, subject): admit or link a person by subject (see api/src/auth/account-policy.ts), never by address.`, `api/${path}`, i + 1);
   });
   if (!hits) console.log(`Identity: ${scanned.length} API, script and OIDC migration files admit and link people by subject only.`);
 }
 
 // 7. Every operation states the permission it needs: x-nightmail-permission in openapi.json, from the table in
-// src/operation-permissions.ts, which the acceptance test "permission table" checks against what REST enforces.
+// src/core/operation-permissions.ts, which the acceptance test "permission table" checks against what REST enforces.
 {
-  const before = failed, file = 'api/src/operation-permissions.ts';
-  const { OPERATION_PERMISSIONS, permissionExtension } = await import('../src/operation-permissions.js'), { PERMISSIONS } = await import('../src/core/errors.js');
+  const before = failed, file = 'api/src/core/operation-permissions.ts';
+  const { OPERATION_PERMISSIONS, permissionExtension } = await import('../src/core/operation-permissions.js'), { PERMISSIONS } = await import('../src/core/errors.js');
   const spec = registeredDocument as { paths: Record<string, Record<string, Record<string, unknown> & { operationId?: string }>> };
   const operations = Object.values(spec.paths).flatMap(item => Object.values(item)).filter(op => op.operationId);
   const valid = (row: Record<string, unknown> | undefined) => !!row && (row.access ? ['public', 'staff', 'any'].includes(String(row.access)) && Object.keys(row).every(k => ['access', 'text'].includes(k))
@@ -475,18 +475,18 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
   const registries = await Promise.all([
     import('../src/sending/jobs.js').then(m => ['api/src/sending/jobs.ts', m.jobHandlers] as const),
     import('../src/webhooks/operations.js').then(m => ['api/src/webhooks/operations.ts', m.operationJobs] as const),
-    import('../src/ses-regions.js').then(m => ['api/src/ses-regions.ts', m.sesRegionJobs] as const),
-    import('../src/reputation-alerts.js').then(m => ['api/src/reputation-alerts.ts', m.reputationAlertJobs] as const),
-    import('../src/operator-alerts.js').then(m => ['api/src/operator-alerts.ts', m.operatorAlertJobs] as const),
-    import('../src/mailbox-events.js').then(m => ['api/src/mailbox-events.ts', m.mailboxEventJobs] as const),
-    import('../src/mailbox-setup.js').then(m => ['api/src/mailbox-setup.ts', m.mailboxSetupJobs] as const),
-    import('../src/mailbox-ingest.js').then(m => ['api/src/mailbox-ingest.ts', m.mailboxIngestJobs] as const),
-    import('../src/standing.js').then(m => ['api/src/standing.ts', m.standingJobs] as const),
-    import('../src/newsletters.js').then(m => ['api/src/newsletters.ts', m.newsletterJobs] as const),
+    import('../src/ses/regions.js').then(m => ['api/src/ses/regions.ts', m.sesRegionJobs] as const),
+    import('../src/standing/reputation-alerts.js').then(m => ['api/src/standing/reputation-alerts.ts', m.reputationAlertJobs] as const),
+    import('../src/operator/alerts.js').then(m => ['api/src/operator/alerts.ts', m.operatorAlertJobs] as const),
+    import('../src/mailbox/events.js').then(m => ['api/src/mailbox/events.ts', m.mailboxEventJobs] as const),
+    import('../src/mailbox/setup.js').then(m => ['api/src/mailbox/setup.ts', m.mailboxSetupJobs] as const),
+    import('../src/mailbox/ingest/pipeline.js').then(m => ['api/src/mailbox/ingest/pipeline.ts', m.mailboxIngestJobs] as const),
+    import('../src/standing/engine.js').then(m => ['api/src/standing/engine.ts', m.standingJobs] as const),
+    import('../src/campaigns/newsletters.js').then(m => ['api/src/campaigns/newsletters.ts', m.newsletterJobs] as const),
     import('../src/billing/jobs.js').then(m => ['api/src/billing/jobs.ts', m.billingJobs] as const),
-    import('../src/account-notices.js').then(m => ['api/src/account-notices.ts', m.accountNoticeJobs] as const),
-    import('../src/signups.js').then(m => ['api/src/signups.ts', m.signupJobs] as const),
-    import('../src/byo-regional.js').then(m => ['api/src/byo-regional.ts', m.regionalByoJobs] as const),
+    import('../src/auth/notices.js').then(m => ['api/src/auth/notices.ts', m.accountNoticeJobs] as const),
+    import('../src/auth/signups.js').then(m => ['api/src/auth/signups.ts', m.signupJobs] as const),
+    import('../src/ses/byo/regional.js').then(m => ['api/src/ses/byo/regional.ts', m.regionalByoJobs] as const),
   ]);
   for (const [file, map] of registries) for (const type of Object.keys(map)) record(type, file);
   for (const [type, file] of [...types.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -514,7 +514,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
 }
 
 // 13. Accepted mail is stamped with clock_timestamp() inside the statement that writes it. The abuse sample records how
-// far it read a workspace (src/abuse.ts sampleBound) and relies on it: such a statement takes its write lock on
+// far it read a workspace (src/operator/abuse/monitor.ts sampleBound) and relies on it: such a statement takes its write lock on
 // sending_email_events when it starts, before any row is stamped, so a stamp is never earlier than the lock. A stamp
 // from now(), transaction_timestamp() or current_timestamp (the transaction's start, maybe long before the lock), from
 // statement_timestamp() (the statement's start, just before its lock), from the column's default now() or from another
@@ -581,7 +581,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
       if (k < 0) { fail('Accepted mail stamp', 'This insert into sending_email_events leaves created_at to the column default now(), its transaction\'s start. Give it clock_timestamp() for accepted mail in the statement, or put /* premerge-accepted: never (why) */ right after its column list if it never writes accepted mail.', where, line); continue; }
       const items = projection(text, end), value = items?.[k];
       if (!items || items.length !== columns.length || value === undefined) { fail('Accepted mail stamp', `Can't read what this insert into sending_email_events puts in created_at (${items ? `${items.length} values for ${columns.length} columns` : 'no SELECT or VALUES list'}). Write it as INSERT ... (columns) SELECT/VALUES with created_at's value in its place.`, where, line); continue; }
-      if (!stampsAccepted(value)) { fail('Accepted mail stamp', `This insert into sending_email_events stamps created_at with ${value.slice(0, 120)}. Accepted mail (not simulated) must get clock_timestamp() there, in the statement that writes it (or CASE WHEN type='accepted' AND NOT simulated THEN clock_timestamp() ELSE ... END): the abuse sample's mark relies on it (src/abuse.ts sampleBound).`, where, line); continue; }
+      if (!stampsAccepted(value)) { fail('Accepted mail stamp', `This insert into sending_email_events stamps created_at with ${value.slice(0, 120)}. Accepted mail (not simulated) must get clock_timestamp() there, in the statement that writes it (or CASE WHEN type='accepted' AND NOT simulated THEN clock_timestamp() ELSE ... END): the abuse sample's mark relies on it (src/operator/abuse/monitor.ts sampleBound).`, where, line); continue; }
       stamped++;
     }
   }
@@ -604,8 +604,8 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
 // 15. Every non-internal POST returning 201 accepts Idempotency-Key (via the create middleware or an explicit
 // Idempotency-Key header parameter), unless it is in the documented opt-out set below.
 {
-  const before = failed, file = 'api/src/idempotency.ts';
-  const { createKeyRoute } = await import('../src/idempotency.js');
+  const before = failed, file = 'api/src/core/idempotency.ts';
+  const { createKeyRoute } = await import('../src/core/idempotency.js');
   const spec = registeredDocument as { paths: Record<string, Record<string, { operationId?: string; parameters?: Array<{ in?: string; name?: string }>; responses?: Record<string, unknown> }>> };
   const optOut: Record<string, string> = {
     createAgentSetupToken: 'ephemeral dashboard setup token (no durable resource)',

@@ -3,7 +3,7 @@
     "label": "lc-1-accounting-cancel-drops-unexpanded",
     "rule": "lifecycle.accounting-exact",
     "checker": "campaign-lifecycle",
-    "file": "api/src/states.ts",
+    "file": "api/src/core/states.ts",
     "old": "canceled=canceled+(total-expanded)",
     "neu": "canceled=canceled"
   },
@@ -27,7 +27,7 @@
     "label": "lc-4-pause-broken-while-preparing",
     "rule": "lifecycle.controls-responsive",
     "checker": "campaign-lifecycle",
-    "file": "api/src/states.ts",
+    "file": "api/src/core/states.ts",
     "old": "export const CAMPAIGN_RUNNING = ['preparing', 'scheduled', 'sending'] as const satisfies readonly RunningState[];",
     "neu": "export const CAMPAIGN_RUNNING = ['scheduled', 'sending'] as const satisfies readonly RunningState[];"
   },
@@ -43,7 +43,7 @@
     "label": "lc-6-stuck-in-sending-never-done",
     "rule": "lifecycle.never-stuck",
     "checker": "campaign-lifecycle",
-    "file": "api/src/states.ts",
+    "file": "api/src/core/states.ts",
     "old": "WHERE c.workspace_id=x.workspace_id AND c.id=x.campaign_id AND c.state='sending' AND c.expanded=c.total",
     "neu": "WHERE c.workspace_id=x.workspace_id AND c.id=x.campaign_id AND c.state='sending' AND c.expanded>c.total"
   },

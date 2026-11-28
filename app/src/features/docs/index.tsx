@@ -13,10 +13,10 @@ import { DocsArticleSkeleton, useDocsAudience } from './frame'
 import { openApiQuery } from './openapi'
 import { docsTitle, operationDescription, operationEntries, tagTitle } from './meta'
 import './docs.css'
-import { dashboardReference } from '../../../../api/src/dashboard-reference'
+import { dashboardReference } from '../../../../api/src/docs/dashboard-reference'
 import { productName, productSlug, publicOrigin, sdkPackage } from '../../../../api/src/brand'
 import { useShellTakeover } from '../../lib/shell-takeover'
-import { describeBody, resolveSchema, responseRows, schemaType, type Field } from '../../../../api/src/schema-fields'
+import { describeBody, resolveSchema, responseRows, schemaType, type Field } from '../../../../api/src/docs/schema-fields'
 
 type Schema = Record<string, any>
 export type Operation = { id: string; method: string; path: string; tag: string; summary: string; description: string; permission?: string; parameters: Schema[]; requestBody?: Schema; responses: Record<string, Schema>; samples: {lang: string; label: string; source: string}[] }

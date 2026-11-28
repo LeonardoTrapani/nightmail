@@ -1,17 +1,17 @@
-import {gatewayLane} from './protocol-admission.js';
+import {gatewayLane} from './protocol/admission.js';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getPath } from 'hono/utils/url';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
-import { flushCounters } from './health-counters.js';
+import { flushCounters } from './operator/health/counters.js';
 import { closeAfterRefusal, nodeLogFacetLane, nodeRuntime } from './adapters/node.js';
 import { sql } from 'drizzle-orm';
 import { dispatchWakeKey } from './sending/dispatcher.js';
 import { clientIpHeader, clientNetworkHeader, legacyClientIpHeaders } from './brand.js';
-import { oldDashboardReference } from './dashboard-reference.js';
-import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './site-index.js';
+import { oldDashboardReference } from './docs/dashboard-reference.js';
+import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { admissionDenied, admissionPeer, digest, guardPublicRequest, snsIngress } from './core/http.js';
 import { ApiError, logError } from './core/errors.js';
 import { log, setLogContext } from './log.js';
@@ -36,7 +36,7 @@ async function dashboardFile(request: Request, path: string, response: Response)
   // A missing /assets/ file falls back to the HTML shell: never cache that answer.
   // (HTML is never transformed on the way, as on Cloudflare: src/worker.ts, untransformed.)
   headers.set('cache-control', asset ? 'public, max-age=31536000, immutable' : font ? 'public, max-age=86400, stale-while-revalidate=604800' : 'no-cache, no-transform');
-  // Fonts load cross-origin too: in webmail, from the account emails (src/notices.ts), as app/asset-headers.ts serves them.
+  // Fonts load cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts), as app/asset-headers.ts serves them.
   if (font) headers.set('access-control-allow-origin', '*');
   if (!asset || !/\.(?:js|css|svg|json|map)$/.test(path)) return new Response(response.body, { status: 200, headers });
   return encode(request, path, response, headers, '');
@@ -72,7 +72,7 @@ try {
   runtime.dispatch = async (region, account, _count, _kind, priority) => {
     if (priority) await runtime.db.execute(sql`SELECT pg_notify('bane_priority', ${dispatchWakeKey(region, account)})`);
   };
-  // The request counters (src/health-counters.ts), written every 20 seconds for the runner's health tick.
+  // The request counters (src/operator/health/counters.ts), written every 20 seconds for the runner's health tick.
   setInterval(() => void flushCounters(runtime.db), 20_000).unref();
   const publicRoot = fileURLToPath(new URL('../public/', import.meta.url));
   const assets = serveStatic({ root: publicRoot });
@@ -81,7 +81,7 @@ try {
   const pages = serveStatic({ root: publicRoot, rewriteRequestPath: path => `${path.replace(/\/+$/, '')}.html` });
   // "/" on a multi-tenant installation is the homepage: home.html, as the Worker answers it (src/worker.ts).
   const homepage = runtime.config.multiTenant && existsSync(`${publicRoot}home.html`) ? serveStatic({ path: `${publicRoot}home.html` }) : null;
-  // The website's own pages for /llms.txt, as the Worker adds them (src/site-index.ts).
+  // The website's own pages for /llms.txt, as the Worker adds them (src/docs/site-index.ts).
   const siteIndex = existsSync(`${publicRoot}${SITE_INDEX.slice(1)}`) ? readFileSync(`${publicRoot}${SITE_INDEX.slice(1)}`, 'utf8') : '';
   const app = createApp({ fallback: async (c, next) => {
     // API failures must remain JSON, never an apparently successful SPA response.

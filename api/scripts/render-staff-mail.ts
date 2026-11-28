@@ -1,4 +1,4 @@
-// Renders the emails support sends staff (src/support-staff-mail.ts), for review: each built from synthetic cases as the
+// Renders the emails support sends staff (src/support/staff-mail.ts), for review: each built from synthetic cases as the
 // planner builds them, shown through the product's mail-client emulation (src/email-preview). Nothing is sent and no
 // database is read.
 //   node --import tsx scripts/render-staff-mail.ts <out-dir>
@@ -7,8 +7,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { publicOrigin } from '../src/brand.js';
 import { emulate, type Client } from '../src/email-preview/index.js';
-import type { Notice } from '../src/notices.js';
-import { conversationEmail, feedbackEmail, needOf, subjectOf, unroutedEmail, whoOf, type StaffRow } from '../src/support-staff-mail.js';
+import type { Notice } from '../src/auth/customer-notices.js';
+import { conversationEmail, feedbackEmail, needOf, subjectOf, unroutedEmail, whoOf, type StaffRow } from '../src/support/staff-mail.js';
 
 const out = process.argv[2];
 if (!out) throw new Error('Usage: node --import tsx scripts/render-staff-mail.ts <out-dir>');

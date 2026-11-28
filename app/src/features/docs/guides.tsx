@@ -6,8 +6,8 @@ import { Link } from 'react-router'
 import { CopyAction } from '../../components/motion'
 import { builtins, ctxFields, emailFields, endpointPayloads, RITUALS_PER_ADDRESS, type Field } from '../../../../api/src/ritual-schema'
 import { webhookSignatureGuide } from '../../../../api/src/webhook-signature-guide'
-import { agentSetupGuide } from '../../../../api/src/agent-setup-guide'
-import { builtinDomainGuide } from '../../../../api/src/builtin-limits'
+import { agentSetupGuide } from '../../../../api/src/agent/setup-guide'
+import { builtinDomainGuide } from '../../../../api/src/domains/builtin-limits'
 import { GUIDE_NAMES } from './guide-names'
 import { McpSetup } from './agent-setup'
 import { credentials } from './credentials'
@@ -235,7 +235,7 @@ export const guides: Guide[] = [
     </>,
   },
   {
-    // The same words and code as /docs.md and /llms.txt (api/src/agent-setup-guide.ts).
+    // The same words and code as /docs.md and /llms.txt (api/src/agent/setup-guide.ts).
     ...named(agentSetupGuide.id),
     body: () => <Section title="A setup token or a device code">
       <p>{agentSetupGuide.text}</p>
@@ -244,7 +244,7 @@ export const guides: Guide[] = [
     </Section>,
   },
   {
-    // The same words as /docs.md and /llms.txt (api/src/builtin-limits.ts).
+    // The same words as /docs.md and /llms.txt (api/src/domains/builtin-limits.ts).
     ...named(builtinDomainGuide.id),
     body: () => <Section title="What it sends">
       <p>{builtinDomainGuide.text}</p>

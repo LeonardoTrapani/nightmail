@@ -6,7 +6,7 @@ import './limits.css'
 
 // A workspace's own limit in three short lines: what it is now, why, and what raises it (or keeps it off), then the
 // pace. Overview's daily limit dialog shows them all, and the score explainer the limit and what raises it. The cases
-// follow the order admission applies them (api/src/sender-score.ts scoreView): the built-in domain's cap, a resume's
+// follow the order admission applies them (api/src/standing/sender-score.ts scoreView): the built-in domain's cap, a resume's
 // lower limit, an operator's override, a freeze from a warning or a second pause, the evaluation, then the score's band.
 // `next` is what raises the limit (a sentence that stands alone, as the explainer shows it), what keeps it off, or what
 // follows a limit that ends on its own.

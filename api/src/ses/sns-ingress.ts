@@ -5,11 +5,11 @@ import { ApiError, logError, errors, wrapModuleLoad, ModuleLoadError } from '../
 import { response } from '../core/http.js';
 import { log } from '../log.js';
 import type { Runtime, App } from '../core/types.js';
-import { poolSends, poolReceives, connectionReady } from '../states.js';
-import { resolveRegionRuntime } from '../ses-region-state.js';
-import { feedbackUrl, byoFeedbackUrl, awsError } from '../ses-setup.js';
+import { poolSends, poolReceives, connectionReady } from '../core/states.js';
+import { resolveRegionRuntime } from './region-state.js';
+import { feedbackUrl, byoFeedbackUrl, awsError } from './setup.js';
 import { clientIpHeader, productName } from '../brand.js';
-import { TAG_PREFIX } from '../resource-tags.js';
+import { TAG_PREFIX } from '../core/resource-tags.js';
 import { verifySesAccount, sesFeedbackIdentity, loadSendingOps, routineInput } from './feedback.js';
 
 const snsSchema = z.object({ Type: z.enum(['Notification', 'SubscriptionConfirmation', 'UnsubscribeConfirmation']), MessageId: z.string().min(1).max(200), TopicArn: z.string().min(1).max(300), Message: z.string().max(262144), Timestamp: z.string().datetime(), SignatureVersion: z.enum(['1', '2']), Signature: z.string().min(1).max(4096), SigningCertURL: z.string().url().max(2048), Subject: z.string().max(1000).optional(), SubscribeURL: z.string().url().max(4096).optional(), Token: z.string().max(4096).optional() }).openapi('SnsSignedEnvelope');
@@ -218,7 +218,7 @@ export function registerPublicEvents(app: App) {
       return c.json({ accepted: true }, 202);
     }
     if (envelope.Type !== 'Notification') return c.json({ accepted: false }, 202);
-    if (await (await wrapModuleLoad(() => import('../byo-regional.js'))).stackNotification(c.env, envelope.Message)) try { await c.env.wake?.(1); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED' }); }
+    if (await (await wrapModuleLoad(() => import('./byo/regional.js'))).stackNotification(c.env, envelope.Message)) try { await c.env.wake?.(1); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED' }); }
     return c.json({ accepted: true }, 202);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/events/ses', operationId: 'receiveSesSnsEvent', tags: ['Events'], security: [], request: { body: { required: true, content: { 'application/json': { schema: snsSchema }, 'text/plain': { schema: z.string().openapi('SnsPlainTextEnvelope') } } } }, responses: { 202: response(SnsAccepted), ...errors } }), async c => {
@@ -230,7 +230,7 @@ export function registerPublicEvents(app: App) {
     // Both entry points overwrite this header with the socket/edge peer (IPv6 /64).
     const trusted = await verifySns(envelope, c.env, c.req.header(clientIpHeader) ?? 'unknown');
     // Region settings may come from a 30 s cache: a topic or account provisioned since then is re-checked fresh.
-    let stack: Awaited<ReturnType<typeof import('../provider-connections.js').byoStackTopic>>;
+    let stack: Awaited<ReturnType<typeof import('./byo/connections.js').byoStackTopic>>;
     let binding:TopicBinding|undefined;
     if (c.env.config.multiTenant && envelope.Type==='SubscriptionConfirmation' && c.env.config.platformAccount) {
       const account=c.env.config.platformAccount, region=trusted.region;
@@ -251,7 +251,7 @@ export function registerPublicEvents(app: App) {
       }
     }
     if (c.env.config.multiTenant) {
-      if (envelope.Type==='SubscriptionConfirmation') stack=await (await wrapModuleLoad(() => import('../provider-connections.js'))).byoStackTopic(c.env,envelope.TopicArn);
+      if (envelope.Type==='SubscriptionConfirmation') stack=await (await wrapModuleLoad(() => import('./byo/connections.js'))).byoStackTopic(c.env,envelope.TopicArn);
       binding=stack ? undefined : await sendingTopic(c.env,envelope.TopicArn,envelope.Type==='SubscriptionConfirmation');
       if (!stack && !binding) throw new ApiError(403,'SNS_TOPIC_NOT_ALLOWED','This SNS topic is not registered for the account and region.');
       c.env={...c.env,config:{...c.env.config,snsTopicArns:[envelope.TopicArn],inboundTopicArns:binding?.inbound?[envelope.TopicArn]:[]}};
@@ -299,19 +299,19 @@ export function registerPublicEvents(app: App) {
     let message: unknown; try { message = JSON.parse(envelope.Message); } catch { throw new ApiError(400, 'SES_INVALID_EVENT', 'SNS Message must contain a SES JSON event.'); }
     // Mailbox receipt notifications arrive on a separate Nightmail-owned topic and carry no sending account.
     if (c.env.config.inboundTopicArns?.includes(envelope.TopicArn)) {
-      const {acceptInboundNotification,wakeReceivedMail}=await wrapModuleLoad(() => import('../mailbox-receipts.js'));
+      const {acceptInboundNotification,wakeReceivedMail}=await wrapModuleLoad(() => import('../mailbox/ingest/receipts.js'));
       const runnable = await acceptInboundNotification(c.env, { topicArn: envelope.TopicArn, region: trusted.region, message });
       try { await wakeReceivedMail(c.env,runnable); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Mailbox ingestion remains durable.' }); }
       return c.json({ accepted: true }, 202);
     }
     // An SES tenant status event (EventBridge) has no mail object: it is judged by its topic, account, region and an
-    // owned tenant ARN (src/standing.ts), before the mail checks below; both ingress paths use the same check.
-    const tenantEvent = c.env.config.multiTenant && (message as { source?: unknown } | null)?.source === 'aws.ses' ? (await import('../standing.js')).tenantStatusEvent(message as Record<string, unknown>) : null;
+    // owned tenant ARN (src/standing/engine.ts), before the mail checks below; both ingress paths use the same check.
+    const tenantEvent = c.env.config.multiTenant && (message as { source?: unknown } | null)?.source === 'aws.ses' ? (await import('../standing/engine.js')).tenantStatusEvent(message as Record<string, unknown>) : null;
     if (tenantEvent) {
       if (binding?.kind !== 'shared') throw new ApiError(403, 'SNS_TOPIC_NOT_ALLOWED', `SES tenant status events are accepted only from a ${productName}-owned shared feedback topic.`);
       const tenantItem = { message: message as Record<string, unknown>, topicArn: envelope.TopicArn, messageId: envelope.MessageId, region: trusted.region, topicKind: 'shared' as const };
       if (c.env.feedback) { await c.env.feedback.enqueue([tenantItem]); return c.json({ accepted: true }, 202); }
-      const refused = await (await import('../standing.js')).ingestTenantStatus(c.env, tenantEvent, tenantItem);
+      const refused = await (await import('../standing/engine.js')).ingestTenantStatus(c.env, tenantEvent, tenantItem);
       if (refused) throw new ApiError(403, refused, `This SES tenant status event does not match a tenant ${productName} owns on this topic.`);
       return c.json({ accepted: true }, 202);
     }

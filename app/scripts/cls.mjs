@@ -60,7 +60,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { liveSource, seed, start } from './cls-fixture.mjs';
-import { isPublicPage } from '../../api/src/site-index.ts';
+import { isPublicPage } from '../../api/src/docs/site-index.ts';
 
 // The comparisons' look this build has: from their data unless VITE_PRICE_PAGES=board (features/pricing/page/switch.ts
 // reads the same variable).
@@ -219,7 +219,7 @@ const pages = ids => [
   ['Domain · custom MAIL FROM', `/domains/${ids.sendingDomain}`, { from: '/domains' }],
   // Added two hours ago, its records still missing at its DNS host: the setup banner over the records (Overview · setup shows it too).
   ['Domain · records missing', `/domains/${ids.stuckDomain}`, { user: 'nia', from: '/domains' }],
-  // The built-in domain: first in the list with its badge, and its page with no records (api/src/builtin-domain.ts).
+  // The built-in domain: first in the list with its badge, and its page with no records (api/src/domains/builtin-domain.ts).
   ['Domains · built-in', '/domains', { user: 'pia', skipped: 'ws_skipped', from: '/overview' }],
   ['Domain · built-in', `/domains/${ids.builtinDomain}`, { user: 'pia', skipped: 'ws_skipped', from: '/domains' }],
   // Every record in public DNS, SES not verified yet: "Your records are correct" over the records.
@@ -320,7 +320,7 @@ const pages = ids => [
   // an old address (/docs#guide-rituals) is the app's from the start, which moves it.
   ['Docs · signed out MCP guide', '/docs/mcp', { user: null }],
   // A body in variants (each folded under its title) and one merged from a shared schema and its own fields
-  // (api/src/schema-fields.ts), each listed field by field.
+  // (api/src/docs/schema-fields.ts), each listed field by field.
   ['Docs · signed out operation with variants', '/docs/api/createEndpoint', { user: null }],
   ['Docs · signed out operation with a merged body', '/docs/api/getInboundMessage', { user: null }],
   ['Docs · signed out keys guide', '/docs/keys', { user: null }],
@@ -355,7 +355,7 @@ const pages = ids => [
   ['Onboarding · AWS production access', '/onboarding', { user: 'di', dialog: 'Request production access' }],
   ['Onboarding · AWS setting up', '/onboarding', { user: 'ed' }],
   ['Onboarding · AWS disconnecting', '/onboarding', { user: 'hal' }],
-  // Approving an agent's device code (features/connect, api/src/agent-setup.ts): from the link the agent shows, with its
+  // Approving an agent's device code (features/connect, api/src/agent/setup.ts): from the link the agent shows, with its
   // code, and without one, where the code is typed.
   ['Connect · agent code', `/connect?code=${ids.deviceCode}`, {}],
   ['Connect · type a code', '/connect', {}],
@@ -371,7 +371,7 @@ const pages = ids => [
   ['Signed out · page not found', '/no-such-page', { user: null, notFound: true }],
   // The link an agent shows, opened signed out: it says an agent is waiting, with its code, before the sign-in.
   ['Signed out · connect', `/connect?code=${ids.deviceCode}`, { user: null }],
-  // A hosted sign-in nothing admitted lands here, with its address in a short-lived cookie (api/src/account-login.ts).
+  // A hosted sign-in nothing admitted lands here, with its address in a short-lived cookie (api/src/auth/account-login.ts).
   ['Signed out · waitlist', '/?auth=waitlist&position=4', { user: null, waitlist: 'mara.quinn@example.net' }],
   // The same refusal for a GitHub or password sign-in that showed nothing of its address, with a place open for it: a
   // sign-in link to it in one click.
@@ -1284,7 +1284,7 @@ async function measure(browser, job, fx) {
     page.on('request', request => {
       const url = request.url();
       if (/^https?:\/\//i.test(url) && !url.startsWith(origin)) problems.push(`external request ${url}`);
-      // Every public page, as public/theme.js and data/live.ts read them (api/src/site-index.ts, PUBLIC_PAGE).
+      // Every public page, as public/theme.js and data/live.ts read them (api/src/docs/site-index.ts, PUBLIC_PAGE).
       if (!job.user && url === origin + '/v1/me' && isPublicPage(new URL(page.url()).pathname))
         problems.push('Public page asked for /v1/me without a sign-in hint');
     });

@@ -1,5 +1,5 @@
-import { recordAudit, auditInsert, auditContext } from '../audit.js';
-import { approvalField, tiedNextStep, tieAllows } from '../approval-ties.js';
+import { recordAudit, auditInsert, auditContext } from '../auth/audit.js';
+import { approvalField, tiedNextStep, tieAllows } from '../mcp/approval-ties.js';
 import { z, createRoute } from '@hono/zod-openapi';
 import { and, eq, lt, desc, sql, asc } from 'drizzle-orm';
 import { WebhookUrlHint, webhookUrlHint } from '../core/access.js';
@@ -7,9 +7,9 @@ import { ApiError, redactCapabilityData, notFound, errors, denied } from '../cor
 import { region } from '../core/ses.js';
 import { id, rowId, security, PageQuery, response, json, IdParams, chargeBudget, readCursor, nextCursor } from '../core/http.js';
 import type { Database, Actor, Runtime, DbExecutor, App, JobHandler } from '../core/types.js';
-import { chargeManualDelivery, enqueue, WEBHOOK_ATTEMPTS, JobDeferred, webhookClaimCtes, claimedWithWebhooks } from '../jobs.js';
-import { refusedForGood, retryAfterMs, ActionRetry } from '../ritual-retry.js';
-import { withRegionSettings } from '../ses-region-state.js';
+import { chargeManualDelivery, enqueue, WEBHOOK_ATTEMPTS, JobDeferred, webhookClaimCtes, claimedWithWebhooks } from '../core/jobs.js';
+import { refusedForGood, retryAfterMs, ActionRetry } from '../rituals/retry.js';
+import { withRegionSettings } from '../ses/region-state.js';
 import { eventTypes, webhookSecretAudit, deliveries, webhooks, type PublishedEvent, deliveryAttempts } from '../db/operations.js';
 import { webhookUserAgent, webhookTestHeaders } from '../brand.js';
 import { eventSchema } from '../ses/feedback.js';
@@ -217,6 +217,6 @@ export const webhookJob: JobHandler = async (runtime, payload, job) => {
       WHERE workspace_id=${job.workspaceId} AND operation_deliveries.id=${delivery.delivery_id} AND generation=${delivery.generation})`;
   if (job.recordWithSettlement) job.recordWithSettlement(records);
   else await runtime.db.execute(sql`WITH settled AS (SELECT 1), ${records} SELECT 1`);
-  // A retry waits at least the endpoint's Retry-After (src/jobs.ts retryDelay).
+  // A retry waits at least the endpoint's Retry-After (src/core/jobs.ts retryDelay).
   if (error && !inactive) throw retry ? new ActionRetry(error, afterMs) : new ApiError(503, error, 'Webhook delivery failed; inspect the stored delivery attempts.', undefined, false);
 };

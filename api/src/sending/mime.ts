@@ -5,16 +5,16 @@ import { id } from '../core/http.js';
 import type { AttachmentTypes, Runtime, Actor, DbExecutor, Ctx, Storage } from '../core/types.js';
 import type { Attachment } from '@aws-sdk/client-sesv2';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
-import { uploadReservation } from '../upload-reservation.js';
-import { uploadKey } from '../storage-keys.js';
+import { uploadReservation } from '../core/upload-reservation.js';
+import { uploadKey } from '../core/storage-keys.js';
 import { attachments, attachmentLinks, type EmailSnapshot } from '../db/sending.js';
-import { metadataInvalid, quoted, sizeText, mib, decodedDisplayName, fileTooLarge, MAX_ATTACHMENT_BYTES, type AttachmentMetadataInput, validateAttachment, AttachmentMetadata, invalidMetadataFields } from '../outbound-content.js';
-import { idempotent } from '../idempotency.js';
-import { type Admitted, type Refused, duplicateAttachment } from '../admission.js';
-import { SEND_LIMITS, estimatedMimeBytes } from '../send-limits.js';
-import { registerMemoryCache, fitMemoryCaches } from '../isolate-memory.js';
-import { isBuiltinHost } from '../builtin-domain.js';
-import { ATTACHMENT_LIMITS_TEXT } from '../attachment-limits.js';
+import { metadataInvalid, quoted, sizeText, mib, decodedDisplayName, fileTooLarge, MAX_ATTACHMENT_BYTES, type AttachmentMetadataInput, validateAttachment, AttachmentMetadata, invalidMetadataFields } from './outbound-content.js';
+import { idempotent } from '../core/idempotency.js';
+import { type Admitted, type Refused, duplicateAttachment } from './admission.js';
+import { SEND_LIMITS, estimatedMimeBytes } from './limits.js';
+import { registerMemoryCache, fitMemoryCaches } from '../core/isolate-memory.js';
+import { isBuiltinHost } from '../domains/builtin-domain.js';
+import { ATTACHMENT_LIMITS_TEXT } from './attachment-limits.js';
 import { scope, scopedAttachment, Address, FromName, type HtmlParser, CAMPAIGN_RENDERER_VERSION, loadParse5, MAX_BODY, loadBoundedHtml, keyed, AttachmentInfo } from './schemas.js';
 import type { Outgoing } from './front-door.js';
 
@@ -443,7 +443,7 @@ export async function storeAttachmentBytes(runtime: Runtime, a: Pick<Actor,'work
 export async function bytesDigest(bytes: Uint8Array) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)), n => n.toString(16).padStart(2, '0')).join(''); }
 // Fully verified bytes are reused across invocations sharing the same bucket binding (its cacheScope), in one
 // least-recently-used cache for the isolate of at most SEND_LIMITS.attachmentCacheBytes. Its bytes count against the
-// isolate's memory budget (src/isolate-memory.ts), which drops the oldest when a reservation needs their room.
+// isolate's memory budget (src/core/isolate-memory.ts), which drops the oldest when a reservation needs their room.
 // Pending reads remain local to each Storage wrapper/invocation: Workers cannot await I/O owned by a different request.
 const attachmentScopes = new WeakMap<object, number>();
 let attachmentScopeCount = 0;

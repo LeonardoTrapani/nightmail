@@ -4,8 +4,8 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { postgresConnection } from '../src/adapters/node.js';
 import { setting } from '../src/brand.js';
-import { BUILTIN_APEX_LOCALS } from '../src/builtin-limits.js';
-import { ensureBuiltinApex, resetBuiltinBreaker, revokeBuiltinDomain } from '../src/builtin-domain.js';
+import { BUILTIN_APEX_LOCALS } from '../src/domains/builtin-limits.js';
+import { ensureBuiltinApex, resetBuiltinBreaker, revokeBuiltinDomain } from '../src/domains/builtin-domain.js';
 
 // No API endpoint. Operator actions on built-in domains; a dry run shows what would change, --apply needs a reason,
 // which is written to hosted_operator_audit with the signed-in operator.

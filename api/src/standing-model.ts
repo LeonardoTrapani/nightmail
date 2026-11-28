@@ -491,7 +491,7 @@ export type ReadinessFacts = {
   lines?: RampLines;
 };
 /**
- * How the review sizes a ramp. The defaults are RAMP's; the private NIGHTMAIL_RAMP setting (src/ramp-lines.ts) overrides
+ * How the review sizes a ramp. The defaults are RAMP's; the private NIGHTMAIL_RAMP setting (src/standing/ramp-lines.ts) overrides
  * them per installation.
  *  - newRegistrationDays: a domain registered more recently than this is new to the internet (NEW_REGISTRATION).
  *  - usualJump: a send more than this many times the usual day, and larger than any clean send before, is a jump (USUAL_JUMP).
@@ -502,7 +502,7 @@ export type ReadinessFacts = {
  *    the rest of the day's batch.
  *  - blocklistPause: a campaign pauses (BLOCKLISTED) once replies naming a blocklist arrived in windowMinutes from `replies`
  *    different receiving domains; the sender can resume it once none has arrived for windowMinutes, an operator any time
- *    (src/send-guards.ts).
+ *    (src/sending/guards.ts).
  *  - domainStop: a campaign stops releasing to a recipient domain where, of the mail it sent there in windowMinutes, at
  *    least `sent` have a result and bouncedShare or more of those bounced for good (never a large mailbox provider).
  *  - planHealth: a plan opens its next daily batch only after a healthy day.
@@ -530,7 +530,7 @@ export const RAMP_LINES: RampLines = {
   planHealth: false,
 };
 /** RAMP_LINES with an override's values. */
-export function rampLines(override: import('./ramp-lines.js').RampLinesOverride | null | undefined): RampLines {
+export function rampLines(override: import('./standing/ramp-lines.js').RampLinesOverride | null | undefined): RampLines {
   if (!override) return RAMP_LINES;
   return { ...RAMP_LINES, ...override, young: { ...RAMP_LINES.young, ...override.young }, established: { ...RAMP_LINES.established, ...override.established }, firstBatch: { ...RAMP_LINES.firstBatch, ...override.firstBatch },
     blocklistPause: override.blocklistPause ? { ...BLOCKLIST_PAUSE, ...override.blocklistPause } : null, domainStop: override.domainStop ? { ...DOMAIN_STOP, ...override.domainStop } : null,

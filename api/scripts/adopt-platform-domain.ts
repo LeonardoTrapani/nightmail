@@ -8,10 +8,10 @@ import { postgresConnection } from '../src/adapters/node.js';
 import { requirePlatformAccount } from '../src/config.js';
 import { setting } from '../src/brand.js';
 import { id } from '../src/core/http.js';
-import { adoptionFacts, adoptionFingerprint, matchesAdoption } from '../src/adopted-identity.js';
-import { claimNameAllowed, platformHost, releasedClaimCleanup } from '../src/domain-claims.js';
-import { inboundHost } from '../src/mailbox-dns.js';
-import { claimTenantName, mxResourceName, paceSetupSes, poolTenantName } from '../src/ses-setup.js';
+import { adoptionFacts, adoptionFingerprint, matchesAdoption } from '../src/domains/adopted-identity.js';
+import { claimNameAllowed, platformHost, releasedClaimCleanup } from '../src/domains/claims.js';
+import { inboundHost } from '../src/mailbox/dns.js';
+import { claimTenantName, mxResourceName, paceSetupSes, poolTenantName } from '../src/ses/setup.js';
 
 const region = 'us-east-2';
 type Env = Record<string, string | undefined>;

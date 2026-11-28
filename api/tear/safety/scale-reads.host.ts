@@ -89,7 +89,7 @@ const [{ createApp }, { loadConfig }, { s3Storage }, { ensureRegionSettings }] =
   import("../../src/app.ts"),
   import("../../src/config.ts"),
   import("../../src/adapters/storage.ts"),
-  import("../../src/ses-region-state.ts"),
+  import("../../src/ses/region-state.ts"),
 ]);
 
 const runtime: any = { db: drizzle(pool), storage: s3Storage(env), config: loadConfig(env) };

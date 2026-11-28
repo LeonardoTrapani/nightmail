@@ -1,4 +1,4 @@
-import { WORKSPACE_FOCUS, type WorkspaceFocus } from '../../../api/src/workspace-focus.js'
+import { WORKSPACE_FOCUS, type WorkspaceFocus } from '../../../api/src/auth/workspace-focus.js'
 
 // Why a visitor came, from a landing link: a comparison page's Get started opens /overview?focus=<focus> (WORKSPACE_FOCUS;
 // a public page's own ?focus= works too, as a sign-in from it returns to /overview with its query). Noted from whatever

@@ -5,10 +5,10 @@ import { actor } from '../core/access.js';
 import { ApiError, errors, notFound } from '../core/errors.js';
 import { security, json, response, chargeBudget, id, PageQuery, page, IdParams, statementTimedOut } from '../core/http.js';
 import { imports, lists } from '../db/audience.js';
-import { noteEnqueued } from '../jobs.js';
-import { MEMORY_LIMITS, type MemoryLease, reserveMemory, runInMemoryScope } from '../isolate-memory.js';
-import { streamTextPartsResponse } from '../read-bounds.js';
-import { type HygieneLists, noRisks, validAddress, classifyAddress, domainOf, hygieneLists, domainRisks, bouncedElsewhere } from '../list-hygiene.js';
+import { noteEnqueued } from '../core/jobs.js';
+import { MEMORY_LIMITS, type MemoryLease, reserveMemory, runInMemoryScope } from '../core/isolate-memory.js';
+import { streamTextPartsResponse } from '../core/read-bounds.js';
+import { type HygieneLists, noRisks, validAddress, classifyAddress, domainOf, hygieneLists, domainRisks, bouncedElsewhere } from './hygiene/lists.js';
 import { IMPORT_MAX_BYTES, IMPORT_MAX_ROWS, ImportInput, ContactInput, type ImportMeta, receiptRisk, IMPORT_OPEN_PREVIEW_CAP, IMPORT_PREVIEW_RATE_PER_MINUTE, Import, findList, importPreviewReservationBytes, IMPORT_DNS_MS, scopeValues, importMetaColumns, scope, paginate, importSummary, IMPORT_GET_RESERVATION_BYTES, importNotFound, ImportCommit, CommittedImport, IMPORT_COMMIT_RESERVATION_BYTES, CONTACT_PROPERTIES_MAX_KEYS, CONTACT_PROPERTIES_DB_MAX_BYTES, IMPORT_SAMPLE_CONTACT_IDS, isContactSizeCheckViolation } from './schemas.js';
 import { riskyFrom } from './counts.js';
 

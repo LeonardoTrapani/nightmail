@@ -3,22 +3,22 @@ import { Client } from 'pg';
 import { nodeLogFacetLane, nodeRuntime, postgresConnection } from './adapters/node.js';
 import { drain,drainJobs } from './dispatch.js';
 import { refreshPoolQuotas, type GateState } from './sending/quota.js';
-import { refreshDeliverabilitySources } from './glass-deliverability.js';
-import { jobConcurrency } from './jobs.js';
-import { hourlyUpkeep, retentionTick } from './maintenance.js';
-import { reconcileSharedConnections } from './provider-connections.js';
-import { publicStatsTick } from './public-stats.js';
-import { auditSendingOutcomePage, foldSendingTallies } from './sending-tallies.js';
-import { healthTick } from './health.js';
-import { flushCounters } from './health-counters.js';
-import { standingTick } from './standing.js';
-import { ensureSenderDisplayDiscovery } from './sender-display-score.js';
-import { signupsTick } from './signups.js';
-import { dueLogFacetSlots, LOG_FACET_TICK_MS } from './log-facet-fold.js';
-import { bootstrapLogFacet, LOG_FACET_BOOTSTRAP_TICK_MS } from './log-facet-bootstrap.js';
-import { syncOutboundMessages } from './mailbox-send.js';
-import { scheduleHoldRelease } from './mailbox-staging.js';
-import { queueStartupDiscovery } from './ses-regions.js';
+import { refreshDeliverabilitySources } from './operator/glass-deliverability.js';
+import { jobConcurrency } from './core/jobs.js';
+import { hourlyUpkeep, retentionTick } from './core/maintenance.js';
+import { reconcileSharedConnections } from './ses/byo/connections.js';
+import { publicStatsTick } from './analytics/public-stats.js';
+import { auditSendingOutcomePage, foldSendingTallies } from './sending/tallies.js';
+import { healthTick } from './operator/health/routes.js';
+import { flushCounters } from './operator/health/counters.js';
+import { standingTick } from './standing/engine.js';
+import { ensureSenderDisplayDiscovery } from './standing/sender-display-score.js';
+import { signupsTick } from './auth/signups.js';
+import { dueLogFacetSlots, LOG_FACET_TICK_MS } from './logs/fold.js';
+import { bootstrapLogFacet, LOG_FACET_BOOTSTRAP_TICK_MS } from './logs/bootstrap.js';
+import { syncOutboundMessages } from './mailbox/send.js';
+import { scheduleHoldRelease } from './mailbox/ingest/staging.js';
+import { queueStartupDiscovery } from './ses/regions.js';
 import { ApiError, logError } from './core/errors.js';
 import { log, setLogContext } from './log.js';
 setLogContext({ service: 'runner', deploy: process.env.DEPLOY_SHA });
@@ -56,7 +56,7 @@ try {
         const upkeep=Date.now()-lastBootstrap>=LOG_FACET_BOOTSTRAP_TICK_MS;
         if(upkeep)lastBootstrap=Date.now();
         bootstrap=(async()=>{
-          const {maintainFacetAggregates}=await import('./log-facet-aggregate-worker.js');
+          const {maintainFacetAggregates}=await import('./logs/worker.js');
           const active=await maintainFacetAggregates(facetRuntime.db,350,upkeep);
           if(!active&&upkeep&&runtime.config.multiTenant){
             const ticket=await bootstrapLogFacet(facetRuntime);if(ticket)startFacet(ticket.slot);
@@ -100,12 +100,12 @@ try {
           lastSharedSetup = Date.now();
           sharedSetup = reconcileSharedConnections(runtime).catch(() => log('warn', { code: 'SHARED_SETUP_FAILED' })).then(() => refreshPoolQuotas(runtime)).then(() => refreshDeliverabilitySources(runtime)).finally(() => { sharedSetup = undefined; });
         }
-        // Health (src/health.ts): what is falling behind, once a minute, in the background. There are no Cloudflare
+        // Health (src/operator/health/routes.ts): what is falling behind, once a minute, in the background. There are no Cloudflare
         // queues here: the jobs table is the queue. This process's own counts (its jobs' database errors) go first.
         if (!health && Date.now() - lastHealth >= 60_000) {
           lastHealth = Date.now();
           if (!sesCounts && runtime.config.multiTenant && runtime.config.liveEnabled)
-            sesCounts = import('./ses-quota-health.js').then(m => m.sampleSesCounts(runtime)).catch(error => logError(error, { code: 'SES_SAMPLER_FAILED' }, 'warn')).finally(() => { sesCounts = undefined; });
+            sesCounts = import('./ses/quota-health.js').then(m => m.sampleSesCounts(runtime)).catch(error => logError(error, { code: 'SES_SAMPLER_FAILED' }, 'warn')).finally(() => { sesCounts = undefined; });
           health = flushCounters(runtime.db).then(() => healthTick(runtime)).finally(() => { health = undefined; });
         }
         // GET /v1/public/stats serves only what this writes. In the background, so dispatch never waits on it.
@@ -134,14 +134,14 @@ try {
           try { await syncOutboundMessages(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'MAILBOX_OUTBOUND_SYNC_FAILED' }); }
         }
         const recover = Date.now() - lastRecovery >= 60_000;
-        if (recover && runtime.config.abuseMonitoring && !sampler) sampler = import('./abuse.js').then(async ({seedAbuseStages}) => {
+        if (recover && runtime.config.abuseMonitoring && !sampler) sampler = import('./operator/abuse/monitor.js').then(async ({seedAbuseStages}) => {
           await seedAbuseStages(runtime);
           await drainSamples();
         }).catch(() => log('warn',{code:'ABUSE_SAMPLE_DRAIN_FAILED'})).finally(() => { sampler=undefined; });
         if (recover) try { await (await import('./sending/held-screen.js')).screenHeldMail(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
         if (recover) try { await scheduleHoldRelease(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
-        if (recover && runtime.config.multiTenant) try { await (await import('./billing/stripe-jobs.js')).billingMinute(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
-        if (recover && runtime.config.multiTenant) try { await (await import('./domain-setup.js')).domainSetupTick(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
+        if (recover && runtime.config.multiTenant) try { await (await import('./billing/stripe/jobs.js')).billingMinute(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
+        if (recover && runtime.config.multiTenant) try { await (await import('./domains/setup.js')).domainSetupTick(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
         const count = await drain(runtime, concurrency * 10, splitWork ? concurrency-1 : concurrency, 5000, gates, recover, priorityWake,splitWork ? 'customerWork' : 'work');
         if (recover) lastRecovery = Date.now();
         if (!count) await setTimeout(1000);

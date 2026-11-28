@@ -3,7 +3,7 @@ import { ApiError, type MailRoute, type RoutingTestResult, type Api, type PageRe
 import type { Agent, ApiKey, AppPassword, AuditEntry, CreatedAppPassword, DomainQuota, Topic, WorkspaceSettings } from './types'
 import type { CreatedInbox, Inbox, InboxMessageDetail, InboxMessagePage, LogDirection, LogEntry, SenderScore } from './types'
 import { headerPrefix, productName } from '../../../api/src/brand'
-import { isPublicPage } from '../../../api/src/site-index'
+import { isPublicPage } from '../../../api/src/docs/site-index'
 import { analytics } from '../lib/analytics'
 import { webhookPatchBody } from '../features/settings/webhook-patch'
 import { countPending, decodeLogFacets, foldableFacetView } from './log-facets'
@@ -101,7 +101,7 @@ export function sessionLikely() {
     return hint === 'in' || (hint === null && (localStorage.getItem('nightmail.dashboard-ready') !== null || sessionStorage.getItem(accountStorageKey) !== null))
   } catch { return selectedAccount() !== null }
 }
-/** Pages a visitor can read without an account (api/src/site-index.ts, PUBLIC_PAGE: public/theme.js's early check reads
+/** Pages a visitor can read without an account (api/src/docs/site-index.ts, PUBLIC_PAGE: public/theme.js's early check reads
  *  the same pattern). A query string isn't evidence of a session. */
 export const asksOnlyIfLikely = isPublicPage
 

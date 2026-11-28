@@ -1,4 +1,4 @@
-import { type AuditContext, recordAudit } from '../audit.js';
+import { type AuditContext, recordAudit } from '../auth/audit.js';
 import { z } from '@hono/zod-openapi';
 import { sql, eq, SQL, or, and, isNull, inArray, getTableColumns } from 'drizzle-orm';
 import { lists, segments } from '../db/audience.js';
@@ -8,31 +8,31 @@ import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { actorMailAccess, senderDomainAllowed } from '../core/access.js';
 import { lazyModule, ApiError, denied, unrestrictedRequired, notFound, redactCapabilityData } from '../core/errors.js';
 import { region } from '../core/ses.js';
-import { CAMPAIGN_STATES, CAMPAIGN_ACTIVE, campaignResumable, pauseCampaign, retireCampaignRun } from '../states.js';
+import { CAMPAIGN_STATES, CAMPAIGN_ACTIVE, campaignResumable, pauseCampaign, retireCampaignRun } from '../core/states.js';
 import { productName } from '../brand.js';
-import { regionalSending } from '../domain-claims.js';
-import { assertRegionEnabled, regionPattern } from '../ses-region-state.js';
-import { CustomHeaders } from '../custom-headers.js';
-import { mailboxMail } from '../thread-view.js';
+import { regionalSending } from '../domains/claims.js';
+import { assertRegionEnabled, regionPattern } from '../ses/region-state.js';
+import { CustomHeaders } from './custom-headers.js';
+import { mailboxMail } from '../mailbox/inbound/thread-view.js';
 import { type EmailStatus, campaigns, emails, type CampaignDraft } from '../db/sending.js';
-import { mailAddress, senderDisplayName, parseSenderAddress, transactionalUnsubscribeUrl, unsubscribePageUrl } from '../outbound-content.js';
+import { mailAddress, senderDisplayName, parseSenderAddress, transactionalUnsubscribeUrl, unsubscribePageUrl } from './outbound-content.js';
 import { clients, type Client } from '../email-preview/support.js';
-import { canonical, idempotentRequest } from '../idempotency.js';
-import { SEND_LIMITS, contentBytes } from '../send-limits.js';
-import { withMemory } from '../isolate-memory.js';
-import { PAGE_MAX_BYTES, utf8Bytes } from '../read-bounds.js';
-import { RecipientWarning, RiskBreakdown } from '../list-hygiene.js';
-import { ATTACHMENT_LIMITS_TEXT, ATTACHMENT_RULES_TEXT, ATTACHMENT_REFUSALS_TEXT } from '../attachment-limits.js';
+import { canonical, idempotentRequest } from '../core/idempotency.js';
+import { SEND_LIMITS, contentBytes } from './limits.js';
+import { withMemory } from '../core/isolate-memory.js';
+import { PAGE_MAX_BYTES, utf8Bytes } from '../core/read-bounds.js';
+import { RecipientWarning, RiskBreakdown } from '../audience/hygiene/lists.js';
+import { ATTACHMENT_LIMITS_TEXT, ATTACHMENT_RULES_TEXT, ATTACHMENT_REFUSALS_TEXT } from './attachment-limits.js';
 import { RAMP, LEGACY_READINESS_REASONS, READINESS_REASONS } from '../standing-model.js';
 import type { FeedbackLag } from './events.js';
 
 export type HtmlParser = typeof import('parse5').parse;
 export const loadParse5 = lazyModule((): Promise<HtmlParser> => import('parse5').then(m => m.parse));
-export const loadBoundedHtml = lazyModule(() => import('../bounded-html.js'));
-export const loadCampaignBlocks = lazyModule(() => import('../campaign-blocks.js'));
+export const loadBoundedHtml = lazyModule(() => import('./bounded-html.js'));
+export const loadCampaignBlocks = lazyModule(() => import('../campaigns/blocks.js'));
 export const loadEmailPreview = lazyModule(() => import('../email-preview/index.js'));
 export const loadOpsUnsub = lazyModule(() => import('../audience/unsubscribe.js'));
-export const loadScreen = lazyModule(() => import('../screen.js'));
+export const loadScreen = lazyModule(() => import('../screening/classifier.js'));
 export const loadSendingSesv2 = lazyModule(() => import('@aws-sdk/client-sesv2'));
 
 export const MAX_BODY = 512 * 1024;
@@ -128,7 +128,7 @@ export function normalizeSender<T extends { from: string; fromName?: string }>(m
   if (!parsed || parsed.address === mail.from) return mail;
   return { ...mail, from: parsed.address, ...(mail.fromName === undefined && parsed.name ? { fromName: parsed.name } : {}) };
 }
-// The screen's limits (src/screen.ts), as the API reference states them; the defaults of JEV_MESSAGE_LIMIT_BYTES and JEV_CAMPAIGN_LIMIT_BYTES.
+// The screen's limits (src/screening/classifier.ts), as the API reference states them; the defaults of JEV_MESSAGE_LIMIT_BYTES and JEV_CAMPAIGN_LIMIT_BYTES.
 export const screenBytes = (n: number) => n.toLocaleString('en-US'), SCREEN = SEND_LIMITS.screen;
 export const RAMP_NOTE = `Marketing ramp: on Hosted sending, a workspace still ramping up (a new sender, exempt and first-party ones included) sends kind: marketing at most its ramp step's hourly ceiling (${RAMP.steps.map(x => x.ceilingPerHour.toLocaleString('en-US')).join(', ')} recipients an hour), shared with its campaigns. A send that would cross it is refused with nothing queued (a batch as a whole): retryable 429 RAMP_LIMIT_REACHED, with Retry-After (seconds until more room opens) and error.details[0] holding { step, steps, ceilingPerHour, usedThisHour, fitsNow, requested, stepOpensAt }. A scheduled marketing send is refused the same way when it is scheduled if it is larger than the step's whole ceiling, or if with the marketing already scheduled within 24 hours either side of its time it is more than the step sends in 24 hours (error.details[0] adds { scheduledBacklog, dailyBudget }); one that fits is held at its time until its hour has room (it stays scheduled, scheduledAt moving to when it tries again, with a dispatch_deferred event), never rejected for the ramp. While the workspace ramps and a campaign of it is stopped by the automatic pause, the list probe or the ramp's check (LIST_QUALITY, BOUNCE_RATE_HIGH, COMPLAINT_RATE_HIGH) and not resumed or canceled, marketing sends and schedules are refused with 409 RAMP_PAUSED (not retryable; error.details[0] holds { campaignId, pauseCode }): review and resume that campaign first. For a large list, send a campaign instead: campaigns are paced automatically. Transactional mail is never ramped or paused by it.`;
 export const SCREEN_LIMIT_NOTE = `Front-door admission and content screening: Hosted sending checks validation, recipient suppression/consent, balance, limits, and the outbound harm screen synchronously before queueing. Failing messages return an immediate error (422 RECIPIENT_INELIGIBLE, 422 CONTENT_REJECTED_SPAM, 422 CONTENT_TOO_LARGE_TO_SCREEN, or retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After when no mandatory classifier is configured) and nothing is queued; during a temporary outage of both classifiers, eligible mail is accepted (202) and held unscreened until a classifier answers. Screened-text limits: at most ${screenBytes(SCREEN.messageBytes)} UTF-8 bytes per message (installation default) and ${SCREEN.linkHosts} distinct link hosts (${screenBytes(SCREEN.linkHostBytes)} bytes of host names), counting link labels that name another host; over either limit, error.details[0] holds { screenedBytes, limitBytes } or { linkHosts, linkHostLimit } (plus index in a batch).`;

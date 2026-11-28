@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { request } from './live'
 import type { WorkspaceMembership } from './types'
 
-// The accounts this browser connected to Nightmail, one session each (api/src/account-login.ts). Only accounts added here
+// The accounts this browser connected to Nightmail, one session each (api/src/auth/account-login.ts). Only accounts added here
 // are listed, never every account signed in at the account service. Each tab acts as one of them (live.ts).
 export type ConnectedAccount = { id: string; name: string; email: string | null; workspaces: WorkspaceMembership[] }
 export type AccountList = { accounts: ConnectedAccount[]; active: string | null; limit: number; connection?: { id: string; account: string | null } }

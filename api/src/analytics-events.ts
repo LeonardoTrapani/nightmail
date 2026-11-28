@@ -1,5 +1,5 @@
 // Dashboard analytics (docs/analytics.md): the event vocabulary and the scrubbers that both the dashboard
-// (app/src/lib/analytics.ts) and the ingest (src/analytics.ts) apply, so what leaves a browser and what is stored follow
+// (app/src/lib/analytics.ts) and the ingest (src/analytics/routes.ts) apply, so what leaves a browser and what is stored follow
 // one set of rules. No imports: the dashboard bundles this file.
 
 export const ANALYTICS_PATH = '/internal/v1/analytics';
@@ -17,7 +17,7 @@ export const VALIDITY_REASONS = ['badInput', 'customError', 'patternMismatch', '
 export const VIEWPORTS = ['phone', 'tablet', 'desktop'] as const;
 export const ANALYTICS_LIMITS = { bodyBytes: 32 * 1024, events: 50, label: 40 } as const;
 
-/** The return-URL parameter that carries a signed-out page's session ID through sign-in (src/account-login.ts). The
+/** The return-URL parameter that carries a signed-out page's session ID through sign-in (src/auth/account-login.ts). The
  *  callback removes it before redirecting, so the browser never opens a URL with it. */
 export const ANALYTICS_SESSION_PARAM = 'analyticsSession';
 /** A session or event ID: random letters and digits, held in a page's memory. */

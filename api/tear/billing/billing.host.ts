@@ -434,8 +434,8 @@ const [
   import("../../src/adapters/node.ts"),
   import("../../src/app.ts"),
   import("drizzle-orm"),
-  import("../../src/billing/stripe-jobs.ts"),
-  import("../../src/billing/stripe.ts"),
+  import("../../src/billing/stripe/jobs.ts"),
+  import("../../src/billing/stripe/client.ts"),
 ]);
 
 const { runtime } = nodeRuntime(env);

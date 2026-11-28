@@ -48,7 +48,7 @@ const [{ createApp }, { nodeRuntime }, ops, snsIngress, sesFeedback, sending, { 
   import("../../src/ses/sns-ingress.ts"),
   import("../../src/ses/feedback.ts"),
   import("../../src/sending/events.ts"),
-  import("../../src/auth.ts"),
+  import("../../src/auth/keys.ts"),
 ]);
 
 const REGION = "us-east-1";

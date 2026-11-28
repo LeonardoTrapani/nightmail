@@ -1,5 +1,5 @@
-import { boundRequestBody } from '../request-body.js';
-import { checkBudget } from '../auth.js';
+import { boundRequestBody } from '../core/request-body.js';
+import { checkBudget } from '../auth/keys.js';
 import { sql, type SQL, and, inArray, asc } from 'drizzle-orm';
 import { Buffer } from 'node:buffer';
 import { rowId } from '../core/http.js';
@@ -8,22 +8,22 @@ import { actorMailAccess, actor } from '../core/access.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
 import { isSimulatedSes, getSes } from '../core/ses.js';
 import { log } from '../log.js';
-import { countScreened } from '../states.js';
+import { countScreened } from '../core/states.js';
 import { productName } from '../brand.js';
-import type { ScreenResult } from '../screen.js';
-import type { SendScope } from '../send-scope.js';
-import { type ReadyConnection, forDelivery } from '../provider-credentials.js';
-import { bulkFlags, hostedCost, type ProbationReason, probationReason } from '../hosted-sending.js';
-import { joinReplies } from '../thread-view.js';
-import { assertTopics, type TopicRule, topicRule, topicAllows } from '../topics.js';
+import type { ScreenResult } from '../screening/classifier.js';
+import type { SendScope } from './scope.js';
+import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
+import { bulkFlags, hostedCost, type ProbationReason, probationReason } from './hosted-sending.js';
+import { joinReplies } from '../mailbox/inbound/thread-view.js';
+import { assertTopics, type TopicRule, topicRule, topicAllows } from '../audience/topics.js';
 import { type CampaignDraft, type EmailSnapshot, attachments } from '../db/sending.js';
-import { postalAddressOf, unsubscribePageLink } from '../outbound-content.js';
-import { linkAllowance, recordLinkUse, linkChoices } from '../link-domains.js';
-import { canonical, type IdempotentRequest, idempotentRequest, requestHash, type ClaimState, replay, idempotent, validIdempotencyKey, idempotencyGate } from '../idempotency.js';
-import { type Admitted, admission, actorJson, scheduledCharges, charges, type Refused, admitted, type AdmissionMail } from '../admission.js';
-import { contentBytes, SEND_LIMITS } from '../send-limits.js';
-import { SETUP_SENDER, SETUP_EMAIL } from '../setup-email.js';
-import { isBuiltinHost, assertBuiltinStillSends, assertBuiltinInput, assertBuiltinRecipients, awaitBuiltinSetup, builtinReplyPolicy } from '../builtin-domain.js';
+import { postalAddressOf, unsubscribePageLink } from './outbound-content.js';
+import { linkAllowance, recordLinkUse, linkChoices } from '../domains/link-domains.js';
+import { canonical, type IdempotentRequest, idempotentRequest, requestHash, type ClaimState, replay, idempotent, validIdempotencyKey, idempotencyGate } from '../core/idempotency.js';
+import { type Admitted, admission, actorJson, scheduledCharges, charges, type Refused, admitted, type AdmissionMail } from './admission.js';
+import { contentBytes, SEND_LIMITS } from './limits.js';
+import { SETUP_SENDER, SETUP_EMAIL } from '../ses/setup-email.js';
+import { isBuiltinHost, assertBuiltinStillSends, assertBuiltinInput, assertBuiltinRecipients, awaitBuiltinSetup, builtinReplyPolicy } from '../domains/builtin-domain.js';
 import { type SendRequest, loadScreen, loadSendingSesv2, sharedAttachmentAccess, domainAttachmentAccess, loadOpsUnsub, scope, SENDING_LIMITS, normalizeSender, ProtocolSendInput, BatchInput, SingleSendInput, batchContent, batchMemory, SendInput, Receipt } from './schemas.js';
 import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type AttachmentProblem, resolveHostedContentPolicy, sharedFormatRefusal, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
 import { scheduledEvent, queueRelease } from './scheduled.js';
@@ -42,7 +42,7 @@ export async function requiredNoticesAllowed(db: DbExecutor, draft: Pick<Campaig
   const { rows: [row] } = await db.execute<{ on: boolean | null }>(sql`SELECT required_notices AS on FROM workspaces WHERE id=${workspaceId}`);
   if (!row?.on) throw new ApiError(403, 'REQUIRED_NOTICES_OFF', message, 'requiredNotice');
 }
-/** A draft's topic (src/topics.ts): marketing only, and one the workspace has and hasn't archived whenever it is set or
+/** A draft's topic (src/audience/topics.ts): marketing only, and one the workspace has and hasn't archived whenever it is set or
  *  changed. One archived since it was set stays on the draft, and its launch is refused (topicRule). */
 export async function draftTopic(db: DbExecutor, a: Actor, draft: Pick<CampaignDraft, 'topicId' | 'requiredNotice'>, current?: Pick<CampaignDraft, 'topicId'>) {
   if (!draft.topicId) return;
@@ -55,7 +55,7 @@ export const campaignTopic = (db: DbExecutor, workspaceId: string, draft: Pick<C
 // `postalAddress`: the workspace's (CAN-SPAM), under the link in the same quiet style, one line per line.
 // `requiredNotice`: a required notice has no unsubscribe, so its footer is the postal address alone and it gets no
 // List-Unsubscribe headers; `url` is then unused.
-/** `linkOrigin`: where the footer's link and List-Unsubscribe point (src/link-domains.ts), as a launch froze it. */
+/** `linkOrigin`: where the footer's link and List-Unsubscribe point (src/domains/link-domains.ts), as a launch froze it. */
 export type Footer = { unsubscribePageUrl?: string; postalAddress?: string | null; requiredNotice?: boolean; linkOrigin?: string };
 export function marketingFooter(snapshot: EmailSnapshot, url: string, footer: Footer = {}) {
   footerParts(snapshot, url, footer);
@@ -217,7 +217,7 @@ function recipientIneligibleError(rows: { ord: number; email: string; reason: st
   return err;
 }
 export async function flushScreenObservability(runtime: Runtime) {
-  const [{ flushScreenCalls }, { flushShadow }] = await Promise.all([import('../screen-calls.js'), import('../screen-shadow.js')]);
+  const [{ flushScreenCalls }, { flushShadow }] = await Promise.all([import('../screening/calls.js'), import('../screening/shadow.js')]);
   flushShadow(runtime);
   if (runtime.deferNudge) runtime.deferNudge(async rt => { await flushScreenCalls(rt.db, runtime.db); });
   else await flushScreenCalls(runtime.db);
@@ -282,7 +282,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
     if (refusal) throw atItem(refusal, batch ? i : undefined);
     let copy = m.snapshot;
     if (rules) {
-      const delivery = await import('../screened-html.js');
+      const delivery = await import('../screening/screened-html.js');
       try { copy = delivery.hostedCopy(m.snapshot, rules === 'probation'); }
       catch (error) { throw atItem(error, batch ? i : undefined); }
       if (m.snapshot.attachments.length) {
@@ -573,7 +573,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   assertBuiltinInput(call.runtime.config, mails.map(m => ({ ...m, scheduledAt })), batch);
   await assertBuiltinRecipients(call.runtime, call.db ?? call.runtime.db, a.workspaceId, mails.map(m => ({ from: m.from, recipients: [...(Array.isArray(m.to) ? m.to : [m.to]), ...m.cc, ...m.bcc] })), batch);
   if (mails.some(m => isBuiltinHost(call.runtime.config, m.from.split('@')[1]!))) await awaitBuiltinSetup(call.runtime, a.workspaceId);
-  // A topic is about marketing (src/topics.ts): its opt-outs and its one-click unsubscribe. One read for the whole send.
+  // A topic is about marketing (src/audience/topics.ts): its opt-outs and its one-click unsubscribe. One read for the whole send.
   const at = (i: number, field: string) => batch ? `emails.${i}.${field}` : field;
   const plain = mails.findIndex(m => m.topicId && m.kind !== 'marketing');
   if (plain >= 0) throw new ApiError(422, 'TOPIC_REQUIRES_MARKETING', 'A topic is for marketing mail (kind: marketing): transactional mail has no unsubscribe.', at(plain, 'topicId'));
@@ -584,7 +584,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   // without one is not refused: its caller writes the whole message and may include the address itself.
   const marketing = mails.some(m => m.kind === 'marketing'), db = call.db ?? call.runtime.db;
   const address = marketing ? await workspacePostalAddress(call.runtime, db, a.workspaceId) : null;
-  // Its unsubscribe link goes on the link domain (src/link-domains.ts; a domain's own active link host when those are on),
+  // Its unsubscribe link goes on the link domain (src/domains/link-domains.ts; a domain's own active link host when those are on),
   // whose use these recipients are recorded in; refused while the workspace is paused.
   const choose = marketing ? linkChoices(call.runtime, db, a.workspaceId) : undefined;
   const choices = choose ? await Promise.all(mails.map((m, i) => m.kind === 'marketing' ? choose(m.from).catch(error => { throw atItem(error, batch ? i : undefined); }) : undefined)) : [];
@@ -678,7 +678,7 @@ function passThrough(snapshot: EmailSnapshot, mime: string, bulk: boolean) {
 }
 export type MailboxSendRequest = { protocolEnvelope?:boolean; mime?: string; from: string; fromName?: string; to: string[]; cc: string[]; bcc: string[]; replyTo: string[]; region?: string; subject: string; html?: string; text?: string; attachments: string[]; tracking?: boolean; screen?: boolean; sealed?: boolean; headers: { Name: string; Value: string }[];
   /** A thread reply: the received message it answers (builtin-domain.ts builtinReplyException). */
-  builtinReply?: import('../builtin-domain.js').BuiltinReply };
+  builtinReply?: import('../domains/builtin-domain.js').BuiltinReply };
 /** Queues one transactional email from a mailbox through the send admission and dispatch pipeline, with extra MIME
  * headers. Only sendFromMailbox calls it, under the send locks it holds. */
 export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: SendScope, a: Actor, request: MailboxSendRequest, replyAuthors: string[] | null) {

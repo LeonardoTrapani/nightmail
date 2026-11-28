@@ -10,7 +10,7 @@ export const FILE_CACHE: Record<string, string> = {
   assets: 'public, max-age=31536000, immutable',
   fonts: 'public, max-age=86400, stale-while-revalidate=604800',
 }
-/** More headers by directory, in the same rule: fonts load in mail clients and webmail too (src/notices.ts), cross-origin. */
+/** More headers by directory, in the same rule: fonts load in mail clients and webmail too (src/auth/customer-notices.ts), cross-origin. */
 export const FILE_EXTRA: Record<string, string[]> = { fonts: ['Access-Control-Allow-Origin: *'] }
 /** Workers Assets reads this many rules and skips the rest of the file. */
 export const MAX_RULES = 100

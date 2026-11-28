@@ -1,4 +1,4 @@
-import type { WorkspaceFocus } from '../../../api/src/workspace-focus.js'
+import type { WorkspaceFocus } from '../../../api/src/auth/workspace-focus.js'
 import { productName } from '../../../api/src/brand.js'
 import type { Grade, Step } from '../../../api/src/standing-model.js'
 import type { WebhookFields } from '../features/settings/webhook-patch.js'
@@ -458,7 +458,7 @@ export interface Api {
 }
 
 export interface SendingLimit { cap: number | null; used: number; resetAt: string | null; nextCap: number | null; nextCapAt: string | null }
-/** What the workspace is here for, the first leading (api/src/workspace-focus.ts). */
+/** What the workspace is here for, the first leading (api/src/auth/workspace-focus.ts). */
 export type { WorkspaceFocus }
 /** Each focus's first steps and whether an agent is connected, yes or no (GET /v1/overview/setup). */
 export interface SetupProgress { inbox: boolean; received: boolean; contacts: boolean; campaign: boolean; campaignSent: boolean; newsletter: boolean; readers: boolean; issueSent: boolean; /** An agent is connected (older APIs: absent). */ agent?: boolean }

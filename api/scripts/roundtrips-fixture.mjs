@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { createApp } from '../src/app.js';
-import { ensureRegionSettings } from '../src/ses-region-state.js';
+import { ensureRegionSettings } from '../src/ses/region-state.js';
 import { nodeRuntime } from '../src/adapters/node.js';
 import { observeSample } from '../src/adapters/roundtrips.mjs';
 

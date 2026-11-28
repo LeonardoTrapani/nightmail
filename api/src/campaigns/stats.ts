@@ -1,15 +1,15 @@
-import { blocklistPause } from '../send-guards.js';
-import { mailRevision } from '../dashboard-cache.js';
-import { talliesEnabled } from '../sending-tallies.js';
-import { emailAccepted, emailBounced, emailComplained, emailDelivered } from '../email-outcomes.js';
+import { blocklistPause } from '../sending/guards.js';
+import { mailRevision } from '../auth/dashboard-cache.js';
+import { talliesEnabled } from '../sending/tallies.js';
+import { emailAccepted, emailBounced, emailComplained, emailDelivered } from '../sending/outcomes.js';
 import type { z } from '@hono/zod-openapi';
 import { type SQL, sql, and, eq, inArray, gt, lte } from 'drizzle-orm';
 import type { DbExecutor, Actor, JobHandler } from '../core/types.js';
 import { ApiError } from '../core/errors.js';
-import { retryDatabaseFailures, JobDeferred } from '../jobs.js';
-import { CAMPAIGN_ACTIVE } from '../states.js';
+import { retryDatabaseFailures, JobDeferred } from '../core/jobs.js';
+import { CAMPAIGN_ACTIVE } from '../core/states.js';
 import { emails, type CampaignStatsGroup, campaigns, type StoredCampaignStats } from '../db/sending.js';
-import { RAMP_POLICY } from '../admission.js';
+import { RAMP_POLICY } from '../sending/admission.js';
 import { type RampLines, RAMP } from '../standing-model.js';
 import { scope, CAMPAIGN_STATS, type CampaignStats, emptyCounts, deliveryView, PROBE, AUTO_PAUSE, RAMP_CHECK } from '../sending/schemas.js';
 import type { RunRow } from './materialize.js';
@@ -56,7 +56,7 @@ export function listedStats(row: Pick<typeof campaigns.$inferSelect, 'reviewId' 
   return { tracking: row.tracking ?? true, accepted: total('accepted'), delivered: total('delivered'), opened: total('opened'), clicked: total('clicked'), computedAt: stored.computedAt };
 }
 /**
- * Lifetime statistics of campaigns (GET /v1/campaigns/{id}/stats, and the support reads in src/support-deliverability.ts).
+ * Lifetime statistics of campaigns (GET /v1/campaigns/{id}/stats, and the support reads in src/support/deliverability.ts).
  * A large campaign with a stored count reads it; the others are counted now, in one statement over the campaign and
  * per-email event indexes for all of them. A stored count that saw more emails than are left is kept: the 30-day
  * retention removed the rest, and a finished campaign's figures outlive its emails.
@@ -186,7 +186,7 @@ export const campaignStatsJob: JobHandler = retryDatabaseFailures(async (runtime
   if (Date.parse(pass.computedAt) < Date.parse(row.updatedAt)) throw new JobDeferred(at(pause), { campaignId });
 });
 /**
- * A campaign's accepted, bounced and complained emails (src/email-outcomes.ts): bounce and complaint rates are over
+ * A campaign's accepted, bounced and complained emails (src/sending/outcomes.ts): bounce and complaint rates are over
  * accepted mail, and suppressed mail (ineligible at claim time, or dropped by SES Auto Validation) is neither accepted nor
  * bounced. A real campaign reads its tallies (migration 407, kept by the same statement that changes an email), a few
  * rows whatever its size; a simulated one, whose tallies count nothing as accepted, or one while the tally triggers are
@@ -202,7 +202,7 @@ export async function campaignOutcomes(db: DbExecutor, wid: string, campaignId: 
 }
 export async function campaignHealth(db: DbExecutor, a: Actor, campaign: Pick<RunRow, 'id' | 'simulated'>, hosted = false, probe?: number, lines?: RampLines): Promise<{ code: string; message: string } | null> {
   const campaignId = campaign.id;
-  // Replies naming a blocklist first (src/send-guards.ts): the probe and every later check.
+  // Replies naming a blocklist first (src/sending/guards.ts): the probe and every later check.
   const listed = lines ? await blocklistPause(db, a.workspaceId, campaignId, lines) : null;
   if (listed) return listed;
   const row = await campaignOutcomes(db, a.workspaceId, campaignId, campaign.simulated);

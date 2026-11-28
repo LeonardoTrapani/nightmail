@@ -12,8 +12,8 @@ import { McpSignInSetup } from './connect-agent'
 import { mcpServerUrl } from '../../../../api/src/mcp-clients'
 import './developer.css'
 import { apiKeyEnv, productName, sdkPackage, secretPrefixes } from '../../../../api/src/brand'
-import { builtinLimitsText } from '../../../../api/src/builtin-limits'
-import { ATTACHMENT_LIMITS_TEXT, ATTACHMENT_RULES_TEXT } from '../../../../api/src/attachment-limits'
+import { builtinLimitsText } from '../../../../api/src/domains/builtin-limits'
+import { ATTACHMENT_LIMITS_TEXT, ATTACHMENT_RULES_TEXT } from '../../../../api/src/sending/attachment-limits'
 
 function receivingMx(domain: Domain) {
   const record = recordsFor(domain, 'receiving').find(row => row.type === 'MX')
@@ -23,7 +23,7 @@ function receivingMx(domain: Domain) {
 
 /** What the prompt says in place of the setup token until it is copied, when copying adds one. */
 export const setupTokenPlaceholder = `${secretPrefixes.agentSetup}… (added when you copy this prompt)`
-// The agent's own API key (api/src/agent-setup.ts): from the setup token a copy carries, else the device flow, which an
+// The agent's own API key (api/src/agent/setup.ts): from the setup token a copy carries, else the device flow, which an
 // owner or admin approves at /connect.
 function keyLines(origin: string, token: string | null | undefined) {
   const device = (body: string) => `POST ${origin}/v1/agent/device (JSON body ${body}), then show me its verification_uri_complete link on its own line and tell me to open it and approve you, with its user_code; poll POST ${origin}/v1/agent/device/token with {"device_code":"<device_code>"} every interval seconds until it returns the key (AUTHORIZATION_PENDING means keep waiting, and show me the link again if I haven't approved).`
@@ -37,7 +37,7 @@ function keyLines(origin: string, token: string | null | undefined) {
 
 // domain is undefined when the reader is signed out and the workspace's domains are unknown. setupToken: the token a
 // copy carries, null for its placeholder (the prompt as shown before copying), undefined for a prompt without one.
-// One line in each agent prompt: an agent that hit friction tells us (api/src/feedback.ts), then carries on.
+// One line in each agent prompt: an agent that hit friction tells us (api/src/agent/feedback.ts), then carries on.
 const feedbackLine = `- If something in ${productName} gets in your way, report it with sendFeedback (POST /v1/feedback): say what would have made it easier, then carry on.`
 export function agentPrompt({ origin, domain, email, multiTenant, setupToken }: { origin: string; domain: Domain | null | undefined; email: string | null; multiTenant: boolean; setupToken?: string | null }) {
   const lines = [
@@ -103,7 +103,7 @@ export type AgentSetup = { state: AgentSetupState; keyName: string | null; error
   copy: (prompt: (token: string | undefined) => string) => () => Promise<string> }
 
 /**
- * The setup token a copied prompt carries (api/src/agent-setup.ts), for an owner or admin: each copy mints one, which
+ * The setup token a copied prompt carries (api/src/agent/setup.ts), for an owner or admin: each copy mints one, which
  * replaces their unused one, and the newest is watched until the agent exchanges it, so the prompt can say it connected.
  * Null for everyone else, whose prompt has the device flow instead.
  */

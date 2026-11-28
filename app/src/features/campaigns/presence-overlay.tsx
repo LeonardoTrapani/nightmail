@@ -3,7 +3,7 @@ import { PRESENCE_COLORS, type Room } from './presence'
 import './presence-overlay.css'
 
 // The other people in the Write page, drawn over it: their pointer, the field they're in, and the block they're in with
-// their text selection, each in their colour (api/src/campaign-room.ts carries the frames). Only while someone else is
+// their text selection, each in their colour (api/src/campaigns/room.ts carries the frames). Only while someone else is
 // here: alone, nothing is sent and nothing runs. Pointers travel as at most 30 frames a second, sent only when they
 // move, and are drawn 50 ms behind, between the last two, so they glide at the screen's own frame rate. A touch screen
 // sends no pointer and shows none; fields and selections show everywhere.

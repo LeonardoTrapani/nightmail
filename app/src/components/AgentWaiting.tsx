@@ -8,7 +8,7 @@ type Waiting = { data: { userCode: string; clientName: string | null; createdAt:
 const minutesLeft = (at: string) => Math.max(1, Math.round((Date.parse(at) - Date.now()) / 60_000))
 
 /**
- * An agent waiting for this person's approval (api/src/agent-setup.ts GET /v1/agent/device/waiting): one that held a
+ * An agent waiting for this person's approval (api/src/agent/setup.ts GET /v1/agent/device/waiting): one that held a
  * setup token they copied here, spent by the time it was used, and asked with a device code instead. Production agents
  * waited out their fifteen minutes while the person, in the dashboard, never saw the link the agent showed somewhere
  * else. Over the page, never in its flow, so nothing moves when it appears; one button opens /connect, where approving

@@ -4,7 +4,7 @@ import type { Actor, DbExecutor } from '../core/types.js';
 import { ApiError, unrestrictedRequired, notFound } from '../core/errors.js';
 import type { AudienceSpec } from '../core/http.js';
 import { type SegmentRule, contacts, type PropertyRule, listMembers, lists, segments } from '../db/audience.js';
-import { skippedRisk } from '../list-hygiene.js';
+import { skippedRisk } from './hygiene/lists.js';
 import { scope } from './schemas.js';
 
 export function compileRule(rule: SegmentRule): SQL { return sql`coalesce((${compileRuleCondition(rule)}), false)`; }

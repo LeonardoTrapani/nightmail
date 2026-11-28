@@ -1,9 +1,9 @@
 import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
-import { claimNameAllowed, domainName } from '../src/domain-claims.js';
+import { claimNameAllowed, domainName } from '../src/domains/claims.js';
 import { publicOrigin, setting } from '../src/brand.js';
-import { poolTenantName } from '../src/ses-setup.js';
+import { poolTenantName } from '../src/ses/setup.js';
 import { requirePlatformAccount } from '../src/config.js';
 import { id } from '../src/core/http.js';
 

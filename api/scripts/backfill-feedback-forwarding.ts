@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { SESv2Client, ListEmailIdentitiesCommand, GetEmailIdentityCommand, PutEmailIdentityFeedbackAttributesCommand, type Tag } from '@aws-sdk/client-sesv2';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
-import { paceSetupSes } from '../src/ses-setup.js';
+import { paceSetupSes } from '../src/ses/setup.js';
 
 function managed(tags: Tag[] = []) {
   const owners = tags.filter(t => t.Key === 'nightmail:owner' || t.Key === 'bane:owner');

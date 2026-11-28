@@ -73,12 +73,12 @@ const [
 ] = await Promise.all([
   import("../../src/app.ts"),
   import("../../src/adapters/node.ts"),
-  import("../../src/mailbox-ingest.ts"),
-  import("../../src/mailbox-events.ts"),
-  import("../../src/maintenance.ts"),
-  import("../../src/jobs.ts"),
-  import("../../src/ses-region-state.ts"),
-  import("../../src/endpoints.ts"),
+  import("../../src/mailbox/ingest/pipeline.ts"),
+  import("../../src/mailbox/events.ts"),
+  import("../../src/core/maintenance.ts"),
+  import("../../src/core/jobs.ts"),
+  import("../../src/ses/region-state.ts"),
+  import("../../src/webhooks/endpoints.ts"),
 ]);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

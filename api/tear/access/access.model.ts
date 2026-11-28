@@ -205,7 +205,7 @@ function identityOf(r: ReqState): string {
 
 function hashOf(s: AccessState, r: ReqState): string {
   const body = r.what === "list" ? r.body : "fixed";
-  // Mirrors api/src/idempotency.ts:174 — request hash covers body AND caller authority
+  // Mirrors api/src/core/idempotency.ts:174 — request hash covers body AND caller authority
   // (permissions, domain/inbox scope, and receivingConsent). I7: changing authority between
   // retries with the same Idempotency-Key produces 409 IDEMPOTENCY_CONFLICT.
   const actor = evalActorFor(s, r.cred);

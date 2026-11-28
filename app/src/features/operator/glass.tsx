@@ -15,7 +15,7 @@ import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTab
 
 // Glass (/glass): a live board of everything going on in Nightmail, for operators only (anyone else gets the app's "Page
 // not found", and the API the refusal of an operator path that doesn't exist). The figures are one read
-// (api/src/glass.ts) and the activity feed another, each asked for every 5 seconds while the page is visible; the server
+// (api/src/operator/glass.ts) and the activity feed another, each asked for every 5 seconds while the page is visible; the server
 // computes each at most once in 5 seconds however many operators watch. The layout is fixed in ./skeletons, so a refresh
 // replaces figures in place, and a figure that changes counts to its new value.
 const POLL_MS = 5_000
@@ -118,7 +118,7 @@ function board(g: Glass): GlassBoardFill {
   const tripped = builtin.parent?.trippedAt && (!builtin.parent.resetAt || builtin.parent.resetAt < builtin.parent.trippedAt)
   const counts = (p: Glass['supportAi']['today']) => `${plural(p.turns, 'turn')} · ${plural(p.conversations, 'conversation')}`
   const rows: Record<string, Record<string, GlassFill>> = {
-    // The support AI's spend (api/src/support-ai-cost.ts): past the daily line, Health warns and Slack gets one card that day.
+    // The support AI's spend (api/src/support/ai-cost.ts): past the daily line, Health warns and Slack gets one card that day.
     ai: {
       today: { hint: counts(ai.today), value: dollars(ai.today.costUsd), tone: ai.today.costUsd >= ai.line ? 'danger' : ai.today.costUsd >= ai.line / 2 ? 'warning' : undefined },
       week: { hint: counts(ai.week), value: dollars(ai.week.costUsd) },
@@ -198,7 +198,7 @@ function eventText(e: GlassEvent): [ReactNode, ReactNode] {
     case 'breaker': return [<><b>Built-in domains</b> stopped</>, `${e.subject} breaker tripped`]
     case 'alert': return [<b>{e.subject}</b>, e.detail]
     case 'link_fallback': return [<>{who} linked on the link domain</>, [e.subject, e.detail && `${plural(Number(e.detail), 'recipient')} today`].filter(Boolean).join(' · ')]
-    // A report an agent filed (api/src/feedback.ts): its workspace and the operation it names. The report itself is in Support.
+    // A report an agent filed (api/src/agent/feedback.ts): its workspace and the operation it names. The report itself is in Support.
     case 'agent_feedback': return [<>Agent feedback from {who}</>, e.subject]
   }
 }

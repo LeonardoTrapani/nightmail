@@ -2,7 +2,7 @@ import { z, type OpenAPIHono } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { type SQL, sql } from 'drizzle-orm';
-import type { ReadyConnection } from '../provider-credentials.js';
+import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { clientIpHeader } from '../brand.js';
 
 export type Database = NodePgDatabase;
@@ -37,7 +37,7 @@ export interface Actor {
   workspaceId: string; permissions: Permission[]; domains: string[]; keyId: string; credential?: 'dashboard' | 'apiKey' | 'mcp' | 'agentToken' | 'operatorService' | 'support' | 'uiNotesKey'; email?: string; name?: string;
   /**
    * The person behind a credential that is not a session: whose MCP approval this is (for the approval itself, its
-   * agent tokens and the keys it created), or the operator who made a UI notes key (src/ui-notes.ts).
+   * agent tokens and the keys it created), or the operator who made a UI notes key (src/operator/ui-notes.ts).
    */
   userId?: string;
   /** A dashboard session's sign-in proved hosted staff (a Google Workspace sign-in, account-policy.ts). Staff tools need it. */
@@ -100,17 +100,17 @@ export interface Config {
   allowedSubjects: string[];
   /** Hosted staff: Google Workspace domains of the sign-in's provider identity (see account-policy.ts). */
   staffGoogleDomains: string[];
-  /** Hosted: the issuer subjects allowed to use staff UI notes (src/ui-notes.ts); empty turns the feature off. */
+  /** Hosted: the issuer subjects allowed to use staff UI notes (src/operator/ui-notes.ts); empty turns the feature off. */
   uiNotesSubjects?: { issuer: string; subject: string }[];
-  /** Dashboard usage analytics (src/analytics.ts, DASHBOARD_ANALYTICS=on): off unless set. */
+  /** Dashboard usage analytics (src/analytics/routes.ts, DASHBOARD_ANALYTICS=on): off unless set. */
   dashboardAnalytics?: boolean;
-  /** Hosted: staff members' approved agents may use the support inbox over MCP (src/support-agents.ts, SUPPORT_AGENT_ACCESS=on). Off unless set. */
+  /** Hosted: staff members' approved agents may use the support inbox over MCP (src/support/agents.ts, SUPPORT_AGENT_ACCESS=on). Off unless set. */
   supportAgentAccess?: boolean;
-  /** Hosted: email a domain's owners once when it is still pending an hour after it was added (src/domain-setup.ts, DOMAIN_SETUP_REMINDER=on). Off unless set. */
+  /** Hosted: email a domain's owners once when it is still pending an hour after it was added (src/domains/setup.ts, DOMAIN_SETUP_REMINDER=on). Off unless set. */
   /** Hosted: one NS lookup when a domain is added (createDomain, record-check.ts dnsZone). Always on for Hosted. */
   domainNsCheck?: boolean;
   domainSetupReminder?: boolean;
-  /** Hosted: email a new workspace's owners once when it has no domain an hour after sign-up (src/domain-setup.ts, NO_DOMAIN_REMINDER=on). Off unless set. */
+  /** Hosted: email a new workspace's owners once when it has no domain an hour after sign-up (src/domains/setup.ts, NO_DOMAIN_REMINDER=on). Off unless set. */
   noDomainReminder?: boolean;
   analyticsPush?: { url: string; secret: string };
   /** Self-hosted: subjects (or '*') that become owners of 'default' at their first sign-in. */
@@ -121,16 +121,16 @@ export interface Config {
   platformDomainWorkspace?: string;
   /** Hosted only: From for Nightmail's own owner notices (sender standing), on the platform workspace's domain. */
   notifyFrom?: string;
-  /** Hosted only: the parent domain of every workspace's built-in domain (src/builtin-domain.ts), and who those send to. */
+  /** Hosted only: the parent domain of every workspace's built-in domain (src/domains/builtin-domain.ts), and who those send to. */
   builtinDomain?: string;
   builtinScope: 'anyone' | 'members';
   /** NIGHTMAIL_BUILTIN_REPLIES: a reply from a built-in domain may go once to a verified sender (builtin-domain.ts builtinReplyException); null: off. */
   builtinReplies?: { perDay: number; perRecipientPerDay: number; /** NIGHTMAIL_BUILTIN_SUPPORT_REPLIES; 0: support is never answered. */ supportPerDay: number } | null;
-  /** Hosted only: the platform workspace's list of waitlist joins and sign-ups (src/signups.ts signupsList). */
+  /** Hosted only: the platform workspace's list of waitlist joins and sign-ups (src/auth/signups.ts signupsList). */
   signupsListId?: string;
-  /** Hosted only: the support platform's operator credential, its URL and the handoff signing key (src/support.ts). */
+  /** Hosted only: the support platform's operator credential, its URL and the handoff signing key (src/support/routes.ts). */
   support?: { url?: string; signingKey?: { kty: 'OKP'; crv: 'Ed25519'; d: string; x: string }; addressIds?: string[] };
-  /** Hosted only: where support reads this Worker's request lines (Workers Logs, src/support-logs.ts). */
+  /** Hosted only: where support reads this Worker's request lines (Workers Logs, src/support/logs.ts). */
   observability?: { token: string; accountId: string; script: string };
   regionalSending?: boolean;
   trustedPool?: boolean;
@@ -138,27 +138,27 @@ export interface Config {
   allowSesSandbox?: boolean;
   requireDmarcForBulk?: boolean;
   hostedScreen?: boolean;
-  /** NIGHTMAIL_HYGIENE_LISTS: the nightly sync of list hygiene's open lists (src/list-hygiene.ts). False: the vendored snapshot only. */
+  /** NIGHTMAIL_HYGIENE_LISTS: the nightly sync of list hygiene's open lists (src/audience/hygiene/lists.ts). False: the vendored snapshot only. */
   hygieneLists?: boolean;
-  /** NIGHTMAIL_HYGIENE_DNS: the DNS-over-HTTPS resolver list hygiene checks recipient domains with (src/mail-dns.ts). Null: no domain checks. */
+  /** NIGHTMAIL_HYGIENE_DNS: the DNS-over-HTTPS resolver list hygiene checks recipient domains with (src/audience/hygiene/mail-dns.ts). Null: no domain checks. */
   hygieneDnsUrl?: string | null;
-  /** NIGHTMAIL_LIST_RISK: the list-risk measure's private lines (src/list-risk-lines.ts). Null: the measure records no band. */
-  listRisk?: import('../list-risk-lines.js').ListRiskLines | null;
-  /** NIGHTMAIL_RAMP: the send review's private ramp sizing (src/ramp-lines.ts). Null: the defaults. */
-  rampLines?: import('../ramp-lines.js').RampLinesOverride | null;
-  /** NIGHTMAIL_ABUSE_MONITORING: abuse monitoring (src/abuse.ts) records from this instant on. Undefined: off. */
+  /** NIGHTMAIL_LIST_RISK: the list-risk measure's private lines (src/audience/hygiene/risk-lines.ts). Null: the measure records no band. */
+  listRisk?: import('../audience/hygiene/risk-lines.js').ListRiskLines | null;
+  /** NIGHTMAIL_RAMP: the send review's private ramp sizing (src/standing/ramp-lines.ts). Null: the defaults. */
+  rampLines?: import('../standing/ramp-lines.js').RampLinesOverride | null;
+  /** NIGHTMAIL_ABUSE_MONITORING: abuse monitoring (src/operator/abuse/monitor.ts) records from this instant on. Undefined: off. */
   abuseMonitoring?: { since: string };
-  /** ABUSE_SLACK_WEBHOOK_URL, else OPERATOR_SLACK_WEBHOOK_URL: where abuse-monitoring alerts are posted (src/abuse-alerts.ts). Undefined: stored only. */
+  /** ABUSE_SLACK_WEBHOOK_URL, else OPERATOR_SLACK_WEBHOOK_URL: where abuse-monitoring alerts are posted (src/operator/abuse/alerts.ts). Undefined: stored only. */
   abuseSlackWebhookUrl?: string;
-  /** OPERATOR_SLACK_WEBHOOK_URL: where the operator alerts (src/operator-alerts.ts) and the health alerts (src/health.ts) are posted. Undefined: nothing is posted. */
+  /** OPERATOR_SLACK_WEBHOOK_URL: where the operator alerts (src/operator/alerts.ts) and the health alerts (src/operator/health/routes.ts) are posted. Undefined: nothing is posted. */
   operatorSlackWebhookUrl?: string;
-  /** OPERATOR_SLACK_MENTION: the Slack user ID urgent operator cards mention (src/operator-mention.ts). Undefined: no card mentions anyone. */
+  /** OPERATOR_SLACK_MENTION: the Slack user ID urgent operator cards mention (src/operator/mention.ts). Undefined: no card mentions anyone. */
   operatorSlackMention?: string;
   /** DATABASE_DISK_GB in bytes: the Health page shows the database's size against it. Undefined: the size alone. */
   databaseDiskBytes?: number;
   /** DEPLOY_SHA and DEPLOY_AT: the commit this deploy runs and when it went out (Glass). Null when not set. */
   deploy?: { sha: string | null; at: string | null };
-  /** PLANETSCALE_WEBHOOK_SECRET: the database disk alert also checks PlanetScale's signature (src/disk-alert.ts). Undefined: token alone; null: invalid configured signer, webhook disabled. */
+  /** PLANETSCALE_WEBHOOK_SECRET: the database disk alert also checks PlanetScale's signature (src/operator/disk-alert.ts). Undefined: token alone; null: invalid configured signer, webhook disabled. */
   planetscaleWebhookSecret?: string | null;
   /** Hosted billing. stripe is undefined until STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET are set (money routes answer 503 BILLING_NOT_CONFIGURED). */
   billing?: { stripe?: { secretKey: string; webhookSecret: string; automaticTax: boolean; creditProduct: string; taxCode: string; apiBase: string } };
@@ -176,12 +176,12 @@ export interface Config {
   sharedRegions?: string[];
   hostedSendCaps: { firstWeek: number };
   publicUrl: string;
-  /** CAMPAIGN_IMAGES: campaign mail links its inline pictures from publicUrl/i/… instead of carrying them (src/linked-images.ts). */
+  /** CAMPAIGN_IMAGES: campaign mail links its inline pictures from publicUrl/i/… instead of carrying them (src/sending/linked-images.ts). */
   linkedImages: boolean;
-  /** Hosted: the link domain the links in campaign and marketing mail go on (NIGHTMAIL_LINK_HOST, src/link-domains.ts). */
+  /** Hosted: the link domain the links in campaign and marketing mail go on (NIGHTMAIL_LINK_HOST, src/domains/link-domains.ts). */
   linkHost?: string;
   linkWarmup?: { initial: number; full: number; days: number; workspacePercent: number };
-  /** Own link hosts (src/link-domains.ts), off unless set: the Cloudflare for SaaS zone customers' links.<domain> CNAMEs
+  /** Own link hosts (src/domains/link-domains.ts), off unless set: the Cloudflare for SaaS zone customers' links.<domain> CNAMEs
    *  reach (`target`, a name in that zone) and the token that edits its custom hostnames. `workspaces` (Hosted,
    *  NIGHTMAIL_LINK_HOST_WORKSPACES): the only workspaces they are for, none when empty; absent (self-hosted), every one. */
   linkHosts?: { zoneId: string; token: string; target: string; workspaces?: readonly string[] };
@@ -202,7 +202,7 @@ export interface Config {
   screen?: { primary: ScreenClassifier; mode: 'reject' | 'flag'; jev: ScreenModel; jevf?: JevFModel };
   // JevF comparisons run only with Jev primary; a successful JevF gate needs no second call.
   shadow?: JevFModel;
-  // Screened-text limits (src/screen.ts): one message, and one campaign screened once for all its recipients.
+  // Screened-text limits (src/screening/classifier.ts): one message, and one campaign screened once for all its recipients.
   screenLimits: { messageBytes: number; campaignBytes: number };
   aws?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
   configurationSets: { transactional: string; marketing: string };
@@ -224,7 +224,7 @@ export interface Runtime {
   deprecatedCallDb?: Database;
   deprecatedCallScope?: object; // Stable database binding across Worker invocations.
   /** Wakes inbox long polls as mail is stored (inbox-wake.ts): the DISPATCHER namespace on Workers, pg_notify on Node. */
-  inboxWake?: import('../inbox-wake.js').InboxWake;
+  inboxWake?: import('../mailbox/inboxes/wake.js').InboxWake;
   /** Starts a sealed Logs fold on a separate worker connection. The caller never runs it on its HTTP pool. */
   startLogFacetFold?: (slot: string) => void;
   /** Coalesced off-request nudge for a workspace's incrementally certified Logs buckets. */
@@ -232,15 +232,15 @@ export interface Runtime {
   // Nudges the long-lived dispatcher for one account/region after queued mail commits. Dispatch
   // never depends on it: the dispatcher also polls and the scheduler pings it every minute.
   dispatch?: (region: string, accountId?: string, emails?: number, kind?: ReadyConnection['kind'], priority?: boolean, maxSendRate?: number) => Promise<void>;
-  /** Campaign rooms (src/campaign-room.ts): who has a campaign open in the dashboard. Cloudflare only: the Node server has
+  /** Campaign rooms (src/campaigns/room.ts): who has a campaign open in the dashboard. Cloudflare only: the Node server has
    *  none, and its dashboard shows no presence. connect answers the WebSocket upgrade. visit reports an agent's read or
    *  save (saved: the revision it made) in the background, never delaying or failing the request: nothing when nobody
    *  is in the room, and its name (lookup, given a runtime of its own) is looked up only when someone is. */
-  campaignRooms?: { connect: (name: string, person: import('../campaign-room-protocol.js').RoomPerson) => Promise<Response>; visit: (name: string, credential: string, lookup: (runtime: Runtime) => Promise<string | null>, saved?: number) => void };
-  /** Where the screen's requests go to be repeated to the second classifier (src/screen-shadow.ts flushShadow), on a
+  campaignRooms?: { connect: (name: string, person: import('../campaigns/room-protocol.js').RoomPerson) => Promise<Response>; visit: (name: string, credential: string, lookup: (runtime: Runtime) => Promise<string | null>, saved?: number) => void };
+  /** Where the screen's requests go to be repeated to the second classifier (src/screening/shadow.ts flushShadow), on a
    *  platform that must not make those calls in the invocation that sends mail: Cloudflare puts them on a queue whose
    *  consumer makes them. Returns at once and never throws. Without it they run in this process, in the background. */
-  shadow?: (items: import('../screen-shadow.js').ShadowItem[]) => void;
+  shadow?: (items: import('../screening/shadow.js').ShadowItem[]) => void;
   // Verified provider feedback (and simulated callbacks) leave the request path through this
   // sink and are ingested in batches, never through the sending jobs table.
   feedback?: { enqueue: (items: FeedbackItem[]) => Promise<void> };
@@ -253,18 +253,18 @@ export interface Runtime {
   snsFailureBudget?: import('../ses/sns-ingress.js').SnsFailureBudget; // Tests only: production shares one per isolate.
   // A workspace's preview memory a minute (Workers: the ADMISSION limiter, weighted by bytes). Node has only the per-process budget.
   allowPreview?: (workspaceId: string, bytes: number) => Promise<boolean>;
-  // Dashboard analytics (src/analytics.ts): the Workers ANALYTICS bucket and the ANALYTICS_INGEST limiter. Node uses
+  // Dashboard analytics (src/analytics/routes.ts): the Workers ANALYTICS bucket and the ANALYTICS_INGEST limiter. Node uses
   // the installation's bucket and a per-process cap.
   analyticsStorage?: Storage;
   analyticsPeer?: { ip: string; country?: string; bot?: boolean };
   allowAnalytics?: (peer: string) => Promise<boolean>;
-  // The database disk alert (src/disk-alert.ts): the Workers DISK_ALERT limiter, one card a minute per threshold. Node has the per-process count.
+  // The database disk alert (src/operator/disk-alert.ts): the Workers DISK_ALERT limiter, one card a minute per threshold. Node has the per-process count.
   allowDiskAlert?: (key: string) => Promise<boolean>;
   jwksCacheScope?: object; // Workers create a new DB adapter per request; scope public keys to the binding instead.
-  // Set only by the SupportPlatform service-binding entrypoint (src/support-platform.ts), never from a request.
+  // Set only by the SupportPlatform service-binding entrypoint (src/support/platform.ts), never from a request.
   platformCaller?: 'bane-support';
   // The support conversation (conv_…) a binding request() is for, set only by that entrypoint method, never from a
-  // request: supportGate derives the customer from its row (src/support-conversations.ts).
+  // request: supportGate derives the customer from its row (src/support/conversations.ts).
   supportConversation?: string;
   renderHtmlImage?: (html: string, grow?: (bytes: number) => void) => Promise<RenderedImage>; importPublicImage?: (url: string) => Promise<PublicImage>;
   // Outbound webhook transport. Node supplies a connect-time guard against private addresses
@@ -280,20 +280,20 @@ export type MailboxAccess = { keyId: string; grantId?:string; workspaceId: strin
    *  recipient there, or for sent mail be from there (thread-view.ts addressedToDomains). */
   domains?: string[] };
 /**
- * A support conversation (src/support-conversations.ts) as supportGate loaded it: its person, the workspace whose content
+ * A support conversation (src/support/conversations.ts) as supportGate loaded it: its person, the workspace whose content
  * they shared, and the workspaces this route's dashboard counterpart lets the person's role read now.
  */
 export type SupportScope = { userId: string; contentWorkspaceId: string | null;
   workspaces: { id: string; name: string; role: 'owner' | 'admin' | 'member' }[];
   conversation: { id: string; channel: 'chat' | 'email'; verification: string; workspaceId: string | null } };
 export type AccountRequestMetrics = { discoveryCacheHit?: boolean; parRequests?: number; tokenRequests?: number };
-export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; importLease?: import('../isolate-memory.js').MemoryLease; importLeaseTransferred?: boolean; requestId: string; serverTimings: { name: string; durationMs: number }[]; mailboxAccess?: MailboxAccess;
+export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseTransferred?: boolean; requestId: string; serverTimings: { name: string; durationMs: number }[]; mailboxAccess?: MailboxAccess;
   /** Elapsed time asleep between long-poll reads; queries and reauthorization are active request time. */
   pollWaitMs?: number;
   accountRequestMetrics?: AccountRequestMetrics;
   rateLimitedWorkspace?: string; // The verified credential's workspace, when the budget refuses it before the actor is set.
   /** The error code and field a failed request answered with, for its request log line. `unmatched`: no route did. */
-  failure?: { code: string; mcpStale?: import('../mcp-session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string };
+  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string };
   /** Who a protocol handler authenticated (MCP authenticates inside its route), for the request log line. */
   principal?: { type: string; workspace?: string }; support?: SupportScope } };
 export type App = OpenAPIHono<AppEnv>;
@@ -326,7 +326,7 @@ export type ClaimedWebhook = { type?: 'webhook' | 'slack' | 'discord' | 'forward
 export type JobContext = { id: string; attempts: number; workspaceId: string; startedAt?: number;
   /** The claim's lease (lease_until as claimed): the job is still this runner's while it matches. Absent when a handler is called directly. */
   leaseFence?: string;
-  ingest?:import('../mailbox-ingest-input.js').IngestInput|null;
+  ingest?:import('../mailbox/ingest/input.js').IngestInput|null;
   deleteBinding?:ReadyConnection|null; webhook?: ClaimedWebhook | null; recordWithSettlement?: (ctes: import('drizzle-orm').SQL) => void };
 export type JobBatchItem = { payload: Record<string, unknown>; job: JobContext };
 export type JobBatchOutcome = { id: string; error?: unknown };

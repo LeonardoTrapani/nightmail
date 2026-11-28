@@ -1,4 +1,4 @@
-import { capabilityPattern, UNSUBSCRIBE_TOKEN, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN } from '../capabilities.js';
+import { capabilityPattern, UNSUBSCRIBE_TOKEN, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN } from './capabilities.js';
 import { HTTPException } from 'hono/http-exception';
 import { z } from '@hono/zod-openapi';
 import { schemaIssues as describeSchemaIssues, errorCodeOf, errorTypeOf, stackFrames, logFallback, log } from '../log.js';
@@ -296,7 +296,7 @@ export function platformMessage(error: unknown): string | undefined {
   } catch { return undefined; }
 }
 export function notFound(entity: string): never { throw new ApiError(404, 'NOT_FOUND', `${entity} was not found.`); }
-// Every bearer capability (src/capabilities.ts): a reader without manage sees none of them in mail, events or replies.
+// Every bearer capability (src/core/capabilities.ts): a reader without manage sees none of them in mail, events or replies.
 const CAPABILITIES = capabilityPattern(UNSUBSCRIBE_TOKEN, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN);
 export const redactCapabilityText = (value: string) => value.replace(CAPABILITIES, '[redacted]');
 export function redactCapabilityData(value: Record<string, unknown>): Record<string, unknown> {

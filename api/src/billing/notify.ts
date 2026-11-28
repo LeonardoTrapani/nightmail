@@ -2,9 +2,9 @@ import { sql } from 'drizzle-orm';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import type { JobHandler } from '../core/types.js';
-import { retryDatabaseFailures } from '../jobs.js';
-import { deliverNotice, heldNotice, noticeFailed, noticeRecipients } from '../account-notices.js';
-import { customerNotice, type Notice, type NoticeInput } from '../notices.js';
+import { retryDatabaseFailures } from '../core/jobs.js';
+import { deliverNotice, heldNotice, noticeFailed, noticeRecipients } from '../auth/notices.js';
+import { customerNotice, type Notice, type NoticeInput } from '../auth/customer-notices.js';
 import { formatUsd, microCents, RATES, type MicroCents } from './money.js';
 import type { NoticeKind } from './types.js';
 
@@ -12,7 +12,7 @@ import type { NoticeKind } from './types.js';
 // billing_notice() inserts it once per episode (its dedupe_key is unique) with this job. Here a 5-minute lease
 // makes one runner send it, the idempotency key makes a retried send one email, and the status ends sent,
 // suppressed (shadow mode, or the account is not prepaid) or failed (nobody to tell, or every attempt to send failed:
-// a send that fails gives its lease back and is retried, account-notices.ts). src/notices.ts writes each email:
+// a send that fails gives its lease back and is retried, account-notices.ts). src/auth/customer-notices.ts writes each email:
 // what happened, what it means for mail now and what to do, with the Billing link.
 
 export type NoticeContext = {

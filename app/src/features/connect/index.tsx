@@ -12,11 +12,11 @@ import { request } from '../../data/live'
 import { relativeTime } from '../../lib/format'
 import { ApiError, errorText } from '../../data/types'
 import { productName } from '../../../../api/src/brand'
-import { agentKeyName } from '../../../../api/src/agent-key-name'
+import { agentKeyName } from '../../../../api/src/agent/key-name'
 import '../onboarding/onboarding.css'
 import './connect.css'
 
-// /connect: where a person approves an agent that started the device flow (api/src/agent-setup.ts). The agent shows a
+// /connect: where a person approves an agent that started the device flow (api/src/agent/setup.ts). The agent shows a
 // code and this link; the person signs in, checks the code, chooses the workspace and approves or denies. Its key is the
 // same one a copied prompt's setup token gives.
 type AgentRequest = { userCode: string; clientName: string | null; status: 'pending' | 'approved' | 'denied' | 'used' | 'expired'; createdAt: string; expiresAt: string; suggestedWorkspaceId?: string | null; promptCopiedAt?: string | null }
@@ -94,7 +94,7 @@ function lookupError(error: unknown) {
   return errorText(error)
 }
 
-// What the agent's key may do (api/src/agent-setup.ts AGENT_PERMISSIONS), and what it never may.
+// What the agent's key may do (api/src/agent/setup.ts AGENT_PERMISSIONS), and what it never may.
 const grants: [boolean, string][] = [
   [true, 'Send email from your domains'],
   [true, 'Add and verify domains, create inboxes and set up receiving'],

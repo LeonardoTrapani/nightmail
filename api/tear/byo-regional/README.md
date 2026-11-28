@@ -1,6 +1,6 @@
 # tear: `byo-regional`
 
-Deterministic simulation model for Nightmail's BYO v5 regional provisioning, domain binding, operator pause fence, and disconnect cleanup against real PostgreSQL, `api/src/byo-regional.ts`, `api/src/provider-connections.ts`, and `api/src/jobs.ts` (`processJobs`) with mocked STS/SESv2/SNS SDK interceptors.
+Deterministic simulation model for Nightmail's BYO v5 regional provisioning, domain binding, operator pause fence, and disconnect cleanup against real PostgreSQL, `api/src/ses/byo/regional.ts`, `api/src/ses/byo/connections.ts`, and `api/src/core/jobs.ts` (`processJobs`) with mocked STS/SESv2/SNS SDK interceptors.
 
 ## Named invariants
 

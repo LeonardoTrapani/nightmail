@@ -6,7 +6,7 @@ import { invalidate } from '../data/invalidation'
 import { queries } from '../data/queries'
 import type { WorkspaceSettings } from '../data/types'
 
-// The API's rule (api/src/outbound-content.ts PostalAddress), checked as typed: plain text, 300 characters, 6 lines.
+// The API's rule (api/src/sending/outbound-content.ts PostalAddress), checked as typed: plain text, 300 characters, 6 lines.
 const LIMIT = { chars: 300, lines: 6 }
 const lines = (value: string) => value.split(/\r\n|\r|\n/).map(line => line.trim()).filter(Boolean)
 export function postalAddressError(value: string) {

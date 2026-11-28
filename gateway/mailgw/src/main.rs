@@ -449,7 +449,7 @@ impl Gateway {
                             .get(&p.inbox)
                             .and_then(std::sync::Weak::upgrade)
                             .unwrap_or_else(|| {
-                                // A send-only key's principal is the key itself (api/src/protocol-relay.ts).
+                                // A send-only key's principal is the key itself (api/src/protocol/relay.ts).
                                 let relay = p.kid.starts_with("key_") || p.kid.starts_with("mbk_");
                                 Arc::new(Semaphore::new(if relay {
                                     self.key_limit

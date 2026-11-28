@@ -2,11 +2,11 @@ import { sql } from 'drizzle-orm';
 import { ApiError, lazyModule, ModuleLoadError, wrapModuleLoad } from './core/errors.js';
 import { log } from './log.js';
 import type { Runtime, JobHandler } from './core/types.js';
-import { sendingConnections } from './domain-claims.js';
-import { processJobs, wakeWebhooks } from './jobs.js';
+import { sendingConnections } from './domains/claims.js';
+import { processJobs, wakeWebhooks } from './core/jobs.js';
 import type { GateState } from './sending/quota.js';
-import { finishCampaigns, terminalColumns, terminalEvents } from './states.js';
-import { isDeletableUploadKey } from './storage-keys.js';
+import { finishCampaigns, terminalColumns, terminalEvents } from './core/states.js';
+import { isDeletableUploadKey } from './core/storage-keys.js';
 const loadDispatcher = lazyModule(() => Promise.all([import('./sending/quota.js'), import('./sending/dispatcher.js')]));
 export const deleteAttachment: JobHandler = async (runtime, payload, job) => {
   if (typeof payload.key !== 'string') throw new ApiError(500, 'JOB_PAYLOAD_INVALID', 'Attachment deletion job is missing its object key.');
@@ -30,38 +30,38 @@ export function resolveJobHandler(type: string): Promise<JobHandler | undefined>
   return wrapModuleLoad(async () => {
     if (type === 'maintenance.deleteAttachment') return deleteAttachment;
     if (type === 'maintenance.senderDisplayScore' || type === 'maintenance.discoverSenderDisplayScore') {
-      const display = await import('./sender-display-score.js');
+      const display = await import('./standing/sender-display-score.js');
       return type === display.DISPLAY_DISCOVERY_JOB ? display.senderDisplayDiscoveryJob : display.senderDisplayScoreJob;
     }
     if (type === 'email.dispatch' || type.startsWith('sending.') || type.startsWith('campaign.')) return (await import('./sending/jobs.js')).jobHandlers[type];
     if (type.startsWith('operation.') || type.startsWith('domain.')) return (await import('./webhooks/operations.js')).operationJobs[type];
-    if (type === 'ses.provision' || type === 'ses.discover') return (await import('./ses-regions.js')).sesRegionJobs[type];
-    if (type === 'reputation.alert') return (await import('./reputation-alerts.js')).reputationAlertJobs[type];
-    if (type === 'operator.alert') return (await import('./operator-alerts.js')).operatorAlertJobs[type];
-    if (type.startsWith('abuse.stage.')) return (await import('./abuse.js')).abuseStageJob;
-    if (type === 'abuse.alert') return (await import('./abuse-alerts.js')).abuseAlertJobs[type];
-    if (type === 'mailbox.webhook' || type==='mailbox.fanout' || type==='mailbox.resumeDeliveries') return (await import('./mailbox-events.js')).mailboxEventJobs[type];
-    if (type === 'mailbox.syncOutbound') return async runtime=>{await (await import('./mailbox-send.js')).syncOutboundMessages(runtime);};
-    if (type === 'mailbox.reconcile' || type === 'maintenance.domainDns') return (await import('./mailbox-setup.js')).mailboxSetupJobs[type];
-    if (type.startsWith('mailbox.') || type==='mail.deleteObjects' || type==='mail.archiveSent') return (await import('./mailbox-ingest.js')).mailboxIngestJobs[type];
-    if (type === 'hosted.trusted') return (await import('./trusted-pool.js')).trustedProvision;
-    if (type === 'byo.verify') return (await import('./provider-connections.js')).byoVerifyJob;
-    if (type === 'tenant.provision') return (await import('./provider-connections.js')).tenantJob;
-    if (type === 'hosted.tenantStatus') return (await import('./provider-connections.js')).tenantStatusJob;
-    if (type.startsWith('standing.')) return (await import('./standing.js')).standingJobs[type];
-    if (type === 'audience.newsletterReaders') return (await import('./newsletters.js')).newsletterJobs[type];
-    if (type === 'hygiene.resolveDomains') return (await import('./list-hygiene.js')).resolveDomainsJob;
-    if (type === 'audience.listRisk') return (await import('./list-risk.js')).listRiskJob;
+    if (type === 'ses.provision' || type === 'ses.discover') return (await import('./ses/regions.js')).sesRegionJobs[type];
+    if (type === 'reputation.alert') return (await import('./standing/reputation-alerts.js')).reputationAlertJobs[type];
+    if (type === 'operator.alert') return (await import('./operator/alerts.js')).operatorAlertJobs[type];
+    if (type.startsWith('abuse.stage.')) return (await import('./operator/abuse/monitor.js')).abuseStageJob;
+    if (type === 'abuse.alert') return (await import('./operator/abuse/alerts.js')).abuseAlertJobs[type];
+    if (type === 'mailbox.webhook' || type==='mailbox.fanout' || type==='mailbox.resumeDeliveries') return (await import('./mailbox/events.js')).mailboxEventJobs[type];
+    if (type === 'mailbox.syncOutbound') return async runtime=>{await (await import('./mailbox/send.js')).syncOutboundMessages(runtime);};
+    if (type === 'mailbox.reconcile' || type === 'maintenance.domainDns') return (await import('./mailbox/setup.js')).mailboxSetupJobs[type];
+    if (type.startsWith('mailbox.') || type==='mail.deleteObjects' || type==='mail.archiveSent') return (await import('./mailbox/ingest/pipeline.js')).mailboxIngestJobs[type];
+    if (type === 'hosted.trusted') return (await import('./ses/trusted-pool.js')).trustedProvision;
+    if (type === 'byo.verify') return (await import('./ses/byo/connections.js')).byoVerifyJob;
+    if (type === 'tenant.provision') return (await import('./ses/byo/connections.js')).tenantJob;
+    if (type === 'hosted.tenantStatus') return (await import('./ses/byo/connections.js')).tenantStatusJob;
+    if (type.startsWith('standing.')) return (await import('./standing/engine.js')).standingJobs[type];
+    if (type === 'audience.newsletterReaders') return (await import('./campaigns/newsletters.js')).newsletterJobs[type];
+    if (type === 'hygiene.resolveDomains') return (await import('./audience/hygiene/lists.js')).resolveDomainsJob;
+    if (type === 'audience.listRisk') return (await import('./audience/hygiene/risk.js')).listRiskJob;
     if (type.startsWith('billing.')) return (await import('./billing/jobs.js')).billingJobs[type];
-    if (type === 'account.notify') return (await import('./account-notices.js')).accountNoticeJobs[type];
-    if (type === 'logs.facetFold') return (await import('./log-facet-fold.js')).logFacetJob;
-    if (type.startsWith('signups.')) return (await import('./signups.js')).signupJobs[type];
-    if (type.startsWith('byo.')) return (await import('./byo-regional.js')).regionalByoJobs[type];
+    if (type === 'account.notify') return (await import('./auth/notices.js')).accountNoticeJobs[type];
+    if (type === 'logs.facetFold') return (await import('./logs/fold.js')).logFacetJob;
+    if (type.startsWith('signups.')) return (await import('./auth/signups.js')).signupJobs[type];
+    if (type.startsWith('byo.')) return (await import('./ses/byo/regional.js')).regionalByoJobs[type];
     return undefined;
   });
 }
 /** Background jobs only (campaign orchestration, feedback recovery, webhooks, maintenance). Cloudflare's queue consumer uses this; mail is dispatched by Durable Objects. */
-export async function drainJobs(runtime: Runtime, limit = 20, concurrency = 2, maxDurationMs = 20000, pool: import('./jobs.js').JobPool='all') { return processJobs(runtime, resolveJobHandler, limit, concurrency, maxDurationMs,pool); }
+export async function drainJobs(runtime: Runtime, limit = 20, concurrency = 2, maxDurationMs = 20000, pool: import('./core/jobs.js').JobPool='all') { return processJobs(runtime, resolveJobHandler, limit, concurrency, maxDurationMs,pool); }
 type Partition = { region: string; accountId?: string; kind?: 'shared' | 'byo'; maxSendRate?: number };
 export async function dispatchPartitions(runtime: Runtime, recoverInterrupted = false): Promise<Partition[]> {
   // Recover once per sweep, even if a disconnected account has no queued mail. A stale attempt may
@@ -112,7 +112,7 @@ export async function dispatchPartitions(runtime: Runtime, recoverInterrupted = 
   await wakeWebhooks(runtime,result!.n); return result!.partitions;
 }
 /** Jobs plus due mail for every account/region, in this process. Node runners and tests use this. */
-export async function drain(runtime: Runtime, limit = 20, concurrency = 2, maxDurationMs = 20000, gates = new Map<string, GateState>(), recoverInterrupted = true, priorityWake?: EventTarget, pool: import('./jobs.js').JobPool='all') {
+export async function drain(runtime: Runtime, limit = 20, concurrency = 2, maxDurationMs = 20000, gates = new Map<string, GateState>(), recoverInterrupted = true, priorityWake?: EventTarget, pool: import('./core/jobs.js').JobPool='all') {
   let processed = await drainJobs(runtime, limit, concurrency, maxDurationMs,pool);
   const partitions = await dispatchPartitions(runtime, recoverInterrupted);
   if (!partitions.length) return processed;

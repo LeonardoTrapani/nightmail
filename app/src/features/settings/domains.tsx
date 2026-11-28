@@ -314,7 +314,7 @@ function DomainDetail() {
 }
 
 // The built-in domain has no records, MAIL FROM, hosts or Delete: what it is, who it sends to, and where its mail goes. Its
-// catch-all is a route to the default inbox (api/src/builtin-domain.ts), which Receiving shows with its addresses.
+// catch-all is a route to the default inbox (api/src/domains/builtin-domain.ts), which Receiving shows with its addresses.
 function BuiltinDomainDetail({ domain, backTo }: { domain: Domain; backTo: string }) {
   const builtin = useSession()?.identity?.connection?.builtinDomain
   const state = domainState(domain)

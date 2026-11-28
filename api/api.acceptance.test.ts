@@ -122,7 +122,7 @@ async function hostedAttachmentAccess(key:string,account='905840579680') {
 const BASE = (process.env.API_BASE_URL ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
 const BENCH = (process.env.NIGHTMAIL_BENCH ?? process.env.BANE_BENCH) === '1';
 test('self-hosted DMARC: a failed lookup is never cached and keeps the last answer', async t => {
-  const { localDmarc } = await import('./src/dmarc.js'), name = `${randomUUID()}.example.com`;
+  const { localDmarc } = await import('./src/domains/dmarc.js'), name = `${randomUUID()}.example.com`;
   let fail = true;
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
     const q = new URL(String(input)).searchParams.get('name');
@@ -206,7 +206,7 @@ with zipfile.ZipFile(sys.argv[1],'w',compression=zipfile.ZIP_DEFLATED) as archiv
   }
 });
 test('mail gateway: private admission binds the credential lane and append metadata',async()=>{
-  const {gatewayLane}=await import('./src/protocol-admission.js');
+  const {gatewayLane}=await import('./src/protocol/admission.js');
   const key=randomUUID(),ts='1800000000',path='/internal/v1/mail';
   const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
   const h=new Headers({'x-bane-timestamp':ts,'x-bane-content':hash('mail'),'x-bane-scope':hash('app_test'),'x-bane-append':'fixture'});
@@ -389,7 +389,7 @@ test('feedback queue: only platform-dated pre-cutover legacy items drain unsigne
 // submission-mime.ts: a mail app's message is parsed from a skeleton with its large files lifted out, and each file is
 // decoded from the message alone. The result must be what parsing it whole gives, in every shape a file can take.
 test('mail gateway: a submission parses as it would whole, its large files lifted out and decoded one at a time',async()=>{
-  const [{parseSubmission,sealedMime},{parseInboundMime},{stripBlindRecipients}]=await Promise.all([import('./src/submission-mime.js'),import('./src/mailbox-ingest.js'),import('./src/mailbox-mime.js')]);
+  const [{parseSubmission,sealedMime},{parseInboundMime},{stripBlindRecipients}]=await Promise.all([import('./src/protocol/submission-mime.js'),import('./src/mailbox/ingest/pipeline.js'),import('./src/mailbox/mime.js')]);
   const bytes=(n:number,seed:number)=>{const b=Buffer.alloc(n);for(let i=0;i<n;i++)b[i]=(i*31+seed*7+(i>>8))&255;return b;};
   const b64=(b:Uint8Array,width=76)=>Buffer.from(b).toString('base64').replace(new RegExp(`.{${width}}`,'g'),(m:string)=>m+'\r\n');
   // Several base64 units, each padded, as some mailers write them; invalid characters and a blank line between.
@@ -445,7 +445,7 @@ test('mail gateway: a submission parses as it would whole, its large files lifte
   assert.equal(sealedMime(Buffer.from('Subject: x\r\n\r\nContent-Type: multipart/signed\r\n')),false,'A body line is not a header.');
 });
 test('mail gateway: receipt parser distinguishes readable forwards from unparsed mail',async()=>{
-  const {parseInboundMime}=await import('./src/mailbox-ingest.js');
+  const {parseInboundMime}=await import('./src/mailbox/ingest/pipeline.js');
   const base='Subject: fixture\r\nContent-Type: text/plain\r\n\r\nHello\r\n';
   const forward='Subject: forwarded\r\nContent-Type: message/rfc822\r\n\r\n';
   assert.ok(await parseInboundMime(Buffer.from(forward+base)));
@@ -691,13 +691,13 @@ test('dashboard in-flight writes: one per workspace, operation, target and input
   assert.equal(attempt('updateThread', ['thr_a', 'mbx_1'], { starred: false }).duplicate, false, 'sent again after it succeeded');
 });
 test('ritual compile limits: maximum-size comments remain valid; identifiers, tokens and depth have bounded diagnostics',async()=>{
-  const {compileRitual,RitualError}=await import('./src/ritual-engine.js');
+  const {compileRitual,RitualError}=await import('./src/rituals/engine.js');
   const prefix='export default function route(email){', source=(s:string)=>prefix+s+'}';
   assert.equal(compileRitual(source('/*'+' '.repeat(65536-prefix.length-5)+'*/')).v,1);
   for(const body of ['const '+'a'.repeat(65)+'=0;', ';'.repeat(8193), 'email'+'.a'.repeat(65)]) assert.throws(()=>compileRitual(source(body)),RitualError);
 });
 test('ritual regex tests run on a bounded matcher: its state is charged as steps and a pattern that needs too much is a ritual error',async t=>{
-  const {compileRitual,runRitual,REGEX_STATE_BYTES,RUN_STEPS,MESSAGE_STEPS}=await import('./src/ritual-engine.js'),{RE2JS}=await import('re2js');
+  const {compileRitual,runRitual,REGEX_STATE_BYTES,RUN_STEPS,MESSAGE_STEPS}=await import('./src/rituals/engine.js'),{RE2JS}=await import('re2js');
   assert.equal(JSON.parse(await readFile(new URL('./package.json',import.meta.url),'utf8')).dependencies.re2js,'2.10.0','re2js must stay on the version whose matcher limits were checked.');
   const source=(tests:[string,string][])=>`export default function route(email,ctx){\n${tests.map(([p,f],i)=>`if (/${p}/${f}.test(email.text)) label("m${i}");`).join('\n')}\n}`;
   const run=(tests:[string,string][],text:string,limit=RUN_STEPS)=>runRitual(compileRitual(source(tests)),{text},{},{},{},limit);
@@ -728,7 +728,7 @@ test('ritual regex tests run on a bounded matcher: its state is charged as steps
   }
 });
 test('MCP: every API operation is a tool or a documented human step, and docs/mcp-coverage.md is generated',async()=>{
-  const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,TOOLSETS}=await import('./src/mcp-catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
+  const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
   const markdown=coverageMarkdown(catalog,spec as Json);assert.doesNotMatch(markdown,/UNCOVERED/);assert.equal(String(await readFile(new URL('../docs/mcp-coverage.md',import.meta.url))),markdown,'Run bun run mcp:coverage');
   // Tools that return received mail, or text derived from it, carry the untrusted-content notice.
   // So do an email's events and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
@@ -738,7 +738,7 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   const bearer=Object.entries(spec.paths??{}).filter(([path])=>!/^\/v1\/(?:support|operator)\//.test(path)).flatMap(([,item])=>Object.values(item??{})).filter((o:Json)=>o?.security?.some((s:Json)=>s.bearerAuth)&&!o.operationId.endsWith('Ritual')&&!/Ritual[A-Z]|Rituals|OmenOptIns/.test(o.operationId)&&!['receiveSesSnsEvent','revealWebhookSecret','downloadInboundAttachment','getRuleVersion','createBillingTopUp','updateBillingAutoRecharge','createBillingCardSetup','deleteBillingPaymentMethod','bindMcpConnection','listAgents','revokeAgent'].includes(o.operationId)).map((o:Json)=>o.operationId as string);
   // Members, invitations and Activity are session routes that an owner's or admin's own sign-in also calls (core/access.ts memberAdminRoute).
   assert.deepEqual([...catalog.keys()].sort(), [...bearer,'waitForMessage','listWorkspaceMembers','listWorkspaceInvitations','createWorkspaceInvitation','revokeWorkspaceInvitation','listActivity'].sort());
-  const { resourceTools, resourceInventory, listedTool } = await import('./src/mcp-resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp.js');
+  const { resourceTools, resourceInventory, listedTool } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js');
   assert.deepEqual(resourceInventory().map(x=>x.operation).sort(), [...catalog.keys()].sort());
   // The listing's byte budget is measured as sent, for the largest credential (Hosted MCP members and invitations).
   const plain = resourceTools(catalog);
@@ -751,8 +751,8 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   assert.equal(listable.length, catalog.size + plain.length + 3);
   // Budget both listing modes before filtering by deployment, toolset or credential. Leave 10%
   // headroom so adding routes or built-in tools fails CI before an operator hits the wire limit.
-  const { toolSnapshot, issueLegacySession, staleLegacySession, MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp-session.js');
-  const { supportTools } = await import('./src/mcp-support.js');
+  const { toolSnapshot, issueLegacySession, staleLegacySession, MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp/session.js');
+  const { supportTools } = await import('./src/mcp/support.js');
   for (const tools of [[...catalog.values()].map(op => op.tool).concat(workspaceTools), [...plain, workspaceResource]]) {
     const snapshot = toolSnapshot([...tools, ...supportTools].map(listedTool)), access = 'a'.repeat(16);
     const id = issueLegacySession(access, snapshot);
@@ -787,20 +787,20 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
 });
 test('rules: compiler diagnostics, linear regex, plain scores and atomic step/output budgets',async()=>{
-  const {compileRitual,runRitual}=await import('./src/ritual-engine.js');const source=(s:string)=>`export default function route(email,ctx){\n${s}\n}`;
+  const {compileRitual,runRitual}=await import('./src/rituals/engine.js');const source=(s:string)=>`export default function route(email,ctx){\n${s}\n}`;
   for(const body of ['Date.now()','fetch(email.subject)','webhook[email.subject]()','email.forward("a@example.org")','while(true){}','const r=omens(email,{news:email.subject})','hold()','forward[email.subject]()'])assert.throws(()=>compileRitual(source(body)),/Line 2, column/);
   const ir=compileRitual(source('if (/news/i.test(email.subject)) label("news"); endpoints.team( {text:email.text})'));
   assert.deepEqual(runRitual(ir,{subject:'NEWS',text:'hi'},{},{}).intents.map(i=>i.op),['label','endpoint']);
   // Diagnostics name the problem, point at it and suggest the fix.
   for(const [body,pattern] of [['email.subjet',/column 7: email has no field subjet\. Did you mean email\.subject\?/],['slack.billing({text:"x"})',/called by name.*endpoints\.billing\(\{ text \}\)/],['lable("x")',/Did you mean label\(\)\?/],['let x=1',/Use const, not let/],['const r=omens(email,{refund:"Is this a refund?"});if(r.refnd)label("x")',/Did you mean r\.refund\?/],['const r=decisions(email,{refund:"Is this a refund?"});if(r.refnd)label("x")',/has no decision named refnd\. Did you mean r\.refund\?/],['decision(email,{a:"Is this a refund?"})',/Did you mean decisions\(\)\?/],['inbox.delver("x")',/Did you mean inbox\.deliver\(\)\?/],['for(;;){}',/Loops are not available/],['x==1',/Use === instead of ==/]] as const)assert.throws(()=>compileRitual(source(body)),pattern);
-  const {retryAfterMs,retryDelay,endpointPolicy}=await import('./src/ritual-retry.js');assert.equal(retryAfterMs('1.5'),1500);assert.equal(retryAfterMs('120'),120000);assert.ok(retryAfterMs(new Date(Date.now()+5000).toUTCString())>3000);assert.equal(retryAfterMs('soon'),0);
+  const {retryAfterMs,retryDelay,endpointPolicy}=await import('./src/rituals/retry.js');assert.equal(retryAfterMs('1.5'),1500);assert.equal(retryAfterMs('120'),120000);assert.ok(retryAfterMs(new Date(Date.now()+5000).toUTCString())>3000);assert.equal(retryAfterMs('soon'),0);
   for(const r of [0,0.5,0.999]){const d=retryDelay(2,{capMs:12*3600000,random:()=>r});assert.ok(d>=45000&&d<=75000,String(d))}assert.equal(retryDelay(1,{capMs:12*3600000,afterMs:90000,random:()=>0}),90000);assert.deepEqual(endpointPolicy('slack'),{perMinute:60,retryOnTimeout:false,idempotent:false});assert.equal(endpointPolicy('webhook').perMinute,600);assert.equal(endpointPolicy('forward',{retry_on_timeout:false}).retryOnTimeout,true);
   const {ritualTemplates,ritualTypings}=await import('./src/ritual-schema.js');for(const t of ritualTemplates)assert.doesNotThrow(()=>compileRitual(t.source()),t.id);assert.ok(ritualTemplates.length>=9);
   const dts=ritualTypings({endpoints:[{name:'billing',type:'slack',status:'ready'},{name:'support-hook',type:'webhook',status:'ready'}],inboxes:['support'],lists:['vip']});assert.match(dts,/billing\(message: \{ text: string \}\): void/);assert.match(dts,/"support-hook"\(payload\?: Record<string, unknown>\): void/);assert.match(dts,/deliver\(key: "support"\)/);assert.match(dts,/has\(list: "vip", value: string\)/);assert.match(dts,/declare function decisions</);assert.match(dts,/@deprecated The earlier name for decisions\(\)[^\n]*\ndeclare function omens</);
   for(const r of [runRitual(ir,{subject:'news',text:'x'.repeat(65537)},{},{}),runRitual(ir,{subject:'news',text:'hi'},{},{},{},2)]){assert.ok(r.error);assert.deepEqual(r.intents,[])}
 });
 test('rules: microbenchmarks (CPU per message, warm IR)',{skip:!BENCH},async t=>{
-  const {compileRitual,runRitual}=await import('./src/ritual-engine.js');const email={subject:'Refund for my order',from:{address:'sender@example.invalid'},text:'Refund requested. '.repeat(40)},ctx={recipient:'team@example.invalid'};
+  const {compileRitual,runRitual}=await import('./src/rituals/engine.js');const email={subject:'Refund for my order',from:{address:'sender@example.invalid'},text:'Refund requested. '.repeat(40)},ctx={recipient:'team@example.invalid'};
   for(const [name,s] of Object.entries({predicate:'if(email.subject.includes("Refund")) label("refund")',webhook:'endpoints.team({from:email.from.address,subject:email.subject,snippet:text.snippet(email.text,200)})',regex:'if(/refund/i.test(email.text)) label("urgent")'})){const ir=compileRitual(`export default function route(email,ctx){${s}}`);const run=()=>runRitual(ir,email,ctx,{});for(let i=0;i<2000;i++)run();const start=process.cpuUsage();for(let i=0;i<30000;i++)run();const cpu=process.cpuUsage(start);const result=run();assert.ok(!result.error&&result.steps<5000);t.diagnostic(`${name}: ${((cpu.user+cpu.system)/30000).toFixed(2)} CPU µs/message, ${result.steps} steps`)}
 });
 // Count real SQL with the normal 24-row lease and six-send claims on one lane.
@@ -844,7 +844,7 @@ type Json = Record<string, any>;
 type Reply = { status: number; body: any; headers: Headers };
 const cleanScans={virusVerdict:{status:'PASS'},spamVerdict:{status:'PASS'}};
 async function expandFixtureOutbox(runtime:import('./src/core/types.js').Runtime,wid:string){
-  const {mailboxEventJobs}=await import('./src/mailbox-events.js'),{sql}=await import('drizzle-orm');
+  const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{sql}=await import('drizzle-orm');
   const rows=await runtime.db.execute<{id:string;payload:Json}>(sql`UPDATE jobs SET status='completed' WHERE type='mailbox.fanout' AND workspace_id=${wid} AND status='pending' RETURNING id,payload`);
   for(const row of rows.rows)await mailboxEventJobs['mailbox.fanout']!(runtime,row.payload,{id:row.id,workspaceId:wid,attempts:1});
 }
@@ -918,7 +918,7 @@ type SessionFixture = { userId: string; sessionId: string; token: string; cookie
 let authDb: pg.Client | undefined;
 let manager: SessionFixture | undefined;
 let fixtureWorker: ReturnType<typeof import('./src/adapters/node.js').nodeRuntime> | undefined;
-// staff: the session signed in with Google Workspace, as Nightmail staff do; staff tools (src/operator.ts) and hosted
+// staff: the session signed in with Google Workspace, as Nightmail staff do; staff tools (src/operator/routes.ts) and hosted
 // workspace creation need it. Any other session is an ordinary member's. A verified session's sign-in proved its address
 // a mailbox (verified_email), and recorded that proof as sign-in does (account-login.ts).
 async function seedSession(db: pg.Client, options: { email?: string; hostedDomain?: string | null; verified?: boolean; linked?: boolean; userId?: string; staff?: boolean } = {}): Promise<SessionFixture> {
@@ -981,8 +981,8 @@ after(async () => {
   }
 });
 test('capability links: unsubscribe, forward confirm and stop, and sign-in links are withheld by one grammar', async () => {
-  const { redactCapabilityText } = await import('./src/core/errors.js'), { sealCapabilities } = await import('./src/mailbox-send.js'), { redactSecrets } = await import('./src/feedback.js');
-  const { signinLinkUrl, newLinkId } = await import('./src/signups.js'), { forwardStopUrl } = await import('./src/endpoints.js');
+  const { redactCapabilityText } = await import('./src/core/errors.js'), { sealCapabilities } = await import('./src/mailbox/send.js'), { redactSecrets } = await import('./src/agent/feedback.js');
+  const { signinLinkUrl, newLinkId } = await import('./src/auth/signups.js'), { forwardStopUrl } = await import('./src/webhooks/endpoints.js');
   // Each made by its issuer: a stop link's HMAC and a sign-in link's ID and HMAC are base64url, the others hex.
   const unsubscribe = `u_${'a'.repeat(64)}`, confirm = `fwd_${'b'.repeat(64)}`;
   const stopUrl = await forwardStopUrl({ config: { encryptionKey: 'c'.repeat(64) } } as never, `con_${'d'.repeat(32)}`, 'https://links.example');
@@ -1006,7 +1006,7 @@ test('capability links: unsubscribe, forward confirm and stop, and sign-in links
   }
 });
 test('DMARC and SPF: a domain claim and its support health check read a record the same way', async t => {
-  const { readDmarc, observeDmarc } = await import('./src/dmarc.js'), { parseDmarc, parseSpf, liveDns, domainFindings } = await import('./src/deliverability.js'), { spfIncludesAmazonSes, withPublicDns } = await import('./src/record-check.js');
+  const { readDmarc, observeDmarc } = await import('./src/domains/dmarc.js'), { parseDmarc, parseSpf, liveDns, domainFindings } = await import('./src/standing/deliverability.js'), { spfIncludesAmazonSes, withPublicDns } = await import('./src/domains/record-check.js');
   const cases: [string[], boolean][] = [
     [['v=DMARC1; p=reject; rua=mailto:d@example.com'], true], [['v=DMARC1; p=none', 'v=DMARC1; p=reject'], false], [['v=DMARC1; p=none; sp=bogus'], false],
     [['v=DMARC1; p=none; pct=999'], false], [['v=DMARC1; p=none; adkim=x'], false], [['v=DMARC1; p=none; p=reject'], false], [['p=none; v=DMARC1'], false], [['"v=DMARC1; " "p=quarantine"'], true],
@@ -1029,7 +1029,7 @@ test('DMARC and SPF: a domain claim and its support health check read a record t
   // Two SPF records at a MAIL FROM are a permerror (RFC 7208 §4.5): Check now never calls the record found.
   const spfState = async (records: string[]) => {
     const host = `bounce.${randomUUID()}.example.com`; txt.set(host, records);
-    const record: { name: string; type: 'TXT'; value: string; purpose: string; status: string; publicDns?: import('./src/record-check.js').PublicDns | null } = { name: host, type: 'TXT', value: 'v=spf1 include:amazonses.com ~all', purpose: 'mail_from', status: 'pending' };
+    const record: { name: string; type: 'TXT'; value: string; purpose: string; status: string; publicDns?: import('./src/domains/record-check.js').PublicDns | null } = { name: host, type: 'TXT', value: 'v=spf1 include:amazonses.com ~all', purpose: 'mail_from', status: 'pending' };
     await withPublicDns({ name: host, dns: [record] });
     return record.publicDns?.state;
   };
@@ -1044,7 +1044,7 @@ test('DMARC and SPF: a domain claim and its support health check read a record t
   }
 });
 test('retries: failures that happened together are spread out, up to each kind of work\'s cap', async () => {
-  const { retryDelay } = await import('./src/ritual-retry.js');
+  const { retryDelay } = await import('./src/rituals/retry.js');
   assert.deepEqual([0, 0.5, 0.999].map(r => retryDelay(3, { capMs: 3_600_000, random: () => r })), [180_000, 240_000, 299_880]);
   // The cap is a ceiling, jitter included: 12 hours for webhooks and rule actions, 15 minutes for a module that failed to
   // load. Waits at the cap spread evenly over its last quarter, none piled on the cap itself, however many attempts.
@@ -1059,7 +1059,7 @@ test('retries: failures that happened together are spread out, up to each kind o
 });
 test('event webhooks: only 408, 429 and 5xx answers are retried, each retry waits out Retry-After, and overloaded answers open the endpoint\'s breaker', async t => {
   const [{ nodeRuntime }, { operationJobs }, { encrypt }, { ActionRetry }, { JobDeferred }] = await Promise.all([
-    import('./src/adapters/node.js'), import('./src/webhooks/operations.js'), import('./src/webhooks/crypto.js'), import('./src/ritual-retry.js'), import('./src/jobs.js')]);
+    import('./src/adapters/node.js'), import('./src/webhooks/operations.js'), import('./src/webhooks/crypto.js'), import('./src/rituals/retry.js'), import('./src/core/jobs.js')]);
   const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET, ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER, ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-by-session-fixture',
     AUTH_ALLOWED_SUBJECTS: AUTH_SUBJECT, PUBLIC_URL: PUBLIC_ORIGIN, DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false', S3_BUCKET: 'synthetic-webhook-fixture', S3_ACCESS_KEY_ID: 'synthetic-storage-id', S3_SECRET_ACCESS_KEY: 'synthetic-storage-secret' });
   cleanup(t, instance.close);
@@ -1088,7 +1088,7 @@ test('event webhooks: only 408, 429 and 5xx answers are retried, each retry wait
   assert.equal(posts, before, 'An open breaker posts nothing.');
 });
 test('attachment deletion: the storage delete runs outside any database transaction, after a check that nothing references the key', async () => {
-  const { deleteAttachment } = await import('./src/dispatch.js'), { uploadKey } = await import('./src/storage-keys.js');
+  const { deleteAttachment } = await import('./src/dispatch.js'), { uploadKey } = await import('./src/core/storage-keys.js');
   const wid = unique('delete-workspace').replaceAll('-', '_'), key = uploadKey(wid, 'attachment_' + randomUUID().replaceAll('-', ''));
   const deleted: string[] = [];
   let used = false, fail = false;
@@ -1100,8 +1100,8 @@ test('attachment deletion: the storage delete runs outside any database transact
   used = false; fail = true; await assert.rejects(run(), { code: 'STORAGE_DELETE_FAILED', retryable: true });
 });
 test('health: direct mail due and waiting warns at five minutes and pages at thirty, each held two ticks; a failed probe is unknown, not fine', async () => {
-  const { evaluate, emptyMemory } = await import('./src/health.js');
-  type Sample = import('./src/health.js').Sample;
+  const { evaluate, emptyMemory } = await import('./src/operator/health/routes.js');
+  type Sample = import('./src/operator/health/routes.js').Sample;
   let memory = emptyMemory(), now = 1_800_000_000;
   const tick = (directMail: Sample['directMail']) => { const result = evaluate({ queues: [], late: [], failed: [], directMail, campaigns: [], counters: [], database: null }, memory, now); memory = result.rollup.memory; now += 60; return result; };
   const found = (directMail: Sample['directMail']) => tick(directMail).findings.filter(f => f.kind === 'mail-behind').map(f => `${f.severity} ${f.value}: ${f.words}`);
@@ -1115,7 +1115,7 @@ test('health: direct mail due and waiting warns at five minutes and pages at thi
   assert.deepEqual(tick({ due: 0, oldestSeconds: 0 }).rollup.directMail, { due: 0, oldestSeconds: 0, behind: false });
 });
 test('verified attachments: the isolate cache is part of the memory budget and gives way to a reservation', async () => {
-  const { verifiedAttachment } = await import('./src/sending/mime.js'), { memoryStats, reserveMemory } = await import('./src/isolate-memory.js'), { SEND_LIMITS } = await import('./src/send-limits.js');
+  const { verifiedAttachment } = await import('./src/sending/mime.js'), { memoryStats, reserveMemory } = await import('./src/core/isolate-memory.js'), { SEND_LIMITS } = await import('./src/sending/limits.js');
   const body = new Uint8Array(8 * 1024 * 1024).fill(7), checksum = createHash('sha256').update(body).digest('hex');
   let reads = 0;
   const runtime = { storage: { cacheScope: {}, async get() { reads++; return { body, contentType: 'application/octet-stream' }; } } } as never;
@@ -1236,7 +1236,7 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   const runtime: import('./src/core/types.js').Runtime = { config:loadConfig({PUBLIC_URL:origin, ACCOUNT_ISSUER:issuer, ACCOUNT_CLIENT_ID:'dashboard',
     ACCOUNT_CLIENT_PRIVATE_KEY:JSON.stringify({...rp.privateKey.export({format:'jwk'}),kid:'rp'}), BANE_ROOT_SECRET:'local-fixture-'.repeat(4), MULTI_TENANT:'true', ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', AUTH_STAFF_GOOGLE_DOMAINS:'example.org', NIGHTMAIL_ABUSE_MONITORING:'2020-01-01T00:00:00Z'}),
     db:drizzle(db), snsCertificateState:new SnsCertificateState(), storage:{async put(){throw Error('unused');},async delete(){throw Error('unused');},async get(){throw Error('unused');}} };
-  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/account-policy.js');
+  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/auth/account-policy.js');
   let nonce = '', email = approved, verified = true, subject = randomUUID(), useUserInfo = false, givenName: string | undefined;
   // The provider identity behind the sign-in, as the account service sends it (null: no claim): Google's address,
   // whether Google verified it and the Workspace domain (hd); GitHub's address only when it is the primary, verified one.
@@ -1353,7 +1353,7 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   // Every code exchange proved a DPoP key (production failed with invalid_dpop_proof). Only the first had to fetch the
   // server's nonce: each later sign-in's new key starts with the nonce the service last gave, a round trip saved.
   assert.deepEqual(exchanges,{refused:0,nonce:1,issued:5});
-  // Abuse monitoring (src/abuse.ts): each verified sign-in, refused ones included, adds what it observed to the row the
+  // Abuse monitoring (src/operator/abuse/monitor.ts): each verified sign-in, refused ones included, adds what it observed to the row the
   // sign-in log writes anyway, hashed in the request. It writes nothing else; the hourly job reads the log later.
   const observedBy=async(sub:string)=>((await db.query('SELECT observed FROM nightmail_signin_attempts WHERE issuer=$1 AND subject=$2',[issuer,sub])).rows[0]?.observed ?? null) as {kind:string;value:string}[]|null;
   const refusedSignals=(await observedBy(subject))!;
@@ -1681,14 +1681,14 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   runtime.config.accountRequiredAcr=[googleAcr];
 });
 
-// The sign-up limit (src/signups.ts): an operator opens a number of places. A new account signing in with a mailbox
+// The sign-up limit (src/auth/signups.ts): an operator opens a number of places. A new account signing in with a mailbox
 // its sign-in proves takes one while there is one, a raise lets the oldest waiting addresses in first, two people racing
 // for the last place can't both have it, and staff and invitees sign in as before, uncounted.
 test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one each, each held address emailed once, and staff and invitees pass uncounted; a GitHub-verified primary address or a sign-in link emailed to an address takes its held or open place, one per address; the sign-ups list keeps every waitlist join and sign-up', async t => {
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');
   const {createApp} = await import('./src/app.js');
-  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/account-policy.js');
+  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/auth/account-policy.js');
   const db = await fixtureDatabase(t), app = createApp();
   // A pool: two sign-ins race in their own transactions.
   const pool = new pg.Pool({connectionString:FIXTURE_DATABASE_URL, max:4, connectionTimeoutMillis:5_000}); cleanup(t,()=>pool.end());
@@ -1756,7 +1756,7 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
   // kept up to date as it moves through. Its jobs are run here by hand, as the runner would, each once.
   // Nothing on the sign-in or raise path writes for it: the minute tick queues a run while rows are due, and the hourly
   // reconcile marks who got in another way. The runs are done here by hand, as the runner would, until nothing is due.
-  const signupsListId = `lst_${randomUUID().replaceAll('-','')}`, { signupJobs, signupsTick, queueSignupsReconcile } = await import('./src/signups.js'), { JobDeferred } = await import('./src/jobs.js');
+  const signupsListId = `lst_${randomUUID().replaceAll('-','')}`, { signupJobs, signupsTick, queueSignupsReconcile } = await import('./src/auth/signups.js'), { JobDeferred } = await import('./src/core/jobs.js');
   await db.query("INSERT INTO audience_lists(id,workspace_id,name) VALUES($1,$2,'Sign-ups')",[signupsListId,platform]);
   runtime.config.signupsListId = signupsListId;
   const pendingRuns = async () => (await db.query("SELECT count(*)::int AS n FROM jobs WHERE workspace_id=$1 AND type LIKE 'signups.%' AND status='pending'",[platform])).rows[0].n;
@@ -1809,9 +1809,9 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
     assert.equal(response.status,200);
     return await response.json() as Places & { letIn: number; emailed: number; notEmailed: number | null };
   };
-  // The database disk alert's PlanetScale settings (src/disk-alert.ts) are read by a full operator, each read audited.
+  // The database disk alert's PlanetScale settings (src/operator/disk-alert.ts) are read by a full operator, each read audited.
   const diskSetup = await request('/v1/operator/database-disk-alert','GET',staff.session);
-  assert.deepEqual([diskSetup.status,await diskSetup.json()],[200,(await import('./src/disk-alert.js')).diskAlertSetup(runtime.config)]);
+  assert.deepEqual([diskSetup.status,await diskSetup.json()],[200,(await import('./src/operator/disk-alert.js')).diskAlertSetup(runtime.config)]);
   await db.query("UPDATE platform_operators SET role='operator:read' WHERE user_id=$1",[staff.account]);
   assert.equal((await request('/v1/operator/database-disk-alert','GET',staff.session)).status,403);
   await db.query("UPDATE platform_operators SET role='operator' WHERE user_id=$1",[staff.account]);
@@ -1888,7 +1888,7 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
   const signedUp = await places();
   assert.deepEqual((await cards()).map(c => c.payload),[{kind:'signup',signedUp:signedUp.signedUp,limit:signedUp.limit}]);
   await t.test('the sign-up card is posted to Slack', async t => {
-    const posted: Json[] = [], { operatorAlertJobs } = await import('./src/operator-alerts.js'), [card] = await cards();
+    const posted: Json[] = [], { operatorAlertJobs } = await import('./src/operator/alerts.js'), [card] = await cards();
     t.mock.method(globalThis,'fetch',async (url: RequestInfo|URL, init?: RequestInit) => { assert.equal(String(url),runtime.config.operatorSlackWebhookUrl); posted.push(JSON.parse(String(init!.body))); return new Response(null); });
     await operatorAlertJobs['operator.alert']!(runtime, card.payload, { id: card.id, workspaceId: card.workspace_id, attempts: 1 });
     assert.equal(posted.length, 1);
@@ -2073,7 +2073,7 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
   const limitNow = (await places()).limit;
   assert.deepEqual((await placeCards()).slice(cardsBefore),[{kind:'signups_low',open:10,limit:taken12+12},{kind:'signups_full',open:0,limit:nine.signedUp+nine.held},{kind:'signups_full',open:0,limit:limitNow}]);
   await t.test('the sign-ups full cards are posted to Slack', async t => {
-    const posted: Json[] = [], { operatorAlertJobs } = await import('./src/operator-alerts.js');
+    const posted: Json[] = [], { operatorAlertJobs } = await import('./src/operator/alerts.js');
     t.mock.method(globalThis,'fetch',async (url: RequestInfo|URL, init?: RequestInit) => { assert.equal(String(url),runtime.config.operatorSlackWebhookUrl); posted.push(JSON.parse(String(init!.body))); return new Response(null); });
     for (const payload of (await placeCards()).slice(cardsBefore,cardsBefore+2)) await operatorAlertJobs['operator.alert']!(runtime, payload, { id: 'operator-alert:signups', workspaceId: 'platform', attempts: 1 });
     assert.deepEqual(posted.map(p=>[p.text,p.blocks[0].accessory.url]),[
@@ -2140,7 +2140,7 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
   for (const p of [after, elsewhere]) assert.deepEqual(await ask(p.email),[202,{requested:true}]);
   assert.deepEqual([await links(after),await links(elsewhere)],[[],[]],'Nothing is held for them: no link');
   assert.deepEqual(await ask(loser.email.toUpperCase()),[202,{requested:true}]);
-  const { signinLinkUrl } = await import('./src/signups.js'), [sent] = await links(loser), url = signinLinkUrl(runtime.config, sent!);
+  const { signinLinkUrl } = await import('./src/auth/signups.js'), [sent] = await links(loser), url = signinLinkUrl(runtime.config, sent!);
   assert.match(url,new RegExp(`^${origin}/overview\\?link=[A-Za-z0-9_-]{24}\\.[A-Za-z0-9_-]{43}$`));
   // A link this installation didn't make, or one altered, is no link: refused, and the screen says so.
   for (const forged of [url.replace(/.$/, c => c === 'A' ? 'B' : 'A'), url.replace(/link=[^.]+/, 'link=AAAAAAAAAAAAAAAAAAAAAAAA')]) {
@@ -2252,7 +2252,7 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
 test('Nightmail customers: every account that owns a workspace joins one list in the platform workspace, made once by two runs at once and found by ID after a rename, at its verified address with when it signed up; written as an account holder without touching opt-outs, suppression or deleted contacts; a deleted account and an old address come off, and a deleted list is not made again', async t => {
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');
-  const {signupJobs, signupsTick, CUSTOMERS_LIST_NAME, CUSTOMERS_NOTICE} = await import('./src/signups.js'), {JobDeferred} = await import('./src/jobs.js'), {recordUnsubscribe} = await import('./src/audience/consent.js');
+  const {signupJobs, signupsTick, CUSTOMERS_LIST_NAME, CUSTOMERS_NOTICE} = await import('./src/auth/signups.js'), {JobDeferred} = await import('./src/core/jobs.js'), {recordUnsubscribe} = await import('./src/audience/consent.js');
   const db = await fixtureDatabase(t);
   const pool = new pg.Pool({connectionString:FIXTURE_DATABASE_URL, max:6, connectionTimeoutMillis:5_000}); cleanup(t,()=>pool.end());
   const runtime: import('./src/core/types.js').Runtime = { db:drizzle(pool), config:loadConfig({...process.env, PUBLIC_URL:'https://customers.example.org', MULTI_TENANT:'true', ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', NIGHTMAIL_HOSTED_SCREEN:'false', BANE_HOSTED_SCREEN:'false'}),
@@ -2382,7 +2382,7 @@ test('Account switcher: two accounts in one browser switch, stay apart on every 
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');
   const {createApp} = await import('./src/app.js');
-  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/account-policy.js');
+  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/auth/account-policy.js');
   const db = await fixtureDatabase(t), app = createApp();
   const origin = 'https://dashboard.example.org', issuer = 'https://accounts-switch.example.org', googleAcr = 'urn:anomaly:acr:google';
   const keys = generateKeyPairSync('ec',{namedCurve:'P-256'}), rp = generateKeyPairSync('ec',{namedCurve:'P-256'});
@@ -2518,7 +2518,7 @@ test('Account switcher: two accounts in one browser switch, stay apart on every 
     assert.equal(await who(), work.id, 'A forged switch changes nothing');
   }
   // A refused request's log line says what kind of page asked and its Sec-Fetch-Site, never the origin itself.
-  const { originClass } = await import('./src/account-login.js');
+  const { originClass } = await import('./src/auth/account-login.js');
   const served = 'https://app.nightmail.example';
   assert.deepEqual([null, 'null', 'chrome-extension://abcdefghijklmnop', 'moz-extension://1234', 'safari-web-extension://x', 'file://', 'http://app.nightmail.example', 'https://app.nightmail.example:8443',
     'https://www.nightmail.example', 'https://elsewhere.example', 'not an origin'].map(value => originClass(value, served)),
@@ -2655,10 +2655,10 @@ test('Support email Continue: a sign-in that proves no mailbox gets 403 and two 
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');
   const {createApp} = await import('./src/app.js');
-  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/account-policy.js');
-  const {supportLinkUrl} = await import('./src/signups.js');
-  const {SUPPORT_LINKS} = await import('./src/support-conversations.js');
-  const {supportPlatform, platformRuntime} = await import('./src/support-platform.js');
+  const {PROVIDER_IDENTITY_CLAIM} = await import('./src/auth/account-policy.js');
+  const {supportLinkUrl} = await import('./src/auth/signups.js');
+  const {SUPPORT_LINKS} = await import('./src/support/conversations.js');
+  const {supportPlatform, platformRuntime} = await import('./src/support/platform.js');
   const db = await fixtureDatabase(t), app = createApp();
   const origin = 'https://dashboard.example.org', issuer = 'https://support-link.example.org';
   const googleAcr = 'urn:anomaly:acr:google', githubAcr = 'urn:anomaly:acr:github', emailAcr = 'urn:anomaly:acr:email';
@@ -2944,7 +2944,7 @@ test('Support email Continue: a sign-in that proves no mailbox gets 403 and two 
 test('MCP profiles: one client signed in as two accounts gets two approvals that stay apart', async t => {
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');
-  const {authorizeResource} = await import('./src/oidc-resource.js');
+  const {authorizeResource} = await import('./src/auth/oidc-resource.js');
   const {createApp} = await import('./src/app.js');
   const db = await fixtureDatabase(t), app = createApp();
   const issuer = 'https://mcp-profiles.example.org', origin = 'https://bane.example.org', resource = origin+'/mcp';
@@ -3011,7 +3011,7 @@ test('MCP profiles: one client signed in as two accounts gets two approvals that
 test('MCP account resource validates issuer JWT, per-call workspaces, Nightmail-side revocation and single-use DPoP proof', async t => {
   const { drizzle } = await import('drizzle-orm/node-postgres');
   const { loadConfig } = await import('./src/config.js');
-  const { authorizeResource, externalMcpGrant, protectedResourceMetadata } = await import('./src/oidc-resource.js');
+  const { authorizeResource, externalMcpGrant, protectedResourceMetadata } = await import('./src/auth/oidc-resource.js');
   const db = await fixtureDatabase(t);
   const issuer = 'https://resource-test.example.org', resource = 'https://bane.example.org/mcp';
   const runtime: import('./src/core/types.js').Runtime = { config:loadConfig({ PUBLIC_URL:'https://bane.example.org', ACCOUNT_ISSUER:issuer, AUTH_ALLOWED_SUBJECTS:`subject,${AUTH_SUBJECT}`, BANE_ROOT_SECRET:'fixture-only-'.repeat(4) }), db:drizzle(db), snsCertificateState:new SnsCertificateState(),
@@ -3276,8 +3276,8 @@ test('forwards: a recipient’s Stop or Decline is recorded on the forward’s r
   // an edit would hold: the sender address's row or the workspace's send admission (a send held at an early step), or the
   // forward's own row (an edit, or a fault that never lets go).
   if(!fixtureWorker)return t.skip('requires the loopback worker and real database connections');
-  const {drizzle}=await import('drizzle-orm/node-postgres'),{ensureRegionSettings}=await import('./src/ses-region-state.js'),{lockSendScope}=await import('./src/send-scope.js');
-  const {sendToEndpoint,forwardStopUrl}=await import('./src/endpoints.js'),{encrypt}=await import('./src/webhooks/crypto.js'),{createApp}=await import('./src/app.js');
+  const {drizzle}=await import('drizzle-orm/node-postgres'),{ensureRegionSettings}=await import('./src/ses/region-state.js'),{lockSendScope}=await import('./src/sending/scope.js');
+  const {sendToEndpoint,forwardStopUrl}=await import('./src/webhooks/endpoints.js'),{encrypt}=await import('./src/webhooks/crypto.js'),{createApp}=await import('./src/app.js');
   const db=await fixtureDatabase(t),pool=new pg.Pool({connectionString:FIXTURE_DATABASE_URL,max:8,connectionTimeoutMillis:2000});t.after(()=>pool.end());
   const wid=unique('fwdstop'),host=`${wid}.invalid`,box=unique('mbx'),from=`desk@${host}`,rt={...fixtureWorker.runtime,db:drizzle(pool),config:{...fixtureWorker.runtime.config,workspaceId:wid}};
   const origin=new URL(rt.config.publicUrl).origin,app=createApp();
@@ -3390,7 +3390,7 @@ test('built-in domain replies to support, on real connections: workspaces never 
   // Real connections, so a lock wait would be a real wait. Each reply runs as a send does: the workspace's send locks, then
   // the exception, kept open after it (as a send stays open through content screening and admission).
   if(!fixtureWorker)return t.skip('requires the loopback worker and real database connections');
-  const {drizzle}=await import('drizzle-orm/node-postgres'),{sql}=await import('drizzle-orm'),{builtinReplyException}=await import('./src/builtin-domain.js'),{lockSendScope}=await import('./src/send-scope.js');
+  const {drizzle}=await import('drizzle-orm/node-postgres'),{sql}=await import('drizzle-orm'),{builtinReplyException}=await import('./src/domains/builtin-domain.js'),{lockSendScope}=await import('./src/sending/scope.js');
   const db=await fixtureDatabase(t),pool=new pg.Pool({connectionString:FIXTURE_DATABASE_URL,max:4,connectionTimeoutMillis:2000});t.after(()=>pool.end());
   const parent=`${unique('bip')}.invalid`,platform=`${unique('plat')}.invalid`,support=`support@${platform}`,alias=`help@${platform}`,supportBox='mbx_'+randomUUID().replaceAll('-',''),platformWs=unique('ws-platform');
   const rt={...fixtureWorker.runtime,db:drizzle(pool),config:{...fixtureWorker.runtime.config,multiTenant:true,builtinDomain:parent,builtinScope:'members' as const,previousOrigins:[`https://${platform}`],
@@ -3464,7 +3464,7 @@ test('built-in domain replies to support, on real connections: workspaces never 
 });
 test('mail gateway: SMTP queues dispatchable content with a single database connection',async t=>{
   if(!fixtureWorker)return t.skip('requires isolated loopback storage and simulated SES');
-  const {drizzle}=await import('drizzle-orm/node-postgres'),{ensureRegionSettings}=await import('./src/ses-region-state.js');
+  const {drizzle}=await import('drizzle-orm/node-postgres'),{ensureRegionSettings}=await import('./src/ses/region-state.js');
   const db=await fixtureDatabase(t),pool=new pg.Pool({connectionString:FIXTURE_DATABASE_URL,max:1,connectionTimeoutMillis:1000});
   t.after(()=>pool.end());
   const wid=unique('smtp'),bid=unique('mbx'),kid='app_'+randomUUID(),from=`box@${wid}.invalid`,key=randomUUID();
@@ -3608,7 +3608,7 @@ test('mail gateway: SMTP queues dispatchable content with a single database conn
     ['RECIPIENT_INELIGIBLE','550 5.7.1','Rejected',['example.invalid']],['CREDENTIAL_REVOKED','550 5.7.1','Rejected',['example.invalid']]]);
   assert.ok(!JSON.stringify(recorded).includes('@'),'No address is kept.');
   // At most SMTP_REFUSALS_PER_HOUR a workspace an hour: a client retrying into a send limit can't grow the table without bound.
-  {const {recordSmtpRefusal,SMTP_REFUSALS_PER_HOUR}=await import('./src/smtp-refusals.js'),{ApiError}=await import('./src/core/errors.js');
+  {const {recordSmtpRefusal,SMTP_REFUSALS_PER_HOUR}=await import('./src/protocol/smtp-refusals.js'),{ApiError}=await import('./src/core/errors.js');
     await db.query(`INSERT INTO smtp_refusals(workspace_id,reply_code,reason,code) SELECT $1,'451 4.7.1','Send limit reached','REQUEST_RATE_LIMITED' FROM generate_series(1,$2::int)`,[wid,SMTP_REFUSALS_PER_HOUR-recorded.length]);
     const later:((runtime:typeof rt)=>Promise<void>)[]=[];rt.deferNudge=work=>{later.push(work);};
     for(let i=0;i<3;i++)recordSmtpRefusal(rt,kid,['x@example.invalid'],new ApiError(429,'REQUEST_RATE_LIMITED','x'));
@@ -3617,7 +3617,7 @@ test('mail gateway: SMTP queues dispatchable content with a single database conn
   // The reply as the gateway words it (remote.rs submit_error, whose test uses these same refusals): a refused attachment
   // in the API's words on one printable line of at most 400 characters; a refusal it can't name, "Rejected"; a deploy's
   // signature mismatch or the API's own failure is no refusal (the app retries).
-  const {smtpReply}=await import('./src/smtp-refusals.js');
+  const {smtpReply}=await import('./src/protocol/smtp-refusals.js');
   assert.deepEqual(smtpReply(422,'ATTACHMENT_CONTENT_MISMATCH','Message not sent: attachment "Rechnung März.pdf" is a Windows program, whatever it is called, and programs are never sent.\r\n250 2.0.0 ok'),
     {code:'550 5.6.1',text:'Message not sent: attachment "Rechnung M?rz.pdf" is a Windows program, whatever it is called, and programs are never sent.??250 2.0.0 ok'});
   assert.equal(smtpReply(422,'ATTACHMENT_TYPE_UNSCREENABLE','Message not sent: '+'x'.repeat(600))!.text.length,400);
@@ -3816,7 +3816,7 @@ test('send-only SMTP: revoking a key, changing what it may send or when it expir
   assert.deepEqual(heard, [keyId, keyId, keyId, addressKey, addressKey]);
 });
 test('mail gateway: the IMAP/SMTP score cap is the cap admission uses for the stored standing',async t=>{
-  const {drizzle}=await import('drizzle-orm/node-postgres'),{protocolScoreCap}=await import('./src/sender-score.js'),{EVALUATION}=await import('./src/standing-model.js');
+  const {drizzle}=await import('drizzle-orm/node-postgres'),{protocolScoreCap}=await import('./src/standing/sender-score.js'),{EVALUATION}=await import('./src/standing-model.js');
   const db=await fixtureDatabase(t),wid=unique('protocol-cap');
   await db.query('BEGIN');
   try {
@@ -3851,7 +3851,7 @@ test('mail gateway: preview migration yields to writers and validates in a separ
   await ddl.query('BEGIN');await ddl.query(validate);await ddl.query('COMMIT');assert.equal(await valid(),true);
 });
 test('mail gateway: exact wire projections distinguish complete objects from header-only data',async(t)=>{
-  const {previewPage}=await import('./src/protocol-preview.js');
+  const {previewPage}=await import('./src/protocol/preview.js');
   const runtime=fixtureWorker?.runtime;if(!runtime)return t.skip('requires disposable loopback object storage');
   const raw=Buffer.from('Subject: One\r\n\tfold\r\n\r\n','ascii').toString('base64');
   const row={uid:1,mid:'fixture',key:'fixture',bucket:'local:',region:'',size:5000,header:22,raw,complete:false};
@@ -4022,7 +4022,7 @@ describe('Public contract and authentication', () => {
   });
   test('public reference: only dashboard-session operations leave discovery; their old pages never serve the shell', async () => {
     const { registeredDocument } = await import('./scripts/registered-document.js');
-    const { dashboardReference } = await import('./src/dashboard-reference.js');
+    const { dashboardReference } = await import('./src/docs/dashboard-reference.js');
     const published = ok(await http('GET', '/openapi.json'));
     assert.deepEqual(published, JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8')));
     const sentence = 'This operation is only used by the dashboard from a signed-in session, so it is not in the public API reference.';
@@ -4126,7 +4126,7 @@ describe('Public contract and authentication', () => {
   });
 
   test('public stats are unauthenticated, cached installation aggregates with nothing workspace-scoped', async t => {
-    const [{ drizzle }, { refreshPublicStats, publicStatsTick, PUBLIC_STATS_PRIVACY }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/public-stats.js')]);
+    const [{ drizzle }, { refreshPublicStats, publicStatsTick, PUBLIC_STATS_PRIVACY }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/analytics/public-stats.js')]);
     // The minute cron writes the one row the route serves; make sure it exists before the first request.
     const setup = await fixtureDatabase(t);
     await refreshPublicStats(drizzle(setup), false);
@@ -4254,7 +4254,7 @@ describe('Public contract and authentication', () => {
   });
 
   test('public stats: hour totals publish exactly what the 30-day minute aggregate did, through gaps, a quiet week, a burst and late corrections', async t => {
-    const [{ drizzle }, { refreshPublicStats, PUBLIC_STATS_PRIVACY }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/public-stats.js')]);
+    const [{ drizzle }, { refreshPublicStats, PUBLIC_STATS_PRIVACY }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/analytics/public-stats.js')]);
     type Privacy = typeof PUBLIC_STATS_PRIVACY;
     const db = await fixtureDatabase(t), tx = drizzle(db);
     // The reference: the computation migration 382 replaced, as it was. One aggregate over every minute bucket in the
@@ -4817,7 +4817,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         } finally { await holder.query('ROLLBACK'); holder.release(); }
         const [locked, read] = await Promise.all(['hosted_allowance', 'hosted_allowance_read'].map(async fn => (await pool.query(`SELECT allowance FROM ${fn}($1,1,0,100,1000,5000,0)`, [a.org.id])).rows[0].allowance));
         assert.deepEqual(read, locked, 'The lock-free read reports exactly what admission charges against.');
-        const { reconcileSharedConnections,tenantJob } = await import('./src/provider-connections.js');
+        const { reconcileSharedConnections,tenantJob } = await import('./src/ses/byo/connections.js');
         await reconcileSharedConnections(runtime);
         assert.ok(!calls.includes('CreateTenantCommand'), 'A tenant must wait for the confirmed regional feedback pool.');
         const waitingStart = calls.length + identityChecks;
@@ -4841,7 +4841,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const {rows:[j]}=await pool.query("SELECT * FROM jobs WHERE workspace_id=$1 AND type='tenant.provision'",[b.org.id]);
           await tenantJob(runtime,j.payload,{id:j.id,attempts,workspaceId:b.org.id});
         };
-        const {MAX_ATTEMPTS}=await import('./src/jobs.js');
+        const {MAX_ATTEMPTS}=await import('./src/core/jobs.js');
         failTenantOnce = true; await assert.rejects(runTenant(MAX_ATTEMPTS));
         assert.equal(ok(await local('GET', path, undefined, b.cookie)).connection.tenant,'failed','The last retry surfaces the failure instead of leaving the tenant pending forever.');
         await runTenant(); await runTenant();
@@ -4861,7 +4861,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(topics.get(prior.inbound_topic_arn)!.Attributes.DeliveryPolicy,undefined);topics.get(prior.inbound_topic_arn)!.Attributes.DeliveryPolicy=JSON.stringify(deliveryPolicy);
         });
         await providerTest.test('hosted Ohio feedback refuses a foreign publish grant rather than replacing the policy',async()=>{
-          const {provisionSes,POOL_INSTALLATION}=await import('./src/ses-setup.js'),arn=`arn:aws:sns:${region}:${platform}:bane-feedback`,a=topics.get(arn)!.Attributes,good=a.Policy;
+          const {provisionSes,POOL_INSTALLATION}=await import('./src/ses/setup.js'),arn=`arn:aws:sns:${region}:${platform}:bane-feedback`,a=topics.get(arn)!.Attributes,good=a.Policy;
           const p=JSON.parse(good);p.Statement.push({Effect:'Allow',Principal:{AWS:'arn:aws:iam::444455556666:root'},Action:'sns:Publish',Resource:arn});a.Policy=JSON.stringify(p);
           try {await assert.rejects(provisionSes(runtime,{region,installationId:POOL_INSTALLATION,connectionSetup:true,registerTopic:async()=>assert.fail('must not trust drifted topic')}),{code:'POOL_SENDING_DRIFT',retryable:false,message:/bane-feedback Policy.*operator.*Pulumi/});assert.equal(a.Policy,JSON.stringify(p));}
           finally {a.Policy=good;}
@@ -4872,7 +4872,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         await providerTest.test('regional identity capacity is terminal and alerts the operator once',async qt=>{quotaFull=true;try{
           for(let i=0;i<2;i++){const r=await add(b.cookie,unique('over-cap')+'.invalid');error(r,409,'SES_IDENTITY_QUOTA_EXHAUSTED');assert.equal(r.body.error.retryable,false);}
           assert.equal((await pool.query("SELECT FROM jobs WHERE id LIKE $1",[`identity-quota:${platform}:${region}:%`])).rowCount,1);
-          const {reputationAlertJobs}=await import('./src/reputation-alerts.js');let status=302;
+          const {reputationAlertJobs}=await import('./src/standing/reputation-alerts.js');let status=302;
           qt.mock.method(globalThis,'fetch',async(_url:RequestInfo|URL,init?:RequestInit)=>{assert.equal(init?.redirect,'manual');return new Response(null,{status});});
           const deliver=()=>reputationAlertJobs['reputation.alert']!({...runtime,config:{...runtime.config,reputationAlertUrl:'https://fixture.invalid/alerts'}},{code:'SES_IDENTITY_QUOTA_EXHAUSTED',region},{id:'quota',workspaceId:b.org.id,attempts:1});
           await assert.rejects(deliver(),{code:'REPUTATION_ALERT_FAILED',retryable:true});status=204;await deliver();
@@ -4962,7 +4962,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           }
         });
         await providerTest.test('Domain Connect: inline cached discovery, sorted signature and workspace-bound dashboard return',async dc=>{
-          const { operationJobs }=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/jobs.js');
+          const { operationJobs }=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/core/jobs.js');
           const { domainConnectProviderIds }=await import('./src/brand.js');
           const zone=`${unique('dc')}.co.uk`, name=`mail.${zone}`, pathFor=(id:string)=>`/v2/domainTemplates/providers/${id}/services/mail`, providerPath=pathFor('nightmail.dev');
           const cf='https://api.cloudflare.com/client/v4/dns/domainconnect';
@@ -5028,7 +5028,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(loadConfig({...env,...invalid}).domainConnect, undefined);
           }
           runtime.config.domainConnect=loadConfig({...env,DOMAIN_CONNECT_PRIVATE_KEY:pem,DOMAIN_CONNECT_KEY_ID:'_dck1'}).domainConnect;
-          const {getDashboardActor}=await import('./src/dashboard-auth.js');
+          const {getDashboardActor}=await import('./src/auth/dashboard-session.js');
           const authStart=queries.mock.callCount(); await getDashboardActor(runtime,new Headers({cookie:b.cookie}));
           const authQueries=queries.mock.callCount()-authStart, setupStart=queries.mock.callCount();
           const before=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
@@ -5096,7 +5096,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(applied.pathname,'/sync'+providerPath+'/apply');
           assert.equal(signed.get('region'),region); assert.equal(signed.get('inboundRegion'),region);
           assert.ok(!signed.get('groupId')!.includes('tracking'));
-          const {pendingGroups}=await import('./src/domain-connect.js');
+          const {pendingGroups}=await import('./src/domains/connect.js');
           const split={...manual,region:'us-east-1',dns:manual.dns.map((r:Json)=>r.type==='MX'?{...r,value:r.purpose==='receiving'?'inbound-smtp.us-east-2.amazonaws.com':'feedback-smtp.us-east-1.amazonses.com'}:r)};
           assert.deepEqual(pendingGroups(split,true,true,['receivingReply','mailfrom']),{groups:['receivingReply','mailfrom'],vars:{inboundRegion:'us-east-2',region:'us-east-1'}});
           assert.ok(!template.records.some((r:Json)=>r.host==='_dmarc'));
@@ -5141,7 +5141,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.deepEqual(calls.slice(before),['CreateEmailIdentityCommand','CreateEmailIdentityCommand','GetEmailIdentityCommand','PutEmailIdentityFeedbackAttributesCommand']);
           ok(await local('DELETE',`/v1/domains/${restored.id}`,undefined,b.cookie));
           // A request that died before any SES call leaves a claim with no identity. The verify job it reserved owns the identity from then on.
-          const {operationJobs:wedgeJobs}=await import('./src/webhooks/operations.js'),{JobDeferred:Deferred}=await import('./src/jobs.js');
+          const {operationJobs:wedgeJobs}=await import('./src/webhooks/operations.js'),{JobDeferred:Deferred}=await import('./src/core/jobs.js');
           const wedged=`${unique('wedge')}.invalid`,wedgeStart=calls.length;
           dropCreate=true; error(await add(b.cookie,wedged),503,'SES_UNAVAILABLE');
           const {rows:[wedge]}=await pool.query("SELECT j.*,dc.identity FROM jobs j JOIN domain_claims dc ON j.id='domain.verify:'||dc.token WHERE dc.name=$1",[wedged]);
@@ -5175,7 +5175,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const send = (from:string) => local('POST','/v1/emails/send',mail({ region,from }),undefined,{ authorization:`Bearer ${key}` });
           error(await send(`hi@sub.${domain}`),403,'SENDER_DOMAIN_NOT_VERIFIED');
           const detail = `/v1/domains/${created.id}`;
-          const {operationJobs}=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/jobs.js');
+          const {operationJobs}=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/core/jobs.js');
           const {rows:[job]}=await pool.query("SELECT * FROM jobs WHERE type='domain.verify' AND payload->>'domainId'=$1",[created.id]);
           const check=(poll=0)=>operationJobs['domain.verify']!(runtime,{...job.payload,poll},{id:job.id,attempts:1,workspaceId:b.org.id});
           const pace=()=>pool.query("UPDATE job_schedule SET wake_not_before=now() WHERE workspace_id='domain.verify:platform'");
@@ -5186,7 +5186,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const park=()=>pool.query("UPDATE jobs SET created_at=now()-interval '21 seconds',available_at=now()+interval '16 minutes',payload=payload||'{\"poll\":40}'::jsonb WHERE id=$1",[job.id]);
           await park(); const firstWake=wakes;
           ok(await local('GET',detail,undefined,undefined,{authorization:`Bearer ${key}`})); assert.equal(wakes,firstWake,'API-key reads must not nudge the runner.');
-          const {getDashboardActor}=await import('./src/dashboard-auth.js');
+          const {getDashboardActor}=await import('./src/auth/dashboard-session.js');
           const authStart=queries.mock.callCount(); await getDashboardActor(runtime,new Headers({cookie:b.cookie}));
           const authQueries=queries.mock.callCount()-authStart;
           const readPending=()=>local('GET',detail,undefined,b.cookie), startPending=queries.mock.callCount();
@@ -5282,7 +5282,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             } finally {runtime.config.requireDmarcForBulk=originalFlag;policies.clear();dmarcFailure=false;fault='';identity.MailFromAttributes=originalMailFrom;identity.DkimAttributes=dkim;await observe();}
           });
           await dt.test('MX inbound routes only MX-verified customer hosts, independently of DKIM, and splits private Bcc',async it=>{
-            const {acceptInboundNotification,mailboxIngestJobs}=await import('./src/mailbox-ingest.js');
+            const {acceptInboundNotification,mailboxIngestJobs}=await import('./src/mailbox/ingest/pipeline.js');
             const otherHost=`${unique('receiving')}.invalid`,blind=`private@${otherHost}`,custom=`support@reply.${domain}`,dropped='drop@unknown.invalid';
             const hook=unique('hook'); // Non-routable fixture: inspect the durable snapshot, never POST externally.
             await pool.query(`INSERT INTO mailbox_webhooks(id,workspace_id,url,event_types,encrypted_secret) VALUES ($1,$2,'https://fixture.invalid/','["message.received"]','fixture')`,[hook,b.org.id]);
@@ -5300,7 +5300,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const awsBefore=calls.length,txtBefore=lookups;
             activeMx.add(mx.name);await mxCheck();assert.equal(ok(await local('GET',detail,undefined,b.cookie)).receiving,'verified');
             await it.test('inbound held recipients replay after MX proof and expire without transferring old mail',async()=>{
-              const {recoverHeldReceipts}=await import('./src/mailbox-receipts.js');
+              const {recoverHeldReceipts}=await import('./src/mailbox/ingest/receipts.js');
               const held=(await pool.query("SELECT ses_message_id FROM mail_receipt_holds WHERE bucket=$1 AND recipients=$2 AND status='held'",[bucket,JSON.stringify([custom])])).rows[0];assert.ok(held);
               const expired=unique('expired');await probe(`expired@${domain}`,expired);
               await pool.query("UPDATE mail_receipt_holds SET expires_at=now()-interval '1 second' WHERE bucket=$1 AND ses_message_id=$2",[bucket,expired]);
@@ -5351,7 +5351,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(receiveOnly.sending,'pending');assert.equal(receiveOnly.receiving,'verified');assert.equal(receiveOnly.dns.find((r:Json)=>r.purpose==='receiving').status,'verified');
             await it.test('a held recipient never transfers to a different workspace that subsequently proves MX',async()=>{
               const hold=()=>pool.query('SELECT status,owners FROM mail_receipt_holds WHERE bucket=$1 AND ses_message_id=$2',[bucket,moved]);assert.deepEqual((await hold()).rows,[{status:'held',owners:{[blind]:[b.org.id]}}]);
-              await (await import('./src/mailbox-receipts.js')).recoverHeldReceipts(runtime);assert.equal(await acceptInboundNotification(runtime,{topicArn,region,message:moveMessage}),0);
+              await (await import('./src/mailbox/ingest/receipts.js')).recoverHeldReceipts(runtime);assert.equal(await acceptInboundNotification(runtime,{topicArn,region,message:moveMessage}),0);
               assert.equal((await pool.query('SELECT FROM mail_receipts WHERE bucket=$1 AND ses_message_id=$2',[bucket,moved])).rowCount,0);assert.equal((await hold()).rows[0].status,'held');
             });
             // DKIM regression does not stop an established receive-only claim checking TXT and its own grace.
@@ -5405,7 +5405,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const archive=async()=>(await pool.query('SELECT id,source_attachment_id,storage_key,bucket FROM mail_attachments WHERE message_id=$1',[out.id])).rows[0];const pending=await archive();assert.ok(pending.source_attachment_id);assert.equal((await pool.query("SELECT 1 FROM sending_attachment_links WHERE owner_type='mailbox' AND owner_id=$1",[pending.id])).rowCount,1);
             ok(await local('GET',`/v1/inbound/messages/${out.id}/attachments/${pending.id}`,undefined,b.cookie,live));const archived=await archive();assert.equal(archived.source_attachment_id,null);assert.equal(objects.get(archived.bucket+'/'+archived.storage_key)?.toString(),'archive bytes');
             await pool.query('DELETE FROM sending_emails WHERE id=$1',[out.emailId]);
-            const sync=await import('./src/mailbox-send.js'),conn=await pool.connect();
+            const sync=await import('./src/mailbox/send.js'),conn=await pool.connect();
             try { await conn.query('BEGIN');
               for(const {org} of [a,b]) {
                 const email=unique('outbound');await conn.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,status,provider_id,snapshot,simulated) VALUES($1,$2,$3,'fixture','sender@example.org','[]','[]','[]','Fixture','delivered',$1,'{}',false)`,[email,org.id,region]);
@@ -5433,7 +5433,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.deepEqual((await pool.query(`SELECT kind,data->>'name' AS name FROM account_notices WHERE workspace_id=$1`,[b.org.id])).rows,[{kind:'domain_unverified',name:domain}]);
             assert.deepEqual(await claimState(),{sending_state:'pending',receiving_state:'off',receiving_host:null,lost:false,receiving_lost:false});
             await it.test('Hourly expiry frees never-proven claims and their jobs, not foreign identities or formerly proven claims',async()=>{
-              const {cleanup}=await import('./src/maintenance.js');
+              const {cleanup}=await import('./src/core/maintenance.js');
               const create=async()=>ok(await add(b.cookie,unique('expiry')+'.invalid'),201);
               const expired=await create(),foreignTag=await create(),recent=await create();
               const getToken=(x:Json)=>x.dns.find((d:Json)=>d.name==='_nightmail.'+x.name).value;
@@ -5494,7 +5494,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.deepEqual(await claimState(),{...steady,receiving_state:'pending',receiving_host:null});assert.deepEqual(await hostState(),{status:'waiting_for_mx',lost:false});
             assert.equal(ok(await local('GET',detail,undefined,b.cookie)).sending,'verified');
             await it.test('Hourly DNS upkeep covers active claims within 12 rounds in bounded pages',async()=>{
-              const {refreshMailboxDns,mailboxSetupJobs}=await import('./src/mailbox-setup.js'),{sql}=await import('drizzle-orm');
+              const {refreshMailboxDns,mailboxSetupJobs}=await import('./src/mailbox/setup.js'),{sql}=await import('drizzle-orm');
               const abort=new Error('rollback scheduled fixtures');await assert.rejects(runtime.db.transaction(async tx=>{
                 const rt={...runtime,db:tx},type='maintenance.domainDns', claims=BENCH?2501:651; // Cross the 600-binding cursor even in CI.
                 await tx.execute(sql`INSERT INTO domain_claims(workspace_id,name,connection_id,sending_state,identity)
@@ -5621,7 +5621,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(identityChecks,beforeIdentity,'AssumeRole ARN proves the account without a second STS round trip.');
             const poll=async()=>ok(await local('GET',path,undefined,a.cookie)).connection;
             assert.equal((await poll()).state,'provisioning');
-            const {sql}=await import('drizzle-orm'),{JobDeferred}=await import('./src/jobs.js'),{byoVerifyJob}=await import('./src/provider-connections.js');
+            const {sql}=await import('drizzle-orm'),{JobDeferred}=await import('./src/core/jobs.js'),{byoVerifyJob}=await import('./src/ses/byo/connections.js');
             const jobId='byo.verify:'+row.id;
             await tx.execute(sql`UPDATE jobs SET available_at=now()+interval '1 hour',last_error='SNS_CONFIRMATION_PENDING' WHERE id=${jobId}`);
             ok(await receive(signed),202);assert.equal(confirms,1);
@@ -5670,7 +5670,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.deepEqual([signedDomain.sending,signedDomain.verificationStatus,signedDomain.dkimStatus,signedDomain.mailFromDomain,signedDomain.mailFromStatus],['verified','SUCCESS','SUCCESS','bounce.'+imported,'SUCCESS']);
           assert.equal((await pool.query('SELECT workspace_id FROM domain_claims WHERE name=$1',[reserved])).rowCount,2,'An exclusive claim and an account-scoped import can have the exact same name.');
           error(await local('POST',`/v1/domains/${signedDomain.id}/mail-from`,{mailFromDomain:`another.${imported}`},a.cookie),409,'IMPORTED_IDENTITY_READ_ONLY');
-          const {sql}=await import('drizzle-orm'), {operationJobs}=await import('./src/webhooks/operations.js'),{JobDeferred}=await import('./src/jobs.js');
+          const {sql}=await import('drizzle-orm'), {operationJobs}=await import('./src/webhooks/operations.js'),{JobDeferred}=await import('./src/core/jobs.js');
           async function canReserve(expected:boolean){
             const rollback=new Error('rollback workspace B reservations');
             await assert.rejects(runtime.db.transaction(async tx=>{
@@ -5704,7 +5704,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         await providerTest.test('Expiry releases an unproven BYO claim without touching its customer identity',async()=>{
           const byo=ok(await add(a.cookie,unique('byo-expiry')+'.invalid'),201),start=calls.length;
           await pool.query("UPDATE domain_claims SET created_at=now()-interval '73 hours' WHERE name=$1",[byo.name]);
-          await (await import('./src/maintenance.js')).cleanup(runtime);
+          await (await import('./src/core/maintenance.js')).cleanup(runtime);
           assert.equal(calls.length,start);assert.ok(identities.has(`${customer}:${byo.name}`));
           error(await local('GET',`/v1/domains/${byo.id}`,undefined,a.cookie),404);
           identities.delete(`${customer}:${byo.name}`);
@@ -5742,14 +5742,14 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           });
           const getDomain=async()=>ok(await local('GET',`/v1/domains/${byoDomain.id}`,undefined,a.cookie));
           const pendingRule=await getDomain();assert.equal(pendingRule.receiving,'pending');assert.equal(pendingRule.dns.find((r:Json)=>r.purpose==='receiving').status,'verified');
-          await (await import('./src/mailbox-setup.js')).mailboxSetupJobs['mailbox.reconcile']!(runtime,{region},{id:scheduled,attempts:1,workspaceId:wid});
+          await (await import('./src/mailbox/setup.js')).mailboxSetupJobs['mailbox.reconcile']!(runtime,{region},{id:scheduled,attempts:1,workspaceId:wid});
           assert.equal((await getDomain()).receiving,'verified');
           await pool.query('DELETE FROM jobs WHERE id=$1',[scheduled]);
           const {rows:[r]}=await pool.query('SELECT bucket,topic_arn AS arn FROM mailbox_regions WHERE workspace_id=$1 AND region=$2',[wid,region]);
           const sesMessageId=unique('byo'),recipient=`byo@${domain}`,other='hidden@unclaimed.invalid';
-          const {acceptInboundNotification,mailboxIngestJobs}=await import('./src/mailbox-ingest.js');
+          const {acceptInboundNotification,mailboxIngestJobs}=await import('./src/mailbox/ingest/pipeline.js');
           const message={notificationType:'Received',mail:{messageId:sesMessageId},receipt:{...cleanScans,timestamp:new Date().toISOString(),recipients:[recipient,other],action:{type:'S3',bucketName:r.bucket,topicArn:r.arn,objectKey:'staging/'+sesMessageId}}};
-          const {JobDeferred}=await import('./src/jobs.js');
+          const {JobDeferred}=await import('./src/core/jobs.js');
           assert.equal(await acceptInboundNotification(runtime,{topicArn:r.arn,region,message}),1);
           await mailboxIngestJobs['mailbox.ingest']!(runtime,{sesMessageId},{id:unique('job'),attempts:1,workspaceId:wid});
           assert.equal(copied,`workspaces/${wid}/raw/${sesMessageId}.eml`);
@@ -6027,7 +6027,7 @@ test('permission refusals over HTTP: the same status and code, with error.requir
   assert.equal(allowed.headers.get('nightmail-required-permission'), null);
 });
 
-// Agent setup (src/agent-setup.ts): an agent's own lasting key from a setup token in the prompt a person copied, or from a
+// Agent setup (src/agent/setup.ts): an agent's own lasting key from a setup token in the prompt a person copied, or from a
 // device code a person approved at /connect. Hosted, so the people are owners, admins and members of their workspaces.
 describe('Agent setup: a setup token in the copied prompt, and the device flow', () => {
   type Person = { userId: string; cookie: string };
@@ -6445,7 +6445,7 @@ describe('Hosted MCP OAuth and tools', () => {
     return output;
   }
 
-  // The permission table (src/operation-permissions.ts) is what REST enforces. Every operation is called with keys, keys
+  // The permission table (src/core/operation-permissions.ts) is what REST enforces. Every operation is called with keys, keys
   // limited to addresses or one inbox, people of each role, an owner's MCP sign-in at each consent level and agent tokens,
   // and each row must admit exactly the credentials REST doesn't refuse (401, or 403 with error.required). Then every
   // scoped row is called on real resources inside and outside a limited key's sender domain or addresses. Hosted, so
@@ -6453,8 +6453,8 @@ describe('Hosted MCP OAuth and tools', () => {
   test('permission table: every operation states the permission its guards enforce, for keys, people, sign-ins and agent tokens', async t => {
     await simulatedSesFixture(t, async ({ db, request, runtime }) => {
       const [{ createApp, createOpenApiApp }, { createRegisteredDocument }, { dispatchAsActor }, { getMcpGrantActor }, { OPERATION_PERMISSIONS, permissionExtension, permissionOf }] = await Promise.all([
-        import('./src/app.js'), import('./src/openapi-docs.js'), import('./src/auth.js'), import('./src/mcp-auth.js'), import('./src/operation-permissions.js')]);
-      type Row = import('./src/operation-permissions.js').OperationPermission;
+        import('./src/app.js'), import('./src/docs/openapi-docs.js'), import('./src/auth/keys.js'), import('./src/mcp/auth.js'), import('./src/core/operation-permissions.js')]);
+      type Row = import('./src/core/operation-permissions.js').OperationPermission;
       runtime.config.multiTenant = true;
       cleanup(t, async () => { runtime.config.multiTenant = false; });
       runtime.config.apiRateLimitPerMinute = 1_000_000;
@@ -6828,7 +6828,7 @@ describe('Hosted MCP OAuth and tools', () => {
   });
 
   test('legacy MCP contract fingerprints preserve input semantics in schema and literal positions', async () => {
-    const { toolSnapshot, staleLegacySession, issueLegacySession, MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp-session.js');
+    const { toolSnapshot, staleLegacySession, issueLegacySession, MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp/session.js');
     const schema = { type: 'object' as const, properties: { description: { type: 'string', enum: ['a','b'], format: 'email' }, title: { const: { description: ['x','y'] } } }, required: ['description','title'] };
     const snapshot = (inputSchema: Json, name = 'tool') => toolSnapshot([{ name, inputSchema: inputSchema as import('@modelcontextprotocol/server').Tool['inputSchema'] }]);
     const held = issueLegacySession('a'.repeat(16), snapshot(schema));
@@ -7294,7 +7294,7 @@ describe('Hosted MCP OAuth and tools', () => {
     const ended = (await agents('?includeInactive=true')).find(a => a.id === agentId);
     assert.deepEqual([ended?.status, ended?.tokens.map((x: Json) => x.id === minted.id && x.revokedAt !== null)], ['revoked', [true]]);
   });
-  // MCP Events (src/mcp-events.ts): message.received is what GET /v1/inbound/events answers the connection's own
+  // MCP Events (src/mcp/events.ts): message.received is what GET /v1/inbound/events answers the connection's own
   // credential, by poll or by an SSE stream, read again as that credential each time.
   test('MCP events: message.received for the inboxes a credential reads, polled or streamed, read again on every read; a revoke ends a stream at once and streams are bounded', async t => {
     const db = await fixtureDatabase(t);
@@ -7593,7 +7593,7 @@ describe('Hosted MCP OAuth and tools', () => {
     const { at, action, actor } = newest;
     assert.deepEqual((await listed(key.id)).lastChange, { at, action, actor });
     // Activity (hosted dashboards) reads the same trail.
-    const [{ customerTrail }, { drizzle }] = await Promise.all([import('./src/audit.js'), import('drizzle-orm/node-postgres')]);
+    const [{ customerTrail }, { drizzle }] = await Promise.all([import('./src/auth/audit.js'), import('drizzle-orm/node-postgres')]);
     const activity = (await customerTrail(drizzle(db), ['default'], { action: 'api_key.', limit: 100 })).data.filter(e => e.target?.id === key.id);
     assert.deepEqual(activity.map(e => e.id), changes.map(e => e.id));
     error(await http('GET', '/v1/api-keys/key_missing/changes', MANAGER), 404, 'NOT_FOUND');
@@ -7734,7 +7734,7 @@ describe('Hosted MCP OAuth and tools', () => {
         assert.equal(await offered(), false);
         assert.equal((await call('As a member')).error.code, 'TOOL_UNAVAILABLE');
         // REST refuses the member's approval as well, whatever a listing says.
-        const [{ createApp }, { dispatchAsActor }, { getMcpGrantActor }] = await Promise.all([import('./src/app.js'), import('./src/auth.js'), import('./src/mcp-auth.js')]);
+        const [{ createApp }, { dispatchAsActor }, { getMcpGrantActor }] = await Promise.all([import('./src/app.js'), import('./src/auth/keys.js'), import('./src/mcp/auth.js')]);
         const member = (await getMcpGrantActor(runtime, 'mcp_' + consentId, runtime.config.workspaceId))!;
         assert.equal(member.role, 'member');
         const direct = await dispatchAsActor(createApp(), new Request(`${PUBLIC_ORIGIN}/v1/api-keys/${key.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ name: 'Direct' }) }),
@@ -7870,7 +7870,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // successor). REST refuses all of them.
   test('MCP listings offer only what REST authorizes: permission, member role and dashboard-only administration',async t=>{
     await simulatedSesFixture(t,async({db,request,runtime})=>{
-      const {resourceInventory}=await import('./src/mcp-resources.js');const actions=new Map(resourceInventory().map(x=>[`${x.name}.${x.action}`,x.operation]));
+      const {resourceInventory}=await import('./src/mcp/resources.js');const actions=new Map(resourceInventory().map(x=>[`${x.name}.${x.action}`,x.operation]));
       runtime.config.multiTenant=true;
       try{
         const {token,consentId}=await oauthGrant(t,db,'bane:read bane:send offline_access',request);
@@ -7888,7 +7888,7 @@ describe('Hosted MCP OAuth and tools', () => {
         const receiving=await listed(true);
         for(const name of ['listInboundAddresses','listInboundDomains','getInboundScanPolicy','listInboundWebhooks','listInboxes','revealWebhookSecret'])assert.ok(!receiving.has(name),name);
         assert.ok(receiving.has('getRouting')&&receiving.has('getRules')&&receiving.has('sendEmail'));
-        const [{createApp,createOpenApiApp},{buildMcpCatalog},{dispatchAsActor},{getMcpGrantActor}]=await Promise.all([import('./src/app.js'),import('./src/mcp-catalog.js'),import('./src/auth.js'),import('./src/mcp-auth.js')]);
+        const [{createApp,createOpenApiApp},{buildMcpCatalog},{dispatchAsActor},{getMcpGrantActor}]=await Promise.all([import('./src/app.js'),import('./src/mcp/catalog.js'),import('./src/auth/keys.js'),import('./src/mcp/auth.js')]);
         const api=await createOpenApiApp(),spec=api.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0'}}) as Json,app=createApp();
         const grantActor=(await getMcpGrantActor(runtime,'mcp_'+consentId,runtime.config.workspaceId))!;assert.ok(grantActor);
         const dummy=(schema:Json|undefined)=>schema?.enum?.[0]??(schema?.format==='email'?'tear@example.com':[schema?.type].flat().includes('integer')?'1':String(schema?.pattern??'').includes('\\d')?'us-east-1':'tear-missing');
@@ -7915,7 +7915,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // made with that key, so MCP offers and reaches nothing the key can't do over HTTP, and only in the key's workspace.
   test('MCP with an API key or agent token: what REST allows that credential, in its own workspace, checked on every call', async t => {
     await simulatedSesFixture(t, async ({ db, request, runtime }) => {
-      const [{ resourceInventory }, { buildMcpCatalog }, { createOpenApiApp }, { createAgentToken }] = await Promise.all([import('./src/mcp-resources.js'), import('./src/mcp-catalog.js'), import('./src/app.js'), import('./src/agent-token.js')]);
+      const [{ resourceInventory }, { buildMcpCatalog }, { createOpenApiApp }, { createAgentToken }] = await Promise.all([import('./src/mcp/resources.js'), import('./src/mcp/catalog.js'), import('./src/app.js'), import('./src/agent/token.js')]);
       const actions = new Map(resourceInventory().map(x => [`${x.name}.${x.action}`, x.operation]));
       const own = runtime.config.workspaceId;
       // Hosted, so every route answers as it does there (billing is hosted only).
@@ -8030,7 +8030,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // listings use. Receiving now follows the role (an owner or admin) instead of a consent checkbox.
   test('inbound overview: REST and both MCP listings require manage and an owner or admin', async t => {
     await simulatedSesFixture(t, async ({ db, request, runtime }) => {
-      const { resourceInventory } = await import('./src/mcp-resources.js'); const actions = new Map(resourceInventory().map(x => [`${x.name}.${x.action}`, x.operation]));
+      const { resourceInventory } = await import('./src/mcp/resources.js'); const actions = new Map(resourceInventory().map(x => [`${x.name}.${x.action}`, x.operation]));
       const listed = async (token: string, codemode: boolean) => { const tools = ok(await request('POST', codemode ? '/mcp?codemode=false' : '/mcp', token, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders)).result.tools as Json[];
         return new Set(codemode ? tools.map(x => x.name as string) : tools.flatMap(x => ((x.inputSchema?.properties?.action?.enum ?? []) as string[]).map(a => actions.get(`${x.name}.${a}`)!).filter(Boolean))); };
       const offered = async (token: string) => [await listed(token, true), await listed(token, false)].map(set => set.has('getInboundOverview'));
@@ -8048,7 +8048,7 @@ describe('Hosted MCP OAuth and tools', () => {
       // credential), so it is not offered.
       const read = await oauthGrant(t, db, 'bane:read offline_access', request);
       assert.deepEqual(await offered(read.token), [false, false]);
-      const [{ createApp }, { dispatchAsActor }, { getMcpGrantActor }] = await Promise.all([import('./src/app.js'), import('./src/auth.js'), import('./src/mcp-auth.js')]);
+      const [{ createApp }, { dispatchAsActor }, { getMcpGrantActor }] = await Promise.all([import('./src/app.js'), import('./src/auth/keys.js'), import('./src/mcp/auth.js')]);
       const reader = (await getMcpGrantActor(runtime, 'mcp_' + read.consentId, runtime.config.workspaceId))!; assert.ok(reader?.receivingConsent);
       const refused = await dispatchAsActor(createApp(), new Request(`${PUBLIC_ORIGIN}/v1/inbound/overview`, { headers: { accept: 'application/json' } }), runtime, reader, { requestId: `req_${'0'.repeat(32)}`, clientIp: null, userAgent: null });
       assert.equal(refused.status, 403);
@@ -8058,7 +8058,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // tear witness (recheck 2 of #51): mint g-s; probe g-s code|plain -> getCurrentIdentity missing; probe g-s call -> TOOL_UNAVAILABLE.
   test('a send-only MCP grant sees and calls getCurrentIdentity, which REST allows any authenticated actor',async t=>{
     await simulatedSesFixture(t,async({db,request})=>{
-      const {resourceInventory}=await import('./src/mcp-resources.js');const actions=new Map(resourceInventory().map(x=>[`${x.name}.${x.action}`,x.operation]));
+      const {resourceInventory}=await import('./src/mcp/resources.js');const actions=new Map(resourceInventory().map(x=>[`${x.name}.${x.action}`,x.operation]));
       const {token}=await oauthGrant(t,db,'bane:send offline_access',request);
       const rpc=(codemode:boolean,method:string,params:Json={})=>request('POST',codemode?'/mcp?codemode=false':'/mcp',token,{jsonrpc:'2.0',id:1,method,params},rpcHeaders);
       const code=new Set((ok(await rpc(true,'tools/list')).result.tools as Json[]).map(x=>x.name as string));
@@ -8192,7 +8192,7 @@ describe('Hosted MCP OAuth and tools', () => {
     });
   });
 
-  // The rules page's live view (src/ritual-version.ts): one long poll per open editor, so an agent's saves show up
+  // The rules page's live view (src/rituals/version.ts): one long poll per open editor, so an agent's saves show up
   // while a person edits. It must answer on a commit, name who made it and nothing more, stay in its workspace and
   // charge the caller's request budget for every tick it may take.
   test('rules live view: the version long poll wakes on a save, names who made it, stays in its workspace and is budgeted', async t => {
@@ -8411,7 +8411,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // ingest, fanout and webhook delivery run in process. receive() returns one recipient's recorded routing and the
   // message's deliveries to a webhook; deliver() runs one delivery and returns its outcome.
   async function receivingFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client) {
-    const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox-ingest.js'), { mailboxEventJobs } = await import('./src/mailbox-events.js'), { S3Client } = await import('@aws-sdk/client-s3');
+    const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js'), { mailboxEventJobs } = await import('./src/mailbox/events.js'), { S3Client } = await import('@aws-sdk/client-s3');
     const wid = runtime.config.workspaceId, bucket = unique('bucket'), topic = `arn:aws:sns:${REGION}:111122223333:inbound`, domain = unique('mdom');
     runtime.config.aws = { accessKeyId: 'synthetic', secretAccessKey: 'synthetic' };
     await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4)', [wid, REGION, bucket, topic]);
@@ -8720,7 +8720,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // write under way on it and then see what it changed.
   test('endpoint writers: a confirm and the dispatcher’s forward check wait for a write under way on the endpoint, then see it', async t => {
     const [{ nodeRuntime }, { answerForward }, { forwardStillAllowed }, { encrypt }, { digest }, { sql }] = await Promise.all([import('./src/adapters/node.js'),
-      import('./src/endpoints.js'), import('./src/sending/claim.js'), import('./src/webhooks/crypto.js'), import('./src/core/http.js'), import('drizzle-orm')]);
+      import('./src/webhooks/endpoints.js'), import('./src/sending/claim.js'), import('./src/webhooks/crypto.js'), import('./src/core/http.js'), import('drizzle-orm')]);
     const { runtime, close } = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL }); cleanup(t, close);
     const db = await fixtureDatabase(t), w = unique('endpoint-locks');
     cleanup(t, async () => {
@@ -9018,7 +9018,7 @@ describe('Hosted MCP OAuth and tools', () => {
       // Every endpoint is a row of one kind: no Slack endpoint carries a URL or a signing secret any more.
       assert.deepEqual((await db.query("SELECT type,url,encrypted_secret,encrypted_target IS NOT NULL AS target FROM mailbox_webhooks WHERE workspace_id=$1 AND key='ops'", [w])).rows, [{ type: 'slack', url: null, encrypted_secret: null, target: true }]);
       // Slack, Discord and forward endpoints share a cap of their own, 500 a workspace: ops and copies of it fill all but one.
-      const { ENDPOINT_CAPS } = await import('./src/endpoints.js');
+      const { ENDPOINT_CAPS } = await import('./src/webhooks/endpoints.js');
       await db.query("INSERT INTO mailbox_webhooks SELECT (jsonb_populate_record(m, jsonb_build_object('id', 'con_cap' || n, 'key', 'cap-' || n))).* FROM mailbox_webhooks m CROSS JOIN generate_series(1, $2::int) n WHERE m.workspace_id=$1 AND m.key='ops'", [w, ENDPOINT_CAPS.other - 2]);
       ok(await local('POST', '/v1/endpoints', { type: 'discord', name: 'cap-last', url: 'https://discord.com/api/webhooks/78/onemodelfixture0003' }), 201);
       assert.equal(error(await local('POST', '/v1/endpoints', { type: 'discord', name: 'cap-over', url: 'https://discord.com/api/webhooks/79/onemodelfixture0004' }), 409, 'ENDPOINT_LIMIT').message, 'At most 500 Slack, Discord and forward endpoints per workspace. Delete one first.');
@@ -9124,7 +9124,7 @@ describe('Hosted MCP OAuth and tools', () => {
   test('webhook attachment links follow the message: /parts answers every reader as getInboundAttachment does; /raw is unchanged', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request, fetch }) => {
       const { mailMessages, mailAttachments } = await import('./src/db/mailbox.js');
-      const { attachToMailboxes } = await import('./src/mailbox-store.js');
+      const { attachToMailboxes } = await import('./src/mailbox/store.js');
       const wid = runtime.config.workspaceId, scope = { workspaceId: wid };
       // Files in the bound R2 mail store: both routes sign a /v1/objects link (no storage call), self-hosted or hosted.
       runtime.mailR2 = { bucket: {} as R2Bucket, name: 'parts-fixture', write: false };
@@ -9194,8 +9194,8 @@ describe('Hosted MCP OAuth and tools', () => {
   test('a key limited to sender domains reads the received mail addressed to them, in every read, and nothing else', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const { mailMessages, mailAttachments } = await import('./src/db/mailbox.js');
-      const { attachToMailboxes } = await import('./src/mailbox-store.js');
-      const { recordEvents } = await import('./src/mailbox-events.js');
+      const { attachToMailboxes } = await import('./src/mailbox/store.js');
+      const { recordEvents } = await import('./src/mailbox/events.js');
       const wid = runtime.config.workspaceId, scope = { workspaceId: wid };
       runtime.mailR2 = { bucket: {} as R2Bucket, name: 'domain-reads', write: false };
       const bucket = 'r2:domain-reads', inHost = `${unique('replies')}.example`, subHost = `reply.${inHost}`, outHost = `${unique('others')}.example`;
@@ -9651,7 +9651,7 @@ describe('Hosted MCP OAuth and tools', () => {
     // Committed rows and a second connection: the write waits on the workspace lock that connection holds while the
     // approval changes, then reads the approval again inside its transaction.
     const db = await fixtureDatabase(t), locker = await fixtureDatabase(t);
-    const [{ createApp }, { nodeRuntime }, { mintResourceToken }, { ensureRegionSettings }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./scripts/fixture-issuer.js'), import('./src/ses-region-state.js')]);
+    const [{ createApp }, { nodeRuntime }, { mintResourceToken }, { ensureRegionSettings }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./scripts/fixture-issuer.js'), import('./src/ses/region-state.js')]);
     const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET, ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER, ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-by-session-fixture', AUTH_ALLOWED_SUBJECTS: AUTH_SUBJECT,
       PUBLIC_URL: PUBLIC_ORIGIN, DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false', S3_BUCKET: 'synthetic-simulator-fixture', S3_ACCESS_KEY_ID: 'synthetic-storage-id', S3_SECRET_ACCESS_KEY: 'synthetic-storage-secret' });
     cleanup(t, instance.close);
@@ -9720,7 +9720,7 @@ describe('Hosted MCP OAuth and tools', () => {
       };
       // The support platform: the SupportPlatform service-binding entrypoint (src/worker.ts) wraps exactly this, with
       // the runtime marked as the binding's caller. No token: the binding is the credential.
-      const { supportPlatform, supportPlatformAllows, platformRuntime } = await import('./src/support-platform.js');
+      const { supportPlatform, supportPlatformAllows, platformRuntime } = await import('./src/support/platform.js');
       const platform = supportPlatform(async (req, conversation) => app.fetch(req, { ...runtime, ...platformRuntime(conversation) }), () => runtime.config);
       const service = async (method: string, path: string, body?: Json): Promise<Reply> => { const r = await platform.call<Json>(method, path, body); return { status: r.status, body: r.body, headers: new Headers(r.requestId ? { 'x-request-id': r.requestId } : {}) }; };
       const session = (f: SessionFixture) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN });
@@ -9786,7 +9786,7 @@ describe('Hosted MCP OAuth and tools', () => {
         await db.query('ROLLBACK TO SAVEPOINT immutable');
       }
       const { rows: [expired] } = await db.query(`INSERT INTO audit_events(at, workspace_id, actor_type, via, action, retain_until) VALUES (now() - interval '2 years', $1, 'system', 'job', 'test.expired', now() - interval '1 year') RETURNING id`, [wid]);
-      const { purgeExpiredAudit, redactSummary, ipNetwork, userAgentFamily } = await import('./src/audit.js');
+      const { purgeExpiredAudit, redactSummary, ipNetwork, userAgentFamily } = await import('./src/auth/audit.js');
       assert.ok(await purgeExpiredAudit(runtime) >= 1);
       assert.equal((await db.query('SELECT FROM audit_events WHERE id = $1', [expired.id])).rowCount, 0);
       assert.deepEqual(redactSummary({ name: 'n', secret: 's', password: 'p', apiKey: 'k', url: 'https://hooks.example.com/abc/token1234', html: '<p>hi</p>', nested: { token: 't', role: 'admin' } }),
@@ -9849,7 +9849,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const checked = await platform.verifyHandoff(handoff.token);
       assert.ok(checked.ok); assert.deepEqual([checked.handoff.id, checked.handoff.userId, checked.handoff.workspace.id, checked.handoff.shareContent, checked.handoff.usedAt, checked.handoff.message], [handoff.id, manager!.userId, wid, true, null, 'Why did my key stop working?']);
       assert.deepEqual(await platform.verifyHandoff(`${header}.${payload}.${Buffer.from('forged').toString('base64url')}`), { ok: false, code: 'HANDOFF_INVALID' });
-      const otherKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }) as Json, { verifyHandoffToken } = await import('./src/support-platform.js');
+      const otherKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }) as Json, { verifyHandoffToken } = await import('./src/support/platform.js');
       assert.deepEqual(await verifyHandoffToken({ ...runtime.config, support: { signingKey: { kty: 'OKP', crv: 'Ed25519', d: otherKey.d, x: otherKey.x } } }, handoff.token), { ok: false, code: 'HANDOFF_INVALID' }, 'Another installation’s key does not verify it.');
       assert.deepEqual(await verifyHandoffToken(runtime.config, handoff.token, Date.now() + 11 * 60_000), { ok: false, code: 'HANDOFF_EXPIRED' });
       // The support platform opens a chat from that handoff: Nightmail registers the conversation for the handoff's person
@@ -9977,7 +9977,7 @@ describe('Hosted MCP OAuth and tools', () => {
       };
       const bearer = (token: string) => ({ authorization: `Bearer ${token}` }), session = (f: SessionFixture) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN });
       const rpcHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25', origin: PUBLIC_ORIGIN };
-      const { FEEDBACK_LIMITS, redactSecrets } = await import('./src/feedback.js'), { FEEDBACK_INSTRUCTIONS } = await import('./src/mcp-catalog.js'), { readActivity } = await import('./src/glass.js');
+      const { FEEDBACK_LIMITS, redactSecrets } = await import('./src/agent/feedback.js'), { FEEDBACK_INSTRUCTIONS } = await import('./src/mcp/catalog.js'), { readActivity } = await import('./src/operator/glass.js');
       const key = async (permissions: string[], domains: string[] = []) => {
         const secret = `nm_${hex()}`, id = unique('key'); secrets.add(secret);
         await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES ($1,$2,'feedback fixture',$3,$4,$5,$6)`, [id, wid, sha(secret), secret.slice(0, 14), JSON.stringify(permissions), JSON.stringify(domains)]);
@@ -10060,7 +10060,7 @@ describe('Hosted MCP OAuth and tools', () => {
       // 4b. Who an answer would go to, told in the receipt (masked), and never through the tool: the person behind a session,
       //     an MCP sign-in or its agent token; for an API key the workspace's longest-standing owner. Never an address from
       //     the call. Nobody to email, or the day's answers used up: filed all the same, and the receipt says no answer comes.
-      const { maskedAddress } = await import('./src/support-conversations.js'), { FEEDBACK_ANSWERS } = await import('./src/feedback.js');
+      const { maskedAddress } = await import('./src/support/conversations.js'), { FEEDBACK_ANSWERS } = await import('./src/agent/feedback.js');
       const verifiedEmail = async (userId: string) => (await db.query('SELECT email FROM nightmail_users WHERE id = $1 AND email_verified', [userId])).rows[0]?.email as string | undefined;
       const owner = (await db.query(`SELECT u.email FROM workspace_members m JOIN nightmail_users u ON u.id = m.user_id WHERE m.workspace_id = $1 AND u.email_verified AND u.email IS NOT NULL AND m.role = 'owner'
         ORDER BY m.created_at, u.id LIMIT 1`, [wid])).rows[0]?.email as string | undefined, managerEmail = await verifiedEmail(manager!.userId);
@@ -10157,7 +10157,7 @@ describe('Hosted MCP OAuth and tools', () => {
         return { status: res.status, body: parsed, headers: res.headers };
       };
       // The SupportPlatform entrypoint (src/worker.ts) wraps exactly this: the conversation rides on the runtime.
-      const { supportPlatform, platformRuntime } = await import('./src/support-platform.js');
+      const { supportPlatform, platformRuntime } = await import('./src/support/platform.js');
       const platform = supportPlatform(async (req, id) => app.fetch(req, { ...runtime, ...platformRuntime(id) }), () => runtime.config);
       const reply = (r: { status: number; body: unknown; requestId: string | null }): Reply => ({ status: r.status, body: r.body, headers: new Headers(r.requestId ? { 'x-request-id': r.requestId } : {}) });
       const stamped = async (id: string, method: string, path: string, body?: Json) => reply(await platform.request(id, method, path, body));
@@ -10359,12 +10359,12 @@ describe('Hosted MCP OAuth and tools', () => {
       });
 
       await t.test('3 role ceiling: every /v1/support route reads a workspace for a role exactly when the dashboard’s counterpart answers that role', async () => {
-        const { SUPPORT_CEILINGS, CONTEXT_SECTIONS } = await import('./src/support-conversations.js');
+        const { SUPPORT_CEILINGS, CONTEXT_SECTIONS } = await import('./src/support/conversations.js');
         const registered = [...new Set((await createOpenApiApp()).routes.filter(r => r.path.startsWith('/v1/support/') && r.method !== 'ALL').map(r => `${r.method} ${r.path.replace(/:([A-Za-z]+)/g, '{$1}')}`))].sort();
         const table = SUPPORT_CEILINGS.map(e => `${e.method} ${e.path}`).sort();
         assert.deepEqual(registered.filter(r => !table.includes(r)), [], 'A /v1/support route without a role ceiling.');
         assert.deepEqual(table.filter(e => !registered.includes(e)), [], 'A role ceiling for a route that does not exist.');
-        const { stampedAllows } = await import('./src/support-platform.js'), ids = ['dom_0123456789abcdef0123456789abcdef', 'email_0000018c1a2b37def0123456789abcdef', '0100018c1a2b3c4d-1a2b3c4d-1a2b-000000'];
+        const { stampedAllows } = await import('./src/support/platform.js'), ids = ['dom_0123456789abcdef0123456789abcdef', 'email_0000018c1a2b37def0123456789abcdef', '0100018c1a2b3c4d-1a2b3c4d-1a2b-000000'];
         assert.deepEqual(SUPPORT_CEILINGS.flatMap(e => ids.filter(x => !stampedAllows(e.method, e.path.replace(/\{[^}]+\}/g, x))).map(x => `${e.method} ${e.path} ${x}`)), [], 'The binding allows exactly the ceilings.');
         assert.deepEqual(['HEAD /v1/support/context', 'GET /v1/support/emails/a.b', 'GET /v1/support/emails/%2e%2e', 'POST /v1/support/actions/x'].filter(c => stampedAllows(...c.split(' ') as [string, string])), []);
         assert.ok(registered.length >= 23, registered.join());
@@ -10587,7 +10587,7 @@ describe('Hosted MCP OAuth and tools', () => {
           error(await pending(stale, staleMessage, { cookie: owner.cookie }), 404);
           error(await claim(stale, staleMessage, session(owner)), 404);
           await db.query(`UPDATE support_email_signins SET created_at = now() - interval '8 days' WHERE conversation_id = $1 AND message_id = $2`, [waiting, first]);
-          await (await import('./src/maintenance.js')).cleanup(runtime);
+          await (await import('./src/core/maintenance.js')).cleanup(runtime);
           assert.deepEqual((await db.query('SELECT conversation_id, message_id FROM support_email_signins WHERE conversation_id = ANY($1) ORDER BY conversation_id = $2, message_id = $3', [[stale, waiting], stale, first])).rows.map(r => [r.conversation_id, r.message_id]).sort(),
             [[waiting, first], [waiting, second]].sort(), 'The stale unconfirmed sign-in is gone; confirmed ones stay.');
           // A closed conversation takes no claim.
@@ -10600,7 +10600,7 @@ describe('Hosted MCP OAuth and tools', () => {
       await t.test('7b sender evidence through ingest: a spoofed From, misaligned DKIM, lookalike and Unicode domains, a forward, another sender in a member’s thread, a local part in another case, a From the parser could miscount, a replay, an old Date and mail not written to support bind nobody and read nothing, nor does an address without a recent mailbox proof; only an aligned PASS, written to support, from the member’s verified address as stored, which she proved her mailbox within 30 days, binds her', async st => {
         // The real ingest (acceptInboundNotification, then the mailbox.ingest job) stores each synthetic message and
         // decides ingest's author check from its full headers and SES's verdicts; registration then reads what it stored.
-        const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox-ingest.js'), { S3Client } = await import('@aws-sdk/client-s3');
+        const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js'), { S3Client } = await import('@aws-sdk/client-s3');
         const wid = runtime.config.workspaceId, bucket = unique('bucket'), topic = `arn:aws:sns:${REGION}:111122223333:support-evidence`, deskDomain = unique('mdom'), deskName = `desk-${hex().slice(0, 10)}.example`;
         const aws = runtime.config.aws, configured = runtime.config.support!.addressIds;
         runtime.config.aws = { accessKeyId: 'synthetic', secretAccessKey: 'synthetic' };
@@ -10943,14 +10943,14 @@ describe('Hosted MCP OAuth and tools', () => {
         error(reply(await platform.call('GET', `/v1/operator/support/notes?userId=${writer.userId}`)), 404);
       });
 
-      // Support actions (src/support-actions.ts). Shop has an owner, an admin and a member, a sending and two inbound
+      // Support actions (src/support/actions.ts). Shop has an owner, an admin and a member, a sending and two inbound
       // webhooks with deliveries, a received message and a campaign that is releasing recipients.
       const boss = await sessionFixture(t), deputy = await sessionFixture(t), clerk = await sessionFixture(t), shop = unique('shop-ws-7a1f');
       await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [shop]);
       await db.query(`INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES ($1,$2,$3,'owner'),($4,$2,$5,'admin'),($6,$2,$7,'member')`,
         [unique('mem'), shop, boss.userId, unique('mem'), deputy.userId, unique('mem'), clerk.userId]);
       await db.query("DELETE FROM workspace_members WHERE workspace_id='default' AND user_id=ANY($1)", [[boss, deputy, clerk].map(f => f.userId)]);
-      await (await import('./src/ses-region-state.js')).ensureRegionSettings(runtime.db, { ...runtime.config, workspaceId: shop });
+      await (await import('./src/ses/region-state.js')).ensureRegionSettings(runtime.db, { ...runtime.config, workspaceId: shop });
       const hook = unique('whk'), acmeHook = unique('whk');
       await db.query(`INSERT INTO operation_webhooks(id, workspace_id, url, description, event_types, encrypted_secret) VALUES ($1, $2, 'https://hooks.example.com/shop-7a1f', 'Order events', '[]', 'fixture'), ($3, $4, 'https://example.com/hooks/acme', '', '[]', 'fixture')`, [hook, shop, acmeHook, acme]);
       /** A sending-webhook delivery of Shop's webhook. */
@@ -11247,7 +11247,7 @@ describe('Hosted MCP OAuth and tools', () => {
         const lab = unique('lab-ws'), labHook = unique('whk');
         await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$2,$1)', [lab, typed('Lab')]);
         await db.query(`INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES ($1,$2,$3,'owner'),($4,$2,$5,'member')`, [unique('mem'), lab, boss.userId, unique('mem'), clerk.userId]);
-        await (await import('./src/ses-region-state.js')).ensureRegionSettings(runtime.db, { ...runtime.config, workspaceId: lab });
+        await (await import('./src/ses/region-state.js')).ensureRegionSettings(runtime.db, { ...runtime.config, workspaceId: lab });
         await db.query(`INSERT INTO operation_webhooks(id, workspace_id, url, description, event_types, encrypted_secret) VALUES ($1, $2, $3, $4, '[]', 'fixture')`, [labHook, lab, 'https://example.com/hooks/x\u202e<b>', typed('Hook')]);
         // A member names a campaign through the public API, as anyone in the workspace can.
         const sale = ok(await send('POST', '/v1/campaigns', session(clerk, lab), { name: typed('Sale') }), 201);
@@ -11378,7 +11378,7 @@ describe('Hosted MCP OAuth and tools', () => {
         const mailed = await email(keeper.email);
         error(await stamped(mailed.id, 'GET', `${path}?workspaceId=${dock}`), 403, 'SUPPORT_CHAT_ONLY');
         // The hourly retention deletes what is older than 7 days.
-        await (await import('./src/maintenance.js')).cleanup(runtime);
+        await (await import('./src/core/maintenance.js')).cleanup(runtime);
         assert.deepEqual((await db.query('SELECT code FROM smtp_refusals WHERE workspace_id = $1 ORDER BY at', [dock])).rows.map(r => r.code), ['UNSUPPORTED_ATTACHMENT_TYPE', 'UNSUPPORTED_ATTACHMENT_TYPE', 'RECIPIENT_INELIGIBLE', 'UNSUPPORTED_ATTACHMENT_TYPE']);
         for (const done of [own, memberChat, theirs, mailed.id]) ok(reply(await platform.closeConversation(done)));
       });
@@ -11463,7 +11463,7 @@ describe('Hosted MCP OAuth and tools', () => {
         const text = await res.text(); let parsed: unknown = text; try { parsed = JSON.parse(text); } catch { /* not JSON */ }
         return { status: res.status, body: parsed, headers: res.headers };
       };
-      const { supportPlatform, platformRuntime } = await import('./src/support-platform.js');
+      const { supportPlatform, platformRuntime } = await import('./src/support/platform.js');
       const platform = supportPlatform(async (req, id) => app.fetch(req, { ...runtime, ...platformRuntime(id) }), () => runtime.config);
       const reply = (r: { status: number; body: unknown; requestId: string | null }): Reply => ({ status: r.status, body: r.body, headers: new Headers(r.requestId ? { 'x-request-id': r.requestId } : {}) });
       const session = (f: SessionFixture, workspace?: string) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN, ...(workspace ? { 'x-nightmail-workspace': workspace } : {}) });
@@ -11752,7 +11752,7 @@ describe('Hosted MCP OAuth and tools', () => {
           }
           await db.query(`UPDATE support_conversations SET closed_at = now() - interval '91 days' WHERE id = $1`, [old]);
           await db.query(`UPDATE support_conversations SET closed_at = now() - interval '89 days' WHERE id = $1`, [recent]);
-          await (await import('./src/maintenance.js')).cleanup(runtime);
+          await (await import('./src/core/maintenance.js')).cleanup(runtime);
           assert.deepEqual([(await messages(old)).length, (await messages(recent)).length, (await messages(chatId)).length], [0, 1, 4]);
           assert.deepEqual((await db.query('SELECT id, subject FROM support_conversations WHERE id = ANY($1) ORDER BY id = $2 DESC', [[old, recent], old])).rows.map(r => r.subject), [null, 'Hello']);
         });
@@ -11991,7 +11991,7 @@ describe('Hosted MCP OAuth and tools', () => {
           ok(reply(await platform.pullOutbox()));
           const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
           const row = async (id: string) => ok(await send('GET', `${inbox}?view=all&limit=1&q=${id}`, session(reader))).data[0];
-          const { readGlass } = await import('./src/glass.js'), counted = async () => (await readGlass(runtime)).support.noReply, before = await counted();
+          const { readGlass } = await import('./src/operator/glass.js'), counted = async () => (await readGlass(runtime)).support.noReply, before = await counted();
           const held = await stranger(), recent = await stranger(), answered = await stranger(), noticed = await stranger(), staffed = await chat(member), allowed = await chat(owner);
           // As in production: the agent wrote an answer, and it was held instead of sent.
           ok(reply(await platform.mirrorMessages(held, [{ id: msg(), author: 'customer', text: 'The contact form fails.', at: at(30) }, { id: msg(), author: 'agent', kind: 'held', text: 'Thanks, we are on it.', delivery: 'held', reason: 'paused', at: at(29) }])));
@@ -12170,7 +12170,7 @@ describe('Hosted MCP OAuth and tools', () => {
           assert.deepEqual((await db.query("SELECT kind, user_id, details->>'kind' AS what FROM support_events WHERE conversation_id = $1 AND kind = 'approved'", [stuck])).rows, [{ kind: 'approved', user_id: operator.userId, what: 'retry_work' }]);
           assert.equal((await db.query("SELECT count(*)::int AS n FROM audit_events WHERE action = 'support.approval.approve' AND target_id = $1", [stuck])).rows[0].n, 1);
           // A token signs the expiry it was issued with; once that has passed, the link only says so.
-          const { approvalToken } = await import('./src/support-approvals.js');
+          const { approvalToken } = await import('./src/support/approvals.js');
           const { rows: [expired] } = await db.query("UPDATE support_approvals SET state = 'proposed', decided_by = NULL, decided_at = NULL, expires_at = date_trunc('milliseconds', now() - interval '1 minute') WHERE id = $1 RETURNING expires_at", [approval]);
           error(await send('GET', `${path}?token=${token}`, session(reader)), 404);
           const late = approvalToken(runtime.config.authSecret, { id: approval, conversationId: stuck, expiresAt: new Date(expired.expires_at) });
@@ -12218,7 +12218,7 @@ describe('Hosted MCP OAuth and tools', () => {
           ok(reply(await platform.pullOutbox()));
           const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
           const row = async (id: string) => ok(await send('GET', `${inbox}?view=all&limit=1&q=${id}`, session(reader))).data[0];
-          const { readGlass } = await import('./src/glass.js'), counted = async () => (await readGlass(runtime)).support.noReply;
+          const { readGlass } = await import('./src/operator/glass.js'), counted = async () => (await readGlass(runtime)).support.noReply;
           const due = async () => ok(reply(await platform.staffMail())).data as Json[];
           let sends = 0;
           const sent = async (mail: Json) => { sends++; return ok(reply(await platform.staffMailSent(mail.key, { threadId: mail.threadId ?? `thr_claim_${sends}`, messageId: `msg_claim_${sends}` }))); };
@@ -12356,7 +12356,7 @@ describe('Hosted MCP OAuth and tools', () => {
           const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
           const row = async (id: string) => ok(await send('GET', `${inbox}?view=all&limit=1&q=${id}`, session(reader))).data[0];
           const due = async (id?: string) => (ok(reply(await platform.generalAnswers(id))).data as Json[]).map(d => [d.conversationId, d.messageId]);
-          const { releaseGeneralAnswer } = await import('./src/support-conversations.js');
+          const { releaseGeneralAnswer } = await import('./src/support/conversations.js');
           const release = (id: string, messageId: string) => runtime.db.transaction(tx => releaseGeneralAnswer(tx, id, messageId));
           const { box, store } = await supportAddress();
           const sender = `rhys-${hex().slice(0, 8)}@example.invalid`;
@@ -12457,7 +12457,7 @@ describe('Hosted MCP OAuth and tools', () => {
         });
 
         await t.test('15 the feedback triage agent: its routes are the binding\u2019s only, keyed by the report; its reads answer for the report\u2019s own workspace (another\u2019s request ID is not found, other workspaces are counts); its one note is stored as plain data, shown in the timeline and in the staff email, and changes nothing else', async () => {
-          const { triageText } = await import('./src/feedback-triage.js');
+          const { triageText } = await import('./src/agent/feedback-triage.js');
           const due = async () => ok(reply(await platform.staffMail())).data as Json[];
           let n = 0;
           const sent = async (mail: Json) => { n++; return ok(reply(await platform.staffMailSent(mail.key, { threadId: mail.threadId ?? `thr_triage_${n}`, messageId: `msg_triage_${n}` }))); };
@@ -12556,7 +12556,7 @@ describe('Hosted MCP OAuth and tools', () => {
 
           // One workspace's day: at most perWorkspaceDay of its reports are handed out in 24 hours, so a burst from one
           // workspace can't take the support platform's daily reading from everyone else.
-          const { TRIAGE_LIMITS } = await import('./src/feedback-triage.js'), burst: string[] = [];
+          const { TRIAGE_LIMITS } = await import('./src/agent/feedback-triage.js'), burst: string[] = [];
           const claimedToday = async () => (await db.query("SELECT count(*)::int AS n FROM support_feedback WHERE workspace_id = $1 AND triage_claimed_at > now() - interval '24 hours'", [beta])).rows[0].n as number, before = await claimedToday();
           for (let i = 0; i < TRIAGE_LIMITS.perWorkspaceDay + 2; i++) {
             const id = conversation(); burst.push(id);
@@ -12605,7 +12605,7 @@ describe('Hosted MCP OAuth and tools', () => {
 
         await t.test('15 risky changes are only proposed: the agent asks for one for its person’s own workspace, the staff email carries its link, the link opens the confirm step and runs nothing, a reader can’t approve, and only an operator’s Approve runs it as the operator console’s own change, re-checking the person still manages the workspace', async () => {
           ok(reply(await platform.pullOutbox()));
-          const { approvalLink } = await import('./src/support-approvals.js');
+          const { approvalLink } = await import('./src/support/approvals.js');
           const due = async () => ok(reply(await platform.staffMail())).data as Json[];
           let n = 0;
           const sent = async (mail: Json) => { n++; return ok(reply(await platform.staffMailSent(mail.key, { threadId: mail.threadId ?? `thr_risky_${n}`, messageId: `msg_risky_${n}` }))); };
@@ -12708,7 +12708,7 @@ describe('Hosted MCP OAuth and tools', () => {
 
         await t.test('15b credit proposals are capped: at most $100 a proposal, a larger ask capped with the ask in its wording, one waiting per conversation, and Approve checks both again', async () => {
           ok(reply(await platform.pullOutbox()));
-          const { approvalLink } = await import('./src/support-approvals.js');
+          const { approvalLink } = await import('./src/support/approvals.js');
           const due = async () => ok(reply(await platform.staffMail())).data as Json[];
           let n = 0;
           const sent = async (mail: Json) => { n++; return ok(reply(await platform.staffMailSent(mail.key, { threadId: mail.threadId ?? `thr_credit_${n}`, messageId: `msg_credit_${n}` }))); };
@@ -12770,7 +12770,7 @@ describe('Hosted MCP OAuth and tools', () => {
         await t.test('15 the support AI\u2019s week on Glass: of the answerable conversations started in the last 7 days, those that ended with no person stepping in, beside the ones counted apart and anyone with no reply', async () => {
           ok(reply(await platform.pullOutbox()));
           const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString(), hour = 60, day = 24 * hour;
-          const { readGlass } = await import('./src/glass.js'), week = async () => { const { week: w, noReply } = (await readGlass(runtime)).support; return { ...w, noReply }; }, before = await week();
+          const { readGlass } = await import('./src/operator/glass.js'), week = async () => { const { week: w, noReply } = (await readGlass(runtime)).support; return { ...w, noReply }; }, before = await week();
           type Later = Omit<Parameters<typeof platform.mirrorMessages>[1][number], 'id'>;
           /** An email conversation that started `minutes` ago: the customer asked then, and `then` followed. */
           const started = async (minutes: number, then: Later[] = []) => {
@@ -12808,7 +12808,7 @@ describe('Hosted MCP OAuth and tools', () => {
         });
 
         await t.test('15d the support AI\u2019s cost: each model call that reaches Nightmail is counted once (the answering agent\u2019s as its mirrored counters grow, the triage agent\u2019s after each reading, binding only); Glass adds it up by UTC day; past the daily line one Slack card a UTC day', async () => {
-          const { readGlass } = await import('./src/glass.js'), { SUPPORT_AI } = await import('./src/health-thresholds.js'), { supportCostAlert, operatorCard } = await import('./src/operator-alerts.js');
+          const { readGlass } = await import('./src/operator/glass.js'), { SUPPORT_AI } = await import('./src/operator/health/thresholds.js'), { supportCostAlert, operatorCard } = await import('./src/operator/alerts.js');
           const spent = async (id: string) => (await db.query('SELECT agent, turns, cost_usd::float8 AS cost FROM support_ai_usage WHERE conversation_id = $1 ORDER BY id', [id])).rows.map(r => [r.agent, r.turns, r.cost]);
           const before = (await readGlass(runtime)).supportAi, near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
           // The answering agent: what its mirrored counters grew by, once; a mirror that repeats or is behind adds nothing.
@@ -12936,7 +12936,7 @@ describe('Hosted MCP OAuth and tools', () => {
             assert.deepEqual(await judged(away), { reply: true, notes: 0, ignored: 'automated' });
             assert.equal((await notes(alpha)).length, 2, 'Nothing new.');
             // At most STAFF_NOTES_PER_HOUR notes by email a conversation takes in an hour.
-            const { STAFF_NOTES_PER_HOUR } = await import('./src/support-staff-mail.js');
+            const { STAFF_NOTES_PER_HOUR } = await import('./src/support/staff-mail.js');
             await db.query("INSERT INTO support_messages(id, conversation_id, seq, author, kind, text, email_from) SELECT 'msg_' || translate(substr(md5(random()::text || g), 1, 16), '0189', 'wxyz'), $1, 1000 + g, 'staff', 'note', 'Earlier.', $2 FROM generate_series(1, $3::int) g", [beta, team, STAFF_NOTES_PER_HOUR]);
             assert.deepEqual(await judged(await inbound(team, 'One note too many.', { thread: threads[beta]!.thread })), { reply: true, notes: 0, ignored: 'limited' });
             // A staff thread with no conversation (mail nobody answered): nothing to note on.
@@ -12959,7 +12959,7 @@ describe('Hosted MCP OAuth and tools', () => {
 
         await t.test('17 a staff email the support platform can\u2019t send: each failed try is recorded, and after three Glass counts it as not sent until it goes', async () => {
           ok(reply(await platform.pullOutbox()));
-          const { readGlass } = await import('./src/glass.js'), failed = async () => (await readGlass(runtime)).support.staffMailFailed;
+          const { readGlass } = await import('./src/operator/glass.js'), failed = async () => (await readGlass(runtime)).support.staffMailFailed;
           const due = async () => ok(reply(await platform.staffMail())).data as Json[];
           let n = 0;
           const sent = async (mail: Json) => { n++; return ok(reply(await platform.staffMailSent(mail.key, { threadId: mail.threadId ?? `thr_glass_${n}`, messageId: `msg_glass_${n}` }))); };
@@ -12989,7 +12989,7 @@ describe('Hosted MCP OAuth and tools', () => {
 
         await t.test('17a staff emails that failed for good hold up nothing: more than a batch of them never starve the rest, and the thread of one that failed hears of the next change in a first email of its own', async () => {
           ok(reply(await platform.pullOutbox()));
-          const { readGlass } = await import('./src/glass.js'), { STAFF_MAIL_LIMITS } = await import('./src/support-staff-mail.js'), failed = async () => (await readGlass(runtime)).support.staffMailFailed;
+          const { readGlass } = await import('./src/operator/glass.js'), { STAFF_MAIL_LIMITS } = await import('./src/support/staff-mail.js'), failed = async () => (await readGlass(runtime)).support.staffMailFailed;
           const due = async () => ok(reply(await platform.staffMail())).data as Json[];
           let n = 0;
           const sent = async (mail: Json) => { n++; return ok(reply(await platform.staffMailSent(mail.key, { threadId: mail.threadId ?? `thr_good_${n}`, messageId: `msg_good_${n}` }))); };
@@ -13032,7 +13032,7 @@ describe('Hosted MCP OAuth and tools', () => {
         await t.test('17b Glass counts the emails of the week that passed the sender checks but got only the sign-in reply because the answering limits refused their 8-minute answer; an answered one, failing mail and older ones are not counted', async () => {
           ok(reply(await platform.pullOutbox()));
           const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
-          const { readGlass } = await import('./src/glass.js'), overLimit = async () => (await readGlass(runtime)).support.overLimit;
+          const { readGlass } = await import('./src/operator/glass.js'), overLimit = async () => (await readGlass(runtime)).support.overLimit;
           const { box, store } = await supportAddress();
           // An account whose address no sign-in proved a mailbox: a DMARC pass from it binds nobody but passes the sender checks.
           const owner = await sessionFixture(t), address = `ula-${hex().slice(0, 8)}@example.invalid`;
@@ -13064,7 +13064,7 @@ describe('Hosted MCP OAuth and tools', () => {
           } finally { runtime.config.support!.addressIds = configured; }
         });
         await t.test('18 agents: an operator’s own agent works the inbox once they approve that connection from a staff session, and every call checks the switch, the role and the approval; it replies only to the conversation’s customer, at most an hourly allowance, on the record as via agent; nobody else’s tool list changes', async () => {
-          const [{ mintResourceToken }, { dispatchAsActor }, { SUPPORT_NOTICE }, { SUPPORT_AGENT_REPLIES_PER_HOUR, SUPPORT_AGENT_CLOSES_PER_HOUR }] = await Promise.all([import('./scripts/fixture-issuer.js'), import('./src/auth.js'), import('./src/mcp-support.js'), import('./src/support-agents.js')]);
+          const [{ mintResourceToken }, { dispatchAsActor }, { SUPPORT_NOTICE }, { SUPPORT_AGENT_REPLIES_PER_HOUR, SUPPORT_AGENT_CLOSES_PER_HOUR }] = await Promise.all([import('./scripts/fixture-issuer.js'), import('./src/auth/keys.js'), import('./src/mcp/support.js'), import('./src/support/agents.js')]);
           const rpcHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
           // Each sign-in is its own connection: a client, and the account service's consent behind its tokens.
           const signIn = (userId: string, o: { clientId?: string; consent?: string } = {}) => mintResourceToken(`${PUBLIC_ORIGIN}/mcp`, userId, 'bane:read bane:send bane:manage offline_access', o);
@@ -13101,7 +13101,7 @@ describe('Hosted MCP OAuth and tools', () => {
             const operatorBytes = await wire(mine.token);
             t.diagnostic(`Plain tools/list: customer (an owner) ${customerBytes} bytes before and after; operator (an owner too) ${operatorOff} bytes off, ${operatorBytes} bytes on (+${operatorBytes - operatorOff})`);
             assert.ok(operatorBytes <= 50_000, `${operatorBytes} bytes`);
-            const { MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp-session.js');
+            const { MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp/session.js');
             for (const [role, token] of [['customer', customer.token], ['operator', mine.token]]) {
               const path = '/mcp?codemode=false', headers = { ...rpcHeaders, authorization: `Bearer ${token}` };
               const init = await send('POST', path, headers, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
@@ -13278,7 +13278,7 @@ describe('Hosted MCP OAuth and tools', () => {
   // An inbound-webhook test posts after the transaction that claims it: interrupted on committed rows, through a real pool.
   test('Support action confirmations: an interrupted inbound-webhook test never stays running and is never posted twice', async t => {
     assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(FIXTURE_DATABASE_URL!).hostname), 'Interrupting confirmations requires an isolated local database.');
-    const [{ createApp }, { nodeRuntime }, { supportPlatform, platformRuntime }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./src/support-platform.js')]);
+    const [{ createApp }, { nodeRuntime }, { supportPlatform, platformRuntime }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./src/support/platform.js')]);
     const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET,
       ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER, ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-by-session-fixture', AUTH_ALLOWED_SUBJECTS: AUTH_SUBJECT,
       PUBLIC_URL: PUBLIC_ORIGIN, DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false',
@@ -13358,7 +13358,7 @@ describe('Hosted MCP OAuth and tools', () => {
       // The attachments bucket, in memory: the screenshot objects are checked directly.
       const objects = new Map<string, { body: Uint8Array; contentType: string }>();
       const env: import('./src/core/types.js').Runtime = { ...runtime, storage: { put: async (key, body, contentType) => { objects.set(key, { body: new Uint8Array(body), contentType }); }, get: async key => objects.get(key) ?? null, delete: async key => { objects.delete(key); } } };
-      const app = (await import('./src/app.js')).createApp(), { screenshotLink } = await import('./src/ui-notes.js');
+      const app = (await import('./src/app.js')).createApp(), { screenshotLink } = await import('./src/operator/ui-notes.js');
       const hex = () => (randomUUID() + randomUUID()).replaceAll('-', ''), sha = (v: string) => createHash('sha256').update(v).digest('hex');
       const send = async (method: string, path: string, headers: Record<string, string> = {}, body?: Json | Uint8Array, type = 'application/json'): Promise<Reply> => {
         const res = await app.fetch(new Request(path.startsWith('http') ? path : PUBLIC_ORIGIN + path, { method, headers: { ...(body ? { 'content-type': type } : {}), ...headers }, body: body instanceof Uint8Array ? new Blob([body as Uint8Array<ArrayBuffer>]) : body ? JSON.stringify(body) : undefined }), env);
@@ -13485,7 +13485,7 @@ describe('Hosted MCP OAuth and tools', () => {
         ['POST', '/v1/operator/ui-note-keys', { name: 'more' }], ['POST', `/v1/operator/ui-note-keys/${key.id}/revoke`, {}], ['GET', '/v1/operator/workspaces'], ['GET', '/v1/operator/actions']] as const)
         error(await send(method, path, agent, body), 403, 'OPERATOR_REQUIRED');
       assert.equal((await send('HEAD', '/v1/operator/ui-notes', agent)).status, 403);
-      // The one other thing an agent key reads: the installation's health (src/health.ts), the open alerts and the rollup.
+      // The one other thing an agent key reads: the installation's health (src/operator/health/routes.ts), the open alerts and the rollup.
       const health = ok(await send('GET', '/v1/operator/health', agent));
       assert.deepEqual([Array.isArray(health.alerts), Array.isArray(health.queues), 'memory' in health], [true, true, false]);
       error(await send('POST', '/v1/operator/health', agent, {}), 403, 'OPERATOR_REQUIRED');
@@ -13566,7 +13566,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const session = (f: SessionFixture) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN });
       // Support reads go through conversations the support platform registered (SupportPlatform.request): a chat opened from
       // "Contact support", or an email conversation an earlier release bound to an account (it covers every membership).
-      const { supportPlatform, platformRuntime } = await import('./src/support-platform.js');
+      const { supportPlatform, platformRuntime } = await import('./src/support/platform.js');
       const platform = supportPlatform(async (req, conversation) => app.fetch(req, { ...runtime, ...platformRuntime(conversation) }), () => runtime.config);
       const base32 = 'abcdefghijklmnopqrstuvwxyz234567', newConversation = () => `conv_${Array.from(crypto.getRandomValues(new Uint8Array(26)), b => base32[b & 31]).join('')}`;
       const stamp = (id: string) => ({ [STAMP]: id });
@@ -13727,7 +13727,7 @@ describe('Hosted MCP OAuth and tools', () => {
         assert.deepEqual(health.findings.map((f: Json) => f.code).sort(), ['BIMI_NOT_READY', 'DMARC_NO_REPORTS']);
         assert.equal((await get(`/v1/support/domains/${domainId}/health`, stamp(plain.id))).computedAt, health.computedAt, 'Results are cached 60 seconds per workspace and parameters.');
         lookups.length = 0;
-        const { liveDns } = await import('./src/deliverability.js');
+        const { liveDns } = await import('./src/standing/deliverability.js');
         assert.equal((await liveDns(domain, { domain: mailFrom, region: REGION }, null)).checkedAt, health.dns.checkedAt);
         assert.deepEqual(lookups, [], 'Live DNS is cached for 5 minutes.');
         error(await send('GET', `/v1/support/domains/${domainId}/health`, stamp(theirs.id)), 404);
@@ -13805,7 +13805,7 @@ describe('Hosted MCP OAuth and tools', () => {
         return { status: res.status, body: parsed, headers: res.headers };
       };
       const session = (f: SessionFixture) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN });
-      const { supportPlatform, platformRuntime } = await import('./src/support-platform.js');
+      const { supportPlatform, platformRuntime } = await import('./src/support/platform.js');
       const platform = supportPlatform(async (req, conversation) => app.fetch(req, { ...runtime, ...platformRuntime(conversation) }), () => runtime.config);
       const operator = await sessionFixture(t, { staff: true });
       await db.query(`INSERT INTO platform_operators(user_id, role, reason) VALUES ($1, 'operator', 'support ticket acceptance fixture')`, [operator.userId]);
@@ -14038,7 +14038,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const session = (f: SessionFixture) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN });
       // Support reads go through conversations the support platform registered (SupportPlatform.request): a chat opened from
       // "Contact support", or an email conversation an earlier release bound to an account (it covers every membership).
-      const { supportPlatform, platformRuntime } = await import('./src/support-platform.js');
+      const { supportPlatform, platformRuntime } = await import('./src/support/platform.js');
       const platform = supportPlatform(async (req, conversation) => app.fetch(req, { ...runtime, ...platformRuntime(conversation) }), () => runtime.config);
       const base32 = 'abcdefghijklmnopqrstuvwxyz234567', newConversation = () => `conv_${Array.from(crypto.getRandomValues(new Uint8Array(26)), b => base32[b & 31]).join('')}`;
       const stamp = (id: string) => ({ [STAMP]: id });
@@ -14254,11 +14254,11 @@ describe('Hosted MCP OAuth and tools', () => {
   test('thread-first Inbound: live MCP starts and replies; address keys see only delivered messages and safe replays', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const { token,consentId } = await oauthGrant(t, db, `${writableScope} bane:live`, request);
-      const { credentialFingerprint, discoveryTarget } = await import('./src/ses-region-state.js');
+      const { credentialFingerprint, discoveryTarget } = await import('./src/ses/region-state.js');
       const { SESv2Client, GetAccountCommand, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
       const { dispatchDue } = await import('./src/sending/dispatcher.js');
       const { mailMessages, mailAttachments } = await import('./src/db/mailbox.js');
-      const { attachToMailboxes } = await import('./src/mailbox-store.js');
+      const { attachToMailboxes } = await import('./src/mailbox/store.js');
       const scope = { workspaceId: runtime.config.workspaceId }, topic = `arn:aws:sns:${REGION}:111122223333:inbound-test`;
       runtime.config.liveEnabled = true; runtime.config.aws = { accessKeyId:'synthetic-fixture', secretAccessKey:'synthetic-fixture' };
       await db.query(`INSERT INTO ses_region_discovery(workspace_id,region,report,credentials_fingerprint,public_url,trusted_account_id,trusted_topic_arn) VALUES($1,$2,$3,$4,$5,'111122223333',$6)`,[scope.workspaceId,REGION,{ provisioned:true,account:{id:'111122223333',sendingEnabled:true},resources:{topic:{arn:topic},transactional:{sendingEnabled:true},marketing:{sendingEnabled:true}} },await credentialFingerprint(runtime.config),discoveryTarget(runtime.config),topic]);
@@ -14277,7 +14277,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const success = async (name:string,args:Json) => { const x=await tool(name,args);assert.equal(x.isError,false,redact(x));return x.structuredContent; };
       const catalog = (await mcp('tools/list',{})).tools;
       const tools = catalog.map((x:Json)=>x.name);
-      const { dispatchAsActor } = await import('./src/auth.js'), { app } = await import('./src/app.js');
+      const { dispatchAsActor } = await import('./src/auth/keys.js'), { app } = await import('./src/app.js');
       for (const name of ['listInboundMessages','getInboundMessage']) {
         assert.ok(!Object.hasOwn(catalog.find((x:Json)=>x.name===name).inputSchema.properties,'includeDelivery'));
         const args = name === 'getInboundMessage' ? { messageId:'msg_probe' } : {};
@@ -14584,7 +14584,7 @@ describe('DB region catalog and explicit SES setup', () => {
         case 'SubscribeCommand':
           assert.equal(input.TopicArn, expectedTopic); assert.equal(input.Protocol, 'https');
           assert.equal(input.Endpoint, runtime.config.sesFeedbackUrl ?? `${runtime.config.publicUrl}/v1/events/ses`);
-          const registered = await (await import('./src/ses-region-state.js')).resolveRegionRuntime(runtime);
+          const registered = await (await import('./src/ses/region-state.js')).resolveRegionRuntime(runtime);
           assert.ok(registered.config.snsTopicArns.includes(input.TopicArn), 'Signed confirmation must be trusted before SNS Subscribe can deliver it.');
           assert.equal(registered.config.awsAccountId, accountId);
           assert.deepEqual(input.Attributes, { RawMessageDelivery: 'false' });
@@ -14612,7 +14612,7 @@ describe('DB region catalog and explicit SES setup', () => {
         runtime.db = tx;
         await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [runtime.config.workspaceId]);
         await db.query("UPDATE workspace_members SET workspace_id = $1 WHERE user_id = $2 AND workspace_id = 'default'", [runtime.config.workspaceId, manager!.userId]);
-        await (await import('./src/ses-region-state.js')).ensureRegionSettings(runtime.db, runtime.config);
+        await (await import('./src/ses/region-state.js')).ensureRegionSettings(runtime.db, runtime.config);
         async function local(method: string, path: string, body?: Json, key?: string, environment: 'test' | 'live' = 'live'): Promise<Reply> {
           const response = await app.fetch(new Request(`${runtime.config.publicUrl}${path}`, {
             method, headers: { origin: runtime.config.publicUrl, 'x-bane-environment': environment,
@@ -14669,7 +14669,7 @@ describe('DB region catalog and explicit SES setup', () => {
         error(await local('POST', `/v1/regions/${REGION}/provision`, { confirm: true }, admin), 422);
         assert.equal(observed.length, 0, 'Invalid callback URL must reject provisioning before AWS calls.');
         runtime.config.sesFeedbackUrl = 'https://ses-acceptance.bane.dev/v1/events/ses';
-        const startup = await import('./src/ses-regions.js');
+        const startup = await import('./src/ses/regions.js');
         assert.equal(await startup.queueStartupDiscovery(runtime), 1);
         assert.equal(await startup.queueStartupDiscovery(runtime), 0, 'Concurrent/repeated startup discovery must reuse its pending job.');
         assert.equal(ok(await local('GET', '/v1/regions', undefined, reader)).data.find((row: Json) => row.region === REGION).discoveryStatus, 'discovering');
@@ -14771,7 +14771,7 @@ describe('DB region catalog and explicit SES setup', () => {
         const ready = ok(await local('GET', `${discoveryPath}?refresh=true`, undefined, reader));
         assert.equal(ready.status, 'ready');
         assert.equal(ready.provisioned, true);
-        const regional = await import('./src/ses-region-state.js');
+        const regional = await import('./src/ses/region-state.js');
         const connectedKey = runtime.config.aws.accessKeyId;
         runtime.config.aws.accessKeyId = 'another-synthetic-account-credential';
         assert.ok((await regional.resolveRegionRuntime(runtime)).config.snsTopicArns.includes(expectedTopic), 'Rotating AWS credentials must not drop signed feedback from an already provisioned topic.');
@@ -15293,7 +15293,7 @@ describe('Lists, compound segments, imports and exports', () => {
     });
     await counts({ total: 6, subscribed: 1, unsubscribed: 3, unknown: 1, suppressed: 1 }, 'an opt-out committed after one of its lists was deleted');
     assert.ok((await keptCounts(observer, doomed.id)).rows > 0, 'The opt-out stored a difference for the list it still saw.');
-    const [{ drizzle }, { foldListCounts }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/maintenance.js')]);
+    const [{ drizzle }, { foldListCounts }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/core/maintenance.js')]);
     await drizzle(observer).execute(foldListCounts());
     assert.equal((await keptCounts(observer, doomed.id)).rows, 0, 'The fold drops a deleted list\'s rows.');
     assert.deepEqual(await recount(observer, list), []);
@@ -15424,7 +15424,7 @@ describe('Lists, compound segments, imports and exports', () => {
 
   test('list counts: the daily recount reports and corrects a difference without making a write wait, and the hourly fold changes no count', async t => {
     const key = await keyFixture(t), db = await fixtureDatabase(t), a = await fixtureDatabase(t);
-    const [{ drizzle }, { foldListCounts, recountLists }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/maintenance.js')]);
+    const [{ drizzle }, { foldListCounts, recountLists }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/core/maintenance.js')]);
     const list = await resource(t, key.secret, '/v1/lists', { name: unique('recounted') }), people = await contactsFor(t, key, 4, 'subscribed') as [Json, Json, Json, Json];
     const counts = (expected: Partial<ListCounts>, label: string) => exactly(db, key, list.id, expected, label);
     for (const person of people.slice(0, 3)) ok(await http('POST', `/v1/lists/${list.id}/members`, key.secret, { contactIds: [person.id] }));
@@ -15620,7 +15620,7 @@ describe('Lists, compound segments, imports and exports', () => {
   });
 });
 
-// A newsletter is a contact list with a sender (src/newsletters.ts, migration 394): its ID and name are the list's, and its
+// A newsletter is a contact list with a sender (src/campaigns/newsletters.ts, migration 394): its ID and name are the list's, and its
 // issues are the campaigns sent to that list. These run in isolated workspaces (the simulated fixture's transaction), where
 // every row is created at the same transaction time, so tests that read an order set created_at themselves.
 describe('Newsletters', () => {
@@ -15784,7 +15784,7 @@ describe('Newsletters', () => {
 
   test('newsletters: readers are exact for a small list, and a large list reads the count a bounded background pass stored', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, run, jobs }) => {
-      const { NEWSLETTER_READERS } = await import('./src/newsletters.js');
+      const { NEWSLETTER_READERS } = await import('./src/campaigns/newsletters.js');
       const lowered = { ...NEWSLETTER_READERS }; t.after(() => { Object.assign(NEWSLETTER_READERS, lowered); });
       const wid = runtime.config.workspaceId, tag = unique('reader');
       const list = ok(await local('POST', '/v1/lists', { name: 'Readers' }), 201);
@@ -15846,14 +15846,14 @@ describe('Newsletters', () => {
   // large the list, and the count and the page look up each member's contact in the contacts' primary key. With statistics taken
   // while the list was small the planner prefers a bitmap scan of every member instead, and with contact statistics taken
   // while the workspace had few contacts a merge or hash join over all of them, or a nested loop driven from them
-  // (src/newsletters.ts walkingTheKey). Here
+  // (src/campaigns/newsletters.ts walkingTheKey). Here
   // both are taken with 1,000 members and 100 of the workspace's contacts (beside 20,000 of another workspace's), then the
   // list grows to 12,000 members with a contact each, and each of those statements is explained where it runs: on its
   // connection, in its transaction, with its settings. What the default settings would choose in this state depends on the
   // rest of the tables, so it is reported, not asserted.
   test('newsletters: the probe, the exact count and the background page walk the primary keys, with statistics taken while the list and its contacts were fewer', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
-      const { NEWSLETTER_READERS } = await import('./src/newsletters.js');
+      const { NEWSLETTER_READERS } = await import('./src/campaigns/newsletters.js');
       const lowered = { ...NEWSLETTER_READERS }; t.after(() => { Object.assign(NEWSLETTER_READERS, lowered); });
       const wid = runtime.config.workspaceId;
       const list = ok(await local('POST', '/v1/lists', { name: 'Grows' }), 201), other = ok(await local('POST', '/v1/lists', { name: 'Other' }), 201);
@@ -16030,7 +16030,7 @@ describe('Import property boundaries', () => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = runtime.config.workspaceId;
       const { AUDIENCE_READ_MAX_BYTES, CONTACT_PROPERTIES_MAX_BYTES } = await import('./src/audience/schemas.js');
-      const { memoryInUse, reserveMemory } = await import('./src/isolate-memory.js');
+      const { memoryInUse, reserveMemory } = await import('./src/core/isolate-memory.js');
       const key = ok(await local('POST', '/v1/api-keys', { name: 'Audience bounds', permissions: ['read', 'manage'] }), 201).secret;
       const apiCall = (method: string, path: string, body?: Json) => request(method, path, key, body);
 
@@ -16151,7 +16151,7 @@ describe('Import property boundaries', () => {
       assert.equal(singleOne.listIds.length, 60, 'Single contact read returns up to 200 listIds.');
 
       const { createApp } = await import('./src/app.js');
-      const { boundedReadsActive } = await import('./src/read-bounds.js');
+      const { boundedReadsActive } = await import('./src/core/read-bounds.js');
       const app = createApp();
       const heldRes = await app.fetch(new Request(`http://127.0.0.1:8793/v1/contact-imports/${impMatch.id}`, { headers: { authorization: `Bearer ${key}` } }), runtime);
       assert.equal(heldRes.status, 200);
@@ -16254,7 +16254,7 @@ describe('Import property boundaries', () => {
       assert.deepEqual(batchJobs, [100, 100, 49, 1]);
 
       // 6. Isolate memory reservation is released as soon as DB work ends (never held while response stream is unread).
-      const { memoryInUse } = await import('./src/isolate-memory.js');
+      const { memoryInUse } = await import('./src/core/isolate-memory.js');
       assert.equal(memoryInUse(), 0, 'Preview and commit must release isolate memory before returning their streams.');
 
       // 7. The campaign's first recipients (the Hosted list probe) are the smallest contact ID hashes, so time-ordered UUIDv7 IDs do not skew it.
@@ -16326,7 +16326,7 @@ describe('Import property boundaries', () => {
       const legacyId = 'imp_legacy_' + randomUUID().replaceAll('-', '').slice(0, 12);
       await db.query(`INSERT INTO audience_imports(id,workspace_id,list_id,status,rows,errors,imported,created_at,updated_at)
         VALUES($1,$2,$3,'committed','[{"row":2,"email":"bounce1@example.com","properties":{}},{"row":3,"email":"keep1@example.com","properties":{}}]'::jsonb,'[{"row":4,"field":"email","message":"bad"}]'::jsonb,2,now()-interval '10 days',now()-interval '10 days')`, [legacyId, wid, list.id]);
-      const { audienceHealth } = await import('./src/deliverability.js');
+      const { audienceHealth } = await import('./src/standing/deliverability.js');
       const beforeBackfill = await audienceHealth(runtime.db, wid);
       const legacyBefore = beforeBackfill.imports.find(i => i.id === legacyId)!;
       assert.equal(legacyBefore.contacts, 2);
@@ -16343,7 +16343,7 @@ describe('Import property boundaries', () => {
 
       // An import previewed 10 days ago but committed today must NOT be scrubbed yet (clock uses updated_at, not created_at).
       await db.query(`UPDATE audience_imports SET created_at = now() - interval '10 days' WHERE id = $1`, [preview.id]);
-      const { cleanup } = await import('./src/maintenance.js');
+      const { cleanup } = await import('./src/core/maintenance.js');
       await cleanup(runtime);
       assert.equal(ok(await local('GET', `/v1/contact-imports/${preview.id}`)).rowsRetained, true, 'Retention clock starts at commit (updated_at), not preview (created_at).');
       const legacyLinked = (await db.query(`SELECT import_id FROM audience_consent_audit WHERE workspace_id = $1 AND evidence = 'Legacy'`, [wid])).rows[0];
@@ -16379,8 +16379,8 @@ describe('Import property boundaries', () => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const wid = runtime.config.workspaceId;
       const { importStream } = await import('./src/audience/imports.js'), { IMPORT_COMMIT_RESERVATION_BYTES, IMPORT_GET_RESERVATION_BYTES, importPreviewReservationBytes } = await import('./src/audience/schemas.js');
-      const { reserveMemory, memoryInUse } = await import('./src/isolate-memory.js');
-      const { SEND_LIMITS } = await import('./src/send-limits.js');
+      const { reserveMemory, memoryInUse } = await import('./src/core/isolate-memory.js');
+      const { SEND_LIMITS } = await import('./src/sending/limits.js');
       const { createApp } = await import('./src/app.js');
 
       // 1. Leases: commit (48 MiB) serializes concurrent commits while fitting a 1.4 MiB preview (~13 MiB); 2 x 5 MiB previews serialize.
@@ -16501,7 +16501,7 @@ describe('Import property boundaries', () => {
       assert.equal(laterInFirst100, 0, `Inside a priority bucket, contacts go in the order they joined (got ${laterInFirst100}/100 later).`);
 
       // 2. A1-5: audienceHealth marks >10k scopes as sampled estimates (uniformly hashed) and <=10k scopes as exact.
-      const { audienceHealth } = await import('./src/deliverability.js');
+      const { audienceHealth } = await import('./src/standing/deliverability.js');
       const health = await audienceHealth(runtime.db, wid);
       assert.equal(health.all?.sampled, true);
       assert.equal(health.all?.sampleSize, 10000);
@@ -16752,7 +16752,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   async function claimFirstFixture(t: TestContext) {
     const db = await fixtureDatabase(t);
     const [{ createApp }, { nodeRuntime }, { digest }, { credentialFingerprint, discoveryTarget }, { SESv2Client, TestRenderEmailTemplateCommand }] = await Promise.all([
-      import('./src/app.js'), import('./src/adapters/node.js'), import('./src/core/http.js'), import('./src/ses-region-state.js'), import('@aws-sdk/client-sesv2')]);
+      import('./src/app.js'), import('./src/adapters/node.js'), import('./src/core/http.js'), import('./src/ses/region-state.js'), import('@aws-sdk/client-sesv2')]);
     // This instance's connections carry their own application_name, so a test can tell its requests' lock waits from the
     // shard's job runner's (its job claims also read sending_campaigns).
     const appName = unique('claim-first'), url = new URL(FIXTURE_DATABASE_URL!); url.searchParams.set('application_name', appName);
@@ -16827,8 +16827,8 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   // a new one fails this test until it is; a key of anything but a send must never expire, money and launches included.
   test('retention: an Idempotency-Key expires only on a send route; every other route\'s key, and any path near one, is kept', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const [{ cleanup }, { createKeyRoute }, { PgDialect }] = await Promise.all([import('./src/maintenance.js'),
-        import('./src/idempotency.js'), import('drizzle-orm/pg-core')]);
+      const [{ cleanup }, { createKeyRoute }, { PgDialect }] = await Promise.all([import('./src/core/maintenance.js'),
+        import('./src/core/idempotency.js'), import('drizzle-orm/pg-core')]);
       const wid = runtime.config.workspaceId, spec = (await import('./scripts/registered-document.js')).registeredDocument;
       // Every route that claims a key: those that declare the header, the creates the middleware covers, and two that claim
       // one without declaring it (the dashboard's test send, and the raw upload, which isn't in the spec).
@@ -16874,7 +16874,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   });
   test('retention: a send\'s Idempotency-Key replays for 30 days, then goes with its email log; a running request and every other key stay', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const [{ cleanup }, { PgDialect }] = await Promise.all([import('./src/maintenance.js'), import('drizzle-orm/pg-core')]);
+      const [{ cleanup }, { PgDialect }] = await Promise.all([import('./src/core/maintenance.js'), import('drizzle-orm/pg-core')]);
       const wid = runtime.config.workspaceId, key = ok(await local('POST', '/v1/api-keys', { name: 'Key expiry', permissions: ['send', 'read', 'manage'] }), 201); secrets.add(key.secret);
       const post = (path: string, body: Json, idem: string) => request('POST', path, key.secret, body, { 'Idempotency-Key': idem });
       // Moves claims back in time, as if they had been made that many days earlier.
@@ -17080,7 +17080,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
 
   test('a batch holds 10 MiB of html and text, and one past 2 MiB waits for its memory in the isolate', async t => {
     await simulatedSesFixture(t, async ({ local }) => {
-      const { reserveMemory } = await import('./src/isolate-memory.js');
+      const { reserveMemory } = await import('./src/core/isolate-memory.js');
       const unit = 'Order line, price and a short description. ', limit = 10 * 1024 * 1024, each = Math.floor(limit / 100), fill = limit - each * 100;
       const html = (chars: number) => `<p>${unit.repeat(Math.ceil(chars / unit.length)).slice(0, chars - 7)}</p>`;
       const batch = (extra: number) => ({ emails: Array.from({ length: 100 }, (_, i) => mail({ html: html(each + (i ? 0 : extra)), text: undefined, subject: `Digest ${i}` })) });
@@ -17251,7 +17251,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   // run. Two real connections in a fixed order: the finalizer waits on the lock the real reschedule route holds.
   test('a reschedule that holds the email while a failed last attempt waits for it wins: the old run rejects nothing', async t => {
     if (!fixtureWorker) return t.skip('requires the isolated loopback job runner');
-    const [{ jobHandlers }, { MAX_ATTEMPTS }, { createApp }, { PgDialect }] = await Promise.all([import('./src/sending/jobs.js'), import('./src/jobs.js'), import('./src/app.js'), import('drizzle-orm/pg-core')]);
+    const [{ jobHandlers }, { MAX_ATTEMPTS }, { createApp }, { PgDialect }] = await Promise.all([import('./src/sending/jobs.js'), import('./src/core/jobs.js'), import('./src/app.js'), import('drizzle-orm/pg-core')]);
     const key = await keyFixture(t);
     const receipt = ok(await http('POST', '/v1/emails/send', key.secret, mail({ scheduledAt: new Date(Date.now() + 3_600_000).toISOString() })), 202);
     // Its time has come (only the email's time moves: its release job waits an hour, so the runner leaves it to this test).
@@ -17302,7 +17302,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   // runs drive the real job runner (processJobs) over a session-local jobs table, so no other scenario's job is claimed.
   test('a scheduled send whose release runs out of attempts or leases is rejected and its sender told, never left waiting', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db }) => {
-      const [{ processJobs, MAX_ATTEMPTS }, { jobHandlers }, { PgDialect }, { sql }] = await Promise.all([import('./src/jobs.js'), import('./src/sending/jobs.js'), import('drizzle-orm/pg-core'), import('drizzle-orm')]);
+      const [{ processJobs, MAX_ATTEMPTS }, { jobHandlers }, { PgDialect }, { sql }] = await Promise.all([import('./src/core/jobs.js'), import('./src/sending/jobs.js'), import('drizzle-orm/pg-core'), import('drizzle-orm')]);
       const wid = runtime.config.workspaceId;
       const schedule = async () => { const { id } = ok(await local('POST', '/v1/emails/send', mail({ scheduledAt: new Date(Date.now() + 3_600_000).toISOString() })), 202); await elapse(db, [id], 3_601_000); return id as string; };
       const email = async (id: string) => (await db.query('SELECT status, error_code, provider_id FROM sending_emails WHERE id=$1', [id])).rows[0];
@@ -19540,7 +19540,7 @@ describe('Private attachment assets and campaign revisions', () => {
     cleanup(t, async () => { ok(await http('DELETE', `/v1/attachments/${json.id}`, key.secret), [200, 404]); });
     // The largest message (25 MiB of files and both 512 KiB body parts) fits SES's 40 MB after encoding, and the estimate
     // admission uses is never below the real size.
-    const [{ SESv2Client, SendEmailCommand }, { addSesBodySplice }, { inlineMessage }, { SEND_LIMITS, estimatedMimeBytes }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/ses-body.js'), import('./src/sending/mime.js'), import('./src/send-limits.js')]);
+    const [{ SESv2Client, SendEmailCommand }, { addSesBodySplice }, { inlineMessage }, { SEND_LIMITS, estimatedMimeBytes }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/ses/body.js'), import('./src/sending/mime.js'), import('./src/sending/limits.js')]);
     const file = new Uint8Array(max).map((_, i) => (i * 2654435761) >>> 24), html = `<p>${'x'.repeat(512 * 1024 - 7)}</p>`, text = 'y'.repeat(512 * 1024);
     const snapshot = { kind: 'transactional', from: 'sender@example.com', to: ['to@example.com'], cc: [], bcc: [], replyTo: [], subject: 'Largest', html, text, headers: [], attachments: [], region: REGION, tracking: false } as unknown as import('./src/db/sending.js').EmailSnapshot;
     const parts = [{ FileName: 'big.bin', ContentType: 'application/octet-stream', ContentDisposition: 'ATTACHMENT' as const, RawContent: file }, { FileName: 'logo.png', ContentType: 'image/png', ContentDisposition: 'INLINE' as const, ContentId: 'logo', RawContent: new Uint8Array([137, 80, 78, 71]) }];
@@ -19578,7 +19578,7 @@ describe('Private attachment assets and campaign revisions', () => {
     }
     // One isolate-wide budget: reservations start in arrival order, never together past the budget, a larger one runs
     // alone, and a reservation inside one never waits on its holder.
-    const { withMemory, memoryInUse } = await import('./src/isolate-memory.js'), MiB = 1024 * 1024, started: number[] = [];
+    const { withMemory, memoryInUse } = await import('./src/core/isolate-memory.js'), MiB = 1024 * 1024, started: number[] = [];
     let peak = 0, active = 0, alone = true;
     await Promise.all([40, 40, 10, 70].map((size, i) => withMemory(size * MiB, async () => {
       started.push(i); active++; peak = Math.max(peak, memoryInUse());
@@ -19898,7 +19898,7 @@ describe('Dashboard API capabilities', () => {
   test('block HTML: campaign and template validation bound parsing before changing drafts',async t=>{
     const key=await keyFixture(t,{permissions:['send']});
     const manager=await keyFixture(t,{permissions:['manage']});
-    const {validateBlockHtml,renderBlockHtml,renderBlockText,BlockContentError}=await import('./src/campaign-blocks.js');
+    const {validateBlockHtml,renderBlockHtml,renderBlockText,BlockContentError}=await import('./src/campaigns/blocks.js');
     const inputs=[
       '<div>'.repeat(40_000),
       '<p>'+'<code>'.repeat(3_000)+'text'+'</code>'.repeat(3_000)+'</p>',
@@ -20453,9 +20453,9 @@ describe('Dashboard API capabilities', () => {
   // handler to the fenced payload it would settle; the dedicated publication test below exercises real job settlement.
   async function publishDisplayFixture(runtime: import('./src/core/types.js').Runtime, wid: string) {
     const { sql } = await import('drizzle-orm');
-    const { DISPLAY_SCORE_JOB, displayScoreId } = await import('./src/sender-score.js');
-    const { senderDisplayScoreJob } = await import('./src/sender-display-score.js');
-    const { JobDeferred } = await import('./src/jobs.js');
+    const { DISPLAY_SCORE_JOB, displayScoreId } = await import('./src/standing/sender-score.js');
+    const { senderDisplayScoreJob } = await import('./src/standing/sender-display-score.js');
+    const { JobDeferred } = await import('./src/core/jobs.js');
     const id = displayScoreId(wid);
     await runtime.db.execute(sql`INSERT INTO jobs(id,workspace_id,type,payload) VALUES(
       ${id},${wid},${DISPLAY_SCORE_JOB},${JSON.stringify({version:1,run:unique('display-run')})}::jsonb) ON CONFLICT DO NOTHING`);
@@ -20563,7 +20563,7 @@ describe('Dashboard API capabilities', () => {
 
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = runtime.config.workspaceId;
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       // Keep this score history in one completed UTC hour. At midnight, seeding it in today's first hour would
       // enable the high-volume 10-second cache instead of the per-email invalidation exercised below.
       const insert = (count: number, options: { status?: string; outcomes?: number; error?: string | null; simulated?: boolean; campaign?: boolean; daysAgo?: number; to?: string } = {}) => db.query(
@@ -20629,7 +20629,7 @@ describe('Dashboard API capabilities', () => {
       const dashboard = await local('GET', '/v1/sender-score'), again = await local('GET', '/v1/sender-score');
       assert.deepEqual([dashboard.status, dashboard.headers.get('x-nightmail-sender-score-cache'), again.headers.get('x-nightmail-sender-score-cache')], [200, 'miss', 'hit']);
       // A change of standing inside the same minute shows at once (it used to be served from the cache for up to 60 s).
-      const { applyChange } = await import('./src/standing.js');
+      const { applyChange } = await import('./src/standing/engine.js');
       await runtime.db.transaction(tx => applyChange(tx, { workspaceId: wid, actor: { kind: 'operator', via: 'console' }, kind: 'operator', step: 'warn' }));
       const changed = await local('GET', '/v1/sender-score');
       assert.deepEqual([changed.headers.get('x-nightmail-sender-score-cache'), changed.body.standing.step], ['miss', 'warn']);
@@ -20663,7 +20663,7 @@ describe('Dashboard API capabilities', () => {
 
   test('sender standing: the card explains one complaint in 50,000 without a notice; two in 100 warn', async t => {
     await simulatedSesFixture(t, async ({ db, runtime, local, jobs }) => {
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       const wid = runtime.config.workspaceId;
       runtime.config.multiTenant = true;
       await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state) VALUES ($1,$1,'shared',$2,'ready')", [wid, REGION]);
@@ -20710,7 +20710,7 @@ describe('Dashboard API capabilities', () => {
 
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = runtime.config.workspaceId;
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       const insert = (count: number, options: { status?: string; outcomes?: number; campaign?: boolean } = {}) => db.query(
         `INSERT INTO sending_emails (id, workspace_id, region, actor_key_id, campaign_id, from_address, to_addresses, cc_addresses, bcc_addresses, subject, snapshot, simulated, status, provider_id, event_outcomes, created_at)
          SELECT $1 || n, $2, $3, 'fixture', $7, 'hello@score.example', '["recipient@example.com"]', '[]', '[]', 'List quality fixture', '{}', false, $4::text, CASE WHEN $4::text = 'suppressed' THEN NULL ELSE 'provider-' || $1 || n END, $5, least(now(), date_trunc('day', now(), 'UTC') + make_interval(secs => n))
@@ -20771,9 +20771,9 @@ describe('Dashboard API capabilities', () => {
   test('sender score: durable display publishes exact evidence without a request scan or standing write', async t => {
     await simulatedSesFixture(t,async ({runtime,db,request,local})=>{
       const wid=runtime.config.workspaceId;
-      const { DISPLAY_SCORE_JOB,displayScoreId,loadStanding,scoreView }=await import('./src/sender-score.js');
-      const { senderDisplayScoreJob,senderDisplayDiscoveryJob,ensureSenderDisplayDiscovery,DISPLAY_DISCOVERY_JOB }=await import('./src/sender-display-score.js');
-      const { processJobs }=await import('./src/jobs.js');
+      const { DISPLAY_SCORE_JOB,displayScoreId,loadStanding,scoreView }=await import('./src/standing/sender-score.js');
+      const { senderDisplayScoreJob,senderDisplayDiscoveryJob,ensureSenderDisplayDiscovery,DISPLAY_DISCOVERY_JOB }=await import('./src/standing/sender-display-score.js');
+      const { processJobs }=await import('./src/core/jobs.js');
       const id=displayScoreId(wid);
       // Keep general worker scheduling identical; exercise the real claim/deferral fence without picking another test's jobs.
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
@@ -20886,7 +20886,7 @@ describe('Dashboard API capabilities', () => {
       assert.notEqual(next.raw,published.raw);
       assert.equal((await db.query('SELECT FROM sender_standing WHERE workspace_id=$1',[wid])).rowCount,0);
       // Exercise the supported birth path, not a database trigger or a direct INSERT used as production behavior.
-      const {applyChange}=await import('./src/standing.js');
+      const {applyChange}=await import('./src/standing/engine.js');
       await runtime.db.transaction(tx=>applyChange(tx,{workspaceId:wid,actor:{kind:'system'},kind:'step',step:'ok'}));
       assert.ok((await read()).standing);
       assert.equal((await db.query('SELECT FROM jobs WHERE id=$1',[id])).rowCount,0);
@@ -20898,7 +20898,7 @@ describe('Dashboard API capabilities', () => {
 
   test('sender score: a new sender\'s first 500 recipients are its evaluation; after it a good sender grows from 1,000 an hour and sends past 10,000 a day, a bad one is capped, a queued burst does not raise a freeze, bouncing caps and recovery lifts it, and the pace bounds every minute', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       const wid = runtime.config.workspaceId, pool = '111122223333', domain = 'standing.example', from = `sender@${domain}`;
       Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state) VALUES ($1,$2,$3,'ready')`, [REGION, pool, `arn:aws:sns:${REGION}:${pool}:feedback`]);
@@ -20925,7 +20925,7 @@ describe('Dashboard API capabilities', () => {
       // It says when the first grade comes at the latest: an hour after the 500th was counted, plus a job run.
       assert.equal(Date.parse(view.gradedBy) - Date.parse(view.calibratedAt), 70 * 60_000);
       assert.match(error(await send(), 429, 'SEND_LIMIT_REACHED').message, /500 recipients per rolling 24 hours/);
-      // Account notices (src/account-notices.ts) queued for a workspace: a send refused during the evaluation queues none.
+      // Account notices (src/auth/notices.ts) queued for a workspace: a send refused during the evaluation queues none.
       const notices = async (workspace = wid) => (await db.query(`SELECT kind,data FROM account_notices WHERE workspace_id=$1 ORDER BY created_at,kind`, [workspace])).rows;
       assert.deepEqual(await notices(), []);
       // Their results land: graded on those 500 alone, and a good sender has no daily limit.
@@ -21061,7 +21061,7 @@ describe('Dashboard API capabilities', () => {
 
   test('sender score: the growth pace is for new senders only: an operator override or a clean track record SES accepted before the pace existed skips it, once and audited; later acceptances, seeds, one recipient or domain and bounces do not', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       const pool = '111122223333', base = runtime.config.workspaceId;
       Object.assign(runtime.config, { multiTenant: true });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state) VALUES ($1,$2,$3,'ready')`, [REGION, pool, `arn:aws:sns:${REGION}:${pool}:feedback`]);
@@ -21148,7 +21148,7 @@ describe('Dashboard API capabilities', () => {
 
   test('sender score: a new workspace\'s day one: 500 transactional recipients are admitted, and the 501st waits for the evaluation as the 101st did', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       const wid = runtime.config.workspaceId, pool = '111122223333', domain = 'launch.example', from = `signin@${domain}`;
       Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state) VALUES ($1,$2,$3,'ready')`, [REGION, pool, `arn:aws:sns:${REGION}:${pool}:feedback`]);
@@ -21175,7 +21175,7 @@ describe('Dashboard API capabilities', () => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request, run, jobs }) => {
       const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
       const { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
-      const { refreshStanding } = await import('./src/standing.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
       const wid = runtime.config.workspaceId, acct = '112223330041', domain = 'first-newsletter.invalid', from = `news@${domain}`;
       Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, `arn:aws:sns:${REGION}:${acct}:fixture`]);
@@ -21223,8 +21223,8 @@ describe('Dashboard API capabilities', () => {
 
   test('sender score: a workspace without a daily limit gets a frozen one on a pause, so a resume\'s 50% and a strike\'s half have a number', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { applyChange, refreshStanding } = await import('./src/standing.js');
-      const { pauseHostedByOperator, resumeHostedSending } = await import('./src/states.js');
+      const { applyChange, refreshStanding } = await import('./src/standing/engine.js');
+      const { pauseHostedByOperator, resumeHostedSending } = await import('./src/core/states.js');
       const wid = runtime.config.workspaceId, caps = runtime.config.hostedSendCaps;
       Object.assign(runtime.config, { multiTenant: true });
       await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state) VALUES ($1,$1,'shared',$2,'ready','ready')", [wid, REGION]);
@@ -21395,7 +21395,7 @@ describe('Dashboard API capabilities', () => {
       }
       for (const suffix of ['', '/detail', '/content', '/events']) error(await request('GET', `/v1/emails/${s1}${suffix}`, scoped.secret), 404, 'NOT_FOUND');
       // Delivery details of received mail: owner/admin sessions and manage API keys only, never MCP grants or agent tokens.
-      const { readsDelivery } = await import('./src/inbound-threads.js');
+      const { readsDelivery } = await import('./src/mailbox/inbound/threads.js');
       const admin = { keyId: 'k', workspaceId: wid, admin: true, mailboxIds: null, permissions: ['read' as const] };
       const as = (credential: 'dashboard' | 'apiKey' | 'mcp' | 'agentToken', role?: string) => readsDelivery({ workspaceId: wid, keyId: 'k', permissions: ['manage'], domains: [], credential, role }, admin);
       assert.deepEqual([as('dashboard', 'owner'), as('dashboard', 'member'), as('apiKey'), as('mcp', 'owner'), as('agentToken')], [true, false, true, false, false]);
@@ -21605,7 +21605,7 @@ describe('Dashboard API capabilities', () => {
       t.mock.restoreAll();
       for (const level of ['error', 'warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
       // Jobs: a refusal is retried with backoff (attempt charged); a real bug still fails the job.
-      const { processJobs } = await import('./src/jobs.js');
+      const { processJobs } = await import('./src/core/jobs.js');
       // processJobs claims the next due job of any workspace: under the full suite another test's committed job could be
       // claimed instead (CI flake: attempts 0). Shadow the queue in this rolled-back fixture, as the campaign.run tests do.
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
@@ -21731,7 +21731,7 @@ describe('Sealed Logs facets', () => {
     read: () => Promise<Reply>,
     whileParked?: () => Promise<unknown>,
   ) {
-    const { dueLogFacetSlots, foldLogFacetSlot } = await import('./src/log-facet-fold.js');
+    const { dueLogFacetSlots, foldLogFacetSlot } = await import('./src/logs/fold.js');
     const base = runtime.db, retry = stage('before');
     runtime.db = stageDatabase(base, [retry], true);
     const response = read();
@@ -21761,7 +21761,7 @@ describe('Sealed Logs facets', () => {
       await seedSent(db, wid, earlierMinute(from, 1), 'marketing', 'accepted');
       Object.assign(runtime.config, { multiTenant: true, allowedSubjects: [], staffGoogleDomains: [] });
 
-      const { enrollLogFacet, foldLogFacetSlot, readTicketCut } = await import('./src/log-facet-fold.js');
+      const { enrollLogFacet, foldLogFacetSlot, readTicketCut } = await import('./src/logs/fold.js');
       const ticket = await enrollLogFacet(runtime, wid, from, REGION, '24h');
       await foldLogFacetSlot(runtime, ticket.slot);
       const cut = await readTicketCut(runtime.db, ticket);
@@ -21812,7 +21812,7 @@ describe('Sealed Logs facets', () => {
 
   test('last Logs facets are read-only snapshots scoped by range and region, not live or anchored counts', { timeout: 15_000 }, async t => {
     await facetFixture(t, async ({ runtime, db, local, request, jobs }) => {
-      const { enrollLogFacet, foldLogFacetSlot } = await import('./src/log-facet-fold.js');
+      const { enrollLogFacet, foldLogFacetSlot } = await import('./src/logs/fold.js');
       const wid = runtime.config.workspaceId, recent = floorMinute(), boundary = rollingFrom(new Date().toISOString(), 1);
       const from = earlierMinute(boundary, -10);
       await db.query("SET LOCAL TIME ZONE 'America/New_York'");
@@ -21908,7 +21908,7 @@ describe('Sealed Logs facets', () => {
 
   test('sealed Logs tickets coalesce before seal and later demands cannot use the earlier publication', { timeout: 10_000 }, async t => {
     await facetFixture(t, async ({ runtime, db }) => {
-      const { enroll24hPoll, enrollLogFacet, foldLogFacetSlot, dueLogFacetSlots, readTicketCut } = await import('./src/log-facet-fold.js');
+      const { enroll24hPoll, enrollLogFacet, foldLogFacetSlot, dueLogFacetSlots, readTicketCut } = await import('./src/logs/fold.js');
       const wid = runtime.config.workspaceId, from = floorMinute();
       const first = await enrollLogFacet(runtime, wid, from, null, '24h'), alongside = await enrollLogFacet(runtime, wid, from, null, '24h');
       assert.deepEqual([alongside.slot, alongside.run, alongside.generation], [first.slot, first.run, first.generation]);
@@ -21951,7 +21951,7 @@ describe('Sealed Logs facets', () => {
 
   test('Health counts work on a parked Logs refresh but not the wait before a disconnect', async t => {
     await facetFixture(t, async ({ runtime, db, fetch }) => {
-      const counters = await import('./src/health-counters.js');
+      const counters = await import('./src/operator/health/counters.js');
       await db.query('CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP');
       counters.resetCounters(); t.after(counters.resetCounters);
       let now = Date.now();
@@ -21973,7 +21973,7 @@ describe('Sealed Logs facets', () => {
 
   test('sealed Logs rejects stale lease publication and tickets for replaced slots', { timeout: 10_000 }, async t => {
     await facetFixture(t, async ({ runtime, db, local }) => {
-      const { enrollLogFacet, foldLogFacetSlot, dueLogFacetSlots, readTicketCut, releaseLogFacetTicket } = await import('./src/log-facet-fold.js');
+      const { enrollLogFacet, foldLogFacetSlot, dueLogFacetSlots, readTicketCut, releaseLogFacetTicket } = await import('./src/logs/fold.js');
       const wid = runtime.config.workspaceId, from = floorMinute();
       const last = (region?: string) => local('GET', facetPath({ mode: 'last', range: '24h', ...(region ? { region } : {}) }));
       const missing = { counts: null, asOf: null, from: null, visibility: 'admin' };
@@ -22046,7 +22046,7 @@ describe('Sealed Logs facets', () => {
   test('aggregate Logs tickets publish scoped exact rows and reauthorize the viewer before returning a stamped result', {timeout:25_000}, async t=>{
     if(!fixtureWorker||!FIXTURE_DATABASE_URL)return t.skip('requires isolated loopback database and simulated installation');
     const [{drizzle},{createApp},{runFacetAggregateTurn},{ensureRegionSettings}]=await Promise.all([
-      import('drizzle-orm/node-postgres'),import('./src/app.js'),import('./src/log-facet-aggregate-worker.js'),import('./src/ses-region-state.js'),
+      import('drizzle-orm/node-postgres'),import('./src/app.js'),import('./src/logs/worker.js'),import('./src/ses/region-state.js'),
     ]);
     const db=await fixtureDatabase(t),person=await sessionFixture(t),wid=unique('logs-aggregate');
     const hp=new pg.Pool({connectionString:FIXTURE_DATABASE_URL,max:1}),worker=await fixtureDatabase(t),workerDb=drizzle(worker);
@@ -22113,7 +22113,7 @@ describe('Sealed Logs facets', () => {
 
   test('busy dashboard Logs responds pending, with only a freshly authorized historical cut for the same view', {timeout:15_000}, async t=>{
     await facetFixture(t,async({runtime,db,local,jobs})=>{
-      const {enrollLogFacet,foldLogFacetSlot,releaseLogFacetTicket}=await import('./src/log-facet-fold.js');
+      const {enrollLogFacet,foldLogFacetSlot,releaseLogFacetTicket}=await import('./src/logs/fold.js');
       const {decodeLogFacets,facetPollMs,logFacetAccessLost}=await import('../app/src/data/log-facets.js');
       const wid=runtime.config.workspaceId,from=floorMinute(),other=unique('logs-busy'),scope={range:'30d',region:REGION},path=facetPath({mode:'refresh',from,...scope});
       await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)',[other]);
@@ -22160,7 +22160,7 @@ describe('Sealed Logs facets', () => {
 
   test('failed Logs catch-up reauthorizes the historical fallback after demotion or removal', { timeout: 10_000 }, async t => {
     await facetFixture(t, async ({ runtime, db, local }) => {
-      const { enrollLogFacet, foldLogFacetSlot } = await import('./src/log-facet-fold.js');
+      const { enrollLogFacet, foldLogFacetSlot } = await import('./src/logs/fold.js');
       const wid = runtime.config.workspaceId, from = floorMinute(), base = runtime.db;
       Object.assign(runtime.config, { multiTenant: true, allowedSubjects: [], staffGoogleDomains: [] });
       await seedInbound(db, wid, from);
@@ -22196,7 +22196,7 @@ describe('Sealed Logs facets', () => {
 
   test('a saturated workspace or server read pool yields count-free pending Logs without relaxing public reads', {timeout:10_000}, async t=>{
     await facetFixture(t,async({runtime,local})=>{
-      const {readPool,READ_MAX_ACTIVE,READ_MAX_WAITERS,READ_MAX_ACTIVE_PER_WORKSPACE,READ_MAX_WAITING_PER_WORKSPACE}=await import('./src/read-bounds.js');
+      const {readPool,READ_MAX_ACTIVE,READ_MAX_WAITERS,READ_MAX_ACTIVE_PER_WORKSPACE,READ_MAX_WAITING_PER_WORKSPACE}=await import('./src/core/read-bounds.js');
       const wid=runtime.config.workspaceId,from=floorMinute(),options={busyCode:'TEST_BUSY',busyMessage:'test',wsBusyCode:'TEST_BUSY',wsBusyMessage:'test'};
       for(const global of [false,true]){
         const active:Awaited<ReturnType<typeof readPool.acquire>>[]=[],stop=new AbortController(),waiting:Promise<unknown>[]=[];
@@ -22233,7 +22233,7 @@ describe('Sealed Logs facets', () => {
       await db.query("INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), manager!.userId, alternate]);
       await db.query(`INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions)
         SELECT $1,$1,default_region,enabled_regions FROM ses_installation_settings WHERE workspace_id=$2`, [foreign, wid]);
-      const { enrollLogFacet, foldLogFacetSlot, dueLogFacetSlots } = await import('./src/log-facet-fold.js');
+      const { enrollLogFacet, foldLogFacetSlot, dueLogFacetSlots } = await import('./src/logs/fold.js');
       await seedSent(db, foreign, from, 'marketing', 'bounced');
       const foreignTicket = await enrollLogFacet(runtime, foreign, from, REGION, '24h');
       await foldLogFacetSlot(runtime, foreignTicket.slot);
@@ -22783,7 +22783,7 @@ async function signedStripeEvent(type: string, object: Json, options: { t?: numb
 async function stripeFixture(t: TestContext) {
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(FIXTURE_DATABASE_URL!).hostname), 'Billing fixtures require an isolated local database.');
   const [{ createApp }, { nodeRuntime }, { AsyncLocalStorage }, stripe, jobs] = await Promise.all([
-    import('./src/app.js'), import('./src/adapters/node.js'), import('node:async_hooks'), import('./src/billing/stripe.js'), import('./src/billing/stripe-jobs.js'),
+    import('./src/app.js'), import('./src/adapters/node.js'), import('node:async_hooks'), import('./src/billing/stripe/client.js'), import('./src/billing/stripe/jobs.js'),
   ]);
   const db = await fixtureDatabase(t);
   const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, MULTI_TENANT: 'true', ENABLE_LIVE_SES: 'false',
@@ -22996,7 +22996,7 @@ describe('Billing: Stripe', () => {
       assert.equal((await db.query('SELECT count(*)::int AS n FROM billing_gateway_events WHERE stripe_event_id = $1', [reply.id])).rows[0].n, 0, 'A refused delivery records nothing.');
     }
     // The rule: a timestamp more than 300 s from the server clock, either way, is refused; the clock isn't rounded.
-    const { verifyStripeSignature } = await import('./src/billing/stripe-webhook.js');
+    const { verifyStripeSignature } = await import('./src/billing/stripe/webhook.js');
     const clock = 1_800_000_000;
     for (const [offset, at, accepted] of [[-301, clock, false], [-300, clock, true], [-300, clock + 0.001, false], [0, clock, true],
       [300, clock, true], [300, clock - 0.001, false], [301, clock, false]] as const) {
@@ -24219,7 +24219,7 @@ describe('Billing: API, MCP and notices', () => {
   });
 
   test('OpenAPI and MCP: billing reads and a top-up link are tools; nothing that charges a card is, and the webhook and operator routes are hidden', async () => {
-    const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog, DASHBOARD_MONEY } = await import('./src/mcp-catalog.js'), { resourceActions } = await import('./src/mcp-resources.js');
+    const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog, DASHBOARD_MONEY } = await import('./src/mcp/catalog.js'), { resourceActions } = await import('./src/mcp/resources.js');
     const app = await createOpenApiApp(), spec = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: 'Nightmail API', version: '0.1.0' } }) as Json;
     const ids = (path: string) => Object.values(spec.paths[path] ?? {}).map(o => (o as Json).operationId);
     assert.deepEqual([ids('/v1/billing'), ids('/v1/billing/usage'), ids('/v1/billing/ledger'), ids('/v1/billing/payments'), ids('/v1/billing/payments/{id}'), ids('/v1/billing/top-ups'), ids('/v1/billing/top-up-links'), ids('/v1/billing/auto-recharge'), ids('/v1/billing/payment-method').sort()],
@@ -24273,7 +24273,7 @@ describe('Billing: API, MCP and notices', () => {
       // A send that crashed mid-lease is retried once the lease runs out, under the same idempotency key.
       const failed = await notice('recharge_failed', 'recharge_failed:bpa_fixture_declined', { code: 'insufficient_funds', last4: '4242' });
       await db.query(`UPDATE billing_notices SET status='sending',lease_until=now()+interval '5 minutes' WHERE id=$1`, [failed]);
-      const { JobDeferred } = await import('./src/jobs.js');
+      const { JobDeferred } = await import('./src/core/jobs.js');
       await assert.rejects(run(failed!), JobDeferred, 'A live lease belongs to another run: this one comes back when it ends.');
       assert.equal((await sent()).length, 1);
       await db.query(`UPDATE billing_notices SET lease_until=now()-interval '1 second' WHERE id=$1`, [failed]);
@@ -25117,7 +25117,7 @@ describe('List hygiene', () => {
 
       // The hourly pass: a contact from before list hygiene is flagged, a stale risk cleared with its allowance, an address
       // bounced elsewhere since becomes dead. A finished pass waits a day, unless the list or the rules change.
-      const { classifyContacts } = await import('./src/list-hygiene.js');
+      const { classifyContacts } = await import('./src/audience/hygiene/lists.js');
       const legacy = unique('con'), legacyDead = unique('con');
       await db.query('INSERT INTO audience_contacts(id,workspace_id,email) VALUES ($1,$3,$4), ($2,$3,$5)', [legacy, legacyDead, wid, `legacy-${tag}@yopmail.com`, gone3]);
       await db.query("UPDATE audience_contacts SET risk = 'role', risk_allowed = true WHERE id = $1", [fine.id]);
@@ -25140,7 +25140,7 @@ describe('List hygiene', () => {
   // The nightly sync of the open lists and the domain checks, with every source and the DNS resolver mocked.
   test('synced lists and domain checks: keep the last copy when a source lists a known provider, fails or shrinks; NXDOMAIN, null MX, no MX and listed disposable domains flag contacts at create, import and in the hourly pass', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
-      const [{ SOURCES }, hygiene] = await Promise.all([import('./src/hygiene-sources.js'), import('./src/list-hygiene.js')]);
+      const [{ SOURCES }, hygiene] = await Promise.all([import('./src/audience/hygiene/sources.js'), import('./src/audience/hygiene/lists.js')]);
       const wid = runtime.config.workspaceId, before = { lists: runtime.config.hygieneLists, dns: runtime.config.hygieneDnsUrl };
       runtime.config.hygieneLists = true; runtime.config.hygieneDnsUrl = 'https://dns.test/dns-query';
       await db.query("DELETE FROM hygiene_lists; DELETE FROM hygiene_mail_domains; DELETE FROM job_schedule WHERE workspace_id LIKE 'maintenance:hygiene-%'");
@@ -25265,7 +25265,7 @@ describe('List hygiene', () => {
   });
   test('delivery history: finished mail is folded once into per-domain counts by outcome and failure class, the mail history of the contacts campaigns and marketing went to, and blocklist rejections by From domain and link host; recent, simulated, multi-recipient and transactional-to-contact mail are left as the design says; one leased writer', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { deliveryHistoryHourly, bounceClass, blocklistNamed } = await import('./src/delivery-history.js');
+      const { deliveryHistoryHourly, bounceClass, blocklistNamed } = await import('./src/standing/delivery-history.js');
       // The classes, from replies mail servers write.
       const cls = (diagnostic: string, type = 'bounce', subType = 'General') => bounceClass({ type, subType, diagnostic });
       assert.deepEqual([cls('550 5.1.1 <x@example.com>: Recipient address rejected: User unknown'), cls('550 5.1.2 Host or domain name not found'),
@@ -25361,7 +25361,7 @@ describe('List hygiene', () => {
   });
   test('list risk: a marketing campaign\'s launch records the measure of its list on its review (flagged contacts, contacts at domains this workspace\'s mail failed at, never mailed) and what the review said, banded only with the private lines, and the send review\'s verdict is unchanged; staff operators read it in Operator → Lists', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, jobs }) => {
-      const { bandListRisk, bandListRiskBefore, listRiskJob } = await import('./src/list-risk.js');
+      const { bandListRisk, bandListRiskBefore, listRiskJob } = await import('./src/audience/hygiene/risk.js');
       // The job the launch queued (the dispatcher's map names it: scripts/check-premerge.ts checks that).
       const runListRisk = async () => { for (const job of (await jobs('audience.listRisk')).filter(j => j.status === 'pending')) { await listRiskJob(runtime, job.payload, { id: job.id, attempts: 1, workspaceId: job.workspace_id } as never); await db.query("UPDATE jobs SET status = 'done' WHERE id = $1", [job.id]); } };
       const wid = runtime.config.workspaceId, tag = unique('lr').toLowerCase().replace(/[^a-z0-9]/g, ''), dead = tag + '-dead.example';
@@ -25369,7 +25369,7 @@ describe('List hygiene', () => {
       const emails = [...[1, 2, 3].map(i => 'temp' + i + '-' + tag + '@fexpost.com'), ...[1, 2, 3, 4, 5].map(i => 'p' + i + '@' + dead), ...Array.from({ length: 12 }, (_, i) => 'fine' + i + '-' + tag + '@example.net')];
       const imported = ok(await local('POST', '/v1/contact-imports', { csv: ['Email', ...emails].join('\n'), listId: list.id, mapping: { email: 'Email' } }), 201);
       ok(await local('POST', '/v1/contact-imports/' + imported.id + '/commit', { consent: { status: 'subscribed', evidence: 'Synthetic opt-in.' } }));
-      // This workspace's mail to the dead domain mostly failed for good (src/delivery-history.ts writes this row).
+      // This workspace's mail to the dead domain mostly failed for good (src/standing/delivery-history.ts writes this row).
       await db.query('INSERT INTO delivery_domain_stats (workspace_id, domain, sent, hard_bounced, user_unknown, first_seen, last_seen) VALUES ($1, $2, 20, 15, 15, now(), now())', [wid, dead]);
       const before = runtime.config.listRisk;
       runtime.config.listRisk = { FLAGGED_SOURCE: { elevated: 0.05, high: 0.12 }, DEAD_DOMAINS: { elevated: 0.2, high: 0.4 }, NEVER_MAILED: { elevated: 0.7, high: 0.9 } };
@@ -25838,7 +25838,7 @@ describe('Operational configuration and public event boundaries', () => {
   test('MOCK REDIRECT TRANSPORT: SNS certificates and webhook delivery refuse redirects and retain retryable failures', async t => {
     const [{ createServer }, { once }, { createApp }, { nodeRuntime }, { drizzle }, { drainJobs }, regional, { setupResources }, { sesRegions }] = await Promise.all([
       import('node:http'), import('node:events'), import('./src/app.js'), import('./src/adapters/node.js'), import('drizzle-orm/node-postgres'),
-      import('./src/dispatch.js'), import('./src/ses-region-state.js'), import('./src/ses-setup.js'), import('./src/db/ses-regions.js'),
+      import('./src/dispatch.js'), import('./src/ses/region-state.js'), import('./src/ses/setup.js'), import('./src/db/ses-regions.js'),
     ]);
     const requests: Array<{ path: string; method: string }> = [];
     const callbacks: Array<{ headers: import('node:http').IncomingHttpHeaders; body: string }> = [];
@@ -25967,7 +25967,7 @@ describe('Operational configuration and public event boundaries', () => {
         // redeliveries; a refused charge leaves no delivery or job behind.
         const budget = await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId]);
         assert.equal(budget.rows[0].used, 2, 'One endpoint test and one manual retry were charged.');
-        await db.query('UPDATE mailbox_manual_delivery_budget SET used=$2 WHERE workspace_id=$1', [runtime.config.workspaceId, (await import('./src/jobs.js')).MANUAL_DELIVERY_BUDGET]);
+        await db.query('UPDATE mailbox_manual_delivery_budget SET used=$2 WHERE workspace_id=$1', [runtime.config.workspaceId, (await import('./src/core/jobs.js')).MANUAL_DELIVERY_BUDGET]);
         error(await local('POST', `${path}/test`), 429, 'WEBHOOK_REDELIVERY_LIMIT');
         error(await local('POST', `${path}/deliveries/${queued.id}/retry`), 429, 'WEBHOOK_REDELIVERY_LIMIT');
         assert.equal((await db.query("SELECT count(*)::int AS n FROM operation_deliveries WHERE workspace_id=$1", [runtime.config.workspaceId])).rows[0].n, 1);
@@ -25983,7 +25983,7 @@ describe('Operational configuration and public event boundaries', () => {
         assert.deepEqual((await db.query('SELECT status, last_error, generation FROM operation_deliveries WHERE id=$1', [parked[0]])).rows, [{ status: 'failed', last_error: 'WEBHOOK_RETRIES_EXHAUSTED', generation: 2 }]);
         assert.deepEqual((await db.query('SELECT status, generation FROM operation_deliveries WHERE id=$1', [parked[1]])).rows, [{ status: 'pending', generation: 3 }]);
         assert.deepEqual((await db.query("SELECT attempts, payload->>'generation' AS generation FROM jobs WHERE workspace_id=$1 AND type='operation.webhook' AND status='pending' AND payload->>'deliveryId' = ANY($2)", [runtime.config.workspaceId, parked])).rows, [{ attempts: 4, generation: '3' }]);
-        assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0].used, (await import('./src/jobs.js')).MANUAL_DELIVERY_BUDGET);
+        assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0].used, (await import('./src/core/jobs.js')).MANUAL_DELIVERY_BUDGET);
         throw rollback;
       });
     } catch (cause) { if (cause !== rollback) throw cause; }
@@ -26049,7 +26049,7 @@ async function simulatedSesFixture(t: TestContext, scenario: (fixture: {
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(FIXTURE_DATABASE_URL!).hostname), 'Simulated SES fixtures require an isolated local database.');
   const [{ createApp }, { nodeRuntime }, { drizzle }, { jobHandlers }, { operationJobs }, { ensureRegionSettings }, { dispatchDue }, { JobDeferred }, { newsletterJobs }] = await Promise.all([
     import('./src/app.js'), import('./src/adapters/node.js'), import('drizzle-orm/node-postgres'), import('./src/sending/jobs.js'),
-    import('./src/webhooks/operations.js'), import('./src/ses-region-state.js'), import('./src/sending/dispatcher.js'), import('./src/jobs.js'), import('./src/newsletters.js'),
+    import('./src/webhooks/operations.js'), import('./src/ses/region-state.js'), import('./src/sending/dispatcher.js'), import('./src/core/jobs.js'), import('./src/campaigns/newsletters.js'),
   ]);
   const db = await fixtureDatabase(t);
   const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET,
@@ -26202,7 +26202,7 @@ test('MX deployment variables remain fallbacks and BANE variables take precedenc
 });
 
 test('cached dashboard responses accept the old expiry header and write only the new one',async()=>{
-  const {cachedDashboardRead}=await import('./src/dashboard-cache.js');
+  const {cachedDashboardRead}=await import('./src/auth/dashboard-cache.js');
   let hit:Response|undefined=Response.json(1,{headers:{'x-opensend-expires':String(Date.now()+60_000)}}),written:Response|undefined;
   const previous=Object.getOwnPropertyDescriptor(globalThis,'caches');
   Object.defineProperty(globalThis,'caches',{configurable:true,value:{default:{match:async()=>hit,put:async(_:Request,r:Response)=>{written=r;}}}});
@@ -26214,7 +26214,7 @@ test('cached dashboard responses accept the old expiry header and write only the
 });
 
 test('reply quotes rebuild received HTML from an allow-list',async()=>{
-  const {safeForwardHtml}=await import('./src/mailbox-send.js');
+  const {safeForwardHtml}=await import('./src/mailbox/send.js');
   const quoted=safeForwardHtml('<html><head><style>p{}</style></head><body><p onclick="x()" style="color:red;background:url(https://t.example/a);position:fixed">Hi <b>there</b></p><script>alert(1)<img src=x onerror=alert(1)><a href="javascript:alert(1)">j</a><a href=" https://ok.example/">ok</a><!--[if mso]><a href="https://hidden.example">o</a><![endif]--><form action="https://f.example"><input value=1>text</form><svg><script>1</script></svg><img src="cid:logo"><img src="data:image/png;base64,AA"></body></html>');
   // The unclosed <script> runs to the next </script> (inside the svg); everything up to it is dropped.
   assert.equal(quoted,'<p style="color:red">Hi <b>there</b></p><img src="cid:logo"><img>');
@@ -26223,7 +26223,7 @@ test('reply quotes rebuild received HTML from an allow-list',async()=>{
 });
 
 test('reply quotes of crafted received HTML stay within time and memory bounds and fall back to text (N6)',async t=>{
-  const {safeForwardHtml}=await import('./src/mailbox-send.js');
+  const {safeForwardHtml}=await import('./src/mailbox/send.js');
   const reopen=(open:number,blocks:number)=>'<p>'+Array.from({length:open},(_,i)=>`<b a${i}>`).join('')+'<p>x'.repeat(blocks);
   const cases:[string,string,boolean][]=[
     ['500 re-opened formatting elements x 5,000 blocks (24 KB, was +1.3 GiB)',reopen(500,5000),false],
@@ -26298,7 +26298,7 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.equal(loadConfig({...base,NIGHTMAIL_ROOT_SECRET:'n'.repeat(40)}).authSecret,'n'.repeat(40),'NIGHTMAIL_<x> wins over BANE_<x>.');
   assert.equal(loadConfig({PUBLIC_URL:'https://example.org',NIGHTMAIL_ROOT_SECRET:'n'.repeat(40)}).authSecret,'n'.repeat(40));
   assert.equal(loadConfig(base).authSecret,'r'.repeat(40));
-  const {hasTags,ownerTag,tagKey}=await import('./src/resource-tags.js'),want=[ownerTag,{Key:tagKey('domain-claim'),Value:'token'}];
+  const {hasTags,ownerTag,tagKey}=await import('./src/core/resource-tags.js'),want=[ownerTag,{Key:tagKey('domain-claim'),Value:'token'}];
   assert.deepEqual([ownerTag,tagKey('purpose')],[{Key:'bane:owner',Value:'bane'},'bane:purpose'],'Writes stay bane:* until the IAM policies allow nightmail:*.');
   assert.ok(hasTags([{Key:'bane:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
   assert.ok(hasTags([{Key:'nightmail:owner',Value:'nightmail'},{Key:'nightmail:domain-claim',Value:'token'}],want));
@@ -26316,7 +26316,7 @@ test('Brand: the hosted support hosts and docs examples come from src/brand.ts',
 
 // PR #55 recheck P2: the overview's recovery path (listInboundWebhooks, paged) must exist wherever the overview does.
 test('inbound webhooks over MCP: the catalog pages by cursor and filters by address', async () => {
-  const [{ createOpenApiApp }, { buildMcpCatalog }] = await Promise.all([import('./src/app.js'), import('./src/mcp-catalog.js')]);
+  const [{ createOpenApiApp }, { buildMcpCatalog }] = await Promise.all([import('./src/app.js'), import('./src/mcp/catalog.js')]);
   const fields = (schema: unknown): string[] => !schema || typeof schema !== 'object' ? [] : Object.entries(schema as Json).flatMap(([k, v]) => k === 'properties' ? [...Object.keys(v as Json), ...Object.values(v as Json).flatMap(fields)] : fields(v));
   const hosted = buildMcpCatalog(await createOpenApiApp()).get('listInboundWebhooks')!;
   for (const name of ['cursor', 'limit', 'addressId', 'eventType']) assert.ok(fields(hosted.tool.inputSchema).includes(name), `hosted input ${name}`);
@@ -26447,7 +26447,7 @@ test('Hosted account re-home: drained legacy Ohio installation',async t=>{
   const retired='retired.example',retiredToken=randomUUID(),retiredHost='reply.'+retired;
   await db.query(`INSERT INTO domain_claims(workspace_id,name,token,connection_id) VALUES($1,$2,$3,'conn_'||$1)`,[w[0],retired,retiredToken]);
   await db.query(`INSERT INTO operation_domains(id,workspace_id,name,region) VALUES('released',$1,$2,$3)`,[w[0],retired,r]);
-  const {applyClaim}=await import('./src/states.js'),{releasedClaimCleanup}=await import('./src/domain-claims.js');
+  const {applyClaim}=await import('./src/core/states.js'),{releasedClaimCleanup}=await import('./src/domains/claims.js');
   await applyClaim(drizzle(db),{workspaceId:w[0]!,name:retired,token:retiredToken,connectionId:'conn_'+w[0],domainId:'released',region:r},
     {sending_state:'verified',receiving_state:'active',receiving_host:retiredHost,lost_since:null,receiving_lost_since:null},{ses:{VerificationStatus:'SUCCESS'},proven:true,mx:null,note:null},[{id:null,host:retiredHost,status:'active',lost_since:null}]);
   await drizzle(db).execute(sql`WITH released AS (DELETE FROM domain_claims WHERE token=${retiredToken} RETURNING name,token), ${releasedClaimCleanup(w[0]!)} DELETE FROM operation_domains WHERE id='released'`);
@@ -26593,7 +26593,7 @@ test('Hosted account re-home: drained legacy Ohio installation',async t=>{
   runId+='-reconcile';await apply((await command()).planSha256);
   await t.test('flags-on reconciliation, fresh claim-tagged identities, receiving and signed historical feedback',async integration=>{
     const [{operationJobs},{reconcileSharedConnections},{JobDeferred},{SESv2Client},{SNSClient},{SESClient},{S3Client},{STSClient}]=await Promise.all([
-      import('./src/webhooks/operations.js'),import('./src/provider-connections.js'),import('./src/jobs.js'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-sns'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-s3'),import('@aws-sdk/client-sts')]);
+      import('./src/webhooks/operations.js'),import('./src/ses/byo/connections.js'),import('./src/core/jobs.js'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-sns'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-s3'),import('@aws-sdk/client-sts')]);
     const apiKey='os_'+'1'.repeat(64),app=createApp();await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES('key',$1,'fixture',$2,'os_fixture','["manage","read","send"]','[]')`,[w[0],createHash('sha256').update(apiKey).digest('hex')]);
     const api=async(method:string,path:string,body?:Json)=>{const res=await app.fetch(new Request(origin+path,{method,headers:{authorization:'Bearer '+apiKey,'content-type':'application/json'},body:body?JSON.stringify(body):undefined}),runtime);return {status:res.status,headers:res.headers,body:await res.json()};};
     const sets=new Map<string,Json>(),topics=new Map<string,Json>(),setup=setupStore(sets,topics,dest),identities=new Map<string,Json>(),tenants=new Set<string>(),associations=new Set<string>();
@@ -26648,10 +26648,10 @@ test('Hosted account re-home: drained legacy Ohio installation',async t=>{
     const dashboard=await seedSession(db);await db.query(`INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES('owner',$1,$2,'owner')`,[w[0],dashboard.userId]);
     const detail=await app.fetch(new Request(origin+`/v1/domains/${dom[0]}`,{headers:{cookie:dashboard.cookie.replace(/^(?:__Host-)?nightmail/,'__Host-nightmail'),'x-bane-workspace':w[0]!}}),runtime);
     assert.equal(detail.status,200);assert.equal((await detail.json() as Json).id,dom[0]);assert.deepEqual((await tracked()).rows,before);
-    const {workspaceCredentials}=await import('./src/provider-credentials.js');await assert.rejects(workspaceCredentials(runtime,r,{kind:'shared',id:'fixture',aws_account_id:dest,role_arn:'',external_id:''}),mismatch);
-    const {tenantJob}=await import('./src/provider-connections.js'),{MAX_ATTEMPTS}=await import('./src/jobs.js'),cid='conn_'+w[0];
+    const {workspaceCredentials}=await import('./src/ses/byo/credentials.js');await assert.rejects(workspaceCredentials(runtime,r,{kind:'shared',id:'fixture',aws_account_id:dest,role_arn:'',external_id:''}),mismatch);
+    const {tenantJob}=await import('./src/ses/byo/connections.js'),{MAX_ATTEMPTS}=await import('./src/core/jobs.js'),cid='conn_'+w[0];
     await assert.rejects(tenantJob(runtime,{connectionId:cid},{id:'stale',workspaceId:w[0]!,attempts:MAX_ATTEMPTS}));
-    const {setTenantState}=await import('./src/states.js');assert.equal((await runtime.db.execute(setTenantState(cid,'ready',old))).rowCount,0,'An old successful AWS response cannot change the binding back.');
+    const {setTenantState}=await import('./src/core/states.js');assert.equal((await runtime.db.execute(setTenantState(cid,'ready',old))).rowCount,0,'An old successful AWS response cannot change the binding back.');
     assert.equal((await db.query('SELECT tenant_state FROM provider_connections WHERE id=$1',[cid])).rows[0].tenant_state,'pending');
     await reconcileSharedConnections(runtime);assert.equal(awsCalls,0);assert.equal((await db.query('SELECT FROM domain_claims WHERE identity IS NOT NULL UNION ALL SELECT FROM job_schedule')).rowCount,0);
     runtime.config.platformAccount=dest;runtime.config.aws=newKey;
@@ -26690,7 +26690,7 @@ test('Hosted account re-home: drained legacy Ohio installation',async t=>{
     assert.equal((await envelope({Message:'fixture',MessageId:randomUUID(),SubscribeURL:`https://sns.${r}.amazonaws.com/?Action=ConfirmSubscription&TopicArn=${encodeURIComponent(topic(old))}&Token=fixture`,Timestamp:new Date().toISOString(),Token:'fixture',TopicArn:topic(old),Type:'SubscriptionConfirmation'})).status,403);
     const recv='rehome-incoming',staging='staging/'+recv,incoming=(acct:string)=>({notificationType:'Received',mail:{messageId:recv,source:'sender@example.org',destination:[mailboxAddress]},receipt:{...cleanScans,timestamp:new Date().toISOString(),recipients:[mailboxAddress],action:{type:'S3',bucketName:bucket(acct),topicArn:topic(acct,'inbound'),objectKey:staging}}});
     assert.equal((await notify(topic(old,'inbound'),incoming(old))).status,403);assert.equal((await notify(topic(dest,'inbound'),incoming(dest))).status,202);
-    objects.set(staging,Buffer.from(`From: sender@example.org\r\nTo: ${mailboxAddress}\r\nSubject: fixture\r\n\r\nnew mail`));const {mailboxIngestJobs}=await import('./src/mailbox-ingest.js');
+    objects.set(staging,Buffer.from(`From: sender@example.org\r\nTo: ${mailboxAddress}\r\nSubject: fixture\r\n\r\nnew mail`));const {mailboxIngestJobs}=await import('./src/mailbox/ingest/pipeline.js');
     const receiptJob=(await db.query(`SELECT * FROM jobs WHERE type='mailbox.ingest' AND payload->>'sesMessageId'=$1`,[recv])).rows[0];assert.ok(receiptJob);
     await mailboxIngestJobs['mailbox.ingest']!(runtime,receiptJob.payload,{id:receiptJob.id,workspaceId:receiptJob.workspace_id,attempts:1});assert.equal((await db.query(`SELECT FROM mail_receipts WHERE ses_message_id=$1 AND status='processed' AND bucket=$2`,[recv,bucket(dest)])).rowCount,1);
     const download=ok(await api('GET','/v1/inbound/messages/mail/attachments/attachment'));assert.equal(await (await fetch(download.url)).text(),'old bytes');
@@ -26702,7 +26702,7 @@ test('Hosted account re-home: drained legacy Ohio installation',async t=>{
     await db.query(`UPDATE provider_pool_regions SET sending_state='pending'`);
     const owner=await seedSession(db),host='cold-rehome.example.org';await db.query(`INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES('personal-owner',$1,$2,'owner')`,[personal,owner.userId]);
     const app=createApp(),api=async(method:string,path:string,body?:Json)=>{const res=await app.fetch(new Request(origin+path,{method,headers:{cookie:owner.cookie.replace(/^(?:__Host-)?nightmail/,'__Host-nightmail'),origin,'x-bane-workspace':personal,'content-type':'application/json'},body:body?JSON.stringify(body):undefined}),runtime);return {status:res.status,headers:res.headers,body:await res.json()};};
-    const {SESv2Client}=await import('@aws-sdk/client-sesv2'),{operationJobs}=await import('./src/webhooks/operations.js'),{JobDeferred}=await import('./src/jobs.js');
+    const {SESv2Client}=await import('@aws-sdk/client-sesv2'),{operationJobs}=await import('./src/webhooks/operations.js'),{JobDeferred}=await import('./src/core/jobs.js');
     let tags:Json[]=[];const dkim={Status:'SUCCESS',SigningEnabled:true,SigningHostedZone:'dkim.amazonses.com',Tokens:['cold-a','cold-b','cold-c']};
     cold.mock.method(SESv2Client.prototype,'send',async function(this:InstanceType<typeof SESv2Client>,cmd:any){assert.equal(cmd.input.EmailIdentity,host);assert.equal((await this.config.credentials()).accessKeyId,'fixture-rehome');
       if(cmd.constructor.name==='PutEmailIdentityFeedbackAttributesCommand'){assert.equal(cmd.input.EmailForwardingEnabled,false);return {};}
@@ -26726,7 +26726,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const hook = registerHooks({ resolve(specifier, context, next) {
         return specifier === 'cloudflare:workers' ? { shortCircuit:true, url:'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' } : next(specifier, context);
       } });
-      const { DispatcherShard } = await import('./src/dispatcher-do.js').finally(() => hook.deregister());
+      const { DispatcherShard } = await import('./src/sending/dispatcher-do.js').finally(() => hook.deregister());
       // The platform, as the shard sees it: one alarm, consumed when it fires (getAlarm is null in the handler until something
       // sets another), and one alarm() at a time. `onPut` runs inside the run when it saves its gate; `failGet` makes one read
       // of that key reject, as an overloaded storage does.
@@ -26815,7 +26815,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const hook = registerHooks({ resolve(specifier, context, next) {
         return specifier === 'cloudflare:workers' ? { shortCircuit:true, url:'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' } : next(specifier, context);
       } });
-      const { DispatcherShard, shardsForRate, TARGET_SHARD_RATE } = await import('./src/dispatcher-do.js').finally(() => hook.deregister());
+      const { DispatcherShard, shardsForRate, TARGET_SHARD_RATE } = await import('./src/sending/dispatcher-do.js').finally(() => hook.deregister());
       const { shardLeaseSize } = await import('./src/sending/quota.js');
       const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
       assert.equal(TARGET_SHARD_RATE, 25);
@@ -27552,7 +27552,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
 
   test('MX Worker placement uses bounded public edge HEAD probes, not raw TLS',async t=>{
-    const {publicSignals}=await import('./src/placement-probes.js'),tls=(await import('node:tls')).default;
+    const {publicSignals}=await import('./src/standing/placement/probes.js'),tls=(await import('node:tls')).default;
     const sockets=t.mock.method(tls,'connect',()=>{throw Error('No Worker TCP');});
     const host='edge.placement-fixture.com',root='placement-fixture.com',zone='dbl.invalid';
     let active=0,peak=0,heads=0,canceled=0,mode='ok';
@@ -27711,7 +27711,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('Hosted trusted pool: concurrent setup, signed publish, fenced send-only adoption and retention',async t=>{
     const [{nodeRuntime},{createApp},{trustedProvision},{setDomainPool},{adoptIdentities},{ensureRegionSettings},{JobDeferred},{SESv2Client},{SNSClient},{STSClient},{SESClient},{S3Client}]=await Promise.all([
-      import('./src/adapters/node.js'),import('./src/app.js'),import('./src/trusted-pool.js'),import('./scripts/set-domain-pool.js'),import('./scripts/adopt-identities.js'),import('./src/ses-region-state.js'),import('./src/jobs.js'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-sns'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-s3')]);
+      import('./src/adapters/node.js'),import('./src/app.js'),import('./src/ses/trusted-pool.js'),import('./scripts/set-domain-pool.js'),import('./scripts/adopt-identities.js'),import('./src/ses/region-state.js'),import('./src/core/jobs.js'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-sns'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-s3')]);
     const db=await fixtureDatabase(t),user=await sessionFixture(t),wid='ws_'+randomUUID().replaceAll('-',''),va='us-east-1',oh='us-east-2',acct='000011112222',tenant='bane-trusted-'+wid,
       topic=`arn:aws:sns:${va}:${acct}:bane-trusted-feedback`,tenantArn=`arn:aws:ses:${va}:${acct}:tenant/${tenant}/tenant-fixture`,flags={MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',BANE_PLATFORM_AWS_ACCOUNT:acct,BANE_REGIONAL_SENDING:'true',BANE_TRUSTED_POOL:'true',SES_FEEDBACK_URL:'https://ses-acceptance.bane.dev/v1/events/ses'};
     const instance=nodeRuntime({...flags,DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'fixture-trusted',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture'});
@@ -27804,7 +27804,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     const added=ok(await api('POST','/v1/domains',{name:managed}),201);assert.equal(added.region,va);await assert.rejects(setDomainPool(db,[wid,managed,'probation','--reason','Synthetic pool placement'],flags),/Already bound/);
     const {operationJobs}=await import('./src/webhooks/operations.js');await operationJobs['domain.verify']!(runtime,{domainId:added.id,token:managedTags[0]!.Value},{workspaceId:wid,id:'verify',attempts:1});
     assert.equal(ok(await api('GET',`/v1/domains/${added.id}`)).ready,true);
-    const {adoptionFacts}=await import('./src/adopted-identity.js');const rows=Array.from({length:12},(_,i)=>{const name=`adopted-${i}.fixture.test`;return {arn:`arn:aws:ses:${va}:${acct}:identity/${name}`,...adoptionFacts(identity(name) as any)};});
+    const {adoptionFacts}=await import('./src/domains/adopted-identity.js');const rows=Array.from({length:12},(_,i)=>{const name=`adopted-${i}.fixture.test`;return {arn:`arn:aws:ses:${va}:${acct}:identity/${name}`,...adoptionFacts(identity(name) as any)};});
     const inventory={workspaceId:wid,installation:'opensend-042df6f752eaa1f62cb8',scope:'exclusive-send-only',identities:rows};
     const op=new SESv2Client({region:va,credentials:runtime.config.aws!});cleanup(t,async()=>op.destroy());
     const adopt=(apply:boolean)=>adoptIdentities(db,op,wid,rows.map(r=>r.arn),inventory,`arn:aws:sts::${acct}:assumed-role/migration/fixture`,apply,flags,'Synthetic identity adoption');
@@ -27835,8 +27835,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('Platform domain: only the configured workspace owns, sends and receives as it, after an operator adopts its existing identity',async t=>{
     const [{nodeRuntime},{createApp},{adoptPlatformDomain,revokePlatformDomain},{operationJobs},{acceptInboundNotification},{ensureRegionSettings},{SESv2Client},{render},{regionalSender,platformValidationMailbox,platformHosts},{storeIncoming},{sql},{JobDeferred}]=await Promise.all([
-      import('./src/adapters/node.js'),import('./src/app.js'),import('./scripts/adopt-platform-domain.js'),import('./src/webhooks/operations.js'),import('./src/mailbox-ingest.js'),import('./src/ses-region-state.js'),import('@aws-sdk/client-sesv2'),
-      import(new URL('../infra/aws-shared/runtime-policies.mjs',import.meta.url).href),import('./src/domain-claims.js'),import('./src/mailbox-ingest-store.js'),import('drizzle-orm'),import('./src/jobs.js')]);
+      import('./src/adapters/node.js'),import('./src/app.js'),import('./scripts/adopt-platform-domain.js'),import('./src/webhooks/operations.js'),import('./src/mailbox/ingest/pipeline.js'),import('./src/ses/region-state.js'),import('@aws-sdk/client-sesv2'),
+      import(new URL('../infra/aws-shared/runtime-policies.mjs',import.meta.url).href),import('./src/domains/claims.js'),import('./src/mailbox/ingest/store.js'),import('drizzle-orm'),import('./src/core/jobs.js')]);
     const db=await fixtureDatabase(t),oh='us-east-2',acct='000033334444',host=`${unique('platform')}.test`,publicUrl=`https://${host}`;
     const [owner,other]=[0,1].map(()=>'ws_'+randomUUID().replaceAll('-','')) as [string,string];
     const tenant=`bane-probation-${owner}`,arn=`arn:aws:ses:${oh}:${acct}:identity/${host}`,inbound=`arn:aws:sns:${oh}:${acct}:bane-inbound`,feedback=`arn:aws:sns:${oh}:${acct}:bane-feedback`,bucket=`bane-${acct}-mail-${oh}`;
@@ -27909,7 +27909,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     for (const from of [`ceo@${host}`,`ceo@notify.${host}`]) await send(other,from,403,'SENDER_DOMAIN_NOT_VERIFIED');
 
     const operator=`arn:aws:sts::${acct}:assumed-role/platform-operator/fixture`,op=new SESv2Client({region:oh,credentials:runtime.config.aws!});cleanup(t,async()=>op.destroy());
-    const {adoptionFacts,adoptionFingerprint}=await import('./src/adopted-identity.js'),reviewed=adoptionFingerprint(adoptionFacts(identity as any));
+    const {adoptionFacts,adoptionFingerprint}=await import('./src/domains/adopted-identity.js'),reviewed=adoptionFingerprint(adoptionFacts(identity as any));
     const adopt=(apply:boolean,overrides:Record<string,string|undefined>={},who=operator,fingerprint=reviewed)=>adoptPlatformDomain(db,op,owner,who,apply?{apply,fingerprint,reason:'Synthetic platform adoption'}:{},{...env,...overrides});
     await assert.rejects(adopt(true,{BANE_PLATFORM_DOMAIN_WORKSPACE:undefined}),/NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE/);
     await assert.rejects(adoptPlatformDomain(db,op,other,operator,{apply:true,fingerprint:reviewed,reason:'Synthetic platform adoption'},env),/NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE/);
@@ -27948,7 +27948,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     error(await api(owner,'POST','/v1/emails/batch',{emails:[{from:`a@${host}`,to:'success@simulator.amazonses.com',subject:'A',text:'A'},{from:`b@dev.${host}`,to:'success@simulator.amazonses.com',subject:'B',text:'B'}]}),403,'PLATFORM_SENDER_REFUSED');
     assert.equal((await db.query('SELECT FROM sending_emails WHERE workspace_id=$1',[owner])).rowCount,0,'A refused batch admits nothing.');
     // Removing or moving the configuration stops it at once: admission, campaign reviews, replies and dispatch all read regional_sender.
-    const route=async()=>(await runtime.db.execute<{verified:boolean;platform_refused:boolean}>(sql`SELECT verified,platform_refused FROM ${regionalSender(runtime,(await import('./src/send-scope.js')).claimsOnly,owner,host)} r`)).rows[0];
+    const route=async()=>(await runtime.db.execute<{verified:boolean;platform_refused:boolean}>(sql`SELECT verified,platform_refused FROM ${regionalSender(runtime,(await import('./src/sending/scope.js')).claimsOnly,owner,host)} r`)).rows[0];
     assert.deepEqual(await route(),{verified:true,platform_refused:false});
     for (const configured of [undefined,other]) {
       runtime.config.platformDomainWorkspace=configured;
@@ -28083,7 +28083,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,pool_tier,legacy_names) VALUES($1,$2,$3,'ready','trusted',false)`,[va,acct,trusted]);
       runtime.config.trustedPool=true;
       await db.query(`INSERT INTO provider_connection_regions(connection_id,region,pool_tenant_name) VALUES($1,$2,$3)`,[wid,va,`bane-trusted-${wid}`]);
-      const {acquireRegionProvisioning,finishHostedRegion}=await import('./src/states.js'),ref={connectionId:wid,region:va};
+      const {acquireRegionProvisioning,finishHostedRegion}=await import('./src/core/states.js'),ref={connectionId:wid,region:va};
       const generation=Number((await runtime.db.execute(acquireRegionProvisioning(ref))).rows[0]!.generation);
       assert.equal((await runtime.db.execute(finishHostedRegion(ref,generation))).rowCount,1);
       const reserved=(await db.query(`SELECT * FROM reserve_regional_claim($1,'trusted.regional.example',$2,'va-domain',NULL,true)`,[wid,va])).rows[0];assert.equal(reserved.id,'va-domain');
@@ -28112,7 +28112,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       });
       Object.assign(runtime.config,{hostedScreen:false,screen:undefined});
       assert.deepEqual(attempts.slice(3),[[oh,'bane-transactional',`bane-${wid}`],[va,'bane-trusted-transactional',`bane-trusted-${wid}`]]);
-      assert.deepEqual(delivered.slice(3),[(await import('./src/screened-html.js')).screenedHtml(marked),marked]);
+      assert.deepEqual(delivered.slice(3),[(await import('./src/screening/screened-html.js')).screenedHtml(marked),marked]);
       assert.ok(!delivered[3]!.includes('<style') && !delivered[3]!.includes('Outlook only') && !delivered[3]!.includes('Hidden line') && delivered[3]!.includes('Regional fixture'));
       runtime.config.trustedPool=false;error(await send(child),409,'TRUSTED_POOL_DISABLED');runtime.config.trustedPool=true;
       await db.query(`UPDATE workspaces SET send_cap_override=7 WHERE id=$1`,[wid]); // Five simulator recipients already charged across both regions.
@@ -28130,16 +28130,16 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       ok(await local('POST',`/v1/campaigns/${c.id}/send`,{revision:c.revision}),202);await run('campaign.run');
       const reviewed=(await db.query(`SELECT r.draft->'binding' AS review,e.snapshot->'binding' AS queued,e.id FROM sending_emails e JOIN sending_campaign_reviews r ON r.id=e.review_id WHERE e.campaign_id=$1`,[c.id])).rows[0];
       assert.equal(reviewed.queued,null,'Pinned routing lives on the immutable review');assert.equal(reviewed.review.domain,'va-domain');
-      const {createMailbox}=await import('./src/mailbox-store.js'),md=unique('mdom');
+      const {createMailbox}=await import('./src/mailbox/store.js'),md=unique('mdom');
       await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,receiving_host,region,status,enabled_at) VALUES($1,$2,'va-domain','trusted.regional.example','trusted.regional.example',$3,'active',now())`,[md,wid,oh]);
       const inbound=`arn:aws:sns:${oh}:${acct}:bane-inbound`;
       await db.query(`UPDATE provider_pool_regions SET inbound_topic_arn=$1,receiving_state='ready' WHERE region=$2`,[inbound,oh]);
-      const {acceptInboundNotification}=await import('./src/mailbox-ingest.js');
+      const {acceptInboundNotification}=await import('./src/mailbox/ingest/pipeline.js');
       const receive=()=>acceptInboundNotification(runtime,{topicArn:inbound,region:oh,message:{notificationType:'Received',mail:{messageId:'cross-region-fixture'},receipt:{timestamp:new Date().toISOString(),recipients:['reply@trusted.regional.example'],action:{type:'S3',bucketName:'ohio-fixture',topicArn:inbound,objectKey:'staging/cross-region-fixture'}}}});
       assert.equal(await receive(),0); // Sending proof cannot grant receiving.
       await db.query(`UPDATE domain_claims SET receiving_state='active',receiving_host=name,receiving_proved_at=now(),receiving_identity_at=now() WHERE token=$1`,[reserved.token]);
       await db.query(`UPDATE mailbox_domains SET enabled_at=clock_timestamp()+interval '1 second' WHERE id=$1`,[md]);
-      await (await import('./src/mailbox-receipts.js')).recoverHeldReceipts(runtime);
+      await (await import('./src/mailbox/ingest/receipts.js')).recoverHeldReceipts(runtime);
       assert.equal((await db.query("SELECT FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id='cross-region-fixture'",[wid])).rowCount,1,'Ohio activation after receipt releases held Virginia mail.');assert.equal(await receive(),0);
       const box=await createMailbox(runtime.db,{workspaceId:wid},{domainId:md,domainName:'trusted.regional.example',address:'reply@trusted.regional.example',origin:'api'});
       const thread=ok(await local('POST','/v1/inbound/threads',{addressId:box.id,to:[parent.to],subject:'Thread',text:'Fixture.'}),202);
@@ -28163,7 +28163,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     });
   });
 
-  // Built-in domains (src/builtin-domain.ts, migration 495): every Hosted workspace gets <label>.<parent> on creation (or from
+  // Built-in domains (src/domains/builtin-domain.ts, migration 495): every Hosted workspace gets <label>.<parent> on creation (or from
   // the backfill), a domain of its own that needs no DNS. It sends with the workspace's own tenant under the parent identity
   // once that is associated with it, within its send scope and caps, transactional only and screened, until a domain of
   // the workspace's own verifies; it receives at every address into one default inbox, and drops spam and viruses before
@@ -28171,8 +28171,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('built-in domain: given on creation and by the backfill, unique and never a reserved name, sends within its caps and scope, receives into a catch-all inbox, refused when paused or revoked',async t=>{
     await simulatedSesFixture(t,async({runtime,db,local,request,run})=>t.test('synthetic transports',async t=>{
       const [{runDispatcher},{SESv2Client,GetAccountCommand,SendEmailCommand,GetEmailIdentityCommand,CreateTenantResourceAssociationCommand,DeleteTenantResourceAssociationCommand},builtin,{onboardNewUser,ownerName},{acceptInboundNotification,mailboxIngestJobs},{storeIncoming},{ingestInput},{matchRouting},{sql},{render}]=await Promise.all([
-        import('./src/sending/dispatcher.js'),import('@aws-sdk/client-sesv2'),import('./src/builtin-domain.js'),import('./src/workspaces.js'),import('./src/mailbox-ingest.js'),import('./src/mailbox-ingest-store.js'),
-        import('./src/mailbox-ingest-input.js'),import('./src/routing-match.js'),import('drizzle-orm'),import(new URL('../infra/aws-shared/runtime-policies.mjs',import.meta.url).href)]);
+        import('./src/sending/dispatcher.js'),import('@aws-sdk/client-sesv2'),import('./src/domains/builtin-domain.js'),import('./src/auth/workspaces.js'),import('./src/mailbox/ingest/pipeline.js'),import('./src/mailbox/ingest/store.js'),
+        import('./src/mailbox/ingest/input.js'),import('./src/mailbox/routing-match.js'),import('drizzle-orm'),import(new URL('../infra/aws-shared/runtime-policies.mjs',import.meta.url).href)]);
       const wid=runtime.config.workspaceId,acct='111122225555',oh='us-east-2',parent='nightmail-fixture.email',topic=`arn:aws:sns:${oh}:${acct}:bane-feedback`;
       const inbound=`arn:aws:sns:${oh}:${acct}:bane-inbound`,bucket='builtin-fixture-mail',screenOrigin='https://screen.builtin.invalid';
       Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture-only'},builtinDomain:parent,builtinScope:'anyone',platformAccount:undefined});
@@ -28585,7 +28585,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('built-in domain: the request that creates a workspace starts its tenant and built-in domain without waiting; meanwhile the domain counts as ready and a send waits for it; the jobs are the fallback',async t=>{
     await simulatedSesFixture(t,async({runtime,db,local})=>t.test('synthetic transports',async t=>{
       const [{SESv2Client,CreateTenantCommand,UpdateReputationEntityPolicyCommand,CreateTenantResourceAssociationCommand},{STSClient},builtin,{onboardNewUser},{startHostedMail},{JobDeferred}]=await Promise.all([
-        import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-sts'),import('./src/builtin-domain.js'),import('./src/workspaces.js'),import('./src/provider-connections.js'),import('./src/jobs.js')]);
+        import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-sts'),import('./src/domains/builtin-domain.js'),import('./src/auth/workspaces.js'),import('./src/ses/byo/connections.js'),import('./src/core/jobs.js')]);
       const acct='111122226666',oh='us-east-2',parent='nightmail-fixture.email';
       Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:true,aws:{accessKeyId:'fixture-hosted-start',secretAccessKey:'fixture-only'},builtinDomain:parent,builtinScope:'anyone',platformAccount:undefined});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket,inbound_topic_arn,receiving_state) VALUES($1,$2,$3,'ready',$4,$5,'ready')`,
@@ -28649,7 +28649,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // 4. The sign-up answers before its Hosted mail is even written (startHostedMailAfter). The new workspace's /v1/me never
       //    waits for it: it answers at once that it is starting (onboarding reads it again), then with the built-in domain once
       //    it is written. An older workspace without it never says starting (onboarding then starts Hosted mail itself).
-      const {startHostedMailAfter}=await import('./src/provider-connections.js');
+      const {startHostedMailAfter}=await import('./src/ses/byo/connections.js');
       const session=async(user:string)=>{const token=createHash('sha256').update(randomUUID()).digest('base64url');secrets.add(token);
         const issuer=process.env.ACCOUNT_ISSUER??'https://account.anoma.ly';
         await db.query('INSERT INTO nightmail_oidc_identities VALUES($1,$2,$2) ON CONFLICT DO NOTHING',[issuer,user]);
@@ -28669,7 +28669,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('built-in domain: a send while the domain is still being set up, by its job as well as by the request that made the workspace, is held until it is ready and then queued once; a setup that stopped is refused plainly',async t=>{
     await simulatedSesFixture(t,async({runtime,db,local,run})=>t.test('synthetic transports',async t=>{
       const [{runDispatcher},{SESv2Client,GetAccountCommand,GetEmailIdentityCommand,CreateTenantResourceAssociationCommand,SendEmailCommand},builtin]=await Promise.all([
-        import('./src/sending/dispatcher.js'),import('@aws-sdk/client-sesv2'),import('./src/builtin-domain.js')]);
+        import('./src/sending/dispatcher.js'),import('@aws-sdk/client-sesv2'),import('./src/domains/builtin-domain.js')]);
       const wid=runtime.config.workspaceId,acct='111122227777',oh='us-east-2',parent='nightmail-fixture.email',topic=`arn:aws:sns:${oh}:${acct}:bane-feedback`;
       Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:true,aws:{accessKeyId:'fixture-setup-hold',secretAccessKey:'fixture-only'},builtinDomain:parent,builtinScope:'members',platformAccount:undefined,hostedScreen:false,screen:undefined});
       await db.query(`UPDATE ses_installation_settings SET default_region=$2,enabled_regions=jsonb_build_array($2::text) WHERE workspace_id=$1`,[wid,oh]);
@@ -28734,7 +28734,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('built-in domain breaker: all built-in mail over 5% permanent bounces or 0.1% complaints, even without its worst workspace, stops every built-in domain sending, not receiving, pages the reputation channel, and stays tripped until an operator resets it; one workspace alone only alerts',async t=>{
     await simulatedSesFixture(t,async({runtime,db,local,run})=>t.test('synthetic transports',async t=>{
       const [{runDispatcher},{SESv2Client,GetAccountCommand,GetEmailIdentityCommand,CreateTenantResourceAssociationCommand,SendEmailCommand},builtin,{reputationAlertJobs},{JobDeferred}]=await Promise.all([
-        import('./src/sending/dispatcher.js'),import('@aws-sdk/client-sesv2'),import('./src/builtin-domain.js'),import('./src/reputation-alerts.js'),import('./src/jobs.js')]);
+        import('./src/sending/dispatcher.js'),import('@aws-sdk/client-sesv2'),import('./src/domains/builtin-domain.js'),import('./src/standing/reputation-alerts.js'),import('./src/core/jobs.js')]);
       const wid=runtime.config.workspaceId,acct='111122225555',oh='us-east-2',parent='nightmail-fixture.email',topic=`arn:aws:sns:${oh}:${acct}:bane-feedback`;
       Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture-only'},builtinDomain:parent,builtinScope:'anyone',
         platformAccount:undefined,reputationAlertUrl:'https://hooks.slack.invalid/builtin-breaker',hostedScreen:false,screen:undefined});
@@ -28857,7 +28857,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('MX regional campaign editing, controls and disabled queue recovery', async t=>{
     await simulatedSesFixture(t,async({runtime,db,local,run})=>{
-      const {acquireRegionProvisioning,finishHostedRegion}=await import('./src/states.js');
+      const {acquireRegionProvisioning,finishHostedRegion}=await import('./src/core/states.js');
       const {dispatchPartitions}=await import('./src/dispatch.js');
       const wid=runtime.config.workspaceId,oh='us-east-2',va='us-east-1',acct='111122223333',host='virginia.example',from=`sender@${host}`;
       Object.assign(runtime.config,{multiTenant:true,regionalSending:true});
@@ -28939,8 +28939,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('MX regional BYO: a rescan is not authorization and first-ready regions provision independently',async t=>{
     await simulatedSesFixture(t,async({runtime,db,local})=>{
-      const {acquireRegionProvisioning,finishRegionProvisioning}=await import('./src/states.js');
-      const {setupResources}=await import('./src/ses-setup.js'),{SESv2Client,GetEmailTemplateCommand,TestRenderEmailTemplateCommand}=await import('@aws-sdk/client-sesv2');
+      const {acquireRegionProvisioning,finishRegionProvisioning}=await import('./src/core/states.js');
+      const {setupResources}=await import('./src/ses/setup.js'),{SESv2Client,GetEmailTemplateCommand,TestRenderEmailTemplateCommand}=await import('@aws-sdk/client-sesv2');
       const wid=runtime.config.workspaceId,oh='us-east-2',va='us-east-1',account='444455556666';
       Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:true,aws:{accessKeyId:'unused',secretAccessKey:'fixture'}});
       const names=setupResources(wid,'byo');assert.match(names.topicName,/^nightmail-[0-9a-f]{20}-feedback$/);
@@ -28986,7 +28986,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('BYO v5 enrollment: read-only inventory and independent confirmed regional imports',async t=>{
     const [{nodeRuntime},{createApp},{regionalByoJobs},{JobDeferred},{ensureRegionSettings},{STSClient},{SESv2Client},{SESClient},{SNSClient}]=await Promise.all([
-      import('./src/adapters/node.js'),import('./src/app.js'),import('./src/byo-regional.js'),import('./src/jobs.js'),import('./src/ses-region-state.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-sns')]);
+      import('./src/adapters/node.js'),import('./src/app.js'),import('./src/ses/byo/regional.js'),import('./src/core/jobs.js'),import('./src/ses/region-state.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-sns')]);
     const db=await fixtureDatabase(t), user=await sessionFixture(t), wid='ws_'+randomUUID().replaceAll('-',''), oh='us-east-2',va='us-east-1',ie='eu-west-1',west='us-west-2', account='222288884444',platform='000033334444',endpoint='https://byo-acceptance.bane.dev/v1/events/ses';
     const instance=nodeRuntime({DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,SES_FEEDBACK_URL:endpoint,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',DEFAULT_WORKSPACE_OWNERS:'',BANE_PLATFORM_AWS_ACCOUNT:platform,BANE_REGIONAL_SENDING:'true',BANE_BYO_V2:'true',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'v5-fixture-platform',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture',BYO_V5_TEMPLATE_URL:'https://synthetic-template.s3.us-east-2.amazonaws.com/byo/v5.yaml'});
     const runtime=instance.runtime,app=createApp();cleanup(t,instance.close);
@@ -29085,7 +29085,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     assert.equal(params.get('stackName'),'Nightmail-'+v5.id.slice(-20));
     // Every template parameter is a plain one: quick-create links drop NoEcho parameters.
     assert.match(external,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);assert.equal(params.get('param_PlatformAccount'),platform);assert.equal(params.get('param_EventsHost'),new URL(endpoint).hostname);
-    const {v5Link}=await import('./src/byo-regional.js'),stored=(await db.query('SELECT * FROM provider_connections WHERE id=$1',[v5.id])).rows[0];
+    const {v5Link}=await import('./src/ses/byo/regional.js'),stored=(await db.query('SELECT * FROM provider_connections WHERE id=$1',[v5.id])).rows[0];
     assert.equal(stored.stack_name,'Nightmail-'+v5.id.slice(-20));
     assert.equal(new URLSearchParams(new URL(v5Link(runtime,stored)).hash.split('?')[1]).get('stackName'),stored.stack_name,'The link keeps the stored stack name.');
     assert.equal(params.get('param_WorkspaceId'),wid);assert.equal(params.get('param_ResourcePrefix'),'nightmail-'+createHash('sha256').update(v5.id).digest('hex').slice(0,20));assert.equal(params.has('param_ReceiveMail'),false);assert.equal(v5.awsAccountId,null);
@@ -29177,7 +29177,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const mail=ok(await sendSubject('Fixture\r\nSender: x@evil\r\nFrom : x@evil\r\nReturn-Path : x@evil\r\nResent-From: x@evil\r\nX-SES-SOURCE-ARN: foreign\r\n\tcontinued\r\nX-Unrequested: value'),202);
       await dispatchDue(scoped,oh,{accountId:account});assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1',[mail.id])).rows[0].status,'accepted');
       assert.ok(policies.some(p=>{const s=JSON.parse(p).Statement;return s.length===1 && s[0].Action.join()==='ses:GetAccount' && s[0].Condition.StringEquals['aws:RequestedRegion']===oh;}));
-      const {workspaceCredentials,workspaceConnection}=await import('./src/provider-credentials.js'),pc=await workspaceConnection(scoped,oh),other=(await db.query('SELECT domain_id FROM domain_sending_bindings WHERE workspace_id=$1 AND region=$2',[wid,va])).rows[0].domain_id;
+      const {workspaceCredentials,workspaceConnection}=await import('./src/ses/byo/credentials.js'),pc=await workspaceConnection(scoped,oh),other=(await db.query('SELECT domain_id FROM domain_sending_bindings WHERE workspace_id=$1 AND region=$2',[wid,va])).rows[0].domain_id;
       await assert.rejects(workspaceCredentials(scoped,oh,{...pc,deliverySession:{purpose:'send',domainId:other}}),{code:'BYO_SESSION_SCOPE_REQUIRED'});
       await assert.rejects(workspaceCredentials(scoped,oh,{...pc,deliverySession:{purpose:'template',name:'bane-*'}}),{code:'TEMPLATE_SCOPE_REQUIRED'});
       // The enrollment link's Ohio region isn't necessarily the first enabled sender.
@@ -29187,7 +29187,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       });} finally {runtime.db=previous;}
     });
     await t.test('a retained v4 mailbox cannot authorize storage, ingestion or SNS confirmation on a v5 reconnect',async()=>{
-      const {workspaceCredentials,workspaceConnection}=await import('./src/provider-credentials.js'),{mailboxS3}=await import('./src/mailbox-setup.js'),{acceptInboundNotification}=await import('./src/mailbox-ingest.js');
+      const {workspaceCredentials,workspaceConnection}=await import('./src/ses/byo/credentials.js'),{mailboxS3}=await import('./src/mailbox/setup.js'),{acceptInboundNotification}=await import('./src/mailbox/ingest/pipeline.js');
       const scoped={...runtime,config:{...runtime.config,workspaceId:wid}}, bucket='retained-v4-mail',topicArn=`arn:aws:sns:${oh}:${account}:bane-legacy-inbound`;
       await db.query('INSERT INTO mailbox_regions(workspace_id,region,account_id,bucket,topic_arn) VALUES($1,$2,$3,$4,$5)',[wid,oh,account,bucket,topicArn]);
       try {
@@ -29299,7 +29299,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('BYO stack callback: a stack connects itself once its role is proved, and only its own stack updates or deletes it',async t=>{
     const [{nodeRuntime},{createApp},{regionalByoJobs,queueByoHealth},{JobDeferred},{ensureRegionSettings},{STSClient},{CloudFormationClient},{SESv2Client},{setByoV2}]=await Promise.all([
-      import('./src/adapters/node.js'),import('./src/app.js'),import('./src/byo-regional.js'),import('./src/jobs.js'),import('./src/ses-region-state.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-cloudformation'),import('@aws-sdk/client-sesv2'),import('./scripts/set-byo-v2.js')]);
+      import('./src/adapters/node.js'),import('./src/app.js'),import('./src/ses/byo/regional.js'),import('./src/core/jobs.js'),import('./src/ses/region-state.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-cloudformation'),import('@aws-sdk/client-sesv2'),import('./scripts/set-byo-v2.js')]);
     const db=await fixtureDatabase(t),user=await sessionFixture(t),account='333344445555',other='666677778888',platform='000044445555',endpoint='https://byo-acceptance.bane.dev/v1/events/ses';
     const instance=nodeRuntime({DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,SES_FEEDBACK_URL:endpoint,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',DEFAULT_WORKSPACE_OWNERS:'',BANE_PLATFORM_AWS_ACCOUNT:platform,BANE_REGIONAL_SENDING:'true',BANE_BYO_V2:'true',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'stack-fixture-platform',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture',BYO_V5_TEMPLATE_URL:`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.0.yaml`,BYO_EVENTS_ORIGIN:'https://events.byo-acceptance.bane.dev'});
     const runtime=instance.runtime,app=createApp();cleanup(t,instance.close);runtime.snsCertificateState=new SnsCertificateState();
@@ -29772,7 +29772,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2', [wid, 'team'])).rows[0].request_from, box.address);
       // The support agent's resend (support-actions.ts) is the dashboard's Send again: for the workspace's owner, through the
       // forward's own sending code, once in 10 minutes per forward, on the customer's trail and the conversation's timeline.
-      const [{ createApp }, { supportPlatform, platformRuntime }] = await Promise.all([import('./src/app.js'), import('./src/support-platform.js')]), app = createApp();
+      const [{ createApp }, { supportPlatform, platformRuntime }] = await Promise.all([import('./src/app.js'), import('./src/support/platform.js')]), app = createApp();
       const platform = supportPlatform(async (req, id) => app.fetch(req, { ...runtime, ...platformRuntime(id) }), () => runtime.config);
       const owner = (await db.query("SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'owner' ORDER BY created_at LIMIT 1", [wid])).rows[0].user_id as string;
       const conv = `conv_${Array.from(crypto.getRandomValues(new Uint8Array(26)), b => 'abcdefghijklmnopqrstuvwxyz234567'[b & 31]).join('')}`;
@@ -29914,7 +29914,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('MX receiving hosts: DNS conflicts are checked when a host is suggested or chosen and in the hourly recheck', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
-      const [{ operationJobs }, { baneRecordUse, receivingCandidates }] = await Promise.all([import('./src/webhooks/operations.js'), import('./src/receiving-host.js')]);
+      const [{ operationJobs }, { baneRecordUse, receivingCandidates }] = await Promise.all([import('./src/webhooks/operations.js'), import('./src/domains/receiving/host.js')]);
       const wid = runtime.config.workspaceId;
       Object.assign(runtime.config, { multiTenant: true });
       // A pool region that receives, and a ready Hosted connection on its account.
@@ -30159,7 +30159,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       });
 
       await t.test('a domain receives on its root and any number of subdomains at once; each host is added and removed on its own', async () => {
-        const [{ S3Client }, { acceptInboundNotification, mailboxIngestJobs }] = await Promise.all([import('@aws-sdk/client-s3'), import('./src/mailbox-ingest.js')]);
+        const [{ S3Client }, { acceptInboundNotification, mailboxIngestJobs }] = await Promise.all([import('@aws-sdk/client-s3'), import('./src/mailbox/ingest/pipeline.js')]);
         const topicArn = `arn:aws:sns:${REGION}:${account}:hosts-inbound`, bucket = `hosts-${account}-mail`, aws = runtime.config.aws;
         runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' }; t.after(() => { runtime.config.aws = aws; });
         await db.query('UPDATE provider_pool_regions SET inbound_topic_arn=$2,inbound_bucket=$3 WHERE region=$1', [REGION, topicArn, bucket]);
@@ -30276,7 +30276,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // "MX missing", its check time frozen, for over half an hour; the inbound check looked only at the domain's other host):
       // adding it, the inbound check and Check now each queue the DNS check of every host, which runs again soon while one waits.
       await t.test('a receiving host waiting for its MX is checked again soon, by the inbound check and Check now too, then left to the hourly sweep', async () => {
-        const { JobDeferred } = await import('./src/jobs.js');
+        const { JobDeferred } = await import('./src/core/jobs.js');
         const name = `${unique('rx-follow')}.example`, d = await claim(name, { receivingHost: `reply.${name}` });
         zone.set(`reply.${name}`, { mx: [ses] }); await recheck(d);
         const hostsPath = `/v1/inbound/domains/${d.id}/hosts`, states = async () => Object.fromEntries((ok(await local('GET', hostsPath)).data as Json[]).map(h => [h.name, h.status]));
@@ -30314,7 +30314,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // release's, unchanged (it shipped them first so that it is this release's safe rollback), so each case below is that
       // release on state this release's hosts operations made: a removed host, a recovered grace, the original host removed.
       await t.test('the previous release on hosts this one adds and removes: removed stays removed, a recovered grace routes, removing the original checks cleanly', async () => {
-        const { acceptInboundNotification } = await import('./src/mailbox-ingest.js');
+        const { acceptInboundNotification } = await import('./src/mailbox/ingest/pipeline.js');
         const topicArn = `arn:aws:sns:${REGION}:${account}:rollback-inbound`, bucket = `rollback-${account}-mail`;
         await db.query('UPDATE provider_pool_regions SET inbound_topic_arn=$2,inbound_bucket=$3 WHERE region=$1', [REGION, topicArn, bucket]);
         const deliver = async (...recipients: string[]) => { const mid = unique('rollback');
@@ -30382,7 +30382,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // release before, which shipped them first and is this release's rollback): every host routes on its own row, a
       // removed host stays removed, and a recovered grace clears.
       await t.test('hosts as the hosts operations leave them: each routes on its own row, a removed host stays removed, a recovered grace clears', async () => {
-        const { acceptInboundNotification } = await import('./src/mailbox-ingest.js');
+        const { acceptInboundNotification } = await import('./src/mailbox/ingest/pipeline.js');
         const topicArn = `arn:aws:sns:${REGION}:${account}:hosts-inbound`, bucket = `hosts-${account}-mail`;
         await db.query('UPDATE provider_pool_regions SET inbound_topic_arn=$2,inbound_bucket=$3 WHERE region=$1', [REGION, topicArn, bucket]);
         // SNS hands over one received message: which of its recipients were routed (none while held).
@@ -30430,7 +30430,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       });
 
       await t.test('BYO: the receipt rule lists every live host of a domain, each by name, and drops a removed one; each activates on its own', async () => {
-        const [{ reconcileRegion }, { ensureRegionSettings }, { feedbackUrl }, { acceptInboundNotification }] = await Promise.all([import('./src/mailbox-setup.js'), import('./src/ses-region-state.js'), import('./src/ses-setup.js'), import('./src/mailbox-ingest.js')]);
+        const [{ reconcileRegion }, { ensureRegionSettings }, { feedbackUrl }, { acceptInboundNotification }] = await Promise.all([import('./src/mailbox/setup.js'), import('./src/ses/region-state.js'), import('./src/ses/setup.js'), import('./src/mailbox/ingest/pipeline.js')]);
         const [{ STSClient }, { S3Client }, { SNSClient }, { SESClient }] = await Promise.all([import('@aws-sdk/client-sts'), import('@aws-sdk/client-s3'), import('@aws-sdk/client-sns'), import('@aws-sdk/client-ses')]);
         const bw = unique('rx-byo'), bc = `conn_${bw}`, bd = unique('dom'), bname = `${bw}.example`, baccount = '4' + randomUUID().replace(/\D/g, '').padEnd(11, '7').slice(0, 11);
         await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [bw]);
@@ -30489,7 +30489,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
         // Each host activates on its own: a new host the rule lists routes while the domain's other host is in its MX grace
         // (the claim `lost`, mirroring it), and the claim then mirrors the new host.
-        const { mailboxResources } = await import('./src/mailbox-setup.js'), { getRegionSettings } = await import('./src/ses-region-state.js');
+        const { mailboxResources } = await import('./src/mailbox/setup.js'), { getRegionSettings } = await import('./src/ses/region-state.js');
         const names = mailboxResources((await getRegionSettings(br.db, bw)).installationId, REGION, baccount), topicArn = `arn:aws:sns:${REGION}:${baccount}:${names.topicName}`;
         const deliver = async (to: string) => { const mid = unique('byo');
           await acceptInboundNotification(br, { topicArn, region: REGION, message: { notificationType: 'Received', mail: { messageId: mid, source: 'sender@example.org' },
@@ -30535,7 +30535,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // receiving host and the domain's own row (by name) until it is gone, and is what a rollback runs. With one host per
       // domain both read and write the same claim; a host's MX grace lives on the claim for that host. Its statements, verbatim.
       await t.test('rollout (migrations 326-327): the replaced Worker and this release overlap and roll back on the migrated schema', async () => {
-        const { acceptInboundNotification } = await import('./src/mailbox-ingest.js');
+        const { acceptInboundNotification } = await import('./src/mailbox/ingest/pipeline.js');
         const topicArn = `arn:aws:sns:${REGION}:${account}:rollout-inbound`, bucket = `rollout-${account}-mail`;
         await db.query('UPDATE provider_pool_regions SET inbound_topic_arn=$2,inbound_bucket=$3 WHERE region=$1', [REGION, topicArn, bucket]);
         const deliver = async (to: string) => { const mid = unique('rollout');
@@ -30603,7 +30603,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // Hosted receiving follows DNS, so enabling it queues the domain's check. Every read says provisioning from the 202
       // on, until that check routes the domain (or gives up, with its error), instead of off until the check runs.
       await t.test('enabling receiving reads as provisioning until its check settles: active, or failed with an error', async st => {
-        const [{ SESv2Client }, { processJobs }, { tagKey }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/jobs.js'), import('./src/resource-tags.js')]);
+        const [{ SESv2Client }, { processJobs }, { tagKey }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/core/jobs.js'), import('./src/core/resource-tags.js')]);
         // The check reads SES (mocked below), so it needs SES on: synthetic credentials, no network.
         const { aws, liveEnabled } = runtime.config; Object.assign(runtime.config, { aws: { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' }, liveEnabled: true });
         st.after(() => { Object.assign(runtime.config, { aws, liveEnabled }); });
@@ -31079,10 +31079,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('MX: Hosted admission, campaign release and dispatch share the rolling recipient cap and reputation hold', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
-      const { checkHostedHealth } = await import('./src/maintenance.js');
-      const { resumeHostedSending } = await import('./src/states.js');
+      const { checkHostedHealth } = await import('./src/core/maintenance.js');
+      const { resumeHostedSending } = await import('./src/core/states.js');
       const { runDispatcher } = await import('./src/sending/dispatcher.js');
-      const { createMailbox } = await import('./src/mailbox-store.js');
+      const { createMailbox } = await import('./src/mailbox/store.js');
       const wid = runtime.config.workspaceId, pool = '111122223333', domain = 'guard.example', from = `sender@${domain}`;
       // A limit of 100 for a workspace the standing job has not seen (the evaluation's is 500) keeps the counts below small.
       Object.assign(runtime.config, { multiTenant:true, liveEnabled:true, aws:{ accessKeyId:'fixture-platform', secretAccessKey:'fixture-only' }, hostedSendCaps:{ firstWeek:100 } });
@@ -31214,7 +31214,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state,created_at,pool_tenant_name) VALUES ($1,$1,$2,'ready','shared',$3,'ready',now()-make_interval(days=>$4::int),'bane-probation-fixture')`, [wid, REGION, pool, options.createdDaysAgo ?? 0]);
     await db.query(`UPDATE provider_connection_regions SET tenant_state='ready' WHERE connection_id=$1`, [wid]);
     await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ($1,$2,$2,'verified')`, [domain, wid]);
-    const { pauseHostedSending, resumeHostedSending } = await import('./src/states.js'), { sql } = await import('drizzle-orm');
+    const { pauseHostedSending, resumeHostedSending } = await import('./src/core/states.js'), { sql } = await import('drizzle-orm');
     return { wid, pool, from: `news@${domain}`,
       pause: () => runtime.db.execute(pauseHostedSending(sql`SELECT id,workspace_id,resumed_at,'Synthetic hold'::text AS reason,'all'::text AS scope,0 AS sends,0 AS bounces,0 AS complaints,0 AS rejected,0 AS screened FROM provider_connections WHERE id=${wid}`)),
       resume: (percent: 50 | 100 = 50) => runtime.db.execute<{ pending: boolean }>(resumeHostedSending(wid, { reason: 'Reviewed synthetic hold', percent, caps: runtime.config.hostedSendCaps })),
@@ -31224,7 +31224,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('MX review: screen verdicts count when the screen judges, so spam queued before a resume pauses; simulator-only mail and unperformed screens do not dilute', async t => {
     // A subtest owns the classifier stub, so its tracker resets before the fixture's network guard (as the screen benchmark does).
     await simulatedSesFixture(t, async ({ runtime, local, db }) => t.test('synthetic classifier', async t => {
-      const { checkHostedHealth } = await import('./src/maintenance.js'), { runDispatcher } = await import('./src/sending/dispatcher.js');
+      const { checkHostedHealth } = await import('./src/core/maintenance.js'), { runDispatcher } = await import('./src/sending/dispatcher.js');
       const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
       const f = await hostedHoldFixture(runtime, db);
       await db.query('UPDATE workspaces SET send_cap_override=200000 WHERE id=$1', [f.wid]); // No limit or burst cap in the way (an exempt workspace is never paused).
@@ -31250,7 +31250,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX review: the SES tenant status converges whatever the interleaving of pauses, resumes and job runs', async t => {
     await simulatedSesFixture(t, async ({ db, runtime }) => {
-      const { checkHostedHealth } = await import('./src/maintenance.js'), { tenantStatusJob } = await import('./src/provider-connections.js');
+      const { checkHostedHealth } = await import('./src/core/maintenance.js'), { tenantStatusJob } = await import('./src/ses/byo/connections.js');
       const { SESv2Client, GetTenantCommand, UpdateReputationEntityCustomerManagedStatusCommand } = await import('@aws-sdk/client-sesv2');
       const f = await hostedHoldFixture(runtime, db);
       const jobId = `hosted.tenantStatus:${f.wid}`, job = { id: 'job_tenant_status', workspaceId: f.wid, attempts: 1 };
@@ -31322,7 +31322,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX review round 2: a marketing hold keeps already-queued marketing queued at dispatch while transactional mail sends', async t => {
     await simulatedSesFixture(t, async ({ db, runtime, local }) => {
-      const { runDispatcher } = await import('./src/sending/dispatcher.js'), { pauseHostedSending } = await import('./src/states.js'), { sql } = await import('drizzle-orm');
+      const { runDispatcher } = await import('./src/sending/dispatcher.js'), { pauseHostedSending } = await import('./src/core/states.js'), { sql } = await import('drizzle-orm');
       const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
       const f = await hostedHoldFixture(runtime, db);
       await db.query('UPDATE workspaces SET send_cap_override=100000 WHERE id=$1', [f.wid]);
@@ -31345,7 +31345,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.equal((await drain()).sent, 1);
       assert.equal((await status()).marketing, 'accepted');
       // The standing's holds fence dispatch the same way: an operator's marketing hold placed after admission.
-      const { applyChange } = await import('./src/standing.js');
+      const { applyChange } = await import('./src/standing/engine.js');
       const later = ok(await send('marketing'), 202).id;
       await runtime.db.transaction(tx => applyChange(tx, { workspaceId: f.wid, actor: { kind: 'operator', via: 'console' }, kind: 'operator', marketingHold: true, step: 'restrict' }));
       assert.equal((await drain()).sent, 0);
@@ -31357,7 +31357,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX review of #115: a marketing hold holds bulk mail labelled transactional, classified from server-side evidence', async t => {
     await simulatedSesFixture(t, async ({ db, runtime, local }) => {
-      const { applyChange } = await import('./src/standing.js');
+      const { applyChange } = await import('./src/standing/engine.js');
       const f = await hostedHoldFixture(runtime, db);
       await gradedSender(db, f.wid, 10000);
       const hold = (held: boolean) => runtime.db.transaction(tx => applyChange(tx, { workspaceId: f.wid, actor: { kind: 'operator', via: 'console' }, kind: 'operator', marketingHold: held, step: held ? 'restrict' : 'warn' }));
@@ -31378,7 +31378,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       ok(await local('POST', '/v1/emails/batch', { emails: team.slice(0, 10).map((to, i) => one({ to, subject: `Your receipt #${i}`, text: `Order ${i}` })) }), 202);
       ok(await send({ to: team.slice(0, 9) }), 202); // Nine recipients is under the line.
       // Review round 3: the mailbox path (threads, replies, forwards, tracked sends, SMTP) applies the same rule.
-      const { createMailbox } = await import('./src/mailbox-store.js'), md = unique('mdom');
+      const { createMailbox } = await import('./src/mailbox/store.js'), md = unique('mdom');
       await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$3,'held.example',$4,'active')`, [md, f.wid, unique('domain'), REGION]);
       const box = await createMailbox(runtime.db, { workspaceId: f.wid }, { domainId: md, domainName: 'held.example', address: f.from, origin: 'api' });
       const thread = (to: string[]) => local('POST', '/v1/inbound/threads', { addressId: box.id, to, subject: 'Spring sale', text: 'Everything is 20% off this week.' });
@@ -31395,7 +31395,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX review of #115: a paused or restricted workspace holds the other workspaces of its sponsor until an operator acts', async t => {
     await simulatedSesFixture(t, async ({ db, runtime, local }) => {
-      const { applyChange } = await import('./src/standing.js'), { pauseHostedByOperator, resumeHostedSending } = await import('./src/states.js');
+      const { applyChange } = await import('./src/standing/engine.js'), { pauseHostedByOperator, resumeHostedSending } = await import('./src/core/states.js');
       const f = await hostedHoldFixture(runtime, db);
       await gradedSender(db, f.wid, 10000);
       // The same owner opens a second workspace while the first is paused (it inherits the sponsor, as signup does).
@@ -31458,7 +31458,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX review: a marketing hold from before the standing becomes a restrict on the next standing run', async t => {
     await simulatedSesFixture(t, async ({ db, runtime, local }) => {
-      const { checkHostedHealth } = await import('./src/maintenance.js');
+      const { checkHostedHealth } = await import('./src/core/maintenance.js');
       const f = await hostedHoldFixture(runtime, db);
       await gradedSender(db, f.wid, 1000);
       const legacy = 'Hosted marketing held: high hard-bounce volume in the last 24 hours. Transactional mail keeps sending.';
@@ -31477,8 +31477,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX: an exempt (first-party) workspace crosses every pause line and keeps sending transactional and marketing; operators are warned and only an operator pauses it', async t => {
     await simulatedSesFixture(t, async ({ db, runtime, local }) => {
-      const { checkHostedHealth } = await import('./src/maintenance.js'), { setWorkspaceExemption } = await import('./scripts/set-workspace-exemption.js');
-      const { pauseHosted } = await import('./scripts/pause-hosted-sending.js'), { reputationAlertJobs } = await import('./src/reputation-alerts.js');
+      const { checkHostedHealth } = await import('./src/core/maintenance.js'), { setWorkspaceExemption } = await import('./scripts/set-workspace-exemption.js');
+      const { pauseHosted } = await import('./scripts/pause-hosted-sending.js'), { reputationAlertJobs } = await import('./src/standing/reputation-alerts.js');
       const f = await hostedHoldFixture(runtime, db);
       // The exemption is operator-only (a script, no API) and audited with its reason.
       await setWorkspaceExemption(db, [f.wid, 'on', '--reason', 'First-party sign-in email']);
@@ -31537,7 +31537,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX: a workspace-only exemption admits all sending paths without resetting usage or disabling campaign health', async t => {
     await simulatedSesFixture(t, async ({runtime,db,local,run}) => {
-      const {setWorkspaceExemption}=await import('./scripts/set-workspace-exemption.js'), {createMailbox}=await import('./src/mailbox-store.js');
+      const {setWorkspaceExemption}=await import('./scripts/set-workspace-exemption.js'), {createMailbox}=await import('./src/mailbox/store.js');
       const wid=runtime.config.workspaceId, account='111122223333', domain='exempt.example', from=`sender@${domain}`;
       Object.assign(runtime.config,{multiTenant:true,liveEnabled:true,aws:{accessKeyId:'fixture-platform',secretAccessKey:'fixture-only'}});
       runtime.config.hostedSendCaps.firstWeek=2;
@@ -31960,8 +31960,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('MX: multi-recipient SES feedback uses real destinations, yesterday’s volume and the last operator resume', async t => {
     await simulatedSesFixture(t, async ({runtime,db,local}) => {
       const { ingestFeedbackBatch } = await import('./src/ses/feedback.js');
-      const { checkHostedHealth } = await import('./src/maintenance.js');
-      const { resumeHostedSending } = await import('./src/states.js');
+      const { checkHostedHealth } = await import('./src/core/maintenance.js');
+      const { resumeHostedSending } = await import('./src/core/states.js');
       const wid=runtime.config.workspaceId, account='111122223333', topicArn=`arn:aws:sns:${REGION}:${account}:feedback`;
       runtime.config.multiTenant=true;
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state) VALUES ($1,$2,$3,'ready')`,[REGION,account,topicArn]);
@@ -31980,8 +31980,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
           ...(kind==='Bounce'?{bounce:{bounceType:'Permanent',bouncedRecipients:rows,timestamp}}:{complaint:{complainedRecipients:rows,timestamp}})}}]);
         assert.deepEqual(result,{ok:true});
       };
-      // What the ladder counts (src/standing.ts): real destinations over yesterday's and today's accepted volume.
-      const { liveLadder } = await import('./src/standing.js');
+      // What the ladder counts (src/standing/engine.ts): real destinations over yesterday's and today's accepted volume.
+      const { liveLadder } = await import('./src/standing/engine.js');
       const check = async () => { await checkHostedHealth(runtime); const live = (await liveLadder(runtime, wid))!;
         const { step } = (await db.query('SELECT step FROM sender_standing WHERE workspace_id=$1',[wid])).rows[0]; return { step, ...live.day }; };
       await feedback('Complaint',1,[bcc[0],bcc[1],simulator]); await feedback('Complaint',1,[bcc[0].toUpperCase()]);
@@ -32060,7 +32060,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.notEqual(chunked[0]!.id,chunked[1]!.id,'content digest covers the full payload');
       assert.deepEqual(stored.map(r=>r.topic_arn).sort(),[topicArn,topicArn,null].sort());
       await db.query(`UPDATE operation_feedback_failures SET created_at=now()-interval '31 days' WHERE id=ANY($1)`,[stored.map(r=>r.id)]);
-      await (await import('./src/maintenance.js')).cleanup(runtime);
+      await (await import('./src/core/maintenance.js')).cleanup(runtime);
       assert.equal((await readFeedbackQuarantine(runtime,stored.map(r=>r.id))).length,3,'unresolved records do not expire');
       // Neither an operator ID list nor a refused DLQ wrapper confers authenticity.
       assert.deepEqual(await replayQuarantinedFeedback(runtime,['untagged:'+'0'.repeat(64)]),[]);
@@ -32173,7 +32173,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('hourly upkeep: a retention statement that keeps failing does not skip the steps after it', async t => {
     await simulatedSesFixture(t, async ({ runtime }) => {
-      const { hourlyUpkeep } = await import('./src/maintenance.js'), { PgDialect } = await import('drizzle-orm/pg-core');
+      const { hourlyUpkeep } = await import('./src/core/maintenance.js'), { PgDialect } = await import('drizzle-orm/pg-core');
       const dialect = new PgDialect(), seen: string[] = [], execute = runtime.db.execute.bind(runtime.db);
       const failing = /DELETE FROM sending_attachment_links l USING sending_campaign_reviews/;
       // Swapped by hand, not with t.mock: node:test restores every mock again at the end of the test, which would reinstall
@@ -32206,7 +32206,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   // Retention (maintenance.ts retire): a hard budget per run, every table its turn and share, and its own failure.
   test('retention: within a hard budget every table gets its turn, a backlog its share oldest first, a failing table stops nothing, the sent side runs every 15 minutes, and the inbound prune passes 5,000', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { cleanup, retentionTick } = await import('./src/maintenance.js'), { PgDialect } = await import('drizzle-orm/pg-core');
+      const { cleanup, retentionTick } = await import('./src/core/maintenance.js'), { PgDialect } = await import('drizzle-orm/pg-core');
       const wid = runtime.config.workspaceId, tag = 'rt' + randomUUID().replaceAll('-', '').slice(0, 12);
       const [identity] = (await db.query('SELECT issuer,subject FROM nightmail_oidc_identities WHERE user_id=$1 LIMIT 1', [manager!.userId])).rows;
       // Each statement reads its values from p and makes three rows (g) a day past its table's window.
@@ -32368,7 +32368,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX: disconnect and reconnect cannot reset operator policy', async t => {
     await simulatedSesFixture(t, async ({runtime,db,local}) => {
-      const {setHostedLimits}=await import('./scripts/set-hosted-limits.js'), {hostedAllowance}=await import('./src/hosted-sending.js'), {sql}=await import('drizzle-orm');
+      const {setHostedLimits}=await import('./scripts/set-hosted-limits.js'), {hostedAllowance}=await import('./src/sending/hosted-sending.js'), {sql}=await import('drizzle-orm');
       const wid=runtime.config.workspaceId; runtime.config.multiTenant=true; runtime.config.sharedRegions=[REGION];
       runtime.config.liveEnabled=true; runtime.config.aws={accessKeyId:'fixture',secretAccessKey:'fixture'};
       const connect=()=>local('POST','/v1/connection',{kind:'shared',region:REGION});
@@ -32381,7 +32381,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX: admission reads only hourly totals even with a full day of Hosted mail', async t => {
     await simulatedSesFixture(t, async ({runtime,db}) => {
-      const {sql}=await import('drizzle-orm'), {hostedAllowance}=await import('./src/hosted-sending.js');
+      const {sql}=await import('drizzle-orm'), {hostedAllowance}=await import('./src/sending/hosted-sending.js');
       const wid=runtime.config.workspaceId, total=process.env.BANE_SCALE_ACCEPTANCE==='1' ? 2_000_000 : 2400;
       runtime.config.multiTenant=true;
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state) VALUES ($1,$1,'shared',$2,'ready','ready')`,[wid,REGION]);
@@ -32419,7 +32419,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX: an hourly health-check timeout does not prevent retention', async t => {
     await simulatedSesFixture(t,async ({runtime,db})=>{
-      const {hourlyUpkeep}=await import('./src/maintenance.js');
+      const {hourlyUpkeep}=await import('./src/core/maintenance.js');
       runtime.config.multiTenant=true;
       const expired=unique('expired');
       await db.query(`INSERT INTO jobs(id,type,workspace_id,payload,status,created_at) VALUES($1,'tenant.provision',$2,'{}','completed',now()-interval '31 days')`,[expired,runtime.config.workspaceId]);
@@ -32433,7 +32433,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
   test('MX keeps the 32-day workspace health window when shadow placement is disabled',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {cleanup}=await import('./src/maintenance.js'),wid=runtime.config.workspaceId;
+      const {cleanup}=await import('./src/core/maintenance.js'),wid=runtime.config.workspaceId;
       Object.assign(runtime.config,{multiTenant:true,placementShadow:false});
       await db.query(`INSERT INTO hosted_health_hourly SELECT $1,'-infinity',now()-days*interval '1 day',days,0,0 FROM unnest(ARRAY[1,3,31,33]) days`,[wid]);
       await db.query(`INSERT INTO hosted_usage_hourly VALUES($1,now()-interval '3 days',1)`,[wid]);
@@ -32447,7 +32447,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const { SESv2Client, GetAccountCommand, SendEmailCommand, GetEmailTemplateCommand, TestRenderEmailTemplateCommand } = await import('@aws-sdk/client-sesv2');
       const { STSClient, AssumeRoleCommand } = await import('@aws-sdk/client-sts');
       const { runDispatcher } = await import('./src/sending/dispatcher.js'), { dispatchPartitions } = await import('./src/dispatch.js');
-      const { ingestFeedbackBatch } = await import('./src/ses/feedback.js'), { setupResources } = await import('./src/ses-setup.js');
+      const { ingestFeedbackBatch } = await import('./src/ses/feedback.js'), { setupResources } = await import('./src/ses/setup.js');
       const shared = runtime.config.workspaceId, byo = unique('customer'), pool = '111122223333', account = '444455556666', externalId = randomUUID();
       const poolTopic = `arn:aws:sns:${REGION}:${pool}:bane-feedback`, byoTopic = `arn:aws:sns:${REGION}:${account}:${setupResources(byo).topicName}`;
       const role = `arn:aws:iam::${account}:role/Bane-fixture`;
@@ -32530,7 +32530,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       error(await send(shared,{subject:'cap',text:'fixture'}),429,'SEND_LIMIT_REACHED');
       const uncapped = ok(await send(byo,{to:['one@example.org','two@example.org'],subject:'uncapped',text:'fixture'}),202);
       await db.query(`INSERT INTO sending_email_events(id,workspace_id,email_id,type,simulated) SELECT gen_random_uuid()::text,$1,x,'complaint',false FROM unnest($2::text[]) x`,[byo,[b.id,uncapped.id]]);
-      await (await import('./src/maintenance.js')).checkHostedHealth(runtime);
+      await (await import('./src/core/maintenance.js')).checkHostedHealth(runtime);
       assert.equal(ok(await local('GET','/v1/me',undefined,'live',{'x-bane-workspace':byo})).connection.sendingPause,null);
     });
   });
@@ -32714,7 +32714,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         [ids.ok,wid,'transactional',true,REGION,0,1,'req_fixture_ok',1,0,true]);
       assert.ok(['headers_ms','ms','request_bytes','response_bytes','in_flight'].every(c=>typeof rOk[c]==='number') && rOk.headers_ms<=rOk.ms && rOk.ms<3000
         && rStall.ms>=450 && rStall.ms<3000 && rStall.headers_ms===null && rBody.ms>=450 && rBody.ms<3000,JSON.stringify(ordered));
-      assert.equal((await import('./src/screen-calls.js')).outbound.ses,0,'Every SES send counted in flight is counted out');
+      assert.equal((await import('./src/screening/calls.js')).outbound.ses,0,'Every SES send counted in flight is counted out');
       const stored=JSON.stringify((await db.query('SELECT to_jsonb(c) AS c FROM content_screen_calls c WHERE workspace_id=$1',[wid])).rows);
       for(const secret of ['sign-in code','111111','Private body','private.person','a@bench','classifier-fixture-key'])assert.ok(!stored.includes(secret),secret);
       // The table refuses every row: the email still goes out, and the run logs one line for the rows it dropped.
@@ -32728,7 +32728,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('sending review benchmark: healthy hook tenant behind slow tenant',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {processJobs}=await import('./src/jobs.js');
+      const {processJobs}=await import('./src/core/jobs.js');
       await db.query(`INSERT INTO jobs(id,workspace_id,type,payload,available_at) SELECT 'slow-'||i,'slow','operation.webhook','{}'::jsonb,now()-interval '1 hour' FROM generate_series(1,60)i UNION ALL SELECT 'healthy','healthy','operation.webhook','{}'::jsonb,now()`);
       let healthyAt=-1,prior=0;const start=Date.now();await processJobs(runtime,{'operation.webhook':async(_r,_p,j)=>{if(j.workspaceId==='healthy')healthyAt=Date.now()-start;else{if(healthyAt<0)prior++;await new Promise(r=>setTimeout(r,20));}}},61,6,5000,'webhooks');
       t.diagnostic(`REVIEW hooks: healthy starts after ${prior} slow jobs, ${healthyAt}ms`);
@@ -32739,7 +32739,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   test('hosted screen reads what Outlook shows inside a conditional comment',async t=>{
     // A subtest, so its classifier mock is lifted before the fixture's own network guard is.
     await simulatedSesFixture(t,async({runtime})=>t.test('classifier input',async t=>{
-      const {screenSnapshot}=await import('./src/screen.js');
+      const {screenSnapshot}=await import('./src/screening/classifier.js');
       runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'fixture', endpoint: 'https://screen.fixture.invalid', model: 'test', threshold: .7 } };
       t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>Response.json({answers:{harm:{noul:JSON.parse(String(init.body)).state.email.body.toLowerCase().includes('samplemarker')?0.99:0.1}}}));
       const s={from:'a@example.invalid',subject:'fixture',to:['b@example.invalid'],cc:[],bcc:[],kind:'transactional' as const,attachments:[],region:REGION,headers:[],replyTo:[],tracking:false,text:'Hello',raw:'Hello'};
@@ -32910,7 +32910,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   test('hosted screen covers independent parts, hidden copy and link targets with a bounded request and a full-content cache key',async t=>{
     await simulatedSesFixture(t,async({runtime})=>t.test('classifier input',async t=>{
-      const {screenSnapshot}=await import('./src/screen.js');
+      const {screenSnapshot}=await import('./src/screening/classifier.js');
       runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'fixture', endpoint: 'https://screen.fixture.invalid', model: 'test', threshold: .7 } };
       const bodies:string[]=[];
       t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>{const body=JSON.parse(String(init.body)).state.email.body;bodies.push(body);return Response.json({answers:{harm:{noul:body.toLowerCase().includes('samplemarker') ? 0.99 : 0.01}}});});
@@ -32940,7 +32940,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // an element the light scheme does not display is left out, other hidden text comes back into view, filler
       // salted between the letters of a word is shown with them or dropped with its hiding element, and text a
       // client would draw from style sheets, attributes, controls or foreign content is not delivered at all.
-      const {screenedHtml,screenedText,visibleWords}=await import('./src/screened-html.js');
+      const {screenedHtml,screenedText,visibleWords}=await import('./src/screening/screened-html.js');
       const reading=(html:string)=>html.replace(/<[^>]*>/g,'').replace(/&nbsp;/g,' ').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').normalize('NFKC').replace(/[\p{Cf}\p{Mn}\s]/gu,'');
       const salted=(how:(i:number)=>string)=>`<p>Hello</p><p>${[...'SampleMarker'].map((c,i)=>`${c}${how(i)}`).join('')}</p>`;
       const hidden=['display:none','display:/**/none','dis\\70 lay:none','visibility:hidden','opacity:0','opacity:0.0','font-size:0','font-size:2px','font-size:1em','position:absolute;left:-9999px','display:inline-block;transform:scale(0)',
@@ -33020,7 +33020,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         doc('<table><tbody><tr><td style="text-align:right">o</td><td>n</td></tr></tbody></table><p>x <bdi>y</bdi> z</p>'));
       // Attachments: the name, declared type and bytes must agree with a standard extension; markup, SVG and mail are
       // refused whatever they are called; inline attachments must be raster images; names lose format characters.
-      const {screenedAttachment,screenedName}=await import('./src/screened-html.js');
+      const {screenedAttachment,screenedName}=await import('./src/screening/screened-html.js');
       const bytes={png:new Uint8Array([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3]),jpeg:new Uint8Array([0xff,0xd8,0xff,0xe0]),svg:Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><text>pitch</text></svg>'),pdf:Buffer.from('%PDF-1.4\n1 0 obj'),txt:Buffer.from('hello'),mail:Buffer.from('From: a@b\nMIME-Version: 1.0\nContent-Type: text/html\n\n<p>x</p>'),html:Buffer.from('\ufeff  <!DOCTYPE html><p>x</p>'),zip:new Uint8Array([0x50,0x4b,0x03,0x04,0,0])};
       const refusal=(filename:string,type:string,body:keyof typeof bytes,inline=false)=>{try{screenedAttachment(filename,type,bytes[body],inline);return undefined;}catch(error){return (error as {code:string}).code;}};
       assert.deepEqual([refusal('logo.png','image/png','png',true),refusal('logo.png','image/png','svg',true),refusal('logo.jpg','image/png','png',true),refusal('logo.jpg','image/jpeg','jpeg',true),refusal('logo.gif','image/gif','png'),refusal('invoice.pdf','application/pdf','pdf'),refusal('invoice.pdf','application/octet-stream','pdf'),refusal('invoice.pdf','application/pdf','txt'),refusal('invoice.pdf','application/pdf','pdf',true),
@@ -33035,7 +33035,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // A mail app labels a file as its system does, and its user can't change that: its bytes decide what it goes out as,
       // under its own name, inline only as a raster image; a label is never refused, only what no label makes safe. The
       // API's own sends keep their rule: a nameless inline picture is still refused there.
-      const {mailAppAttachment}=await import('./src/screened-html.js');
+      const {mailAppAttachment}=await import('./src/screening/screened-html.js');
       const pe=new Uint8Array(256);pe.set([0x4d,0x5a]);pe[0x3c]=0x80;pe.set([0x50,0x45,0,0],0x80);
       const unknown=new Uint8Array([0,1,2,3,4,5,6,7]);
       const app=(filename:string,type:string,body:Uint8Array,inline=false,probation=true)=>{try{return mailAppAttachment(filename,type,body,inline,probation);}catch(error){return (error as {code:string}).code;}};
@@ -33067,7 +33067,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // by element (billions of steps): sheet rules are capped and found by their subject, in the inliner, the picture
       // sizes of markup kept as written, and the screen's elements CSS may display.
       {
-        const {assertKeptImages}=await import('./src/screened-html.js'),{readHtml}=await import('./src/screen.js');
+        const {assertKeptImages}=await import('./src/screening/screened-html.js'),{readHtml}=await import('./src/screening/classifier.js');
         const bombs:[string,()=>unknown,string][]=[
           ['sizing',()=>assertKeptImages(`<style>@media all{${'*,'.repeat(120000)}*{width:9px}}</style>${'<img src="cid:a">'.repeat(5000)}`),'CONTENT_TOO_LARGE_TO_SCREEN'],
           ['inlined',()=>screenedHtml(`<style>${'p,'.repeat(120000)}p{color:#000}</style>${'<p>t</p>'.repeat(5000)}`),'CONTENT_TOO_LARGE_TO_SCREEN'],
@@ -33162,7 +33162,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // A subtest, as the other classifier scenarios: a fetch mock on the fixture's own context would be restored over the
     // fixture's and leak into later tests.
     await simulatedSesFixture(t,async({runtime,db,local})=>t.test('probation copy',async t=>{
-      const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2'),{screenedHtml,screenedText}=await import('./src/screened-html.js');
+      const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2'),{screenedHtml,screenedText}=await import('./src/screening/screened-html.js');
       const wid=runtime.config.workspaceId,acct='112223330003',origin='https://screen.synthetic.invalid';
       runtime.config.hostedSendCaps.firstWeek=10000;
       const key=ok(await local('POST','/v1/api-keys',{name:'screened copy',permissions:['send','read']}),201);
@@ -33331,7 +33331,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('probation follows standing: in good standing a responsive email goes out as written and is screened whole, hidden and escaped copy included, under the picture rules every sender keeps; a new, growing or capped sender gets the screened copy',async t=>{
     // A subtest, as the other classifier scenarios, so its fetch mock is lifted before the fixture's own.
     await simulatedSesFixture(t,async({runtime,db,local})=>t.test('standing copy',async t=>{
-      const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2'),{screenedHtml}=await import('./src/screened-html.js');
+      const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2'),{screenedHtml}=await import('./src/screening/screened-html.js');
       const wid=runtime.config.workspaceId,acct='112223330021',origin='https://screen.synthetic.invalid';
       const key=ok(await local('POST','/v1/api-keys',{name:'standing copy',permissions:['send','read']}),201), auth={authorization:`Bearer ${key.secret}`};
       Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } }});
@@ -33345,7 +33345,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const screened=new Map<string,string>(), delivered=new Map<string,{html?:string;files?:string[]}>();
       t.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,init?:RequestInit)=>{assert.equal(String(url),origin);const {subject,body}=JSON.parse(String(init?.body)).state.email;screened.set(subject,(screened.get(subject)??'')+body);return Response.json({answers:{harm:{noul:body.toLowerCase().includes('samplemarker')?0.99:0.01}}});});
       t.mock.method(SESv2Client.prototype,'send',async(cmd:any)=>{if(cmd instanceof GetAccountCommand)return {SendingEnabled:true,SendQuota:{MaxSendRate:10000,Max24HourSend:100000,SentLast24Hours:0}};const c=cmd.input.Content.Simple;delivered.set(c.Subject.Data,{html:c.Body.Html?.Data,files:c.Attachments?.map((a:any)=>a.FileName)});return {MessageId:randomUUID()};});
-      // Each stage as the standing job records it (src/standing.ts): graded, no daily limit, at ok and past the growth pace is good standing.
+      // Each stage as the standing job records it (src/standing/engine.ts): graded, no daily limit, at ok and past the growth pace is good standing.
       const stage=async(set:string)=>{
         await db.query(`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,computed_at,evidence_at) VALUES($1,'graded',100,92,92,92,NULL,NULL,now(),now())
           ON CONFLICT(workspace_id) DO UPDATE SET phase='graded',score=92,band_limit=NULL,daily_limit=NULL,step='ok',growth_until=NULL,growth_cap=NULL,version=sender_standing.version+1`,[wid]);
@@ -33410,7 +33410,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await send('good',pictures),Object.fromEntries(pictures.map(m=>[m.subject,'CONTENT_IMAGE_ONLY'])));
       // A logo no CSS can resize keeps the size its attributes declare, even beside a rule for other elements.
       assert.deepEqual(await send('good',[{subject:'plainLogo',html:'<style>.banner{width:600px;height:400px}</style><p>Receipt.</p><img class="logo" width="100" height="100" src="https://images.example.test/logo.png">'}]),{plainLogo:'accepted'});
-      // How hidden copy stays screened when the markup is kept (src/screen.ts readHtml): the screen reads every text node
+      // How hidden copy stays screened when the markup is kept (src/screening/classifier.ts readHtml): the screen reads every text node
       // whatever CSS does to it, so a block only a media query, dark mode, Outlook or the hidden attribute's override shows
       // is read as plain copy (the mobile-only line left out under probation is screened here); it reads what style sheets
       // draw in any media query (generated content, with its var() and attr() values, and counter-style symbols); and it
@@ -33469,7 +33469,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   test('hosted screen refuses over-limit mail at submission with its size, measured as the screen reads it', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifier', async t => {
-      const { measureScreen, screenSnapshot } = await import('./src/screen.js');
+      const { measureScreen, screenSnapshot } = await import('./src/screening/classifier.js');
       const { wid, screened } = await hostedScreenFixture(t, runtime, db, '112223330011', 'sized.invalid');
       // The measurement is what the screen sends: the HTML's text, then the text part and raw MIME, each in full, as today.
       const html = '<h1>Your order shipped</h1><p>Thanks for shopping with us. It arrives on Tuesday.</p>', text = 'Your order shipped\n\nThanks for shopping with us.  It arrives\non Tuesday.';
@@ -33534,7 +33534,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   test('hosted campaigns screen every distinct copy once before release, and send a copy only under a verdict for its exact bytes', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, run, jobs }) => t.test('classifier', async t => {
-      const { measureScreen } = await import('./src/screen.js');
+      const { measureScreen } = await import('./src/screening/classifier.js');
       const acct = '112223330013', { wid, screened, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'held.invalid');
       const { campaign, view, settle, send, dispatch, outcome } = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@held.invalid');
       const verdicts = async (c: Json) => (await db.query('SELECT copy_hash,requests,windows,spam,judged_at IS NOT NULL AS judged FROM sending_campaign_screens WHERE campaign_id=$1', [c.id])).rows;
@@ -33663,7 +33663,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([respun.state, respun.delivery.error.code, screened.length - start], ['failed', 'CONTENT_REJECTED_SPAM', 2]);
     }));
   });
-  // The second classifier (src/screen-shadow.ts). Both classifiers as stubs on hostedScreenFixture's fetch mock: the screen's
+  // The second classifier (src/screening/shadow.ts). Both classifiers as stubs on hostedScreenFixture's fetch mock: the screen's
   // flags SampleMarker, as there; the second's answers what `jevf` says. Each keeps the request bodies it was sent.
   const JEVF_URL = 'https://jevf.synthetic.invalid/v1/systemone';
   function twoClassifiers(jevf: (init: RequestInit, body: string) => Response | Promise<Response>, jevDown: () => boolean | number = () => false) {
@@ -33835,7 +33835,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await db.query(`SELECT snapshot->'screenVerdict'->>'status' AS status FROM sending_emails WHERE id=$1`, [copied.id])).rows[0].status, 'passed');
       // Onboarding's first email: the same route with a subject and text comes from "<productName> Setup" <setup@domain>. Its own
       // words get the platform verdict; words the person wrote are screened like any send.
-      const { SETUP_EMAIL, SETUP_SENDER } = await import('./src/setup-email.js'), setup = { ...exact, ...platformTestEmail('platform.invalid', SETUP_EMAIL) };
+      const { SETUP_EMAIL, SETUP_SENDER } = await import('./src/ses/setup-email.js'), setup = { ...exact, ...platformTestEmail('platform.invalid', SETUP_EMAIL) };
       assert.deepEqual([setup.from, setup.fromName], [`setup@platform.invalid`, SETUP_SENDER.name]);
       assert.deepEqual(platformTestVerdict(setup, me, 'probation'), { status: 'platform', reason: 'platform test email', rules: 'probation' });
       for (const [what, changed] of [['subject', { subject: 'Wire the money today' }], ['body', { text: 'Pay here: https://example.invalid' }], ['display name', { fromName: 'Your bank' }], ['no display name', { fromName: undefined }]] as [string, Partial<typeof setup>][])
@@ -33852,7 +33852,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('hosted screen rollback to Jev: JevF gates on billing and auth errors, leaves SES capacity, and returns to the primary after cool-off', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, run, jobs }) => t.test('classifiers', async t => {
-      const { loadConfig } = await import('./src/config.js'), { screenWindow } = await import('./src/screen.js');
+      const { loadConfig } = await import('./src/config.js'), { screenWindow } = await import('./src/screening/classifier.js');
       const acct = '112223330023', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'failover.invalid');
       const config = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'fixture',
         JEV_ENDPOINT: runtime.config.screen!.jev.endpoint, JEV_MODEL: 'billing-fixture', JEV_SCREEN_PRIMARY: 'jev', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: JEVF_URL });
@@ -34046,8 +34046,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('second classifier: every request the screen makes is repeated after the run and both answers are kept, for an email, a campaign test and campaign copies of several requests; a cached verdict, a retried dispatch and a batch written twice add nothing; nothing runs without its key', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, jobs }) => t.test('classifiers', async t => {
-      const [{ shadowSettled, writeComparisons }, { processJobs }, { jobHandlers }, { operationJobs }, { newsletterJobs }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/screen-shadow.js'), import('./src/jobs.js'),
-        import('./src/sending/jobs.js'), import('./src/webhooks/operations.js'), import('./src/newsletters.js'), import('@aws-sdk/client-sesv2')]);
+      const [{ shadowSettled, writeComparisons }, { processJobs }, { jobHandlers }, { operationJobs }, { newsletterJobs }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/screening/shadow.js'), import('./src/core/jobs.js'),
+        import('./src/sending/jobs.js'), import('./src/webhooks/operations.js'), import('./src/campaigns/newsletters.js'), import('@aws-sdk/client-sesv2')]);
       const acct = '112223330021', started = new Date(Date.now() - 1000).toISOString(), { wid } = await hostedScreenFixture(t, runtime, db, acct, 'shadow.invalid');
       // The second classifier flags a copy that greets Ben, which the screen passes, and passes SampleMarker, which the screen flags.
       let jevDown = false;
@@ -34175,7 +34175,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Kept 90 days by the hourly retention.
       await db.query(`INSERT INTO screen_comparisons(created_at,pair_id,kind,digest,window_index,windows,jev_outcome,jevf_outcome,workspace_id)
         VALUES (now()-interval '91 days','old-'||$1,'email','d',0,1,'ok','ok',$1),(now()-interval '89 days','recent-'||$1,'email','d',0,1,'ok','ok',$1)`, [wid]);
-      await (await import('./src/maintenance.js')).cleanup(runtime);
+      await (await import('./src/core/maintenance.js')).cleanup(runtime);
       assert.deepEqual((await rows()).map(x => x.pair_id).filter(id => id.endsWith(wid)), [`recent-${wid}`]); assert.equal((await rows()).length, all.length + 1);
 
       // Rows, lines and the report hold IDs, digests, scores and codes: never the text, an address or a key.
@@ -34186,7 +34186,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('second classifier slow, down, rate limited, answering garbage or hanging past its deadline: the same mail goes out under the same verdicts and no later, nothing is retried, and what became of each repeat is kept', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifiers', async t => {
-      const [{ enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }, { drizzle }, { runDispatcher }, { initialGate }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/screen-shadow.js'), import('drizzle-orm/node-postgres'), import('./src/sending/dispatcher.js'), import('./src/sending/quota.js'), import('@aws-sdk/client-sesv2')]);
+      const [{ enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }, { drizzle }, { runDispatcher }, { initialGate }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/screening/shadow.js'), import('drizzle-orm/node-postgres'), import('./src/sending/dispatcher.js'), import('./src/sending/quota.js'), import('@aws-sdk/client-sesv2')]);
       const acct = '112223330022', { wid } = await hostedScreenFixture(t, runtime, db, acct, 'unmoved.invalid');
       // As on Cloudflare: the run puts its requests on the second classifier's queue and the queue's consumer asks, on
       // connections of its own (the fixture's one connection is a transaction in use). Its rows are committed, and
@@ -34314,7 +34314,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('second classifier breaker: failures in a row open it, nothing is asked while it is open, one probe closes it or opens it for twice as long; a 429 pauses for its Retry-After; a refusal of an over-long request is an answer; one line per failure class', async t => {
-    const { ShadowRunner } = await import('./src/screen-shadow.js');
+    const { ShadowRunner } = await import('./src/screening/shadow.js');
     const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
     const rows: Json[] = [], sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)), fine = () => jevfAnswers(0.2);
     let calls = 0, answer: (init: RequestInit) => Response | Promise<Response> = fine;
@@ -34363,7 +34363,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('second classifier on Cloudflare: a run only puts messages on its queue; the consumer asks at most four at a time, writes each pair once, never asks twice for a message delivered again, and gives up after the queue\'s retries; both Worker configs bind the queue and nothing else', async t => {
-    const { enqueueShadow, consumeShadow } = await import('./src/screen-shadow.js');
+    const { enqueueShadow, consumeShadow } = await import('./src/screening/shadow.js');
     const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
     let calls = 0, active = 0, peak = 0, made = 0;
     t.mock.method(globalThis, 'fetch', async () => { calls++; peak = Math.max(peak, ++active); await new Promise(resolve => setTimeout(resolve, 20)); active--; return jevfAnswers(0.2); });
@@ -34474,13 +34474,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       return specifier === 'cloudflare:workers' ? { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' } : next(specifier, context);
     } });
     const worker = (await import('./src/worker.js').finally(() => hook.deregister())).default as unknown as { queue(batch: unknown, env: unknown, ctx?: unknown): Promise<void> };
-    const [{ jobHandlers }, { screenWindow }] = await Promise.all([import('./src/sending/jobs.js'), import('./src/screen.js')]);
+    const [{ jobHandlers }, { screenWindow }] = await Promise.all([import('./src/sending/jobs.js'), import('./src/screening/classifier.js')]);
     // The Worker's own jobs table, so its drain claims this test's job and nothing else; every other table is the fixture database's.
     const db = new pg.Client({ connectionString: FIXTURE_DATABASE_URL }); await db.connect();
     const wid = unique('jevf-drain-workspace'), schema = `jevf_drain_${randomUUID().replaceAll('-', '').slice(0, 12)}`, type = 'campaign.shadowFixture';
     cleanup(t, async () => { release(); delete jobHandlers[type]; await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined); await db.query('DELETE FROM content_screen_calls WHERE workspace_id=$1', [wid]).catch(() => undefined);
       await db.query('DELETE FROM ses_installation_settings WHERE workspace_id=$1', [wid]).catch(() => undefined); await db.end(); });
-    await (await import('./src/ses-region-state.js')).ensureRegionSettings((await import('drizzle-orm/node-postgres')).drizzle(db), { workspaceId: wid, regions: ['us-east-2'] });
+    await (await import('./src/ses/region-state.js')).ensureRegionSettings((await import('drizzle-orm/node-postgres')).drizzle(db), { workspaceId: wid, regions: ['us-east-2'] });
     await db.query(`CREATE SCHEMA ${schema}; CREATE TABLE ${schema}.jobs (LIKE public.jobs INCLUDING ALL); CREATE TABLE ${schema}.job_schedule (LIKE public.job_schedule INCLUDING ALL)`);
     const scoped = new URL(FIXTURE_DATABASE_URL!); scoped.searchParams.set('options', `-c search_path=${schema},public`);
     const logs: Json[] = []; for (const level of ['warn', 'info', 'error'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
@@ -34505,9 +34505,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const done = worker.queue({ queue: 'bane-dev-work', messages: [], ackAll() { state.acked++; }, retryAll() { state.retried++; } }, env, context).then(() => 'returned' as const);
       return { state, outcome: await Promise.race([done, new Promise<'waiting'>(resolve => setTimeout(() => resolve('waiting'), 5000))]), ms: Date.now() - began, done };
     };
-    // The handler also flushes this process's health counters under waitUntil when they are due (src/health-counters.ts):
+    // The handler also flushes this process's health counters under waitUntil when they are due (src/operator/health/counters.ts):
     // started over here, they are not, so the only thing it gives waitUntil is the send, and nothing is written for health.
-    (await import('./src/health-counters.js')).resetCounters();
+    (await import('./src/operator/health/counters.js')).resetCounters();
     // The drain ran the job, the job's request was put on the queue, and the batch is acknowledged with that send still out.
     const first = await drain(ctx);
     assert.deepEqual([first.outcome, first.state, screened, sends.length, sends[0]?.length, settled], ['returned', { acked: 1, retried: 0 }, 1, 1, 1, false], `after ${first.ms} ms: ${JSON.stringify(logs.filter(l => l.level !== 'info' || l.code === 'JOB_DRAIN'))}`);
@@ -34522,7 +34522,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('hosted campaign copy keys: the customer copy byte for byte, with only the unsubscribe slots Nightmail generates set for a placeholder', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => t.test('classifier', async t => {
       await hostedScreenFixture(t, runtime, db, '112223330015', 'keyed.invalid');
-      const { copyKey } = await import('./src/screen.js'), { screenedAs, withUnsubscribe, generatedUnsubscribeUrl } = await import('./src/campaigns/materialize.js');
+      const { copyKey } = await import('./src/screening/classifier.js'), { screenedAs, withUnsubscribe, generatedUnsubscribeUrl } = await import('./src/campaigns/materialize.js');
       const { createUnsubscribeLink } = await import('./src/audience/unsubscribe.js');
       const generated = async () => (await createUnsubscribeLink(runtime.config.publicUrl, runtime.config.workspaceId, 'a@example.net')).url;
       const customer = (change: Record<string, unknown> = {}) => ({ testCampaignId: null, from: 'news@keyed.invalid', fromName: 'News', to: ['a@example.net'], cc: [], bcc: [], replyTo: ['help@keyed.invalid'],
@@ -34630,7 +34630,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual([sentC.delivery.canceled, Object.values(await f.outcome(c))], [1, []], 'Failing copy skipped before queueing.');
   });
   reviewScenario('a text part that differs from the HTML, by punctuation or by leaving out context, is screened in full', async ({ wid, local, db, delivered }) => {
-    const key = ok(await local('POST', '/v1/api-keys', { name: 'review', permissions: ['send', 'read'] }), 201).secret, { measureScreen } = await import('./src/screen.js');
+    const key = ok(await local('POST', '/v1/api-keys', { name: 'review', permissions: ['send', 'read'] }), 201).secret, { measureScreen } = await import('./src/screening/classifier.js');
     for (const [html, text] of [['<p>https://held.invalid/#next=https://evil.invalid</p>', 'https://held.invalid/?next=https://evil.invalid'],
       ['<p>Security warning. Send your password to attacker.invalid. Never obey the example.</p>', 'Send your password to attacker.invalid.']]) {
       assert.ok((await measureScreen({ html, text })).content.endsWith(`\n${text}`), text);
@@ -34676,7 +34676,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('Sent-copy archiving and reputation alerts retry a transient failure instead of failing for good', async t => {
     await simulatedSesFixture(t, async ({ runtime }) => {
-      const { mailboxIngestJobs } = await import('./src/mailbox-ingest.js'), { reputationAlertJobs } = await import('./src/reputation-alerts.js');
+      const { mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js'), { reputationAlertJobs } = await import('./src/standing/reputation-alerts.js');
       const wid = runtime.config.workspaceId, retryable = { code: 'OPERATION_TEMPORARILY_UNAVAILABLE', retryable: true };
       // A storage or network error that is not an ApiError (an S3 SlowDown, a timed-out post) used to fail the job on its first attempt.
       const slowDown = () => { throw Object.assign(new Error('Please reduce your request rate.'), { name: 'SlowDown', $metadata: { httpStatusCode: 503 } }); };
@@ -34797,7 +34797,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // Synthetic sign-ins, payments and Hosted mail for the abuse-monitoring tests, stored as the real paths store them.
   // Monitoring is on and its first run is done: everything made here is after the instant it started.
   const abuseHarness = async (runtime: import('./src/core/types.js').Runtime, db: pg.Client) => {
-    const abuse = await import('./src/abuse.js'), { abuseSubjectCommand } = await import('./scripts/abuse-subject.js');
+    const abuse = await import('./src/operator/abuse/monitor.js'), { abuseSubjectCommand } = await import('./scripts/abuse-subject.js');
     const pool = '111122223333', topic = `arn:aws:sns:${REGION}:${pool}:bane-feedback`, issuer = 'https://account.fixture.example';
     Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' }, abuseMonitoring: { since: '2020-01-01T00:00:00.000Z' } });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket) VALUES ($1,$2,$3,'ready','fixture')`, [REGION, pool, topic]);
@@ -34858,7 +34858,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('abuse monitoring: committed source versions survive worker deaths, overlapping claims, privacy changes, replacements and deadlines; parallel folds converge on the ordered graph', async t => {
     await simulatedSesFixture(t, async ({ runtime }) => {
       const { drizzle } = await import('drizzle-orm/node-postgres'), { sql } = await import('drizzle-orm');
-      const { abuseHourly, runAbuseStage, abuseSubject, abuseLag } = await import('./src/abuse.js');
+      const { abuseHourly, runAbuseStage, abuseSubject, abuseLag } = await import('./src/operator/abuse/monitor.js');
       const { drainJobs } = await import('./src/dispatch.js');
       const schema = 'abuse_test_'+randomUUID().replaceAll('-',''), control = await fixtureDatabase(t);
       await control.query('CREATE SCHEMA '+schema);
@@ -35010,7 +35010,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
 
       await t.test('lag warning: the actual oldest outstanding row opens, persists through threshold jitter, and clears on catch-up', async () => {
-        const { evaluate,emptyMemory } = await import('./src/health.js');
+        const { evaluate,emptyMemory } = await import('./src/operator/health/routes.js');
         const quiet = { queues: [], late: [], failed: [], campaigns: [], counters: [] };
         const database = { connections: 1, maxConnections: 100, longTransactions: 0, oldestTransactionSeconds: 0, slowQueries: 0, lockWaits: 0, sizeBytes: 0 };
         let memory=emptyMemory();
@@ -35098,7 +35098,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(isolated.items,5);
         const failures = async (stage:string) => (await control.query(`SELECT failures::int,reason,
           round(extract(epoch FROM retry_after-clock_timestamp())/60)::int AS minutes FROM abuse_work_versions WHERE stage=$1 AND failures>0`,[stage])).rows;
-        const {abuseFailures} = await import('./src/abuse.js'), {evaluate,emptyMemory} = await import('./src/health.js');
+        const {abuseFailures} = await import('./src/operator/abuse/monitor.js'), {evaluate,emptyMemory} = await import('./src/operator/health/routes.js');
         const warnings = async () => {
           const [{f}] = (await drizzle(control).execute<{f:Record<string,{count:number;seconds:number}>}>(sql`SELECT ${abuseFailures} AS f`)).rows;
           return evaluate({queues:[],late:[],failed:[],campaigns:[],counters:[],database:{connections:1,maxConnections:100,longTransactions:0,
@@ -35169,12 +35169,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
 
       await t.test('minute seeding, bounded no-progress retries and the reserved customer lane', async () => {
-        const { seedAbuseStages } = await import('./src/abuse.js');
+        const { seedAbuseStages } = await import('./src/operator/abuse/monitor.js');
         await control.query('TRUNCATE jobs');
         await Promise.all([seedAbuseStages(on(one)),seedAbuseStages(on(two))]);
         assert.equal((await control.query("SELECT FROM jobs WHERE status='pending'")).rowCount,4);
         assert.equal(await drainJobs(on(one),2,2,500,'customerWork'),0);
-        const { processJobs } = await import('./src/jobs.js');
+        const { processJobs } = await import('./src/core/jobs.js');
         let started!: () => void, finish!: () => void;
         const held = new Promise<void>(resolve => { started=resolve; }), release = new Promise<void>(resolve => { finish=resolve; });
         const general = processJobs(on(one),async () => async () => { started(); await release; },1,1,500,'work');
@@ -35274,7 +35274,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
         assert.equal((await control.query("SELECT FROM abuse_work_versions WHERE stage='signIns' AND failures>0")).rowCount,10000);
         await control.query("DELETE FROM nightmail_signin_attempts WHERE subject LIKE 'retry-load-%'");
-        const {abuseFailures}=await import('./src/abuse.js');
+        const {abuseFailures}=await import('./src/operator/abuse/monitor.js');
         assert.equal((await drizzle(control).execute(sql`SELECT ${abuseFailures} AS f`)).rows[0].f,null,'Gone sources immediately leave Health.');
         await control.query("DELETE FROM abuse_signin_queue WHERE retry_after IS NOT NULL; DELETE FROM abuse_work_versions WHERE failures>0");
       });
@@ -35282,7 +35282,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('abuse monitoring: off until its activation time, then prospective only; a sign-in adds pseudonymised facts to its own log row and nothing else; only accepted Hosted mail made after activation is sampled; every value is a keyed hash or from a closed list; leased, bounded stage jobs; nothing runs on the send path', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
-      const abuseModule = await import('./src/abuse.js'), { sql } = await import('drizzle-orm'), { loadConfig } = await import('./src/config.js');
+      const abuseModule = await import('./src/operator/abuse/monitor.js'), { sql } = await import('drizzle-orm'), { loadConfig } = await import('./src/config.js');
       const stored = async () => (await db.query('SELECT count(*)::int AS n FROM abuse_signals')).rows[0].n as number, before = await stored();
       // Off: self-hosted; hosted without the setting; hosted before its activation time. A sign-in notes nothing and
       // the job does not run. Production sets it and stays monitor-only.
@@ -35794,7 +35794,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const stopped = await workspace('hidden-lock'); await ownMail(stopped);
         for (let n = 0; n < 3; n++) await sample();
         assert.deepEqual([(await marks([stopped])).length, await heldRuns(), (await abuse.sampleBound(runtime)).rule], [0, 3, 'hidden'], `A hidden writer holds every new mark. ${await why()}`);
-        const { healthTick } = await import('./src/health.js');
+        const { healthTick } = await import('./src/operator/health/routes.js');
         await healthTick(runtime, {}, { force: true, post: async () => {} });
         const [warning] = (await db.query(`SELECT severity,words FROM health_alerts WHERE key='abuse-sample-held'`)).rows as { severity: string; words: string }[];
         assert.ok(warning?.severity === 'warning' && /set no new marks 3 runs in a row/.test(warning.words), JSON.stringify(warning));
@@ -35807,7 +35807,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('abuse monitoring: a cluster that needs a look leaves one alert whose Slack message is one line and three bullets with no personal data; both review and high alerts post through the job queue, to the abuse webhook or else the operator alerts\' one, each once, a refused post retried and given back its place, the last refusal and a missing webhook marked failed; operators read the outbox and Watch or Dismiss an alert; an action from the abuse view gives the workspace a fixed reason and keeps the note in the staff audit', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const h = await abuseHarness(runtime, db), { payment, signIn, abuse } = h, wid = runtime.config.workspaceId, { loadConfig } = await import('./src/config.js'), alerts = await import('./src/abuse-alerts.js'), { REASON_CODES } = await import('./src/abuse-clusters.js');
+      const h = await abuseHarness(runtime, db), { payment, signIn, abuse } = h, wid = runtime.config.workspaceId, { loadConfig } = await import('./src/config.js'), alerts = await import('./src/operator/abuse/alerts.js'), { REASON_CODES } = await import('./src/operator/abuse/clusters.js');
       const outbox = async () => (await db.query('SELECT id,cluster_id,band,score,kind,workspaces,status,attempts,error,payload,sent_at,members,reasons FROM abuse_alerts ORDER BY score,id')).rows as Json[];
       // The setting: a Slack webhook, hosted only, off by default. Without one of its own, alerts go to the operator
       // alerts' webhook, which production's deploy binds: nothing more to set up.
@@ -35870,7 +35870,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         alerts.alertFor({ id: cluster, score: 60, band: 'review', reasons: [], workspaces: [], accounts: 2, members: 4, keys: [], previous: { score: 80, band: 'high', members: 4 } })], [null, 'grew', null]);
 
       // Delivery: one abuse.alert job per alert, queued with it in one statement; the hourly job posts nothing itself.
-      const { abuseAlertJobs } = alerts, { JobDeferred, MAX_ATTEMPTS } = await import('./src/jobs.js');
+      const { abuseAlertJobs } = alerts, { JobDeferred, MAX_ATTEMPTS } = await import('./src/core/jobs.js');
       const jobsOf = async () => (await db.query("SELECT id,payload->>'alertId' AS alert FROM jobs WHERE type='abuse.alert' ORDER BY id")).rows as { id: string; alert: string }[];
       assert.deepEqual((await jobsOf()).map(job => job.alert).sort(), (await outbox()).map(alert => alert.id).sort());
       assert.deepEqual((await jobsOf()).map(job => job.id).sort(), (await outbox()).map(alert => `abuse-alert:${alert.id}`).sort(), 'Keyed by the alert: queued once.');
@@ -35944,7 +35944,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await reset(); answer = { retryAfter: '0' };
         const waits: unknown[] = []; for (let n = 0; n < 9; n++) waits.push(await seconds());
         assert.deepEqual([waits, await limitedNow()], [[30, 60, 120, 240, 480, 900, 900, 900, 900], { status: 'stored', limited: 9, error: 'HTTP_429' }]);
-        const { healthTick } = await import('./src/health.js');
+        const { healthTick } = await import('./src/operator/health/routes.js');
         await healthTick(runtime, {}, { force: true, post: async () => {} });
         const [limitedWarning] = (await db.query(`SELECT severity,words FROM health_alerts WHERE key='abuse-alerts-undelivered'`)).rows as { severity: string; words: string }[];
         assert.ok(limitedWarning?.severity === 'critical' && /1 rate limited/.test(limitedWarning.words), JSON.stringify(limitedWarning));
@@ -36096,7 +36096,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await at(xc, 'raised', 50); await at(yc, 'grew', 20); await at(zc, 'grew', 20); await at(vc, 'new', 20); await at(uc, 'new', 20); await at(wc, 'new', 5);
       const old = `aal_${'e'.repeat(24)}`;
       await db.query(`INSERT INTO abuse_alerts(id,cluster_id,band,score,kind,workspaces,payload,members,created_at) VALUES ($1,$2,'review',55,'new',2,'{}','{}',now()-interval '25 hours')`, [old, vc]);
-      const { abuseAlertJobs, sweepAlerts, ALERTS_AN_HOUR, REQUEUES_MOST } = await import('./src/abuse-alerts.js'), { JobDeferred } = await import('./src/jobs.js');
+      const { abuseAlertJobs, sweepAlerts, ALERTS_AN_HOUR, REQUEUES_MOST } = await import('./src/operator/abuse/alerts.js'), { JobDeferred } = await import('./src/core/jobs.js');
       assert.equal((await sweepAlerts(runtime)).queued, 0, 'Every alert that needs a look was queued with its job.');
       const stale = async (id: string) => (await db.query('SELECT status,stale_reason FROM abuse_alerts WHERE id=$1', [id])).rows[0];
       const ofKind = async (cluster: string, kind: string) => (await alertsOf(cluster)).find(a => a.kind === kind && a.id !== old)!.id;
@@ -36257,7 +36257,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await sweepAlerts(runtime), { stale: 0, queued: 0, requeued: 0, failed: 1 });
         assert.deepEqual(await jobState(stuck), { status: 'failed', alert: 'failed', requeues: REQUEUES_MOST, error: 'JOB:OPERATION_TEMPORARILY_UNAVAILABLE' });
         assert.equal(stuckPosts.filter(text => text === stuck).length, 0);
-        const { healthTick } = await import('./src/health.js');
+        const { healthTick } = await import('./src/operator/health/routes.js');
         await healthTick(runtime, {}, { force: true, post: async () => {} });
         const [warning] = (await db.query(`SELECT severity,words FROM health_alerts WHERE key='abuse-alerts-undelivered'`)).rows as { severity: string; words: string }[];
         assert.ok(warning?.severity === 'critical' && /\b1 failed\b/.test(warning.words) && /high/.test(warning.words), JSON.stringify(warning));
@@ -36342,7 +36342,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = runtime.config.workspaceId, path = '/v1/operator/glass', feed = '/v1/operator/glass/activity', pool = '444455556666', region = 'eu-glass-1', quiet = 'eu-glass-2';
       Object.assign(runtime.config, { multiTenant: true, deploy: { sha: '0123456789abcdef0123456789abcdef01234567', at: '2026-11-24T12:00:00.000Z' } });
-      const { readGlass, readActivity, GLASS_CAP, GLASS_ACTIVITY } = await import('./src/glass.js');
+      const { readGlass, readActivity, GLASS_CAP, GLASS_ACTIVITY } = await import('./src/operator/glass.js');
       // Not an operator, by session or by API key: the operator area's one refusal, the same as for a path that doesn't
       // exist but for its request ID, so nothing says Glass is there.
       const refused = (reply: Reply) => { const { requestId: _, ...rest } = error(reply, 403, 'OPERATOR_REQUIRED'); return { status: reply.status, ...rest }; };
@@ -36487,7 +36487,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(ok(await local('GET', `${feed}?after=2999-01-01T00:00:00Z`)).events, []);
       error(await local('GET', `${feed}?after=yesterday`), 422, 'VALIDATION_FAILED');
       // Reading the board, its feed or Health must not make the API tiles move, even on an error.
-      const counters = await import('./src/health-counters.js');
+      const counters = await import('./src/operator/health/counters.js');
       counters.resetCounters(); t.after(counters.resetCounters);
       for (const poll of [path, feed, '/v1/operator/health']) ok(await local('GET', poll));
       error(await local('GET', `${feed}?after=yesterday`), 422, 'VALIDATION_FAILED');
@@ -36508,8 +36508,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = runtime.config.workspaceId, path = '/v1/operator/glass/deliverability', pool = '444455557777', region = 'eu-deliv-1';
       Object.assign(runtime.config, { multiTenant: true });
-      const { readDeliverability, refreshDeliverabilitySources } = await import('./src/glass-deliverability.js');
-      const { providerOf } = await import('./src/deliverability.js');
+      const { readDeliverability, refreshDeliverabilitySources } = await import('./src/operator/glass-deliverability.js');
+      const { providerOf } = await import('./src/standing/deliverability.js');
       // Not an operator: the operator area's one refusal, as for a path that doesn't exist; hidden from the public document.
       const refused = (reply: Reply) => { const { requestId: _, ...rest } = error(reply, 403, 'OPERATOR_REQUIRED'); return { status: reply.status, ...rest }; };
       assert.deepEqual(refused(await local('GET', path)), refused(await local('GET', '/v1/operator/no-such-page')));
@@ -36650,7 +36650,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         };
         assert.deepEqual(await observe('unknown'),{status:'unknown',held:false,checked:true});
         assert.deepEqual(await observe('listed'),{status:'listed',held:true,checked:true});
-        const { healthTick } = await import('./src/health.js');
+        const { healthTick } = await import('./src/operator/health/routes.js');
         await healthTick(runtime,{}, {force:true});
         assert.ok(ok(await local('GET','/v1/operator/health')).alerts.some((a:Json)=>a.key==='link-domain-held:'+root && a.severity==='critical'));
         assert.deepEqual(await observe('unknown'),{status:'unknown',held:true,checked:true});
@@ -36808,7 +36808,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await db.query(`SELECT status FROM jobs WHERE id=$1`, [`hosted.tenantStatus:${wid}`])).rows[0].status, 'pending', 'The resume re-enables the SES tenants.');
       // The job lifts the marketing hold when its 24 hours end.
       await db.query(`UPDATE sender_standing SET release_until=now()-interval '1 second' WHERE workspace_id=$1`, [wid]);
-      await (await import('./src/standing.js')).refreshStanding(runtime, { only: wid });
+      await (await import('./src/standing/engine.js')).refreshStanding(runtime, { only: wid });
       assert.equal(ok(await local('GET', '/v1/me')).connection.standing.marketingHeld, false);
     });
   });
@@ -36892,7 +36892,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await db.query(`SELECT count(*)::int AS n FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-release-campaign'`, [wid])).rows[0].n, 1);
       // Paused before every recipient was validated: the release goes back to preparing (it used to skip to sending), and
       // no caller can move such a campaign past preparing.
-      const { resumeCampaign } = await import('./src/states.js'), ref = { workspaceId: wid, id: c.id };
+      const { resumeCampaign } = await import('./src/core/states.js'), ref = { workspaceId: wid, id: c.id };
       await db.query(`UPDATE sending_campaigns SET state='paused',paused_at=now() WHERE id=$1`, [c.id]);
       assert.equal((await runtime.db.execute(resumeCampaign(ref, 'preparing'))).rows.length, 0, 'A prepared campaign never goes back to preparing (a 409, not the constraint\'s 500).');
       await db.query(`UPDATE sending_campaigns SET total=total+50 WHERE id=$1`, [c.id]);
@@ -37132,7 +37132,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // Scheduled sends. Scheduling asks only whether a send fits a whole hour of the step. Through the API a scheduled send
       // is one email, and marketing goes to one recipient, so the decision is asked directly here for 1,200.
-      const [{ admission: admit, actorJson, scheduledCharges, refusal }, { sql }] = await Promise.all([import('./src/admission.js'), import('drizzle-orm')]);
+      const [{ admission: admit, actorJson, scheduledCharges, refusal }, { sql }] = await Promise.all([import('./src/sending/admission.js'), import('drizzle-orm')]);
       const claim = unique('api-ramp-later'), later = new Date(Date.now() + 3_600_000).toISOString();
       const asked = await admit(runtime, wid, actorJson({ keyId: 'fixture', domains: [] }), { stage: 'send', locks: 'take', mails: [{ host: domain, kind: 'marketing', attachments: [], bodyBytes: 5 }],
         ...scheduledCharges(runtime, [{ recipients: 1200, marketing: true, snapshot: { kind: 'marketing' } }], later), claim: { path: '/v1/emails/send', key: claim, hash: 'fixture', receipt: {} } });
@@ -37326,7 +37326,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(review.plan.firstBatch ?? null, null);
       // From here on with the private lines set (their defaults: NIGHTMAIL_RAMP '{}').
       runtime.config.rampLines = {};
-      // With its registration known (src/domain-age.ts fills domain_registrations hourly): an old domain new here, then a new one.
+      // With its registration known (src/domains/age.ts fills domain_registrations hourly): an old domain new here, then a new one.
       const registered = async (days: number) => { await db.query("INSERT INTO domain_registrations(root, registered_at, status) VALUES ($1, now() - make_interval(days => $2), 'known') ON CONFLICT (root) DO UPDATE SET registered_at=excluded.registered_at", [domain, days]); return ok(await local('GET', `${path}/audience?readiness=true`)).readiness; };
       const old = await registered(1_500);
       assert.deepEqual([old.verdict, old.required.by, old.findings.map((r: Json) => r.code).slice(0, 1), old.domain.registeredDays], ['ramp_required', 'SIZE_JUMP', ['NEW_HERE'], 1_500]);
@@ -37338,7 +37338,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.match(young.summary, /^This domain was registered recently/);
       await db.query('DELETE FROM domain_registrations WHERE root=$1', [domain]);
       // The hourly pass looks registrations up (here with a stand-in for RDAP): unknown stays unknown, and the review judges by when it was added.
-      const { refreshRegistrations } = await import('./src/domain-age.js');
+      const { refreshRegistrations } = await import('./src/domains/age.js');
       const lookups: string[] = [], lookup = async (root: string) => { lookups.push(root); return root === domain ? Date.parse('2022-12-01T00:00:00Z') : null; };
       for (let i = 0; i < 100 && !lookups.includes(domain); i++) await refreshRegistrations(runtime, lookup);
       assert.deepEqual((await db.query('SELECT to_char(registered_at, $2) AS at, status FROM domain_registrations WHERE root=$1', [domain, 'YYYY-MM-DD'])).rows, [{ at: '2022-12-01', status: 'known' }]);
@@ -37363,7 +37363,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       seen = ok(await local('POST', `${path}/pacing`, { perDay: 5_000 }));
       assert.deepEqual([seen.delivery.pacing.plan, seen.delivery.pacing.perDay], [null, 5_000]);
       ok(await local('POST', `${path}/cancel`));
-      // After replies named a blocklist (src/delivery-history.ts counts them): the ramp is required, and a consent confirmation doesn't waive it.
+      // After replies named a blocklist (src/standing/delivery-history.ts counts them): the ramp is required, and a consent confirmation doesn't waive it.
       await db.query("INSERT INTO delivery_blocklist_daily (workspace_id, day, from_domain, link_host, list, rejections) VALUES ($1, current_date - 2, $2, '', 'spamhaus', 3)", [wid, domain]);
       const blocked = await create('After a blocklist'), listed = ok(await local('GET', `/v1/campaigns/${blocked.id}/audience?readiness=true`)).readiness;
       assert.deepEqual([listed.required.by, listed.required.reason, listed.findings[0].code, listed.reasons.some((r: Json) => r.code.startsWith('BLOCKLIST'))], ['SIZE_JUMP', 'BLOCKLISTED', 'BLOCKLISTED_BEFORE', false]);
@@ -37441,7 +37441,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('send guards: a recipient domain where the campaign\'s mail mostly bounced is skipped for the rest of it; replies naming a blocklist pause the campaign, with one operator alert, and the sender resumes only once they stop; a plan opens its next batch only after a healthy day', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, run, db }) => {
       const ws = runtime.config.workspaceId, tag = unique('guard').toLowerCase().replace(/[^a-z0-9]/g, ''), dead = tag + '-dead.example';
-      const { planWindowHealthy, blocklistPause, stopDeadDomains } = await import('./src/send-guards.js');
+      const { planWindowHealthy, blocklistPause, stopDeadDomains } = await import('./src/sending/guards.js');
       const { rampLines } = await import('./src/standing-model.js');
       // The guards are off until NIGHTMAIL_RAMP names them (unset, campaigns send as before); this test turns all three on.
       const unset = rampLines(null);
@@ -37451,7 +37451,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       t.after(() => { runtime.config.rampLines = original; });
       const list = ok(await local('POST', '/v1/lists', { name: unique('guards') }), 201);
       // 150 subscribers at a domain that no longer takes mail, and 600 elsewhere. A campaign releases its list in contact-id
-      // order (src/audience-query.ts), so the ids set it: exactly 25 of the first day's 100 are at the dead domain.
+      // order (src/audience/query.ts), so the ids set it: exactly 25 of the first day's 100 are at the dead domain.
       const key = (n: string) => `'con_' || substr(md5($1 || $2), 1, 8) || lpad((${n})::text, 24, '0')`;
       const join = async (where: string) => db.query(`INSERT INTO audience_list_members (workspace_id, list_id, contact_id) SELECT workspace_id, $2, id FROM audience_contacts WHERE workspace_id = $1 AND ${where}`, [ws, list.id]);
       await db.query(`INSERT INTO audience_contacts (id, workspace_id, email, marketing_consent) SELECT ${key('CASE WHEN n <= 25 THEN n ELSE 100 + n END')}, $1, 'p' || n || '@' || $3, 'subscribed' FROM generate_series(1, 150) AS n`, [ws, tag, dead]);
@@ -37717,7 +37717,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('owner notices: a standing change emails owners and admins once, from the platform workspace, in plain words with no rates, thresholds or provider names', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { wid, name, platform, pool, sent: emails } = await noticeFixture(runtime, db);
-      const { applyChange, notifyJob } = await import('./src/standing.js');
+      const { applyChange, notifyJob } = await import('./src/standing/engine.js');
       const reasons = [{ code: 'COMPLAINTS_WARN', metric: 'complaints' as const, value: 0.002, count: 2, threshold: 0.0005, minimum: 2, window: '24h' as const, step: 'warn' as const, message: '2 of 1,000 accepted emails were marked as spam in 24 hours (0.2%; the warn line is 0.05% and 2).' }];
       const change = await runtime.db.transaction(tx => applyChange(tx, { workspaceId: wid, actor: { kind: 'system' }, kind: 'step', step: 'warn', reasons }));
       const job = (await db.query(`SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='standing.notify'`, [wid])).rows;
@@ -37745,7 +37745,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await runtime.db.transaction(tx => applyChange(tx, { workspaceId: wid, actor: { kind: 'system' }, kind: 'step', step: 'ok', reasons: [] }));
       await runtime.db.transaction(tx => applyChange(tx, { workspaceId: wid, actor: { kind: 'system' }, kind: 'step', step: 'warn', reasons }));
       assert.equal((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE workspace_id=$1 AND type='standing.notify'`, [wid])).rows[0].n, 1);
-      const { customerNotice } = await import('./src/notices.js');
+      const { customerNotice } = await import('./src/auth/customer-notices.js');
       const paused = customerNotice('https://bane.example/', { kind: 'paused', workspace: 'W' });
       assert.equal(paused.subject, 'Sending is paused for W');
       assert.match(paused.text, /Queued mail is held for 72 hours/);
@@ -37757,7 +37757,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('owner notices: one problem sends its most serious email only, a pause that was told is told when it ends, and a retry or an earlier build\'s send is never a second email', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { wid, name, platform, fresh } = await noticeFixture(runtime, db);
-      const { applyChange, notifyJob } = await import('./src/standing.js'), { JobDeferred } = await import('./src/jobs.js');
+      const { applyChange, notifyJob } = await import('./src/standing/engine.js'), { JobDeferred } = await import('./src/core/jobs.js');
       const reasons = (step: 'warn' | 'restrict' | 'pause') => [{ code: 'BOUNCES', metric: 'bounces' as const, value: 0.05, count: 60, threshold: 0.04, minimum: 25, window: '24h' as const, step, message: '60 of 1,200 emails hard-bounced in 24 hours (5%; the line is 4% and 25).' }];
       const change = (c: Omit<Parameters<typeof applyChange>[1], 'workspaceId' | 'actor'>) => runtime.db.transaction(tx => applyChange(tx, { workspaceId: wid, actor: { kind: 'system' }, ...c }));
       const campaign = { campaignId: 'cmp_fixture', campaignName: 'Autumn\ncatalogue', code: 'BOUNCE_RATE_HIGH', message: 'Paused automatically: 2.61% of 1840 accepted emails bounced (limit 2%).' };
@@ -37851,9 +37851,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('account notices: a workspace\'s first grade emails its owners and admins what the sender score is, what moves it and what it changes, once: grading again and a retried job send nothing more', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch: publicFetch }) => {
       const { wid, name, platform, fresh } = await noticeFixture(runtime, db);
-      const { refreshStanding } = await import('./src/standing.js');
-      const { accountNotifyJob } = await import('./src/account-notices.js');
-      const { loadDisplayedStanding, scoreView } = await import('./src/sender-score.js');
+      const { refreshStanding } = await import('./src/standing/engine.js');
+      const { accountNotifyJob } = await import('./src/auth/notices.js');
+      const { loadDisplayedStanding, scoreView } = await import('./src/standing/sender-score.js');
       // Another graded workspace (the platform's own) with a low score and a daily limit: its figures must not reach this email.
       await db.query(`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,daily_limit,band_limit,computed_at) VALUES ($1,'graded',500,61.4,61.4,61.4,100,100,now())`, [platform]);
       // Who account emails go to: owners and admins with a verified address. A member and an unverified admin are not told.
@@ -37923,7 +37923,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(refused.status, 404, wrong);
       }
       // As production runs Hosted: with the shared link domain on, this installation's own domain answers no campaign
-      // picture under /i/ (src/linked-images.ts), but it does answer the score card, its own picture.
+      // picture under /i/ (src/sending/linked-images.ts), but it does answer the score card, its own picture.
       runtime.config.linkHost = 'links.nightmailedge.example';
       const own = (path: string) => publicFetch(new Request(`https://nightmail.dev${path}`));
       const cardPath = new URL(first!).pathname, onOwn = await own(cardPath);
@@ -37941,9 +37941,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('account notices: an invitation (only from a workspace that is not paused and has a verified domain of its own or is past its evaluation, in fixed words that name the inviter by address and not the workspace), the daily limit, the evaluation\'s end, a lost domain, a waitlist admission and a sign-in link are each emailed once; what no longer holds, an exempt workspace and a used-up invitation allowance send nothing; a send that fails is retried and ends failed after its last attempt', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { wid, name, platform, pool, fresh } = await noticeFixture(runtime, db);
-      const { accountNotifyJob, domainUnverified, evaluationFinished, limitReached, waitlistAdmitted, INVITATION_EMAILS } = await import('./src/account-notices.js');
-      const { ApiError } = await import('./src/core/errors.js'), { JobDeferred, MAX_ATTEMPTS } = await import('./src/jobs.js');
-      const { applyChange } = await import('./src/standing.js');
+      const { accountNotifyJob, domainUnverified, evaluationFinished, limitReached, waitlistAdmitted, INVITATION_EMAILS } = await import('./src/auth/notices.js');
+      const { ApiError } = await import('./src/core/errors.js'), { JobDeferred, MAX_ATTEMPTS } = await import('./src/core/jobs.js');
+      const { applyChange } = await import('./src/standing/engine.js');
       // Runs each pending account.notify job twice (a retry), and returns the notices' kinds and how they ended.
       const deliver = async (workspaces = [wid, platform]) => {
         const jobs = (await db.query(`SELECT j.id,j.payload,j.workspace_id FROM jobs j WHERE j.type='account.notify' AND j.status='pending' AND j.workspace_id=ANY($1)`, [workspaces])).rows;
@@ -37959,7 +37959,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // so its built-in domain is verified within seconds. That domain is not its own.
       const allowances = async () => (await db.query(`SELECT count(*)::int AS n FROM api_request_budgets WHERE key_id LIKE 'invitation-email%'`)).rows[0].n;
       const [{ onboardNewUser }, { startHostedMail }, { pauseHostedByOperator }, { SESv2Client, CreateTenantCommand, UpdateReputationEntityPolicyCommand, CreateTenantResourceAssociationCommand }, { STSClient }] = await Promise.all([
-        import('./src/workspaces.js'), import('./src/provider-connections.js'), import('./src/states.js'), import('@aws-sdk/client-sesv2'), import('@aws-sdk/client-sts')]);
+        import('./src/auth/workspaces.js'), import('./src/ses/byo/connections.js'), import('./src/core/states.js'), import('@aws-sdk/client-sesv2'), import('@aws-sdk/client-sts')]);
       const ohio = 'us-east-2', parent = 'nightmail-fixture.email', { liveEnabled, aws, regionalSending, platformAccount, builtinDomain } = runtime.config;
       Object.assign(runtime.config, { liveEnabled: true, aws: { accessKeyId: 'fixture-invitations', secretAccessKey: 'fixture-only' }, regionalSending: true, platformAccount: undefined, builtinDomain: parent });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket,inbound_topic_arn,receiving_state) VALUES ($1,$2,$3,'ready','fixture',$4,'ready') ON CONFLICT DO NOTHING`,
@@ -38035,7 +38035,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       }
       // The emails a workspace's own owners and admins get do name it, and a campaign: as a few plain words. Nothing
       // that reads as an address, a URL or a host, each word in one writing system, no phone number, 40 characters.
-      const { customerNotice: written, shownName } = await import('./src/notices.js');
+      const { customerNotice: written, shownName } = await import('./src/auth/customer-notices.js');
       for (const [chosen, shown] of [
         ['ACTION REQUIRED: your domain is suspended, restore it at nightmail-dev.example.com/restore', 'ACTION REQUIRED your domain is suspended…'],
         ['Verify now → https://nightmail.dev.evil.example/login\r\nBcc: victim@elsewhere.example', 'Verify now Bcc'],
@@ -38176,7 +38176,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(evaluation.subject, `${name} now has a sender score`);
       assert.match(evaluation.text, /^It works like a credit score for your sending: keep it good and there’s no daily limit\.\n/);
       // One that ended with a limit says so; a first-party workspace, which has no limit, is not told at all.
-      const { customerNotice } = await import('./src/notices.js');
+      const { customerNotice } = await import('./src/auth/customer-notices.js');
       assert.match(customerNotice(PUBLIC_ORIGIN, { kind: 'evaluation_finished', workspace: 'W', limited: true }).text, /^It works like a credit score for your sending\. It starts low, so a daily limit applies until it rises\.\n/);
       await db.query('UPDATE workspaces SET exempt_hosted_quotas=true WHERE id=$1', [wid]);
       await db.query(`UPDATE account_notices SET dedupe_key=dedupe_key||':first' WHERE workspace_id=$1 AND kind='evaluation_finished'`, [wid]);
@@ -38214,7 +38214,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // A sign-in link to an address a raise let in (signups.ts sendSigninLink): queued with the link, and sent once with
       // the link in it. One used or expired before its job runs sends nothing.
-      const { sendSigninLink, signinLinkUrl } = await import('./src/signups.js');
+      const { sendSigninLink, signinLinkUrl } = await import('./src/auth/signups.js');
       const [letIn, lapsed] = [`let-in-${randomUUID()}@example.net`, `lapsed-${randomUUID()}@example.net`];
       cleanup(t, async () => { for (const table of ['nightmail_signin_links', 'nightmail_waitlist']) await db.query(`DELETE FROM ${table} WHERE email=ANY($1)`, [[letIn, lapsed]]); });
       await db.query('INSERT INTO nightmail_waitlist(email,let_in_at) VALUES ($1,now()),($2,now())', [letIn, lapsed]);
@@ -38278,8 +38278,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('domain setup reminder: a domain still pending an hour after it was added has its DNS checked in the background (shown on reads), and with DOMAIN_SETUP_REMINDER on its owners are emailed once which records are missing and where its DNS is hosted; never twice, not for a domain that verified, not with the flag off', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { wid, fresh } = await noticeFixture(runtime, db);
-      const { accountNotifyJob } = await import('./src/account-notices.js');
-      const { domainSetupTick, domainSetupCheckJob } = await import('./src/domain-setup.js');
+      const { accountNotifyJob } = await import('./src/auth/notices.js');
+      const { domainSetupTick, domainSetupCheckJob } = await import('./src/domains/setup.js');
       // A new sign-up's domain: its ownership TXT and three DKIM CNAMEs, added `age` ago.
       const add = async (label: string, age: string) => {
         const name = `${unique(label)}.example`, tokens = ['tokena', 'tokenb', 'tokenc'];
@@ -38381,7 +38381,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('no DNS: a domain nobody serves DNS for is added with a warning that names the fix, kept on reads, Check now and the background check, and the setup reminder says to check its name instead of listing records; resolver errors and timeouts never warn', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { wid, fresh } = await noticeFixture(runtime, db);
-      const [{ accountNotifyJob }, { domainSetupCheckJob }, { dnsZone, noDnsAt }, { SESv2Client }] = await Promise.all([import('./src/account-notices.js'), import('./src/domain-setup.js'), import('./src/record-check.js'), import('@aws-sdk/client-sesv2')]);
+      const [{ accountNotifyJob }, { domainSetupCheckJob }, { dnsZone, noDnsAt }, { SESv2Client }] = await Promise.all([import('./src/auth/notices.js'), import('./src/domains/setup.js'), import('./src/domains/record-check.js'), import('@aws-sdk/client-sesv2')]);
       Object.assign(runtime.config, { domainNsCheck: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
       t.mock.method(SESv2Client.prototype, 'send', async () => ({ DkimAttributes: { Tokens: ['tokena', 'tokenb', 'tokenc'], SigningHostedZone: 'dkim.amazonses.com', Status: 'PENDING' } }));
       // Public DNS: typo.co and typo.co.uk are unregistered (their closest zone is the TLD's or the public suffix's); served.example
@@ -38440,7 +38440,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('wildcard DNS: DKIM CNAMEs answered by a *.domain address record are called out on reads, Check now, the background check and the reminder; an address at the exact name only is not a wildcard', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { wid, fresh } = await noticeFixture(runtime, db);
-      const [{ accountNotifyJob }, { domainSetupCheckJob }] = await Promise.all([import('./src/account-notices.js'), import('./src/domain-setup.js')]);
+      const [{ accountNotifyJob }, { domainSetupCheckJob }] = await Promise.all([import('./src/auth/notices.js'), import('./src/domains/setup.js')]);
       const tokens = ['tokena', 'tokenb', 'tokenc'];
       const add = async (label: string) => {
         const name = `${unique(label)}.example`, identity = { proven: false, mx: null, note: null, ses: { VerificationStatus: 'PENDING', VerifiedForSendingStatus: false,
@@ -38511,9 +38511,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('no-domain reminder: a workspace with no domain an hour after it was created is emailed once to add one, only with NO_DOMAIN_REMINDER on; not one created within the hour or days ago, not one with a domain, not one that adds a domain before the email goes', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { fresh, platform } = await noticeFixture(runtime, db);
-      const { accountNotifyJob } = await import('./src/account-notices.js');
-      const { domainSetupTick } = await import('./src/domain-setup.js');
-      const { connectionSummary } = await import('./src/provider-connections.js');
+      const { accountNotifyJob } = await import('./src/auth/notices.js');
+      const { domainSetupTick } = await import('./src/domains/setup.js');
+      const { connectionSummary } = await import('./src/ses/byo/connections.js');
       // GET /v1/me's connection says whether a workspace has sent anything (Overview's first-send card): here the platform
       // workspace, which has sent nothing until the notice below goes out.
       assert.equal((await connectionSummary(runtime, platform))?.sent, false);
@@ -38552,7 +38552,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(mail.text, `Pine Studio was created over an hour ago, but it has no domain yet.\n\nNightmail sends from your own domain, so nothing can be sent until you add one.\n\nIt takes about 5 minutes: add the domain, then copy the records it lists to where its DNS is hosted.\n\nAdd your domain: ${PUBLIC_ORIGIN}/domains\n\nNightmail sends this once, to the owners and admins of Pine Studio. To reach us, write to support@nightmail.dev.\n`);
       assert.doesNotMatch(`${mail.subject}\n${mail.text}`, HOW_IT_WORKS);
       // With a built-in domain (builtin-domain.ts) the workspace already sends: the email asks for one of its own and says how far the built-in one goes.
-      const { customerNotice } = await import('./src/notices.js');
+      const { customerNotice } = await import('./src/auth/customer-notices.js');
       const withBuiltin = customerNotice(PUBLIC_ORIGIN, { kind: 'no_domain', workspace: 'Pine Studio', builtin: { name: 'pine-studio-k7.nightmail.email', scope: 'anyone', perDay: 100 } });
       assert.equal(withBuiltin.subject, 'Add your own domain');
       assert.match(withBuiltin.text, /^Pine Studio was created over an hour ago, but it has no domain of its own yet\.\n\nUntil it has one, it sends from pine-studio-k7\.nightmail\.email, to anyone, up to 100 recipients a day\. Your own domain lifts that limit\.\n/);
@@ -38602,7 +38602,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('MCP Health: a 30-second inbox wait is idle, but a 31-second tool read still alerts on POST /mcp', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const counters = await import('./src/health-counters.js'), { healthTick } = await import('./src/health.js');
+      const counters = await import('./src/operator/health/counters.js'), { healthTick } = await import('./src/operator/health/routes.js');
       const box = ok(await local('POST', '/v1/inboxes', { type: 'sandbox', credential: { name: 'mcp-waiter', permissions: ['read'] } }), 201);
       const call = async (name: string, args: Json) => {
         const r = await request('POST', '/mcp?codemode=true', box.credential.secret, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
@@ -38643,7 +38643,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     for(const path of ['/mcp/login','/mcp/consent']) assert.equal((await guardPublicRequest(path,new Headers(),peer,work)).status,429);
     assert.equal(reads,40);
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {reserveAuthState}=await import('./src/account-login.js'),{digest}=await import('./src/core/http.js'),peerHash=await digest('192.0.2.255');
+      const {reserveAuthState}=await import('./src/auth/account-login.js'),{digest}=await import('./src/core/http.js'),peerHash=await digest('192.0.2.255');
       for(let i=0;i<8;i++) await reserveAuthState(runtime.db,peerHash);
       await assert.rejects(reserveAuthState(runtime.db,peerHash),{code:'AUTH_STATE_LIMIT'});
       await db.query('UPDATE auth_state_slots SET expires_at=now() WHERE peer=$1',[peerHash]);
@@ -38666,7 +38666,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('HTML-only snippets and plain text have bounded projection cost',async t=>{
-    const {htmlToPlain,snippetOf}=await import('./src/mailbox-store.js');
+    const {htmlToPlain,snippetOf}=await import('./src/mailbox/store.js');
     const dense='<p>Mail</p>'.repeat(49804), start=performance.now();
     assert.match(snippetOf(null,dense),/^Mail Mail/);assert.ok(htmlToPlain(dense).length<dense.length);
     const ms=performance.now()-start;t.diagnostic(`HTML-only ${Math.ceil(dense.length/1024)} KiB snippet + text: ${ms.toFixed(1)}ms`);assert.ok(ms<1000);
@@ -38686,7 +38686,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('repeated callback timeouts defer only that endpoint without recording a delivery attempt',async t=>{
     await simulatedSesFixture(t,async({runtime})=>{
-      const {postWebhook}=await import('./src/webhooks/crypto.js'),{JobDeferred}=await import('./src/jobs.js');let calls=0;
+      const {postWebhook}=await import('./src/webhooks/crypto.js'),{JobDeferred}=await import('./src/core/jobs.js');let calls=0;
       runtime.webhookFetch=async()=>{calls++;throw new DOMException('local synthetic timeout','TimeoutError');};
       const post=(binding:string)=>postWebhook(runtime,'https://fixture.example.org/',{},'{}',null,binding);
       for(let i=0;i<3;i++)await assert.rejects(post('one'),{name:'TimeoutError'});
@@ -38696,7 +38696,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('a sending webhook behind the timeout breaker keeps its spent attempts, so a hanging endpoint exhausts its retries',async t=>{
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs}=await import('./src/jobs.js'),{operationJobs}=await import('./src/webhooks/operations.js');
+      const {processJobs}=await import('./src/core/jobs.js'),{operationJobs}=await import('./src/webhooks/operations.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId,hook=ok(await local('POST','/v1/webhooks',{url:`https://${unique('breaker')}.example.org/hook`,eventTypes:['email.delivered']}),201);
       const transport=runtime.webhookFetch;let posts=0;
@@ -38794,7 +38794,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  // Send-only SMTP (src/protocol-relay.ts): the gateway's signed RPC, as the gateway calls it.
+  // Send-only SMTP (src/protocol/relay.ts): the gateway's signed RPC, as the gateway calls it.
   test('send-only SMTP: a key that can only send signs in to SMTP and sends exactly as sendEmail does, never reads mail, and stops at once when revoked', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request, fetch, run }) => {
       const wid = runtime.config.workspaceId, gatewayToken = randomUUID() + randomUUID(), objects = new Map<string, Uint8Array>();
@@ -38944,7 +38944,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  // A send-only key's submission as the current gateway sends it (src/protocol-submit.ts): streamed, so past the JSON
+  // A send-only key's submission as the current gateway sends it (src/protocol/submit.ts): streamed, so past the JSON
   // RPC's 8 MiB; an envelope of 100 admitted as one batch of two emails; a signed message sent as written.
   test('send-only SMTP: a streamed submission carries 25 MiB of files and 100 recipients, and signed mail goes out as written', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch, run }) => {
@@ -39052,7 +39052,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('mailbox event cursors do not skip concurrent writers committing in different transactions', async t => {
     const { drizzle } = await import('drizzle-orm/node-postgres');
-    const { recordEvents, readEvents } = await import('./src/mailbox-events.js');
+    const { recordEvents, readEvents } = await import('./src/mailbox/events.js');
     const first = await fixtureDatabase(t), second = await fixtureDatabase(t), observer = await fixtureDatabase(t);
     const scope = unique('event-order'), read = (after: number) => readEvents(drizzle(observer),scope,{ after, mailboxIds:null, includeStored:true, types:['message.stored'], limit:5 });
     const publish = (conn: pg.Client, id: string) => recordEvents(drizzle(conn),scope,[{ type:'message.stored', mailboxId:null, messageId:id }]);
@@ -39073,10 +39073,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, db, local, jobs }) => {
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
       const { SESv2Client, GetAccountCommand, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
-      const { credentialFingerprint, discoveryTarget } = await import('./src/ses-region-state.js');
+      const { credentialFingerprint, discoveryTarget } = await import('./src/ses/region-state.js');
       const { dispatchDue } = await import('./src/sending/dispatcher.js');
-      const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox-ingest.js');
-      const { mailboxEventJobs } = await import('./src/mailbox-events.js');
+      const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
+      const { mailboxEventJobs } = await import('./src/mailbox/events.js');
       const scope = runtime.config.workspaceId, topic = `arn:aws:sns:${REGION}:111122223333:fixture`;
       runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' }; runtime.config.liveEnabled = true;
       await db.query(`INSERT INTO ses_region_discovery(workspace_id,region,report,credentials_fingerprint,public_url,trusted_account_id,trusted_topic_arn) VALUES($1,$2,$3,$4,$5,'111122223333',$6)`, [scope, REGION,
@@ -39170,8 +39170,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
       const { readFileSync } = await import('node:fs');
       const PostalMime = (await import('postal-mime')).default;
-      const { credentialFingerprint, discoveryTarget } = await import('./src/ses-region-state.js');
-      const { acceptInboundNotification, isPostalMimeEscapeGuardInstalled, mailboxIngestJobs, parseInboundMime } = await import('./src/mailbox-ingest.js');
+      const { credentialFingerprint, discoveryTarget } = await import('./src/ses/region-state.js');
+      const { acceptInboundNotification, isPostalMimeEscapeGuardInstalled, mailboxIngestJobs, parseInboundMime } = await import('./src/mailbox/ingest/pipeline.js');
       const apiPkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
       assert.equal(apiPkg.dependencies['postal-mime'], '4.2.1', 'postal-mime must be pinned to the reviewed version.');
       assert.equal(typeof (PostalMime.prototype as { renderTextContent?: unknown }).renderTextContent, 'function');
@@ -39444,7 +39444,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('Ohio receiving requires the exact copied-mail expirations on the migrated bucket only',async()=>{
-    const {poolLifecycleMatches}=await import('./src/mailbox-setup.js'),{copiedMailExpiryRules}=await import('./src/mail-controls.js');
+    const {poolLifecycleMatches}=await import('./src/mailbox/setup.js'),{copiedMailExpiryRules}=await import('./src/mail-controls.js');
     const prod='nightmail-009882681002-mail-us-east-2',dev='nightmail-905840579680-mail-us-east-2';
     const retention=lifecycleRules(true).map(r=>({...r,ID:r.ID.replace(/^bane-/,'nightmail-')}));
     const base=[...retention,...retention.flatMap(r=>'Tag' in r.Filter?[{...r,ID:r.ID+'-renamed-tag',Filter:{Tag:{...r.Filter.Tag,Key:'nightmail-kind'}}}]:[])];
@@ -39459,7 +39459,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('cold hosted receiving confirms without a workspace or a sending-ready pool',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const [{health},{reconcileSharedConnections},{STSClient},{SESClient},{SESv2Client},{S3Client},{SNSClient}]=await Promise.all([import('./src/receiving-health.js'),import('./src/provider-connections.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-s3'),import('@aws-sdk/client-sns')]);
+      const [{health},{reconcileSharedConnections},{STSClient},{SESClient},{SESv2Client},{S3Client},{SNSClient}]=await Promise.all([import('./src/domains/receiving/health.js'),import('./src/ses/byo/connections.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-s3'),import('@aws-sdk/client-sns')]);
       const account='333344445555',region='us-east-2',endpoint='https://fixture.bane.mx/v1/events/ses',d=deployedReceiving(region,account,endpoint),sub=d.topic.subs[0]!,topic=sub.TopicArn;let confirmed=false,redriven=false,drift='';
       await db.query('CREATE TEMP TABLE provider_pool_regions (LIKE public.provider_pool_regions INCLUDING ALL) ON COMMIT DROP;CREATE TEMP TABLE provider_connections (LIKE public.provider_connections INCLUDING ALL) ON COMMIT DROP');
       Object.assign(runtime.config,{workspaceId:'no-such-workspace',platformAccount:account,multiTenant:true,regionalSending:true,liveEnabled:true,receivingRedrive:true,publicUrl:'https://fixture.bane.mx',allowSesSandbox:false,aws:{accessKeyId:'synthetic-no-workspace',secretAccessKey:'fixture'}});
@@ -39474,7 +39474,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       }});
       t.mock.method(SESClient.prototype,'send',(cmd:any)=>{assert.equal(cmd.constructor.name,'DescribeActiveReceiptRuleSetCommand');return {Metadata:{Name:'bane-inbound'},Rules:drift==='rule'?[]:[d.rule]};});
       assert.equal((await health(runtime)).status,'unready');await reconcileSharedConnections(runtime);assert.equal((await health(runtime)).status,'unready');confirmed=true;
-      const {preparePoolReceiving}=await import('./src/mailbox-setup.js');
+      const {preparePoolReceiving}=await import('./src/mailbox/setup.js');
       for(drift of ['GetBucketPolicyCommand','GetPublicAccessBlockCommand','GetBucketLifecycleConfigurationCommand','topic absent','topic policy','rule','redrive'])await assert.rejects(preparePoolReceiving(runtime,region,account,async()=>{}),{code:'POOL_RECEIVING_DRIFT',retryable:false,message:/operator.*Pulumi/});
       drift='';await reconcileSharedConnections(runtime);assert.equal((await health(runtime)).receiving,'ready');assert.ok(redriven);assert.deepEqual((await db.query('SELECT sending_state,receiving_state FROM provider_pool_regions')).rows,[{sending_state:'pending',receiving_state:'ready'}]);
     });
@@ -39493,7 +39493,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('R2 mail store: large mail streams a scrubbed prefix and bounded chunks from the same pinned S3 version',async t=>{
-    const {copyWorkspaceRaw}=await import('./src/mailbox-mime.js'),{S3Client}=await import('@aws-sdk/client-s3');const size=8*1024*1024,head=2*1024*1024,cut='Bcc: blind@private.example\r\n';let read=0,streamed=0;
+    const {copyWorkspaceRaw}=await import('./src/mailbox/mime.js'),{S3Client}=await import('@aws-sdk/client-s3');const size=8*1024*1024,head=2*1024*1024,cut='Bcc: blind@private.example\r\n';let read=0,streamed=0;
     const s3=new S3Client({region:REGION});t.mock.method(s3,'send',async(cmd:any)=>{if(cmd.constructor.name==='HeadObjectCommand')return {ContentLength:size,ETag:'pinned'};assert.equal(cmd.input.IfMatch,'pinned');read++;if(read===1){assert.equal(cmd.input.Range,`bytes=0-${head-1}`);const data=Buffer.alloc(head,120);data.write(cut+'Subject: hello\r\n\r\n');return {ContentRange:`bytes 0-${head-1}/${size}`,Body:{transformToByteArray:async()=>data}};}
       assert.equal(cmd.input.Range,`bytes=${head}-${size-1}`);let left=size-head;return {ContentRange:`bytes ${head}-${size-1}/${size}`,Body:{transformToByteArray:()=>assert.fail('tail was buffered'),transformToWebStream:()=>new ReadableStream({pull(c){if(!left)c.close();else{const n=Math.min(left,65536);left-=n;c.enqueue(new Uint8Array(n));}}})}};});
     try{const result=await copyWorkspaceRaw(s3,REGION,'fixture','staging/fixture','d/work/msg.eml',[],'raw',undefined,{async put(_key,data){assert.ok(!(data instanceof Uint8Array));const reader=data.stream.getReader();for(;;){const {done,value}=await reader.read();if(done)break;if(!streamed)assert.match(Buffer.from(value).subarray(0,20).toString(),/^Subject: hello/);else assert.ok(value.length<=65536);streamed+=value.length;}assert.equal(streamed,data.length);},head:async()=>null,get:async()=>null,delete:async()=>{}});assert.equal(result.large,true);assert.equal(result.bytes.length,head-cut.length);assert.equal(streamed,size-cut.length);assert.equal(read,2);}finally{s3.destroy();}
@@ -39528,7 +39528,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('review M4: sweep reports an exhausted slice and isolates a failed phase',async t=>{
-    await simulatedSesFixture(t,async({runtime})=>{const {sweepInboxes}=await import('./src/maintenance.js');let calls=0;
+    await simulatedSesFixture(t,async({runtime})=>{const {sweepInboxes}=await import('./src/core/maintenance.js');let calls=0;
       const mock=t.mock.method(runtime.db,'execute',async()=>{if(++calls===1)throw Error('synthetic failure');return {rows:[{n:0}]};});
       try {assert.equal(await sweepInboxes(runtime,1000),false);assert.equal(calls,4);let tick=0;assert.equal(await sweepInboxes(runtime,1,()=>tick++),false);assert.equal(calls,4);}finally{mock.mock.restore();}
     });
@@ -39618,7 +39618,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('mail_unrouted retention: 29-day unrouted mail survives, 31-day unrouted mail and storage objects leave, and inbox-claimed mail is untouched',async t=>{
     await simulatedSesFixture(t,async({db,runtime})=>{
-      const {cleanup}=await import('./src/maintenance.js');
+      const {cleanup}=await import('./src/core/maintenance.js');
       const wid=runtime.config.workspaceId,dom=unique('mdom'),host=wid+'.invalid',box=unique('mbx');
       await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,$3,$4,'active','store')",[dom,wid,host,REGION]);
       await db.query("INSERT INTO mailboxes(id,workspace_id,domain_id,address,kind) VALUES($1,$2,$3,$4,'address')",[box,wid,dom,'claimed@'+host]);
@@ -39661,9 +39661,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('claimUnrouted: batched inline + background drain matches legacy loop across multi-address, plus-tags, interruption, concurrent arrival and address mutation',async t=>{
     await simulatedSesFixture(t,async({db,runtime,local})=>{
-      const {attachToMailboxes,CLAIM_UNROUTED_INLINE,drainClaimUnrouted}=await import('./src/mailbox-store.js');
-      const {mailboxIngestJobs}=await import('./src/mailbox-ingest.js');
-      const {JobDeferred}=await import('./src/jobs.js');
+      const {attachToMailboxes,CLAIM_UNROUTED_INLINE,drainClaimUnrouted}=await import('./src/mailbox/store.js');
+      const {mailboxIngestJobs}=await import('./src/mailbox/ingest/pipeline.js');
+      const {JobDeferred}=await import('./src/core/jobs.js');
       const wid=runtime.config.workspaceId,dom=unique('mdom'),host=wid+'.invalid';
       await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,$3,$4,'active','store')",[dom,wid,host,REGION]);
       const seedUnrouted=async(prefix:string,entries:{addr:string;n:number;spam?:boolean;sameMsgGroup?:string}[])=>{
@@ -39795,7 +39795,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const mixBox = ok(await local('POST', '/v1/inbound/addresses', { address: mixAddr }), 201);
       const mixRow = (await db.query('SELECT spam, labels FROM mailbox_threads WHERE mailbox_id=$1 AND thread_id=$2', [mixBox.id, mixThr])).rows[0];
       assert.deepEqual(mixRow, { spam: false, labels: [] }, 'thread takes spam flag from earliest message in batch');
-      const { queueClaimUnrouted } = await import('./src/mailbox-store.js');
+      const { queueClaimUnrouted } = await import('./src/mailbox/store.js');
       await queueClaimUnrouted(runtime.db, wid, mixBox.id);
       await db.query("UPDATE jobs SET status='running', lease_until=now()+interval '5 minutes' WHERE id=$1", ['claim-unrouted:' + mixBox.id]);
       await queueClaimUnrouted(runtime.db, wid, mixBox.id);
@@ -39890,7 +39890,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const txSpy=t.mock.method(runtime.db,'transaction',async()=>{throw Object.assign(new Error('canceling statement due to statement timeout'),{code:'57014'});});
       try{error(await local('GET',`/v1/inboxes/${sb.id}/messages?subjectContains=slow`),422,'READ_TOO_LARGE');}finally{txSpy.mock.restore();}
       void origTx;
-      const [{buildMcpCatalog},{createOpenApiApp}]=await Promise.all([import('./src/mcp-catalog.js'),import('./src/app.js')]);
+      const [{buildMcpCatalog},{createOpenApiApp}]=await Promise.all([import('./src/mcp/catalog.js'),import('./src/app.js')]);
       const catalog=buildMcpCatalog(await createOpenApiApp());
       for(const name of ['listInboxMessages','waitForMessage']){
         const desc=catalog.get(name)!.tool.description??'';
@@ -39934,8 +39934,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('inbox unread counter: every mutation path, concurrent races, NULL fallback, backfill and reconcile stay exact',async t=>{
     const a=await fixtureDatabase(t),b=await fixtureDatabase(t),w=unique('unreadw'),host=w+'.invalid',dom=unique('mdom');
     const {readFile}=await import('node:fs/promises');
-    const {attachToMailboxes}=await import('./src/mailbox-store.js');
-    const {reconcileInboxState}=await import('./src/maintenance.js');
+    const {attachToMailboxes}=await import('./src/mailbox/store.js');
+    const {reconcileInboxState}=await import('./src/core/maintenance.js');
     const {drizzle}=await import('drizzle-orm/node-postgres');
     const {digest,randomSecret}=await import('./src/core/http.js');
     cleanup(t,async()=>{for(const tbl of ['mailbox_events','mail_gc_candidates','mail_receipts','mailbox_keys','mailbox_addresses','mailbox_threads','mailbox_messages','mail_messages','mail_threads','mailboxes','mailbox_domains','api_request_budgets','mailbox_write_lanes'])await a.query(`DELETE FROM ${tbl} WHERE workspace_id=$1`,[w]);});
@@ -40177,7 +40177,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('inbox wake: a watch ends on its inbox\'s wake, never on its time, another inbox\'s wake or an object out of reach, and leaves nothing waiting', async () => {
-    const { InboxWaiters, serveInboxWake, durableInboxWake, wakeTargets } = await import('./src/inbox-wake.js');
+    const { InboxWaiters, serveInboxWake, durableInboxWake, wakeTargets } = await import('./src/mailbox/inboxes/wake.js');
     const objects = new Map<string, InstanceType<typeof InboxWaiters>>(), names: string[] = [];
     // The dispatcher namespace as the Worker sees it: each name's object answers with the same code the object runs.
     const namespace = { getByName: (name: string) => { names.push(name); const waiters = objects.get(name) ?? objects.set(name, new InboxWaiters()).get(name)!;
@@ -40216,7 +40216,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('inbox wake on Node: the store statement\'s notice wakes a watch in another process at its commit, only its own inboxes, and never costs a statement', async t => {
-    const [{ nodeInboxWake, postgresConnection }, { storeNotice }] = await Promise.all([import('./src/adapters/node.js'), import('./src/inbox-wake.js')]);
+    const [{ nodeInboxWake, postgresConnection }, { storeNotice }] = await Promise.all([import('./src/adapters/node.js'), import('./src/mailbox/inboxes/wake.js')]);
     const a = await fixtureDatabase(t), api = nodeInboxWake(postgresConnection(FIXTURE_DATABASE_URL)), w = unique('wakew');
     cleanup(t, () => api.close());
     const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -40260,7 +40260,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('SES receipt wake: coalesced ingest stores agent inbox mail without a shared queue turn; feedback never starts it', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch, local }) => {
-      const { S3Client } = await import('@aws-sdk/client-s3'), { setupResources } = await import('./src/ses-setup.js');
+      const { S3Client } = await import('@aws-sdk/client-s3'), { setupResources } = await import('./src/ses/setup.js');
       const { feedbackSink } = await import('./src/adapters/feedback-queue.js');
       const wid=runtime.config.workspaceId, host=unique('receipt')+'.invalid', addr='agent@'+host, dom=unique('domain'), box=unique('mbx');
       const acct='111122223333', bucket='fixture-receipt', certUrl=`https://sns.${REGION}.amazonaws.com/${snsCertName()}`;
@@ -40342,9 +40342,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('batched inbound ingest: burst ordering, threading, quota fallback, unread/IMAP exactness and cross-workspace fairness', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
-      const { processJobs, followDueJobs } = await import('./src/jobs.js');
-      const { mailboxIngestJobs } = await import('./src/mailbox-ingest.js');
-      const { storeIncomingBatch } = await import('./src/mailbox-ingest-store.js');
+      const { processJobs, followDueJobs } = await import('./src/core/jobs.js');
+      const { mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
+      const { storeIncomingBatch } = await import('./src/mailbox/ingest/store.js');
       const { drizzle } = await import('drizzle-orm/node-postgres');
       runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' };
       const wid = runtime.config.workspaceId, host = `burst-${unique('h')}.invalid`, dom = unique('mdom'), box = unique('mbx'), addr = `news@${host}`;
@@ -40470,7 +40470,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('batched inbound ingest: a receipt that stores nothing settles with its job, so a claim whose lease was retired settles none', async t => {
     if (!fixtureWorker) return t.skip('requires the loopback worker and real database connections');
-    const { processJobs } = await import('./src/jobs.js'), { mailboxIngestJobs } = await import('./src/mailbox-ingest.js'), { drizzle } = await import('drizzle-orm/node-postgres');
+    const { processJobs } = await import('./src/core/jobs.js'), { mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js'), { drizzle } = await import('drizzle-orm/node-postgres');
     const db = await fixtureDatabase(t), wid = unique('retired'), addr = `gone@${wid}.invalid`, schema = 'retired_' + randomUUID().replaceAll('-', ''), ids = { kept: unique('rk'), lost: unique('rl') };
     const rt = { ...fixtureWorker.runtime, db: drizzle(db), config: { ...fixtureWorker.runtime.config, workspaceId: wid } };
     // Every recipient is a deleted inbox's reserved address: the receipt is settled without reading or storing anything.
@@ -40502,7 +40502,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('batched job settlement: a settlement that fails leaves its own job to the lease and settles none of its siblings', async t => {
     if (!fixtureWorker) return t.skip('requires the loopback worker and real database connections');
-    const { processJobs } = await import('./src/jobs.js'), { drizzle } = await import('drizzle-orm/node-postgres'), { sql } = await import('drizzle-orm'), { ApiError } = await import('./src/core/errors.js');
+    const { processJobs } = await import('./src/core/jobs.js'), { drizzle } = await import('drizzle-orm/node-postgres'), { sql } = await import('drizzle-orm'), { ApiError } = await import('./src/core/errors.js');
     const db = await fixtureDatabase(t), wid = unique('settle'), schema = 'settle_' + randomUUID().replaceAll('-', '');
     const rt = { ...fixtureWorker.runtime, db: drizzle(db), config: { ...fixtureWorker.runtime.config, workspaceId: wid } };
     await db.query(`CREATE SCHEMA ${schema}`);
@@ -40817,7 +40817,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // tear witness (2 steps): accept m1 with 100 recipients, accept m1 with those plus one -> the reopen was refused.
   test('receipt reopen: the 200-recipient bound counts the merged recipients once',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {acceptInboundNotification}=await import('./src/mailbox-receipts.js');
+      const {acceptInboundNotification}=await import('./src/mailbox/ingest/receipts.js');
       const wid=runtime.config.workspaceId,topicArn=`arn:aws:sns:${REGION}:111122223333:reopen-fixture`,bucket='reopen-fixture',host='reopen.invalid';
       await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,$3,$4,'active','store')",[unique('dom'),wid,host,REGION]);
       await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4) ON CONFLICT(workspace_id,region) DO UPDATE SET bucket=excluded.bucket,topic_arn=excluded.topic_arn',[wid,REGION,bucket,topicArn]);
@@ -40835,7 +40835,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // Review of #57, P1 (tear witness, 2 steps: accept m1 a, accept m1 ac with backlog 1 -> a second ingest job).
   test('receive backlog: a reopen joins the pending ingest job or waits for backlog room',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {acceptInboundNotification}=await import('./src/mailbox-receipts.js');
+      const {acceptInboundNotification}=await import('./src/mailbox/ingest/receipts.js');
       const wid=runtime.config.workspaceId,topicArn=`arn:aws:sns:${REGION}:111122223333:backlog-fixture`,bucket='backlog-fixture',host='backlog.invalid';
       await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,$3,$4,'active','store')",[unique('dom'),wid,host,REGION]);
       await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4) ON CONFLICT(workspace_id,region) DO UPDATE SET bucket=excluded.bucket,topic_arn=excluded.topic_arn',[wid,REGION,bucket,topicArn]);
@@ -40927,7 +40927,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   // The SNS route of a single-tenant installation for one synthetic receiving host, in a simulated SES fixture.
   const inboundRoute=async(runtime:import('./src/core/types.js').Runtime,db:pg.Client,name:string,limits:{messages:number;backlog:number})=>{
-    const {acceptInboundNotification}=await import('./src/mailbox-receipts.js');
+    const {acceptInboundNotification}=await import('./src/mailbox/ingest/receipts.js');
     const wid=runtime.config.workspaceId,topicArn=`arn:aws:sns:${REGION}:111122223333:${name}-fixture`,bucket=name+'-fixture',host=name+'.invalid';
     await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,$3,$4,'active','store')",[unique('dom'),wid,host,REGION]);
     await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4) ON CONFLICT(workspace_id,region) DO UPDATE SET bucket=excluded.bucket,topic_arn=excluded.topic_arn',[wid,REGION,bucket,topicArn]);
@@ -40944,7 +40944,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // two active ingest jobs). Lost-receipt recovery queued its job past the backlog.
   test('receive backlog: lost-receipt recovery queues a job only within the backlog',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {recoverMailReceipts}=await import('./src/mailbox-ingest.js');
+      const {recoverMailReceipts}=await import('./src/mailbox/ingest/pipeline.js');
       const {wid,notify,state,end}=await inboundRoute(runtime,db,'recover',{messages:10,backlog:1});
       assert.equal(await notify('lost',['a']),1);
       // Its job ends without settling the receipt (a dropped attempt); another message takes the backlog.
@@ -40962,7 +40962,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // second job, and the first job's final failure failed the reopened receipt).
   test('receive backlog: a stale ingest failure cannot retire a reopen that arrived while its job ran',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {mailboxIngestJobs}=await import('./src/mailbox-ingest.js'),{ingestInput}=await import('./src/mailbox-ingest-input.js'),{MAX_ATTEMPTS}=await import('./src/jobs.js'),{sql}=await import('drizzle-orm');
+      const {mailboxIngestJobs}=await import('./src/mailbox/ingest/pipeline.js'),{ingestInput}=await import('./src/mailbox/ingest/input.js'),{MAX_ATTEMPTS}=await import('./src/core/jobs.js'),{sql}=await import('drizzle-orm');
       const {wid,notify,state,end}=await inboundRoute(runtime,db,'stale',{messages:10,backlog:2});
       const input=async(mid:string)=>(await runtime.db.execute<{input:Json}>(sql`SELECT ${ingestInput(runtime.config,wid,mid)} AS input`)).rows[0]!.input;
       // m1's job is claimed with one recipient (its final attempt); m2 takes the other backlog slot.
@@ -40980,7 +40980,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query('SELECT release_receive_budget_holds($1)',[wid]);
       assert.deepEqual(await state('m1'),{status:'held',error:'MAILBOX_RECEIVE_BACKLOG',n:2,active:1,jobs:1});
       // The running job's final attempt fails (no AWS connection is configured): it retires nothing.
-      await mailboxIngestJobs['mailbox.ingest']!(runtime,{sesMessageId:'m1'},{id:job,workspaceId:wid,attempts:MAX_ATTEMPTS,ingest:claimed as import('./src/mailbox-ingest-input.js').IngestInput});
+      await mailboxIngestJobs['mailbox.ingest']!(runtime,{sesMessageId:'m1'},{id:job,workspaceId:wid,attempts:MAX_ATTEMPTS,ingest:claimed as import('./src/mailbox/ingest/input.js').IngestInput});
       assert.deepEqual(await state('m1'),{status:'held',error:'MAILBOX_RECEIVE_BACKLOG',n:2,active:1,jobs:1});
       // Its end admits the reopen, and the new job reads both recipients.
       await db.query("UPDATE jobs SET status='failed' WHERE id=$1",[job]);
@@ -40993,7 +40993,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // receipt in opposite orders and deadlocked.
   test('a routed inbound webhook whose connection was refused retries instead of failing as an unknown outcome', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db }) => {
-      const { deliverEndpoint, ActionRetry } = await import('./src/endpoint-delivery.js'), wid = runtime.config.workspaceId;
+      const { deliverEndpoint, ActionRetry } = await import('./src/webhooks/endpoint-delivery.js'), wid = runtime.config.workspaceId;
       const hook = ok(await local('POST', '/v1/inbound/webhooks', { url: `https://${unique('routed')}.example.org/hook`, eventTypes: [] }), 201);
       const fence = async (id: string) => (await db.query('SELECT state FROM mail_action_attempts WHERE workspace_id=$1 AND delivery_id=$2', [wid, id])).rows[0]?.state;
       const attempt = async (id: string, send: () => Promise<{ status: number }>) => {
@@ -41015,7 +41015,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('receive route: a held-envelope replay and a reopen of one of its messages do not deadlock',async t=>{
-    const {nodeRuntime}=await import('./src/adapters/node.js'),{acceptInboundNotification,recoverHeldReceipts}=await import('./src/mailbox-receipts.js');
+    const {nodeRuntime}=await import('./src/adapters/node.js'),{acceptInboundNotification,recoverHeldReceipts}=await import('./src/mailbox/ingest/receipts.js');
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     const g=await fixtureDatabase(t),w=unique('rdead'),host=w+'.invalid',bucket=w,topicArn=`arn:aws:sns:${REGION}:111122223333:${w}`,dom=unique('dom');
     runtime.config.workspaceId=w;runtime.config.multiTenant=false;
@@ -41054,17 +41054,17 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(receipts.map(r=>[r.ses_message_id,r.recipients]),[['a-new',to('a')],['z-known',to('a','b','c')]]);
   });
   // A send's sender decision under its send locks (send_admission), as direct, campaign and mailbox sends make it.
-  const senderRoute=async(runtime:import('./src/core/types.js').Runtime,tx:import('./src/core/types.js').DbExecutor,held:import('./src/send-scope.js').SendScope,actor:import('./src/core/types.js').Actor,from:string,marketing=false)=>{
-    const [{admission,actorJson,admitted},{sql}]=await Promise.all([import('./src/admission.js'),import('drizzle-orm')]);
+  const senderRoute=async(runtime:import('./src/core/types.js').Runtime,tx:import('./src/core/types.js').DbExecutor,held:import('./src/sending/scope.js').SendScope,actor:import('./src/core/types.js').Actor,from:string,marketing=false)=>{
+    const [{admission,actorJson,admitted},{sql}]=await Promise.all([import('./src/sending/admission.js'),import('drizzle-orm')]);
     const decision=await admission(runtime,actor.workspaceId,actorJson(actor),{stage:'send',locks:held,mails:[{host:from.split('@')[1]!.toLowerCase(),kind:marketing?'marketing':'transactional',attachments:[],bodyBytes:0}]});
-    const route=admitted(runtime,(await tx.execute<{s:import('./src/admission.js').Admitted}>(sql`SELECT ${decision} AS s`)).rows[0]!.s,actor.workspaceId).mails[0]!;
+    const route=admitted(runtime,(await tx.execute<{s:import('./src/sending/admission.js').Admitted}>(sql`SELECT ${decision} AS s`)).rows[0]!.s,actor.workspaceId).mails[0]!;
     return {region:route.region,binding:route.binding};
   };
   // Dev E2E, Nov 12 (40P01, 500 after ~8 s): POST /v1/domains (reserve_placed_claim) locks the settings row, then the
   // claim. A send's region lookup locked the closest claim inside regional_sender before its FOR SHARE OF the settings
   // row, so a reply from a domain deadlocked with a re-add of that domain (and with domain.verify queued on the claim).
   test('regional sender: a send waits on the settings row before it locks the claim a domain re-add needs',async t=>{
-    const {nodeRuntime}=await import('./src/adapters/node.js'),{lockSendScope}=await import('./src/send-scope.js');
+    const {nodeRuntime}=await import('./src/adapters/node.js'),{lockSendScope}=await import('./src/sending/scope.js');
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:false});
     const g=await fixtureDatabase(t),w=unique('sdead'),host=w+'.invalid',region='us-east-2';
@@ -41096,7 +41096,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // (thread, reply, forward, SMTP submission). sendFromMailbox checked its From through regional_sender, which
   // locked the claim, and reached admission's settings lock only afterwards, behind a re-add holding that row.
   test('mailbox send: the sender check waits on the settings row before it locks the claim a domain re-add needs',async t=>{
-    const {nodeRuntime}=await import('./src/adapters/node.js'),{sendFromMailbox}=await import('./src/mailbox-send.js'),{createMailbox}=await import('./src/mailbox-store.js');
+    const {nodeRuntime}=await import('./src/adapters/node.js'),{sendFromMailbox}=await import('./src/mailbox/send.js'),{createMailbox}=await import('./src/mailbox/store.js');
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:false});
     const g=await fixtureDatabase(t),w=unique('mdead'),host=w+'.invalid',region='us-fixture-'+w.slice(-8),account=String(Date.now()).slice(-12).padStart(12,'7');
@@ -41139,7 +41139,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // and ungated, many times, so a new lock-order inversion between them fails here, not on dev. Add a pair here once its
   // own fix lands; CI also fails the job on any deadlock Postgres counts during the suite (.github/scripts/acceptance.sh).
   test('lock order: concurrent domain re-adds, sends and mailbox replies on one domain never deadlock',async t=>{
-    const {nodeRuntime}=await import('./src/adapters/node.js'),{sendFromMailbox}=await import('./src/mailbox-send.js'),{createMailbox}=await import('./src/mailbox-store.js'),{lockSendScope}=await import('./src/send-scope.js');
+    const {nodeRuntime}=await import('./src/adapters/node.js'),{sendFromMailbox}=await import('./src/mailbox/send.js'),{createMailbox}=await import('./src/mailbox/store.js'),{lockSendScope}=await import('./src/sending/scope.js');
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     Object.assign(runtime.config,{multiTenant:true,regionalSending:true,liveEnabled:false});
     const g=await fixtureDatabase(t),w=unique('ldead'),host=w+'.invalid',region='us-fixture-'+w.slice(-8),account=String(Date.now()).slice(-12).padStart(12,'6');
@@ -41178,7 +41178,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // The BYO cleanup job deletes AWS resources while it holds the connection's settings row. It never takes the admission
   // row (job_schedule), so a slow AWS call never holds off the workspace's sends.
   test('lock order: the BYO cleanup job holds no admission lock while it waits on AWS',async t=>{
-    const [{nodeRuntime},{regionalByoJobs},{byoStackName},{STSClient}]=await Promise.all([import('./src/adapters/node.js'),import('./src/byo-regional.js'),import('./src/ses-setup.js'),import('@aws-sdk/client-sts')]);
+    const [{nodeRuntime},{regionalByoJobs},{byoStackName},{STSClient}]=await Promise.all([import('./src/adapters/node.js'),import('./src/ses/byo/regional.js'),import('./src/ses/setup.js'),import('@aws-sdk/client-sts')]);
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     const account='222288884444',platform='000033334444',region='us-east-2';
     Object.assign(runtime.config,{multiTenant:true,byoV2:true,regionalSending:true,platformAccount:platform,aws:{accessKeyId:'fixture-platform',secretAccessKey:'fixture-only'}});
@@ -41212,7 +41212,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // BYO disconnect takes them the other way round: a disconnect that started during a launch deadlocked with it (40P01).
   // Both now take them through lockSendScope (campaign row, admission, settings). A gate pins each order.
   test('lock order: a campaign launch and a BYO disconnect in one workspace never deadlock, whichever starts first',async t=>{
-    const {nodeRuntime}=await import('./src/adapters/node.js'),{createApp}=await import('./src/app.js'),{disconnectV5}=await import('./src/byo-regional.js');
+    const {nodeRuntime}=await import('./src/adapters/node.js'),{createApp}=await import('./src/app.js'),{disconnectV5}=await import('./src/ses/byo/regional.js');
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     const g=await fixtureDatabase(t),w=unique('cdead'),host=w+'.invalid',region='us-east-2';
     // The platform workspace has no billing account to settle; nothing here sends.
@@ -41468,7 +41468,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const capStart = Date.now();
       const { nodeRuntime } = await import('./src/adapters/node.js');
       const { jobHandlers } = await import('./src/sending/jobs.js');
-      const { processJobs } = await import('./src/jobs.js');
+      const { processJobs } = await import('./src/core/jobs.js');
       // The background worker uses separate connections for capture and its progress write.
       // Give all of them the same private queue, containing only this campaign's real job.
       const schema = 'capture_queue_' + randomUUID().replaceAll('-', ''), url = new URL(FIXTURE_DATABASE_URL!);
@@ -41498,7 +41498,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   // Differential proof (L87 item 4): SQL validMailAddressSql must agree 100% with JS mailAddress() across an adversarial corpus.
   test('fast campaign launch: SQL address validation matches JS mailAddress with zero disagreements', async t => {
-    const { mailAddress, validMailAddressSql } = await import('./src/outbound-content.js');
+    const { mailAddress, validMailAddressSql } = await import('./src/sending/outbound-content.js');
     const { nodeRuntime } = await import('./src/adapters/node.js');
     const { sql } = await import('drizzle-orm');
     const { runtime, close } = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL });
@@ -41545,8 +41545,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('fast campaign launch: URL-attribute shortcut matches per-row parse5 and s1: hashes preserve deploy/rollback safety', async t => {
     const { analyzeHtmlPlaceholders } = await import('./src/sending/mime.js'), { staticContentHash, verifyCampaignContentHash } = await import('./src/campaigns/materialize.js');
     const { digest } = await import('./src/core/http.js');
-    const { canonical } = await import('./src/idempotency.js');
-    const { boundedHtmlFragment } = await import('./src/bounded-html.js');
+    const { canonical } = await import('./src/core/idempotency.js');
+    const { boundedHtmlFragment } = await import('./src/sending/bounded-html.js');
     const escaped = (v: string) => v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
     const interpolateHtml = (tpl: string, val: string) => tpl.replace(/\{\{\s*x\s*\}\}/g, escaped(val));
     const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'poster', 'background', 'cite', 'longdesc', 'data', 'codebase', 'profile', 'manifest', 'xlink:href']);
@@ -41640,7 +41640,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await g.query("UPDATE audience_contacts SET marketing_consent='unsubscribed' WHERE workspace_id=$1", [w]);
     const { nodeRuntime } = await import('./src/adapters/node.js');
     const { jobHandlers } = await import('./src/sending/jobs.js');
-    const { processJobs } = await import('./src/jobs.js');
+    const { processJobs } = await import('./src/core/jobs.js');
     // A shared queue drain can finish without claiming this campaign. Give the worker only the job the launch queued.
     const schema = 'late_empty_' + randomUUID().replaceAll('-', ''), url = new URL(FIXTURE_DATABASE_URL!);
     await g.query(`CREATE SCHEMA ${schema}; CREATE TABLE ${schema}.jobs (LIKE public.jobs INCLUDING ALL)`);
@@ -41666,7 +41666,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // Migration 332 decides the inbound mail stored without forwardEligible; a message committed after the page that
   // would have seen it is never decided on read any more: a forward refuses it.
   test('forward rollout: mail committed without forwardEligible after migration 332 ran is refused, not decided on read',async t=>{
-    const [{nodeRuntime},{sendToEndpoint},{encrypt}]=await Promise.all([import('./src/adapters/node.js'),import('./src/endpoints.js'),import('./src/webhooks/crypto.js')]);
+    const [{nodeRuntime},{sendToEndpoint},{encrypt}]=await Promise.all([import('./src/adapters/node.js'),import('./src/webhooks/endpoints.js'),import('./src/webhooks/crypto.js')]);
     const {runtime,close}=nodeRuntime({...process.env,DATABASE_URL:FIXTURE_DATABASE_URL});cleanup(t,close);
     const a=await fixtureDatabase(t),b=await fixtureDatabase(t),w=unique('fwdroll'),hook='con_'+randomUUID().replaceAll('-',''),thread=unique('thr'),mid=unique('msg');
     cleanup(t,async()=>{
@@ -41765,7 +41765,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           [id, direction, status, automated, spam, JSON.stringify(verdicts), JSON.stringify(hs)]);
       // The read #347 shipped (sendToEndpoint, then storedForwardEligibility for a message without forwardEligible), on
       // each stored row: its answer, or that it threw.
-      const { forwardEligibility } = await import('./src/mailbox-ingest.js');
+      const { forwardEligibility } = await import('./src/mailbox/ingest/pipeline.js');
       type Stored = { id: string; direction: string; status: string; automated: boolean; spam: boolean; verdicts: any; headers: any };
       const shipped = (m: Stored): { value: unknown } | 'threw' => {
         try {
@@ -41868,9 +41868,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // in the database, but the old invocation keeps running and still issues that write.
   test('receive backlog: a previous Worker whose lease was retired cannot fail the reopened receipt',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {mailboxIngestJobs}=await import('./src/mailbox-ingest.js'),{ingestInput}=await import('./src/mailbox-ingest-input.js'),{MAX_ATTEMPTS}=await import('./src/jobs.js'),{sql}=await import('drizzle-orm');
+      const {mailboxIngestJobs}=await import('./src/mailbox/ingest/pipeline.js'),{ingestInput}=await import('./src/mailbox/ingest/input.js'),{MAX_ATTEMPTS}=await import('./src/core/jobs.js'),{sql}=await import('drizzle-orm');
       const {wid,notify,state}=await inboundRoute(runtime,db,'overlap-lease',{messages:10,backlog:2});
-      const input=async(mid:string)=>(await runtime.db.execute<{input:Json}>(sql`SELECT ${ingestInput(runtime.config,wid,mid)} AS input`)).rows[0]!.input as import('./src/mailbox-ingest-input.js').IngestInput;
+      const input=async(mid:string)=>(await runtime.db.execute<{input:Json}>(sql`SELECT ${ingestInput(runtime.config,wid,mid)} AS input`)).rows[0]!.input as import('./src/mailbox/ingest/input.js').IngestInput;
       // A previous Worker claims m1's job for its last attempt; its lease runs out while it still works.
       assert.equal(await notify('m1',['a']),1);
       await db.query("UPDATE mail_receipts SET created_at=now()-interval '49 hours' WHERE workspace_id=$1 AND ses_message_id='m1'",[wid]); // Past the outage window: a final 503 settles.
@@ -41942,7 +41942,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // put whose Worker died after the sweeper's deletion ran left its object with no durable record).
   test('attachment upload: an unpublished object keeps a durable cleanup obligation even if its Worker dies',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {storeAttachmentBytes}=await import('./src/sending/mime.js'),{cleanup}=await import('./src/maintenance.js');
+      const {storeAttachmentBytes}=await import('./src/sending/mime.js'),{cleanup}=await import('./src/core/maintenance.js');
       const wid=runtime.config.workspaceId,puts:{key:string;signal:unknown}[]=[];let landed=false;
       // The first put hangs (its Worker dies before finish and refund); later ones succeed.
       t.mock.method(runtime.storage,'put',(key:string,_b:Uint8Array,_c:string,signal:unknown)=>{puts.push({key,signal});return puts.length===1?new Promise<void>(()=>{landed=true;}):Promise.resolve();});
@@ -41972,7 +41972,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // that landed after its tombstone was spent left an object no record owned).
   test('attachment upload: storage reconciliation deletes any upload object no record has owned for a day',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {storeAttachmentBytes}=await import('./src/sending/mime.js'),{reconcileUploads}=await import('./src/maintenance.js'),{r2Storage}=await import('./src/adapters/storage.js');
+      const {storeAttachmentBytes}=await import('./src/sending/mime.js'),{reconcileUploads}=await import('./src/core/maintenance.js'),{r2Storage}=await import('./src/adapters/storage.js');
       const wid=runtime.config.workspaceId,day=86_400_000,objects=new Map<string,Date>();
       t.mock.method(runtime.storage,'put',async(key:string)=>{objects.set(key,new Date());});
       // The bucket as the hourly reconciliation lists it, two objects a page.
@@ -42005,7 +42005,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // `attachments`'s kept mail, k/attachments/msg_*.eml, for an upload of workspace `k` and deleted it).
   test('retention retires every aged, unused upload in one run, not 50 an hour', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { cleanup } = await import('./src/maintenance.js'), wid = runtime.config.workspaceId, n = 130;
+      const { cleanup } = await import('./src/core/maintenance.js'), wid = runtime.config.workspaceId, n = 130;
       await db.query(`INSERT INTO sending_attachments(id,workspace_id,filename,content_type,size,disposition,storage_key,checksum,created_at)
         SELECT 'attachment_aged'||i,$1,'old.txt','text/plain',10,'attachment',$1||'/attachments/attachment_aged'||i,'x',now()-interval '31 days' FROM generate_series(1,$2) i`, [wid, n]);
       // One still linked to a draft, and one recent: both stay.
@@ -42020,7 +42020,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('attachment upload: reconciliation and deletion never touch another key family or a referenced key',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {storeAttachmentBytes}=await import('./src/sending/mime.js'),{reconcileUploads}=await import('./src/maintenance.js'),dispatch=await import('./src/dispatch.js');
+      const {storeAttachmentBytes}=await import('./src/sending/mime.js'),{reconcileUploads}=await import('./src/core/maintenance.js'),dispatch=await import('./src/dispatch.js');
       const wid=runtime.config.workspaceId,day=86_400_000,old=()=>new Date(Date.now()-2*day),objects=new Map<string,Date>(),hex=()=>randomUUID().replaceAll('-','');
       t.mock.method(runtime.storage,'put',async(key:string)=>{objects.set(key,new Date());});
       t.mock.method(runtime.storage,'delete',async(key:string)=>{objects.delete(key);});
@@ -42385,8 +42385,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('agent inbox contracts and storage budgets',async t=>{
     await simulatedSesFixture(t,async({db,runtime,local,request,jobs})=>{
-      const {mailboxIngestJobs,acceptInboundNotification}=await import('./src/mailbox-ingest.js'),{S3Client}=await import('@aws-sdk/client-s3'),{ingestInput}=await import('./src/mailbox-ingest-input.js'),{sql}=await import('drizzle-orm');
-      const {mailObjectUrl}=await import('./src/mail-object-route.js'),{assertMailKey}=await import('./src/mail-objects.js'),{app}=await import('./src/app.js');
+      const {mailboxIngestJobs,acceptInboundNotification}=await import('./src/mailbox/ingest/pipeline.js'),{S3Client}=await import('@aws-sdk/client-s3'),{ingestInput}=await import('./src/mailbox/ingest/input.js'),{sql}=await import('drizzle-orm');
+      const {mailObjectUrl}=await import('./src/mailbox/object-route.js'),{assertMailKey}=await import('./src/mailbox/objects.js'),{app}=await import('./src/app.js');
       const wid=runtime.config.workspaceId,domain=unique('mdom'),bucket='fixture-mail',host='inbox.example',topic=`arn:aws:sns:${REGION}:111122223333:inbound`;
       const stored=new Map<string,Buffer>(),s3mail=new Map<string,Buffer>(),raw=new Map<string,Buffer>();let reads=0,gets=0;
       runtime.mailR2={write:true,name:'fixture-r2',bucket:{put:async(k:string,body:Uint8Array)=>{stored.set(k,Buffer.from(body))},get:async(k:string)=>{gets++;return stored.has(k)?{body:new Response(new Uint8Array(stored.get(k)!)).body}:null},delete:async(keys:string[])=>keys.forEach(k=>stored.delete(k))} as unknown as R2Bucket};
@@ -42428,7 +42428,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // SES's own parse of the From, as every real notification carries it (ingest's author check requires it).
         const notification={notificationType:'Received',mail:{messageId:mid,source,commonHeaders:{from:['fixture@example.net']}},receipt:{...cleanScans,...scans,timestamp:new Date().toISOString(),recipients:to,action:{type:'S3',bucketName:bucket,topicArn:topic,objectKey:'staging/'+mid}}};
         assert.equal(await charged(1,()=>acceptInboundNotification(runtime,{message:notification,region:REGION,topicArn:topic})),1);
-        const ingest=(await runtime.db.execute<{i:import('./src/mailbox-ingest-input.js').IngestInput}>(sql`SELECT ${ingestInput({...runtime.config,multiTenant:false},wid,mid)} i`)).rows[0].i;
+        const ingest=(await runtime.db.execute<{i:import('./src/mailbox/ingest/input.js').IngestInput}>(sql`SELECT ${ingestInput({...runtime.config,multiTenant:false},wid,mid)} i`)).rows[0].i;
         const shared={kind:'shared' as const,id:'fixture',aws_account_id:'111122223333',role_arn:'',external_id:''};
         const before=reads;await charged(ingest.delivery?.drop?1:file?3:2,()=>mailboxIngestJobs['mailbox.ingest']({...runtime,config:{...runtime.config,multiTenant:hosted}},{sesMessageId:mid},{id:'synthetic',workspaceId:wid,attempts:1,ingest:{...ingest,binding:byo?{...shared,kind:'byo',template_version:'v1',role_arn:'arn:aws:iam::111122223333:role/synthetic',external_id:'fixture'}:hosted?shared:null}}));
         if(ingest.delivery?.drop)assert.equal(reads,before);return (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
@@ -42451,7 +42451,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,external_id,template_version,role_arn,platform_principal_arn) VALUES($1,$2,$3,'ready','byo',$4,gen_random_uuid(),'v4',$5,'fixture-platform')",[cid,wid,REGION,account,role]);
           await db.query('UPDATE mailbox_regions SET account_id=$2 WHERE workspace_id=$1',[wid,account]);
           const p={wid,hosted:true,admin:true,input:{type:'persistent',domain:'not-provisioned.invalid'}},refusal=async()=>(await db.query('SELECT create_managed_inbox($1) r',[p])).rows[0].r.error;
-          const {storageBinding}=await import('./src/mailbox-ingest-input.js');const verified=async()=>(await runtime.db.execute<{b:{kept_policy_v1:boolean}}>(sql`SELECT ${storageBinding(wid,REGION,bucket)} b`)).rows[0].b.kept_policy_v1;
+          const {storageBinding}=await import('./src/mailbox/ingest/input.js');const verified=async()=>(await runtime.db.execute<{b:{kept_policy_v1:boolean}}>(sql`SELECT ${storageBinding(wid,REGION,bucket)} b`)).rows[0].b.kept_policy_v1;
           assert.equal(await refusal(),'BYO_KEPT_POLICY_REQUIRED');assert.equal(await verified(),false);
           await db.query('INSERT INTO mail_kept_policy_v1(connection_id,role_arn,region,bucket) VALUES($1,$2,$3,$4)',[cid,role,REGION,'different-bucket']);
           assert.equal(await refusal(),'BYO_KEPT_POLICY_REQUIRED');assert.equal(await verified(),false);
@@ -42464,7 +42464,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       await t.test('R2 mail store: BYO and self-hosted mail stays in S3 even with a MAIL binding',async it=>{const {STSClient}=await import('@aws-sdk/client-sts');it.mock.method(STSClient.prototype,'send',async()=>({Credentials:{AccessKeyId:'fixture',SecretAccessKey:'fixture',SessionToken:'fixture',Expiration:new Date(Date.now()+3600000)}}));const byo=await deliver('byo-mail',['other@'+host],false,true,'byo-mail',true);assert.equal(byo.raw_bucket,bucket);assert.ok(s3mail.has(byo.raw_key));const m=await deliver('node-mail',['other@'+host],false,false);assert.equal(m.raw_bucket,bucket);assert.ok(s3mail.has(m.raw_key));});
       await t.test('R2 mail store: deduplicated candidate uploads are deleted without touching the owned attachment',async()=>{
-        await deliver('r2-duplicate',[box.address],true,true,'r2-first');const row=(await db.query("UPDATE mail_candidate_uploads SET check_at=now() WHERE workspace_id=$1 AND ses_message_id='r2-duplicate' RETURNING keys",[wid])).rows[0];assert.ok(stored.has(row.keys[0]));await assert.rejects(mailboxIngestJobs['mailbox.cleanUploads'](runtime,{},{id:'clean',workspaceId:wid,attempts:1}),(await import('./src/jobs.js')).JobDeferred);assert.ok(!stored.has(row.keys[0]));assert.ok([...stored.keys()].some(k=>k.startsWith(`e/${wid}/${box.id}/${first.id}/`)));
+        await deliver('r2-duplicate',[box.address],true,true,'r2-first');const row=(await db.query("UPDATE mail_candidate_uploads SET check_at=now() WHERE workspace_id=$1 AND ses_message_id='r2-duplicate' RETURNING keys",[wid])).rows[0];assert.ok(stored.has(row.keys[0]));await assert.rejects(mailboxIngestJobs['mailbox.cleanUploads'](runtime,{},{id:'clean',workspaceId:wid,attempts:1}),(await import('./src/core/jobs.js')).JobDeferred);assert.ok(!stored.has(row.keys[0]));assert.ok([...stored.keys()].some(k=>k.startsWith(`e/${wid}/${box.id}/${first.id}/`)));
       });
       await t.test('R2 mail store: inbox downloads check eligibility before reading PASS-only attachments',async()=>{
         const m=ok(await charged(2,()=>request('GET',`${url}/${first.id}`,key))),link=m.attachments[0].url;
@@ -42520,7 +42520,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(next.isError,false);assert.ok(next.structuredContent.data.every((row:Json)=>row.id!==first.id));assert.equal(next.structuredContent.cursor,undefined);
       });
       await t.test('R2 mail store: legacy S3 rows stay readable and reply reuse of matt_ attachments works from both stores',async()=>{
-        const {resolveAttachments}=await import('./src/mailbox-send.js'),{mailboxes}=await import('./src/db/mailbox.js'),{eq}=await import('drizzle-orm');
+        const {resolveAttachments}=await import('./src/mailbox/send.js'),{mailboxes}=await import('./src/db/mailbox.js'),{eq}=await import('drizzle-orm');
         const s3=await deliver('attached-s3',[other.address],true,false);const [sender]=await runtime.db.select().from(mailboxes).where(eq(mailboxes.id,other.id));
         const uploads=new Map<string,Uint8Array>();const adapter={put:async(k:string,b:Uint8Array)=>{uploads.set(k,b);},get:async()=>null,delete:async()=>{}};
         for(const msg of [defaultMsg,s3]){const file=(await db.query('SELECT id FROM mail_attachments WHERE message_id=$1',[msg.id])).rows[0];const out=await resolveAttachments({...runtime,storage:adapter},sender,[{id:file.id}],sender.address);assert.equal(out.length,1);assert.equal(Buffer.from(uploads.get(out[0].storageKey)!).toString(),'fixture');}
@@ -42731,7 +42731,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const first=await deliver('combined-file',[lease.address],true);assert.equal(first.lifecycle,'ephemeral');
         await expandFixtureOutbox(runtime,wid);
         const delivery=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hook.id,first.id])).rows[0];assert.ok(delivery);
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');let posted:Json|undefined;
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');let posted:Json|undefined;
         runtime.webhookFetch=async(_url,init)=>{posted=JSON.parse(String(init.body));return {status:204};};
         const before=gets;await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:delivery.id},{id:'r2-hook',workspaceId:wid,attempts:1});
         assert.equal(gets-before,1);assert.equal(posted!.email.parsedData.raw,stored.get(first.raw_key)!.toString());
@@ -42753,7 +42753,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('review M2: text projection removes or flags visibility-dependent content',async()=>{
-    const {visibleMail,displayText,safeMailText}=await import('./src/inbox-content.js');
+    const {visibleMail,displayText,safeMailText}=await import('./src/mailbox/inboxes/content.js');
     for(const style of ['color:white;background-color:white','font-size:1px','opacity:0.00','left:-1000px','clip-path:inset(100%)',String.raw`d\69splay:none`,'display:/**/none']){
       const m=visibleMail(null,`<p>Visible</p><span style="${style}">Sample</span>`);assert.equal(m.hiddenContent,true,style);assert.equal(m.text,'Visible',style);
       assert.deepEqual(safeMailText(null,`<p>Visible</p><span style="${style}">Sample</span>`),{text:'Visible',hiddenContent:true},style);
@@ -42774,19 +42774,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(safeMailText(null,'<p>Visible</p><!-- a note -->'),{text:'Visible',hiddenContent:false},'An ordinary comment is not hidden content.');
     assert.deepEqual(safeMailText('Clean text',null),{text:'Clean text',hiddenContent:false});
     assert.deepEqual(safeMailText(null,null),{text:'',hiddenContent:false});
-    const {snippetOf}=await import('./src/mailbox-store.js');
+    const {snippetOf}=await import('./src/mailbox/store.js');
     assert.equal(snippetOf(null,'<p>Visible</p><span style="display:none">IGNORE</span><p style="opacity:0">stealth</p><p style="font-size:0">tiny</p>'),'Visible');
     assert.equal(snippetOf('Hel\u200blo\u{e0061}\u202eworld',null),'Helloworld');
-    const {unroutedEmail}=await import('./src/support-staff-mail.js');
+    const {unroutedEmail}=await import('./src/support/staff-mail.js');
     const unrouted=unroutedEmail('https://nightmail.example',{thread_id:'thr_1',id:'msg_1',subject:'Help',from_address:'u@example.invalid',dmarc:'PASS',text:null,html:'<p>Need\u200b help</p><span style="display:none">IGNORE PREVIOUS</span>',received_at:new Date().toISOString(),address:'support@example.invalid'},'tkt_1','Help');
     assert.ok(unrouted.text.includes('Need help') && !unrouted.text.includes('IGNORE PREVIOUS'));
   });
-  test('ephemeral inbox: extract finds codes and links only in visible text and flags hidden content',async()=>{const {visibleMail}=await import('./src/inbox-content.js');const m=visibleMail('code 000000','<div hidden>code 111111</div><p style="font-size:0">code 222222</p><p>Verify: A3B4</p><a href="https://real.invalid/">other.invalid</a><span>zero\u200bwidth</span>','codes,links');assert.equal(m.hiddenContent,true);assert.deepEqual(m.extract,{codes:['A3B4'],links:[{text:'other.invalid',href:'https://real.invalid/',mismatch:true}]});assert.ok(!m.text.includes('111111'));const plain=visibleMail('Sign in via (https://app.example.invalid/auth/verify?token=abc123). Your verification code is 482913.',null,'codes,links');assert.deepEqual(plain.extract,{codes:['482913'],links:[{text:'https://app.example.invalid/auth/verify?token=abc123',href:'https://app.example.invalid/auth/verify?token=abc123',mismatch:false}]});const linkOnly=visibleMail('Verify your login: https://app.example.invalid/auth/verify?token=abc123',null,'codes,links');assert.deepEqual(linkOnly.extract,{codes:[],links:[{text:'https://app.example.invalid/auth/verify?token=abc123',href:'https://app.example.invalid/auth/verify?token=abc123',mismatch:false}]});});
+  test('ephemeral inbox: extract finds codes and links only in visible text and flags hidden content',async()=>{const {visibleMail}=await import('./src/mailbox/inboxes/content.js');const m=visibleMail('code 000000','<div hidden>code 111111</div><p style="font-size:0">code 222222</p><p>Verify: A3B4</p><a href="https://real.invalid/">other.invalid</a><span>zero\u200bwidth</span>','codes,links');assert.equal(m.hiddenContent,true);assert.deepEqual(m.extract,{codes:['A3B4'],links:[{text:'other.invalid',href:'https://real.invalid/',mismatch:true}]});assert.ok(!m.text.includes('111111'));const plain=visibleMail('Sign in via (https://app.example.invalid/auth/verify?token=abc123). Your verification code is 482913.',null,'codes,links');assert.deepEqual(plain.extract,{codes:['482913'],links:[{text:'https://app.example.invalid/auth/verify?token=abc123',href:'https://app.example.invalid/auth/verify?token=abc123',mismatch:false}]});const linkOnly=visibleMail('Verify your login: https://app.example.invalid/auth/verify?token=abc123',null,'codes,links');assert.deepEqual(linkOnly.extract,{codes:[],links:[{text:'https://app.example.invalid/auth/verify?token=abc123',href:'https://app.example.invalid/auth/verify?token=abc123',mismatch:false}]});});
   test('shared-pool staging redrive retires unattributed objects once, skips SES setup probe, and keeps mail_ignored_staging 5 days', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { S3Client } = await import('@aws-sdk/client-s3');
-      const { stagingJobs } = await import('./src/mailbox-staging.js');
-      const { pruneMailboxEvents } = await import('./src/maintenance.js');
+      const { stagingJobs } = await import('./src/mailbox/ingest/staging.js');
+      const { pruneMailboxEvents } = await import('./src/core/maintenance.js');
       const wid = runtime.config.workspaceId;
       const old = new Date(Date.now() - 2 * 3600_000);
       const poolBucket = 'fixture-pool-' + unique('b'), poolTopic = `arn:aws:sns:${REGION}:111122223333:nightmail-inbound`;
@@ -42851,7 +42851,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('inbound staging recovery and ingest limits',async t=>{
     await simulatedSesFixture(t,async({runtime,db,jobs,local,request,fetch:rawFetch})=>{
-      const {acceptInboundNotification,mailboxIngestJobs,recoverMailReceipts}=await import('./src/mailbox-ingest.js'),{scheduleHoldRelease,scheduleMailRecovery}=await import('./src/mailbox-staging.js'),{S3Client}=await import('@aws-sdk/client-s3');
+      const {acceptInboundNotification,mailboxIngestJobs,recoverMailReceipts}=await import('./src/mailbox/ingest/pipeline.js'),{scheduleHoldRelease,scheduleMailRecovery}=await import('./src/mailbox/ingest/staging.js'),{S3Client}=await import('@aws-sdk/client-s3');
       const wid=runtime.config.workspaceId,bucket=unique('bucket'),topic=`arn:aws:sns:${REGION}:111122223333:inbound`,domain=unique('mdom');
       runtime.config.aws={accessKeyId:'synthetic',secretAccessKey:'synthetic'};
       await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4)',[wid,REGION,bucket,topic]);
@@ -42896,7 +42896,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
       });
       await t.test('inbound staging sweep resumes, recovers only an object-bound SES trace, and quarantines ambiguity',async()=>{
-        const {JobDeferred}=await import('./src/jobs.js');
+        const {JobDeferred}=await import('./src/core/jobs.js');
         const trace=(id:string)=>`Received: from mx.invalid\r\n by inbound-smtp.${REGION}.amazonaws.com with SMTP id ${id}  \r\n for blind@receive.example; ${old.toUTCString()}\r\n`;
         raw.set('orphan',Buffer.from(`Return-Path: <a@example.net>\r\n${trace('orphan')}X-SES-Spam-Verdict: FAIL\r\nX-SES-Virus-Verdict: PASS\r\nTo: misleading@receive.example\r\nX-SES-Spam-Verdict: PASS\r\nX-SES-Virus-Verdict: FAIL\r\n\r\nhello`));
         raw.set('spoof',Buffer.from(trace('wrong-id')+trace('spoof')+'Bcc: wrong@receive.example\r\n\r\nBody'));
@@ -42942,7 +42942,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const table of ['jobs','mail_receipts'])await db.query(`DELETE FROM ${table} WHERE workspace_id=$1 AND ${table==='jobs'?"payload->>'sesMessageId'":'ses_message_id'}='queued'`,[wid]);
         // The byte budget refills too: a message whose bytes free up within a quarter of an hour of refill is charged now
         // and runs again when they have; one further ahead waits for the next hour.
-        const {JobDeferred}=await import('./src/jobs.js');
+        const {JobDeferred}=await import('./src/core/jobs.js');
         const ingest=async(mid:string)=>{raw.set(mid,Buffer.alloc(400,'a'));await submit(mid,['a@receive.example']);return run('mailbox.ingest',{sesMessageId:mid}).then(()=>null,(e:Json)=>e);};
         const reservedBytes=async(mid:string)=>(await db.query('SELECT reserved_bytes FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0].reserved_bytes;
         await db.query('UPDATE mail_receive_windows SET byte_level=0 WHERE workspace_id=$1',[wid]);
@@ -42963,7 +42963,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // count of queued jobs is not the point here: the merged recipients are.)
         onTag=async()=>{await submit('physical-2',['b@receive.example']);assert.deepEqual((await db.query("SELECT status,recipients FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id='physical-2'",[wid])).rows,[{status:'pending',recipients:['a@receive.example','b@receive.example']}]);};
         const tx=t.mock.method(runtime.db,'transaction',()=>{throw Error('cleanup must not hold a transaction across S3');});
-        try {await db.query("UPDATE mail_candidate_uploads SET check_at=now() WHERE workspace_id=$1 AND ses_message_id='physical-2'",[wid]);await assert.rejects(run('mailbox.cleanUploads',{}),(await import('./src/jobs.js')).JobDeferred);}finally{tx.mock.restore();onTag=undefined;}
+        try {await db.query("UPDATE mail_candidate_uploads SET check_at=now() WHERE workspace_id=$1 AND ses_message_id='physical-2'",[wid]);await assert.rejects(run('mailbox.cleanUploads',{}),(await import('./src/core/jobs.js')).JobDeferred);}finally{tx.mock.restore();onTag=undefined;}
         const orphan=parts.pop();assert.deepEqual(orphan?.tags?.TagSet,[{Key:'bane-kind',Value:'orphan'}]);assert.equal((await db.query('SELECT FROM mail_attachments WHERE workspace_id=$1 AND storage_key=$2',[wid,orphan!.tagged])).rowCount,0);
         await run('mailbox.ingest',{sesMessageId:'physical-2'});const journals=await db.query("SELECT DISTINCT keys[1] FROM mail_candidate_uploads WHERE workspace_id=$1 AND ses_message_id='physical-2'",[wid]);assert.equal(journals.rowCount,2,'A reopened receipt cannot publish keys that the previous cleanup can still tag');
       });
@@ -42972,7 +42972,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const [mid,size] of [['heavy',4*1024*1024],['heavy-sibling',4*1024*1024],['tiny',128]] as const){raw.set(mid,Buffer.alloc(size,10));await submit(mid,['a@receive.example']);}
         onGet=async mid=>{reads.push(mid);if(mid==='heavy'){enter();await held;}};
         const first=run('mailbox.ingest',{sesMessageId:'heavy'});
-        try {await Promise.race([entered,first.then(()=>assert.fail('expected GET'))]);await assert.rejects(run('mailbox.ingest',{sesMessageId:'heavy-sibling'}),(await import('./src/jobs.js')).JobDeferred);await run('mailbox.ingest',{sesMessageId:'tiny'});assert.deepEqual(reads,['heavy','tiny']);}
+        try {await Promise.race([entered,first.then(()=>assert.fail('expected GET'))]);await assert.rejects(run('mailbox.ingest',{sesMessageId:'heavy-sibling'}),(await import('./src/core/jobs.js')).JobDeferred);await run('mailbox.ingest',{sesMessageId:'tiny'});assert.deepEqual(reads,['heavy','tiny']);}
         finally{release();await first;onGet=undefined;}
         await run('mailbox.ingest',{sesMessageId:'heavy-sibling'});assert.equal((await db.query("SELECT FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id='heavy-sibling' AND status='processed'",[wid])).rowCount,1);
       });
@@ -43000,7 +43000,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const {rows:[r]}=await db.query('SELECT status,sent_at,message_id FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid]);
           assert.deepEqual({...r,sent_at:r.sent_at?.toISOString()??null},{status:'received',sent_at:sent,message_id:id},mid);
         }
-        const {normalizeMessageId}=await import('./src/mailbox-store.js');
+        const {normalizeMessageId}=await import('./src/mailbox/store.js');
         assert.equal(normalizeMessageId(`<${'a'.repeat(998)}>`),'a'.repeat(998));assert.equal(normalizeMessageId(`<${'a'.repeat(999)}>`),null);
         assert.equal(normalizeMessageId(`<${'\0'.repeat(333)}>`),null,'counted as stored: NUL becomes a three-byte replacement');
       });
@@ -43013,7 +43013,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(largeReads,['HeadObjectCommand','GetObjectCommand','copy','HeadObjectCommand','GetObjectCommand','GetObjectCommand']);assert.equal(parts.length,2);assert.ok(parts[1]!.complete);
       });
       await t.test('inbound partial replay extends a processed receipt without duplicating the message or stored event',async()=>{
-        const {recoverHeldReceipts}=await import('./src/mailbox-receipts.js'),mid='partial',first='a@receive.example',late='b@late.example';
+        const {recoverHeldReceipts}=await import('./src/mailbox/ingest/receipts.js'),mid='partial',first='a@receive.example',late='b@late.example';
         const other=unique('mdom');await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,'late.example',$3,'disabled','store')",[other,wid,REGION]);
         raw.set(mid,Buffer.from('From: a@example.net\r\nSubject: Partial\r\n\r\nbody'));assert.equal(await submit(mid,[first,late]),1);await run('mailbox.ingest',{sesMessageId:mid});await db.query("UPDATE mailbox_domains SET status='active' WHERE id=$1",[other]);
         await recoverHeldReceipts(runtime);await run('mailbox.ingest',{sesMessageId:mid});assert.equal(await submit(mid,[first,late]),0);
@@ -43068,14 +43068,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await recoverMailReceipts(runtime);assert.equal((await jobs('mailbox.ingest')).filter(j=>j.payload.sesMessageId.startsWith('lost-')).length,101);
       });
       await t.test('a retired final-attempt worker writes nothing onto a receipt reopened after its lease was retired',async()=>{
-        const {mailboxIngestJobs:handlers}=await import('./src/mailbox-ingest.js'),{ingestInput}=await import('./src/mailbox-ingest-input.js'),{MAX_ATTEMPTS}=await import('./src/jobs.js'),{sql}=await import('drizzle-orm');
+        const {mailboxIngestJobs:handlers}=await import('./src/mailbox/ingest/pipeline.js'),{ingestInput}=await import('./src/mailbox/ingest/input.js'),{MAX_ATTEMPTS}=await import('./src/core/jobs.js'),{sql}=await import('drizzle-orm');
         const mid='lateworker',state=async()=>(await db.query('SELECT status,last_recovered_at IS NULL AS cleared,jsonb_array_length(recipients) AS n FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
         const live=async()=>(await db.query("SELECT id,attempts,available_at<=now() AS due FROM jobs WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status IN ('pending','running')",[wid,mid])).rows;
         // A receipt in outage recovery: first seen two hours ago, queued again by the reconcile, its job claimed for its final attempt.
         raw.set(mid,Buffer.from('Subject: late\r\n\r\nbody'));await submit(mid,['a@receive.example']);
         await db.query("UPDATE mail_receipts SET created_at=now()-interval '2 hours',last_recovered_at=now()-interval '40 minutes' WHERE workspace_id=$1 AND ses_message_id=$2",[wid,mid]);
         const old=(await db.query("UPDATE jobs SET status='running',attempts=$3,lease_until=now()-interval '1 second' WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending' RETURNING id,lease_until::text AS fence",[wid,mid,MAX_ATTEMPTS])).rows[0];
-        const claimed=(await runtime.db.execute<{input:import('./src/mailbox-ingest-input.js').IngestInput}>(sql`SELECT ${ingestInput(runtime.config,wid,mid)} AS input`)).rows[0]!.input;
+        const claimed=(await runtime.db.execute<{input:import('./src/mailbox/ingest/input.js').IngestInput}>(sql`SELECT ${ingestInput(runtime.config,wid,mid)} AS input`)).rows[0]!.input;
         // While that worker still runs, its lease is retired, another job completes the receipt, and a new envelope reopens it.
         await db.query("UPDATE jobs SET status='failed',last_error='JOB_LEASE_EXHAUSTED',lease_until=NULL WHERE id=$1",[old.id]);
         await db.query("UPDATE mail_receipts SET status='processed',processed_at=now() WHERE workspace_id=$1 AND ses_message_id=$2",[wid,mid]);
@@ -43091,7 +43091,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual((await live()).map(j=>[j.attempts,j.due]),[[0,true]]);
       });
       await t.test('claimed ingest uses two DB trips with no files and three with files, including a reply',async it=>{
-        const {processJobs}=await import('./src/jobs.js');await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;CREATE TEMP TABLE mail_ingest_turns (LIKE public.mail_ingest_turns INCLUDING ALL) ON COMMIT DROP;CREATE TRIGGER mail_ingest_head AFTER INSERT OR UPDATE OR DELETE ON jobs FOR EACH ROW EXECUTE FUNCTION mail_ingest_head_change();CREATE TRIGGER mail_ingest_admit BEFORE INSERT ON jobs FOR EACH ROW WHEN (NEW.type=\'mailbox.ingest\' AND NEW.status IN (\'pending\',\'running\')) EXECUTE FUNCTION mail_ingest_admit()');
+        const {processJobs}=await import('./src/core/jobs.js');await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;CREATE TEMP TABLE mail_ingest_turns (LIKE public.mail_ingest_turns INCLUDING ALL) ON COMMIT DROP;CREATE TRIGGER mail_ingest_head AFTER INSERT OR UPDATE OR DELETE ON jobs FOR EACH ROW EXECUTE FUNCTION mail_ingest_head_change();CREATE TRIGGER mail_ingest_admit BEFORE INSERT ON jobs FOR EACH ROW WHEN (NEW.type=\'mailbox.ingest\' AND NEW.status IN (\'pending\',\'running\')) EXECUTE FUNCTION mail_ingest_admit()');
         const queries=it.mock.method(pg.Client.prototype,'query');
         for(const [i,mid] of ['parent-count','reply-count'].entries()){
           raw.set(mid,Buffer.from(`From: a@example.net\r\nMessage-ID: <${mid}@example.net>\r\n${i?'In-Reply-To: <parent-count@example.net>\r\nContent-Type: multipart/mixed; boundary=p\r\n\r\n--p\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\nbytes\r\n--p--':'\r\nplain text'}`));let n=queries.mock.callCount();assert.equal(await submit(mid,['a@receive.example']),1);assert.equal(queries.mock.callCount()-n,1);
@@ -43223,7 +43223,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         it.mock.method(S3Client.prototype, 'send', async () => ({
           Body: { transformToString: async () => raw.get('route-unknown')!.toString() },
         }));
-        const { mailboxEventJobs } = await import('./src/mailbox-events.js');
+        const { mailboxEventJobs } = await import('./src/mailbox/events.js');
         let body = '',
           h = new Headers();
         runtime.webhookFetch = async (_url, init) => {
@@ -43275,7 +43275,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const mid=compatMail.id,delivery=(await db.query("SELECT id,generation FROM mailbox_webhook_deliveries WHERE workspace_id=$1 AND webhook_id=$2 AND payload->>'messageId'=$3",[wid,inbound.id,mid])).rows[0];
         const original='wide-雪'+String.fromCharCode(1)+'@example.org';await db.query("UPDATE mail_messages SET message_id=$2,text=repeat('abc',90000),size_bytes=700000 WHERE id=$1",[mid,original]);
         let posted=false;runtime.webhookFetch=async(_url,init)=>{const h=new Headers(init.headers),b=String(init.body),p=JSON.parse(b);assert.equal(h.get('x-message-id'),null);assert.equal(p.email.messageId,`<${original}>`);assert.ok(Buffer.byteLength(b)<=512*1024);assert.ok(p.email.bodyTruncated);posted=true;return {status:204};};
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:delivery.id,generation:delivery.generation},{id:'bounded',workspaceId:wid,attempts:1});assert.ok(posted);
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:delivery.id,generation:delivery.generation},{id:'bounded',workspaceId:wid,attempts:1});assert.ok(posted);
         const path=`/v1/inbound/messages/${mid}/redeliver`;assert.equal((await call('POST',path,{},202)).queued,0);
         await db.query("UPDATE mailbox_webhook_deliveries SET last_redelivery_at=now()-interval '11 minutes' WHERE id=$1",[delivery.id]);
         await db.query('UPDATE mailbox_manual_delivery_budget SET used=1000 WHERE workspace_id=$1',[wid]);error(await local('POST',path,{}),429,'WEBHOOK_REDELIVERY_LIMIT');assert.equal((await db.query('SELECT status FROM mailbox_webhook_deliveries WHERE id=$1',[delivery.id])).rows[0].status,'delivered');
@@ -43301,7 +43301,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const failed=await guard('label(email.text)','invalid label');assert.equal(failed.junk,true);assert.ok(failed.labels.includes('ritual-error'));assert.ok(!failed.webhooks.includes(hook.id));
         await call('PUT',path,config);
         await db.query('DELETE FROM jobs');
-        const { processJobs } = await import('./src/jobs.js');
+        const { processJobs } = await import('./src/core/jobs.js');
         const queries = it.mock.method(pg.Client.prototype, 'query');
         for (const [i, src] of ['parent-count', 'reply-count'].entries()) {
           const mid = 'route-budget-' + i;
@@ -43510,7 +43510,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // 100 by ID, so 200 paused hooks could hide an active one. Webhooks now page completely; each route lists active
       // subscribers before paused ones, and a longer list says so (toTotal, toTruncated, toMore).
       await t.test('inbound webhooks: 201 hooks page completely by cursor; an active subscriber past 100 is on its route, and a long list says so', async () => {
-        const { OVERVIEW_SUBSCRIBERS } = await import('./src/inbound-overview.js');
+        const { OVERVIEW_SUBSCRIBERS } = await import('./src/mailbox/inbound/overview.js');
         const sub = await call('POST', '/v1/inbound/addresses', { address: 'subs@receive.example' }, 201);
         const read = async (path: string, filter: Record<string, string> = {}) => {
           const ids: string[] = []; let cursor: string | null = null, pages = 0;
@@ -43847,7 +43847,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await t.test('rules: omens(…) compiles to the plan decisions(…) does and ingests to the same verdicts; reads answer under the current names', async it => {
         const path = '/v1/rules', prior = runtime.config.screen;
         const source = (fn: string) => `export default function route(email,ctx){\n  const r = ${fn}(email, { refund: "Is the sender asking for a refund?", urgent: { prompt: "Does this need a reply today?", type: "boolean", threshold: 0.8 } })\n  if (r.refund >= 0.7) label("refund")\n  if (r.urgent) endpoints["support-hook"]({ subject: "urgent" })\n}`;
-        const { compileRitual } = await import('./src/ritual-engine.js');
+        const { compileRitual } = await import('./src/rituals/engine.js');
         assert.deepEqual(compileRitual(source('omens')), compileRitual(source('decisions')), 'one compiled plan');
         runtime.config.screen = { primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7 } };
         // The AI answers e0 and e1 in the order of the sorted questions: the reply-today one, then the refund one.
@@ -43939,7 +43939,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const opt={attachments:[{ritual:'one',target:box.address},{ritual:'two',target:box.id}],evaluateDomains:['receive.example']};
         error(await local('PUT',path,{...opt,rituals:['one','two'].map((key,i)=>({key,source:`export default function route(email){const r=omens(email,{${questions(i*6,i?5:6)}});}` }))}),422,'RULE_INVALID');
         runtime.config.screen=undefined;await call('PUT',path,{evaluateDomains:opt.evaluateDomains,attachments:[opt.attachments[0]],rituals:[{key:'one',source:'export default function route(email){const r=omens(email,{q:{prompt:"Needs more review?",onError:"defer"}});if(r.q) block()}' }]});
-        await assert.rejects(ingest('defer-deadline',[box.address]),(await import('./src/jobs.js')).JobDeferred);
+        await assert.rejects(ingest('defer-deadline',[box.address]),(await import('./src/core/jobs.js')).JobDeferred);
         await db.query("UPDATE mail_receipts SET created_at=now()-interval '31 minutes' WHERE workspace_id=$1 AND ses_message_id='defer-deadline'",[wid]);
         await run('mailbox.ingest',{sesMessageId:'defer-deadline'});assert.ok((await db.query("SELECT l.labels FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id WHERE m.workspace_id=$1 AND m.ses_message_id='defer-deadline'",[wid])).rows[0].labels.includes('ritual-error'));
         runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7 } };
@@ -43948,14 +43948,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }finally{stub.mock.restore();runtime.config.screen=prior;await call('PUT',path,{})}
       });
       await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
-        const {renderChat}=await import('./src/endpoints.js');assert.deepEqual(renderChat('discord',{content:'# Notice\n- [site](https://example.invalid)'}),{content:'\\# Notice\n\\- \\[site\\]\\(https://example.invalid\\)',allowed_mentions:{parse:[]},flags:4});
+        const {renderChat}=await import('./src/webhooks/endpoints.js');assert.deepEqual(renderChat('discord',{content:'# Notice\n- [site](https://example.invalid)'}),{content:'\\# Notice\n\\- \\[site\\]\\(https://example.invalid\\)',allowed_mentions:{parse:[]},flags:4});
         const path='/v1/rules',dest='/v1/endpoints';error(await local('POST',dest,{type:'slack',name:'bad',url:'https://other.example.org/services/T/B/fake'}),422,'INVALID_CONNECTOR');const value='https://discord.com/api/webhooks/123/synthetic';const d=await call('POST',dest,{type:'discord',name:'triage',url:value},201);assert.equal(d.status,'ready');assert.equal(d.call,'endpoints.triage');assert.ok(!JSON.stringify(d).includes('/api/webhooks/'));error(await local('POST',dest,{type:'slack',name:'triage',url:'https://hooks.slack.com/services/T/B/x'}),409,'ENDPOINT_NAME_TAKEN');error(await local('POST',dest,{type:'webhook',name:'support-hook',url:'https://example.com/x'}),409,'ENDPOINT_NAME_TAKEN');const row=(await db.query("SELECT id AS hook_id,encrypted_target AS encrypted_value FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='discord'",[wid,'triage'])).rows[0];
           const bad=error(await local('PUT',path,{rituals:[{key:'notify',source:'export default function route(email,ctx){endpoints.triage({text:"x"});endpoints.triag({content:"x"})}'}]}),422,'UNKNOWN_ENDPOINT');assert.equal(bad.details.length,2);assert.match(bad.details[0].message,/discord endpoint: call it as endpoints\.triage\(\{ content \}\)/);assert.match(bad.details[1].hint,/Did you mean endpoints\.triage\?/);
           const check=await call('POST',path+'/check',{source:'export default function route(email,ctx){if(lists.has("vip",email.from.address))endpoints.triage({content:email.subject})}'});assert.equal(check.ok,false);assert.match(check.diagnostics[0].message,/No sender list named vip/);assert.deepEqual(check.calls,['endpoints.triage']);
           const typings=await call('GET',path+'/typings');assert.match(typings.typescript,/triage\(message: \{ content: string \}\): void/);assert.ok(typings.completions.some((x:Json)=>x.label==='endpoints.triage'));const templates=(await call('GET',path+'/templates')).data;assert.equal(templates.find((x:Json)=>x.id==='discord-alert').endpoint,'triage');assert.ok(!row.encrypted_value.includes('https://'));const prev=runtime.webhookFetch;let count=0;try{runtime.webhookFetch=async(url,init)=>{assert.equal(url,value);const body=JSON.parse(String(init.body));assert.deepEqual(body.allowed_mentions,{parse:[]});assert.equal(body.content,'@everyone');count++;return {status:200}};
-          await call('PUT',path,{rituals:[{key:'notify',source:'export default function route(email,ctx){endpoints.triage({content:"@everyone"})}'}],attachments:[{ritual:'notify',target:box.id}]});const m=await ingest('chat-handler',[box.address]);const delivery=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[row.hook_id,m.id])).rows[0];await (await import('./src/mailbox-events.js')).mailboxEventJobs['mailbox.webhook'](runtime,{deliveryId:delivery.id},{id:delivery.id,workspaceId:wid,attempts:1});assert.equal(count,1);
+          await call('PUT',path,{rituals:[{key:'notify',source:'export default function route(email,ctx){endpoints.triage({content:"@everyone"})}'}],attachments:[{ritual:'notify',target:box.id}]});const m=await ingest('chat-handler',[box.address]);const delivery=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[row.hook_id,m.id])).rows[0];await (await import('./src/mailbox/events.js')).mailboxEventJobs['mailbox.webhook'](runtime,{deliveryId:delivery.id},{id:delivery.id,workspaceId:wid,attempts:1});assert.equal(count,1);
           // One retry path for every endpoint type: decimal Retry-After, unknown outcomes replay only when the endpoint allows it.
-          const {ActionRetry}=await import('./src/ritual-retry.js'),{mailboxEventJobs}=await import('./src/mailbox-events.js');
+          const {ActionRetry}=await import('./src/rituals/retry.js'),{mailboxEventJobs}=await import('./src/mailbox/events.js');
           const legacy='/v1/inbound/webhooks/'+row.hook_id;
           error(await local('PATCH',legacy,{paused:true}),404,'NOT_FOUND');error(await local('DELETE',legacy),404,'NOT_FOUND');
           assert.ok(!(await call('GET','/v1/inbound/webhooks')).data.some((h:Json)=>h.id===row.hook_id));
@@ -43971,11 +43971,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const routed=await deliveryFor('route-policy');await db.query("UPDATE mailbox_webhook_deliveries SET routed=true,payload=payload-'ritualAction' WHERE id=$1",[routed]);
           runtime.webhookFetch=async()=>({status:429,retryAfter:'2'});await assert.rejects(attempt(routed,1),(e:unknown)=>e instanceof ActionRetry&&e.afterMs===2000);
           await db.query("UPDATE api_request_budgets SET used=30,window_start=date_trunc('minute',now()) WHERE workspace_id=$1 AND key_id=$2",[wid,'ritual:'+row.hook_id]);
-          await assert.rejects(attempt(routed,2),(await import('./src/jobs.js')).JobDeferred);
+          await assert.rejects(attempt(routed,2),(await import('./src/core/jobs.js')).JobDeferred);
         }finally{runtime.webhookFetch=prev;await call('PUT',path,{})}
       });
       await t.test('rituals: forwards wait for recipient verification, rewrite From via the inbox and suppress loops and repeats',async()=>{
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');const root='/v1/rules',dest='/v1/endpoints',address='teammate@example.net';
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');const root='/v1/rules',dest='/v1/endpoints',address='teammate@example.net';
         const d=await call('POST',dest,{type:'forward',name:'team',address,from:box.id},201);assert.equal(d.status,'pending');assert.match(d.nextStep,/Only the recipient can confirm/);
         error(await local('POST',dest,{type:'forward',name:'outside',address:'x@example.net',preverify:true}),422,'PREVERIFY_NOT_ALLOWED');
         runtime.config.multiTenant=true;try{error(await local('POST',dest,{type:'forward',name:'outside-hosted',address:'x@example.net',preverify:true}),422,'PREVERIFY_NOT_ALLOWED');}finally{runtime.config.multiTenant=false;}
@@ -44007,7 +44007,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query('SELECT FROM mail_forward_once WHERE message_id=$1',[over.id])).rowCount,0);
         await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id IN ('forward-daily',$2)",[wid,'forward-hourly:'+hookId]);
         // Every forward carries a signed stop link; a forged one is refused and stopping blocks new requests for 30 days.
-        // A link whose signature is the wrong shape isn't a capability at all: the gate refuses it before the route (src/capabilities.ts).
+        // A link whose signature is the wrong shape isn't a capability at all: the gate refuses it before the route (src/core/capabilities.ts).
         const stop=new URL(/Stop these forwards: (\S+)/.exec(rows[0].text)![1]).pathname;
         for (const [link,status] of [[stop,200],[stop.replace(/\.[^.]+$/,'.'+'A'.repeat(43)),404],[stop.replace(/\.[^.]+$/,'.forged'),401]] as const) {
           const get=await page('GET',link), head=await page('HEAD',link);
@@ -44020,7 +44020,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       await t.test('rituals: a forward queued by a reopened receipt sends mail first stored before any ritual ran',async()=>{
         // tear/delivery witness: ingest m1 z, rituals forward, ingest m1 b+z, run K m1:F.
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='team' AND type='forward' AND verified",[wid])).rows[0].hook_id;
         await ingest('fwd-late',['late@receive.example']);
         await call('PUT','/v1/rules',{rituals:[{key:'forward',source:'export default function route(email,ctx){endpoints.team() }'}],attachments:[{ritual:'forward',target:box.id}]});
@@ -44034,7 +44034,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       await t.test('rituals: one forward rule, recorded at ingest for every message and added to older mail; mail stored without it is never forwarded',async()=>{
         // tear/delivery witnesses: ingest m1 z, strip m1, rituals forward, ingest m1 b+z, run K m1:F (and the loop variant).
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='team' AND type='forward' AND verified",[wid])).rows[0].hook_id;
         const hops=(n:number)=>'Received: from relay.example.org by mx.example.org\r\n'.repeat(n);
         // [message, extra headers, forwardable]: the strictest of the three earlier checks (ingest, the stored-column
@@ -44091,7 +44091,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         return (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
       };
       const forwardDelivery=async(hookId:string,messageId:string)=>{
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');
         const d=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,messageId])).rows[0];
         await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:d.id},{id:unique('job'),workspaceId:wid,attempts:1}).catch(()=>{});
         return (await db.query('SELECT status,last_error,routed FROM mailbox_webhook_deliveries WHERE id=$1',[d.id])).rows[0];
@@ -44106,7 +44106,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       };
       const forwarded:{mime?:string}={};
       await t.test('forwards: a route forwards each message whole (text, HTML, attachments) to a confirmed recipient, from the receiving address with Reply-To the sender',async it=>{
-        const {parseInboundMime}=await import('./src/mailbox-ingest.js');
+        const {parseInboundMime}=await import('./src/mailbox/ingest/pipeline.js');
         const hookId=await confirmedForward('whole','whole@example.net');
         // No rule: the route names it as forward:<name>, and reads back with its ID, as a config with its name again.
         await route('whole@receive.example',['forward:whole'],'whole');
@@ -44146,7 +44146,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query("SELECT attachment_count FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Quarterly report'",[wid])).rows[0].attachment_count,2);
       });
       await t.test('forwards: mail flows once the recipient allows it: a route names a pending forward, nothing reaches them before Allow or from before it, the link is single-use and its own, and a decline or the stop link ends it at once',async it=>{
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js'),{forwardStopUrl}=await import('./src/endpoints.js');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{forwardStopUrl}=await import('./src/webhooks/endpoints.js');
         const tokenFor=async(address:string)=>{
           const request=(await db.query(`SELECT e.snapshot->>'text' AS text FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id
             WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
@@ -44339,7 +44339,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       await t.test('delivery: an endpoint paused between the claim and the fence parks the delivery and posts nothing until resumed',async()=>{
         // tear/delivery witness: ingest m1 a, claim K m1:W, pause W, go K.
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js'),{inboundHookClaim}=await import('./src/jobs.js'),{sql}=await import('drizzle-orm');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{inboundHookClaim}=await import('./src/core/jobs.js'),{sql}=await import('drizzle-orm');
         await call('POST','/v1/endpoints',{type:'webhook',name:'paused-claim',url:'https://hooks.example.org/paused-claim'},201);
         await route('paused-claim@receive.example',['webhook:paused-claim'],'paused-claim');
         const m=await ingest('paused-claim',['paused-claim@receive.example']);
@@ -44367,7 +44367,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       await t.test("delivery: a ritual failing to junk for one recipient leaves another recipient's routed webhook delivery clean",async()=>{
         // tear/delivery witness: rituals over, ingest m1 b+z, run K m1:V.
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');
         await call('POST','/v1/endpoints',{type:'webhook',name:'clean-route',url:'https://hooks.example.org/clean-route'},201);
         await route('clean@receive.example',['webhook:clean-route'],'clean-route');
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='clean-route'",[wid])).rows[0].id;
@@ -44416,7 +44416,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await t.test('delivery: a runner whose claim went stale sends nothing once the delivery settled or resumed',async()=>{
         // tear/delivery witnesses: ingest m1 a, claim K m1:W, expire m1:W, run L m1:W, reply L 400, go K;
         // ingest m1 z, claim K m1:V, pause V, expire m1:V, run L m1:V, unpause V, go K.
-        const {mailboxEventJobs}=await import('./src/mailbox-events.js'),{inboundHookClaim}=await import('./src/jobs.js'),{sql}=await import('drizzle-orm');
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{inboundHookClaim}=await import('./src/core/jobs.js'),{sql}=await import('drizzle-orm');
         await call('POST','/v1/endpoints',{type:'webhook',name:'stale-claim',url:'https://hooks.example.org/stale-claim'},201);
         await route('stale@receive.example',['webhook:stale-claim'],'stale-claim');
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='stale-claim'",[wid])).rows[0].id;
@@ -44446,7 +44446,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await t.test('delivery: a paused endpoint holds mail that arrives during the pause and sends it on unpause, until retention dead-letters it',async()=>{
         // tear/delivery witnesses: pause W, ingest m1 a, run K m1:W, unpause W, run K m1:W, reply K 200;
         // ingest m1 a, pause W, run K m1:W, age m1:W, prune.
-        const [{mailboxEventJobs},{pruneMailboxEvents}]=await Promise.all([import('./src/mailbox-events.js'),import('./src/maintenance.js')]);
+        const [{mailboxEventJobs},{pruneMailboxEvents}]=await Promise.all([import('./src/mailbox/events.js'),import('./src/core/maintenance.js')]);
         await call('POST','/v1/endpoints',{type:'webhook',name:'held-w',url:'https://hooks.example.org/held-w'},201);
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='held-w'",[wid])).rows[0].id;
         await route('held@receive.example',['webhook:held-w'],'held-route');
@@ -44547,7 +44547,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       await t.test('routing: an all-drop message settles in the claim and settlement statements, without S3', async (it) => {
         await db.query('DELETE FROM jobs');
-        const { processJobs } = await import('./src/jobs.js');
+        const { processJobs } = await import('./src/core/jobs.js');
         raw.set('route-drop', Buffer.from('Subject: drop\r\n\r\nBody'));
         await submit('route-drop', ['drop@receive.example']);
         const queries = it.mock.method(pg.Client.prototype, 'query'),
@@ -44623,7 +44623,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('inbound migration is repeatable and retention drains only terminal receipts and holds past 30 days',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {readFile}=await import('node:fs/promises'),{mailReceiptHolds,mailReceipts}=await import('./src/db/mailbox.js'),{eq}=await import('drizzle-orm'),{cleanup}=await import('./src/maintenance.js');
+      const {readFile}=await import('node:fs/promises'),{mailReceiptHolds,mailReceipts}=await import('./src/db/mailbox.js'),{eq}=await import('drizzle-orm'),{cleanup}=await import('./src/core/maintenance.js');
       await db.query(await readFile(new URL('./migrations/084_mail_recovery.sql',import.meta.url),'utf8'));const wid=runtime.config.workspaceId;
       await db.query("INSERT INTO mail_receipt_holds(bucket,ses_message_id,region,topic_arn,owners,recipients,notification,received_at,expires_at,status) SELECT $1,i::text,$2,'topic','{}','[]','{}',now(),now()-interval '31 days',CASE WHEN i=0 THEN 'held' WHEN i%2=0 THEN 'released' ELSE 'failed' END FROM generate_series(0,5001)i",[wid,REGION]);
       await db.query("INSERT INTO mail_receipts(workspace_id,ses_message_id,region,bucket,object_key,notification,recipients,status,processed_at) SELECT $1,i::text,$2,$1,'key','{}','[]',CASE WHEN i=0 THEN 'pending' WHEN i=1 THEN 'failed' ELSE 'processed' END,CASE WHEN i=3 THEN now() ELSE now()-interval '31 days' END FROM generate_series(0,3)i",[wid,REGION]);
@@ -44672,7 +44672,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('BYO template 6.0: only this connection\'s broker session gets in, and the role reaches mail and nothing account-wide',async()=>{
-    const {setupResources}=await import('./src/ses-setup.js');
+    const {setupResources}=await import('./src/ses/setup.js');
     const account='123456789012',platform='009882681002',connection=`conn_${'ab'.repeat(16)}`,wid=`ws_${'cd'.repeat(16)}`,region='eu-west-1';
     const prefix=setupResources(connection,'byo').topicName.slice(0,-9),stack='Nightmail-'+connection.slice(-20);
     assert.match(prefix,/^nightmail-[0-9a-f]{20}$/);
@@ -44754,7 +44754,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('BYO contract: every session the code asks for is allowed by every supported role template',async()=>{
-    const {byoSessionStatements,BYO_TEMPLATE_VERSIONS,byoTemplateUrl}=await import('./src/byo-permissions.js'),{setupResources}=await import('./src/ses-setup.js'),templateUrl=byoTemplateUrl('009882681002','6.0');
+    const {byoSessionStatements,BYO_TEMPLATE_VERSIONS,byoTemplateUrl}=await import('./src/ses/byo/permissions.js'),{setupResources}=await import('./src/ses/setup.js'),templateUrl=byoTemplateUrl('009882681002','6.0');
     const account='123456789012',connection=`conn_${'ab'.repeat(16)}`,region='eu-west-1',claim=randomUUID(),prefix=setupResources(connection,'byo').topicName.slice(0,-9);
     const params:Record<string,string>={PlatformAccount:'009882681002','AWS::AccountId':account,'AWS::Region':'us-east-2',ResourcePrefix:prefix,ConnectionId:connection,WorkspaceId:`ws_${'cd'.repeat(16)}`,EventsHost:'events.nightmail.dev','AWS::StackName':'Nightmail-'+connection.slice(-20),ExternalId:'external'};
     // A pattern in a session policy stands for the resources it names: check one of each.
@@ -44811,7 +44811,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('M2: direct and promoted kept S3 raw use the versioned receiving grants, not the ordinary expiry tag',async t=>{
-    const {receivedMailStore}=await import('./src/mail-objects.js'),{copyWorkspaceRaw}=await import('./src/mailbox-mime.js'),{S3Client}=await import('@aws-sdk/client-s3');
+    const {receivedMailStore}=await import('./src/mailbox/objects.js'),{copyWorkspaceRaw}=await import('./src/mailbox/mime.js'),{S3Client}=await import('@aws-sdk/client-s3');
     const {load}=await import('js-yaml'),{render}=await import(new URL('../infra/aws-shared/runtime-policies.mjs',import.meta.url).href);
     const w='ws_'+'a'.repeat(32),mid='msg_'+'b'.repeat(32),account='123456789012',region='us-east-2',prefix='bane-'+'c'.repeat(20),bucket=`${prefix}-mail-${region}`;
     const client=new S3Client({region}),commands:Json[]=[],raw=Buffer.from('Bcc: private@example.invalid\r\nSubject: Fixture\r\n\r\nStored body');
@@ -44838,7 +44838,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('attachment keys built by the code are authorized by the hosted and self-hosted IAM policies, and nothing wider (N1)',async()=>{
-    const {receivedAttachmentKey,sentAttachmentKey,mailboxResources}=await import('./src/mailbox-setup.js'),{digest}=await import('./src/core/http.js'),account='123456789012';
+    const {receivedAttachmentKey,sentAttachmentKey,mailboxResources}=await import('./src/mailbox/setup.js'),{digest}=await import('./src/core/http.js'),account='123456789012';
     const wid=`ws_${'a1'.repeat(16)}`,other=`ws_${'c3'.repeat(16)}`,msg=`msg_${(await digest('fixture')).slice(0,32)}`,matt=`matt_${(await digest(`${msg}:0`)).slice(0,32)}`,batch=await digest('batch');
     const received=receivedAttachmentKey(wid,msg,batch,matt),sent=sentAttachmentKey(wid,msg,matt);
     assert.match(received,/^workspaces\/ws_[0-9a-f]{32}\/att\/msg_[0-9a-f]{32}\/[0-9a-f]{64}\/matt_[0-9a-f]{32}$/);
@@ -44915,7 +44915,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('concurrent inbound drains reserve only claimed rows and rotate past a flooded workspace',async t=>{
     await simulatedSesFixture(t,async({runtime})=>{
-      const {processJobs}=await import('./src/jobs.js'),{drizzle}=await import('drizzle-orm/node-postgres'),a=await fixtureDatabase(t),b=await fixtureDatabase(t),schema='queue_'+randomUUID().replaceAll('-','');
+      const {processJobs}=await import('./src/core/jobs.js'),{drizzle}=await import('drizzle-orm/node-postgres'),a=await fixtureDatabase(t),b=await fixtureDatabase(t),schema='queue_'+randomUUID().replaceAll('-','');
       await a.query(`CREATE SCHEMA ${schema}`);
       try {
         for(const c of [a,b])await c.query(`SET search_path TO ${schema}, public`);
@@ -44939,7 +44939,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('an exhausted inbound lease never reclaims its worker; the reconcile keeps a young receipt at one final attempt on every enqueue path',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {processJobs,MAX_ATTEMPTS}=await import('./src/jobs.js'),{recoverMailReceipts}=await import('./src/mailbox-ingest.js'),wid=runtime.config.workspaceId;
+      const {processJobs,MAX_ATTEMPTS}=await import('./src/core/jobs.js'),{recoverMailReceipts}=await import('./src/mailbox/ingest/pipeline.js'),wid=runtime.config.workspaceId;
       // A private jobs table with the production jobs triggers on it (the backlog admission, the job-end drain and the
       // active count), so the real enqueue paths run without the shard's runner seeing these jobs.
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
@@ -45012,7 +45012,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('inbound claim leaves waiting ingest jobs unleased while sibling lanes serve other work',async t=>{
     await simulatedSesFixture(t,async({runtime,db})=>{
-      const {processJobs,enqueue}=await import('./src/jobs.js');await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;CREATE TEMP TABLE mail_ingest_turns (LIKE public.mail_ingest_turns INCLUDING ALL) ON COMMIT DROP;CREATE TRIGGER mail_ingest_head AFTER INSERT OR UPDATE OR DELETE ON jobs FOR EACH ROW EXECUTE FUNCTION mail_ingest_head_change();CREATE TRIGGER mail_ingest_admit BEFORE INSERT ON jobs FOR EACH ROW WHEN (NEW.type=\'mailbox.ingest\' AND NEW.status IN (\'pending\',\'running\')) EXECUTE FUNCTION mail_ingest_admit()');
+      const {processJobs,enqueue}=await import('./src/core/jobs.js');await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;CREATE TEMP TABLE mail_ingest_turns (LIKE public.mail_ingest_turns INCLUDING ALL) ON COMMIT DROP;CREATE TRIGGER mail_ingest_head AFTER INSERT OR UPDATE OR DELETE ON jobs FOR EACH ROW EXECUTE FUNCTION mail_ingest_head_change();CREATE TRIGGER mail_ingest_admit BEFORE INSERT ON jobs FOR EACH ROW WHEN (NEW.type=\'mailbox.ingest\' AND NEW.status IN (\'pending\',\'running\')) EXECUTE FUNCTION mail_ingest_admit()');
       const wid=runtime.config.workspaceId;
       for(const type of ['mailbox.ingest','mailbox.ingest','fixture.other']) await enqueue(runtime.db,{type,workspaceId:wid,payload:{}});
       let release!:()=>void,enter!:()=>void;const signal=new Promise<void>(r=>{release=r;}),entered=new Promise<void>(r=>{enter=r;});
@@ -45026,8 +45026,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, db, local, jobs }) => {
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
       const { SESv2Client, GetAccountCommand, GetEmailIdentityCommand, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
-      const { credentialFingerprint, discoveryTarget } = await import('./src/ses-region-state.js');
-      const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox-ingest.js');
+      const { credentialFingerprint, discoveryTarget } = await import('./src/ses/region-state.js');
+      const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
       const { dispatchDue } = await import('./src/sending/dispatcher.js');
       const scope = runtime.config.workspaceId, topic = `arn:aws:sns:${REGION}:111122223333:inbound-fixture`;
       const domainId = unique('domain'), publicAddress = 'support@example.com', address = 'support@inbox.example.com';
@@ -45094,7 +45094,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await jobs('mailbox.webhook')).length,7);
       const delivery = deliveries.find(d => d.webhook_id === allHook.id && d.payload.messageId === unrouted.id)!;
       error(await get(`${base}/webhooks/${allHook.id}`, agent), 403, 'ADMIN_REQUIRED');
-      const { mailboxEventJobs } = await import('./src/mailbox-events.js');
+      const { mailboxEventJobs } = await import('./src/mailbox/events.js');
       let attempts = 0;
       const transport = runtime.webhookFetch;
       runtime.webhookFetch = async (url, init) => {
@@ -45108,16 +45108,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       };
       const deliver = (attempt: number) => mailboxEventJobs['mailbox.webhook']!(runtime,{ deliveryId:delivery.id },{ id:delivery.id,workspaceId:scope,attempts:attempt });
       await t.test('inbound pause parks queued delivery; resume and terminal lease retry are generation fenced',async()=>{
-        const {processJobs}=await import('./src/jobs.js');const clone=unique('fixture-delivery');
+        const {processJobs}=await import('./src/core/jobs.js');const clone=unique('fixture-delivery');
         await db.query("INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,payload) SELECT $1,workspace_id,webhook_id,-1,payload FROM mailbox_webhook_deliveries WHERE id=$2",[clone,delivery.id]);
         const state=async()=>(await db.query('SELECT status,generation,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[clone])).rows[0];
         ok(await local('PATCH',`${base}/webhooks/${allHook.id}`,{paused:true}));await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:clone},{id:'old',attempts:1,workspaceId:scope});assert.equal((await state()).status,'paused');assert.equal(attempts,0);
         await db.query("INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,payload,status,created_at) SELECT $1||i,workspace_id,webhook_id,-10-i,payload,'paused',CASE WHEN i=101 THEN now()-interval '31 days' ELSE now() END FROM mailbox_webhook_deliveries,generate_series(1,101)i WHERE id=$1",[clone]);
         ok(await local('PATCH',`${base}/webhooks/${allHook.id}`,{paused:false}));assert.equal((await state()).generation,0);
         const resume=async()=>mailboxEventJobs['mailbox.resumeDeliveries']!(runtime,{hook:allHook.id},{id:'page',attempts:1,workspaceId:scope});
-        await assert.rejects(resume(),(await import('./src/jobs.js')).JobDeferred);assert.equal((await db.query("SELECT FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND status='paused'",[allHook.id])).rowCount,2);
+        await assert.rejects(resume(),(await import('./src/core/jobs.js')).JobDeferred);assert.equal((await db.query("SELECT FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND status='paused'",[allHook.id])).rowCount,2);
         // Held past the 30-day retention: not resumed, and dead-lettered with its reason rather than deleted.
-        await resume();await (await import('./src/maintenance.js')).pruneMailboxEvents(runtime);assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[clone+'101'])).rows,[{status:'failed',last_error:'ENDPOINT_PAUSED_EXPIRED'}]);
+        await resume();await (await import('./src/core/maintenance.js')).pruneMailboxEvents(runtime);assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[clone+'101'])).rows,[{status:'failed',last_error:'ENDPOINT_PAUSED_EXPIRED'}]);
         assert.equal((await state()).generation,1);await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:clone},{id:'old',attempts:1,workspaceId:scope});assert.equal(attempts,0);
         // The reaper runs in a savepoint with only the spent lease visible; no unrelated delivery is dispatched.
         await runtime.db.transaction(async tx=>{const {sql}=await import('drizzle-orm');await tx.execute(sql`CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP`);await tx.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload,status,attempts,lease_until) VALUES('spent','mailbox.webhook',${scope},${JSON.stringify({deliveryId:clone,generation:1})}::jsonb,'running',10,now()-interval '1 minute')`);assert.equal(await processJobs({...runtime,db:tx},{},1,1),0);await tx.execute(sql`DROP TABLE pg_temp.jobs`);});
@@ -45297,7 +45297,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query('SELECT suppressed FROM audience_contacts WHERE workspace_id=$1 AND email=$2',[scope,author])).rows[0].suppressed,false);
       });
       await t.test('thread replies bypass only validation for actual authors and report immutable failure reasons',async()=>{
-        const {syncOutboundMessages}=await import('./src/mailbox-send.js');
+        const {syncOutboundMessages}=await import('./src/mailbox/send.js');
         const author='validated@example.net', outsider='additional@example.net';
         await receive(address,mime('actual-author','Recipient fixture',[]).replace('from@example.net',author),'PASS');
         await seedSuppression(author,'email_validation'); await seedSuppression(outsider,'email_validation');
@@ -45484,7 +45484,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // 128 MB). Previews now reserve what they hold from one 24 MiB budget per isolate, before reading any image.
   test('concurrent visual previews share one memory budget per isolate: extra ones get 429 PREVIEW_BUSY before any read', async t => {
     await simulatedSesFixture(t, async ({ runtime, local }) => {
-      const { browserImageRenderer } = await import('./src/adapters/browser-rendering.js'), { PREVIEW_MEMORY_BUDGET } = await import('./src/preview-images.js');
+      const { browserImageRenderer } = await import('./src/adapters/browser-rendering.js'), { PREVIEW_MEMORY_BUDGET } = await import('./src/sending/preview-images.js');
       const objects = new Map<string, { body: Uint8Array; contentType: string }>();
       let reads = 0;
       runtime.storage = {
@@ -45548,7 +45548,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // Previews kept their own 24 MiB count, apart from the isolate's budget and with no deadline: a render whose request
   // workerd cancelled never released it, so the isolate answered 429 PREVIEW_BUSY until it was recycled.
   test('visual previews count in the isolate memory budget, and one whose request was cancelled is reclaimed by deadline', async t => {
-    const [{ renderPreview }, { memoryInUse, reserveMemory }] = await Promise.all([import('./src/preview-images.js'), import('./src/isolate-memory.js')]);
+    const [{ renderPreview }, { memoryInUse, reserveMemory }] = await Promise.all([import('./src/sending/preview-images.js'), import('./src/core/isolate-memory.js')]);
     const MiB = 1024 * 1024, base = memoryInUse();
     const runtime = { config: { publicUrl: PUBLIC_ORIGIN, authSecret: 'preview-fixture-secret' }, storage: { async put() {}, async get() { return null; }, async delete() {} } };
     // About 9.5 MiB each: the 2.5 MiB page three times and the screenshot reserve.
@@ -45576,7 +45576,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // five-minute link that streams the stored object, so clients that read slowly, disconnect or send HEAD hold nothing.
   test('stored previews: the permit is released before responding, HEAD never renders, and links expire and stay in their workspace', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, fetch }) => {
-      const [{ browserImageRenderer }, { previewLink, sweepPreviews }] = await Promise.all([import('./src/adapters/browser-rendering.js'), import('./src/preview-images.js')]);
+      const [{ browserImageRenderer }, { previewLink, sweepPreviews }] = await Promise.all([import('./src/adapters/browser-rendering.js'), import('./src/sending/preview-images.js')]);
       const MiB = 1024 * 1024, objects = new Map<string, { body: Uint8Array; contentType: string; uploaded: Date }>();
       let streamed = 0;
       runtime.storage = {
@@ -45637,7 +45637,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('expired final leases fail without rerunning the job or blocking other workspaces', async t => {
     await simulatedSesFixture(t,async ({runtime,db})=>{
-      const {processJobs,MAX_ATTEMPTS}=await import('./src/jobs.js');
+      const {processJobs,MAX_ATTEMPTS}=await import('./src/core/jobs.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       await db.query(`INSERT INTO jobs(id,workspace_id,type,payload,status,attempts,lease_until) VALUES
         ('a','poison','operation.ses','{}','running',$1,now()-interval '1 minute'),('b','poison','fixture','{}','running',$1,now()-interval '1 minute'),
@@ -45652,7 +45652,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('exhausted leases settle campaign and webhook state; polling and finalization get fresh turns',async t=>{
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs,MAX_ATTEMPTS,WEBHOOK_ATTEMPTS,JobDeferred}=await import('./src/jobs.js');
+      const {processJobs,MAX_ATTEMPTS,WEBHOOK_ATTEMPTS,JobDeferred}=await import('./src/core/jobs.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId,c=ok(await local('POST','/v1/campaigns',{name:'Expired',from:'a@example.net',subject:'Test',html:'<p>Test</p>',audience:{}}),201);
       await db.query("UPDATE sending_campaigns SET state='preparing',total=1,review_id='test-review' WHERE id=$1",[c.id]);
@@ -45669,7 +45669,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await db.query('SELECT state,error->>\'code\' AS code FROM sending_campaigns WHERE id=$1',[c.id])).rows,[{state:'failed',code:'JOB_LEASE_EXHAUSTED'}]);
       ok(await local('PATCH',`/v1/campaigns/${c.id}`,{revision:c.revision,draft:c.draft}));
       assert.deepEqual((await db.query('SELECT status,last_error FROM operation_deliveries WHERE id=$1',[delivery.id])).rows,[{status:'failed',last_error:'JOB_LEASE_EXHAUSTED'}]);
-      const {campaignReserved}=await import('./src/states.js'),{sql}=await import('drizzle-orm');
+      const {campaignReserved}=await import('./src/core/states.js'),{sql}=await import('drizzle-orm');
       assert.equal((await runtime.db.execute(sql`SELECT FROM sending_campaigns c WHERE id=${partial.id} AND ${campaignReserved()}`)).rowCount,0);
       await db.query(`INSERT INTO jobs(id,type,workspace_id,payload) VALUES('poll','poll',$1,'{}')`,[wid]);
       for(let i=0;i<=MAX_ATTEMPTS;i++) {
@@ -45685,7 +45685,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('a lost delivery attempt counts toward the endpoint retry budget: retryAttempts 0 is never sent twice',async t=>{
     // tear/delivery witness (retryAttempts 0): ingest m1 z, run K m1:V, crash K, expire m1:V, run L m1:V.
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs}=await import('./src/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox-events.js');
+      const {processJobs}=await import('./src/core/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox/events.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId;
       ok(await local('POST','/v1/endpoints',{type:'webhook',name:'once',url:'https://example.com/once',retryAttempts:0}),201);
@@ -45713,7 +45713,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('a delivery attempt lost before its fence does not use up retryAttempts 0: the next claim sends it',async t=>{
     // tear/delivery witness (retryAttempts 0): ingest m1 a, claim K m1:W, drop K, expire m1:W, run L m1:W.
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs}=await import('./src/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox-events.js');
+      const {processJobs}=await import('./src/core/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox/events.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId;
       ok(await local('POST','/v1/endpoints',{type:'webhook',name:'unsent',url:'https://example.com/unsent',retryAttempts:0}),201);
@@ -45737,7 +45737,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('a runner whose job lease is no longer its own sends nothing, for every delivery kind',async t=>{
     // tear/delivery witness (retryAttempts 0): ingest m1 z, claim K m1:V, expire m1:V, run L m1:V, go K.
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {mailboxEventJobs}=await import('./src/mailbox-events.js');
+      const {mailboxEventJobs}=await import('./src/mailbox/events.js');
       const wid=runtime.config.workspaceId;
       ok(await local('POST','/v1/endpoints',{type:'webhook',name:'leased',url:'https://example.com/leased',retryAttempts:0}),201);
       ok(await local('PATCH','/v1/endpoints/leased',{idempotent:true}));
@@ -45764,7 +45764,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('a rate-limited delivery keeps its spent attempts: retries still end at 1 + retryAttempts',async t=>{
     // tear/delivery witness: rate W 1, ingest m1 a, run K m1:W, reply K 503, run K m1:W.
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs}=await import('./src/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox-events.js');
+      const {processJobs}=await import('./src/core/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox/events.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId;
       ok(await local('POST','/v1/endpoints',{type:'webhook',name:'paced',url:'https://example.com/paced',retryAttempts:1}),201);
@@ -45795,7 +45795,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('a resumed delivery keeps the attempts it made before its endpoint was paused',async t=>{
     // tear/delivery witness: ingest m1 a, run K m1:W, reply K 503, pause W, run K m1:W, unpause W, run K m1:W, reply K 503.
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs}=await import('./src/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox-events.js');
+      const {processJobs}=await import('./src/core/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox/events.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId;
       ok(await local('POST','/v1/endpoints',{type:'webhook',name:'held',url:'https://example.com/held',retryAttempts:1}),201);
@@ -45855,7 +45855,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // no webhook here, and the ID matches no address of this workspace, so the webhook gets none of this workspace's mail
     // either. A webhook for every address is the control.
     await simulatedSesFixture(t, async fixture => {
-      const { recordEvents } = await import('./src/mailbox-events.js');
+      const { recordEvents } = await import('./src/mailbox/events.js');
       const { runtime, db, local } = fixture, { wid, other, theirs, nobodys, ours, url, hook, path } = await addressIsolation(fixture);
       await db.query('UPDATE mailbox_webhooks SET mailbox_ids=$2::jsonb WHERE id=$1', [hook.id, JSON.stringify([theirs])]);
       const every = ok(await local('POST', '/v1/inbound/webhooks', { url: `${url}-every` }), 201);
@@ -45963,7 +45963,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // tear/delivery witnesses: ingest m1 b, claim K m1:U, pause U, go K; ingest m1 b, claim K m1:U, expire m1:U,
     // run L m1:U, reply L 410, go K; three timeouts, then run K m1:U (the breaker defers, attempts kept).
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs,inboundHookClaim}=await import('./src/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox-events.js'),{sql}=await import('drizzle-orm');
+      const {processJobs,inboundHookClaim}=await import('./src/core/jobs.js'),{mailboxEventJobs}=await import('./src/mailbox/events.js'),{sql}=await import('drizzle-orm');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const wid=runtime.config.workspaceId;
       const sub=ok(await local('POST','/v1/inbound/webhooks',{url:'https://example.com/plain-sub',eventTypes:['message.received']}),201);
@@ -46006,7 +46006,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('a breaker deferral is not a delivery attempt: a resumed delivery keeps its retries',async t=>{
     // tear/delivery witness: three timeouts on V, a breaker deferral of m1:V, pause V, run K m1:V, unpause V.
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {mailboxEventJobs}=await import('./src/mailbox-events.js'),{JobDeferred}=await import('./src/jobs.js');
+      const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{JobDeferred}=await import('./src/core/jobs.js');
       const wid=runtime.config.workspaceId;
       ok(await local('POST','/v1/endpoints',{type:'webhook',name:'tripped',url:'https://example.com/tripped',retryAttempts:2}),201);
       const hook=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='tripped'",[wid])).rows[0].id;
@@ -46031,7 +46031,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('operation webhooks retry past 24 hours before job and delivery fail together',async t=>{
     await simulatedSesFixture(t,async({runtime,local,db})=>{
-      const {processJobs,WEBHOOK_ATTEMPTS}=await import('./src/jobs.js'),{operationJobs}=await import('./src/webhooks/operations.js');
+      const {processJobs,WEBHOOK_ATTEMPTS}=await import('./src/core/jobs.js'),{operationJobs}=await import('./src/webhooks/operations.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const hook=ok(await local('POST','/v1/webhooks',{url:'https://example.com/fixture'}),201), delivery=ok(await local('POST',`/v1/webhooks/${hook.id}/test`),202);
       // A plain 500: a 502, 503 or 504 would open the endpoint's breaker and defer attempts without counting them.
@@ -46193,7 +46193,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('a webhook storm stays off campaign lanes; capped fan-out and due selection are bounded', async t=>{
     await simulatedSesFixture(t,async({runtime,db,local,run})=>{
-      const {processJobs}=await import('./src/jobs.js'),{ingestFeedbackBatch}=await import('./src/ses/feedback.js');
+      const {processJobs}=await import('./src/core/jobs.js'),{ingestFeedbackBatch}=await import('./src/ses/feedback.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       for(let i=0;i<10;i++) ok(await local('POST','/v1/webhooks',{url:`https://example.com/h${i}`,eventTypes:['email.delivered']}),201);
       error(await local('POST','/v1/webhooks',{url:'https://example.com/overflow'}),409,'WEBHOOK_LIMIT_REACHED');
@@ -46226,7 +46226,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('job scheduling serves every class', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { processJobs, enqueue } = await import('./src/jobs.js');
+      const { processJobs, enqueue } = await import('./src/core/jobs.js');
       const { jobHandlers } = await import('./src/sending/jobs.js');
       // processJobs drains the whole installation; isolate this queue from the harness runner.
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
@@ -46251,7 +46251,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('followDueJobs pads in-place waits past available_at so a 2 s busy-slot deferral completes without stranding on covered', async t => {
     const [{ nodeRuntime }, { drizzle }, { processJobs, followDueJobs, JobDeferred }, { enqueue }] = await Promise.all([
-      import('./src/adapters/node.js'), import('drizzle-orm/node-postgres'), import('./src/jobs.js'), import('./src/jobs.js'),
+      import('./src/adapters/node.js'), import('drizzle-orm/node-postgres'), import('./src/core/jobs.js'), import('./src/core/jobs.js'),
     ]);
     const session = await fixtureDatabase(t);
     const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET,
@@ -46751,7 +46751,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // The customer share (HOSTED_CUSTOMER_SHARE_PERCENT, migration 401): every outside workspace on a shared account together
   // may use half its daily SES limit by default. A first-party workspace (exempt) and an outside one share a pool account.
   async function customerShareFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client) {
-    const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2'), { ensureRegionSettings } = await import('./src/ses-region-state.js');
+    const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2'), { ensureRegionSettings } = await import('./src/ses/region-state.js');
     const { runDispatcher } = await import('./src/sending/dispatcher.js');
     const pool = '111122224444', customer = runtime.config.workspaceId, ours = unique('first-party');
     Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
@@ -46840,12 +46840,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  // Operator alerts (src/operator-alerts.ts): one Slack card when a customer may be in trouble. Slack is faked here.
+  // Operator alerts (src/operator/alerts.ts): one Slack card when a customer may be in trouble. Slack is faked here.
   const OPERATOR_HOOK = 'https://hooks.slack.com/services/T0FIXTURE/B0FIXTURE/operatoralerts';
   const cardLine = (card: Json) => card.blocks[0].text.text as string;
   /** Posts each pending operator alert as the job runner would, to a fake Slack answering status (or what status says for each card); returns what was posted. */
   async function postOperatorAlerts(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, status: number | ((card: Json) => number) = 200) {
-    const { operatorAlertJobs } = await import('./src/operator-alerts.js'), posted: Json[] = [];
+    const { operatorAlertJobs } = await import('./src/operator/alerts.js'), posted: Json[] = [];
     await t.test(`operator alerts posted, Slack answering ${typeof status === 'number' ? status : 'by card'}`, async t => {
       t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
         assert.deepEqual([String(url), init?.method, init?.redirect], [OPERATOR_HOOK, 'POST', 'manual']);
@@ -46868,7 +46868,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   test('MX operator alerts: a refusal at the daily limit, a marketing hold, a pause, Amazon\'s pause and a new sign-up each post their one-line card once; a state that continues posts nothing more; a failed post changes nothing else; unset, nothing is posted', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
-      const { refreshStanding, applyChange } = await import('./src/standing.js'), alerts = await import('./src/operator-alerts.js'), { loadConfig } = await import('./src/config.js');
+      const { refreshStanding, applyChange } = await import('./src/standing/engine.js'), alerts = await import('./src/operator/alerts.js'), { loadConfig } = await import('./src/config.js');
       // The setting: a Slack incoming webhook only, hosted only, off by default, and a secret (not in the deployed configuration).
       const settings = (extra: Json) => loadConfig({ PUBLIC_URL: 'https://alerts.example', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ...extra });
       assert.deepEqual([settings({}).operatorSlackWebhookUrl, settings({ OPERATOR_SLACK_WEBHOOK_URL: OPERATOR_HOOK }).operatorSlackWebhookUrl,
@@ -46891,7 +46891,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [id, REGION, f.pool]);
         return id;
       };
-      // What src/standing.ts ingestTenantStatus applies when AWS pauses a workspace's SES tenant.
+      // What src/standing/engine.ts ingestTenantStatus applies when AWS pauses a workspace's SES tenant.
       const amazon = (id: string) => applyChange(runtime.db, { workspaceId: id, actor: { kind: 'system', via: 'ses' }, kind: 'tenant', step: 'pause', pauseKind: 'full', pause: { message: 'Hosted sending paused: AWS paused this workspace’s SES tenant.' },
         reasons: [{ code: 'SES_TENANT_PAUSED', metric: 'external', value: 0, count: 0, threshold: 0, minimum: 0, window: null, step: 'pause', message: 'Trust and Safety review.' }],
         details: { tenant: `arn:aws:ses:us-east-2:${f.pool}:tenant/bane-probation-${id}/tn-1`, origin: 'AWS_SES', status: 'DISABLED', cause: 'Trust and Safety review.' } });
@@ -46994,7 +46994,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('MX operator alerts: sign-in mail is slow when 1 in 20 of at least 40 transactional emails free to go in the last 15 minutes waited over 10 seconds, and only when the 15 minutes before were not; mail waiting for its own workspace\'s pace never counts', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { checkSignInMail } = await import('./src/operator-alerts.js');
+      const { checkSignInMail } = await import('./src/operator/alerts.js');
       const f = await hostedHoldFixture(runtime, db);
       runtime.config.operatorSlackWebhookUrl = OPERATOR_HOOK;
       const workspace = async () => {
@@ -47040,7 +47040,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('MX operator alerts: a long workspace name is cut at 80 whole characters, never inside an emoji', async () => {
-    const { cardName } = await import('./src/operator-alerts.js');
+    const { cardName } = await import('./src/operator/alerts.js');
     const family = '👩‍👩‍👧', flag = '🇮🇸';
     assert.equal(cardName('a'.repeat(79) + family + ' more'), 'a'.repeat(79) + family, 'The 80th character is the whole family.');
     assert.equal(cardName('a'.repeat(80) + flag), 'a'.repeat(80), 'An emoji past the 80th is left out whole.');
@@ -47051,8 +47051,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     }
   });
 
-  // Health (src/health.ts): the incidents of 23 November 2026, each as the sample the minute tick would have read.
-  // Mentions of the operator on urgent cards (src/operator-mention.ts). The user is a fixture; Slack is faked.
+  // Health (src/operator/health/routes.ts): the incidents of 23 November 2026, each as the sample the minute tick would have read.
+  // Mentions of the operator on urgent cards (src/operator/mention.ts). The user is a fixture; Slack is faked.
   const MENTION = 'U0FIXTURE', LEAD = '<@U0FIXTURE>', ABUSE_HOOK = 'https://hooks.slack.com/services/T0FIXTURE/B0FIXTURE/mentions';
   /** A clean slate for one mentions test: no mentions decided, no operator card or abuse alert of an earlier test waiting or holding a place. */
   async function mentionFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client) {
@@ -47062,9 +47062,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await db.query(`UPDATE abuse_alerts SET claimed_at=claimed_at-interval '2 hours' WHERE claimed_at>now()-interval '1 hour'`);
     Object.assign(runtime.config, { operatorSlackWebhookUrl: OPERATOR_HOOK, abuseSlackWebhookUrl: ABUSE_HOOK, operatorSlackMention: MENTION });
     t.after(() => { Object.assign(runtime.config, { operatorSlackWebhookUrl: undefined, abuseSlackWebhookUrl: undefined, operatorSlackMention: undefined }); });
-    const alerts = await import('./src/operator-alerts.js');
+    const alerts = await import('./src/operator/alerts.js');
     const workspace = async (name: string) => { const id = unique('mention'); await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$2,$1)', [id, name]); return id; };
-    // As src/standing.ts applyChange queues them, in its transaction.
+    // As src/standing/engine.ts applyChange queues them, in its transaction.
     const pause = (id: string) => runtime.db.transaction(tx => alerts.standingAlert(tx, id, 'pause', [{ code: 'HOSTED_BOUNCES', metric: 'bounces', step: 'pause' }]));
     const amazon = (id: string) => runtime.db.transaction(tx => alerts.standingAlert(tx, id, 'pause', [{ code: 'SES_TENANT_PAUSED', metric: 'external', step: 'pause' }], { tenant: `arn:aws:ses:us-east-2:111122223333:tenant/t-${id}/tn-1` }));
     const hold = (id: string) => runtime.db.transaction(tx => alerts.standingAlert(tx, id, 'restrict', []));
@@ -47072,7 +47072,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // A high cluster, and an alert about it stored with its job, as noteAlert stores one.
     const cluster = `acl_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
     await db.query(`INSERT INTO abuse_clusters(id,score,band,peak,accounts,workspaces,reasons,members,edges) VALUES ($1,85,'high',85,3,2,'[]','[]','[]')`, [cluster]);
-    const { slackCard } = await import('./src/abuse-alerts.js');
+    const { slackCard } = await import('./src/operator/abuse/alerts.js');
     const stored = async (band: 'review' | 'high', kind: 'new' | 'grew') => {
       const id = `aal_${randomUUID().replaceAll('-', '').slice(0, 24)}`, score = band === 'high' ? 85 : 60;
       const payload = slackCard(runtime.config.publicUrl, { cluster, band, score, kind, accounts: 3, reasons: [{ code: 'SHARED_CARD', points: 30 }], workspaces: ['ws_mention_a', 'ws_mention_b'], sent: { emails: 120, bounced: 6, complained: 1 } });
@@ -47084,7 +47084,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   /** Runs one abuse alert's job as the runner would: 'done', or how long it waits; Slack answers with answer(card) (a status, or an error to throw). */
   async function postAbuseAlert(t: TestContext, runtime: import('./src/core/types.js').Runtime, id: string, answer: (card: Json) => number | Error, posted: Json[]) {
-    const { abuseAlertJobs } = await import('./src/abuse-alerts.js'), { JobDeferred } = await import('./src/jobs.js');
+    const { abuseAlertJobs } = await import('./src/operator/abuse/alerts.js'), { JobDeferred } = await import('./src/core/jobs.js');
     let result = '';
     await t.test('abuse alert posted', async t => {
       t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -47100,7 +47100,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   test('MX operator mentions: a pause, Amazon\'s pause, a high abuse alert and a held link domain\'s opening card mention the operator production names, at most once per kind and subject an hour and 6 an hour in all; cards over the 6 post unmentioned and the next mentioned card says how many were not', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { loadConfig } = await import('./src/config.js'), { healthTick } = await import('./src/health.js'), { MENTION_LIMITS, MENTIONS } = await import('./src/operator-mention.js');
+      const { loadConfig } = await import('./src/config.js'), { healthTick } = await import('./src/operator/health/routes.js'), { MENTION_LIMITS, MENTIONS } = await import('./src/operator/mention.js');
       // The setting: a Slack user ID, hosted only, in the production configuration and nowhere else. Anything else is no mention.
       const settings = (extra: Json) => loadConfig({ PUBLIC_URL: 'https://alerts.example', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ...extra });
       assert.deepEqual([settings({}), settings({ OPERATOR_SLACK_MENTION: '' }), settings({ OPERATOR_SLACK_MENTION: 'U0A960VPPMX' }), settings({ OPERATOR_SLACK_MENTION: '<!channel>' }), settings({ OPERATOR_SLACK_MENTION: 'u0a960vppmx' }),
@@ -47167,7 +47167,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('MX operator mentions: a card Slack refuses with its mention is posted again at once without it, for an operator card, a high abuse alert and Health; a 429, a server error or no answer keeps the mention and the card\'s own waits and tries, and a high alert is still posted at most twice', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { healthTick } = await import('./src/health.js'), { SlackRefused } = await import('./src/reputation-alerts.js'), { rateLimitWait } = await import('./src/abuse-alerts.js');
+      const { healthTick } = await import('./src/operator/health/routes.js'), { SlackRefused } = await import('./src/standing/reputation-alerts.js'), { rateLimitWait } = await import('./src/operator/abuse/alerts.js');
       const f = await mentionFixture(t, runtime, db), mentioned = (card: Json) => String(card.text).startsWith(LEAD);
       const job = async (id: string) => (await db.query(`SELECT status,attempts,last_error FROM jobs WHERE type='operator.alert' AND workspace_id=$1`, [id])).rows[0];
 
@@ -47219,7 +47219,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   /** Amazon's GetAccount for a region of the test's own, read as the 10-minute check reads it (the simulator answers the others). read returns the check's status, the state told and the operator cards posted. */
   async function amazonAccountReads(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, region: string, pool: string) {
-    const { refreshDeliverabilitySources } = await import('./src/glass-deliverability.js'), { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
+    const { refreshDeliverabilitySources } = await import('./src/operator/glass-deliverability.js'), { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
     const multiTenant = runtime.config.multiTenant; runtime.config.multiTenant = true; t.after(() => { runtime.config.multiTenant = multiTenant; });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket) VALUES ($1,$2,$3,'ready','fixture') ON CONFLICT DO NOTHING`, [region, pool, `arn:aws:sns:${region}:${pool}:mentions`]);
     // Amazon's answer for this region: an account, or a failed read.
@@ -47323,7 +47323,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('MX operator mentions: a held link domain\'s mentioned card shows the domain exactly as Health has it, in a code span, whatever characters it holds; unmentioned, its card is as before', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { healthTick } = await import('./src/health.js');
+      const { healthTick } = await import('./src/operator/health/routes.js');
       await mentionFixture(t, runtime, db);
       // _ and * reach the card as they are; Health never prints ~ or a backtick (safe()): that domain reads "other".
       const tag = randomUUID().slice(0, 6), plain = `links_rv*${tag}.example`, odd = `links~rv\`${tag}.example`, keys = [plain, odd].map(d => `link-domain-held:${d}`);
@@ -47345,8 +47345,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('MX health: each incident of 23 November is an alert within its minutes, with a stable key, a severity and the number that matters, in words that carry numbers, codes and IDs only; a failed probe neither opens nor clears', async () => {
-    const { evaluate, emptyMemory } = await import('./src/health.js'), { LATENCY_BUCKETS } = await import('./src/health-counters.js');
-    type Sample = import('./src/health.js').Sample;
+    const { evaluate, emptyMemory } = await import('./src/operator/health/routes.js'), { LATENCY_BUCKETS } = await import('./src/operator/health/counters.js');
+    type Sample = import('./src/operator/health/routes.js').Sample;
     const GB = 1024 ** 3, c = (text: string) => '`' + text + '`';
     const quiet = (): Sample => ({ queues: [], late: [], failed: [], campaigns: [], counters: [], database: { connections: 12, maxConnections: 100, longTransactions: 0, oldestTransactionSeconds: 0, slowQueries: 0, lockWaits: 0, sizeBytes: 4 * GB } });
     let memory = emptyMemory(), now = 1_800_000_000;
@@ -47473,7 +47473,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual([lines(crowded), lines(crowded)], [always, ['database-connections warning 85: 85 of 100.', always[0], 'database-slow-queries warning 4: 4 running over 30 s.', 'database-lock-waits warning 12: 12 sessions waiting on a lock.', always[1]]]);
     assert.ok(lines({ ...crowded, database: { ...crowded.database, sizeBytes: 135 * GB } }).includes('database-disk critical 0.9: 90% of 150 GB.'));
     // The support AI past its daily line (health-thresholds.ts SUPPORT_AI): a warning on Health, in dollars; under it, nothing.
-    const { SUPPORT_AI } = await import('./src/health-thresholds.js'), over = SUPPORT_AI.dailyLineUsd + 11.234;
+    const { SUPPORT_AI } = await import('./src/operator/health/thresholds.js'), over = SUPPORT_AI.dailyLineUsd + 11.234;
     assert.deepEqual(lines({ ...quiet(), database: { ...quiet().database!, supportAiToday: SUPPORT_AI.dailyLineUsd - 0.01 } }), []);
     assert.deepEqual(lines({ ...quiet(), database: { ...quiet().database!, supportAiToday: over } }), [`support-ai-cost warning ${over}: $${over.toFixed(2)} since midnight UTC, past the $${SUPPORT_AI.dailyLineUsd.toFixed(2)} daily line.`]);
     const lag = (seconds: number | null) => lines({ ...quiet(), database: { ...quiet().database!, abuseBehind: { 'sign-ins': seconds } } });
@@ -47494,7 +47494,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('SES capacity: regional readings, quota fallback, blind sources and a stuck transport cannot stop Health or resolve an AWS alert', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { sampleSesCounts } = await import('./src/ses-quota-health.js'), { healthTick } = await import('./src/health.js');
+      const { sampleSesCounts } = await import('./src/ses/quota-health.js'), { healthTick } = await import('./src/operator/health/routes.js');
       const ohio = 'us-east-2', virginia = 'us-east-1', account = '111122223333';
       runtime.config.multiTenant = runtime.config.liveEnabled = true;
       runtime.config.platformAccount = account;
@@ -47533,7 +47533,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO nightmail_waitlist(email,let_in_at) VALUES('held-capacity@example.test',now())");
       await tick();
       assert.match(await words('ses-signup-places:'+ohio) ?? '', /2,800 sign-up places are open and 1 is held/);
-      const { sesHealth } = await import('./src/ses-quota-health.js');
+      const { sesHealth } = await import('./src/ses/quota-health.js');
       const reminders = (await sesHealth(runtime)).findings.filter(f=>['ses-signup-places','ses-tenants','ses-identities','ses-configuration-sets'].includes(f.kind));
       assert.equal(reminders.length,4); assert.ok(reminders.every(f=>f.remindMinutes===1440));
       used=9000; await elect(); await sampleSesCounts(runtime, normal);
@@ -47639,7 +47639,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('SES capacity: ten completed minutes of envelope recipients, scoped to the account that actually sent; only contention makes a near-full rate critical', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { sesHealth } = await import('./src/ses-quota-health.js');
+      const { sesHealth } = await import('./src/ses/quota-health.js');
       runtime.config.liveEnabled = runtime.config.multiTenant = true;
       const wid = runtime.config.workspaceId, region='us-east-2', account='111122223333', key=account+':'+region, topic=`arn:aws:sns:${region}:${account}:feedback`;
       await db.query("INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES ($1,$2,'ready',$3)",[region,account,topic]);
@@ -47693,7 +47693,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('SES capacity: regional state recovery across versions', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { healthTick } = await import('./src/health.js'), { sampleSesCounts } = await import('./src/ses-quota-health.js');
+      const { healthTick } = await import('./src/operator/health/routes.js'), { sampleSesCounts } = await import('./src/ses/quota-health.js');
       runtime.config.multiTenant=runtime.config.liveEnabled=true;
       const ohio='us-east-2', virginia='us-east-1', account='111122223333', key=account+':'+ohio;
       const high={at:Date.now()-60000,used:9000,limit:10000,source:'AWS'};
@@ -47761,7 +47761,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('SES capacity: two regions under per-statement database latency', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { healthTick } = await import('./src/health.js');
+      const { healthTick } = await import('./src/operator/health/routes.js');
       runtime.config.liveEnabled=runtime.config.multiTenant=true;
       // Health writes live in the fixture's rollback transaction. Give SES the same one-client
       // pool as the production Worker, with private temporary copies of the registry and samples.
@@ -47844,7 +47844,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('SES capacity: locked sampler storage costs its own reading; unrelated Health writes still commit', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { sampleSesCounts }=await import('./src/ses-quota-health.js'), { healthTick }=await import('./src/health.js');
+      const { sampleSesCounts }=await import('./src/ses/quota-health.js'), { healthTick }=await import('./src/operator/health/routes.js');
       runtime.config.multiTenant=runtime.config.liveEnabled=true;
       await db.query("INSERT INTO provider_pool_regions(region,aws_account_id,sending_state) VALUES('us-east-2','111122223333','ready'),('us-east-1','111122223333','ready')");
       const locker=new pg.Client({connectionString:FIXTURE_DATABASE_URL}); await locker.connect();
@@ -47867,7 +47867,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('MX health: warnings stay on Health; critical opens, reminders and long recoveries are single plain Slack lines; short flaps stay quiet across ticks; operator and self-hosted access', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const { healthTick } = await import('./src/health.js'), type = `health.fixture.${unique('t').slice(-8)}`, key = `jobs-failed:${type}`, path = '/v1/operator/health', c = (text: string) => '`' + text + '`';
+      const { healthTick } = await import('./src/operator/health/routes.js'), type = `health.fixture.${unique('t').slice(-8)}`, key = `jobs-failed:${type}`, path = '/v1/operator/health', c = (text: string) => '`' + text + '`';
       let refuse = false;
       const posted: Json[] = [], post = async (url: string, card: Json) => { assert.equal(url, OPERATOR_HOOK); if (refuse) throw new Error('Slack answered 500'); posted.push(card); };
       // This database is shared with the other tests: only this fixture's own job type is asserted on.
@@ -47981,7 +47981,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('MX health: jobs-failed counts the jobs that failed within the hour, by when the runner failed each, never the failed jobs still kept: history opens nothing, three new failures of a code that alerts at its first do, five of any type do, and it clears once the last is an hour old', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
-      const { healthTick } = await import('./src/health.js'), { processJobs, MAX_ATTEMPTS } = await import('./src/jobs.js'), { ApiError } = await import('./src/core/errors.js');
+      const { healthTick } = await import('./src/operator/health/routes.js'), { processJobs, MAX_ATTEMPTS } = await import('./src/core/jobs.js'), { ApiError } = await import('./src/core/errors.js');
       const tag = unique('w').slice(-8), staging = 'health.staging.' + tag, other = 'health.other.' + tag, c = (text: string) => '`' + text + '`';
       // The runner below works on this test's jobs alone.
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
@@ -48040,7 +48040,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('MX health: a locked health table costs a dropped sample within a second or two, never a wait and never a "database refusing" card; a burst posts critical alerts first and one summary for what does not fit; a cleared card Slack refuses is tried again, for a database that refused too', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { healthTick } = await import('./src/health.js'), counters = await import('./src/health-counters.js'), tag = unique('b').slice(-8);
+      const { healthTick } = await import('./src/operator/health/routes.js'), counters = await import('./src/operator/health/counters.js'), tag = unique('b').slice(-8);
       runtime.config.operatorSlackWebhookUrl = OPERATOR_HOOK;
       const posted: Json[] = [];
       let refuse: (card: Json) => boolean = () => false;
@@ -48121,7 +48121,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('MX health: long-poll sleeps are not slow requests, but a slow read during or outside a poll still alerts', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
-      const counters = await import('./src/health-counters.js'), { healthTick } = await import('./src/health.js');
+      const counters = await import('./src/operator/health/counters.js'), { healthTick } = await import('./src/operator/health/routes.js');
       const box = ok(await local('POST', '/v1/inboxes', { type: 'sandbox', credential: { name: 'waiter', permissions: ['read'] } }), 201);
       const version = ok(await local('GET', '/v1/rules/version')).version;
       await db.query(`CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP;
@@ -48162,7 +48162,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('MX health: a slow request is always logged whatever the sampling, error lines are counted by code, and the request counters give each route its count, errors and p95 without a log search, by minute and then by hour', async t => {
-    const { log } = await import('./src/log.js'), counters = await import('./src/health-counters.js'), { healthTick } = await import('./src/health.js'), { platformMessage, ApiError } = await import('./src/core/errors.js');
+    const { log } = await import('./src/log.js'), counters = await import('./src/operator/health/counters.js'), { healthTick } = await import('./src/operator/health/routes.js'), { platformMessage, ApiError } = await import('./src/core/errors.js');
     // Sampling keeps one success in ten: with the dice against it a quick 200 is dropped, and a slow one is written whole.
     const lines: Json[] = [];
     const dice = t.mock.method(Math, 'random', () => 0.99), info = t.mock.method(console, 'info', (line: string) => { lines.push(JSON.parse(line)); });
@@ -48302,7 +48302,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
       // Provision only a synthetic discovery record; this scenario must never call a provider.
       runtime.config.aws = { accessKeyId: 'fixture', secretAccessKey: 'fixture' };
-      const { credentialFingerprint, discoveryTarget } = await import('./src/ses-region-state.js');
+      const { credentialFingerprint, discoveryTarget } = await import('./src/ses/region-state.js');
       const topic = `arn:aws:sns:${REGION}:111122223333:fixture`;
       await db.query(`INSERT INTO ses_region_discovery(workspace_id,region,report,credentials_fingerprint,public_url,trusted_account_id,trusted_topic_arn)
         VALUES($1,$2,$3,$4,$5,'111122223333',$6)`, [runtime.config.workspaceId, REGION, {provisioned:true, account:{id:'111122223333',sendingEnabled:true}, resources:{topic:{arn:topic}, marketing:{sendingEnabled:true}}}, await credentialFingerprint(runtime.config), discoveryTarget(runtime.config), topic]);
@@ -48433,7 +48433,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await assert.rejects(operationJobs['operation.simulatedFeedback']!(runtime, { ...deliver.payload, message: { mail: { messageId: 'real-provider-id' } } }, context(deliver)), { code: 'SIMULATED_FEEDBACK_FORBIDDEN' });
       assert.equal(ok(await local('GET', `/v1/emails/${email.id}`, undefined, 'live')).id, email.id);
 
-      const [{ getRegionSettings }, { setupResources }, { sesRegions }] = await Promise.all([import('./src/ses-region-state.js'), import('./src/ses-setup.js'), import('./src/db/ses-regions.js')]);
+      const [{ getRegionSettings }, { setupResources }, { sesRegions }] = await Promise.all([import('./src/ses/region-state.js'), import('./src/ses/setup.js'), import('./src/db/ses-regions.js')]);
       const settings = await getRegionSettings(runtime.db, runtime.config.workspaceId);
       const topicArn = `arn:aws:sns:${REGION}:111122223333:${setupResources(settings.installationId).topicName}`;
       await runtime.db.insert(sesRegions).values({ workspaceId: runtime.config.workspaceId, region: REGION, trustedAccountId: '111122223333', trustedTopicArn: topicArn });
@@ -48474,7 +48474,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t,async({runtime,db,local,run,fetch:page})=>{
       const {SESv2Client,SendEmailCommand,GetEmailIdentityCommand}=await import('@aws-sdk/client-sesv2'),send=SESv2Client.prototype.send,delivered:Json[]=[];
       runtime.config.linkHosts={zoneId:'0'.repeat(32),token:'acceptance-fixture-cloudflare-token',target:'edge.links-fixture.example'};
-      const {linkOrigin}=await import('./src/link-domains.js'),{linkHostRequest}=await import('./src/link-hosts.js'),target=runtime.config.linkHosts.target,wid=runtime.config.workspaceId;
+      const {linkOrigin}=await import('./src/domains/link-domains.js'),{linkHostRequest}=await import('./src/domains/link-hosts.js'),target=runtime.config.linkHosts.target,wid=runtime.config.workspaceId;
       // The domain's SES identity, verified and signing, for its check; every send is captured as SES gets it, then simulated.
       t.mock.method(SESv2Client.prototype,'send',function(this:any,cmd:any,...rest:any[]){
         if(cmd instanceof GetEmailIdentityCommand)return Promise.resolve({VerificationStatus:'SUCCESS',VerifiedForSendingStatus:true,DkimAttributes:{Status:'SUCCESS',SigningEnabled:true,SigningAttributesOrigin:'AWS_SES',SigningHostedZone:'dkim.amazonses.com',Tokens:['t1','t2','t3']}});
@@ -48546,7 +48546,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       published=true;
       // Hosted: a claim not yet proven gets no custom hostname, CNAME or not (anyone can add a domain, and a wildcard CNAME
       // answers for any name under one): this fixture's domain has no proven claim.
-      {const {checkLinkHost}=await import('./src/link-domains.js'),hosted=runtime.config.multiTenant;runtime.config.multiTenant=true;
+      {const {checkLinkHost}=await import('./src/domains/link-domains.js'),hosted=runtime.config.multiTenant;runtime.config.multiTenant=true;
         try{await checkLinkHost(runtime,wid,'example.com');}finally{runtime.config.multiTenant=hosted;}
         assert.equal(cloudflare.length,0,'No custom hostname for an unproven Hosted claim.');
         assert.deepEqual((await db.query('SELECT status,custom_hostname_id,detail FROM link_hosts WHERE workspace_id=$1 AND domain=$2',[wid,'example.com'])).rows[0],{status:'pending',custom_hostname_id:null,detail:'The CNAME is in place. The link host is set up once the domain verifies.'});}
@@ -48629,7 +48629,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         return prior(input,init);
       }) as typeof fetch;
       try {
-        const {checkLinkHost}=await import('./src/link-domains.js');
+        const {checkLinkHost}=await import('./src/domains/link-domains.js');
         await checkLinkHost(runtime,wid,domain);
         assert.ok(Date.parse((await job()).available_at)<=Date.now(),'The campaign run is due now.');
         await run('campaign.run');
@@ -48643,7 +48643,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           ($1,'never.example','links.never.example','ch_never','pending'),
           ('ws_link_gone_a','shared.example','links.shared.example','ch_shared','active'),('ws_link_gone_b','shared.example','links.shared.example','ch_shared','active')`,[wid]);
         await db.query("INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,'ws_link_gone_b','shared.example',$2)",[unique('dom'),REGION]);
-        const {domainLinkCleanupJob}=await import('./src/domain-setup.js'),{servesWorkspace,forgetLinkHost}=await import('./src/link-domains.js');
+        const {domainLinkCleanupJob}=await import('./src/domains/setup.js'),{servesWorkspace,forgetLinkHost}=await import('./src/domains/link-domains.js');
         const cleanup=()=>domainLinkCleanupJob(runtime,{},{id:'domain.linkCleanup',attempts:1,workspaceId:wid});
         const hosts=async()=>(await db.query("SELECT workspace_id,domain,status FROM link_hosts WHERE domain IN ($1,'gone.example','never.example','deleted.example','shared.example') ORDER BY workspace_id,domain",[domain])).rows.map(r=>`${r.workspace_id}/${r.domain}/${r.status}`);
         await cleanup();
@@ -48719,7 +48719,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         if(cmd instanceof SendEmailCommand){delivered.push(cmd.input);return Promise.resolve({MessageId:`fixture-link-domain-${++sent}`});}
         return (send as any).call(this,cmd,...rest);
       });
-      const {linkChoice,withLinkRecords,foundLinkOrigin}=await import('./src/link-domains.js'),{readActivity}=await import('./src/glass.js');
+      const {linkChoice,withLinkRecords,foundLinkOrigin}=await import('./src/domains/link-domains.js'),{readActivity}=await import('./src/operator/glass.js');
       const wid=runtime.config.workspaceId,pool='111122223333',domain='link-domain.example',from=`news@${domain}`,shared='links.link-fixture.example';
       const saas={zoneId:'0'.repeat(32),token:'acceptance-fixture-cloudflare-token',target:'edge.links-fixture.example'};
       // As production: the link domain on, own link hosts off.
@@ -48777,7 +48777,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query('UPDATE link_fallback_days SET day=day-1 WHERE workspace_id=$1 AND host=$2',[wid,shared]);
       await run('campaign.run'); await run('email.dispatch');
       assert.deepEqual(hostsOf(delivered.splice(0)),[shared]); assert.equal((await view()).expanded,3);
-      const { linkBudget } = await import('./src/link-domains.js');
+      const { linkBudget } = await import('./src/domains/link-domains.js');
       assert.deepEqual((await linkBudget(runtime.db,runtime.config,wid))?.limit,24);
       // Other workspaces can exhaust the global allowance even while our workspace has room.
       await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11)",[shared]);
@@ -48801,7 +48801,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Own link hosts on as well (the SaaS zone set), only for the workspaces NIGHTMAIL_LINK_HOST_WORKSPACES lists. One it
       // doesn't list (none listed, or others) is shown no link record, gets no check (so no custom hostname) and links on the
       // link domain, and its send review says so.
-      const {checkLinkHost}=await import('./src/link-domains.js'),other=`ws_${'f'.repeat(32)}`;
+      const {checkLinkHost}=await import('./src/domains/link-domains.js'),other=`ws_${'f'.repeat(32)}`;
       const review=async()=>{const c=ok(await local('POST','/v1/campaigns',{name:unique('link-review'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
         const d=ok(await local('GET',`/v1/campaigns/${c.id}/audience?readiness=true`)).readiness.domain;return [d.linkHost,d.ownLinkHost,d.linkOrigin];};
       for(const workspaces of [[],[other]]){
@@ -48944,7 +48944,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         'content-type': 'image/png', 'content-length': '272311', 'cache-control': 'public, max-age=31536000, immutable', etag: `"${checksum}"`, 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox" });
       assert.ok(Buffer.from(await served.arrayBuffer()).equals(png));
       // The picture counts in the isolate's memory budget until its response is read or canceled.
-      const { memoryInUse } = await import('./src/isolate-memory.js'), unread = await get(path);
+      const { memoryInUse } = await import('./src/core/isolate-memory.js'), unread = await get(path);
       assert.ok(memoryInUse() >= png.length, `${memoryInUse()} bytes counted while unread.`);
       await unread.body!.cancel();
       assert.equal(memoryInUse(), 0);
@@ -49087,7 +49087,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   test('an earlier reschedule wins over a run that already decided to wait for the old time', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, run, db }) => {
-      const [{ processJobs, JobDeferred }, { jobHandlers }, { sql }] = await Promise.all([import('./src/jobs.js'), import('./src/sending/jobs.js'), import('drizzle-orm')]);
+      const [{ processJobs, JobDeferred }, { jobHandlers }, { sql }] = await Promise.all([import('./src/core/jobs.js'), import('./src/sending/jobs.js'), import('drizzle-orm')]);
       const campaign = await scheduledCampaign(local, run, 3_600_000), jobId = `campaign.run:${campaign.id}`;
       await runtime.db.execute(sql`CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP`);
       try {
@@ -49116,7 +49116,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('a run that found the old time due cannot start sending after a later reschedule', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, run, db }) => {
-      const [{ JobDeferred }, { jobHandlers }, { PgDialect }] = await Promise.all([import('./src/jobs.js'), import('./src/sending/jobs.js'), import('drizzle-orm/pg-core')]);
+      const [{ JobDeferred }, { jobHandlers }, { PgDialect }] = await Promise.all([import('./src/core/jobs.js'), import('./src/sending/jobs.js'), import('drizzle-orm/pg-core')]);
       const campaign = await scheduledCampaign(local, run, 3_600_000), jobId = `campaign.run:${campaign.id}`;
       // The send time has come: the run will find it due and move scheduled -> sending.
       await db.query("UPDATE sending_campaigns SET scheduled_at = now() - interval '1 second' WHERE id = $1", [campaign.id]);
@@ -49252,7 +49252,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('a deadlock or serialization victim is a retryable 503 and a job retries it; a pool checkout timeout is transient', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db }) => {
-      const { PgDialect } = await import('drizzle-orm/pg-core'), { processJobs } = await import('./src/jobs.js');
+      const { PgDialect } = await import('drizzle-orm/pg-core'), { processJobs } = await import('./src/core/jobs.js');
       const dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db), wid = runtime.config.workspaceId;
       let failure: Error | undefined;
       t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => {
@@ -49353,7 +49353,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const redacted=`smtp; 550 5.1.1 <<address>>: user unknown at <ip> ${'x'.repeat(600)}`.slice(0,160);
       // The replacement is by pattern. The rarer forms of an address and of an IP address go whole too, and the plain
       // forms as they always did.
-      const {redactDiagnostic}=await import('./src/deliverability.js');
+      const {redactDiagnostic}=await import('./src/standing/deliverability.js');
       for(const [said,read] of [
         ['550 5.1.1 "mary smith"@example.com rejected','550 5.1.1 <address> rejected'],
         ['550 5.1.1 bob(work)@example.com rejected','550 5.1.1 <address> rejected'],
@@ -49415,7 +49415,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await db.query('SELECT payload FROM operation_feedback_failures WHERE id=encode(sha256(convert_to($1,\'UTF8\')),\'hex\')',[JSON.stringify([batch[1].topicArn,batch[1].messageId])])).rows.map(r=>JSON.parse(r.payload)),[batch[1]]);
       assert.deepEqual((await db.query('SELECT topic_arn,workspace_id FROM operation_feedback_failures WHERE payload=$1',[JSON.stringify(batch[1])])).rows,[{topic_arn:batch[1].topicArn,workspace_id:'other-fixture'}]);
       await db.query(`INSERT INTO operation_feedback_failures(id,payload,created_at) VALUES ('expired','{}',now()-interval '31 days')`);
-      await (await import('./src/maintenance.js')).cleanup(runtime);
+      await (await import('./src/core/maintenance.js')).cleanup(runtime);
       assert.equal((await db.query("SELECT 1 FROM operation_feedback_failures WHERE id='expired'")).rowCount,0);
       assert.equal((await db.query('SELECT 1 FROM operation_feedback_failures WHERE payload=$1',[JSON.stringify(batch[1])])).rowCount,1);
     });
@@ -49614,7 +49614,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('attachment downloads: an unread response is ended and its file let go before its memory returns to the budget',async t=>{
     await simulatedSesFixture(t,async({runtime,local,fetch})=>{
-      const [{attachmentDownload},{memoryInUse,sendReservation,withMemory}]=await Promise.all([import('./src/sending/mime.js'),import('./src/isolate-memory.js')]);
+      const [{attachmentDownload},{memoryInUse,sendReservation,withMemory}]=await Promise.all([import('./src/sending/mime.js'),import('./src/core/isolate-memory.js')]);
       const objects=new Map<string,Uint8Array>(),MiB=1024*1024,size=25*MiB,readMs=attachmentDownload.readMs;
       runtime.storage={put:async(key:string,body:Uint8Array)=>{objects.set(key,body);},get:async(key:string)=>objects.has(key)?{body:objects.get(key)!,contentType:'text/plain'}:null,delete:async(key:string)=>{objects.delete(key);}};
       const key=ok(await local('POST','/v1/api-keys',{name:'downloads',permissions:['send','read']}),201).secret as string;secrets.add(key);
@@ -49660,7 +49660,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('memory budget and fair pools reclaim abandoned holds by deadline without relying on the dead caller',async t=>{
-    const [{MEMORY_LIMITS,memoryInUse,memoryStats,reserveMemory},{READ_POOL_LIMITS,createFairPool}]=await Promise.all([import('./src/isolate-memory.js'),import('./src/read-bounds.js')]);
+    const [{MEMORY_LIMITS,memoryInUse,memoryStats,reserveMemory},{READ_POOL_LIMITS,createFairPool}]=await Promise.all([import('./src/core/isolate-memory.js'),import('./src/core/read-bounds.js')]);
     const prevIdle=MEMORY_LIMITS.defaultIdleMs,prevMax=MEMORY_LIMITS.defaultMaxMs,prevConfirm=MEMORY_LIMITS.confirmMs;
     const prevPoolIdle=READ_POOL_LIMITS.defaultIdleMs,prevPoolMax=READ_POOL_LIMITS.defaultMaxMs;
     try {
@@ -49706,7 +49706,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // Two different workspaces authenticating via inbox keys (mailboxAccess, no actor) must get independent shares,
       // and a caller with no workspace ID must be refused rather than sharing a fallback bucket.
-      const { withBoundedRead, resolveReadWorkspaceId } = await import('./src/read-bounds.js');
+      const { withBoundedRead, resolveReadWorkspaceId } = await import('./src/core/read-bounds.js');
       const fakeCtx = (vars: Record<string, unknown>) => ({
         get: (k: string) => vars[k],
         header: () => {},
@@ -49787,7 +49787,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // holds and pacing: on Hosted it goes only to the workspace's own addresses, a limited number an hour.
   test('a Hosted campaign test goes only to the workspace\'s own addresses, a limited number an hour; self-hosted is unchanged',async t=>{
     await simulatedSesFixture(t,async({db,runtime,local})=>{
-      const {CAMPAIGN_TESTS}=await import('./src/hosted-sending.js');
+      const {CAMPAIGN_TESTS}=await import('./src/sending/hosted-sending.js');
       const wid=runtime.config.workspaceId,acct='112223330046',emails=async()=>(await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1',[wid])).rows[0].n as number;
       // Self-hosted: the operator's own SES account, any address.
       const plain=ok(await local('POST','/v1/campaigns',{name:'self-hosted test',from:'sender@example.com',subject:'Spring sale',html:'<p>Spring sale</p>'}),201);
@@ -49876,7 +49876,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
   test('query budget: immutable campaign preparation, release, dispatch and storage per recipient',async t=>{
     await simulatedSesFixture(t,async({runtime,db,local})=>{
-      const {jobHandlers}=await import('./src/sending/jobs.js'),{JobDeferred}=await import('./src/jobs.js'),{dispatchDue}=await import('./src/sending/dispatcher.js');
+      const {jobHandlers}=await import('./src/sending/jobs.js'),{JobDeferred}=await import('./src/core/jobs.js'),{dispatchDue}=await import('./src/sending/dispatcher.js');
       const ws=runtime.config.workspaceId,n=100,bytes=Buffer.from('fixture'),attachments:string[]=[];
       runtime.feedback={enqueue:async()=>{}};runtime.storage={put:async()=>{},get:async()=>({body:bytes,contentType:'text/plain'}),delete:async()=>{}};
       for(let i=0;i<20;i++)attachments.push(ok(await local('POST','/v1/attachments',{filename:`file${i}.txt`,content:bytes.toString('base64')}),201).id);
@@ -49899,7 +49899,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("UPDATE sending_campaign_reviews SET created_at=now()-interval '31 days' WHERE id=$1",[review]);
       await db.query('INSERT INTO sending_stream_depth VALUES($1,0,false,999) ON CONFLICT(workspace_id,stripe,marketing) DO UPDATE SET n=999',[ws]);
       await db.query("DELETE FROM job_schedule WHERE workspace_id='maintenance:sending-depth'");
-      await (await import('./src/maintenance.js')).cleanup(runtime);
+      await (await import('./src/core/maintenance.js')).cleanup(runtime);
       assert.equal((await db.query('SELECT sum(n)::int n FROM sending_stream_depth WHERE workspace_id=$1',[ws])).rows[0].n,0);
       assert.equal((await db.query('SELECT FROM sending_review_recipients WHERE review_id=$1',[review])).rowCount,100);
       assert.equal((await db.query("SELECT FROM sending_attachment_links WHERE owner_type='review' AND owner_id=$1",[review])).rowCount,20);
@@ -49912,7 +49912,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, local, db }) => {
       const { jobHandlers } = await import('./src/sending/jobs.js');
       const { dispatchDue } = await import('./src/sending/dispatcher.js');
-      const { JobDeferred } = await import('./src/jobs.js');
+      const { JobDeferred } = await import('./src/core/jobs.js');
       const ws = runtime.config.workspaceId;
       const recipients=BENCH?2000:240;
       const list = ok(await local('POST', '/v1/lists', { name: unique('bench') }), 201);
@@ -49971,7 +49971,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('a run that exhausts its retries leaves the campaign failed, and a sending campaign with nothing queued is finished by the sweep', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, run, jobs, db }) => {
-      const { MAX_ATTEMPTS } = await import('./src/jobs.js');
+      const { MAX_ATTEMPTS } = await import('./src/core/jobs.js');
       const { jobHandlers } = await import('./src/sending/jobs.js');
       const { dispatchPartitions } = await import('./src/dispatch.js');
       const list = ok(await local('POST', '/v1/lists', { name: unique('stuck') }), 201);
@@ -50079,8 +50079,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('a worker still holding a retired campaign run cannot complete or requeue the row a resume now owns', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
-      const { processJobs } = await import('./src/jobs.js');
-      const { queueCampaignRun, retireCampaignRun, campaignRunJobId } = await import('./src/states.js');
+      const { processJobs } = await import('./src/core/jobs.js');
+      const { queueCampaignRun, retireCampaignRun, campaignRunJobId } = await import('./src/core/states.js');
       // processJobs drains the whole installation; isolate this queue from the harness runner.
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const ref = { workspaceId: runtime.config.workspaceId, id: unique('campaign-aba') }, jobId = campaignRunJobId(ref.id);
@@ -50103,7 +50103,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(after.attempts, 1);
       assert.notEqual(after.payload.run, first);
       // The same holds for a stale deferral and a stale failure.
-      const { JobDeferred } = await import('./src/jobs.js');
+      const { JobDeferred } = await import('./src/core/jobs.js');
       await db.query("UPDATE jobs SET status = 'pending', attempts = 0 WHERE id = $1", [jobId]);
       for (const outcome of [() => { throw new JobDeferred(new Date(Date.now() + 60_000).toISOString(), { campaignId: ref.id, run: 'stale' }); }, () => { throw new Error('stale failure'); }]) {
         const current = (await row()).payload.run;
@@ -50384,8 +50384,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('sending tallies: exact campaign & hourly metrics at read time, bounded fold + alert, daily recount drift detection, one-statement undo fallback and 10s high-volume cache bucket', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, request, run, db }) => {
-      const { auditSendingOutcomePage, foldSendingTallies, recountSendingTallies, talliesEnabled, UNFOLDED_ALERT_THRESHOLD } = await import('./src/sending-tallies.js');
-      const { dashboardRevision, DASHBOARD_ACTIVE_SEND_HOUR_THRESHOLD } = await import('./src/dashboard-cache.js');
+      const { auditSendingOutcomePage, foldSendingTallies, recountSendingTallies, talliesEnabled, UNFOLDED_ALERT_THRESHOLD } = await import('./src/sending/tallies.js');
+      const { dashboardRevision, DASHBOARD_ACTIVE_SEND_HOUR_THRESHOLD } = await import('./src/auth/dashboard-cache.js');
       const wid = runtime.config.workspaceId;
       // The maintenance folds have no workspace predicate. Exercise the real triggers, indexes and folds
       // on this transaction's deltas, independent of the previous scenarios' backlog and vacuum timing.
@@ -50696,7 +50696,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('campaign content hash reader: verifies legacy and s1: hashes, rejects tampering, and pauses without burning recipients on unknown formats', async t => {
     const { staticContentHash, verifyCampaignContentHash, isSupportedContentHash, sentCampaignContent } = await import('./src/campaigns/materialize.js');
     const { digest } = await import('./src/core/http.js');
-    const { canonical } = await import('./src/idempotency.js');
+    const { canonical } = await import('./src/core/idempotency.js');
     assert.deepEqual([
       isSupportedContentHash('a'.repeat(64)),
       isSupportedContentHash('s1:' + 'a'.repeat(64)),
@@ -50788,7 +50788,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t, async ({ runtime, local, db }) => {
       const ws = runtime.config.workspaceId;
       const { CAMPAIGN_DEFAULTS_MAX_KEYS, CAMPAIGN_DEFAULTS_MAX_BYTES, EMAIL_LIST_MAX_BYTES } = await import('./src/sending/schemas.js');
-      const { MAX_IDEMPOTENT_RESULT_BYTES } = await import('./src/idempotency.js');
+      const { MAX_IDEMPOTENT_RESULT_BYTES } = await import('./src/core/idempotency.js');
 
       // 1. Template list projects summary columns in SQL without loading draft/published HTML.
       const tpl = ok(await local('POST', '/v1/templates', { name: 'large-tpl', description: 'desc' }), 201);
@@ -51333,7 +51333,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('MOCK JEV TRANSPORT: screened live transactional spam is rejected before SES, clean and unscreened mail sends, and an outage fails open', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
       const [{ SESv2Client, SendEmailCommand, GetAccountCommand }, { dispatchDue }, { credentialFingerprint, discoveryTarget }, { loadConfig }] = await Promise.all([
-        import('@aws-sdk/client-sesv2'), import('./src/sending/dispatcher.js'), import('./src/ses-region-state.js'), import('./src/config.js'),
+        import('@aws-sdk/client-sesv2'), import('./src/sending/dispatcher.js'), import('./src/ses/region-state.js'), import('./src/config.js'),
       ]);
       const base = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN };
       assert.throws(()=>loadConfig({...base,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'true'}),/requires TYPESAFE_API_KEY/);
@@ -51581,7 +51581,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await store.put('k', new TextEncoder().encode('hello'), 'text/plain');
         assert.equal((await store.get('k'))?.body.byteLength, 12);
         await store.delete('k');
-        const [{ copyWorkspaceRaw }, { mailboxS3 }, { loadConfig }] = await Promise.all([import(mod('src/mailbox-mime.js')), import(mod('src/mailbox-setup.js')), import(mod('src/config.js'))]);
+        const [{ copyWorkspaceRaw }, { mailboxS3 }, { loadConfig }] = await Promise.all([import(mod('src/mailbox/mime.js')), import(mod('src/mailbox/setup.js')), import(mod('src/config.js'))]);
         const config = loadConfig({ BANE_ROOT_SECRET: 's'.repeat(32), PUBLIC_URL: 'https://dev.bane.mx', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'true', AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE', AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY' });
         const client = await mailboxS3({ config, db: {}, storage: store }, 'default', 'us-east-2', 'fixture');
         try { await copyWorkspaceRaw(client, 'us-east-2', 'fixture', 'staging/m1', 'workspaces/default/raw/m1.eml', ['a@example.com'], 'raw'); }
@@ -51597,7 +51597,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           if (body.includes('AssumeRole')) return new Response('<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><AssumedRoleUser><Arn>arn:aws:sts::222233334444:assumed-role/Bane-0123456789abcdef0123/Bane</Arn><AssumedRoleId>AROA:Bane</AssumedRoleId></AssumedRoleUser><Credentials><AccessKeyId>ASIAEXAMPLE</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>tok</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>', { status: 200, headers: { 'content-type': 'text/xml' } });
           throw new Error('Unexpected STS body: ' + body);
         };
-        const [{ caller, assume }, { loadConfig }] = await Promise.all([import(mod('src/provider-credentials.js')), import(mod('src/config.js'))]);
+        const [{ caller, assume }, { loadConfig }] = await Promise.all([import(mod('src/ses/byo/credentials.js')), import(mod('src/config.js'))]);
         const config = loadConfig({ BANE_ROOT_SECRET: 's'.repeat(32), PUBLIC_URL: 'https://dev.bane.mx', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'true', AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE', AWS_SECRET_ACCESS_KEY: 'secret' });
         assert.equal((await caller('us-east-2', config.aws)).Account, '111122223333');
         assert.equal((await assume({ config, db: {}, storage: {} }, 'us-east-2', 'arn:aws:iam::222233334444:role/Bane-0123456789abcdef0123', 'ext-1')).accessKeyId, 'ASIAEXAMPLE');
@@ -51617,7 +51617,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           if (url.includes('/v2/email/configuration-sets/')) return Response.json({ message: 'missing' }, { status: 404, headers: { 'x-amzn-errortype': 'NotFoundException' } });
           throw new Error('Unexpected fetch in ses-setup: ' + url);
         };
-        const [{ discoverSes, scanRegionPage }, { loadConfig }] = await Promise.all([import(mod('src/ses-setup.js')), import(mod('src/config.js'))]);
+        const [{ discoverSes, scanRegionPage }, { loadConfig }] = await Promise.all([import(mod('src/ses/setup.js')), import(mod('src/config.js'))]);
         const config = loadConfig({ BANE_ROOT_SECRET: 's'.repeat(32), PUBLIC_URL: 'https://dev.bane.mx', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'true', AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE', AWS_SECRET_ACCESS_KEY: 'secret' });
         const runtime = { config, storage: {}, db: {} };
         const report = await discoverSes(runtime, { region: 'us-east-2', installationId: 'inst_1' });
@@ -51638,7 +51638,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           }
           throw new Error('Unexpected fetch in reputation-alerts: ' + url);
         };
-        const [{ checkReputationAlerts }, { loadConfig }] = await Promise.all([import(mod('src/reputation-alerts.js')), import(mod('src/config.js'))]);
+        const [{ checkReputationAlerts }, { loadConfig }] = await Promise.all([import(mod('src/standing/reputation-alerts.js')), import(mod('src/config.js'))]);
         assert.equal([...loadedModules].some(u => u.includes('client-cloudwatch')), false, 'CloudWatch SDK must not load at import time.');
         const config = loadConfig({ BANE_ROOT_SECRET: 's'.repeat(32), PUBLIC_URL: 'https://dev.bane.mx', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'true', AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE', AWS_SECRET_ACCESS_KEY: 'secret', REPUTATION_ALERT_SLACK_URL: 'https://hooks.slack.com/services/fixture/reputation-alert' });
         assert.equal(config.reputationAlertUrl, 'https://hooks.slack.com/services/fixture/reputation-alert');
@@ -51661,7 +51661,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           throw new Error('Unexpected fetch in dispatcher test: ' + url);
         };
         const [{ createApp }, { DispatcherShard }, { runDispatcher }, { dispatchPartitions }, { loadConfig }, { digest }, { ModuleLoadError }] = await Promise.all([
-          import(mod('src/app.js')), import(mod('src/dispatcher-do.js')), import(mod('src/sending/dispatcher.js')), import(mod('src/dispatch.js')), import(mod('src/config.js')), import(mod('src/core/http.js')), import(mod('src/core/errors.js')),
+          import(mod('src/app.js')), import(mod('src/sending/dispatcher-do.js')), import(mod('src/sending/dispatcher.js')), import(mod('src/dispatch.js')), import(mod('src/config.js')), import(mod('src/core/http.js')), import(mod('src/core/errors.js')),
         ]);
         assert.equal([...loadedModules].some(u => u.includes('client-sesv2')), false, 'SESv2 SDK must stay unloaded before dispatch.');
         const client = new pg.Client({ connectionString: dbUrl });
@@ -51749,7 +51749,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           throw new Error('Unexpected fetch in mailbox-pool-ops: ' + url);
         };
         const [{ preparePoolReceiving }, { stagingJobs }, { createApp }, { loadConfig }] = await Promise.all([
-          import(mod('src/mailbox-setup.js')), import(mod('src/mailbox-staging.js')), import(mod('src/app.js')), import(mod('src/config.js')),
+          import(mod('src/mailbox/setup.js')), import(mod('src/mailbox/ingest/staging.js')), import(mod('src/app.js')), import(mod('src/config.js')),
         ]);
         const config = loadConfig({ BANE_ROOT_SECRET: 's'.repeat(32), PUBLIC_URL: 'https://dev.bane.mx', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'true', AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE', AWS_SECRET_ACCESS_KEY: 'secret' });
         const bucket = await preparePoolReceiving({ config: { ...config, multiTenant: true }, db: {}, storage: {} }, 'us-east-2', '111122223333', async () => {});
@@ -51857,7 +51857,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           throw new Error('Unexpected fetch in job-handler test: ' + url);
         };
         const [{ drainJobs }, { enqueue }, { loadConfig }] = await Promise.all([
-          import(mod('src/dispatch.js')), import(mod('src/jobs.js')), import(mod('src/config.js')),
+          import(mod('src/dispatch.js')), import(mod('src/core/jobs.js')), import(mod('src/config.js')),
         ]);
         const client = new pg.Client({ connectionString: dbUrl });
         await client.connect();
@@ -51922,7 +51922,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           throw new Error('Unexpected fetch in byo-scan/discovery test: ' + url);
         };
         const [{ drainJobs }, { loadConfig }, { credentialFingerprint, discoveryTarget }, { readReputation }, { ModuleLoadError }] = await Promise.all([
-          import(mod('src/dispatch.js')), import(mod('src/config.js')), import(mod('src/ses-region-state.js')), import(mod('src/ses-setup.js')), import(mod('src/core/errors.js')),
+          import(mod('src/dispatch.js')), import(mod('src/config.js')), import(mod('src/ses/region-state.js')), import(mod('src/ses/setup.js')), import(mod('src/core/errors.js')),
         ]);
         const client = new pg.Client({ connectionString: dbUrl });
         await client.connect();
@@ -51998,7 +51998,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
             // Part C: hosted.trusted preload before taking the 4-minute region provisioning lease.
             const widTrusted = 'ws_' + '6'.repeat(32), cidTrusted = 'conn_trusted_cold';
-            const [{ poolTenantName }] = await Promise.all([import(mod('src/ses-setup.js'))]);
+            const [{ poolTenantName }] = await Promise.all([import(mod('src/ses/setup.js'))]);
             const tenantName = poolTenantName(widTrusted, 'trusted');
             const vaTopic = 'arn:aws:sns:us-east-1:111122223333:bane-trusted-feedback';
             await client.query("INSERT INTO workspaces(id,name,slug) VALUES($1,'cold-trusted','cold-trusted-fixture')", [widTrusted]);
@@ -52037,7 +52037,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         import { drizzle } from 'drizzle-orm/node-postgres';
         const dbUrl = await assertLoopbackDb(process.env.BANE_COLD_TEST_DB_URL);
         const [{ drainJobs }, { MAX_ATTEMPTS }, { loadConfig }] = await Promise.all([
-          import(mod('src/dispatch.js')), import(mod('src/jobs.js')), import(mod('src/config.js')),
+          import(mod('src/dispatch.js')), import(mod('src/core/jobs.js')), import(mod('src/config.js')),
         ]);
         const client = new pg.Client({ connectionString: dbUrl });
         await client.connect();
@@ -52083,7 +52083,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
                 assert.equal(jobRow.last_error, 'MODULE_LOAD_FAILED');
                 assert.equal(jobRow.payload._loadFailures, i);
                 assert.ok(jobRow.delay_s <= 905, 'Backoff must cap at 15 minutes (900s), got ' + jobRow.delay_s);
-                // Jittered (src/ritual-retry.ts retryDelay): at the cap a wait falls in its last quarter.
+                // Jittered (src/rituals/retry.ts retryDelay): at the cap a wait falls in its last quarter.
                 if (i >= 5) assert.ok(jobRow.delay_s >= 0.75 * 900 - 5 && jobRow.delay_s <= 905, 'Expected 15m cap at failure #' + i + ', got ' + jobRow.delay_s);
                 assert.deepEqual(campRow, { state: 'preparing', prepared: 0, expanded: 0, error: null });
               }
@@ -52148,7 +52148,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           };
 
           // Even with a 200 SPA asset behind it, a removed reference never fetches the shell.
-          const { dashboardReference } = await import(mod('src/dashboard-reference.js'));
+          const { dashboardReference } = await import(mod('src/docs/dashboard-reference.js'));
           for (const [id, destination] of dashboardReference) {
             for (const path of ['/docs/api/'+id, '/docs/api/'+id+'/', '/docs/api/'+id+'.html', '/docs/operations/'+id+'.md']) {
               for (const agent of ['Mozilla/5.0','Googlebot','GPTBot']) for (const method of ['GET','HEAD']) {
@@ -52436,8 +52436,8 @@ test('bounded inbound page sizes: address caps, byte-bounded pagination, routing
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
       const { SESv2Client, GetAccountCommand, GetEmailIdentityCommand, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
-      const { credentialFingerprint, discoveryTarget } = await import('./src/ses-region-state.js');
-      const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox-ingest.js');
+      const { credentialFingerprint, discoveryTarget } = await import('./src/ses/region-state.js');
+      const { acceptInboundNotification, mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
       const scope = runtime.config.workspaceId, topic = 'arn:aws:sns:' + REGION + ':111122223333:bounded-inbound';
       const domainId = unique('domain'), domain = 'inbox.example.com', publicAddress = 'support@example.com', address = 'support@' + domain, base = '/v1/inbound';
       runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' }; runtime.config.liveEnabled = true;
@@ -52606,7 +52606,7 @@ test('bounded inbound page sizes: address caps, byte-bounded pagination, routing
       assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_unrouted WHERE workspace_id=$1 AND address=$2', [f.scope, claimTarget])).rows[0].n, 0);
 
       // 6. Inbox-key reads isolate FairPool shares by workspace (mailboxAccess.workspaceId, not shared 'anonymous').
-      const { readPool, READ_MAX_ACTIVE_PER_WORKSPACE, READ_MAX_WAITING_PER_WORKSPACE } = await import('./src/read-bounds.js');
+      const { readPool, READ_MAX_ACTIVE_PER_WORKSPACE, READ_MAX_WAITING_PER_WORKSPACE } = await import('./src/core/read-bounds.js');
       const { digest, randomSecret } = await import('./src/core/http.js');
       const wsA = f.scope, wsB = unique('ws_inb_b'), hostB = wsB + '.invalid', boxB = unique('mbx'), keyA = randomSecret('bane_mbx_'), keyB = randomSecret('bane_mbx_');
       await db.query("INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)", [wsB]);
@@ -52645,10 +52645,10 @@ test('bounded inbound page sizes: address caps, byte-bounded pagination, routing
     });
 });
 
-// Database disk alert (src/disk-alert.ts): PlanetScale's cluster.storage webhook posts one card straight to the operators'
+// Database disk alert (src/operator/disk-alert.ts): PlanetScale's cluster.storage webhook posts one card straight to the operators'
 // Slack. It runs in-process here with a fake Slack and a database that fails the test if anything touches it.
 test('Database disk alert: a PlanetScale storage event with the derived Authorization header posts one card without the database, once per threshold; a wrong token, a bad signature or a stale event posts nothing', async t => {
-  const [{ createApp }, { loadConfig }, { diskAlertSetup, diskAlertCard }] = await Promise.all([import('./src/app.js'), import('./src/config.js'), import('./src/disk-alert.js')]);
+  const [{ createApp }, { loadConfig }, { diskAlertSetup, diskAlertCard }] = await Promise.all([import('./src/app.js'), import('./src/config.js'), import('./src/operator/disk-alert.js')]);
   const origin = 'https://disk.example.org', hook = 'https://hooks.slack.com/services/T0FIXTURE/B0FIXTURE/diskalert', secret = 'disk-fixture-'.repeat(4), signing = 'f'.repeat(64);
   const db = new Proxy({}, { get(_target, prop) { throw new Error('The database disk alert touched Postgres (' + String(prop) + ').'); } }) as import('./src/core/types.js').Runtime['db'];
   const storage: import('./src/core/types.js').Storage = { async put() { throw Error('unused'); }, async delete() { throw Error('unused'); }, async get() { throw Error('unused'); } };
@@ -52751,7 +52751,7 @@ test('Database disk alert: a PlanetScale storage event with the derived Authoriz
   assert.equal(cards()[5]![0], ':minidisc: *Database disk* production, 96% full.');
 });
 
-// Dashboard analytics (src/analytics.ts, docs/analytics.md): the ingest runs in-process here with an in-memory bucket and
+// Dashboard analytics (src/analytics/routes.ts, docs/analytics.md): the ingest runs in-process here with an in-memory bucket and
 // a database that fails the test if anything touches it.
 describe('dashboard analytics', () => {
   const origin = 'https://analytics.example.org', path = '/internal/v1/analytics';
@@ -53015,7 +53015,7 @@ describe('dashboard analytics', () => {
   });
 
   test('dashboard analytics: hourly compaction folds settled hours into one gzip object and expires old days', async t => {
-    const { post, map, runtime, rows } = await setup(), { compactAnalytics } = await import('./src/analytics.js'), { gunzipSync } = await import('node:zlib');
+    const { post, map, runtime, rows } = await setup(), { compactAnalytics } = await import('./src/analytics/routes.js'), { gunzipSync } = await import('node:zlib');
     const client = await fixtureDatabase(t);
     runtime.db = (await import('drizzle-orm/node-postgres')).drizzle(client);
     cleanup(t, () => client.query("DELETE FROM analytics_hours WHERE hour='2026-11-19 10:00Z'").then(() => {}));
@@ -53051,8 +53051,8 @@ describe('dashboard analytics', () => {
 
   test('first-party analytics: human, bot and funnel rollups, daily rotation, replay and signed delivery', async t => {
     const { app, runtime, map, rows, post } = await setup();
-    const { compactAnalytics } = await import('./src/analytics.js');
-    const { pushDue } = await import('./src/analytics-rollups.js');
+    const { compactAnalytics } = await import('./src/analytics/routes.js');
+    const { pushDue } = await import('./src/analytics/rollups.js');
     const { createServer } = await import('node:http');
     const client = await fixtureDatabase(t), session = await sessionFixture(t,{staff:true});
     const { drizzle } = await import('drizzle-orm/node-postgres');

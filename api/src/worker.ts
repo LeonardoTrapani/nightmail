@@ -1,17 +1,17 @@
-import {gatewayLane} from './protocol-admission.js';
+import {gatewayLane} from './protocol/admission.js';
 import { getPath } from 'hono/utils/url';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Config, FeedbackItem, Runtime } from './core/types.js';
-import { DispatcherShard, dispatcherName, shardCount, shardsForRate } from './dispatcher-do.js';
-import { CampaignRoom } from './campaign-room.js';
-import { durableInboxWake } from './inbox-wake.js';
-import { ROOM_PEER_HEADER } from './campaign-room-protocol.js';
-import type { PlatformReply, SupportPlatformApi, SupportPlatformRpc } from './support-platform.js';
-import { SECURITY_HEADERS } from './security-headers.js';
+import { DispatcherShard, dispatcherName, shardCount, shardsForRate } from './sending/dispatcher-do.js';
+import { CampaignRoom } from './campaigns/room.js';
+import { durableInboxWake } from './mailbox/inboxes/wake.js';
+import { ROOM_PEER_HEADER } from './campaigns/room-protocol.js';
+import type { PlatformReply, SupportPlatformApi, SupportPlatformRpc } from './support/platform.js';
+import { SECURITY_HEADERS } from './core/security-headers.js';
 import { clientIpHeader, clientNetworkHeader, healthService, legacyClientIpHeaders, requestHeaderNames, setting } from './brand.js';
-import { oldDashboardReference } from './dashboard-reference.js';
-import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './site-index.js';
-import { linkHostRequest, sharedLinkPage } from './link-hosts.js';
+import { oldDashboardReference } from './docs/dashboard-reference.js';
+import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
+import { linkHostRequest, sharedLinkPage } from './domains/link-hosts.js';
 export { DispatcherShard, CampaignRoom };
 
 // Keep top-level evaluation empty so cold-started isolates answer /health without
@@ -64,8 +64,8 @@ function initRuntimeDeps() {
   return Promise.all([
     import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
     import('./config.js'), import('./adapters/storage.js'),
-    import('./jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
-    import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'), import('./screen-shadow.js'),
+    import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
+    import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'), import('./screening/shadow.js'),
   ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }, { enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }]) => ({
     Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs, enqueueShadow, consumeShadow, writeComparisons, writtenComparisons,
   }));
@@ -120,7 +120,7 @@ async function wakeDispatchers(env: Env, region: string, accountId?: string, ema
   }));
 }
 
-// An agent's read or save, told to the campaign's room (src/campaign-room.ts) beside the request, never in its way. A
+// An agent's read or save, told to the campaign's room (src/campaigns/room.ts) beside the request, never in its way. A
 // room that says nobody is in it isn't asked again from this isolate for half a minute, so an agent polling a draft
 // nobody has open wakes it at most twice a minute here and costs no query or storage. Names are kept for ten minutes,
 // so a room with people in it takes one call; the first needs one lookup on a connection of its own. An agent the room
@@ -215,20 +215,20 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
       // The per-isolate budget is the memory bound, so a limiter that rejects the weight fails open.
       allowPreview:(workspaceId,bytes)=>env.ADMISSION.limit({key:`bane:preview:${workspaceId}`,delta:Math.max(1,Math.ceil(bytes/16384))} as RateLimitOptions).then(r=>r.success,()=>{core.log('warn',{code:'PREVIEW_RATE_LIMIT_UNAVAILABLE'});return true;}),
       allowFeedbackTopic:async arn=>(await env.ADMISSION.limit({key:`feedback:${arn}`})).success,
-      // Dashboard analytics (src/analytics.ts): their own bucket and limiter where the config binds them. A limiter that
+      // Dashboard analytics (src/analytics/routes.ts): their own bucket and limiter where the config binds them. A limiter that
       // fails lets the batch through; the per-process cap still applies.
       analyticsStorage: env.ANALYTICS ? r2Storage(env.ANALYTICS) : undefined,
       allowAnalytics: env.ANALYTICS_INGEST ? peer => env.ANALYTICS_INGEST!.limit({ key: `analytics:${peer}` }).then(r => r.success, () => true) : undefined,
-      // The database disk alert (src/disk-alert.ts): one card a minute per threshold. A limiter that fails lets the card through.
+      // The database disk alert (src/operator/disk-alert.ts): one card a minute per threshold. A limiter that fails lets the card through.
       allowDiskAlert: env.DISK_ALERT ? key => env.DISK_ALERT!.limit({ key: `disk-alert:${key}` }).then(r => r.success, () => true) : undefined,
-      // Campaign rooms (src/campaign-room.ts). A room answers the upgrade itself; the person rides in a header only this builds.
+      // Campaign rooms (src/campaigns/room.ts). A room answers the upgrade itself; the person rides in a header only this builds.
       campaignRooms: rooms && {
         connect: (name, person) => { quietRooms.delete(name); return rooms.getByName(name).fetch('https://room/connect', { headers: { upgrade: 'websocket', [ROOM_PEER_HEADER]: encodeURIComponent(JSON.stringify(person)) } }); },
         visit: (name, credential, lookup, saved) => { const visit = roomVisit(env, rooms, name, credential, lookup, saved); if (ctx) ctx.waitUntil(visit); },
       },
-      startLogFacetFold: ctx ? slot => afterwards(env,ctx,async independent => { await (await import('./log-facet-fold.js')).foldLogFacetSlot(independent,slot); }) : undefined,
+      startLogFacetFold: ctx ? slot => afterwards(env,ctx,async independent => { await (await import('./logs/fold.js')).foldLogFacetSlot(independent,slot); }) : undefined,
       startLogFacetAggregate: ctx ? workspace => afterwards(env,ctx,async independent => {
-        try { await (await import('./log-facet-aggregate-worker.js')).runFacetAggregateTurn(independent.db,workspace); }
+        try { await (await import('./logs/worker.js')).runFacetAggregateTurn(independent.db,workspace); }
         catch { core.log('warn',{code:'LOG_FACET_AGGREGATE_FAILED',workspaceId:workspace}); }
       }) : undefined,
       placementEdge:{probesPerJob:Math.min(3,Math.floor(6/concurrency))}, deferNudge: ctx ? pending => { nudges.push(pending); } : undefined,
@@ -279,7 +279,7 @@ function afterwards(env: Env, ctx: ExecutionContext | undefined, work: (runtime:
 }
 // What this isolate counted (its jobs' database errors, its error lines), at most every 20 seconds.
 async function flushDueCounters(env: Env, ctx: ExecutionContext | undefined) {
-  try { const { countersDue, flushCounters } = await import('./health-counters.js'); if (countersDue()) afterwards(env, ctx, runtime => flushCounters(runtime.db)); } catch { /* Counted again with the next batch. */ }
+  try { const { countersDue, flushCounters } = await import('./operator/health/counters.js'); if (countersDue()) afterwards(env, ctx, runtime => flushCounters(runtime.db)); } catch { /* Counted again with the next batch. */ }
 }
 /** A handler's waitUntil as withRuntime's shadowWaitUntil. (A test may call a handler with no context.) */
 const waitUntilOf = (ctx: ExecutionContext | undefined) => typeof ctx?.waitUntil === 'function' ? (sent: Promise<unknown>) => ctx.waitUntil(sent) : undefined;
@@ -294,7 +294,7 @@ const waitUntilOf = (ctx: ExecutionContext | undefined) => typeof ctx?.waitUntil
 const SUPPORT_POOL = 4;
 export class SupportPlatform extends WorkerEntrypoint<Env> implements SupportPlatformRpc {
   private async platform(): Promise<SupportPlatformApi> {
-    const [{ app, core }, { supportPlatform, platformRuntime }, { CONFIG_KEYS, loadConfig }] = await Promise.all([loadHttpDeps(), import('./support-platform.js'), import('./config.js')]);
+    const [{ app, core }, { supportPlatform, platformRuntime }, { CONFIG_KEYS, loadConfig }] = await Promise.all([loadHttpDeps(), import('./support/platform.js'), import('./config.js')]);
     stampLogs(this.env, core);
     const config = () => configFor(this.env, CONFIG_KEYS, loadConfig);
     // The conversation of a request() call rides on the runtime, like the caller: no HTTP request can set either.
@@ -341,7 +341,7 @@ export default {
     // The events host (BYO_EVENTS_ORIGIN) takes AWS's signed notifications and nothing else.
     let eventsHost: string | undefined; try { eventsHost = new URL(String((env as { BYO_EVENTS_ORIGIN?: unknown }).BYO_EVENTS_ORIGIN)).host; } catch { eventsHost = undefined; }
     if (eventsHost && url.host === eventsHost && pathname !== '/health' && !(request.method === 'POST' && (pathname === '/v1/events/ses' || pathname === '/v1/events/cloudformation'))) return fastSecure(new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }));
-    // The link domain and customers' own link hosts (src/link-hosts.ts) answer the links in customer mail and nothing else.
+    // The link domain and customers' own link hosts (src/domains/link-hosts.ts) answer the links in customer mail and nothing else.
     // With either on, every host that is none of this installation's own came through the link zone's route.
     const own = [String((env as { PUBLIC_URL?: unknown }).PUBLIC_URL), ...String((env as { PREVIOUS_PUBLIC_URLS?: unknown }).PREVIOUS_PUBLIC_URLS ?? '').split(',')]
       .flatMap(origin => { try { return [new URL(origin.trim()).hostname]; } catch { return []; } }).concat(eventsHost ? [eventsHost.replace(/:\d+$/, '')] : []);
@@ -391,7 +391,7 @@ export default {
       if (!isPublicPage(pathname)) page.headers.set('x-robots-tag', 'noindex');
       return page;
     }
-    // A linked campaign image or score card (src/linked-images.ts) is the same bytes for every reader: once answered, the
+    // A linked campaign image or score card (src/sending/linked-images.ts) is the same bytes for every reader: once answered, the
     // route has written it to this colo's cache, and it is answered again from there before admission, the database or storage.
     if (request.method === 'GET' && pathname.startsWith('/i/') && typeof caches !== 'undefined') {
       const kept = await (caches as unknown as { default: Cache }).default.match(new Request(url.origin + pathname)).catch(() => undefined);
@@ -503,7 +503,7 @@ export default {
       await flushDueCounters(env, ctx);
       return;
     }
-    // The second classifier's queue (src/screen-shadow.ts): each message is one request the content screen made. Its
+    // The second classifier's queue (src/screening/shadow.ts): each message is one request the content screen made. Its
     // consumer makes the comparisons: wrangler gives it at most
     // max_batch_size 4 messages an invocation (four calls and the database's connection, of an invocation's six) and
     // max_concurrency 2 invocations, eight calls in all. A batch whose rows are written is acknowledged; one whose rows
@@ -544,12 +544,12 @@ export default {
     const { jobConcurrency, followDueJobs, core, metricsEffectiveLagMs } = await loadRuntimeDeps();
     stampLogs(env, core);
     const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }] = await core.wrapModuleLoad(() => Promise.all([
-      import('./dispatch.js'), import('./provider-connections.js'), import('./mailbox-send.js'), import('./public-stats.js'),
+      import('./dispatch.js'), import('./ses/byo/connections.js'), import('./mailbox/send.js'), import('./analytics/public-stats.js'),
     ]));
     const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
     await withRuntime(env, async runtime => {
       if (controller.cron === '7 * * * *') {
-        const [{ hourlyUpkeep }, { resolveRegionRuntime }] = await core.wrapModuleLoad(() => Promise.all([import('./maintenance.js'), import('./ses-region-state.js')]));
+        const [{ hourlyUpkeep }, { resolveRegionRuntime }] = await core.wrapModuleLoad(() => Promise.all([import('./core/maintenance.js'), import('./ses/region-state.js')]));
         // Each step is best-effort: a failing cleanup no longer skips upload reconciliation and receipt recovery.
         await hourlyUpkeep(runtime, () => resolveRegionRuntime(runtime));
       }
@@ -558,23 +558,23 @@ export default {
       if (controller.cron !== '* * * * *') return;
       // Backup for a missed or interrupted facet nudge: check only the four reserved job PKs.
       afterwards(env,ctx,async background => {
-        const {dueLogFacetSlots,foldLogFacetSlot}=await import('./log-facet-fold.js');
+        const {dueLogFacetSlots,foldLogFacetSlot}=await import('./logs/fold.js');
         for (const slot of await dueLogFacetSlots(background.db)) afterwards(env,ctx,separate => foldLogFacetSlot(separate,slot));
       });
       afterwards(env, ctx, async background => {
         try {
-          const {maintainFacetAggregates}=await import('./log-facet-aggregate-worker.js');
+          const {maintainFacetAggregates}=await import('./logs/worker.js');
           if(await maintainFacetAggregates(background.db,12_000,true)||!background.config.multiTenant)return;
           const [{ bootstrapLogFacet }, { foldLogFacetSlot }] = await Promise.all([
-            import('./log-facet-bootstrap.js'), import('./log-facet-fold.js'),
+            import('./logs/bootstrap.js'), import('./logs/fold.js'),
           ]);
           const ticket = await bootstrapLogFacet(background);
           if (ticket) await foldLogFacetSlot(background, ticket.slot);
         } catch { core.log('warn', { code: 'LOG_FACET_BOOTSTRAP_FAILED' }); }
       });
       // Independent of PostgreSQL: even a total DB outage must not hide DLQ growth.
-      // A queue added here is on the Health page at once; its "falling behind" line is in src/health-thresholds.ts (QUEUES).
-      const queues: import('./health.js').QueueSample[] = [];
+      // A queue added here is on the Health page at once; its "falling behind" line is in src/operator/health/thresholds.ts (QUEUES).
+      const queues: import('./operator/health/routes.js').QueueSample[] = [];
       const lagSamples: { lane: 'routine' | 'priority'; depth: number; oldestMessageTimestamp?: Date }[] = [];
       await Promise.all([['feedback',env.FEEDBACK_QUEUE],...(env.FEEDBACK_PRIORITY_QUEUE?[['feedback-priority',env.FEEDBACK_PRIORITY_QUEUE]]:[]),['feedback-dlq',env.FEEDBACK_DLQ],['legacy-feedback-dlq',env.LEGACY_FEEDBACK_DLQ],['work',env.WAKE_QUEUE],['webhooks',env.WEBHOOK_QUEUE]].map(async pair=>{
         const [name,q]=pair as [string,Queue]; if(!q?.metrics)return;
@@ -604,51 +604,51 @@ export default {
       // A pool region nothing has sent through yet still gets its SES quota sampled (Glass, the customer share); never throws.
       await (await core.wrapModuleLoad(() => import('./sending/quota.js'))).refreshPoolQuotas(runtime);
       // Glass's deliverability sources (SES health, VDM, Spamhaus DBL), each due at its own time; never throws.
-      await (await core.wrapModuleLoad(() => import('./glass-deliverability.js'))).refreshDeliverabilitySources(runtime);
+      await (await core.wrapModuleLoad(() => import('./operator/glass-deliverability.js'))).refreshDeliverabilitySources(runtime);
       try { await syncOutboundMessages(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_OUTBOUND_SYNC_FAILED' }); }
       // Screen any pre-deploy or rollout-window rows held with screened=false outside the mail room before waking shards.
       try { await (await core.wrapModuleLoad(() => import('./sending/held-screen.js'))).screenHeldMail(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
       // Received mail queued for the refilling budget comes due within minutes; the drain below runs its release.
-      try { await (await core.wrapModuleLoad(() => import('./mailbox-staging.js'))).scheduleHoldRelease(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
+      try { await (await core.wrapModuleLoad(() => import('./mailbox/ingest/staging.js'))).scheduleHoldRelease(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
       await Promise.allSettled((await dispatchPartitions(runtime, true)).map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate)));
       } finally {
-        // Health (src/health.ts), once dispatch recovery has run or failed: what is falling behind, on the Health page and as
+        // Health (src/operator/health/routes.ts), once dispatch recovery has run or failed: what is falling behind, on the Health page and as
         // Slack cards, including a database that refuses the tick's own write. Started here and awaited by nothing: it runs
         // beside the steps below on a connection of its own, so neither can delay or skip the other.
         if (runtime.config.multiTenant && runtime.config.liveEnabled)
-          afterwards(env, ctx, async rt => { await (await import('./ses-quota-health.js')).sampleSesCounts(rt); });
+          afterwards(env, ctx, async rt => { await (await import('./ses/quota-health.js')).sampleSesCounts(rt); });
         afterwards(env, ctx, async health => {
-          const [{ healthTick }, { flushCounters }] = await Promise.all([import('./health.js'), import('./health-counters.js')]);
+          const [{ healthTick }, { flushCounters }] = await Promise.all([import('./operator/health/routes.js'), import('./operator/health/counters.js')]);
           await flushCounters(health.db); await healthTick(health, { queues: queues.sort((a,b)=>a.name<b.name?-1:1) });
         });
       }
-      if (runtime.config.abuseMonitoring) try { await (await import('./abuse.js')).seedAbuseStages(runtime); }
+      if (runtime.config.abuseMonitoring) try { await (await import('./operator/abuse/monitor.js')).seedAbuseStages(runtime); }
       catch { core.log('warn',{code:'ABUSE_STAGE_SEED_FAILED'}); }
       // Minute cron: recover orchestration jobs whose wake was lost.
       await followDueJobs(runtime, () => drainJobs(runtime, 100, concurrency, 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work');
       if (runtime.config.abuseMonitoring) await followDueJobs(runtime, async()=>{}, delaySeconds=>env.WAKE_QUEUE.send({kind:'abuse-sample'},{delaySeconds}),0,'abuseSample');
       if (env.WEBHOOK_QUEUE) await followDueJobs(runtime, async()=>{}, delaySeconds=>env.WEBHOOK_QUEUE.send({kind:'wake'},{delaySeconds}),0,'webhooks');
       // Fold sending_campaign_tallies and sending_metrics_hourly delta rows in bounded chunks every minute.
-      try { await (await core.wrapModuleLoad(() => import('./sending-tallies.js'))).foldSendingTallies(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'SENDING_TALLIES_FOLD_FAILED' }); }
+      try { await (await core.wrapModuleLoad(() => import('./sending/tallies.js'))).foldSendingTallies(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'SENDING_TALLIES_FOLD_FAILED' }); }
       // The raw-event audit is independent of dispatch, folding, and the hourly whole-workspace tally repairs.
-      afterwards(env, ctx, async rt => { await (await import('./sending-tallies.js')).auditSendingOutcomePage(rt); });
+      afterwards(env, ctx, async rt => { await (await import('./sending/tallies.js')).auditSendingOutcomePage(rt); });
       // Last, after recovery: GET /v1/public/stats serves only what this writes. Best-effort and time-bounded.
       await publicStatsTick(runtime);
       // Sender standing: every ten minutes (elected), the score, limit and ladder of each Hosted workspace.
-      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./standing.js'))).standingTick(runtime);
+      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./standing/engine.js'))).standingTick(runtime);
       // All installation modes need the scanner. Schedule independently of dispatch and ordinary queue recovery.
       afterwards(env, ctx, async score => {
-        try { await (await import('./sender-display-score.js')).ensureSenderDisplayDiscovery(score.db); }
+        try { await (await import('./standing/sender-display-score.js')).ensureSenderDisplayDiscovery(score.db); }
         catch { core.log('warn', { code: 'DISPLAY_SCORE_DISCOVERY_FAILED' }); }
       });
-      // The sign-ups list: a sync run while any waitlist row or sign-up is due (src/signups.ts). It never throws.
-      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./signups.js'))).signupsTick(runtime);
+      // The sign-ups list: a sync run while any waitlist row or sign-up is due (src/auth/signups.ts). It never throws.
+      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./auth/signups.js'))).signupsTick(runtime);
       // Billing: the auto-recharge sweep and Stripe reconciliation (elected every 5 minutes).
-      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./billing/stripe-jobs.js'))).billingMinute(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
-      // New domains whose records are still missing an hour on: a DNS check each (elected every 5 minutes, src/domain-setup.ts).
-      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./domain-setup.js'))).domainSetupTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
+      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./billing/stripe/jobs.js'))).billingMinute(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
+      // New domains whose records are still missing an hour on: a DNS check each (elected every 5 minutes, src/domains/setup.ts).
+      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./domains/setup.js'))).domainSetupTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
-      try { await (await core.wrapModuleLoad(() => import('./maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
+      try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
     }, concurrency + 2, undefined, waitUntilOf(ctx)); // The minute cron drains jobs too: as in queue(), nothing waits for the second classifier's queue.
   },
 } satisfies ExportedHandler<Env>;

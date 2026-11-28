@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runnerImport, type Plugin } from 'vite'
 import { productName, publicOrigin as canonicalOrigin } from '../api/src/brand.ts'
-import { CRAWL_DISALLOW, isPublicPage, SITE_ROOT_PAGES } from '../api/src/site-index.ts'
+import { CRAWL_DISALLOW, isPublicPage, SITE_ROOT_PAGES } from '../api/src/docs/site-index.ts'
 import { linkCard, shareTitle, withCard } from './link-card.ts'
 import { appFiles, FIRST_FONTS, pageCss, paint } from './painted-page.ts'
 import { ENTRIES } from './src/features/pricing/compare/index.ts'
@@ -34,8 +34,8 @@ import { jsonLd, llmsSiteIndex, markdownPath } from './src/features/pricing/read
 //   while Ryan chooses (noindex, its canonical /compare). The Worker answers /compare with compare.html as it does the
 //   comparisons (api/src/worker.ts). Without it, the build writes exactly what it did before.
 // - Each page's Markdown twin, and the homepage's (readable.ts): pricing.md, compare/<slug>.md, index.md;
-//   llms-site.txt, the lines the API's llms.txt puts under its title (api/src/site-index.ts); llms-full.txt.
-// - robots.txt (every crawler welcome to the pages, not to the API: api/src/site-index.ts, CRAWL_DISALLOW; and where the
+//   llms-site.txt, the lines the API's llms.txt puts under its title (api/src/docs/site-index.ts); llms-full.txt.
+// - robots.txt (every crawler welcome to the pages, not to the API: api/src/docs/site-index.ts, CRAWL_DISALLOW; and where the
 //   sitemap is) and sitemap.xml: the homepage and the price pages.
 // The canonical address, og:url, the twins' links and the sitemap name the hosted site (brand.ts) on every stage; the
 // card is fetched from the stage's own host, as index.html's is. While PRICE_PAGES_LIVE is false each page asks search
@@ -60,10 +60,10 @@ export function pricePages(words: Pick<typeof readable, 'llmsFull' | 'markdownFi
       // Every page written here is a public page, where a visitor isn't asked for a session (public/theme.js, data/live.ts),
       // and the top-level ones are the API's list of them (site-index.ts, SITE_ROOT_PAGES), which the Worker serves.
       const roots = PRICE_PAGES.map(page => page.path).filter(path => /^\/[^/]+$/.test(path) && path !== '/pricing' && path !== '/compare')
-      for (const path of roots) if (!SITE_ROOT_PAGES.includes(path)) problems.push(`${path} is a page at the top level that api/src/site-index.ts's SITE_ROOT_PAGES leaves out.`)
-      for (const path of SITE_ROOT_PAGES) if (!roots.includes(path)) problems.push(`api/src/site-index.ts's SITE_ROOT_PAGES names ${path}, which the build doesn't write.`)
+      for (const path of roots) if (!SITE_ROOT_PAGES.includes(path)) problems.push(`${path} is a page at the top level that api/src/docs/site-index.ts's SITE_ROOT_PAGES leaves out.`)
+      for (const path of SITE_ROOT_PAGES) if (!roots.includes(path)) problems.push(`api/src/docs/site-index.ts's SITE_ROOT_PAGES names ${path}, which the build doesn't write.`)
       for (const page of PRICE_PAGES) {
-        if (!isPublicPage(page.path)) problems.push(`${page.path} isn't a public page to api/src/site-index.ts (PUBLIC_PAGE): a visitor would be asked for a session there.`)
+        if (!isPublicPage(page.path)) problems.push(`${page.path} isn't a public page to api/src/docs/site-index.ts (PUBLIC_PAGE): a visitor would be asked for a session there.`)
         if (!(page.searchTitle?.length <= 60)) problems.push(`${page.path}'s title is over 60 characters: ${page.searchTitle}`)
         if (!(page.description?.length <= 160)) problems.push(`${page.path}'s description is over 160 characters: ${page.description}`)
       }

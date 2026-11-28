@@ -1,5 +1,5 @@
-import { parseListRiskLines } from './list-risk-lines.js';
-import { parseRampLines } from './ramp-lines.js';
+import { parseListRiskLines } from './audience/hygiene/risk-lines.js';
+import { parseRampLines } from './standing/ramp-lines.js';
 import { createPrivateKey, hkdfSync } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from './core/errors.js';
@@ -7,7 +7,7 @@ import { log } from './log.js';
 import type { Config } from './core/types.js';
 import { envNames, linkHostTarget, settingNames } from './brand.js';
 import { mailServerHosts } from './mail-servers.js';
-import { SEND_LIMITS } from './send-limits.js';
+import { SEND_LIMITS } from './sending/limits.js';
 import { EVALUATION } from './standing-model.js';
 
 const optional = <T extends z.ZodType>(schema: T) => z.preprocess(v => v === '' ? undefined : v, schema.optional());
@@ -48,20 +48,20 @@ const values = z.object({
   DEFAULT_WORKSPACE_OWNERS: z.string().trim().default('*'),
   // Hosted staff: Google Workspace domains (the provider identity's hd claim) that may sign up and create workspaces.
   AUTH_STAFF_GOOGLE_DOMAINS: z.string().default(''),
-  // Hosted: who may use staff UI notes (src/ui-notes.ts), as "issuer subject" pairs separated by commas. They must also
+  // Hosted: who may use staff UI notes (src/operator/ui-notes.ts), as "issuer subject" pairs separated by commas. They must also
   // hold the operator role. Empty turns the feature off: its routes answer 404 and the dashboard shows none of it.
   UI_NOTES_SUBJECTS: z.string().default(''),
   // Dashboard usage analytics (docs/analytics.md): first-party, stored in this installation's own bucket. Off by default;
   // off, the dashboard sends nothing and the ingest discards whatever arrives.
   DASHBOARD_ANALYTICS: z.enum(['on', 'off']).default('off'),
-  // Hosted: staff members' agents in the support inbox (src/support-agents.ts), each connection approved by its person
+  // Hosted: staff members' agents in the support inbox (src/support/agents.ts), each connection approved by its person
   // from a staff dashboard session. Off by default; off, operators' MCP sign-ins list no support tools and every call
   // is refused, approvals included.
   SUPPORT_AGENT_ACCESS: z.enum(['on', 'off']).default('off'),
   // Hosted: the one email to a domain's owners when its records are still missing an hour after it was added
-  // (src/domain-setup.ts). Off by default; the dashboard's banner and the DNS check run either way.
+  // (src/domains/setup.ts). Off by default; the dashboard's banner and the DNS check run either way.
   DOMAIN_SETUP_REMINDER: z.enum(['on', 'off']).default('off'),
-  // Hosted: the one email to a new workspace's owners when it still has no domain an hour after sign-up (src/domain-setup.ts).
+  // Hosted: the one email to a new workspace's owners when it still has no domain an hour after sign-up (src/domains/setup.ts).
   // Off by default; the Overview card runs either way.
   NO_DOMAIN_REMINDER: z.enum(['on', 'off']).default('off'),
   ANALYTICS_PUSH_URL: optional(z.url().refine(value => {
@@ -75,7 +75,7 @@ const values = z.object({
   // Hosted only: From for owner notices about sender standing (warn, restrict, pause, quarantine). Sent through the
   // platform workspace above; unset means notices appear only in the dashboard and the account.standing.changed webhook.
   NIGHTMAIL_NOTIFY_FROM: optional(z.email().max(254)),
-  // Hosted only: the parent of every workspace's built-in domain (src/builtin-domain.ts), nightmail.email in production, whose
+  // Hosted only: the parent of every workspace's built-in domain (src/domains/builtin-domain.ts), nightmail.email in production, whose
   // SES identity is tagged for built-in domains in us-east-2 and whose wildcard MX points at Ohio. Unset (the kill switch):
   // no new built-in domains, mail from existing ones is refused and mail to them is dropped. Never PUBLIC_URL's own domain.
   NIGHTMAIL_BUILTIN_DOMAIN: optional(z.string().trim().toLowerCase().max(200).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/)),
@@ -83,7 +83,7 @@ const values = z.object({
   // members' own verified addresses, 10 a day): SEND_LIMITS.builtin.
   NIGHTMAIL_BUILTIN_SEND_SCOPE: z.enum(['anyone', 'members']).default('anyone'),
   // Hosted only, off unless set: while built-in domains send to members only, a reply (replyToInboundThread) may go once
-  // to the sender of the message it answers, when that sender passed authentication (src/builtin-domain.ts
+  // to the sender of the message it answers, when that sender passed authentication (src/domains/builtin-domain.ts
   // builtinReplyException). "<per workspace a day>,<per recipient a day>" (the second not for support's address, which every
   // workspace may answer). Unset or not two numbers: off, as before.
   NIGHTMAIL_BUILTIN_REPLIES: z.string().regex(/^\d{1,5},\d{1,4}$/).optional(),
@@ -91,7 +91,7 @@ const values = z.object({
   // domain together, a rolling day. Unset, zero or not a number: support is one of our own addresses, never answered.
   NIGHTMAIL_BUILTIN_SUPPORT_REPLIES: z.string().regex(/^\d{1,5}$/).optional(),
   // Hosted only: a list (lst_…) of the platform workspace above that everyone who joins the waitlist or signs up is
-  // kept in as a contact, with properties to segment by (src/signups.ts). Unset, or not a list ID: nothing is written.
+  // kept in as a contact, with properties to segment by (src/auth/signups.ts). Unset, or not a list ID: nothing is written.
   NIGHTMAIL_SIGNUPS_LIST_ID: z.unknown().optional(),
   // Hosted only, support integration (api/README.md "Support integration"): where "Contact support" sends a member, and
   // the Ed25519 private JWK (with "x") that signs the handoff it carries. Treat the key as a secret. The support
@@ -99,7 +99,7 @@ const values = z.object({
   NIGHTMAIL_SUPPORT_URL: optional(z.url({ protocol: /^https$/ }).max(500)),
   NIGHTMAIL_SUPPORT_SIGNING_KEY: optional(z.string().max(2000)),
   // Hosted only, not a secret: the inbound address IDs (mbx_…, comma-separated) of the support addresses. Only mail
-  // Nightmail received at one of them can open an email support conversation (src/support-conversations.ts).
+  // Nightmail received at one of them can open an email support conversation (src/support/conversations.ts).
   NIGHTMAIL_SUPPORT_ADDRESS_IDS: optional(z.string().max(2000)),
   // Hosted only: a support grant's view of its customer's failed requests (GET /v1/support/requests) reads this Worker's
   // request lines from Workers Logs with a Cloudflare API token that can read Workers Observability on the account (a
@@ -114,36 +114,36 @@ const values = z.object({
   NIGHTMAIL_ALLOW_SES_SANDBOX: z.enum(['true','false']).default('false'),
   NIGHTMAIL_REQUIRE_DMARC_FOR_BULK: z.enum(['true','false']).optional(),
   NIGHTMAIL_HOSTED_SCREEN: z.enum(['true','false']).default('true'),
-  // Hosted only: abuse monitoring (src/abuse.ts) is off until this names the instant it starts (RFC 3339, with Z or an
+  // Hosted only: abuse monitoring (src/operator/abuse/monitor.ts) is off until this names the instant it starts (RFC 3339, with Z or an
   // offset). Nothing is recorded before it, or before the database first ran with it. Unset turns it off; expiry still runs.
   NIGHTMAIL_ABUSE_MONITORING: optional(z.iso.datetime({ offset: true })),
-  // Hosted only: a Slack incoming webhook for abuse-monitoring alerts (src/abuse-alerts.ts). Unset, they go to
+  // Hosted only: a Slack incoming webhook for abuse-monitoring alerts (src/operator/abuse/alerts.ts). Unset, they go to
   // OPERATOR_SLACK_WEBHOOK_URL; with neither, alerts are stored for operators and nothing is posted. Treat as a secret.
   ABUSE_SLACK_WEBHOOK_URL: optional(z.string().url().max(2048).refine(value => value.startsWith('https://hooks.slack.com/'), 'Use a Slack incoming webhook URL.')),
-  // Hosted only: a Slack incoming webhook for the operator alerts (src/operator-alerts.ts): a new sign-up, a pause, a
-  // marketing hold, the daily limit, a full customer share, slow sign-in mail; and the health alerts (src/health.ts): a
+  // Hosted only: a Slack incoming webhook for the operator alerts (src/operator/alerts.ts): a new sign-up, a pause, a
+  // marketing hold, the daily limit, a full customer share, slow sign-in mail; and the health alerts (src/operator/health/routes.ts): a
   // queue, the jobs, a campaign, a route or the database falling behind. Unset, nothing is posted. Treat as a secret.
   OPERATOR_SLACK_WEBHOOK_URL: optional(z.string().url().max(2048).refine(value => value.startsWith('https://hooks.slack.com/'), 'Use a Slack incoming webhook URL.')),
   // Hosted only: the Slack user ID (U…) that urgent operator cards mention, so Slack notifies their phone
-  // (src/operator-mention.ts). Not a secret: production's is in wrangler.prod.jsonc. Unset, no card mentions anyone.
+  // (src/operator/mention.ts). Not a secret: production's is in wrangler.prod.jsonc. Unset, no card mentions anyone.
   OPERATOR_SLACK_MENTION: optional(z.string().regex(/^[UW][A-Z0-9]{2,30}$/, 'Use a Slack user ID (U…).')),
   // The commit this deploy runs and when it was deployed (.github/scripts/deploy-worker.sh sets both; Docker may). Glass
   // shows them; a value that isn't a commit or a time is ignored, never an error.
   DEPLOY_SHA: z.unknown().optional(),
   DEPLOY_AT: z.unknown().optional(),
-  // The database's disk in GB, optional: the Health page shows the database's size against it (src/health.ts).
+  // The database's disk in GB, optional: the Health page shows the database's size against it (src/operator/health/routes.ts).
   DATABASE_DISK_GB: optional(z.coerce.number().positive().max(1_000_000)),
-  // Hosted only, optional: the signing secret of the PlanetScale webhook that reports the database disk (src/disk-alert.ts).
+  // Hosted only, optional: the signing secret of the PlanetScale webhook that reports the database disk (src/operator/disk-alert.ts).
   // Set, a delivery must also carry a matching X-PlanetScale-Signature. Treat as a secret. Its length is checked in
   // loadConfig, not here: an optional secret that is wrong must not stop the installation.
   PLANETSCALE_WEBHOOK_SECRET: z.unknown().optional(),
 
-  // List hygiene (src/list-hygiene.ts): the nightly sync of the open disposable/role/provider lists (off: the vendored snapshot
+  // List hygiene (src/audience/hygiene/lists.ts): the nightly sync of the open disposable/role/provider lists (off: the vendored snapshot
   // only), and the DNS-over-HTTPS resolver for its domain checks (off: none; Hosted defaults to Cloudflare's).
   NIGHTMAIL_HYGIENE_LISTS: z.enum(['on','off']).default('on'),
-  // The list-risk measure's private lines (src/list-risk-lines.ts): JSON. Unset, the measure records no band.
+  // The list-risk measure's private lines (src/audience/hygiene/risk-lines.ts): JSON. Unset, the measure records no band.
   NIGHTMAIL_LIST_RISK: z.string().optional().refine(raw => raw === undefined || parseListRiskLines(raw) !== null, 'JSON of list-risk lines'),
-  // The send review's private ramp sizing (src/ramp-lines.ts): JSON. Unset, the defaults in src/standing-model.ts.
+  // The send review's private ramp sizing (src/standing/ramp-lines.ts): JSON. Unset, the defaults in src/standing-model.ts.
   NIGHTMAIL_RAMP: z.string().optional().refine(raw => raw === undefined || parseRampLines(raw) !== null, 'JSON of ramp lines'),
   NIGHTMAIL_HYGIENE_DNS: z.union([z.literal('off'), z.string().url().refine(u => u.startsWith('https://'), 'Use an https:// DNS-over-HTTPS URL, or off.')]).optional(),
   STRIPE_SECRET_KEY: optional(z.string().regex(/^(?:sk|rk)_(?:test|live)_[A-Za-z0-9_]+$/)),
@@ -161,7 +161,7 @@ const values = z.object({
     const [initial, full, days, workspacePercent] = value.split(':').map(Number) as [number, number, number, number];
     return { initial, full, days, workspacePercent };
   }).refine(p => p.initial > 0 && p.full >= p.initial && p.full <= 2147483647 && p.days >= 2 && p.days <= 366 && p.workspacePercent > 0 && p.workspacePercent <= 100)),
-  // Hosted: the link domain (src/link-domains.ts): the host the links in campaign and marketing mail (unsubscribe,
+  // Hosted: the link domain (src/domains/link-domains.ts): the host the links in campaign and marketing mail (unsubscribe,
   // forwarding) go on, links.nightmailedge.com, served by the Worker's route on that zone. Never a name of PUBLIC_URL's domain.
   NIGHTMAIL_LINK_HOST: optional(z.string().trim().toLowerCase().max(240).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/)),
   // Own link hosts, off unless set: each sending domain's links.<domain>, a CNAME to NIGHTMAIL_LINK_SAAS_TARGET (Hosted
@@ -188,7 +188,7 @@ const values = z.object({
   // Upgrade-only decryption input for pre-OIDC installations. Never used as the new encryption key.
   ENCRYPTION_KEY: optional(z.string().regex(/^[a-f0-9]{64}$/i)),
   PUBLIC_URL: z.string().url(),
-  // linked: campaign mail shows its inline pictures from PUBLIC_URL/i/… (src/linked-images.ts); embedded: each message
+  // linked: campaign mail shows its inline pictures from PUBLIC_URL/i/… (src/sending/linked-images.ts); embedded: each message
   // carries them. Unset, linked when PUBLIC_URL is HTTPS (recipients must reach it, as they do its unsubscribe links).
   CAMPAIGN_IMAGES: optional(z.enum(['linked', 'embedded'])),
   SES_FEEDBACK_URL: optional(z.string().url().max(2048)),
@@ -221,9 +221,9 @@ const values = z.object({
   JEV_SCREEN_PRIMARY: z.preprocess(v => v === '' ? undefined : v, z.enum(['jevf', 'jev']).default('jevf')),
   JEVF_SCREEN_THRESHOLD: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().min(0).max(1).default(0.50)),
   JEV_SCREEN_THRESHOLD: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().min(0).max(1).default(0.70)),
-  // Screened-text limits in UTF-8 bytes (src/screen.ts): a message is screened on its own, a campaign once for all its
+  // Screened-text limits in UTF-8 bytes (src/screening/classifier.ts): a message is screened on its own, a campaign once for all its
   // recipients, so a campaign may be longer. Each 8,000-byte classifier request reads at least 4.7 KB of new text
-  // (about 7 KB for a message with few link hosts): src/screen.ts chunksFor.
+  // (about 7 KB for a message with few link hosts): src/screening/classifier.ts chunksFor.
   JEV_MESSAGE_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.messageBytes)),
   JEV_CAMPAIGN_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.campaignBytes)),
   // JevF gates outbound mail by default when its key is installed.

@@ -146,7 +146,7 @@ export const EmailComposer = forwardRef<EmailComposerRef, Props>(function EmailC
     const letterSpacing = tokens.getPropertyValue('--tracking-email').trim()
     const color = tokens.getPropertyValue('--color-email-text').trim()
     const backgroundColor = tokens.getPropertyValue('--color-email-surface').trim()
-    // Mirrors the server renderer (api/src/campaign-blocks.ts) so the canvas matches delivered mail.
+    // Mirrors the server renderer (api/src/campaigns/blocks.ts) so the canvas matches delivered mail.
     return { extends: 'minimal' as const, styles: {
       body: { fontFamily, letterSpacing, color, backgroundColor, margin: '0', padding: '0' },
       container: { width: '100%', maxWidth: '600px', margin: '0 auto', padding: '24px' },

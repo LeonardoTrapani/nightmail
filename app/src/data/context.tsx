@@ -23,7 +23,7 @@ import { useGuardedMutation } from '../lib/single-flight'
 import { SignInConsent } from '../components/LegalLinks'
 import { productName } from '../../../api/src/brand'
 import { ANALYTICS_SESSION_PARAM } from '../../../api/src/analytics-events'
-import type { WorkspaceFocus } from '../../../api/src/workspace-focus'
+import type { WorkspaceFocus } from '../../../api/src/auth/workspace-focus'
 import { analytics } from '../lib/analytics'
 import { Analytics } from '../components/Analytics'
 import { NightmailWordmark } from '../components/NightmailLogo'
@@ -191,13 +191,13 @@ function SignedOutPage({ title, children }: { title: string; children: ReactNode
   </main>
 }
 // A hosted sign-in nothing admitted (not staff, no invitation): the API put its verified address on the waitlist and
-// left the address in a short-lived cookie for this screen (api/src/account-login.ts). Without it, the screen says "you".
+// left the address in a short-lived cookie for this screen (api/src/auth/account-login.ts). Without it, the screen says "you".
 // The address is the person's own and shown in full (lib/private-address.ts lists this exception).
 function waitlistAddress() {
   const cookie = document.cookie.split(';').map(part => part.trim()).find(part => /^(?:__Host-)?nightmail\.waitlist=/.test(part))
   try { return cookie ? decodeURIComponent(cookie.slice(cookie.indexOf('=') + 1)) || null : null } catch { return null }
 }
-// What the refusal says (api/src/account-login.ts). ?place=held (a place is held for the address) or ?place=ready (one is
+// What the refusal says (api/src/auth/account-login.ts). ?place=held (a place is held for the address) or ?place=ready (one is
 // open), but the sign-in didn't show the address is the person's (GitHub without it as its verified primary email, a
 // password, a Google account on another provider's address): one click emails it a sign-in link. Otherwise the address
 // waits, every place taken, and ?position=N says where in the order a raise lets the waitlist in (1 is next); someone
@@ -232,7 +232,7 @@ function SignInButton({ waitUntil, loading = false, children, onClick, ...props 
     <span data-shown={shown === 'wait' || undefined} aria-hidden>Try again in {countdown(left)}</span>
   </span></Button>
 }
-// A sign-in link to an address with a place (api/src/signups.ts sendSigninLink): the refused sign-in's own address when a
+// A sign-in link to an address with a place (api/src/auth/signups.ts sendSigninLink): the refused sign-in's own address when a
 // place is held for it or open, in one click, else the address typed. The answer never says whether there is a place.
 // Asked, the form turns into what to do next: the address as typed (so a typo shows), and Send again after a minute.
 // At the cap on pending sign-ins (429 AUTH_STATE_LIMIT) it says the earlier links are on their way and counts down the
@@ -603,7 +603,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
     : authResult && authMessages[authResult] ? <Alert tone={authResult === 'interaction_required' || authResult === 'waitlist' ? 'info' : 'danger'}>{authMessages[authResult]}</Alert>
     : notice ? <Alert tone="danger">{notice}</Alert>
     : invitation ? <Alert tone="info" title="You have a workspace invitation">Sign in with an emailed link to the invited address, or its Google account. You join only after you confirm.</Alert>
-    // A sign-in link (api/src/signups.ts): the sign-in from this page takes the place for the address it went to.
+    // A sign-in link (api/src/auth/signups.ts): the sign-in from this page takes the place for the address it went to.
     : signInLink && <Alert tone="info" title="There’s a place for you">Sign in with any account to take it. The link works once.</Alert>
   // M9: an account whose only way in is the invitation signs in with no workspace, so /v1/me is 401 while
   // the invitation itself is readable. It gets the same review; nothing joins until the recipient clicks Join.

@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { postgresConnection } from '../src/adapters/node.js';
 import { log } from '../src/log.js';
-import { mxResourceName } from '../src/ses-setup.js';
+import { mxResourceName } from '../src/ses/setup.js';
 
 type Reason = 'BOUNCE' | 'COMPLAINT';
 /**

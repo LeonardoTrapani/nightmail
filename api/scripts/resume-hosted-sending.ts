@@ -2,7 +2,7 @@ import { parseArgs } from 'node:util';
 import { Client } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { postgresConnection } from '../src/adapters/node.js';
-import { resumeHostedSending } from '../src/states.js';
+import { resumeHostedSending } from '../src/core/states.js';
 import { log } from '../src/log.js';
 import { EVALUATION } from '../src/standing-model.js';
 

@@ -8,11 +8,11 @@ import type { EmailSnapshot, EmailStatus } from '../db/sending.js';
 import { QUOTA_REFRESH_MS } from './schemas.js';
 import { formattedSender, attachmentReads, storageUnavailable } from './mime.js';
 import { LINK_RECORD_RECHECK_MS } from '../campaigns/run.js';
-import { wakeWebhooks } from '../jobs.js';
-import { outbound } from '../screen-calls.js';
-import { SEND_LIMITS } from '../send-limits.js';
-import { SesBodyError } from '../ses-body.js';
-import { withMemory, sendReservation } from '../isolate-memory.js';
+import { wakeWebhooks } from '../core/jobs.js';
+import { outbound } from '../screening/calls.js';
+import { SEND_LIMITS } from './limits.js';
+import { SesBodyError } from '../ses/body.js';
+import { withMemory, sendReservation } from '../core/isolate-memory.js';
 import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, loadDispatchTransport, initialGate } from './quota.js';
 import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue } from './claim.js';
 
@@ -42,9 +42,9 @@ export interface DispatcherOptions {
   until?: number;
   /** Refresh quota from the provider at most this often. */
   quotaRefreshMs?: number;
-  /** For the DISPATCH_RUN line: how long after the wake that started it this run began (src/dispatcher-do.ts). */
+  /** For the DISPATCH_RUN line: how long after the wake that started it this run began (src/sending/dispatcher-do.ts). */
   wakeMs?: number;
-  /** Once true, the run leases nothing more and ends after the batches it holds (src/dispatcher-do.ts: a request landed on
+  /** Once true, the run leases nothing more and ends after the batches it holds (src/sending/dispatcher-do.ts: a request landed on
    *  the shard, so its classifier calls go to a follow-up run). */
   stop?: () => boolean;
 }
@@ -308,7 +308,7 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
     catch (error) {
       if (error instanceof ModuleLoadError) { await releaseLeases(base, [item.mail]); throw error; }
       if (error instanceof HeldForScreen) { unscreened.push(item.mail); counters.deferred++; lane.advanced++; logEmail(lane, item.mail, item.trace, 'deferred', 'SCREEN_REQUIRED'); return; }
-      // A campaign launched before link hosts whose sending domain has none active yet (src/link-domains.ts): the email
+      // A campaign launched before link hosts whose sending domain has none active yet (src/domains/link-domains.ts): the email
       // stays queued, as its campaign waits, and is tried again in 15 minutes instead of failing.
       if (error instanceof ApiError && error.code === 'LINK_RECORD_REQUIRED') { linkWaiting.push(item.mail); counters.deferred++; lane.advanced++; logEmail(lane, item.mail, item.trace, 'deferred', 'LINK_RECORD_REQUIRED'); return; }
       // Object storage is down (src/adapters/storage.ts): the email waits out the shard's storage backoff below.

@@ -7,10 +7,10 @@ import { SESv2Client,CreateTenantResourceAssociationCommand,GetEmailIdentityComm
 import { GetCallerIdentityCommand,STSClient } from '@aws-sdk/client-sts';
 import { postgresConnection } from '../src/adapters/node.js';
 import { id } from '../src/core/http.js';
-import { domainName,claimNameAllowed } from '../src/domain-claims.js';
+import { domainName,claimNameAllowed } from '../src/domains/claims.js';
 import { previousDomains,publicOrigin } from '../src/brand.js';
-import { adoptionFingerprint,matchesAdoption } from '../src/adopted-identity.js';
-import { paceSetupSes,poolTenantName } from '../src/ses-setup.js';
+import { adoptionFingerprint,matchesAdoption } from '../src/domains/adopted-identity.js';
+import { paceSetupSes,poolTenantName } from '../src/ses/setup.js';
 import { requirePoolFlags } from './set-domain-pool.js';
 
 const region='us-east-1';

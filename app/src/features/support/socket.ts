@@ -120,7 +120,7 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
   let started: Started | null = saved?.socketUrl && fresh(saved.expiresAt) ? { conversationId: saved.conversationId, chatToken: '', socketUrl: saved.socketUrl, expiresAt: saved.expiresAt! } : null
   let wantCreate = false, connecting: Promise<void> | null = null
   // A handoff not spent yet (its token lasts 10 minutes): retrying after the support service failed reuses it rather than
-  // signing another, so an outage doesn't use up the person's handoffs for the hour (10, api/src/support.ts) and keep the
+  // signing another, so an outage doesn't use up the person's handoffs for the hour (10, api/src/support/routes.ts) and keep the
   // chat refused after the service is back.
   let unspent: { token: string; at: number } | null = null
   // The support Worker couldn't be reached last time: a new handoff (each counts against that same hourly limit, as every

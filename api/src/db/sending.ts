@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
-import type { CampaignState } from '../states.js';
-import type { SendingBinding } from '../domain-claims.js';
-import type { CampaignScreen } from '../screen.js';
+import type { CampaignState } from '../core/states.js';
+import type { SendingBinding } from '../domains/claims.js';
+import type { CampaignScreen } from '../screening/classifier.js';
 import { boolean, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
 
 /** scheduled: a single send waiting for its time (admitted again then); the API shows it as queued with scheduled true. */
@@ -38,8 +38,8 @@ export type EmailSnapshot = {
   unsubscribeUrl?: string;
   /** A sent required notice's email, which has no unsubscribe URL to keep: its body is re-rendered the same way. */
   requiredNotice?: true;
-  /** A campaign copy or campaign test: the origin of its links (src/link-domains.ts), where its inline pictures are linked
-   *  from (src/linked-images.ts). None: its pictures stay attached. */
+  /** A campaign copy or campaign test: the origin of its links (src/domains/link-domains.ts), where its inline pictures are linked
+   *  from (src/sending/linked-images.ts). None: its pictures stay attached. */
   linkOrigin?: string;
   /** Nightmail-authored notice with a recipient-only capability; reads withhold it. */
   sealed?: boolean;
@@ -50,7 +50,7 @@ export type EmailSnapshot = {
   mailApp?: true;
   /** An ordinary send whose In-Reply-To names a stored message its sender could read: that message's thread (thread-view.ts joinReplies). */
   threadId?: string;
-  /** A marketing send's topic (src/topics.ts): who opted out of it is skipped, and its unsubscribe link is about it alone. */
+  /** A marketing send's topic (src/audience/topics.ts): who opted out of it is skipped, and its unsubscribe link is about it alone. */
   topicId?: string;
 };
 export type CampaignDraft = {
@@ -60,14 +60,14 @@ export type CampaignDraft = {
   /** Only stored in the launch review: the workspace's postal address its footer shows. A review from before postal
    *  addresses has none until the campaign starts sending (src/campaigns/run.ts frozenPostalAddress). */
   postalAddress?: string;
-  /** Only stored in the launch review: the origin of the links Nightmail adds to its copies (src/link-domains.ts). A
+  /** Only stored in the launch review: the origin of the links Nightmail adds to its copies (src/domains/link-domains.ts). A
    *  review on the link domain (or from before link hosts) has none: each copy asks when it is made. */
   linkOrigin?: string;
   name: string; from: string; fromName?: string; previewText?: string; replyTo?: string[]; region: string; subject: string; html?: string;
   attachments: string[]; tracking: boolean; unsubscribePageUrl?: string;
   /** A required notice (src/sending/front-door.ts): to everyone in the audience but the suppressed, without an unsubscribe link. */
   requiredNotice?: boolean;
-  /** The topic the campaign is about (src/topics.ts); never on a required notice. */
+  /** The topic the campaign is about (src/audience/topics.ts); never on a required notice. */
   topicId?: string;
   audience: { listId?: string; segmentId?: string; excludeListIds?: string[]; excludeSegmentIds?: string[] };
   defaults: Record<string, string | number | boolean | null>;
@@ -110,7 +110,7 @@ export type CampaignStatsGroup = { status: EmailStatus; simulated: boolean; coun
  * emails: how many it counted; frozen: a later count found fewer, so the 30-day retention has begun and these stay.
  */
 export type StoredCampaignStats = { reviewId: string; computedAt: string; revision: string; emails: number; groups: CampaignStatsGroup[]; frozen?: boolean };
-// One state (src/states.ts) plus the delivery cursors and settings of the current launch; `review_id` is the frozen
+// One state (src/core/states.ts) plus the delivery cursors and settings of the current launch; `review_id` is the frozen
 // snapshot that launch took (sending_campaign_reviews + sending_review_recipients), and NULL for an unlaunched draft.
 export const campaigns = pgTable('sending_campaigns', {
   id: text('id').primaryKey(), ...scope(), revision: integer('revision').notNull().default(1), draft: jsonb('draft').$type<CampaignDraft>().notNull(),
@@ -146,7 +146,7 @@ export const campaigns = pgTable('sending_campaigns', {
   pacePlan: integer('pace_plan').array(), windowIndex: integer('window_index').notNull().default(0), rampRequiredCap: integer('ramp_required_cap'),
   // A plan's first small batch and the wait after it, inside the first day's batch (migration 546).
   paceFirstBatch: integer('pace_first_batch'), paceFirstWaitMinutes: integer('pace_first_wait_minutes'),
-  // A plan held on the same batch after a day that wasn't healthy (migration 566; src/send-guards.ts): null while it grows.
+  // A plan held on the same batch after a day that wasn't healthy (migration 566; src/sending/guards.ts): null while it grows.
   planHeld: jsonb('plan_held').$type<{ since: string; batch: number; why: ('bounces' | 'complaints' | 'blocklist')[] }>(),
   consent: jsonb('consent').$type<{ source: string; confirmedBy: string | null; confirmedAt: string }>(),
 }, t => [index('sending_campaigns_page').on(t.workspaceId, t.id), index('sending_campaigns_created_page').on(t.workspaceId, t.createdAt.desc(), t.id.desc()), index('sending_campaigns_archive_page').on(t.workspaceId, t.archivedAt, t.createdAt.desc(), t.id.desc()),

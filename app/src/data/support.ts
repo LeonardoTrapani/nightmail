@@ -36,7 +36,7 @@ export const supportApi = {
   answerByEmail: (conversationId: string, messageId: string) => request<{ outcome: 'released' | 'already_released' | 'answered' | 'already_answered'; address: string }>(`/v1/support-conversations/${encodeURIComponent(conversationId)}/answer-by-email`, { method: 'POST', body: { messageId } }),
 }
 
-/** A change support proposed to the signed-in person (api/src/support-actions.ts): its sentence is
+/** A change support proposed to the signed-in person (api/src/support/actions.ts): its sentence is
  *  Nightmail's own, from its records, with each name a person typed apart in `parts.labels`. */
 export type SupportActionKind = 'retry_webhook_delivery' | 'test_webhook' | 'retry_inbound_delivery' | 'test_inbound_webhook' | 'redeliver_message' | 'pause_campaign'
 export type SupportAction = {

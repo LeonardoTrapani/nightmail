@@ -3,12 +3,12 @@ import { Link } from 'react-router'
 import { ArrowUpRight } from 'lucide-react'
 import { Alert } from '../../components/ui'
 import type { DnsRecord, Domain, PublicDns } from '../../data/types'
-import { wildcardMessage, type WildcardSeen } from '../../../../api/src/dns-messages'
+import { wildcardMessage, type WildcardSeen } from '../../../../api/src/domains/dns-messages'
 import './domain-setup-alert.css'
 
 // The banner for a domain still pending an hour after it was added whose records public DNS lacks: how many of the records
 // verification waits for (the ownership TXT and the DKIM CNAMEs) are missing, where the domain's DNS is hosted and a link
-// to that provider's DNS page. The API's background check (src/domain-setup.ts) stores what it saw, and domain reads carry
+// to that provider's DNS page. The API's background check (src/domains/setup.ts) stores what it saw, and domain reads carry
 // it (dns[].publicDns, dnsHost), so the banner is there from the first frame; the setup reminder email says the same.
 // Small on purpose, without the records page's styles: Overview shows it too.
 

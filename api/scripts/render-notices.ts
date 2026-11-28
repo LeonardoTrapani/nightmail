@@ -1,4 +1,4 @@
-// Renders every email Nightmail sends a customer about their account (src/notices.ts), for review: each one built as
+// Renders every email Nightmail sends a customer about their account (src/auth/customer-notices.ts), for review: each one built as
 // its job builds it and shown through the product's own mail-client emulation (src/email-preview). Nothing is sent and
 // no database is read.
 //   node --import tsx scripts/render-notices.ts <out-dir>
@@ -11,7 +11,7 @@ import { microCents } from '../src/billing/money.js';
 import type { NoticeKind as BillingKind } from '../src/billing/types.js';
 import { publicOrigin } from '../src/brand.js';
 import { emulate, type Client } from '../src/email-preview/index.js';
-import { customerNotice, type Notice, type NoticeInput } from '../src/notices.js';
+import { customerNotice, type Notice, type NoticeInput } from '../src/auth/customer-notices.js';
 
 const out = process.argv[2];
 if (!out) throw new Error('Usage: node --import tsx scripts/render-notices.ts <out-dir>');

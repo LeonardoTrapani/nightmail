@@ -1,4 +1,4 @@
-import type { WorkspaceFocus } from '../../../../api/src/workspace-focus.ts'
+import type { WorkspaceFocus } from '../../../../api/src/auth/workspace-focus.ts'
 import { nightmail, type PanelId } from './prices.ts'
 
 /** "Also in the box", under a comparison's board: each panel's words, which features.tsx sets under its display and the
@@ -19,7 +19,7 @@ export const PANELS: Record<PanelId, { title: string; line: string }> = {
 export const PANEL_IDS = Object.keys(PANELS) as PanelId[]
 
 /** A comparison's first step for its reader, by its focus (prices.ts, Entry.focus), under its last Get started: only what
- *  a new workspace has or does as shipped (a Hosted workspace's built-in domain and its inbox: api/src/builtin-domain.ts;
+ *  a new workspace has or does as shipped (a Hosted workspace's built-in domain and its inbox: api/src/domains/builtin-domain.ts;
  *  contact import: features/audience/import.tsx). */
 export const FIRST_STEP: Record<WorkspaceFocus, string> = {
   agents: 'Every workspace comes with an inbox at its own nightmail.email address.',

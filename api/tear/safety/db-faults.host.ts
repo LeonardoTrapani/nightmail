@@ -125,7 +125,7 @@ const [{ createApp }, { loadConfig }, { s3Storage }, { runDispatcher }, { initia
     import("../../src/config.ts"),
     import("../../src/adapters/storage.ts"),
     import("../../src/sending/dispatcher.ts"), import("../../src/sending/quota.ts"),
-    import("../../src/ses-region-state.ts"),
+    import("../../src/ses/region-state.ts"),
     import("@aws-sdk/client-sesv2"),
   ]);
 

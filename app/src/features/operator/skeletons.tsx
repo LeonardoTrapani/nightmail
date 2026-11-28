@@ -9,7 +9,7 @@ import { supportAgentPrompt } from '../../data/support-agents'
 import './operator.css'
 
 // Not an operator: no such page. An operator signed in with GitHub: staff tools need this account's Google sign-in
-// (api/src/account-policy.ts), one button away.
+// (api/src/auth/account-policy.ts), one button away.
 export function StaffOnly() {
   const session = useSession()
   return session?.identity?.staffSignIn
@@ -250,7 +250,7 @@ const notesTabs = [...baseTabs, { value: 'notes', label: 'UI notes' }]
 export const useOperatorTabs = () => useSession()?.identity?.uiNotes === true ? notesTabs : baseTabs
 
 // Your agents (/operator/agents, ./agents, reached from the support inbox's menu): your own agents approved for the
-// support inbox (api/src/support-agents.ts). A phone's card shows the agent, then when it was approved, when it expires
+// support inbox (api/src/support/agents.ts). A phone's card shows the agent, then when it was approved, when it expires
 // and its last use, a line each (two on one line cut each other short at 320 px), and its menu at the end.
 export const agentColumnDefs: SkeletonColumn[] = [
   { key: 'agent', label: 'Agent', card: 'title' },
@@ -343,7 +343,7 @@ const STEP_SLOTS = ['OK', 'Notice', 'Warn', 'Restrict', 'Pause']
 const GRADE_SLOTS = ['A+', 'A', 'B', 'C', 'D', 'F', 'Warmup']
 const slots = (prefix: string, n: number, extra: Omit<GlassRowDef, 'key'> = {}) => Array.from({ length: n }, (_, i): GlassRowDef => ({ key: `${prefix}:${i}`, ...extra }))
 export const glassGroups: GlassGroupDef[] = [
-  // What the support AI costs (api/src/support-ai-cost.ts): its own group under the tiles, not inside Support's tile, the
+  // What the support AI costs (api/src/support/ai-cost.ts): its own group under the tiles, not inside Support's tile, the
   // board's full width so every figure reads whole (operator.css .glass-ai).
   { key: 'ai', title: 'Support AI cost', to: ['/support', 'Support'], className: 'glass-ai', rows: [{ key: 'today', label: 'Today (UTC)' }, { key: 'week', label: '7 days' }, { key: 'month', label: '30 days', spark: true },
     { key: 'answered', label: 'Average per conversation' }, { key: 'top', note: 'Most expensive · 30 days' }, ...slots('top', 3)] },
@@ -483,7 +483,7 @@ export const deliverabilityTiles = [['accepted', 'Accepted'], ['delivered', 'Del
 export const providerColumns = [['provider', 'Provider'], ['accepted', 'Accepted'], ['delivered', 'Delivered'], ['change', 'vs before'], ['hard', 'Hard bounce'], ['soft', 'Soft bounce'],
   ['deferred', 'Deferred'], ['complained', 'Complaints'], ['human', 'Human opens'], ['machine', 'Bot opens'], ['clicked', 'Clicked']] as const
 export const vdmColumns = [['isp', 'ISP'], ['send', 'Sent'], ['delivered', 'Delivered'], ['permanent', 'Hard bounce'], ['transient', 'Soft bounce'], ['complaint', 'Complaints'], ['open', 'Opens'], ['click', 'Clicks']] as const
-/** Mailbox providers (api/src/deliverability.ts PROVIDERS) and VDM's rows: every provider has a row, mail or none. */
+/** Mailbox providers (api/src/standing/deliverability.ts PROVIDERS) and VDM's rows: every provider has a row, mail or none. */
 export const PROVIDER_SLOTS = 7, VDM_SLOTS = 6
 export type DeliverabilityRow = { cells: ReactNode[]; tones?: (Tone | undefined)[]; empty?: boolean }
 export type DeliverabilityFill = { domainCount: number; tile: (key: string) => GlassTileFill; providers: DeliverabilityRow[]; vdm: { status: ReactNode; rows: DeliverabilityRow[] }; row: (group: string, row: string) => GlassFill }

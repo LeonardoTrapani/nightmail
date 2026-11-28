@@ -1,7 +1,7 @@
 // (With extensions: the build's config imports this file, site-pages.ts.)
 import { productName } from '../../../../api/src/brand.ts'
-import { agentSetupGuide } from '../../../../api/src/agent-setup-guide.ts'
-import { builtinDomainGuide } from '../../../../api/src/builtin-limits.ts'
+import { agentSetupGuide } from '../../../../api/src/agent/setup-guide.ts'
+import { builtinDomainGuide } from '../../../../api/src/domains/builtin-limits.ts'
 import { webhookSignatureGuide } from '../../../../api/src/webhook-signature-guide.ts'
 
 /** Each guide's address (/docs/<id>), title and summary, in the docs' order: guides.tsx gives each its body, and the

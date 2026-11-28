@@ -2,7 +2,7 @@ import type { InfiniteData, QueryClient } from '@tanstack/react-query'
 import { request } from './live'
 import type { Brief as SupportBrief, HeldReason, InboxCounts, SupportApproval, SupportAuthor, SupportChannel as Channel, SupportConversation, SupportDetail, SupportEmail, SupportEmailFull, SupportEvent, SupportEventKind, SupportInboxPage, SupportMessage, SupportTicket, SupportWorkspace, TriageReason } from '../../../api/src/support-contract.js'
 
-// The support inbox (/v1/operator/support-inbox, api/src/support-inbox.ts, shared contract api/src/support-contract.ts):
+// The support inbox (/v1/operator/support-inbox, api/src/support/inbox.ts, shared contract api/src/support-contract.ts):
 // every support conversation, for Nightmail staff. Like the rest of the operator API it is left out of the public SDK,
 // so the inbox calls it with the dashboard's own request helper. Its views: Needs you (what only a person can move
 // forward, most urgent first) and All.
@@ -63,7 +63,7 @@ export const prefetchConversation = (client: QueryClient, conversationId: string
 
 // ---------- what the inbox shows before the API answers (optimistic updates) ----------
 
-// The API's rule (api/src/support-inbox.ts "Needs you"), for the change a click predicts; the next read replaces it.
+// The API's rule (api/src/support/inbox.ts "Needs you"), for the change a click predicts; the next read replaces it.
 export function triage(c: SupportConversation): SupportConversation['needsYou'] {
   if (c.done) return null
   const ticket = Boolean(c.ticket && !c.ticket.resolvedAt), blocked = c.blockedWork > 0, failed = c.needsYou?.reasons.includes('failed') ?? false

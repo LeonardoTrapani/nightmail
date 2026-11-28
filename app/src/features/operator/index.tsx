@@ -47,7 +47,7 @@ export function OperatorPage() {
   </>
 }
 
-// Sign-ups: how many accounts may sign up on their own (api/src/signups.ts), what fills that, and every workspace with
+// Sign-ups: how many accounts may sign up on their own (api/src/auth/signups.ts), what fills that, and every workspace with
 // what judging it needs: when it joined, its owner, a verified domain, what it sent and its standing.
 const useSignupPlaces = () => useQuery({ queryKey: ['operator', 'signups'], queryFn: ({ signal }) => operatorApi.signups(signal) })
 const standingText: Record<StandingStep, string> = { ok: 'Good', notice: 'Notice', warn: 'Warned', restrict: 'Restricted', pause: 'Paused' }
@@ -98,7 +98,7 @@ function SignupLimitForm({ places, idempotencyKey, onClose }: { places: SignupPl
   const client = useQueryClient(), toast = useToast()
   const [value, setValue] = useState(String(places.limit)), [raise, setRaise] = useState<SignupRaise>('hold'), [tried, setTried] = useState(false)
   const limit = Number(value), error = value.trim() === '' || !(Number.isInteger(limit) && limit >= 0 && limit <= 1_000_000) ? 'A whole number from 0 to 1,000,000.' : ''
-  // As api/src/signups.ts setLimit: a hold raise holds the places it adds, as far as the waitlist goes; an open one holds none.
+  // As api/src/auth/signups.ts setLimit: a hold raise holds the places it adds, as far as the waitlist goes; an open one holds none.
   const raising = !error && limit > places.limit, added = raising ? Math.min(limit - places.limit, Math.max(0, limit - places.signedUp - places.held)) : 0
   // Only a raise has new places; any other save is sent as hold, so it still retries the emails an earlier save missed.
   const sent: SignupRaise = raising ? raise : 'hold'

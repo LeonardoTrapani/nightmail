@@ -1,5 +1,5 @@
 // (With extensions: the build's config imports this file, through comparison.ts and hub.ts.)
-import type { WorkspaceFocus } from '../../../../../api/src/workspace-focus.ts'
+import type { WorkspaceFocus } from '../../../../../api/src/auth/workspace-focus.ts'
 import type { Source } from '../prices.ts'
 
 // A public price page as one piece of data, which page.tsx draws: the shape the other price pages are made in (the

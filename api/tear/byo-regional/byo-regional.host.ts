@@ -105,13 +105,13 @@ const [
   import("../../src/adapters/node.ts"),
   import("../../src/app.ts"),
   import("drizzle-orm"),
-  import("../../src/jobs.ts"),
-  import("../../src/byo-regional.ts"),
+  import("../../src/core/jobs.ts"),
+  import("../../src/ses/byo/regional.ts"),
   import("@aws-sdk/client-sts"),
   import("@aws-sdk/client-sesv2"),
   import("@aws-sdk/client-sns"),
-  import("../../src/ses-region-state.ts"),
-  import("../../src/resource-tags.ts"),
+  import("../../src/ses/region-state.ts"),
+  import("../../src/core/resource-tags.ts"),
 ]);
 
 const { runtime } = nodeRuntime(env);
