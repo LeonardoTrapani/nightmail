@@ -1,20 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Archive, ArrowLeft, ArrowUpRight, BookOpen, Check, ChevronDown, ChevronRight, Copy, Download, FileText, Globe, Inbox, Info, KeyRound, LayoutGrid, LifeBuoy, Lock, MoreHorizontal, Pencil, Plus, RefreshCw, ScrollText, Search, Send, Settings, ShieldCheck, Trash2, Users, X, type LucideIcon } from 'lucide-react'
-import { Button, Checkbox, DataTable, DetailHeader, DropdownMenu, EmptyState, FactsRow, Field, Icon, IconButton, Identifier, Input, ListPage, ListToolbar, PageHeader, Pagination, SearchField, SectionHeader, Select, StatusBadge, StatusDot, Switch, Tabs, Tooltip, ICON_SIZES, ICON_STROKES, type ButtonProps, type Column, type IconSize, type MenuItem } from '../../components/ui'
+import { Button, Checkbox, DataTable, DetailHeader, DropdownMenu, EmptyState, FactsRow, Field, Icon, IconButton, Identifier, Input, ListPage, ListToolbar, PageHeader, Pagination, SearchField, SectionHeader, Select, StatusBadge, StatusDot, Switch, Tabs, Tooltip, ICON_SIZES, ICON_STROKES, type ButtonProps, type Column, type IconSize, type MenuItem, type Tone } from '../../components/ui'
 import { NightmailWordmark } from '../../components/NightmailLogo'
 import { ThemeToggle } from '../../components/ThemeToggle'
 import { useTheme } from '../../lib/theme'
 import './design-sheet.css'
 
 // The design sheet: the foundation's tokens and shared components on one page, rendered by the components themselves
-// (dev and VITE_DESIGN_SHEET=1 builds only, lib/design-sheet.ts). Colours and type metrics are read back from the live
-// styles, so they always match the active theme. The examples are synthetic.
+// (dev and VITE_DESIGN_SHEET=1 builds only, lib/design-sheet.ts). Colours, their contrast and type metrics are read back
+// from the live styles, so they always match the active theme. The examples are synthetic.
 
-const swatchGroups: { title: string; tokens: string[] }[] = [
-  { title: 'Surfaces', tokens: ['--color-deep', '--color-surface', '--color-control', '--color-overlay-surface', '--color-layer-1', '--color-layer-2', '--color-layer-3'] },
-  { title: 'Text and borders', tokens: ['--color-text', '--color-muted', '--color-faint', '--color-border-muted', '--color-border', '--color-border-strong'] },
-  { title: 'Accent and status', tokens: ['--color-accent', '--color-accent-hover', '--color-accent-text', '--color-accent-data', '--color-success-marker', '--color-warning-marker', '--color-danger-marker', '--color-info-marker'] },
-]
+// Colour: every token drawn doing its job on the ground it sits on, its value and its contrast read back from the live
+// styles, so they always match the active theme.
+type Rgb = [number, number, number]
+type Color = { rgb: Rgb; hex: string }
 
 const hex = (value: number) => Math.round(Math.min(255, Math.max(0, value))).toString(16).padStart(2, '0').toUpperCase()
 const fraction = (value: string | undefined) => value === undefined ? 1 : value.endsWith('%') ? parseFloat(value) / 100 : parseFloat(value)
@@ -26,8 +25,9 @@ function channels(css: string): [number, number, number, number] | null {
   if (srgb) return [+srgb[1] * 255, +srgb[2] * 255, +srgb[3] * 255, fraction(srgb[4])]
   return null
 }
-// A token as the active theme resolves it: its opaque colour, and its alpha where it has one. Forms the parser doesn't
-// know (oklch() without relative colour support) are drawn on a 1×1 canvas and read back.
+// A token as it resolves where the probe sits (the active theme, and any scope that sets it again): its opaque colour,
+// and its alpha where it has one. Forms the parser doesn't know (oklch() without relative colour support) are drawn on
+// a 1×1 canvas and read back.
 function readColors(tokens: string[], probe: HTMLElement) {
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = 1
@@ -40,37 +40,154 @@ function readColors(tokens: string[], probe: HTMLElement) {
     const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data
     return [r, g, b, a / 255]
   }
-  const result: Record<string, string> = {}
+  const result: Record<string, Color> = {}
   for (const token of tokens) {
     const raw = resolve(`var(${token})`)
     const alpha = (channels(raw) ?? [0, 0, 0, fraction(raw.match(/\/\s*([\d.]+%?)\s*\)$/)?.[1])])[3]
     const opaque = relative ? resolve(`rgb(from var(${token}) r g b)`) : raw
     const [r, g, b] = channels(opaque) ?? sample(opaque)
-    result[token] = `#${hex(r)}${hex(g)}${hex(b)}${alpha < .995 ? ` · ${Math.round(alpha * 1000) / 10}%` : ''}`
+    const unit = (channel: number) => Math.min(1, Math.max(0, channel / 255))
+    result[token] = { rgb: [unit(r), unit(g), unit(b)], hex: `#${hex(r)}${hex(g)}${hex(b)}${alpha < .995 ? ` · ${Math.round(alpha * 1000) / 10}%` : ''}` }
   }
   probe.style.color = ''
   return result
 }
-
-function Swatches() {
+// The tokens' colours, read through a probe the caller renders inside the scope they are drawn in.
+function useColors(tokens: string[]) {
   const { theme } = useTheme()
   const probe = useRef<HTMLSpanElement>(null)
-  const [colors, setColors] = useState<Record<string, string>>({})
-  // After the theme provider's own layout effect has switched data-theme, and the frame has its new styles.
+  const [colors, setColors] = useState<Record<string, Color>>({})
+  const key = tokens.join(' ')
+  // ThemeProvider sets data-theme in a layout effect before this runs, so reading here avoids a post-paint frame lag.
   useEffect(() => {
-    const frame = requestAnimationFrame(() => { if (probe.current) setColors(readColors(swatchGroups.flatMap(group => group.tokens), probe.current)) })
-    return () => cancelAnimationFrame(frame)
-  }, [theme])
-  return <div className="ds-swatches">
-    <span ref={probe} className="ds-probe" aria-hidden="true" />
-    {swatchGroups.map(group => <div key={group.title} className="ds-swatch-group">
-      <h3 className="ds-subhead">{group.title}</h3>
-      <ul className="ds-swatch-list">{group.tokens.map(token => <li key={token} className="ds-swatch">
-        <span className="ds-swatch__chip" style={{ '--swatch': `var(${token})` } as CSSProperties} />
-        <code className="ds-swatch__token">{token.replace('--color-', '')}</code>
-        <code className="ds-swatch__hex">{colors[token] ?? '\u00a0'}</code>
-      </li>)}</ul>
-    </div>)}
+    if (probe.current) setColors(readColors(key.split(' '), probe.current))
+  }, [theme, key])
+  return { probe: <span ref={probe} className="ds-probe" aria-hidden="true" />, colors }
+}
+
+// WCAG 2.1 contrast, and APCA lightness contrast (Lc, the 0.0.98G-4g constants): negative for pale text on dark.
+const linear = (channel: number) => channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4
+const luminance = ([r, g, b]: Rgb) => .2126 * linear(r) + .7152 * linear(g) + .0722 * linear(b)
+function wcag(ink: Rgb, ground: Rgb) {
+  const a = luminance(ink), b = luminance(ground)
+  return (Math.max(a, b) + .05) / (Math.min(a, b) + .05)
+}
+function apca(ink: Rgb, ground: Rgb) {
+  const screen = ([r, g, b]: Rgb) => { const y = .2126729 * r ** 2.4 + .7151522 * g ** 2.4 + .072175 * b ** 2.4; return y > .022 ? y : y + (.022 - y) ** 1.414 }
+  const text = screen(ink), back = screen(ground)
+  if (Math.abs(back - text) < .0005) return 0
+  if (back > text) { const lc = (back ** .56 - text ** .57) * 1.14; return lc < .1 ? 0 : (lc - .027) * 100 }
+  const lc = (back ** .65 - text ** .62) * 1.14
+  return lc > -.1 ? 0 : (lc + .027) * 100
+}
+// What an ink must keep on every ground it sits on: text 7:1 and Lc 75, faint 4.5:1 and Lc 45, any other 4.5:1 and Lc 55.
+const gates: Record<string, { ratio: number; lc: number }> = {
+  '--color-text': { ratio: 7, lc: 75 }, '--room-ink': { ratio: 7, lc: 75 },
+  '--color-faint': { ratio: 4.5, lc: 45 }, '--room-faint': { ratio: 4.5, lc: 45 },
+}
+const quietGate = { ratio: 4.5, lc: 55 }
+// Rounded down, so a figure never reads better than the pair is.
+function contrast(ink: string, fore: Color, back: Color) {
+  const ratio = wcag(fore.rgb, back.rgb), lc = Math.abs(apca(fore.rgb, back.rgb)), gate = gates[ink] ?? quietGate
+  return `${(Math.floor(ratio * 10) / 10).toFixed(1)}:1 · Lc ${Math.floor(lc)}${ratio < gate.ratio || lc < gate.lc ? ' · under' : ''}`
+}
+
+const tokenName = (token: string) => token.replace(/^--(?:color-)?/, '')
+const blank = '\u00a0'
+
+// The console's surfaces as they nest: each shows its step by sitting on the one under it.
+function Ladder() {
+  const { probe, colors } = useColors(['--color-deep', '--color-surface', '--color-control', '--color-active-bg', '--color-layer-1', '--color-raised-control'])
+  const step = (token: string, role: string) => <p className="ds-step"><span><code>{tokenName(token)}</code>{role}</span><code>{colors[token]?.hex ?? blank}</code></p>
+  return <div className="ds-ladder">
+    {probe}
+    {step('--color-deep', 'The frame: sidebar and command bar')}
+    <div className="ds-ladder__surface">
+      {step('--color-surface', 'The canvas')}
+      <div className="ds-ladder__fills">
+        <div className="ds-ladder__control">{step('--color-control', 'A field, a button')}</div>
+        <div className="ds-ladder__active">{step('--color-active-bg', 'A selected row')}</div>
+      </div>
+      <div className="ds-ladder__layer">
+        {step('--color-layer-1', 'The one step: wells, cards, table heads')}
+        <div className="ds-ladder__raised">{step('--color-raised-control', 'A control on the step')}</div>
+      </div>
+    </div>
+  </div>
+}
+
+// A tile per token, its name and its value.
+function Swatches({ tokens }: { tokens: string[] }) {
+  const { probe, colors } = useColors(tokens)
+  return <>{probe}<ul className="ds-swatch-list">
+    {tokens.map(token => <li key={token} className="ds-swatch">
+      <span className="ds-swatch__chip" style={{ '--swatch': `var(${token})` } as CSSProperties} />
+      <code className="ds-swatch__token">{tokenName(token)}</code>
+      <code className="ds-swatch__hex">{colors[token]?.hex ?? blank}</code>
+    </li>)}
+  </ul></>
+}
+
+// A status as the console draws it: the ink in the word, the marker in the dot.
+const tones: Tone[] = ['success', 'warning', 'danger', 'info']
+function Tones() {
+  const { probe, colors } = useColors(tones.flatMap(tone => [`--color-${tone}`, `--color-${tone}-marker`]))
+  return <>{probe}<ul className="ds-tones">
+    {tones.map(tone => <li key={tone} className="ds-tone">
+      <StatusBadge status={tone} tone={tone} />
+      {[`--color-${tone}`, `--color-${tone}-marker`].map(token => <code key={token} className="ds-tone__token"><span>{tokenName(token)}</span><span>{colors[token]?.hex ?? blank}</span></code>)}
+    </li>)}
+  </ul></>
+}
+
+// A ground and the inks that sit on it, each as text with its contrast. The probe is inside the ground, so a scope
+// that sets a token again (the room, the stamp's paper) is read as it is drawn.
+function Ground({ ground, inks, className, children }: { ground: string; inks: string[]; className?: string; children?: ReactNode }) {
+  const { probe, colors } = useColors([ground, ...inks])
+  const back = colors[ground]
+  return <div className={className ? `ds-ground ${className}` : 'ds-ground'} style={{ '--ground': `var(${ground})` } as CSSProperties}>
+    {probe}
+    <p className="ds-ground__head"><code>{tokenName(ground)}</code><code>{back?.hex ?? blank}</code></p>
+    {children}
+    <ul className="ds-inks">{inks.map(ink => {
+      const fore = colors[ink]
+      return <li key={ink} style={{ color: `var(${ink})` }}><span>{tokenName(ink)}</span><code>{fore && back ? contrast(ink, fore, back) : blank}</code></li>
+    })}</ul>
+  </div>
+}
+
+const consoleInks = ['--color-text', '--color-muted', '--color-faint', '--color-brand-ink', '--color-success', '--color-warning', '--color-danger']
+const consoleGrounds = ['--color-deep', '--color-surface', '--color-layer-1', '--color-control', '--color-active-bg']
+const roomInks = ['--room-ink', '--room-soft', '--room-faint', '--color-brand-ink']
+const roomGrounds = ['--room-deep', '--room-surface', '--room-raised', '--color-brand-bar']
+
+function Block({ title, caption, wide, tall, children }: { title: string; caption?: string; wide?: boolean; tall?: boolean; children: ReactNode }) {
+  return <div className="ds-block" data-wide={wide || undefined} data-tall={tall || undefined}>
+    <div className="ds-block__head"><h3 className="ds-subhead">{title}</h3>{caption && <p className="ds-caption">{caption}</p>}</div>
+    {children}
+  </div>
+}
+
+function Colour() {
+  return <div className="ds-colour">
+    <Block title="Surfaces, as they nest" tall><Ladder /></Block>
+    <Block title="Text"><Swatches tokens={['--color-text', '--color-muted', '--color-faint']} /></Block>
+    <Block title="Periwinkle"><Swatches tokens={['--color-brand', '--color-brand-ink', '--color-brand-solid', '--color-brand-bar']} /></Block>
+    <Block title="Status: ink and marker"><Tones /></Block>
+    <Block title="Chart series"><Swatches tokens={['sent', 'delivered', 'bounced', 'complained', 'received', 'opened', 'clicked'].map(kind => `--color-series-${kind}`)} /></Block>
+    <Block wide title="Ink on its ground" caption="Each ink as text on each ground it sits on: WCAG 2.1 contrast, then APCA Lc, from the theme's own colours. A pair under its gate says so: 7:1 and Lc 75 for text, 4.5:1 and Lc 45 for faint, 4.5:1 and Lc 55 for any other ink.">
+      <div className="ds-matrix">{consoleGrounds.map(ground => <Ground key={ground} ground={ground} inks={consoleInks} />)}</div>
+    </Block>
+    <Block wide title="The room" caption="The ground of a page that is dark in either theme: the wall, a sheet on it, a table's head and the marked row. Brand ink takes its dark value here.">
+      <div className="ds-room"><div className="ds-matrix">{roomGrounds.map(ground => <Ground key={ground} ground={ground} inks={roomInks} />)}</div></div>
+    </Block>
+    <Block wide title="Ink and paper" caption="The marks are ink on a pale ground and paper on a dark one. The stamp's paper is for an object: the airmail label, the cream button.">
+      <div className="ds-matrix">
+        <Ground ground="--color-deep" inks={['--color-logo']}><NightmailWordmark /></Ground>
+        <Ground ground="--room-deep" inks={['--paper']} className="ds-ground--room"><NightmailWordmark /></Ground>
+        <Ground ground="--paper-object" inks={['--color-logo']} className="ds-ground--paper"><NightmailWordmark /></Ground>
+      </div>
+    </Block>
   </div>
 }
 
@@ -177,12 +294,12 @@ export function DesignSheetPage() {
   return <div className="ds-page">
     <main className="ds-sheet">
       <header className="ds-header">
-        <div className="ds-header__brand"><NightmailWordmark title="Nightmail" /><h1>Design system · Phase 1 foundation</h1><p className="ds-caption">Inter (UI) + OpenTUI Mono (data / IDs / code)</p></div>
+        <div className="ds-header__brand"><NightmailWordmark title="Nightmail" /><h1>Design system · Phase 2</h1><p className="ds-caption">Inter (UI) + OpenTUI Mono (data / IDs / code)</p></div>
         <div className="ds-header__theme"><span className="ds-theme-name">{theme === 'dark' ? 'Dark' : 'Light'}</span><ThemeToggle /></div>
       </header>
 
       <Section id="colour" title="Colour">
-        <Swatches />
+        <Colour />
       </Section>
 
       <Section id="type" title="Typography">
