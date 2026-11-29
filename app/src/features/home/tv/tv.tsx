@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link } from 'react-router'
 import { productName, publicOrigin } from '../../../../../api/src/brand'
-import { useCopy } from '../../../components/ui'
+import { CopyButton } from '../../../components/ui'
 import { SignInConsent } from '../../../components/LegalLinks'
 import { NightmailWordmark } from '../../../components/NightmailLogo'
 import { PublicHeader } from '../../../components/PublicHeader'
@@ -614,13 +614,7 @@ const Label = ({ start, under }: { start: HomeStart; under?: boolean }) => <div 
 /** What "Copy for your agent" copies: the homepage's Markdown twin, whose steps an agent follows (pricing/readable.ts). */
 const AGENT_INSTRUCTION = `Set up ${productName} to send email from this project. Read ${publicOrigin}/index.md and follow its steps for agents.`
 // In the terms line, set as its links are. Its two words share one cell, so saying Copied moves nothing.
-function CopyForAgent() {
-  const { copy, copied, failed } = useCopy()
-  return <>
-    <button type="button" className="chy-copy" data-copied={copied || undefined} onClick={() => void copy(AGENT_INSTRUCTION)}><span>Copy for your agent</span><span aria-hidden="true">Copied</span></button>
-    <span className="chy-sr" role="status">{copied ? 'Copied to clipboard' : failed ? 'Couldn’t copy to clipboard' : ''}</span>
-  </>
-}
+const CopyForAgent = () => <CopyButton look="inline" className="chy-copy" value={AGENT_INSTRUCTION} label="Copy for your agent" />
 // After the terms (or alone, for someone signed in): the full price list, the API's docs and the agent's way in.
 const More = ({ lead }: { lead?: boolean }) => <>{lead && <span aria-hidden="true"> · </span>}<a href="/pricing">Pricing</a><span aria-hidden="true"> · </span><a href="/docs">API docs</a><span aria-hidden="true"> · </span><CopyForAgent /></>
 

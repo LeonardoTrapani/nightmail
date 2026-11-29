@@ -2,11 +2,11 @@ import type { CSSProperties, ReactNode } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { DropdownMenu, type MenuItem, type Tone } from './primitives';
 import { Icon } from './icon';
+import { cx } from './cx';
 
 // Data display (Signal Log): flat, hairline-drawn pieces for dense pages. Labels are small and muted, values mono with
 // tabular figures, and colour only says how something went (a tone's dot, ink or bar). Every piece has a fixed height in
 // every state, so a loading page and a loaded one hold the same space.
-const cx = (...values: (string | false | null | undefined)[]) => values.filter(Boolean).join(' ');
 const clamp = (value: number) => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
 
 /** A value against its limit: a 2px track, the share filled in the tone's colour, and a tick where the limit (or a warning line) sits; `title` names the tick on hover. */

@@ -1,11 +1,11 @@
-import { Children, Fragment, cloneElement, createContext, forwardRef, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type HTMLAttributes, type InputHTMLAttributes, type ReactElement, type ReactNode, type RefObject, type TextareaHTMLAttributes } from 'react';
+import { Children, Fragment, cloneElement, createContext, forwardRef, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type AnchorHTMLAttributes, type ButtonHTMLAttributes, type CSSProperties, type HTMLAttributes, type InputHTMLAttributes, type ReactElement, type ReactNode, type RefObject, type TextareaHTMLAttributes } from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import * as SelectPrimitive from '@radix-ui/react-select';
 import * as DropdownPrimitive from '@radix-ui/react-dropdown-menu';
 import * as CheckboxPrimitive from '@radix-ui/react-checkbox';
 import * as SwitchPrimitive from '@radix-ui/react-switch';
 import { ArrowLeft, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, LoaderCircle, MoreHorizontal, Search, X, type LucideIcon } from 'lucide-react';
-import { Link, useLocation, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate, type LinkProps } from 'react-router';
 import { label as formatLabel } from '../../lib/format';
 import { ApiError, errorText, permissionCodes, tooBroadCode, tryAgain } from '../../data/types';
 import { PrivateAddress } from '../PrivateAddress';
@@ -15,13 +15,28 @@ import { Sheet, SheetOpenEffects, useSheetDrag } from './sheet';
 import { isDuplicateSubmission } from '../../lib/single-flight';
 import { useDialogAnalytics, useFieldErrorAnalytics } from '../Analytics';
 import { Icon } from './icon';
+import { cx } from './cx';
 
-const cx = (...values: (string | false | null | undefined)[]) => values.filter(Boolean).join(' ');
 export type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'info';
-export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' | 'md'; loading?: boolean };
-export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button({ variant = 'secondary', size = 'md', loading, disabled, className, children, type = 'button', ...props }, ref) {
-  return <button data-component="Button" {...props} ref={ref} type={type} disabled={disabled || loading} aria-busy={loading || undefined} className={cx('ui-button', `ui-button--${variant}`, `ui-button--${size}`, className)}>{loading && <Icon icon={LoaderCircle} size="sm" className="ui-spinner" />}{children}</button>;
+export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
+export type ButtonSize = 'sm' | 'md';
+/** A button's classes, for a control that must be another element and look like one (Button, ButtonLink, CopyButton). */
+export const buttonClass = (variant: ButtonVariant = 'secondary', size: ButtonSize = 'md', className?: string) => cx('ui-button', `ui-button--${variant}`, `ui-button--${size}`, className);
+export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: ButtonSize; loading?: boolean };
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button({ variant, size, loading, disabled, className, children, type = 'button', ...props }, ref) {
+  return <button data-component="Button" {...props} ref={ref} type={type} disabled={disabled || loading} aria-busy={loading || undefined} className={buttonClass(variant, size, className)}>{loading && <Icon icon={LoaderCircle} size="sm" className="ui-spinner" />}{children}</button>;
 });
+/** A link drawn as a Button: `to` goes somewhere in the dashboard (a router Link), `href` anywhere else (a plain anchor). */
+type ButtonLook = { variant?: ButtonVariant; size?: ButtonSize; className?: string };
+export type ButtonLinkProps = ButtonLook & ((Omit<LinkProps, 'className'> & { href?: never }) | (Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'className'> & { href: string; to?: never }));
+export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(function ButtonLink({ variant, size, className, ...props }, ref) {
+  const classes = buttonClass(variant, size, className);
+  return props.href === undefined ? <Link data-component="ButtonLink" {...props as LinkProps} ref={ref} className={classes} /> : <a data-component="ButtonLink" {...props} ref={ref} className={classes} />;
+});
+/** A key to press (⌘K, Esc, ↵), as a small mono cap; hidden on touch screens, which have no keyboard (ui.css, .ui-kbd). */
+export function Kbd({ children, className }: { children: ReactNode; className?: string }) {
+  return <kbd className={cx('ui-kbd', className)}>{children}</kbd>;
+}
 export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: string }>(function IconButton({ label, className, variant = 'ghost', loading, children, ...props }, ref) {
   // A caller's title (for example why the action is unavailable) wins over the label.
   return <Button data-component="IconButton" {...props} ref={ref} variant={variant} loading={loading} aria-label={label} title={props.title ?? label} className={cx('ui-icon-button', className)}>{loading ? null : children}</Button>;
@@ -85,15 +100,23 @@ export function Select({ value, onValueChange, options, mask = false, menuClassN
   return <SelectPrimitive.Root value={value === '' && hasEmptyOption ? emptyValue : value} onValueChange={next => onValueChange(next === emptyValue ? '' : next)} name={name} disabled={disabled} required={required}><SelectPrimitive.Trigger data-component="Select" {...aria} id={id} className={cx('ui-input', 'ui-select-trigger', className)} onPointerEnter={event => { const label = event.currentTarget.firstElementChild, selected = options.find(option => option.value === value); event.currentTarget.title = !mask && label && selected && label.scrollWidth > label.clientWidth ? optionText(selected) : ''; }}><SelectPrimitive.Value placeholder={placeholder} /><SelectPrimitive.Icon><Icon icon={ChevronDown} size="sm" /></SelectPrimitive.Icon></SelectPrimitive.Trigger><SelectPrimitive.Portal><SelectPrimitive.Content className={cx('ui-popover', 'ui-select-content', menuClassName)} position="popper" sideOffset={4}><SelectPrimitive.ScrollUpButton className="ui-select-scroll"><Icon icon={ChevronDown} size="sm" className="ui-rotate" /></SelectPrimitive.ScrollUpButton><SelectPrimitive.Viewport>{options.map(option => <SelectPrimitive.Item key={option.value} value={option.value === '' ? emptyValue : option.value} disabled={option.disabled} className="ui-select-item"><SelectPrimitive.ItemText>{shown(option)}</SelectPrimitive.ItemText><SelectPrimitive.ItemIndicator><Icon icon={Check} size="sm" /></SelectPrimitive.ItemIndicator></SelectPrimitive.Item>)}</SelectPrimitive.Viewport><SelectPrimitive.ScrollDownButton className="ui-select-scroll"><Icon icon={ChevronDown} size="sm" /></SelectPrimitive.ScrollDownButton></SelectPrimitive.Content></SelectPrimitive.Portal></SelectPrimitive.Root>;
 }
 type CheckProps = { checked: boolean; onCheckedChange: (checked: boolean) => void; label: ReactNode; disabled?: boolean; id?: string; name?: string; 'aria-describedby'?: string; 'aria-invalid'?: boolean };
+type SwitchProps = CheckProps & { row?: boolean; className?: string; title?: string; 'aria-keyshortcuts'?: string };
 export function Checkbox({ checked, onCheckedChange, label, disabled, id: suppliedId, ...props }: CheckProps) {
   const generatedId = useId();
   const id = suppliedId ?? generatedId;
   return <div data-component="Checkbox" className="ui-check-field"><CheckboxPrimitive.Root {...props} id={id} checked={checked} onCheckedChange={value => onCheckedChange(value === true)} disabled={disabled} className="ui-checkbox"><CheckboxPrimitive.Indicator><Icon icon={Check} size="xs" /></CheckboxPrimitive.Indicator></CheckboxPrimitive.Root><label htmlFor={id}>{label}</label></div>;
 }
-export function Switch({ checked, onCheckedChange, label, disabled, id: suppliedId, ...props }: CheckProps) {
+/** `row`: the whole row is the control, its label first and the switch after it only showing the state (privacy mode in
+ *  the sidebar): a toggle button (aria-pressed), styled by `className`. */
+export function Switch({ checked, onCheckedChange, label, disabled, id: suppliedId, row = false, className, ...props }: SwitchProps) {
   const generatedId = useId();
   const id = suppliedId ?? generatedId;
-  return <div data-component="Switch" className="ui-check-field"><SwitchPrimitive.Root {...props} id={id} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} className="ui-switch"><SwitchPrimitive.Thumb className="ui-switch__thumb" /></SwitchPrimitive.Root><label htmlFor={id}>{label}</label></div>;
+  const state = checked ? 'checked' : 'unchecked';
+  if (row) return <button data-component="Switch" type="button" {...props} id={suppliedId} aria-pressed={checked} disabled={disabled} className={className} onClick={() => onCheckedChange(!checked)}>
+    <span>{label}</span>
+    <span className="ui-switch" data-state={state} aria-hidden="true"><span className="ui-switch__thumb" data-state={state} /></span>
+  </button>;
+  return <div data-component="Switch" className={cx('ui-check-field', className)}><SwitchPrimitive.Root {...props} id={id} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} className="ui-switch"><SwitchPrimitive.Thumb className="ui-switch__thumb" /></SwitchPrimitive.Root><label htmlFor={id}>{label}</label></div>;
 }
 // A count of null is one still loading: its slot is drawn empty, so a page can reserve the count's width (min-width on
 // .ui-tab__count) and the tabs after it never move when it arrives.
@@ -494,7 +517,27 @@ export function useCopy() {
   }, [toast]);
   return { copy, copied, failed };
 }
-export function CopyButton({ value, label = 'Copy' }: { value: string; label?: string }) {
+/**
+ * The one copy control. `value`: the text, or a function that makes it when clicked (a prompt with a fresh setup token).
+ * `label` names it. Every look says Copied for 1.8 s in the same place, so nothing moves, and tells a screen reader.
+ * - `icon` (default): a quiet icon button whose glyph turns to a check.
+ * - `button`: a labelled button (`variant`, `size`) whose icon morphs to a check and whose label rolls Copy → Copied, or
+ *   says `text` ("Copy agent prompt") and then Copied in one cell. `compact`: its icon alone. Styles: ui.css, Copy.
+ * - `inline`: a bare word in running text (`className` sets it), saying `text` (or `label`) and then Copied in one cell.
+ */
+export type CopyButtonProps = { value: string | (() => Promise<string>); label?: string; look?: 'icon' | 'button' | 'compact' | 'inline'; text?: string; variant?: Exclude<ButtonVariant, 'danger'>; size?: ButtonSize; className?: string };
+export function CopyButton({ value, label = 'Copy', look = 'icon', text, variant, size, className }: CopyButtonProps) {
   const { copy, copied, failed } = useCopy();
-  return <span className="cluster"><IconButton label={copied ? 'Copied' : label} onClick={() => void copy(value)}>{copied ? <Icon icon={Check} size="sm" /> : <Icon icon={Copy} size="sm" />}</IconButton><span className="sr-only" role="status">{copied ? 'Copied to clipboard' : failed ? 'Couldn’t copy to clipboard' : ''}</span></span>;
+  const onClick = () => void copy(value);
+  const status = <span className="sr-only" role="status">{copied ? 'Copied to clipboard' : failed ? 'Couldn’t copy to clipboard' : ''}</span>;
+  if (look === 'icon') return <span className={cx('cluster', className)}><IconButton label={copied ? 'Copied' : label} onClick={onClick}><Icon icon={copied ? Check : Copy} size="sm" /></IconButton>{status}</span>;
+  if (look === 'inline') return <><button type="button" className={className} data-copied={copied || undefined} onClick={onClick}><span>{text ?? label}</span><span aria-hidden="true">Copied</span></button>{status}</>;
+  return <>
+    <button type="button" className={buttonClass(variant, size, cx('copy-action', look === 'compact' && 'copy-action--compact', className))} data-copied={copied || undefined} aria-label={label} title={label} onClick={onClick}>
+      <span className="copy-action__icon" aria-hidden="true"><Copy size={14} /><Check size={14} strokeWidth={2.5} /></span>
+      {look === 'button' && (text ? <span className="copy-action__text copy-action__swap" aria-hidden="true"><span>{text}</span><span>Copied</span></span>
+        : <span className="copy-action__text" aria-hidden="true">Cop<span className="copy-action__roll"><span>y</span><span>ied</span></span></span>)}
+    </button>
+    {status}
+  </>;
 }

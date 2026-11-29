@@ -9,7 +9,7 @@ import { chunk, ChunkFallback } from '../lib/preloadable'
 import { queries } from '../data/queries'
 import { openScoreAbout, useScoreAbout } from '../lib/score-about'
 import { openConnectAgent, useConnectAgentOpen } from '../lib/connect-agent'
-import { Alert, Button, EmptyState, ErrorState, Icon, Select, Sheet, Skeleton, SkeletonText, useToast, type IconSize } from './ui'
+import { Alert, Button, EmptyState, ErrorState, Icon, Kbd, Meter, Select, Sheet, Skeleton, SkeletonText, useToast, type IconSize } from './ui'
 import { CommandMenu, type Command } from './CommandMenu'
 import { useRowKeys } from '../lib/row-keys'
 import { modKey, useCompactShell } from '../lib/media'
@@ -296,7 +296,7 @@ export function AppShell() {
     {access.canAdminister && !access.multiTenant && needsProvisioning && <Link className="sidebar-setup" to={`/settings?region=${encodeURIComponent(regionId)}`}><span>Region needs provisioning</span><span className="sidebar-setup-action">Set up {regionId} →</span></Link>}
     <div className="sidebar-quota">{!access.canAdminister || access.multiTenant ? null : quota?.sentLast24Hours != null && quota.max24HourSend != null ? <>
       <div className="quota-label"><span>SES · 24h</span><span>{percent(quota.sentLast24Hours / Math.max(1, quota.max24HourSend), 0)}</span></div>
-      {quota.max24HourSend > 0 && <meter className="quota-meter" min={0} max={quota.max24HourSend} value={quota.sentLast24Hours} aria-label="SES daily quota used" />}
+      {quota.max24HourSend > 0 && <Meter className="quota-meter" max={quota.max24HourSend} value={quota.sentLast24Hours} label="SES daily quota used" />}
       <span>{number(quota.sentLast24Hours)} / {number(quota.max24HourSend)} sent</span>
     </> : discovery.isFetching ? <><div className="quota-label"><span>Checking SES…</span><Skeleton width={28} /></div><Skeleton height={3} /><SkeletonText lineHeight={18} /></> : needsProvisioning ? null : <><span>SES · {discovery.isError ? 'Check failed' : label(current?.discoveryStatus ?? 'not_discovered')}</span><Link to="/settings">Set up SES</Link></>}</div>
     {access.multiTenant && <div className="sidebar-score-slot"><SidebarScore /></div>}
@@ -347,9 +347,9 @@ export function AppShell() {
     </aside>
     <header className="topbar">
       <nav className="topbar__crumbs" aria-label="Breadcrumb"><span className="topbar__workspace" data-private title={workspaceName}>{workspaceName}</span><span className="topbar__sep" aria-hidden="true">/</span><span className="topbar__section" aria-current="page">{section}</span></nav>
-      <button type="button" className="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onClick={() => setCommandOpen(true)}><Icon icon={Search} size="sm" /><span>Search or jump…</span><kbd className="ui-kbd">{commandKey}</kbd></button>
+      <button type="button" className="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onClick={() => setCommandOpen(true)}><Icon icon={Search} size="sm" /><span>Search or jump…</span><Kbd>{commandKey}</Kbd></button>
       <div className="topbar__end">
-        <span className="topbar__hint" aria-hidden="true"><kbd className="ui-kbd">/</kbd>Search</span>
+        <span className="topbar__hint" aria-hidden="true"><Kbd>/</Kbd>Search</span>
         <ThemeToggle />
       </div>
     </header>

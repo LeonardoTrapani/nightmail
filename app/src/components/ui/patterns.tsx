@@ -1,11 +1,11 @@
-import type { ReactNode, Ref } from 'react';
-import type { LucideIcon } from 'lucide-react';
+import { cloneElement, isValidElement, type HTMLAttributes, type ReactNode, type Ref } from 'react';
+import { X, type LucideIcon } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
-import { CopyButton, PageHeader, type Tone } from './primitives';
+import { CopyButton, IconButton, PageHeader, type Tone } from './primitives';
 import { Icon } from './icon';
+import { cx } from './cx';
 
-// The dashboard's two page patterns, built from the primitives. Styles: "Page patterns" in styles/ui.css.
-const cx = (...values: (string | false | null | undefined)[]) => values.filter(Boolean).join(' ');
+// The dashboard's page patterns, built from the primitives. Styles: "Page patterns" in styles/ui.css.
 
 /** A list page, top to bottom: its header (PageHeader), optional tabs, one toolbar row (ListToolbar), the table or list
  *  (children) and its pagination. It fills the page's column, so the pagination sits at the bottom. */
@@ -87,4 +87,26 @@ export function SubNav({ title, titleAs = 'h1', label, groups, top, after, picke
     </select>}</div>
     <Main className="ui-subnav-main">{children}</Main>
   </div></div>;
+}
+
+/**
+ * A notice across the top of every dashboard page (the account's standing, an empty balance, sending not set up, a policy
+ * change): its tone's icon, a bold line (`title`) over a muted one (`body`), and one `action` (a small ButtonLink or
+ * Button) or a dismiss button. Each line holds one line's height, so `title` may be a skeleton until it loads and
+ * nothing under the banner moves when it does; `fullTitle` says a title cut by its ellipsis whole, on hover. `role` is
+ * status unless the notice stops something (alert). Styles: .standing-banner in styles/app.css.
+ */
+export type BannerProps = { tone: Tone; icon: LucideIcon; title: ReactNode; fullTitle?: string; body?: ReactNode; action?: ReactNode; onDismiss?: () => void; className?: string } & Omit<HTMLAttributes<HTMLDivElement>, 'title' | 'children' | 'className'>;
+export function Banner({ tone, icon: Glyph, title, fullTitle, body, action, onDismiss, className, role = 'status', ...rest }: BannerProps) {
+  const fix = isValidElement<{ className?: string }>(action) ? cloneElement(action, { className: cx(action.props.className, 'standing-banner__fix') }) : action;
+  return <div data-component="Banner" {...rest} role={role} className={cx('standing-banner', className, `ui-tone--${tone}`)}>
+    {/* The glyph at Lucide's own stroke, as the tone's ink beside a bold line. */}
+    <Glyph className="standing-banner__icon" size={16} aria-hidden="true" />
+    <div className="standing-banner__text">
+      <p className="standing-banner__what" title={fullTitle}>{title}</p>
+      {body != null && <p className="standing-banner__did">{body}</p>}
+    </div>
+    {fix}
+    {onDismiss && <IconButton className="policy-banner__dismiss" size="sm" label="Dismiss" onClick={onDismiss}><Icon icon={X} size="md" /></IconButton>}
+  </div>;
 }

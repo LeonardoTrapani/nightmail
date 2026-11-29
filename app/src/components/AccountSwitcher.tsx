@@ -8,7 +8,7 @@ import { accountApi, accountsKey, initials, useAccounts, withOwnAccount, type Co
 import { useMembershipCache, workspaceApi } from '../data/workspaces'
 import { usePhone } from '../lib/media'
 import { PrivateAddress } from './PrivateAddress'
-import { Button, Dialog, Field, Input, Sheet, useToast, fieldError, MutationError } from './ui'
+import { Button, Dialog, Field, Input, Kbd, Sheet, useToast, fieldError, MutationError } from './ui'
 import { toggleUiNotesMode, useUiNotesMode } from '../lib/ui-notes-mode'
 import { errorText } from '../data/types'
 
@@ -84,7 +84,7 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
   sections.push([
     // Nightmail staff: UI notes mode, for leaving design and bug notes on the dashboard (⇧N anywhere).
     ...identity.uiNotes === true ? [{ key: 'ui-notes', text: `UI notes ${notesOn ? 'on' : 'off'}`, icon: <StickyNote />, onSelect: () => { setOpen(false); toggleUiNotesMode() },
-      label: <span className="account-menu__toggle">UI notes<span className="account-menu__toggle-state">{notesOn ? 'On' : 'Off'}{!phone && <kbd>⇧N</kbd>}</span></span> }] : [],
+      label: <span className="account-menu__toggle">UI notes<span className="account-menu__toggle-state">{notesOn ? 'On' : 'Off'}{!phone && <Kbd>⇧N</Kbd>}</span></span> }] : [],
     ...help ? [{ key: 'help', text: 'Help', label: 'Help', icon: <MessageCircleQuestionMark />, onSelect: () => { helping.current = true; setOpen(false); help() } }] : [],
     // At the limit, Add account says why it can't, only when it is chosen.
     { key: 'add', text: 'Add account', label: 'Add account', icon: <UserPlus />, onSelect: () => { setOpen(false); if (full) toast(`Up to ${limit} accounts. Sign out of one first.`, 'error'); else session!.addAccount() } },

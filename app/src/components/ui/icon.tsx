@@ -1,5 +1,6 @@
 import type { LucideIcon } from 'lucide-react';
 import type { Tone } from './primitives';
+import { cx } from './cx';
 
 // Every glyph in the dashboard is a static Lucide icon on one scale, each size with the stroke that keeps lines equally
 // heavy beside text: xs 12 (checkbox ticks, inline marks), sm 14 (chevrons, copy, small buttons), md 16 (the default:
@@ -10,7 +11,6 @@ export type IconSize = keyof typeof ICON_SIZES;
 /** `inherit`: the surrounding text's colour (a button's label); `muted`/`faint`/`text`: a neutral ink; a Tone: its ink. */
 export type IconTone = 'inherit' | 'muted' | 'faint' | 'text' | Tone;
 
-const cx = (...values: (string | false | null | undefined)[]) => values.filter(Boolean).join(' ');
 const neutral = new Set<IconTone>(['inherit', 'muted', 'faint', 'text']);
 
 /** A Lucide glyph at a standard size and stroke. Decorative (aria-hidden) unless `label` names it. */

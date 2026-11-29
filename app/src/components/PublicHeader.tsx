@@ -9,7 +9,7 @@ import { countdown, useSecondsLeft } from '../lib/countdown'
 import { GitHubMark } from './GitHubMark'
 import { NightmailWordmark } from './NightmailLogo'
 import { ThemeToggle } from './ThemeToggle'
-import { Icon } from './ui'
+import { buttonClass, ButtonLink, Icon, type ButtonVariant } from './ui'
 import './public-header.css'
 
 export type PublicSection = 'pricing' | 'docs' | 'legal'
@@ -34,7 +34,7 @@ export function PublicHeader({ section, tone = 'surface', extra }: { section?: P
   // taken as signed in (data/live.ts, sessionLikely), so the action is drawn once; a page drawn at build time has no
   // session at all, and draws a visitor's.
   const signedIn = session !== null && (session.identity !== null || sessionLikely())
-  const action = `ui-button ui-button--${tone === 'room' ? 'secondary' : 'primary'} ui-button--md public-header__action`
+  const variant: ButtonVariant = tone === 'room' ? 'secondary' : 'primary'
   return <header className="public-header" data-tone={tone}>
     <Link className="wordmark public-header__brand" to="/" aria-label={`${productName.toLowerCase()} home`}><NightmailWordmark /></Link>
     <nav className="public-header__nav" aria-label="Site">
@@ -48,15 +48,15 @@ export function PublicHeader({ section, tone = 'surface', extra }: { section?: P
     {/* Drawn at build time (a painted page: app/painted-page.ts, app/home-tv.ts) there is no session to tell the reader
         by, so both actions are in the page and the one for this reader is shown (public-header.css, by public/theme.js's
         data-member): the bar is laid out once for either, and the app's bar taking its place moves nothing. */}
-    {session === null ? <><GetStarted className={action} reader="visitor" /><a className={action} href="/overview" data-reader="member">Open dashboard</a></>
-      : signedIn ? <DashboardLink className={action} /> : <GetStarted className={action} />}
+    {session === null ? <><GetStarted variant={variant} reader="visitor" /><ButtonLink variant={variant} className="public-header__action" href="/overview" data-reader="member">Open dashboard</ButtonLink></>
+      : signedIn ? <DashboardLink variant={variant} /> : <GetStarted variant={variant} />}
   </header>
 }
 
 // Overview's code and first data start loading when the pointer rests on the link or presses it, as the dashboard's own
 // links do.
-function DashboardLink({ className }: { className: string }) {
-  return <Link className={className} to="/overview" {...useRouteIntent()('/overview')}>Open dashboard</Link>
+function DashboardLink({ variant }: { variant: ButtonVariant }) {
+  return <ButtonLink variant={variant} className="public-header__action" to="/overview" {...useRouteIntent()('/overview')}>Open dashboard</ButtonLink>
 }
 
 // A visitor's way in: it signs in, back to this page. Its label, the spinner while a sign-in starts and the wait after a
@@ -64,11 +64,11 @@ function DashboardLink({ className }: { className: string }) {
 // unavailable but not disabled, so it keeps keyboard focus and its name; a press is ignored. Drawn at build time it has
 // no session: the page's boot script holds a press on it for the app's own button (app/painted-boot.js, and the
 // homepage's features/home/tv/shell/boot.js).
-function GetStarted({ className, reader }: { className: string; reader?: 'visitor' }) {
+function GetStarted({ variant, reader }: { variant: ButtonVariant; reader?: 'visitor' }) {
   const session = useSession()
   const left = useSecondsLeft(session?.signInWaitUntil), busy = session?.signingIn ?? false
   const shown = left ? 'wait' : busy ? 'busy' : 'idle'
-  return <button type="button" className={className} data-reader={reader} data-analytics="sign-in/public-header" aria-disabled={shown !== 'idle' || undefined} aria-busy={busy || undefined} aria-label={shown === 'idle' ? undefined : 'Get started'}
+  return <button type="button" className={buttonClass(variant, 'md', 'public-header__action')} data-reader={reader} data-analytics="sign-in/public-header" aria-disabled={shown !== 'idle' || undefined} aria-busy={busy || undefined} aria-label={shown === 'idle' ? undefined : 'Get started'}
     onClick={shown === 'idle' ? () => session?.signIn() : undefined} onPointerDown={event => session?.signInIntent(event)}>
     <span className="public-header__label">
       <span data-shown={shown === 'idle' || undefined}>Get started</span>

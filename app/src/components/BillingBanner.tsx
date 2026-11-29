@@ -1,6 +1,7 @@
-import { Link, useLocation } from 'react-router'
+import { useLocation } from 'react-router'
 import { CreditCard, OctagonAlert } from 'lucide-react'
 import { useSession, useWorkspaceAccess } from '../data/context'
+import { Banner, ButtonLink } from './ui'
 
 // An empty balance on every dashboard page, once billing is enforced: sending paused, received mail held, or
 // auto-recharge turned off after a failed charge. The state comes with the session (GET /v1/me), so the banner is in
@@ -23,13 +24,7 @@ export function BillingBanner() {
   const here = pathname === '/settings' && hash === '#billing'
   if (!kind || kind === 'recharge' && here) return null
   const copy = COPY[kind]
-  const Icon = kind === 'recharge' ? CreditCard : OctagonAlert
-  return <div className={`standing-banner billing-banner ui-tone--${copy.tone}`} role={kind === 'recharge' ? 'status' : 'alert'} data-billing={kind}>
-    <Icon className="standing-banner__icon" size={16} aria-hidden="true" />
-    <div className="standing-banner__text">
-      <p className="standing-banner__what">{copy.what}</p>
-      <p className="standing-banner__did">{canAdminister ? copy.did : 'Ask a workspace owner or admin to add credit in Settings → Billing.'}</p>
-    </div>
-    {canAdminister && !here && <Link className="ui-button ui-button--secondary ui-button--sm standing-banner__fix" to="/settings#billing">{kind === 'recharge' ? 'Update card' : 'Add credit'}</Link>}
-  </div>
+  return <Banner className="billing-banner" tone={copy.tone} icon={kind === 'recharge' ? CreditCard : OctagonAlert} role={kind === 'recharge' ? 'status' : 'alert'} data-billing={kind}
+    title={copy.what} body={canAdminister ? copy.did : 'Ask a workspace owner or admin to add credit in Settings → Billing.'}
+    action={canAdminister && !here && <ButtonLink size="sm" to="/settings#billing">{kind === 'recharge' ? 'Update card' : 'Add credit'}</ButtonLink>} />
 }

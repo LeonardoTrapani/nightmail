@@ -13,7 +13,7 @@ import { openConnectAgent } from '../lib/connect-agent'
 import { togglePrivacy, usePrivacy } from '../lib/privacy'
 import { useTheme } from '../lib/theme'
 import { useMailServers } from '../features/docs/mail-settings'
-import { Dialog, Icon, useToast } from './ui'
+import { Dialog, Icon, Kbd, useToast } from './ui'
 
 // ⌘K: every page of the shell and the things you'd otherwise hunt for (connect an agent, a new key, SMTP and IMAP
 // settings, a domain, a test email, Help, the theme, another workspace, Sign out), filtered as you type. With nothing
@@ -171,10 +171,10 @@ function Palette({ close, pages, help, signOut }: { close: () => void; pages: re
       {!items.length && <div className="command-menu__empty" role="presentation">{term ? <>{empty} “{term}”</> : 'No workspaces'}</div>}
     </div>
     <div className="command-menu__foot" aria-hidden="true">
-      <span><kbd className="ui-kbd">↑</kbd><kbd className="ui-kbd">↓</kbd>Move</span>
-      <span><kbd className="ui-kbd"><Icon icon={CornerDownLeft} size="xs" /></kbd>Open</span>
-      {view !== 'root' && <span><kbd className="ui-kbd">⌫</kbd>Back</span>}
-      <span><kbd className="ui-kbd">Esc</kbd>Close</span>
+      <span><Kbd>↑</Kbd><Kbd>↓</Kbd>Move</span>
+      <span><Kbd><Icon icon={CornerDownLeft} size="xs" /></Kbd>Open</span>
+      {view !== 'root' && <span><Kbd>⌫</Kbd>Back</span>}
+      <span><Kbd>Esc</Kbd>Close</span>
     </div>
   </>
 }
@@ -183,7 +183,7 @@ function end(command: Command): ReactNode {
   if (command.locked) return <Icon icon={Lock} size="xs" tone="faint" label="Owners and admins only" />
   if (command.current) return <Icon icon={Check} size="sm" label="Current workspace" />
   if (command.opens) return <Icon icon={ChevronRight} size="sm" tone="faint" />
-  if (command.shortcut) return <span className="command-menu__keys" aria-label={`Shortcut ${command.shortcut.label}`}>{command.shortcut.keys.map(key => <kbd key={key} className="ui-kbd">{key}</kbd>)}</span>
+  if (command.shortcut) return <span className="command-menu__keys" aria-label={`Shortcut ${command.shortcut.label}`}>{command.shortcut.keys.map(key => <Kbd key={key}>{key}</Kbd>)}</span>
   return null
 }
 const onPage = (path: string, pathname: string) => pathname === path || pathname.startsWith(`${path}/`)

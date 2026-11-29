@@ -709,3 +709,29 @@ button.ui-facet[aria-pressed='true']:focus-visible { background: var(--color-con
 /* A shortcut hint without a cap (the sidebar's G O): faint mono letters. */
 .ui-shortcut { flex: none; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: 1; letter-spacing: .08em; white-space: nowrap; }
 @media (pointer: coarse), (max-width: 899px) { .ui-kbd, .ui-shortcut { display: none; } }
+/* Copy (CopyButton's button and compact looks): the icon morphs Copy → Check and only the changed letters roll
+   (Cop|y → Cop|ied). */
+.ui-button.copy-action { transition: background var(--motion-duration), color 200ms ease, box-shadow 200ms ease, transform 160ms var(--ease-out-strong); }
+.ui-button.copy-action:active:not(:disabled) { transform: scale(.97); }
+.copy-action[data-copied]:not(.ui-button--primary) { color: var(--color-success); }
+.copy-action__icon, .copy-action__roll, .copy-action__text.copy-action__swap { display: inline-grid; }
+.copy-action__swap > span { grid-area: 1 / 1; transition: opacity 160ms ease-out, filter 220ms var(--ease-out-strong); }
+.copy-action__swap > span:last-child { opacity: 0; filter: blur(2px); justify-self: start; }
+.copy-action[data-copied] .copy-action__swap > span:first-child { opacity: 0; filter: blur(2px); }
+.copy-action[data-copied] .copy-action__swap > span:last-child { opacity: 1; filter: none; }
+.copy-action__icon > svg, .copy-action__roll > span { grid-area: 1 / 1; transition: transform 220ms var(--ease-out-strong), opacity 160ms ease-out, filter 220ms var(--ease-out-strong); }
+.copy-action__icon > svg:last-child, .copy-action__roll > span:last-child { opacity: 0; filter: blur(2px); }
+.copy-action__icon > svg:last-child { transform: scale(.5); }
+.copy-action__roll > span:last-child { transform: translateY(70%); }
+.copy-action[data-copied] .copy-action__icon > svg:first-child { opacity: 0; transform: scale(.5); filter: blur(2px); }
+.copy-action[data-copied] .copy-action__roll > span:first-child { opacity: 0; transform: translateY(-70%); filter: blur(2px); }
+.copy-action[data-copied] .copy-action__icon > svg:last-child,
+.copy-action[data-copied] .copy-action__roll > span:last-child { opacity: 1; transform: none; filter: none; }
+.copy-action__text { display: inline-flex; overflow: hidden; }
+/* The roll reserves room for "ied"; trim the right inset by a step so Copy still looks centred. */
+.copy-action__roll { text-align: left; }
+.ui-button.copy-action:not(.copy-action--compact) { padding-right: calc(var(--button-pad-x) - var(--space-4)); }
+.copy-action--compact { width: var(--control-height); padding: 0; }
+.copy-action--compact.ui-button--sm { width: 28px; height: 28px; }
+/* One line of text cut by an ellipsis, for a value whose whole is a click or a hover away (never a label). */
+.ui-clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

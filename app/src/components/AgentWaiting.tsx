@@ -1,7 +1,8 @@
-import { Link, useLocation } from 'react-router'
+import { useLocation } from 'react-router'
 import { useApiQuery, useSession } from '../data/context'
 import { request } from '../data/live'
 import { relativeTime } from '../lib/format'
+import { ButtonLink } from './ui'
 
 type Waiting = { data: { userCode: string; clientName: string | null; createdAt: string; expiresAt: string; promptCopiedAt: string }[] }
 
@@ -30,6 +31,6 @@ export function AgentWaiting() {
       {/* Its name is its own claim, never checked: said as such, after the code to compare with the agent's. */}
       <p className="agent-waiting__when">Code {agent.userCode} · {minutesLeft(agent.expiresAt)} min left{agent.clientName ? <> · calls itself <bdi>{agent.clientName}</bdi></> : null}</p>
     </div>
-    <Link className="ui-button ui-button--primary ui-button--sm agent-waiting__review" to={`/connect?code=${agent.userCode}`} data-analytics="agent-waiting/review">Review</Link>
+    <ButtonLink variant="primary" size="sm" className="agent-waiting__review" to={`/connect?code=${agent.userCode}`} data-analytics="agent-waiting/review">Review</ButtonLink>
   </aside>
 }
