@@ -27,10 +27,18 @@ webpki-roots = "1"
 tempfile="3"
 tokio-util={version="0.7",features=["io"]}
 futures-util = "0.3"
+# The MX mode's object store. Only what PutObject and the default credential chain need, on the same ring-based rustls
+# the rest of the crate uses (the SDK's own default client brings aws-lc).
+aws-config = { version = "1", default-features = false, features = ["rt-tokio"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "http-1x"] }
+aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 imap = "2.4"
 native-tls = "0.2"
+# A throwaway certificate for the MX mode's STARTTLS tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

@@ -1,5 +1,6 @@
 mod admission;
 mod hints;
+mod mx;
 mod remote;
 mod upload;
 use admission::{Limits, Slot};
@@ -686,6 +687,11 @@ async fn main() -> Result<()> {
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
+    match env::var("MAILGW_MODE").as_deref() {
+        Err(env::VarError::NotPresent) => (),
+        Ok("mx") => return mx::listen::run().await,
+        _ => return Err(anyhow!("Invalid MAILGW_MODE")),
+    }
     fn pem(value: &str, file: &str) -> Result<Box<dyn std::io::Read>> {
         if let Ok(s) = env::var(value) {
             return Ok(Box::new(std::io::Cursor::new(s.into_bytes())));

@@ -109,6 +109,7 @@ impl Reservation {
 
 #[derive(Default)]
 pub struct Limits {
+    caps: Caps,
     ips: HashMap<IpAddr, (u32, Arc<tokio::sync::Semaphore>)>,
     blocks: HashMap<IpAddr, u32>,
     anonymous: u32,
@@ -125,6 +126,12 @@ struct Failures {
 const WINDOW: Duration = Duration::from_secs(600);
 const LOCKOUT: Duration = Duration::from_secs(900);
 impl Limits {
+    pub fn new(caps: Caps) -> Self {
+        Self {
+            caps,
+            ..Self::default()
+        }
+    }
     /// The sign-in RPCs one login name runs at once: two, the rest wait their turn. Only the sign-in RPC holds a
     /// permit. Keep at most one live pool per login name.
     pub fn signin(&mut self, key: u64) -> Arc<Semaphore> {
@@ -233,6 +240,23 @@ const ANONYMOUS: u32 = 128;
 const PER_SUBNET: u32 = 16;
 // A mail app opens several connections at once, and an office or an app's servers share one address.
 const PER_IP: u32 = 8;
+/// How many connections at once, and whether one address's are also paced.
+pub struct Caps {
+    pub total: u32,
+    pub per_subnet: u32,
+    pub per_ip: u32,
+    pub paced: bool,
+}
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            total: ANONYMOUS,
+            per_subnet: PER_SUBNET,
+            per_ip: PER_IP,
+            paced: true,
+        }
+    }
+}
 pub struct Slot {
     pub accepted: Instant,
     pub after: Instant,
@@ -245,32 +269,42 @@ impl Slot {
         let ip = ip.to_canonical();
         let block = network_block(ip);
         let mut l = limits.lock().ok()?;
-        if !l.accepts.contains_key(&ip) && l.accepts.len() >= 8192 {
+        let Caps {
+            total,
+            per_subnet,
+            per_ip,
+            paced,
+        } = l.caps;
+        if paced && !l.accepts.contains_key(&ip) && l.accepts.len() >= 8192 {
             l.accepts
                 .retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(60));
             if l.accepts.len() >= 8192 {
                 return None;
             }
         }
-        if l.anonymous >= ANONYMOUS || l.blocks.get(&block).copied().unwrap_or(0) >= PER_SUBNET {
+        if l.anonymous >= total || l.blocks.get(&block).copied().unwrap_or(0) >= per_subnet {
             return None;
         }
         let (count, tls) = l
             .ips
             .entry(ip)
             .or_insert_with(|| (0, Arc::new(tokio::sync::Semaphore::new(4))));
-        if *count >= PER_IP {
+        if *count >= per_ip {
             return None;
         }
         *count += 1;
         let tls = tls.clone();
         l.anonymous += 1;
         *l.blocks.entry(block).or_default() += 1;
-        let b = l
-            .accepts
-            .entry(ip)
-            .or_insert_with(|| Bucket::new(now, 32, 10));
-        let after = b.reserve(now, 1);
+        let after = if paced {
+            let b = l
+                .accepts
+                .entry(ip)
+                .or_insert_with(|| Bucket::new(now, 32, 10));
+            b.reserve(now, 1)
+        } else {
+            now
+        };
         drop(l);
         Some(Self {
             ip,
@@ -281,7 +315,7 @@ impl Slot {
         })
     }
 }
-fn network_block(ip: IpAddr) -> IpAddr {
+pub fn network_block(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(a) => IpAddr::V4((u32::from(a) & (u32::MAX << 8)).into()),
         IpAddr::V6(a) => IpAddr::V6((u128::from(a) & (u128::MAX << 80)).into()),
