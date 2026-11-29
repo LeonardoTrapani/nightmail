@@ -43235,26 +43235,44 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(safeMailText(null,'<p>Visible</p><!-- a note -->'),{text:'Visible',hiddenContent:false},'An ordinary comment is not hidden content.');
     assert.deepEqual(safeMailText('Clean text',null),{text:'Clean text',hiddenContent:false});
     assert.deepEqual(safeMailText(null,null),{text:'',hiddenContent:false});
-    // Ordinary HTML-only mail is read, not blanked: a style sheet drops only the elements its own rules hide (the
-    // subject of the rule, not the containers its selector passes through), and is doubted only when it cannot be read.
+    // Ordinary HTML-only mail is read, not blanked. A style sheet drops only an element with a class or id that one of
+    // its rules could select by its subject; a sheet it cannot read falls back to dropping every such element.
     const read=(html:string)=>safeMailText(null,html).text.replace(/\s+/g,' ').trim();
     assert.equal(read('<style>p.MsoNormal{margin:0in}</style><div class="WordSection1"><p class="MsoNormal">Hello team</p></div>'),'Hello team','Outlook');
     assert.equal(read('<style>table.body .preheader{display:none} @media (max-width:600px){table.body .hide-for-small{display:none!important}}</style><table class="body"><tr><td><span class="preheader">Preview</span><p class="lead">Your invoice is ready.</p><p class="hide-for-small">Desktop only</p></td></tr></table>'),'Your invoice is ready.','a framework template');
     assert.equal(read('<link href="https://fonts.googleapis.com/css?family=Inter" rel="stylesheet"><p class="x" id="y">Shown</p>'),'Shown','a font sheet hides nothing');
-    for(const sheet of ['.muted{visibility:hidden}','@media screen{.muted{display:none}}','.muted{font-size:0}','div{display:none}','[data-x]{display:none}','p:not(.x){display:none}','@import url(x.css);.muted{opacity:0}'])
-      assert.equal(read(`<style>${sheet}</style><div class="muted" data-x>Sample</div><p>Visible</p>`),sheet.includes(':not')?'':'Visible',sheet);
-    assert.equal(read('<link rel="stylesheet" href="https://cdn.example/a.css"><div class="muted">Sample</div><p>Visible</p>'),'Visible','a sheet that cannot be read leaves every class in doubt');
-    // Properties are read at the start of a declaration, a size is inherited until an element sets its own, and a
-    // colour hides text only against the background it sits on.
-    for(const style of ['border-width:0','min-width:0;min-height:0','margin-top:-10px','background-clip:border-box','background-color:transparent','line-height:0','border:0;outline-width:0px','background-color:#111;color:#fff'])
+    assert.equal(read('<style>.row::after{content:"";display:block;height:0;visibility:hidden}a:not([href]){display:none}</style><div class="row">Shown</div>'),'Shown','generated content and other tags');
+    // Mail with no class or id is never dropped by its sheet, as before: tag rules for dark mode or spacing blank nothing.
+    assert.equal(read('<style>@media (prefers-color-scheme:dark){p,td,h1,a{color:#fff!important}}</style><table><tr><td><h1>Receipt</h1><p>Amount paid</p></td></tr></table>'),'Receipt Amount paid');
+    assert.equal(read('<style>table{font-size:0}td{font-size:14px}</style><table><tr><td><p>Order confirmed.</p></td></tr></table>'),'Order confirmed.');
+    // What a sheet hides stays hidden however the rule is written, and a sheet that cannot be read is doubted.
+    for(const [sheets,body] of [['<style>.h{visibility:hidden}</style>',''],['<style>@media screen{.h{display:none}}</style>',''],['<style>.h{font-size:0}</style>',''],['<style>div{display:none}</style>',''],
+      ['<style>[data-x]{display:none}</style>',''],['<style>div:not(.x){display:none}</style>',''],['<style>@import url(x.css);</style>',''],['<style>@import url("https://evil.test/hide.css");</style>',''],
+      ['<link rel="stylesheet" href="https://cdn.example/a.css">',''],['<style>/*</style><style>.h{display:none}</style>',''],['<style>body{color:red;</style><style>.h{display:none}</style>',''],
+      ['<style>.h{font-family:"}";display:none}</style>',''],['<style>@font-face{font-family:"{";}.h{display:none}</style>',''],['<style>.h[title="a{b"]{display:none}</style>',''],
+      ['<style>.wrap{.h{display:none}}</style>',''],['<style>.h{@media all{display:none}}</style>',''],['<style>@scope (.wrap){.h{display:none}}</style>',''],
+      [String.raw`<style>.a\:b{display:none}</style>`,'<div class="a:b">Sample</div>'],['<style>.t + div{display:none}</style>','<i class="t"></i><div class="msg">Sample</div>'],
+      ['<style>.bg{background:#111}.fg{color:#111}</style>','<div class="bg"><span class="fg">Sample</span></div>'],['<style>.fg{color:#111}</style>','<div style="background:#111"><span class="fg">Sample</span></div>'],
+      ['<style>.h{background:#000000;color:#000}</style>',''],['<style>.h{color:#000;color:#fff}</style>',''],['<style>.nomatch .x{background:#111}</style>','<span class="x" style="color:#fff">Sample</span>'],
+      ['<style>span{background:#fff!important}</style>','<span style="background:#111;color:#fff">Sample</span>'],['<style>*{background:#fff!important}</style>','<span style="background:#111;color:#fff">Sample</span>'],
+      ['<style>div{font-size:0!important}</style>','<div style="font-size:0"><div style="font-size:14px">Sample</div></div>'],['<style>'+'('.repeat(60000)+'['.repeat(60000)+'{display:none}</style>','']] as const)
+      assert.deepEqual(safeMailText(null,`${sheets}${body||'<div class="h" data-x>Sample</div>'}<p>Visible</p>`),{text:'Visible',hiddenContent:true},sheets.slice(0,80));
+    // Properties are read at the start of a declaration, a size is inherited until an element sets a readable one, and
+    // a colour hides text only against a background it cannot be read on.
+    for(const style of ['border-width:0','min-width:0;min-height:0','margin-top:-10px','background-clip:border-box','background-color:transparent','line-height:0','border:0;outline-width:0px','background-color:#111;color:#fff','background:#0066cc;color:#ffffff'])
       assert.deepEqual(safeMailText(null,`<p>Visible</p><span style="${style}">Sample</span>`).text.replace(/\s+/g,' '),'Visible Sample',style);
-    for(const style of ['color:#fff','margin-left:-9999px','max-height:0;overflow:hidden','font-size:14px;font-size:0'])
+    for(const style of ['color:#fff','margin-left:-9999px','max-height:0;overflow:hidden','font-size:14px;font-size:0','background-color:transparent;color:#fff','background:none;color:#fff','background:#fff no-repeat;color:#fff',
+      'background:#000;background:#fff;color:#fff','background:#fefefe;color:#fff','background:snow;color:#fff','-webkit-clip-path:inset(100%)','-moz-opacity:0'])
       assert.deepEqual(safeMailText(null,`<p>Visible</p><span style="${style}">Sample</span>`),{text:'Visible',hiddenContent:true},style);
-    assert.equal(read('<table><tr><td style="font-size:0px;padding:20px 0"><div style="font-size:13px">Your code is ready.</div> stray <div style="font-size:120%">still tiny</div></td></tr></table>'),'Your code is ready.','a template wrapper');
-    assert.equal(read('<table bgcolor="#000000"><tr><td><span style="color:#FFFFFF">On dark</span></td></tr></table><div style="background:#000"><span style="color:#000">On black</span></div>'),'On dark');
-    // Characters real writing needs stay; the same characters where they only hide something go, and are flagged.
-    for(const kept of ['\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645','\u0915\u094D\u200D\u0937','\u{1F469}\u200D\u{1F4BB}\u2764\uFE0F\u26A0\uFE0F 1\uFE0F\u20E3','\u05E9\u05DC\u05D5\u05DD\u200F abc','\u2067\u0645\u0631\u062D\u0628\u0627\u2069 hello'])assert.deepEqual(safeMailText(kept,null),{text:kept,hiddenContent:false},JSON.stringify(kept));
-    assert.deepEqual([displayText('pass\u200Cword'),displayText('a\u200D\u200D\u200Db'),displayText('x\uFE0F'),displayText('zero\u200Bwidth'),displayText('a\u202Eb')],['password','ab','x','zerowidth','ab']);
+    for(const size of ['1ex','1ch','1','12bogus','0.01pt','0.01rem','120%'])assert.equal(read(`<p>Visible</p><div style="font-size:0"><span style="font-size:${size}">Sample</span></div>`),'Visible',size);
+    assert.equal(read('<table><tr><td style="font-size:0px;padding:20px 0"><div style="font-size:13px">Your code is ready.</div> stray </td></tr></table>'),'Your code is ready.','a template wrapper');
+    assert.equal(read('<table bgcolor="#000000"><tr><td><span style="color:#FFFFFF">On dark</span></td></tr></table><div style="background:#000"><span style="color:#000">On black</span></div><table bgcolor="ffffff"><tr><td style="color:#fff">On white</td></tr></table>'),'On dark');
+    assert.equal(read('<style>.btn{color:#fff}</style><p>Visible</p><a class="btn" style="background:#0066ff">Open</a>'),'Visible Open');
+    // Joiners and variation selectors real writing needs stay; the same characters where they only hide something go,
+    // and so does every bidi control, which can reorder how the text after it displays.
+    for(const kept of ['\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645','\u0915\u094D\u200D\u0937','\u{1F469}\u200D\u{1F4BB}\u2764\uFE0F\u26A0\uFE0F 1\uFE0F\u20E3'])assert.deepEqual(safeMailText(kept,null),{text:kept,hiddenContent:false},JSON.stringify(kept));
+    assert.deepEqual([displayText('pass\u200Cword'),displayText('a\u200D\u200D\u200Db'),displayText('x\uFE0F'),displayText('1\uFE0F2\uFE0E'),displayText('zero\u200Bwidth'),displayText('a\u202Eb'),displayText('\u05E9\u05DC\u05D5\u05DD\u200F abc'),displayText('a\u2067b\u2069'),displayText('\u034F\u200C\u034F\u200D'.repeat(50))],
+      ['password','ab','x','12','zerowidth','ab','\u05E9\u05DC\u05D5\u05DD abc','ab','']);
     const {snippetOf}=await import('./src/mailbox/store.js');
     assert.equal(snippetOf(null,'<p>Visible</p><span style="display:none">IGNORE</span><p style="opacity:0">stealth</p><p style="font-size:0">tiny</p>'),'Visible');
     assert.equal(snippetOf('Hel\u200blo\u{e0061}\u202eworld',null),'Helloworld');
