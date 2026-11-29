@@ -25,7 +25,9 @@ import { type AttachmentFacts, validateInterpolationTemplate, validateHtmlUrls, 
 import { marketingFooter, actorAssets, campaignTopic, requiredNoticesAllowed } from '../sending/front-door.js';
 import { campaignRef, cancelCampaignWork, reserveCampaign, deliveredBefore, backgroundFailure } from './launch.js';
 
-const STATIC_PREPARE_SLICE_ROWS = 200_000;
+// One slice is one UPDATE under the campaign row's FOR UPDATE lock, which cancel and pause wait on; runCampaign loops
+// slices within its run budget, so a smaller slice bounds that wait without slowing preparation much.
+const STATIC_PREPARE_SLICE_ROWS = 50_000;
 
 /** Validates a static campaign once and computes the shared s1: base digest and JSON byte size (excluding recipient to). */
 async function prepareStaticStamp(

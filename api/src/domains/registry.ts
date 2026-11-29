@@ -1,14 +1,15 @@
 import { lazyModule } from '../core/errors.js';
 
 // Request modules can import the lookup functions without loading the registry
-// snapshot. Claim validation needs the PSL, but never needs to build the RDAP map.
+// snapshots. Claim validation needs the PSL, but never the RDAP map, which is its own module.
 export const loadRegistries = lazyModule(() => import('../standing/placement/registries.js'));
+const loadRdap = lazyModule(() => import('../standing/placement/rdap-registry.js'));
 let suffixes:{icann:Set<string>;private:Set<string>}|undefined;
 let registries:Map<string,string>|undefined;
 
 export async function rdapBase(tld:string) {
   if(!registries) {
-    const {rdapServices}=await loadRegistries();
+    const {rdapServices}=await loadRdap();
     registries??=new Map(rdapServices.flatMap(([tlds,base])=>tlds.split(' ').map(t=>[t,base] as const)));
   }
   return registries.get(tld);
@@ -34,12 +35,12 @@ export async function placementRoot(host:string) {
   return {root:labels.length>suffix ? labels.slice(-suffix-1).join('.') : null,shared,known:known || await topLevel(labels.at(-1)!)};
 }
 let topLevels:Set<string>|undefined;
-// The snapshot leaves one-label suffixes implicit, so a top-level domain is one it names (an RDAP service, or the
-// last label of a suffix rule) or a two-letter country code.
+// The snapshot leaves one-label suffixes implicit, so a top-level domain is one it names (an RDAP service, listed in
+// rdapTopLevels, or the last label of a suffix rule) or a two-letter country code.
 async function topLevel(label:string) {
   if(!topLevels) {
-    const {icannRules,rdapServices}=await loadRegistries();
-    topLevels??=new Set([...icannRules.trim().split(/\s+/).map(rule=>rule.slice(rule.lastIndexOf('.')+1)),...rdapServices.flatMap(([names])=>names.split(' '))]);
+    const {icannRules,rdapTopLevels}=await loadRegistries();
+    topLevels??=new Set([...icannRules.trim().split(/\s+/).map(rule=>rule.slice(rule.lastIndexOf('.')+1)),...rdapTopLevels.trim().split(/\s+/)]);
   }
   return /^[a-z]{2}$/.test(label) || topLevels.has(label);
 }

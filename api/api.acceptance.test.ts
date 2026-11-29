@@ -121,6 +121,16 @@ async function hostedAttachmentAccess(key:string,account='905840579680') {
 // setup integrations use the normal app with mocked providers; no auth bypasses.
 const BASE = (process.env.API_BASE_URL ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
 const BENCH = (process.env.NIGHTMAIL_BENCH ?? process.env.BANE_BENCH) === '1';
+test('PSL lookups know every RDAP top-level domain without loading the RDAP snapshot', async () => {
+  const { icannRules, rdapTopLevels } = await import('./src/standing/placement/registries.js'), { rdapServices } = await import('./src/standing/placement/rdap-registry.js');
+  const implied = new Set([...icannRules.trim().split(/\s+/).map(rule => rule.slice(rule.lastIndexOf('.') + 1)), ...rdapTopLevels.trim().split(/\s+/)]);
+  const missing = rdapServices.flatMap(([names]) => names.split(' ')).filter(name => !/^[a-z]{2}$/.test(name) && !implied.has(name));
+  assert.deepEqual(missing, [], 'Add these to rdapTopLevels in registries.ts.');
+  const { placementRoot } = await import('./src/domains/registry.js');
+  assert.deepEqual(await placementRoot('mail.example.com'), { root: 'example.com', shared: false, known: true });
+  assert.equal((await placementRoot('a.b.invalid-tld-fixture')).known, false);
+});
+
 test('self-hosted DMARC: a failed lookup is never cached and keeps the last answer', async t => {
   const { localDmarc } = await import('./src/domains/dmarc.js'), name = `${randomUUID()}.example.com`;
   let fail = true;
