@@ -52249,12 +52249,56 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const accepted = ok(await local('GET', `/v1/emails/${email.id}`));
       // Accepted mail keeps no error from the throttles before it.
       assert.deepEqual([accepted.status, accepted.providerId, accepted.errorCode, sends], ['accepted', 'accepted-after-throttling', null, throttles.length + 1]);
-      // A 400 refusal whose text names an address like throttle@example.com is a refusal, not throttling.
-      t.mock.method(SESv2Client.prototype, 'send', async () => { throw Object.assign(new Error('Email address is not verified. The following identities failed the check: throttle@example.com'), { name: 'MessageRejected', $metadata: { httpStatusCode: 400 } }); });
-      const refused = ok(await local('POST', '/v1/emails/send', mail()), 202);
+      // A 400 refusal whose text names an address like throttled@example.com is a refusal, not throttling: it is rejected
+      // on its one provider call, wherever the address stands in the message, and never requeued.
+      for (const message of ['Email address is not verified. The following identities failed the check: throttle@example.com',
+        'Email address is not verified. The following identities failed the check in region US-EAST-2: throttled@example.com',
+        'Email address is not verified. The following identities failed the check in region US-EAST-2: throttling@example.com, Throttling Team <rate-exceeded@example.com>',
+        'throttled@example.com is not verified.']) {
+        let calls = 0;
+        t.mock.method(SESv2Client.prototype, 'send', async (command: any) => {
+          if (command instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 1000, Max24HourSend: 100000, SentLast24Hours: 0 } };
+          calls++; throw Object.assign(new Error(message), { name: 'MessageRejected', $metadata: { httpStatusCode: 400 } });
+        });
+        const refused = ok(await local('POST', '/v1/emails/send', mail()), 202);
+        await run('email.dispatch');
+        const row = ok(await local('GET', `/v1/emails/${refused.id}`));
+        assert.deepEqual([row.status, row.errorCode, calls], ['rejected', 'MessageRejected', 1], message);
+      }
+    });
+  });
+
+  test('dispatch preflight: the database briefly failing a read never rejects queued mail, and an unexpected exception still stops after eight tries', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
+      const [{ SESv2Client, GetAccountCommand }, { rejectPreflight }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/sending/claim.js')]);
+      let sends = 0;
+      t.mock.method(SESv2Client.prototype, 'send', async (command: any) => {
+        if (command instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 1000, Max24HourSend: 100000, SentLast24Hours: 0 } };
+        sends++; return { MessageId: unique('accepted') };
+      });
+      const stored = async (id: string) => (await db.query('SELECT status,error_code,attachment_failures::int AS failures,scheduled_at>clock_timestamp() AS waits FROM sending_emails WHERE id=$1', [id])).rows[0];
+      const queued = async () => { const id = ok(await local('POST', '/v1/emails/send', mail()), 202).id as string; return (await db.query('SELECT * FROM sending_emails WHERE id=$1', [id])).rows[0]; };
+      const mailOf = (row: Json) => ({ id: row.id, workspaceId: row.workspace_id, dispatchVersion: row.dispatch_version, campaignId: row.campaign_id }) as import('./src/sending/quota.js').Mail;
+      // As Drizzle wraps what the driver throws: a statement timeout, a lock timeout, a dropped connection, a deadlock.
+      const wrapped = (code: string, message: string) => new Error('Failed query: select', { cause: Object.assign(new Error(message), { code }) });
+      const transient = [wrapped('57014', 'canceling statement due to statement timeout'), wrapped('55P03', 'canceling statement due to lock timeout'),
+        wrapped('08006', 'connection failure'), wrapped('40P01', 'deadlock detected'), new Error('Connection terminated unexpectedly')];
+      const waiting = await queued();
+      // Far more failed reads than the eight an unexpected exception gets: the email stays queued and none is counted.
+      for (let i = 0; i < 12; i++) {
+        assert.equal(await rejectPreflight(runtime, mailOf(waiting), transient[i % transient.length]), 'deferred', `read ${i + 1}`);
+        assert.deepEqual(await stored(waiting.id), { status: 'queued', error_code: 'DISPATCH_PREFLIGHT_FAILED', failures: 0, waits: true }, `read ${i + 1}`);
+      }
+      assert.equal(sends, 0);
+      // The database answers again: the same email is sent, once.
+      await db.query('UPDATE sending_emails SET scheduled_at=clock_timestamp() WHERE id=$1', [waiting.id]);
       await run('email.dispatch');
-      const row = ok(await local('GET', `/v1/emails/${refused.id}`));
-      assert.deepEqual([row.status, row.errorCode], ['rejected', 'MessageRejected']);
+      const sent = ok(await local('GET', `/v1/emails/${waiting.id}`));
+      assert.deepEqual([sent.status, sent.errorCode, sends], ['accepted', null, 1]);
+      // An exception that is not the database's keeps its budget: eight tries, then the email is rejected unsent.
+      const broken = await queued();
+      for (let i = 1; i <= 9; i++) assert.equal(await rejectPreflight(runtime, mailOf(broken), new TypeError('Cannot read properties of undefined')), i <= 8 ? 'deferred' : 'rejected', `exception ${i}`);
+      assert.deepEqual([(await stored(broken.id)).status, (await stored(broken.id)).failures, sends], ['rejected', 8, 1]);
     });
   });
 

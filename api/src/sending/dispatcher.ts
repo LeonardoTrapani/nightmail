@@ -100,10 +100,11 @@ function providerFailure(runtime: Runtime, item: Prepared, error: unknown, bulk 
   // SES distinguishes its rolling daily ceiling from ordinary per-second throttling by message.
   // Daily exhaustion is not a failed delivery and must never burn the five rate-retry attempts.
   if ((status === 429 || status === 400) && /daily (?:message |sending )?quota exceeded/i.test(failure.message ?? '')) return dailyExhausted(mail);
-  // Per-second throttling: every 429, and a 400 SES names as throttling ("Maximum sending rate exceeded"). The account
-  // is busy, not refusing this message, so it waits longer each time and is never rejected for it.
-  // Whole words only: a refusal that names an address like throttle@example.com is a refusal.
-  if (status === 429 || (status === 400 && (/^(?:Throttl|TooManyRequests|RequestThrottled)/i.test(failure.name ?? '') || /maximum sending rate exceeded|\brate exceeded\b|\bthrottl(?:ed|ing)\b/i.test(failure.message ?? '')))) return throttled(item);
+  // Per-second throttling: every 429, and a 400 SES names as throttling, by its error name or by a message that opens
+  // with its rate diagnostic ("Maximum sending rate exceeded"). The account is busy, not refusing this message, so it
+  // waits longer each time and is never rejected for it. Never a word found later in the message: a refusal repeats
+  // the addresses it refuses, and one that names throttled@example.com is a refusal, which would retry for ever.
+  if (status === 429 || (status === 400 && (/^(?:Throttl|TooManyRequests|RequestThrottled)/i.test(failure.name ?? '') || /^\s*(?:maximum sending rate exceeded|rate exceeded|throttl(?:ed|ing)\b(?![\w.+-]*@))/i.test(failure.message ?? '')))) return throttled(item);
   if (definitive && bulk) return bulkRefused(mail, failure.name ?? 'SES_REJECTED', diagnostics);
   return definitive
     ? { mail, type: 'reject', errorCode: failure.name ?? 'SES_REJECTED', data: { code: failure.name ?? 'SES_REJECTED', retryable: false, ...diagnostics } }

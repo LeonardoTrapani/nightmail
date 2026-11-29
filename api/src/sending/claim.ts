@@ -306,10 +306,13 @@ export async function rejectPreflight(runtime: Runtime, mail: Mail, error: unkno
     // instead of rejecting/burning it. On CAMPAIGN_HASH_FORMAT_UNSUPPORTED, pause the parent campaign loudly too.
     // A missing or changed attachment gets 4 tries 15 s apart; an unexpected exception (a bug, most likely) 8 tries
     // from 15 s doubling, jittered, about an hour, each logged with its stack. Both count in attachment_failures.
+    // The database briefly failing a read here (a statement or lock timeout, a dropped connection, a deadlock) says
+    // nothing about the email: it waits 15 s, jittered, as often as it takes, and is never rejected for it.
     const missing = code === 'ATTACHMENT_STORAGE_UNAVAILABLE';
     const unsupportedHash = code === 'CAMPAIGN_HASH_FORMAT_UNSUPPORTED';
-    const counted = missing || !known, tries = missing ? 4 : 8;
-    const backoff = unsupportedHash ? sql`60` : known ? sql`15` : sql`15 * 2 ^ least(attachment_failures, 7) * (0.75 + random() / 2)`;
+    const database = !known && (transientDatabaseError(error) || databaseConflict(error));
+    const counted = missing || !known && !database, tries = missing ? 4 : 8;
+    const backoff = unsupportedHash ? sql`60` : known ? sql`15` : database ? sql`15 * (0.75 + random() / 2)` : sql`15 * 2 ^ least(attachment_failures, 7) * (0.75 + random() / 2)`;
     if (!known) logError(error, { code, emailId: mail.id }, 'warn');
     const retry = await runtime.db.execute(sql`UPDATE sending_emails SET lease_until = NULL, attachment_failures=attachment_failures+${counted?1:0}::smallint, scheduled_at = greatest(coalesce(scheduled_at, clock_timestamp()), clock_timestamp() + make_interval(secs => ${backoff})), error_code = ${code}, updated_at = clock_timestamp()
       WHERE workspace_id = ${mail.workspaceId} AND id = ${mail.id} AND status = 'queued' AND dispatch_version = ${mail.dispatchVersion} ${counted?sql`AND attachment_failures<${tries}`:sql``}`);
