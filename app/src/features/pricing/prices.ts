@@ -347,14 +347,6 @@ export const UNITS = {
   emails: { label: 'Emails', head: 'emails', size: 'emails a month' },
   inboxes: { label: 'Inboxes', head: 'inboxes', size: 'inboxes' },
 } as const
-/** The usage both prices are for at a size, as the board's foot says it: the emails a month and how they're made up. */
-export function usageLines(c: Pick<Comparison, 'model'>, u: Usage): string[] {
-  const m = c.model
-  if (m.per === 'contact') return [`${formatCount(u.sent)} emails a month`, `${m.sendsPerContact} to each contact`]
-  if (m.per === 'received') return [`${formatCount(u.received)} received and 0 sent a month`, 'Delivered to your app']
-  if (m.per === 'inbox') return [`${formatCount(u.received)} received and ${formatCount(u.sent)} sent a month`, `${m.receivedPerInbox} in and ${m.sentPerInbox} out per inbox`]
-  return ['One recipient each', 'Nothing received']
-}
 /** Every source an entry cites: its price points, its plans' limits and its rows. */
 export const sourcesOf = (entry: Pick<Entry, 'offer' | 'rows'>): Source[] => [
   ...entry.offer.plans.flatMap(plan => [...plan.tiers.flatMap(tier => [tier.source, ...tier.overageSource ? [tier.overageSource] : [], ...tier.extra ? [tier.extra.source] : []]), ...plan.seats ? [plan.seats.source] : [], ...plan.max ? [plan.max.source] : []]),

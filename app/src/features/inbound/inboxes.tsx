@@ -112,7 +112,7 @@ export function AgentInboxesPage() {
       {canAdminister && <ConnectAgentButton />}
       {canAdminister && <Button variant="primary" onClick={() => setCreating(true)} data-analytics="inboxes/create">New agent inbox</Button>}
     </>} />
-    {inboxes.error ? <ErrorState error={inboxes.error} onRetry={() => void inboxes.refetch()} /> : <>
+    {inboxes.error ? <><ErrorState error={inboxes.error} onRetry={() => void inboxes.refetch()} /><Pagination page={pagination.page} pageSize={50} onPageChange={next => pagination.onPageChange(next)} /></> : <>
       <DataTable className="inbox-table" loading={inboxes.isPending} skeletonRows={4} rows={inboxes.data ?? []} rowKey={row => row.id} rowHref={row => `${route}/${row.id}`}
         empty={<EmptyState title={q ? 'No matching inboxes' : 'No agent inboxes yet'} action={!q && canAdminister ? <Button onClick={() => setCreating(true)}>New agent inbox</Button> : undefined} />}
         columns={[
@@ -263,7 +263,7 @@ function InboxDetail({ id }: { id: string }) {
     <section className="section stack" aria-labelledby="agent-inbox-messages">
       <SectionHeader title={<span id="agent-inbox-messages">Messages</span>} actions={!folders.error && <Select className="inbox-folder" aria-label="Folder" value={folder||'deliveries'} onValueChange={value=>{setFolder(value==='deliveries'?'':value);pagination.reset()}} options={[{value:'deliveries',label:'All deliveries'},...(folders.data?.data??[]).map(f=>({value:f.id,label:`${f.path} · ${number(f.total)}${f.subscribed?' · subscribed':''}`}))]}/>} />
       {folders.error && <ErrorState error={folders.error} onRetry={()=>void folders.refetch()}/>}
-      {messages.error ? <ErrorState error={messages.error} onRetry={() => void messages.refetch()} /> : <>
+      {messages.error ? <><ErrorState error={messages.error} onRetry={() => void messages.refetch()} /><Pagination page={pagination.page} pageSize={50} onPageChange={page => pagination.onPageChange(page)} /></> : <>
         <DataTable className="inbox-table" loading={!settled} skeletonRows={3} minRows={3} rows={messages.data?.data ?? []} rowKey={row => row.id} onRowClick={row => setSelected(row.id)}
           empty={<EmptyState title="No mail yet" action={b?.type === 'sandbox' && b.status === 'active' && canAdminister ? <Button loading={simulate.isPending} onClick={() => void simulate.mutateAsync().catch(() => undefined)}>Send test mail</Button> : undefined} />}
           columns={[

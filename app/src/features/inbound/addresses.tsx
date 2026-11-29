@@ -126,8 +126,12 @@ function PatternsField({ address, inputRef }: { address: InboundAddress; inputRe
 
 type AddressTab = 'mail' | 'flow' | 'settings'
 
+// Keyed by id: another address (the compose From switch) starts with its own form, search and page, not this one's.
 export function InboundAddressDetailPage() {
   const { id = '' } = useParams()
+  return <AddressDetail key={id} id={id} />
+}
+function AddressDetail({ id }: { id: string }) {
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const { canAdminister } = useWorkspaceAccess()

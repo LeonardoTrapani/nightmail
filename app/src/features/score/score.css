@@ -39,7 +39,6 @@
 
 /* Next steps: a short list of places to go; rows fade up in sequence. */
 .next-steps { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
-.next-steps__title { font-size: var(--text-sm); line-height: var(--leading-sm); font-weight: var(--font-weight-bold); }
 .next-steps ul { margin: 0; padding: 0; list-style: none; }
 .next-steps li { animation: row-enter 220ms var(--ease-out-strong) both; animation-delay: calc(var(--i, 0) * 40ms); }
 .next-steps li > a { display: flex; align-items: center; gap: var(--space-8); min-height: 36px; color: var(--color-text); text-decoration: none; font-size: var(--text-sm); }

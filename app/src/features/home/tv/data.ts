@@ -58,8 +58,6 @@ export const short = (n: number) => n >= 1_000_000 ? `${+(n / 1_000_000).toFixed
 
 /** Nightmail's own terms, from the billing code. */
 export const PER_THOUSAND = nightmail.perThousand
-export const FREE_SENT = nightmail.freeSent
-export const FREE_RECEIVED = nightmail.freeReceived
 
 /** What both prices are for: the line a page's figures stand on, said once, quietly, near the sources. */
 export const ASSUME = 'One recipient each, nothing received. Each vendor’s cheapest plan that holds the volume, or pay-as-you-go where that costs less. List prices before tax, monthly billing.'

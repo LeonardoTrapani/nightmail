@@ -76,12 +76,15 @@ function WebhookFields({ input, urlHint, onChange, addresses, addressSearch, onA
 function AdminOnly({ title, backTo }: { title: string; backTo: string }) {
   return <div className="stack inbound-stack"><PageHeader title={title} backTo={backTo} /><EmptyState title="Owners and admins manage webhooks" /></div>
 }
-export function InboundWebhookDetailPage() { return useWorkspaceAccess().canAdminister ? <WebhookDetail /> : <AdminOnly title="Webhook" backTo="/receiving" /> }
+// Keyed by id: another webhook starts with its own form, not this one's unsaved edits.
+export function InboundWebhookDetailPage() {
+  const { id = '' } = useParams()
+  return useWorkspaceAccess().canAdminister ? <WebhookDetail key={id} id={id} /> : <AdminOnly title="Webhook" backTo="/receiving" />
+}
 
 // Webhooks are endpoints: their list is Mail routing's Destinations tab.
 const list = '/receiving?tab=destinations'
-function WebhookDetail() {
-  const { id = '' } = useParams()
+function WebhookDetail({ id }: { id: string }) {
   const navigate = useNavigate()
   const webhook = useApiQuery(['inbound-webhook', id], (api, signal) => api.inbound.webhook(id, signal))
   const deliveries = useApiQuery(['inbound-webhook-deliveries', id], (api, signal) => api.inbound.webhookDeliveries(id, undefined, signal))

@@ -75,7 +75,6 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 /* The rail: compact sections 24px apart, no rule between; labels in mono capitals. */
 .ov-split__aside > * { flex: none; }
 .ov-split__aside > .score-card { --score-neutral: var(--color-well); --score-neutral-hover: var(--color-well-hover); }
-.ov-split__aside .next-steps__title { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); font-weight: 400; letter-spacing: var(--tracking-label); text-transform: uppercase; }
 .ov-rail-section { display: flex; flex-direction: column; gap: var(--space-4); }
 .ov-rail-section > .ov-label { display: flex; align-items: center; height: 24px; }
 .ov-split__aside .next-steps { gap: var(--space-4); }

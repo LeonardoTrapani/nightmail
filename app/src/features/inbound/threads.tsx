@@ -378,7 +378,7 @@ export function AddressMail({ addressId, hidden = false, enabled = true }: { add
           <Select className="mailbox-view" aria-label="Conversation view" value={view} onValueChange={value => { pagination.reset(); change({ view: value === 'inbox' ? null : value, thread: null, message: null }) }} options={views} />
           <Button onClick={() => setComposing(true)} disabled={!addresses.has(addressId)}>New message</Button>
         </div>
-        {threads.error ? <ErrorState error={threads.error} onRetry={() => void threads.refetch()} /> : threads.isPending ? <div className="mailbox-thread-skeleton">{[0, 1, 2, 3].map(index => <div key={index}><SkeletonText width="40%" /><SkeletonText width="60%" /><SkeletonText width="85%" /></div>)}</div>
+        {threads.error ? <><ErrorState error={threads.error} onRetry={() => void threads.refetch()} /><Pagination page={pagination.page} pageSize={50} onPageChange={next => pagination.onPageChange(next)} /></> : threads.isPending ? <div className="mailbox-thread-skeleton">{[0, 1, 2, 3].map(index => <div key={index}><SkeletonText width="40%" /><SkeletonText width="60%" /><SkeletonText width="85%" /></div>)}</div>
           : threads.data.length ? <>
             <ThreadList threads={threads.data} threadId={threadId} addresses={addresses} own={own} addressId={addressId} onSelect={id => change({ thread: id, message: null })} />
             {(pagination.page > 1 || threads.data.nextCursor) && <Pagination page={pagination.page} pageSize={50} nextCursor={threads.data.nextCursor} onPageChange={next => pagination.onPageChange(next, threads.data.nextCursor)} />}

@@ -6,7 +6,6 @@ import { useSession } from '../../data/context'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { TOUCH, matches, usePhone, useTouch } from '../../lib/media'
 import { Markdown, settled } from './markdown'
-import { createDemoTransport } from './demo'
 import { createSocketTransport, createUnavailableTransport, forgetSaved, loadDraft, saveDraft, supportOrigin } from './socket'
 import { actionResult, actionTitle, actionVerb, endSupport, plural, supportStore, ticketTitle, type ActionPart, type Attachment, type ChatMessage, type ChatState, type Part, type SupportStore } from './store'
 import { ActionSummary } from './actions'
@@ -32,7 +31,16 @@ const down = (state: ChatState) => state.connection === 'offline' || state.conne
 // The support chat (hosted): Nightmail's AI support agent in a panel docked in the page's bottom-right corner on a desktop,
 // opened from the sidebar's Help, which leaves the page readable beside it, and a sheet above the tab bar on a phone. It is not
 // modal: on a desktop the page stays usable while the agent works, and the conversation carries on across pages.
-export function SupportPanel({ mode, open, onClose, onUnread, resume }: { mode: 'demo' | 'live'; open: boolean; onClose: () => void; onUnread: (unread: boolean) => void; resume: string | null }) {
+type PanelProps = { mode: 'demo' | 'live'; open: boolean; onClose: () => void; onUnread: (unread: boolean) => void; resume: string | null }
+type Demo = typeof import('./demo')
+// The scripted demo (development and staff only) loads when it is asked for, so a live chat never downloads it.
+let demoModule: Demo | null = null
+export function SupportPanel(props: PanelProps) {
+  const [demo, setDemo] = useState(demoModule)
+  useEffect(() => { if (props.mode === 'demo' && !demo) void import('./demo').then(module => { demoModule = module; setDemo(module) }) }, [props.mode, demo])
+  return props.mode === 'demo' && !demo ? null : <Panel {...props} demo={demo} />
+}
+function Panel({ mode, open, onClose, onUnread, resume, demo }: PanelProps & { demo: Demo | null }) {
   const identity = useSession()?.identity ?? null
   const phone = usePhone(), touch = useTouch()
   const userId = identity?.id ?? 'demo', workspaceId = identity?.workspaceId ?? 'demo'
@@ -41,7 +49,7 @@ export function SupportPanel({ mode, open, onClose, onUnread, resume }: { mode: 
   // A dashboard with no support Worker to talk to (not on the hosted service's hosts, no VITE_SUPPORT_ORIGIN) gets the
   // chat's own refusal, never the scripted demo: only ?support=demo shows that.
   const store = useMemo(() => supportStore(`${mode}:${userId}:${workspaceId}`, () => {
-    if (mode === 'demo') return createDemoTransport({ firstName: identity?.name?.trim().split(/\s+/)[0] || 'Ryan', workspace: { id: workspaceId, name: workspaceName ?? 'Acme' } })
+    if (mode === 'demo') return demo!.createDemoTransport({ firstName: identity?.name?.trim().split(/\s+/)[0] || 'Ryan', workspace: { id: workspaceId, name: workspaceName ?? 'Acme' } })
     const origin = supportOrigin()
     return origin ? createSocketTransport({ origin, userId, workspaceId, resume }) : createUnavailableTransport()
   }, { read: () => loadDraft(mode, userId, workspaceId), write: draft => saveDraft(mode, userId, workspaceId, draft),

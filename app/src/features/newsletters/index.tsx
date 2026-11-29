@@ -154,7 +154,7 @@ function NewslettersList() {
   const next = query.data?.nextCursor ?? null
   return <div className="stack">
     <PageHeader title="Newsletters" />
-    {query.isError ? <ErrorState error={query.error} onRetry={() => void query.refetch()} /> : <>
+    {query.isError ? <><ErrorState error={query.error} onRetry={() => void query.refetch()} /><Pagination page={pagination.page} pageSize={100} onPageChange={page => pagination.onPageChange(page)} /></> : <>
       <DataTable loading={query.isPending} skeletonRows={4} rows={query.data ?? []} rowKey={row => row.id} rowHref={row => newsletterPath(row.id)}
         empty={<EmptyState title="No newsletters yet" />} columns={[
           { ...newsletterColumns[0]!, render: row => row.name },

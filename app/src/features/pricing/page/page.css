@@ -161,7 +161,6 @@ html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way
 .pp-tube::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(to bottom, transparent 0 2px, rgb(0 0 0 / 26%) 2px 3px); }
 .pp-tube p, .pp-tube ul { margin: 0; padding: 0; list-style: none; }
 .pp-tube-head { display: flex; justify-content: space-between; margin-bottom: 6cqh !important; }
-.pp-osd { color: #4DFF7A; }
 .pp-tube li { display: flex; justify-content: space-between; gap: 4cqw; margin-top: 2.6cqh; }
 .pp-tube li[data-ours] { color: #9DAEFF; }
 

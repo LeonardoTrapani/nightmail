@@ -191,7 +191,7 @@ export const guides: Guide[] = [
     ...named('inboxes'),
     body: () => <>
       <Section title="What an agent inbox is">
-        <p>A random, unguessable address on your receiving domain that lives for a set time: an hour to 30 days. Agents and tests use them to receive sign-up codes, magic links and replies, then throw them away. A <strong>sandbox</strong> inbox has a made-up address that never gets real mail: you send it test mail yourself, so it works before any DNS is set up.</p>
+        <p>A random, unguessable address on your receiving domain that lives for a set time: ten minutes to 30 days. Agents and tests use them to receive sign-up codes, magic links and replies, then throw them away. A <strong>sandbox</strong> inbox has a made-up address that never gets real mail: you send it test mail yourself, so it works before any DNS is set up.</p>
         <Table head={['Stage', 'What happens']} rows={[
           ['Active', 'Mail is delivered: it shows on the inbox’s page, to waiting agents and to webhooks.'],
           ['Expired', 'For one more day, new mail is kept but held: stored and listed, not delivered.'],

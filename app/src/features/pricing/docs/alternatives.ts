@@ -1,6 +1,6 @@
 // (With extensions: the build's config imports this file, through pages.ts.)
 import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
-import { checkedOn, dayOf, fitWords, formatCount, listOf, money, nightmail, quote, shownSources, type Comparison, type Source } from '../prices.ts'
+import { checkedOn, dayOf, fitWords, formatCount, money, nightmail, quote, shownSources, type Comparison, type Source } from '../prices.ts'
 import { billAt, groupOf, ORDERED, perSize } from '../page/comparison.ts'
 import { briefFactsSection, rowLines } from '../page/facts.ts'
 import { comparisonQuestions } from '../questions.ts'
@@ -37,8 +37,6 @@ export function gapsSection(c: Comparison): Section {
     { kind: 'list', items: gaps.map(item => [`${item.text}${item.ours ? ` ${item.ours}` : ''} (`, { text: pageName(item.source.url), href: item.source.url }, ')']) },
   ] }
 }
-/** The same, as one line: "Not in Nightmail: dedicated IPs, …". */
-export const gapsLine = (c: Comparison) => `Not in ${productName}: ${listOf((c.gaps ?? []).map(item => item.what))}.`
 export const spelled = (n: number) => ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'][n] ?? String(n)
 export const month = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' })
 
