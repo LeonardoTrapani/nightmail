@@ -52,7 +52,7 @@ Nightmail checks every 10 minutes. Every feedback or screen line needs **both** 
 
 | Signal | ① Warn | ② Restrict | ③ Pause |
 | --- | --- | --- | --- |
-| Complaints | ≥ 0.05% and ≥ 2 in 24 h, or ≥ 0.05% and ≥ 3 in 7 days | ≥ 0.1% and ≥ 3 in 24 h | ≥ 0.3% and ≥ 5 in 24 h, or ≥ 0.15% and ≥ 10 in 7 days |
+| Complaints | ≥ 0.05% and ≥ 2 in 24 h, or ≥ 0.05% and ≥ 3 in 7 days | ≥ 0.08% and ≥ 3 in 24 h | ≥ 0.15% and ≥ 5 in 24 h, or ≥ 0.1% and ≥ 10 in 7 days |
 | Hard bounces | ≥ 2% and ≥ 10 in 24 h, or ≥ 1.5% and ≥ 10 in 7 days | marketing ≥ 4% and ≥ 25, or any mail ≥ 8% and ≥ 50, in 24 h | **transactional** mail ≥ 5% and ≥ 50 in 24 h |
 | Spam screen rejections ÷ screened | ≥ 2% and ≥ 3 in 24 h | ≥ 5% and ≥ 10 in 24 h | ≥ 10% and ≥ 25 in 24 h |
 | External | – | – | AWS paused the workspace's SES tenant; confirmed abuse |

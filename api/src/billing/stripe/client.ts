@@ -238,14 +238,16 @@ export async function ensureCustomer(runtime: Runtime, workspaceId: string, bill
   return current!.stripe_customer;
 }
 
-type Card = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; fingerprint: string | null };
+type Card = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; fingerprint: string | null; bank: boolean };
 const cardOf = (pm: StripeObject | null | undefined): Card | null => !pm || typeof pm !== 'object' || typeof pm.id !== 'string' ? null : {
-  id: pm.id, brand: pm.card?.brand ?? pm.type ?? null, last4: pm.card?.last4 ?? null, expMonth: pm.card?.exp_month ?? null, expYear: pm.card?.exp_year ?? null, fingerprint: pm.card?.fingerprint ?? null,
+  id: pm.id, brand: pm.card?.brand ?? pm.type ?? null, last4: pm.card?.last4 ?? pm.us_bank_account?.last4 ?? null, expMonth: pm.card?.exp_month ?? null, expYear: pm.card?.exp_year ?? null,
+  fingerprint: pm.card?.fingerprint ?? null, bank: pm.type === 'us_bank_account',
 };
 
 /**
  * After a paid Checkout or a completed card setup: read the card Stripe saved (outside any transaction), store it on the
- * attempt and, unless its fingerprint is blocked, as the workspace's card for saved-card top-ups and auto-recharge.
+ * attempt and, unless its fingerprint is blocked or it is a bank account, as the workspace's card for saved-card top-ups
+ * and auto-recharge.
  * A setup attempt succeeds here. Idempotent: a webhook redelivery or reconciliation repeats it harmlessly.
  */
 export async function saveCard(runtime: Runtime, attemptId: string, source: { paymentIntent?: string | null; setupIntent?: string | null; invoice?: string | null }) {
@@ -272,7 +274,7 @@ export async function saveCard(runtime: Runtime, attemptId: string, source: { pa
       else await tx.execute(sql`UPDATE billing_payment_attempts SET status='succeeded', settled_at=now() WHERE id=${attemptId} AND status IN ${open}`);
     }
     // Only a payment that went through (or a completed setup) may become the saved card.
-    const usable = card && !blocked && (a.kind === 'setup' ? OPEN.includes(a.status) || a.status === 'succeeded' : a.status === 'succeeded');
+    const usable = card && !blocked && !card.bank && (a.kind === 'setup' ? OPEN.includes(a.status) || a.status === 'succeeded' : a.status === 'succeeded');
     if (!usable) return null;
     const [account] = await rows<{ stripe_customer: string | null; changed: boolean }>(tx, sql`UPDATE billing_accounts SET stripe_payment_method=${card.id}, card_brand=${card.brand}, card_last4=${card.last4},
       card_exp_month=${card.expMonth}, card_exp_year=${card.expYear}, card_fingerprint=${card.fingerprint}, updated_at=now()
@@ -411,11 +413,14 @@ async function createRefused(runtime: Runtime, attemptId: string, error: unknown
 }
 
 /**
- * Cards only, for paying and for saving. API 2026-09-30.endive removed `payment_method_types` from Checkout (a 400);
- * `allowed_payment_method_types` limits the dashboard's dynamic payment methods instead. Cards because auto-recharge
- * charges the saved method off-session and settles synchronously, and a card has the fingerprint a dispute blocks.
+ * Cards for saving and for top-ups under CREDIT.bankMinTopUpCents; from there a US bank debit too. API 2026-09-30.endive
+ * removed `payment_method_types` from Checkout (a 400); `allowed_payment_method_types` limits the dashboard's dynamic
+ * payment methods instead. Only a card is saved: auto-recharge charges the saved method off-session and needs it to
+ * settle synchronously, and a card has the fingerprint a dispute blocks. A bank debit completes the session unpaid and
+ * settles 1–4 business days later (checkout.session.async_payment_succeeded or _failed); nothing is credited before.
  */
-const CARD_ONLY = ['card'];
+const CARD_ONLY = ['card'], CARD_OR_BANK = ['card', 'us_bank_account'];
+export const checkoutMethods = (amountCents: number) => amountCents >= CREDIT.bankMinTopUpCents ? CARD_OR_BANK : CARD_ONLY;
 async function startCheckout(runtime: Runtime, attemptId: string, input: { workspaceId: string; amountCents: number; billingEmail: string | null; setup: boolean }) {
   const cfg = stripeConfig(runtime);
   let product: string | null = null;
@@ -431,15 +436,20 @@ async function startCheckout(runtime: Runtime, attemptId: string, input: { works
     const meta = metadata(cfg, input.workspaceId, { bane_attempt: attemptId });
     const expiresAt = Math.floor(Date.now() / 1000) + 23 * 3600;
     const back = { success_url: `${runtime.config.publicUrl}/settings?billing=success&attempt=${attemptId}#billing`, cancel_url: `${runtime.config.publicUrl}/settings?billing=canceled#billing`, expires_at: expiresAt };
+    const bank = !input.setup && checkoutMethods(input.amountCents) === CARD_OR_BANK;
     const params: Params = input.setup
       // With tax on, the saved card carries a full billing address: replace the customer billing address that invoices consult before the card.
       ? { mode: 'setup', currency: 'usd', customer, client_reference_id: attemptId, allowed_payment_method_types: CARD_ONLY, metadata: meta, setup_intent_data: { metadata: meta },
         ...(cfg.automaticTax ? { billing_address_collection: 'required', customer_update: { address: 'auto' } } : {}), ...back }
       : { mode: 'payment', customer, client_reference_id: attemptId,
         line_items: [{ quantity: 1, price_data: { currency: 'usd', unit_amount: input.amountCents, tax_behavior: 'exclusive', product } }],
-        allowed_payment_method_types: CARD_ONLY, payment_intent_data: { setup_future_usage: 'off_session', metadata: meta }, metadata: meta,
+        // With a bank debit on offer only the card is set up for later use, so a bank account is never saved.
+        allowed_payment_method_types: checkoutMethods(input.amountCents), metadata: meta,
+        ...(bank ? { payment_intent_data: { metadata: meta }, payment_method_options: { card: { setup_future_usage: 'off_session' } } }
+          : { payment_intent_data: { setup_future_usage: 'off_session', metadata: meta } }),
         invoice_creation: { enabled: true, invoice_data: { metadata: meta } },
-        custom_text: { submit: { message: `${productName} saves this card so auto-recharge can use it if you turn it on. Remove it any time in Settings → Billing.` } },
+        custom_text: { submit: { message: bank ? `A bank payment adds credit once it clears, usually in 1–4 business days. ${productName} saves a card, never a bank account, so auto-recharge can use it if you turn it on.`
+          : `${productName} saves this card so auto-recharge can use it if you turn it on. Remove it any time in Settings → Billing.` } },
         ...(cfg.automaticTax ? { automatic_tax: { enabled: true }, customer_update: { address: 'auto', name: 'auto' }, tax_id_collection: { enabled: true }, billing_address_collection: 'required' } : {}),
         ...back };
     const session = await stripeRequest(cfg, 'POST', '/v1/checkout/sessions', params, `attempt:${attemptId}:checkout`);
@@ -635,7 +645,8 @@ const RECHARGE_EXPIRY_S = 24 * 3600;
 
 /**
  * Applies a Checkout Session's state to its attempt. `final` (reconciliation) also closes a session Stripe completed
- * without payment; a webhook waits for the async payment events instead. Returns the attempt's status.
+ * without payment, unless its bank debit is still settling; a webhook waits for the async payment events instead.
+ * Returns the attempt's status.
  */
 export async function applyCheckoutSession(runtime: Runtime, attemptId: string, session: StripeObject, final = false): Promise<string> {
   if (session.mode === 'setup') {
@@ -645,8 +656,15 @@ export async function applyCheckoutSession(runtime: Runtime, attemptId: string, 
     const status = await creditAttempt(runtime, attemptId, { creditCents: Number(session.amount_subtotal), chargedCents: Number(session.amount_total ?? session.amount_subtotal),
       taxCents: Number(session.total_details?.amount_tax ?? 0), paymentIntent: ref(session.payment_intent), invoice: ref(session.invoice) });
     if (status === 'succeeded') await saveCard(runtime, attemptId, { paymentIntent: ref(session.payment_intent), invoice: ref(session.invoice) });
-  } else if (session.status === 'expired' || final && session.status === 'complete') {
+  } else if (session.status === 'expired') {
     await failAttempt(runtime, attemptId, 'expired', 'The Checkout page closed without a payment.', 'expired', false);
+  } else if (final && session.status === 'complete') {
+    const intent = ref(session.payment_intent) ? await stripeRequest(stripeConfig(runtime), 'GET', `/v1/payment_intents/${encodeURIComponent(ref(session.payment_intent)!)}`) : null;
+    // A bank debit settles in days (or waits on microdeposit verification), and its PaymentIntent can read succeeded
+    // before the session reads paid: any live intent stays open for the async payment events or the next reconcile.
+    // Only a failed or missing payment closes the attempt, since a closed attempt never credits.
+    if (intent?.status === 'requires_payment_method' || intent?.status === 'canceled') await failAttempt(runtime, attemptId, 'async_payment_failed', 'The payment did not complete.', 'failed', false);
+    else if (!intent) await failAttempt(runtime, attemptId, 'expired', 'The Checkout page closed without a payment.', 'expired', false);
   }
   return (await readAttempt(runtime.db, attemptId))?.status ?? 'missing';
 }

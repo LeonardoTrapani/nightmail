@@ -44,6 +44,7 @@ const KINDS = {
   'ses-rate': { emoji: ':warning:', label: 'SES sending rate', severity: 'warning', unit: 'share', section: 'ses' },
   'ses-setup': { emoji: ':warning:', label: 'SES setup wait', severity: 'warning', unit: 'seconds', section: 'ses' },
   'ses-signup-places': { emoji: ':warning:', label: 'Sign-up places exceed tenant capacity', severity: 'warning', unit: 'places', section: 'ses' },
+  'ses-pricing-plan': { emoji: ':money_with_wings:', label: 'SES pricing plan', severity: 'warning', unit: 'regions', section: 'ses' },
   'ses-unread': { emoji: ':warning:', label: 'SES reading unavailable', severity: 'warning', unit: 'readings', section: 'ses' },
   'queue-behind': { emoji: ':hourglass_flowing_sand:', label: 'Queue behind', severity: 'critical', unit: 'seconds', section: 'queues' },
   'dead-letters': { emoji: ':warning:', label: 'Dead letters', severity: 'critical', unit: 'messages', section: 'queues' },

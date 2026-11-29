@@ -50,7 +50,8 @@ export type Outcome = { mail: Mail; type: 'accepted' | 'reject' | 'acceptance_un
 export const requeued = (o: Outcome) => o.type === 'provider_throttled' || o.type === 'dispatch_deferred';
 
 // customerSent: what outside workspaces on a shared account used of its daily limit (migration 401), read with the sample.
-export interface QuotaSnapshot { maxSendRate: number; max24HourSend: number; sentLast24Hours: number; customerSent?: number; checkedAt: number }
+// pricingPlan/nextPricingPlan: GetAccount's PricingAttributes (migration 595); null when SES did not say.
+export interface QuotaSnapshot { maxSendRate: number; max24HourSend: number; sentLast24Hours: number; customerSent?: number; pricingPlan?: string | null; nextPricingPlan?: string | null; checkedAt: number }
 // Serializable pacing state so a Durable Object survives eviction without bursting.
 export interface GateState { nextAllowedAt: number; txAllowedAt?: number; marketingAllowedAt?: number; quota: QuotaSnapshot | null; refreshAt?: number; sentSinceRefresh: number; brakeUntil?: number; marketingBrakeUntil?: number; recentTxUntil?: number; accountPauseAt?:number; outageUntil?: number; outageStreak?: number; storageUntil?: number; storageStreak?: number; dailyBlockedUntil?: number; ownerCursor?: string; bulkRefusedUntil?: number }
 export const initialGate = (): GateState => ({ nextAllowedAt: 0, quota: null, sentSinceRefresh: 0 });
@@ -115,7 +116,8 @@ async function fetchQuota(transport: DispatchTransport, ses: SESv2Client, gate: 
   const account = await ses.send(new transport.GetAccountCommand({})), quota = account.SendQuota;
   if (account.SendingEnabled) delete gate.accountPauseAt;
   if (!account.SendingEnabled || !quota || !quota.MaxSendRate || quota.MaxSendRate <= 0 || quota.Max24HourSend === undefined || quota.SentLast24Hours === undefined) throw new ApiError(503, 'SES_SENDING_NOT_READY', 'SES sending is disabled or regional quota information is unavailable.', undefined, true);
-  return { maxSendRate: quota.MaxSendRate, max24HourSend: quota.Max24HourSend, sentLast24Hours: quota.SentLast24Hours, checkedAt: Date.now() };
+  return { maxSendRate: quota.MaxSendRate, max24HourSend: quota.Max24HourSend, sentLast24Hours: quota.SentLast24Hours,
+    pricingPlan: account.PricingAttributes?.CurrentPlan ?? null, nextPricingPlan: account.PricingAttributes?.NextPlan ?? null, checkedAt: Date.now() };
 }
 // checkedAt identifies the sample on the database clock; refreshAt is a deadline on this host.
 // Re-reading the same snapshot (including after restoring an old gate) cannot mint more capacity.
@@ -156,7 +158,7 @@ export async function ensureQuota(owner: Pick<Owner, 'runtime'|'ses'|'transport'
     // The customer share's sum is taken here, by the one elected refresher, from the sample it is a share of. The
     // previous sample comes back too (a subquery reads the row as it was before this statement).
     const saved = await runtime.db.execute<{ checked: string; customer: number; was: { max: number | null; customer: number } | null }>(sql`UPDATE ${table} SET checked_at=clock_timestamp(), ${fence}=${account ? sql`clock_timestamp()+${period}` : sql`NULL`},
-      max_send_rate=${q.maxSendRate},max_24_hour_send=${q.max24HourSend},sent_last_24_hours=${q.sentLast24Hours}${account ? sql`,customer_sent_24_hours=hosted_customer_day(${account},${region},${q.sentLast24Hours})` : sql``}
+      max_send_rate=${q.maxSendRate},max_24_hour_send=${q.max24HourSend},sent_last_24_hours=${q.sentLast24Hours}${account ? sql`,customer_sent_24_hours=hosted_customer_day(${account},${region},${q.sentLast24Hours}),pricing_plan=${q.pricingPlan ?? null},next_pricing_plan=${q.nextPricingPlan ?? null}` : sql``}
       WHERE ${key} AND ${fence}=${row.fence}::timestamptz RETURNING checked_at::text AS checked, ${customer} AS customer,
       ${account ? sql`(SELECT json_build_object('max',p.max_24_hour_send,'customer',p.customer_sent_24_hours) FROM ${table} p WHERE p.aws_account_id=${account} AND p.region=${region})` : sql`NULL`} AS was`);
     if (!saved.rowCount) return false;

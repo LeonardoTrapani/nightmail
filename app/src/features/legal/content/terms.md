@@ -1,7 +1,7 @@
 ---
 title: Terms of Service
 description: The agreement between you and Anomaly for using Nightmail: accounts, prepaid billing, refunds and credit expiry, sending limits, your data, and how disputes are resolved.
-updated: 27 November 2026
+updated: 28 November 2026
 effective: 20 November 2026
 changes: abuseHolds
 ---
@@ -53,7 +53,7 @@ By creating an account, joining a workspace or using the Service, you accept the
 ### 5.1 Prepaid balance
 
 - Nightmail is **prepaid**. Each workspace has its own balance in **US dollars**. Usage is taken from the balance about once an hour.
-- You add credit with a card through Stripe. One top-up is **$20 to $10,000**, before tax. A workspace's first top-up is at most **$500**; larger ones work once it succeeds. Credit is added only once Stripe confirms the payment. Stripe emails a receipt.
+- You add credit through Stripe with a card or, for a top-up from **$100**, a US bank account. One top-up is **$20 to $10,000**, before tax. A workspace's first top-up is at most **$500**; larger ones work once it succeeds. Credit is added only once Stripe confirms the payment, which for a bank payment usually takes 1–4 business days. Stripe emails a receipt.
 - **Credit expires 12 months after purchase** and isn't refundable except as described in [section 5.7](#refunds-and-credit-expiry).
 - Prices exclude taxes. Where the law requires us to collect sales tax, VAT, GST or a similar tax, we add it to the charge. Otherwise, you're responsible for any taxes on your purchases.
 - There is no subscription and no monthly fee.

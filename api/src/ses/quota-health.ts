@@ -141,7 +141,7 @@ export async function sampleSesCounts(runtime: Runtime, read = cloudwatch(runtim
   }
 }
 
-const quotaSchema = z.object({ at, daily: z.number().nullable(), used: z.number().nullable(), rate: z.number().nullable() });
+const quotaSchema = z.object({ at, daily: z.number().nullable(), used: z.number().nullable(), rate: z.number().nullable(), plan: z.string().nullable().optional(), nextPlan: z.string().nullable().optional() });
 type Quota = z.infer<typeof quotaSchema>;
 // 'waiting' in an older rollup counted any deferral. Never use it as evidence of a long wait.
 const minuteSchema = z.object({ at, recipients: count, limit: z.number().positive(), throttled: count, longWaits: count.optional() });
@@ -154,6 +154,8 @@ type RegionMemory = z.infer<typeof regionMemory>;
 export type SesMemory = Record<string, RegionMemory>;
 type Result = { findings: Finding[]; blind: Set<string>; memory: SesMemory; registryUnknown: boolean; failure?: string };
 const enabled = (rt: HealthRuntime) => rt.config.multiTenant && rt.config.liveEnabled;
+/** An SES pricing plan (GetAccount PricingAttributes) other than à la carte, by name; null for NONE or unread. */
+const paidPlan = (plan: string | null | undefined) => plan && plan !== 'NONE' ? plan.charAt(0) + plan.slice(1).toLowerCase() : null;
 const when = (at: number) => new Date(at).toISOString();
 
 function dbCount(pool: Pool, resource: Resource): SQL {
@@ -308,7 +310,7 @@ async function collect(query: Query, previous: SesMemory, logs: SourceLog[]): Pr
       ${row('stored',sql`SELECT finished_at>=now()-interval '17 minutes' AND (finished_at=attempted_at OR attempted_at>now()-interval '8 seconds') AS fresh,
         logged_day IS DISTINCT FROM (now() AT TIME ZONE 'UTC')::date AND finished_at=attempted_at AS "logDue", latest,last_good
         FROM ses_quota_samples WHERE account=${account} AND region=${region}`)} AS stored,
-      ${row('cache',sql`SELECT extract(epoch FROM checked_at)::float8*1000 AS at,max_24_hour_send AS daily,sent_last_24_hours AS used,max_send_rate AS rate
+      ${row('cache',sql`SELECT extract(epoch FROM checked_at)::float8*1000 AS at,max_24_hour_send AS daily,sent_last_24_hours AS used,max_send_rate AS rate,pricing_plan AS plan,next_pricing_plan AS "nextPlan"
         FROM provider_account_limits WHERE aws_account_id=${account} AND region=${region} AND isfinite(checked_at)`)} AS cache,
       ${row('traffic',throughput(pool,minute))} AS traffic, ${row('jobs',setup(pool))} AS jobs,
       ${region==='us-east-2' ? row('places',placesRow) : sql`NULL::json`} AS places`;
@@ -321,7 +323,7 @@ async function collect(query: Query, previous: SesMemory, logs: SourceLog[]): Pr
     const prior = previous[key], places = pool.places && withOpen(pool.places);
     const add = (kind: Finding['kind'], severity: Finding['severity'], value: number, words: string, subject = region) =>
       result.findings.push({ key: kind + ':' + subject, kind, severity, value, words,
-        remindMinutes: kind==='ses-signup-places' || resources.some(r=>counts[r].kind===kind) ? 1440 : 60 });
+        remindMinutes: kind==='ses-signup-places' || kind==='ses-pricing-plan' || resources.some(r=>counts[r].kind===kind) ? 1440 : 60 });
     const unknown = (kind: Finding['kind'], words: string) => {
       result.blind.add(kind + ':' + region);
       add('ses-unread', 'warning', 1, words, region + ':' + kind);
@@ -377,6 +379,11 @@ async function collect(query: Query, previous: SesMemory, logs: SourceLog[]): Pr
       const share = current.used/current.daily;
       add('ses-daily', share >= .85 ? 'critical' : 'warning', share, `SES accepted ${fmt(current.used)} of ${fmt(current.daily)} recipients in the last 24 hours in ${place} (${fmt(100*share)}%); ${fmt(Math.max(0,current.daily-current.used))} remain. Pace large campaigns or request a higher SES 24-hour sending quota.`);
     }
+    // The plan comes with the same GetAccount sample (migration 595). Nightmail's prices assume à la carte (NONE).
+    const plan = paidPlan(cache?.plan), next = paidPlan(cache?.nextPlan);
+    if (next || plan && cache?.nextPlan !== 'NONE') add('ses-pricing-plan', 'warning', 1, plan
+      ? `${place}'s SES account is on the ${plan} pricing plan instead of à la carte ($0.10 per 1,000 emails)${next && next !== plan ? ` and switches to ${next} next month` : ''}. Switch the SES account in ${place} to à-la-carte pricing.`
+      : `${place}'s SES account switches from à la carte ($0.10 per 1,000 emails) to the ${next} pricing plan next month. Cancel the scheduled change in ${place} to stay on à-la-carte pricing.`);
     sources.rate = traffic ? 'Nightmail dispatch events' : 'unreadable';
     if (!traffic || !current?.rate || !Number.isFinite(current.rate) || current.rate<=0) {
       const last = mem.lastRate;

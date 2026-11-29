@@ -38,7 +38,7 @@ export function createSimulatedSesHandler(options: SimulatedSesOptions = {}): Re
       if (request.protocol !== 'https:' || request.hostname !== 'ses-simulator.invalid') throw new Error('Unsupported simulated SES endpoint.');
       if (request.method === 'GET' && request.path === '/v2/email/account') {
         return response(200, { SendingEnabled: true, ProductionAccessEnabled: true, EnforcementStatus: 'HEALTHY', SendQuota: { MaxSendRate: maxSendRate, Max24HourSend: -1, SentLast24Hours: 0 },
-          VdmAttributes: { VdmEnabled: 'ENABLED', DashboardAttributes: { EngagementMetrics: 'ENABLED' } } });
+          PricingAttributes: { CurrentPlan: 'NONE' }, VdmAttributes: { VdmEnabled: 'ENABLED', DashboardAttributes: { EngagementMetrics: 'ENABLED' } } });
       }
       // Virtual Deliverability Manager: a fixed day of figures per ISP (Gmail, Yahoo) and in all (no ISP), on every day
       // asked for, so a read is the same whenever it runs.

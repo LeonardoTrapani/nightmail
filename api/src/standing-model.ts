@@ -208,8 +208,8 @@ export const LADDER = {
   complaints: {
     notice: [{ rate: 0.0001, count: 2, window: '24h' }],
     warn: [{ rate: 0.0005, count: 2, window: '24h' }, { rate: 0.0005, count: 3, window: '7d' }],
-    restrict: [{ rate: 0.001, count: 3, window: '24h' }],
-    pause: [{ rate: 0.003, count: 5, window: '24h' }, { rate: 0.0015, count: 10, window: '7d' }],
+    restrict: [{ rate: 0.0008, count: 3, window: '24h' }],
+    pause: [{ rate: 0.0015, count: 5, window: '24h' }, { rate: 0.001, count: 10, window: '7d' }],
   },
   bounces: {
     notice: [{ rate: 0.01, count: 3, window: '24h' }],

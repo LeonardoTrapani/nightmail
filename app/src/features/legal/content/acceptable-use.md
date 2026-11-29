@@ -1,7 +1,7 @@
 ---
 title: Acceptable Use Policy
 description: What you may and may not do with Nightmail, the published sending limits and enforcement thresholds, and how to report abuse.
-updated: 26 November 2026
+updated: 28 November 2026
 effective: 22 November 2026
 changes: abuseHolds
 ---
@@ -146,7 +146,7 @@ Nightmail checks every 10 minutes. Each feedback or screen line needs a count an
 
 | Signal | Warn | Restrict | Pause |
 | --- | --- | --- | --- |
-| Complaints | 0.05% and at least 2 in 24 hours, or 0.05% and at least 3 in 7 days | 0.1% and at least 3 in 24 hours | 0.3% and at least 5 in 24 hours, or 0.15% and at least 10 in 7 days |
+| Complaints | 0.05% and at least 2 in 24 hours, or 0.05% and at least 3 in 7 days | 0.08% and at least 3 in 24 hours | 0.15% and at least 5 in 24 hours, or 0.1% and at least 10 in 7 days |
 | Hard bounces | 2% and at least 10 in 24 hours, or 1.5% and at least 10 in 7 days | Marketing 4% and at least 25, or any mail 8% and at least 50, in 24 hours | Transactional mail 5% and at least 50 in 24 hours |
 | Spam-screen rejections ÷ screened | 2% and at least 3 in 24 hours | 5% and at least 10 in 24 hours | 10% and at least 25 in 24 hours |
 | External | – | – | Amazon paused the workspace's sending, confirmed abuse, or{{before abuseHolds:, from {{date abuseHolds}},}} a [hold for review](#how-we-enforce-this-policy) |

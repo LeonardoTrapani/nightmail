@@ -420,3 +420,10 @@ more than five seconds after its dispatch attempt started. Pause or spread large
 campaigns while requesting more capacity. Runnable setup work waiting two/five minutes with contention
 warns/pages: check setup retries, then pace sign-ups. Setup API speed is fixed. If Ohio has more open and held
 sign-up places than remaining tenants, raise the regional tenant quota or lower the sign-up limit.
+
+`ses-pricing-plan` warns, once a day per region, when a pool region's SES account is on a pricing plan
+(Essentials, Pro or Enterprise) instead of à la carte ($0.10 per 1,000 emails), or has one scheduled for the next
+monthly cycle: Nightmail's prices assume à-la-carte SES pricing. The plan
+comes with the dispatcher's GetAccount quota sample (`provider_account_limits.pricing_plan` and
+`next_pricing_plan`), so reading it costs no extra call. Switch that region's SES account to à-la-carte pricing in
+the SES console (or cancel the scheduled change); the warning clears with the next quota sample.

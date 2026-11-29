@@ -1,7 +1,7 @@
 ---
 title: Subprocessors
 description: The providers that process personal data for Nightmail, what each one does, and where.
-updated: 20 November 2026
+updated: 28 November 2026
 effective: 13 November 2026
 ---
 
@@ -14,7 +14,7 @@ These providers process personal data for Nightmail on behalf of **Anomaly Innov
 | **Amazon Web Services** | Sends and receives mail (Amazon SES); stores incoming mail briefly before processing, quarantined mail and mail held for unpaid balances (S3); delivery events (SNS and SQS); runs the IMAP and SMTP gateway (ECS); gateway logs; secrets | All mail content and metadata | United States: Ohio (us-east-2) and Northern Virginia (us-east-1) |
 | **Cloudflare** | Runs the API, website and dashboard (Workers, Durable Objects and Queues); stores received mail and attachments (R2); connects to the database (Hyperdrive); renders campaign previews (Browser Rendering); runs the support agent and keeps its conversations, tickets and screenshots (Workers, Durable Objects, D1 and R2); request logs; DNS and edge network; DNS lookups about customer domains | All | Received-mail storage: Eastern North America. Request processing: Cloudflare's global network. |
 | **PlanetScale** | Main database (Postgres): accounts, workspaces, logs, contacts, received message text and billing | All | United States: AWS Ohio (us-east-2) |
-| **Stripe** | Card payments, receipts, saved cards and fraud checks (Radar) | Billing contact and payment data | United States |
+| **Stripe** | Card and US bank account payments, receipts, saved cards and fraud checks (Radar) | Billing contact and payment data | United States |
 | **Anthropic** | Claude, the AI model behind the support agent ([Privacy Policy, section 5.6](/legal/privacy#ai-support-agent)). Doesn't train on support conversations. | Support conversations and screenshots, what the agent looks up in the account, and message content only with the customer's permission | United States |
 | **Google** | Google Workspace, Anomaly's staff email: support tickets and the emails that notify staff about them | Support requests and tickets | Google's data centers worldwide |
 | **TypeSafe AI** | Jev classifier: the spam screen and AI decisions. Doesn't retain or train on the content. | Parts of message content ([Privacy Policy, section 5.1](/legal/privacy#what-is-screened)) | United States |

@@ -20545,6 +20545,13 @@ describe('Dashboard API capabilities', () => {
     assert.deepEqual(level(w({ complaints: 2 })), ['warn', null]);
     assert.deepEqual(level(w({ complaints: 3 })), ['restrict', null]);
     assert.deepEqual(level(w({ complaints: 5 })), ['pause', 'full']);
+    // Complaint lines at their edges: restrict 0.08% and 3, pause 0.15% and 5 in 24 hours or 0.1% and 10 in 7 days.
+    assert.deepEqual([level(w({ accepted: 3750, complaints: 3 })), level(w({ accepted: 3751, complaints: 3 }))], [['restrict', null], ['warn', null]]);
+    assert.deepEqual([level(w({ accepted: 3333, complaints: 5 })), level(w({ accepted: 3334, complaints: 5 }))], [['pause', 'full'], ['restrict', null]]);
+    const weekly = (week: ReturnType<typeof w>) => m.evaluateLadder({ day: w(), week, screened: 0, rejected: 0 }).level;
+    assert.deepEqual([weekly(w({ accepted: 10_000, complaints: 10 })), weekly(w({ accepted: 10_001, complaints: 10 })), weekly(w({ accepted: 9_000, complaints: 9 }))], ['pause', 'warn', 'warn']);
+    const lines = (['notice', 'warn', 'restrict', 'pause'] as const).map(s => Math.min(...m.LADDER.complaints[s].map(l => l.rate)));
+    assert.ok(lines.every((rate, i) => i === 0 || rate > lines[i - 1]!), `Complaint lines rise from notice to pause: ${lines}`);
     assert.deepEqual(level(w({ bounces: 9 })), ['ok', null]); assert.deepEqual(level(w({ bounces: 20 })), ['warn', null]);
     assert.deepEqual(level(w({ accepted: 100, bounces: 2 })), ['ok', null]);
     assert.deepEqual(level(w({ accepted: 301, bounces: 3 })), ['ok', null]);
@@ -22981,6 +22988,66 @@ describe('Billing: Stripe', () => {
     assert.deepEqual(await stripe.getPayment(runtime.db, wid, top.attemptId), { id: top.attemptId, at: paid.created_at.toISOString(), kind: 'checkout', status: 'succeeded', amountCents: 5000, taxCents: 0, totalCents: 5000,
       card: { brand: 'visa', last4: '4242' }, invoiceUrl: paid.invoice_url, invoicePdf: paid.invoice_pdf, receiptUrl: paid.receipt_url, failure: null });
     assert.equal(await stripe.getPayment(runtime.db, `ws_${randomUUID().replaceAll('-', '')}`, top.attemptId), null, 'Payments are read inside their workspace only.');
+  });
+
+  test('Checkout top-up: a bank debit from $100 credits only when it clears, once, and is never saved for auto-recharge', async t => {
+    const { runtime, fake, wid, deliver, account, attempt, ledger, backdate, stripe } = await stripeFixture(t);
+    assert.deepEqual([2000, 9999, 10_000].map(stripe.checkoutMethods), [['card'], ['card'], ['card', 'us_bank_account']]);
+    const params = (id: string) => fake.calls.find(c => c.path === '/v1/checkout/sessions' && c.key === `attempt:${id}:checkout`)!.params;
+    const small = await stripe.createCheckoutTopUp(runtime, { workspaceId: wid, amountCents: 2000, actor: 'user:fixture', billingEmail: null });
+    assert.deepEqual([params(small.attemptId).allowed_payment_method_types, params(small.attemptId).payment_intent_data.setup_future_usage], [{ 0: 'card' }, 'off_session']);
+    const open = async () => {
+      const { attemptId } = await stripe.createCheckoutTopUp(runtime, { workspaceId: wid, amountCents: 10_000, actor: 'user:fixture', billingEmail: null });
+      // The customer chose the bank: the session completes unpaid while the debit is processing.
+      const s = fake.payCheckout((await attempt(attemptId)).stripe_checkout_session), pi = fake.objects.get(s.payment_intent)!;
+      Object.assign(fake.objects.get(pi.payment_method)!, { type: 'us_bank_account', card: undefined, us_bank_account: { bank_name: 'Synthetic Bank', last4: '6789' } });
+      pi.status = 'processing'; s.payment_status = 'unpaid';
+      return { attemptId, s, pi };
+    };
+    const bank = await open(), sent = params(bank.attemptId);
+    assert.deepEqual([sent.allowed_payment_method_types, sent.payment_intent_data.setup_future_usage, sent.payment_method_options.card.setup_future_usage],
+      [{ 0: 'card', 1: 'us_bank_account' }, undefined, 'off_session'], 'Only a card is set up for later use.');
+    assert.equal((await deliver('checkout.session.completed', bank.s)).body.outcome, 'processed');
+    await backdate(bank.attemptId, 3600);
+    assert.equal(await stripe.reconcileAttempt(runtime, bank.attemptId), 'pending', 'Reconciliation leaves a processing debit open.');
+    assert.equal((await account())?.balance ?? '0', '0', 'Nothing is credited before the debit clears.');
+
+    bank.pi.status = 'succeeded'; bank.s.payment_status = 'paid';
+    for (let i = 0; i < 2; i++) assert.equal((await deliver('checkout.session.async_payment_succeeded', bank.s)).body.outcome, 'processed');
+    const cleared = await attempt(bank.attemptId), saved = await account();
+    assert.deepEqual([cleared.status, cleared.card_brand, cleared.card_last4, cleared.card_fingerprint], ['succeeded', 'us_bank_account', '6789', null]);
+    assert.deepEqual([saved.balance, saved.stripe_payment_method, saved.card_last4], [String(10_000n * UC), null, null], 'A bank account never becomes the auto-recharge card.');
+    assert.deepEqual((await ledger()).map(r => [r.kind, r.source_id]), [['topup', `attempt:${bank.attemptId}`]]);
+
+    // The debit fails: by webhook, or found by reconciliation. No credit either way.
+    const failed = await open();
+    await deliver('checkout.session.completed', failed.s);
+    failed.pi.status = 'requires_payment_method';
+    assert.equal((await deliver('checkout.session.async_payment_failed', failed.s)).body.outcome, 'processed');
+    const lost = await open();
+    lost.pi.status = 'requires_payment_method'; await backdate(lost.attemptId, 3600);
+    assert.equal(await stripe.reconcileAttempt(runtime, lost.attemptId), 'failed');
+    for (const id of [failed.attemptId, lost.attemptId]) assert.deepEqual([(await attempt(id)).status, (await attempt(id)).failure_code], ['failed', 'async_payment_failed']);
+    failed.s.payment_status = 'paid';
+    const errors = t.mock.method(console, 'error', () => {});
+    try { assert.equal((await deliver('checkout.session.async_payment_succeeded', failed.s)).body.outcome, 'processed'); } finally { errors.mock.restore(); }
+    assert.ok(errors.mock.calls.some(c => String(c.arguments[0]).includes('BILLING_LATE_PAYMENT')));
+    assert.deepEqual([(await account()).balance, (await ledger()).length], [String(10_000n * UC), 1], 'A failed debit never credits, even after a late event.');
+
+    // The PaymentIntent can read succeeded while Checkout still reads unpaid: payment_intent.succeeded and reconciliation
+    // in that gap keep the attempt open, and the session's own paid event credits it once.
+    const ahead = await open();
+    await deliver('checkout.session.completed', ahead.s);
+    ahead.pi.status = 'succeeded';
+    assert.equal((await deliver('payment_intent.succeeded', ahead.pi)).body.outcome, 'processed');
+    await backdate(ahead.attemptId, 3600);
+    assert.equal(await stripe.reconcileAttempt(runtime, ahead.attemptId), 'pending', 'A settled intent behind an unpaid session is not closed.');
+    assert.deepEqual([(await attempt(ahead.attemptId)).status, (await account()).balance], ['pending', String(10_000n * UC)]);
+    ahead.s.payment_status = 'paid';
+    for (let i = 0; i < 2; i++) assert.equal((await deliver('checkout.session.async_payment_succeeded', ahead.s)).body.outcome, 'processed');
+    assert.equal(await stripe.reconcileAttempt(runtime, ahead.attemptId), 'succeeded');
+    assert.deepEqual([(await attempt(ahead.attemptId)).status, (await account()).balance], ['succeeded', String(20_000n * UC)]);
+    assert.deepEqual((await ledger()).map(r => r.source_id).sort(), [`attempt:${ahead.attemptId}`, `attempt:${bank.attemptId}`].sort(), 'Credited once.');
   });
 
   test('Stripe webhook: a bad or stale signature and the other Stripe mode are refused; events that are not Nightmail\'s are ignored', async t => {
@@ -31197,7 +31264,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query(`INSERT INTO audience_contacts(id,workspace_id,email,suppressed) VALUES('suppressed-fixture',$1,'blocked@example.net',true)`,[wid]);
       error(await send({to:'blocked@example.net'}),422,'RECIPIENT_INELIGIBLE');
       assert.equal((await runDispatcher(runtime,{region:REGION,accountId:pool})).sent,1); assert.equal(ses.mock.callCount(),2);
-      // Complaints stop everything at 0.3% and 5 in 24 hours.
+      // Complaints stop everything at 0.15% and 5 in 24 hours.
       await event('complaint',1,5); await checkHostedHealth(runtime); assert.equal(await pause(),null);
       await event('complaint',5,6); await checkHostedHealth(runtime); assert.match((await pause()).reason,/spam-complaint/);
       assert.deepEqual([(await standing()).pause_kind,(await standing()).strikes.length],['full',2]);
@@ -36448,6 +36515,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await refreshPoolQuotas(runtime);
       const sampled = await readGlass(runtime);
       assert.deepEqual([sesRegion(sampled, region)!.maxSendRate, sesRegion(sampled, quiet)!.maxSendRate !== null, sesRegion(sampled, quiet)!.checkedAt !== null], [14, true, true]);
+      assert.deepEqual((await db.query('SELECT region,pricing_plan FROM provider_account_limits WHERE aws_account_id=$1 ORDER BY region=$2', [pool, quiet])).rows.map(r => r.pricing_plan), [null, 'NONE'],
+        'The same GetAccount sample records the SES pricing plan.');
       assert.deepEqual(after.system.deploy, { sha: '0123456789abcdef0123456789abcdef01234567', at: '2026-11-24T12:00:00.000Z' });
       assert.deepEqual([after.visitors.views - before.visitors.views, after.visitors.visitors.n - before.visitors.visitors.n, after.visitors.visitors.atLeast, after.visitors.referrers[0]], [1000000, 2, false, { host: 'news.glass.example', views: after.visitors.referrers[0]!.views }]);
       assert.ok(after.visitors.referrers.every(r => !r.host.endsWith('dashboard.glass.example') && !r.host.endsWith('template.glass.example')), 'Dashboard page views are not the site’s.');
@@ -47615,6 +47684,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(await words('ses-daily:'+ohio), 'SES accepted 72,000 of 100,000 recipients in the last 24 hours in Ohio (72%); 28,000 remain. Pace large campaigns or request a higher SES 24-hour sending quota.');
       assert.equal(await words('ses-signup-places:'+ohio),'3,000 sign-up places are open but Ohio has room for 2,800 more SES tenants. Raise the SES tenant count before these places fill, or lower the sign-up limit.');
       assert.equal(await words('ses-unread:'+virginia+':ses-tenants'),undefined,'fresh AWS zero is readable');
+      // An SES pricing plan instead of à la carte, current or scheduled, warns once a day per region; NONE or unread is quiet.
+      assert.deepEqual((await alerts()).filter(a => a.key.startsWith('ses-pricing-plan')), []);
+      await db.query("UPDATE provider_account_limits SET pricing_plan=CASE region WHEN $1 THEN 'NONE' ELSE 'ESSENTIALS' END, next_pricing_plan=CASE region WHEN $1 THEN 'PRO' END", [ohio]);
+      await tick();
+      assert.equal(await words('ses-pricing-plan:'+virginia), "N. Virginia's SES account is on the Essentials pricing plan instead of à la carte ($0.10 per 1,000 emails). Switch the SES account in N. Virginia to à-la-carte pricing.");
+      assert.equal(await words('ses-pricing-plan:'+ohio), "Ohio's SES account switches from à la carte ($0.10 per 1,000 emails) to the Pro pricing plan next month. Cancel the scheduled change in Ohio to stay on à-la-carte pricing.");
+      const plans = (await (await import('./src/ses/quota-health.js')).sesHealth(runtime)).findings.filter(f => f.kind === 'ses-pricing-plan');
+      assert.ok(plans.length === 2 && plans.every(f => f.severity === 'warning' && f.remindMinutes === 1440));
+      await db.query("UPDATE provider_account_limits SET pricing_plan=CASE region WHEN $1 THEN NULL ELSE 'ESSENTIALS' END, next_pricing_plan=CASE region WHEN $1 THEN NULL ELSE 'NONE' END", [ohio]);
+      await ageAlerts(); await tick();
+      assert.deepEqual((await alerts()).filter(a => a.key.startsWith('ses-pricing-plan')), [], 'A switch back to à la carte already scheduled needs nothing more.');
+      await db.query('UPDATE provider_account_limits SET pricing_plan=NULL, next_pricing_plan=NULL');
 
       await db.query('UPDATE nightmail_signup_limit SET places=2801+(SELECT count(*) FROM nightmail_signups)');
       await db.query("INSERT INTO nightmail_waitlist(email,let_in_at) VALUES('held-capacity@example.test',now())");

@@ -8,8 +8,9 @@
 export const RATES = { version: 4, emailUc: 20_000n, omenUc: 0n, storageUcPerGbMonth: 25_000_000n, freeSentEmails: 5000, freeReceivedEmails: 20_000, freeStorageBytes: 1_000_000_000n } as const;
 
 /** Prepaid credit: a top-up is $20 to $10,000 before tax (routes.ts), and what is left of it expires 12 months after
- *  purchase (migration 300, billing_credit_lots.expires_at). The public price pages quote these. */
-export const CREDIT = { minTopUpCents: 2000, maxTopUpCents: 1_000_000, expiresAfterMonths: 12 } as const;
+ *  purchase (migration 300, billing_credit_lots.expires_at). The public price pages quote these. Checkout also offers a
+ *  US bank debit (ACH) from bankMinTopUpCents up; it settles in days and credits only then. */
+export const CREDIT = { minTopUpCents: 2000, maxTopUpCents: 1_000_000, bankMinTopUpCents: 10_000, expiresAfterMonths: 12 } as const;
 /** What a person may choose, as the API checks it, the dashboard offers it and the Terms (section 5) state it: a
  *  workspace's first top-up is at most $500 until one succeeds; auto-recharge runs below a threshold of $5 to $1,000,
  *  adds a top-up's amount each time, and adds at most a monthly limit of at least that amount, up to $250,000. */

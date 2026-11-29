@@ -66,13 +66,14 @@ export function parseDollars(text: string) {
   const match = /^\s*\$?\s*(\d{1,7})(?:\.(\d{1,2}))?\s*$/.exec(text)
   return match ? Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0')) : null
 }
-const CARD_BRANDS: Record<string, string> = { visa: 'Visa', mastercard: 'Mastercard', amex: 'American Express', discover: 'Discover', jcb: 'JCB', diners: 'Diners Club', unionpay: 'UnionPay', link: 'Link' }
+const CARD_BRANDS: Record<string, string> = { visa: 'Visa', mastercard: 'Mastercard', amex: 'American Express', discover: 'Discover', jcb: 'JCB', diners: 'Diners Club', unionpay: 'UnionPay', link: 'Link', us_bank_account: 'Bank account' }
 export const cardBrand = (brand: string) => CARD_BRANDS[brand.toLowerCase()] ?? brand.charAt(0).toUpperCase() + brand.slice(1)
 // Stripe decline codes in plain words, for the auto-recharge banner (the owner email says the same).
 const DECLINES: Record<string, string> = {
   card_declined: 'Your card was declined', generic_decline: 'Your card was declined', do_not_honor: 'Your card was declined', insufficient_funds: 'Your card has insufficient funds',
   expired_card: 'Your card has expired', authentication_required: 'Your bank asked to confirm the charge (3-D Secure)', incorrect_cvc: 'The card’s security code was wrong',
   processing_error: 'The card processor had an error', dispute: 'A payment was disputed', early_fraud_warning: 'Your bank flagged the card', payment_method_detached: 'The saved card was removed',
+  async_payment_failed: 'The bank payment didn’t go through',
 }
 export const declineText = (code: string) => DECLINES[code] ?? 'The last charge failed'
 

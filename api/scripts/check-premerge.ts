@@ -257,7 +257,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
   const n = (value: number) => value.toLocaleString('en-US')
   // The Terms (section 5) state the top-up and auto-recharge limits the billing code enforces.
   const legal = 'app/src/features/legal/content/terms.md', terms5 = readFileSync(new URL(legal, root), 'utf8'), auto = BILLING_LIMITS.autoRecharge
-  for (const quoted of [`**${dollars(CREDIT.minTopUpCents)} to ${dollars(CREDIT.maxTopUpCents)}**`, `first top-up is at most **${dollars(BILLING_LIMITS.firstTopUpMaxCents)}**`,
+  for (const quoted of [`**${dollars(CREDIT.minTopUpCents)} to ${dollars(CREDIT.maxTopUpCents)}**`, `for a top-up from **${dollars(CREDIT.bankMinTopUpCents)}**, a US bank account`, `first top-up is at most **${dollars(BILLING_LIMITS.firstTopUpMaxCents)}**`,
     `a balance level from ${dollars(auto.minThresholdCents)} to ${dollars(auto.maxThresholdCents)}; from ${dollars(auto.minAmountCents)} to ${dollars(auto.maxAmountCents)} per recharge`, `up to ${dollars(auto.maxMonthlyCapCents)})`])
     if (!terms5.includes(quoted)) fail('Terms', `The Terms don't say “${quoted}”, as src/billing/rates.ts has it.`, legal)
   // Written again here, apart from the pages' own code: micro-cents to dollars, half up, four places under a cent, and

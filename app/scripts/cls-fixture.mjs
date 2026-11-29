@@ -972,7 +972,7 @@ export async function seed(fx) {
   await mail(db, 'ws_harbor', 3);
   const springCatalog = await rae.api('POST', '/v1/campaigns', { name: 'Spring catalog', subject: 'New for spring', from: 'news@harborsupply.example', html: '<p>Hello</p>' });
   await db.query('UPDATE sending_campaigns SET quarantines=1 WHERE id=$1', [springCatalog.id]);
-  const complaints = { code: 'COMPLAINTS_RESTRICT', metric: 'complaints', value: 0.0021, count: 4, threshold: 0.001, minimum: 3, window: '24h', step: 'restrict', message: '4 of 1,912 accepted emails were marked as spam in 24 hours (0.21%; the restrict line is 0.1% and 3).' };
+  const complaints = { code: 'COMPLAINTS_RESTRICT', metric: 'complaints', value: 0.0021, count: 4, threshold: 0.0008, minimum: 3, window: '24h', step: 'restrict', message: '4 of 1,912 accepted emails were marked as spam in 24 hours (0.21%; the restrict line is 0.08% and 3).' };
   await standing(db, 'ws_harbor', { score: 72.4, limit: 500, step: 'restrict', since: ago(2 * 24 * 60), reasons: [complaints], factors: [factor('complaints', 'Complaints', 30, 0.0021, 31.2), factor('content', 'Spam screen', 20, null, null), factor('bounces', 'Bounces', 15, 0.011, 86.7), factor('hygiene', 'List quality', 15, 0.034, 79.1), factor('auth', 'Authentication', 10, 0.7, 70), factor('engagement', 'Engagement', 10, 0.006, 77.8)],
     events: [{ at: ago(3 * 24 * 60), from: 'ok', to: 'warn', reasons: [{ ...complaints, code: 'COMPLAINTS_WARN', step: 'warn', count: 2, message: '2 of 1,830 accepted emails were marked as spam in 24 hours (0.11%; the warn line is 0.05% and 2).' }] }, { at: ago(2 * 24 * 60), from: 'warn', to: 'restrict', reasons: [complaints] }] });
 

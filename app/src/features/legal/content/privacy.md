@@ -1,7 +1,7 @@
 ---
 title: Privacy Policy
 description: How Anomaly handles personal data in Nightmail: what we collect about customers, how we process the mail customers send and receive, screening and AI, retention, and your rights.
-updated: 26 November 2026
+updated: 28 November 2026
 effective: 20 November 2026
 changes: abuseHolds
 ---
@@ -32,7 +32,7 @@ Nightmail handles personal data in two different roles.
 | **Waitlist** | If we refuse a sign-in because Nightmail isn't open to you yet: the email address and name from that sign-in, when you first and last tried, and how many times. Used only to tell you when Nightmail opens. Kept until we've emailed you that it's open, or 1 year after your last attempt. | Sign-in service (and GitHub or Google, if you use one) |
 | **Abuse and fraud signals** | **Abuse monitoring started on 21 November 2026 at 15:30 UTC**, and nothing from before that date is kept. Once it's on, when you sign in we keep: keyed codes of your network (shortened as in the audit trail), of your email address, of the mailbox it names where your provider documents how it reads addresses (for example, Gmail ignores dots and "+tags"), of your email domain when it's your own rather than a public mailbox provider's, and of the GitHub or Google account you signed in with; your network provider and country; your browser and system from a short fixed list (for example, "Chrome 131 on macOS"), or "other"; and three flags: a disposable email service, a "+tag" address, and a sign-in we refused. From your payments: a keyed code of each card's fingerprint. This also covers people whose sign-in we refuse. A keyed code shows whether two accounts share a value without showing the value. Because we hold the key, we can check whether a value we already know matches one. We use these only to notice when several accounts belong to the same person or operation ([section 5.7](#linking-related-accounts)). | Your browser, the sign-in service and our payment records |
 | **Activity (audit trail)** | Who did what in a workspace (for example, created a key or changed a role), when, the reason, the request ID, your network (shortened to the first three parts of an IPv4 address, or a /48 for IPv6) and browser family. Never secrets or message content. | Our systems |
-| **Billing** | Stripe customer ID; card brand, last four digits, expiry and fingerprint; top-ups, refunds, disputes, balance and usage history. **Stripe holds your full card number; we never see it.** | You and Stripe |
+| **Billing** | Stripe customer ID; card brand, last four digits, expiry and fingerprint; for a bank payment, the last four digits of the account; top-ups, refunds, disputes, balance and usage history. **Stripe holds your full card and bank account numbers; we never see them.** | You and Stripe |
 | **Usage** | How much each workspace sends, receives and stores, and its sender score and standing | Our systems |
 | **Support** | Your support conversations by chat or email, with the AI support agent or with staff: your messages and screenshots, the page you were on, recent request IDs, notes support keeps about you between conversations, and whether you allowed support to read message content | You and our support agent |
 | **Notices** | Emails we send you about billing, limits, standing and these policies | Our systems |
