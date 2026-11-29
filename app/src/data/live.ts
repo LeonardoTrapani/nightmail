@@ -32,6 +32,14 @@ export const isCurrentScope = (scope: RequestScope) => scope.epoch === selection
 export const aborted = () => new DOMException('The operation was aborted.', 'AbortError')
 export const isAbortError = (error: unknown): boolean => error instanceof DOMException && error.name === 'AbortError'
 
+// AbortSignal.timeout, with a timer on browsers without it (Safari < 16).
+export function timeoutSignal(ms: number): AbortSignal {
+  if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms)
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms)
+  return controller.signal
+}
+
 // Combines two AbortSignals, falling back to a manual AbortController on browsers without AbortSignal.any (Safari < 17.4).
 export function combineSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {

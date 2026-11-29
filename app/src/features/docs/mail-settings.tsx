@@ -8,7 +8,7 @@ export const useMailServers = () => useSession()?.identity?.mailServers ?? null
 export const imapPorts = '993 (TLS) or 143 (STARTTLS)'
 export const smtpPorts = '465 (TLS) or 587 (STARTTLS)'
 
-const host = (value: string, protocol: string) => <Identifier value={value} head={value.length} copyLabel={`Copy ${protocol} server`} />
+export const host = (value: string, protocol: string) => <Identifier value={value} head={value.length} copyLabel={`Copy ${protocol} server`} />
 
 /** What a mail app, or an app that sends over SMTP, needs: the SMTP & IMAP page's sections (`password`, the way to make
  *  one) and the secret dialog after creating one (the secret above it). One server reads Server and Port; both read IMAP

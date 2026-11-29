@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useApi } from '../../data/context'
-import { combineSignals, isAbortError } from '../../data/live'
+import { combineSignals, isAbortError, timeoutSignal } from '../../data/live'
 import type { Campaign } from '../../data/types'
 
 export function campaignVersion(campaign: Pick<Campaign, 'id' | 'revision' | 'updatedAt' | 'status' | 'scheduledAt' | 'archivedAt'>) {
@@ -47,8 +47,11 @@ export function useCampaignSync(campaign: Campaign | null, onUpdate: (next: Camp
       if (!active() || !visible()) return
       busy = true
       let delay = 3000
-      const { signal, cleanup } = combineSignals(controller.signal, AbortSignal.timeout(10000))
+      let cleanup: (() => void) | undefined
       try {
+        const combined = combineSignals(controller.signal, timeoutSignal(10000))
+        cleanup = combined.cleanup
+        const signal = combined.signal
         const state = await api.campaigns.state(id!, signal)
         if (!active()) return
         const accepted = current.current.campaign!
@@ -76,7 +79,7 @@ export function useCampaignSync(campaign: Campaign | null, onUpdate: (next: Camp
         failures = Math.min(failures + 1, 4)
         setStatus({ api, id, connection: 'offline', error: cause instanceof Error ? cause : new Error('Campaign synchronization failed.') })
       } finally {
-        cleanup()
+        cleanup?.()
         busy = false
         if (active() && visible()) timer = setTimeout(requestCheck, checkAgain ? 0 : delay)
         checkAgain = false

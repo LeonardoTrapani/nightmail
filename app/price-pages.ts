@@ -134,10 +134,6 @@ export function pricePages(): Plugin {
   }
 }
 
-/** The files a price page's app needs, for the cache rules (asset-headers.ts): next in line after the homepage's. Its
- *  boot script, and the app's price pages (features/pricing/index.tsx's chunk, and page/view.tsx's with its styles). */
-export const priceFirstFiles = (files: string[]) => files.filter(name => /^assets\/(?:page-boot|pricing|view)-[\w-]+\.(?:js|css)$/.test(name))
-
 const home = { '@type': 'ListItem', position: 1, name: productName, item: `${canonicalOrigin}/` }
 /** A page's structured data with where it sits (its crumbs: Home › Compare › the vendor), as its breadcrumb shows. */
 function withCrumbs(data: object, page: PricePage, doc: PageDoc) {

@@ -252,16 +252,20 @@ test('mail gateway: private admission binds the credential lane and append metad
   const response=await fetch(BASE+path,{method:'POST',body:'{}',redirect:'error'});
   assert.equal(response.status,403);
 });
-test('Cloudflare static files: only files the deployed build has get a cache lifetime',async()=>{
-  // Workers Assets answers a path that matches no file with the dashboard shell, under every _headers rule the path
-  // matches. The build therefore writes the cache rules itself, one per file it has (app/asset-headers.ts).
-  const {withFileRules,FILE_CACHE,MAX_RULES}=await import('../app/asset-headers.js');
+test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
+  // _headers applies only to files Workers Assets has: with not_found_handling none and these paths not run Worker-first,
+  // a miss reaches the Worker, which answers 404 no-store (the cold isolates below), so a directory-wide lifetime keeps no shell.
   const source=await readFile(new URL('../app/public/_headers',import.meta.url),'utf8');
-  const built=['assets/index-CxQdVBrk.js','assets/index-DTeZx0D0.css','assets/logs-Bq3k_9aZ.js','assets/inter-latin-Bv.T1~x.woff2'],fonts=['fonts/inter-latin.woff2','fonts/opentui-regular.woff2'];
+  for(const stage of ['dev','prod']){
+    const config=await readFile(new URL(`./wrangler.${stage}.jsonc`,import.meta.url),'utf8');
+    assert.match(config,/"not_found_handling": "none"/,stage);
+    const first=JSON.parse(/"run_worker_first": (\[[^\]]*\])/.exec(config)![1]!) as string[];
+    assert.deepEqual(first.filter(path=>/^\/(?:assets|og|fonts)\b/.test(path)),[],`${stage}: build files are served before the Worker`);
+  }
   // Cloudflare's reading of the file: a path, then its headers. * is any run, :name one segment, and every matching rule applies.
-  const sent=(headers:string,path:string)=>{
+  const sent=(path:string)=>{
     const out=new Map<string,string>();let applies=false;
-    for(const line of headers.split('\n').map(l=>l.trim())){
+    for(const line of source.split('\n').map(l=>l.trim())){
       if(!line||line.startsWith('#'))continue;
       if(line.startsWith('/')){applies=new RegExp('^'+line.replace(/[.+?^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/:[A-Za-z]\w*/g,'[^/]+')+'$').test(path);continue;}
       const at=line.indexOf(':');
@@ -269,25 +273,13 @@ test('Cloudflare static files: only files the deployed build has get a cache lif
     }
     return out;
   };
-  const {headers,uncached}=withFileRules(source,[...built,'index.html','constructor/index.js','theme.js',...fonts]);
-  assert.deepEqual(uncached,[]);assert.equal(sent(headers,'/constructor/index.js').get('cache-control'),undefined,'Only the directories with a lifetime get rules.');
-  for(const file of built)assert.equal(sent(headers,'/'+file).get('cache-control'),'public, max-age=31536000, immutable',file);
-  for(const file of fonts)assert.deepEqual([sent(headers,'/'+file).get('cache-control'),sent(headers,'/'+file).get('access-control-allow-origin')],[FILE_CACHE.fonts,'*'],file);
-  assert.match(FILE_CACHE.fonts!,/^public, max-age=86400\b/);
-  // Another build's file, a longer and a shorter name, the directories, another case, a nested copy, a font no build has yet, dashboard routes.
-  for(const path of ['/assets/index-N3xtBu1d.js','/assets/index-CxQdVBrk.js.map','/assets/index-CxQdVBrk.j','/assets/','/assets','/ASSETS/index-CxQdVBrk.js','/assets/x/index-CxQdVBrk.js','/fonts/next.woff2','/fonts/','/index.html','/','/logs']){
-    assert.equal(sent(headers,path).get('cache-control'),undefined,`${path} keeps the revalidating default`);
-    assert.ok(sent(headers,path).get('content-security-policy'),`${path} keeps the security headers`);
+  for(const file of ['/assets/index-CxQdVBrk.js','/assets/index-DTeZx0D0.css','/assets/inter-latin-Bv.T1~x.woff2'])assert.equal(sent(file).get('cache-control'),'public, max-age=31536000, immutable',file);
+  // A font keeps its name across builds, so it revalidates daily, and loads cross-origin (src/auth/customer-notices.ts), as src/server.ts serves it.
+  for(const file of ['/fonts/inter-latin.woff2','/fonts/opentui-regular.woff2'])assert.deepEqual([sent(file).get('cache-control'),sent(file).get('access-control-allow-origin')],['public, max-age=86400, stale-while-revalidate=604800','*'],file);
+  for(const path of ['/','/index.html','/logs','/theme.js','/og/home-abc.png','/ASSETS/index-CxQdVBrk.js']){
+    assert.equal(sent(path).get('cache-control'),undefined,`${path} keeps the revalidating default`);
+    assert.ok(sent(path).get('content-security-policy'),`${path} keeps the security headers`);
   }
-  for(const file of [...built,...fonts])assert.equal(sent(source,'/'+file).get('cache-control'),undefined,'The checked-in file gives no directory a lifetime of its own.');
-  // A name the rule syntax would read as a pattern gets no rule. Nor does a file past the rule limit, which Cloudflare would skip without a word.
-  const odd=['assets/a*-1.js','assets/:name-2.js','assets/has space-3.js','assets/sub/dir-4.js','fonts/a*.woff2'],strict=withFileRules(source,[...odd,...built]);
-  assert.deepEqual(strict.uncached,odd);
-  for(const path of ['/assets/abc-1.js','/assets/x-2.js','/assets/has','/assets/sub/dir-4.js','/fonts/abc.woff2'])assert.equal(sent(strict.headers,path).get('cache-control'),undefined,path);
-  const many=Array.from({length:150},(_,i)=>`assets/chunk-${i}.js`),capped=withFileRules(source,many);
-  assert.equal(capped.headers.split('\n').filter(line=>line.startsWith('/')).length,MAX_RULES);
-  assert.ok(capped.uncached.length>0);assert.deepEqual(capped.uncached,many.slice(-capped.uncached.length),'The files listed first keep their rules.');
-  assert.equal(sent(capped.headers,'/assets/chunk-0.js').get('cache-control'),FILE_CACHE.assets);
 });
 /** Settle one tagged feedback message whose ingestion returns `outcome`, as the queue consumer does: its retry delay, 'ack', 'retired' (routine unmatched) or 'archived'. */
 async function settleOne(attempts:number,outcome:{ok:boolean;error?:string},item:import('./src/core/types.js').FeedbackItem={region:'us-east-2',topicArn:'fixture',messageId:'fixture',message:{}}){
@@ -46990,7 +46982,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       // The runner is between drains (draining jobs, idle, or running other partitions): nothing is listening for the wake.
       const receipt = ok(await local('POST', '/v1/emails/send', mail()), 202);
-      await lane.close();
+      await lane.settled();
       assert.deepEqual(calls.map(c => c.id), [receipt.id], 'A priority-only run sent the transactional email, and only it.');
       assert.ok(calls[0]!.at - admitted < 1000, `Sent ${calls[0]!.at - admitted} ms after admission, without waiting for a drain cycle.`);
       assert.equal((await db.query("SELECT count(*)::int AS n FROM sending_emails WHERE campaign_id=$1 AND status='queued'", [campaign.id])).rows[0].n, size, 'The campaign waits for an ordinary run.');
@@ -47002,6 +46994,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await db.query('SELECT status, count(*)::int AS n FROM sending_emails WHERE campaign_id=$1 GROUP BY 1', [campaign.id])).rows, [{ status: 'accepted', n: size }]);
       assert.equal(calls.length, size + 2);
       assert.equal(gates.size, 1, 'One gate per partition, shared by the lane and drain.');
+    });
+  });
+
+  test('PriorityLane: under continuous transactional wakes an ordinary run still gets the gate, and close() ends the lane', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local, db }) => {
+      const { dispatchWakeKey } = await import('./src/sending/dispatcher.js'), { PriorityLane } = await import('./src/dispatch.js');
+      const { SESv2Client, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
+      // Queued with no wake, so the lane starts only when told; slow enough that its runs are still sending when asked to yield.
+      let key = ''; runtime.dispatch = async (region, account) => { key = dispatchWakeKey(region, account); };
+      runtime.config.simulatedSes.maxSendRate = 20;
+      const size = 60, ids = new Set<string>();
+      for (let i = 0; i < size; i++) ids.add(ok(await local('POST', '/v1/emails/send', mail()), 202).id);
+      let sent = 0, onSend = () => {};
+      const send = SESv2Client.prototype.send;
+      t.mock.method(SESv2Client.prototype, 'send', function(this: InstanceType<typeof SESv2Client>, cmd: any) {
+        if (cmd instanceof SendEmailCommand) { sent++; onSend(); }
+        return Reflect.apply(send, this, [cmd]);
+      });
+      const nextSend = () => new Promise<void>(resolve => { onSend = resolve; });
+      const within = <T,>(work: Promise<T>, ms: number, what: string) => Promise.race([work, new Promise<never>((_, fail) => setTimeout(() => fail(new Error(what)), ms).unref())]);
+      const lane = new PriorityLane(runtime, new Map()), wakes = setInterval(() => lane.wake(key), 5);
+      try {
+        await nextSend();
+        let ordinaryAt = -1;
+        await within(lane.exclusive(key, async () => { ordinaryAt = sent; }), 10_000, 'The ordinary run waited behind priority runs that never ended.');
+        assert.ok(ordinaryAt > 0 && ordinaryAt < size, `It ran after ${ordinaryAt} of ${size} sends, while the lane still had mail.`);
+        await nextSend(); // The lane is serving again, woken while the ordinary run held the gate.
+        await within(lane.close(), 10_000, 'close() waited on a lane that kept serving wakes.');
+      } finally { clearInterval(wakes); }
+      const after = sent; lane.wake(key); await lane.settled();
+      assert.equal(sent, after, 'A closed lane starts no run.');
+      const rows = (await db.query('SELECT status, count(*)::int AS n FROM sending_emails WHERE id = ANY($1) GROUP BY 1 ORDER BY 1', [[...ids]])).rows;
+      assert.deepEqual(rows, [{ status: 'accepted', n: sent }, { status: 'queued', n: size - sent }], 'The runs ended between batches: the rest is queued, nothing left attempting.');
+      assert.ok(sent < size, 'close() did not wait for the queue to empty.');
     });
   });
 
@@ -53060,6 +53086,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(openApiRes.status, 200);
           assert.equal((await openApiRes.json()).openapi, '3.1.0');
 
+          // A build file, link-preview card or font with no file is not found, never the shell ASSETS has for every path.
+          for (const path of ['/assets/missing.js', '/og/missing.png', '/fonts/missing.woff2']) {
+            const res = await worker.fetch(new Request('https://dev.bane.mx' + path), env);
+            assert.deepEqual([res.status, res.headers.get('cache-control'), await res.text()], [404, 'no-store', ''], path);
+          }
+
           // 3) Exhaust public auth & unsubscribe failure budgets for peer 203.0.113.9; encoded variants must return 429 PUBLIC_RATE_LIMITED (and never hit ASSETS).
           const { digest, guardPublicRequest } = await import(mod('src/core/http.js'));
           const peer = await digest('203.0.113.9');
@@ -53195,6 +53227,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const recovered = await getNode('/v1/contacts');
         assert.equal(recovered.status, 401);
         assert.equal(JSON.parse(recovered.text).error?.code, 'AUTH_REQUIRED');
+        // A build file, link-preview card or font with no file is not found, as on the Worker, never the dashboard shell.
+        for (const path of ['/assets/missing.js', '/og/missing.png', '/fonts/missing.woff2']) {
+          const res = await getNode(path);
+          assert.deepEqual([res.status, res.headers['cache-control'], res.text], [404, 'no-store', ''], path);
+        }
       `, true),
     ]);
   });

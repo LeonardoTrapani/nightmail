@@ -387,7 +387,7 @@ function CampaignEditor({ initial, newsletter, fallbackRegion, preserveEditor }:
         }
       }
       const saved = await saveMutation.mutateAsync(submitted)
-      cache.setQueryData(['nightmail', 'campaign', saved.id], saved)
+      cache.setQueryData(['nightmail', ...queries.campaign(saved.id).key], saved)
       void cache.invalidateQueries({queryKey: ['nightmail', 'campaigns'], refetchType: 'none'})
       if (!mounted.current) return
       creation.current = null
@@ -582,7 +582,7 @@ function CampaignControlFallback({ id, state, error, refreshing, onRetry }: { id
     try {
       const next = await call()
       toast(message, 'success')
-      cache.setQueryData(['nightmail', 'campaign', id], next)
+      cache.setQueryData(['nightmail', ...queries.campaign(id).key], next)
       void cache.invalidateQueries({ queryKey: ['nightmail', 'campaign-state', id] })
       void cache.invalidateQueries({ queryKey: ['nightmail', 'campaigns'], refetchType: 'none' })
     } catch (cause) { setActionError(errorText(cause)) }
@@ -595,7 +595,7 @@ function CampaignControlFallback({ id, state, error, refreshing, onRetry }: { id
       toast(`Campaign canceled · ${number(result.canceled)} not sent`, 'success')
       setConfirm(null)
       void cache.invalidateQueries({ queryKey: ['nightmail', 'campaign-state', id] })
-      void cache.invalidateQueries({ queryKey: ['nightmail', 'campaign', id] })
+      void cache.invalidateQueries({ queryKey: ['nightmail', ...queries.campaign(id).key] })
       void cache.invalidateQueries({ queryKey: ['nightmail', 'campaigns'], refetchType: 'none' })
     } catch (cause) { setActionError(errorText(cause)) }
     finally { setBusy(null) }
@@ -708,13 +708,13 @@ const savedHere = new Map<string, Set<number>>()
 const noteSaved = (id: string, revision: number | undefined) => { if (revision) (savedHere.get(id) ?? savedHere.set(id, new Set()).get(id)!).add(revision) }
 function useCampaignCache() {
   const cache = useQueryClient()
-  return (next: Campaign) => { noteSaved(next.id, next.revision); cache.setQueryData(['nightmail', 'campaign', next.id], next); void cache.invalidateQueries({ queryKey: ['nightmail', 'campaigns'], refetchType: 'none' }); announceSave(next.id, next.revision) }
+  return (next: Campaign) => { noteSaved(next.id, next.revision); cache.setQueryData(['nightmail', ...queries.campaign(next.id).key], next); void cache.invalidateQueries({ queryKey: ['nightmail', 'campaigns'], refetchType: 'none' }); announceSave(next.id, next.revision) }
 }
 // A Review write the API refused because the draft changed meanwhile: read the campaign again, so the page learns of the
 // newer version (and holds it, useReadCampaign) instead of only saying it failed.
 function useStaleRefetch() {
   const cache = useQueryClient()
-  return (cause: unknown, id: string) => { if (cause instanceof ApiError && cause.code === 'STALE_CAMPAIGN_REVISION') void cache.invalidateQueries({ queryKey: ['nightmail', 'campaign', id] }) }
+  return (cause: unknown, id: string) => { if (cause instanceof ApiError && cause.code === 'STALE_CAMPAIGN_REVISION') void cache.invalidateQueries({ queryKey: ['nightmail', ...queries.campaign(id).key] }) }
 }
 
 // Review is where a draft is approved, so it shows the version this person has read and never puts a newer one in its
@@ -809,7 +809,7 @@ function CancelCampaignButton({ campaign }: { campaign: Campaign }) {
   const [open, setOpen] = useState(false)
   return <>
     <Button variant="ghost" disabled={!canAdminister} title={canAdminister ? undefined : 'Only owners and admins can cancel campaigns.'} onClick={() => setOpen(true)}>Cancel campaign</Button>
-    <ConfirmDialog open={open} onOpenChange={setOpen} danger title="Cancel this campaign?" description="Queued emails are canceled and remaining recipients won’t get it. You can’t undo this." confirmLabel="Cancel campaign" onConfirm={async () => { const result = await api.campaigns.cancel(campaign.id); toast(`Campaign canceled · ${number(result.canceled)} not sent`, 'success'); await cache.invalidateQueries({ queryKey: ['nightmail', 'campaign', campaign.id] }); void cache.invalidateQueries({ queryKey: ['nightmail', 'campaigns'], refetchType: 'none' }) }} />
+    <ConfirmDialog open={open} onOpenChange={setOpen} danger title="Cancel this campaign?" description="Queued emails are canceled and remaining recipients won’t get it. You can’t undo this." confirmLabel="Cancel campaign" onConfirm={async () => { const result = await api.campaigns.cancel(campaign.id); toast(`Campaign canceled · ${number(result.canceled)} not sent`, 'success'); await cache.invalidateQueries({ queryKey: ['nightmail', ...queries.campaign(campaign.id).key] }); void cache.invalidateQueries({ queryKey: ['nightmail', 'campaigns'], refetchType: 'none' }) }} />
   </>
 }
 

@@ -1,11 +1,10 @@
 import type { ReactNode } from 'react'
 import { Inbox, Send } from 'lucide-react'
-import { Button, Icon, Identifier, KeyValues, PageHeader } from '../../components/ui'
-import { imapPorts, SmtpUsername, smtpPorts, useMailServers } from '../docs/mail-settings'
+import { Button, Icon, KeyValues, PageHeader } from '../../components/ui'
+import { host, imapPorts, SmtpUsername, smtpPorts, useMailServers } from '../docs/mail-settings'
 
 const ports = (text: string) => text.replace(' or ', ' · ')
 const note = (text: string) => <span className="mail-card__note">{text}</span>
-const host = (value: string, protocol: string) => <Identifier value={value} head={value.length} copyLabel={`Copy ${protocol} server`} />
 const server = (value: string, protocol: string, text: string) => <span className="mail-card__server">{host(value, protocol)}<span className="mail-card__ports">{ports(text)}</span></span>
 
 export const SmtpImapHeader = () => <PageHeader title="SMTP & IMAP" subtitle={<p className="mail-page__intro">Send mail from any SMTP client or connect an IMAP mail app to your inboxes.</p>} />

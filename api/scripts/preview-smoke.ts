@@ -87,8 +87,11 @@ for (const path of listed) {
     if (!twins.get(twin)) failures.push(`GET ${twin} (the Markdown twin of ${path}): expected Markdown, got HTTP ${copy.status} ${copy.headers.get('content-type')}.`);
   }
 }
-const missing = await fetch(origin + '/assets/does-not-exist.js');
-if (missing.status !== 404) failures.push(`Missing chunk: expected 404, got ${missing.status}.`);
+// A missing build file, link-preview card or font is the Worker's 404, never the shell under a cache lifetime (app/public/_headers).
+for (const path of ['/assets/does-not-exist.js', '/og/does-not-exist.png', '/fonts/does-not-exist.woff2']) {
+  const missing = await fetch(origin + path);
+  if (missing.status !== 404 || missing.headers.get('cache-control') !== 'no-store') failures.push(`GET ${path}: expected 404 no-store, got HTTP ${missing.status} ${missing.headers.get('cache-control')}.`);
+}
 for (const failure of failures) console.log(`::error title=Preview smoke::${failure}`);
 console.log(`Preview smoke: ${checked} of ${unique.length} routes answered by the Worker; ${retried} dropped by the dev proxy and retried; ${failures.length} problem(s).`);
 if (failures.length || checked !== unique.length) process.exitCode = 1;

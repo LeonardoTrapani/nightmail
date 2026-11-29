@@ -30,13 +30,12 @@ async function dashboardFile(request: Request, path: string, response: Response)
   if (/^\/(?:openapi\.json|llms\.txt|docs\.md|docs\/(?:operations|tags)\/[^/]+)$/.test(path)) return encode(request, path, response, new Headers(response.headers), response.headers.get('content-length') ?? '');
   if (/^\/(?:health|v1|api|mcp|\.well-known|unsubscribe|i|docs\/(?:operations|tags))(?:\/|$)/.test(path)) return response;
   const html = response.headers.get('content-type')?.startsWith('text/html');
-  const asset = path.startsWith('/assets/') && !html, font = path.startsWith('/fonts/') && !html;
+  const asset = path.startsWith('/assets/'), font = path.startsWith('/fonts/'); // A missing one is a 404 (the fallback below).
   if (!html && !asset && !font) return response;
   const headers = new Headers(response.headers);
-  // A missing /assets/ file falls back to the HTML shell: never cache that answer.
   // (HTML is never transformed on the way, as on Cloudflare: src/worker.ts, untransformed.)
   headers.set('cache-control', asset ? 'public, max-age=31536000, immutable' : font ? 'public, max-age=86400, stale-while-revalidate=604800' : 'no-cache, no-transform');
-  // Fonts load cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts), as app/asset-headers.ts serves them.
+  // Fonts load cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts), as app/public/_headers serves them.
   if (font) headers.set('access-control-allow-origin', '*');
   if (!asset || !/\.(?:js|css|svg|json|map)$/.test(path)) return new Response(response.body, { status: 200, headers });
   return encode(request, path, response, headers, '');
@@ -90,6 +89,8 @@ try {
     if (old) return old;
     if (homepage && c.req.path === '/') { const response = await homepage(c, next); if (response) return response; }
     return assets(c, async () => {
+      // A build file, link-preview card or font that isn't there is not found, never the shell (as on the Worker, src/worker.ts).
+      if (/^\/(?:assets|og|fonts)\//.test(c.req.path)) { c.res = new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }); return; }
       const response = await pages(c, async () => {
         const shell = await dashboard(c, next);
         // An operation's reference page under its old name moves to the new one (site-index.ts, RENAMED_OPERATIONS), and

@@ -98,7 +98,7 @@ const owes = (workspace: string, owed: string, since: Date | null) => since ? `$
 const FONT = "Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif", MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
 // Inter, where a mail client loads web fonts (Apple Mail on a Mac and an iPhone; Gmail and Outlook ignore them and keep
 // the system fonts after it): the dashboard's own basic-Latin cut (app/public/fonts/inter-basic.woff2, every weight in
-// one 50 KB file, served CORS-open by app/asset-headers.ts and src/server.ts) from this installation's own origin. One URL
+// one 50 KB file, served CORS-open by app/public/_headers and src/server.ts) from this installation's own origin. One URL
 // for every email, so loading it says nothing about who opened which; with remote content blocked the system fonts
 // stand in, at the same layout. The range is the file's (app/price-pages.ts BASIC): other letters come from the fallbacks.
 // Inside @media screen, which Outlook on Windows skips (a face it sees makes it drop the fallbacks for Times New Roman),

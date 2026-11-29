@@ -5,8 +5,15 @@
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
   Strict-Transport-Security: max-age=31536000; includeSubDomains
-# No rule for /assets/* or /fonts/*: a path there with no file is answered with the dashboard shell, which must not be
-# kept. The build appends a cache rule for each file it has in those directories (asset-headers.ts).
+# These rules apply only to files Workers Assets has. A path under /assets/, /og/ or /fonts/ with no file reaches the
+# Worker, which answers 404 no-store (not_found_handling: none; src/worker.ts), so a lifetime here never keeps a miss.
+# A hashed build file never changes under its name. A font keeps its name across builds, so it revalidates daily, and
+# loads cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts).
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+/fonts/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+  Access-Control-Allow-Origin: *
 # Every page (the price and comparison pages, the docs, the legal pages) is served from the edge as Workers Assets
 # sends it, revalidated, and compressed by Cloudflare. Cloudflare Web Analytics is off for the zone (27 Nov 2026), so
 # nothing is added to them on the way. The Markdown and text files say their character set.

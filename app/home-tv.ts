@@ -9,7 +9,7 @@ import { jsonLd, structuredData } from './src/features/home/tv/readable.ts'
 import { DESCRIPTION, TITLE } from './src/features/home/tv/said.ts'
 
 // The homepage (features/home: a television playing what email costs, tv/tv.tsx) in the build:
-// - home.html's first screen (homeShell, below) and its files' cache rules (homeFirstFiles);
+// - home.html's first screen (homeShell, below);
 // - index.html's description, which a link preview and a search result quote (words, below; the preview's picture is
 //   public/og.png, the television);
 // - /commercial/: the sound and fonts of the broadcast on channel 8 (broadcast, below).
@@ -160,10 +160,6 @@ function pageCss(bundle: Rollup.OutputBundle, module: string) {
   if (chunk) visit(chunk)
   return [...css]
 }
-
-/** The files home.html needs for its first screen, for the cache rules (asset-headers.ts): first in line. Its boot
- *  script, the set's photograph and the tape's still from the build, and its two fonts (public/fonts). */
-export const homeFirstFiles = (files: string[]) => [...files.filter(name => /^assets\/(?:home-boot-[\w-]+\.js|(?:scene|still)-[\w-]+\.webp)$/.test(name)), ...FIRST_FONTS.map(font => `fonts/${font.file}`)]
 
 /** index.html's description (said.ts), in every page made from it that doesn't set its own: the price the homepage
  *  pitches, from the billing code. */
