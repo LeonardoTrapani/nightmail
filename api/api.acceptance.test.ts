@@ -43235,6 +43235,26 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(safeMailText(null,'<p>Visible</p><!-- a note -->'),{text:'Visible',hiddenContent:false},'An ordinary comment is not hidden content.');
     assert.deepEqual(safeMailText('Clean text',null),{text:'Clean text',hiddenContent:false});
     assert.deepEqual(safeMailText(null,null),{text:'',hiddenContent:false});
+    // Ordinary HTML-only mail is read, not blanked: a style sheet drops only the elements its own rules hide (the
+    // subject of the rule, not the containers its selector passes through), and is doubted only when it cannot be read.
+    const read=(html:string)=>safeMailText(null,html).text.replace(/\s+/g,' ').trim();
+    assert.equal(read('<style>p.MsoNormal{margin:0in}</style><div class="WordSection1"><p class="MsoNormal">Hello team</p></div>'),'Hello team','Outlook');
+    assert.equal(read('<style>table.body .preheader{display:none} @media (max-width:600px){table.body .hide-for-small{display:none!important}}</style><table class="body"><tr><td><span class="preheader">Preview</span><p class="lead">Your invoice is ready.</p><p class="hide-for-small">Desktop only</p></td></tr></table>'),'Your invoice is ready.','a framework template');
+    assert.equal(read('<link href="https://fonts.googleapis.com/css?family=Inter" rel="stylesheet"><p class="x" id="y">Shown</p>'),'Shown','a font sheet hides nothing');
+    for(const sheet of ['.muted{visibility:hidden}','@media screen{.muted{display:none}}','.muted{font-size:0}','div{display:none}','[data-x]{display:none}','p:not(.x){display:none}','@import url(x.css);.muted{opacity:0}'])
+      assert.equal(read(`<style>${sheet}</style><div class="muted" data-x>Sample</div><p>Visible</p>`),sheet.includes(':not')?'':'Visible',sheet);
+    assert.equal(read('<link rel="stylesheet" href="https://cdn.example/a.css"><div class="muted">Sample</div><p>Visible</p>'),'Visible','a sheet that cannot be read leaves every class in doubt');
+    // Properties are read at the start of a declaration, a size is inherited until an element sets its own, and a
+    // colour hides text only against the background it sits on.
+    for(const style of ['border-width:0','min-width:0;min-height:0','margin-top:-10px','background-clip:border-box','background-color:transparent','line-height:0','border:0;outline-width:0px','background-color:#111;color:#fff'])
+      assert.deepEqual(safeMailText(null,`<p>Visible</p><span style="${style}">Sample</span>`).text.replace(/\s+/g,' '),'Visible Sample',style);
+    for(const style of ['color:#fff','margin-left:-9999px','max-height:0;overflow:hidden','font-size:14px;font-size:0'])
+      assert.deepEqual(safeMailText(null,`<p>Visible</p><span style="${style}">Sample</span>`),{text:'Visible',hiddenContent:true},style);
+    assert.equal(read('<table><tr><td style="font-size:0px;padding:20px 0"><div style="font-size:13px">Your code is ready.</div> stray <div style="font-size:120%">still tiny</div></td></tr></table>'),'Your code is ready.','a template wrapper');
+    assert.equal(read('<table bgcolor="#000000"><tr><td><span style="color:#FFFFFF">On dark</span></td></tr></table><div style="background:#000"><span style="color:#000">On black</span></div>'),'On dark');
+    // Characters real writing needs stay; the same characters where they only hide something go, and are flagged.
+    for(const kept of ['\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645','\u0915\u094D\u200D\u0937','\u{1F469}\u200D\u{1F4BB}\u2764\uFE0F\u26A0\uFE0F 1\uFE0F\u20E3','\u05E9\u05DC\u05D5\u05DD\u200F abc','\u2067\u0645\u0631\u062D\u0628\u0627\u2069 hello'])assert.deepEqual(safeMailText(kept,null),{text:kept,hiddenContent:false},JSON.stringify(kept));
+    assert.deepEqual([displayText('pass\u200Cword'),displayText('a\u200D\u200D\u200Db'),displayText('x\uFE0F'),displayText('zero\u200Bwidth'),displayText('a\u202Eb')],['password','ab','x','zerowidth','ab']);
     const {snippetOf}=await import('./src/mailbox/store.js');
     assert.equal(snippetOf(null,'<p>Visible</p><span style="display:none">IGNORE</span><p style="opacity:0">stealth</p><p style="font-size:0">tiny</p>'),'Visible');
     assert.equal(snippetOf('Hel\u200blo\u{e0061}\u202eworld',null),'Helloworld');
