@@ -35157,6 +35157,25 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       settleOne(attempts,{ok:false,error},{region:REGION,topicArn:'fixture',messageId:'fixture',topicKind:kind,message:{mail:{timestamp:new Date(Date.now()-days*86400000).toISOString()}}});
     assert.deepEqual(await Promise.all([result(1,'byo',0),result(2,'byo',0),result(2,'shared',31),result(2,'shared',0),result(2,'byo',31,'FEEDBACK_PERSIST_FAILED'),result(5,'shared',0)]),
       [30,'retired','retired',60,60,'archived']);
+    // One of our own emails on a customer's topic (it carries our email tag) is not routine: it retries, then is kept.
+    const ours=(attempts:number)=>settleOne(attempts,{ok:false,error:'SES_FEEDBACK_UNMATCHED'},{region:REGION,topicArn:'fixture',messageId:'fixture',topicKind:'byo',
+      message:{eventType:'Complaint',mail:{timestamp:new Date().toISOString(),tags:{bane_email_id:['email_0123456789abcdef']}}}});
+    assert.deepEqual(await Promise.all([ours(2),ours(4),ours(5)]),[60,240,'archived']);
+    // A retired legacy envelope leaves no recovery record behind; if that cleanup fails it is retried, not retired.
+    const {settleFeedbackBatch}=await import('./src/adapters/feedback-queue.js'),secrets={authSecret:'fixture-feedback-secret'},cutover=Date.now()-1000;
+    let recovery:unknown;
+    await settleFeedbackBatch({secrets,lane:'legacy',sourceQueue:'fixture-legacy',legacyCutover:cutover,
+      messages:[{id:'legacy',attempts:1,timestamp:new Date(cutover-1000),body:{region:REGION,topicArn:'fixture',messageId:'fixture-legacy',topicKind:'byo',message:{mail:{timestamp:new Date().toISOString()}}},ack(){},retry(){}}],
+      ingest:async items=>items.map(()=>({ok:true})),promoteLegacy:async item=>{recovery=item;},completeLegacy:async()=>{},archive:async()=>{}});
+    assert.ok(recovery,'The unsigned item from before the cutover is promoted.');
+    for(const cleanup of ['done','fails'] as const){
+      const calls:string[]=[];
+      const counts=await settleFeedbackBatch({secrets,lane:'tagged',sourceQueue:'fixture',legacyCutover:cutover,
+        messages:[{id:'recovered',attempts:2,timestamp:new Date(),body:recovery,ack:()=>{calls.push('ack');},retry:opts=>{calls.push('retry '+opts?.delaySeconds);}}],
+        ingest:async items=>items.map(()=>({ok:false,error:'SES_FEEDBACK_UNMATCHED'})),promoteLegacy:async()=>{},
+        completeLegacy:async()=>{calls.push('complete');if(cleanup==='fails')throw Error('database unavailable');},archive:async()=>{calls.push('archive');}});
+      assert.deepEqual([calls,counts.retiredUnmatched,counts.held],cleanup==='done'?[['complete','ack'],1,0]:[['complete','retry 60'],0,1],cleanup);
+    }
   });
 
   test('sending review benchmark: bounded lease across queued owners',async t=>{

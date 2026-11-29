@@ -1,4 +1,5 @@
 import { createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
+import { taggedEmailId } from '../core/ses.js';
 import type { FeedbackItem, Runtime } from '../core/types.js';
 import type { FeedbackSource } from './feedback-archive.js';
 
@@ -166,9 +167,10 @@ export function classifyFeedback(secrets: FeedbackSecrets, lane: FeedbackLane, b
 }
 // A missing owner on a customer-controlled topic or beyond detail retention is routine; a recent pool event might
 // race the acceptance write, so only those two retire unmatched after one short retry (never paging through quarantine).
+// A BYO event that carries our email tag names one of our own emails, whose row may still become matchable, so it retries.
 const routineUnmatched = (item: FeedbackItem) => {
   const stamp = (item.message.mail as { timestamp?: string } | undefined)?.timestamp;
-  return item.topicKind === 'byo' || (!!stamp && Date.parse(stamp) < Date.now() - 30 * 86400000);
+  return (item.topicKind === 'byo' && !taggedEmailId(item.message)) || (!!stamp && Date.parse(stamp) < Date.now() - 30 * 86400000);
 };
 type FeedbackMessage = Pick<Message, 'id' | 'attempts' | 'retry' | 'ack'> & { body: unknown; timestamp?: Date };
 export async function settleFeedbackBatch(options: {
@@ -212,7 +214,10 @@ export async function settleFeedbackBatch(options: {
       }
       if (outcomes[index]?.ok) { message.ack(); continue; }
       const error = outcomes[index]?.error ?? 'FEEDBACK_PERSIST_FAILED';
-      if (error === 'SES_FEEDBACK_UNMATCHED' && message.attempts > 1 && routineUnmatched(item!)) { message.ack(); retiredUnmatched++; continue; }
+      if (error === 'SES_FEEDBACK_UNMATCHED' && message.attempts > 1 && routineUnmatched(item!)) {
+        if (recovery) { try { await options.completeLegacy(message.body as LegacyFeedbackRecovery); } catch { message.retry({ delaySeconds: 60 }); held++; continue; } }
+        message.ack(); retiredUnmatched++; continue;
+      }
       if (message.attempts < 5 && error !== 'SES_FEEDBACK_QUARANTINED' && !invalidFeedback.has(error)) {
         message.retry({ delaySeconds: Math.min(300, 15 * 2 ** message.attempts) }); continue;
       }
