@@ -813,6 +813,228 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
 });
+// Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
+const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
+const flowEmails = { welcome: { templateId: 'tpl_welcome', templateRevision: 2, subject: 'Welcome, {{firstName}}' }, upgrade: { templateId: 'tpl_upgrade', templateRevision: 1, subject: 'Ready to upgrade?' }, tip: { templateId: 'tpl_tip', templateRevision: 4, subject: 'One useful shortcut' } };
+const flowLee = (over: Json = {}): any => ({ clock: '2026-11-29T09:00:00Z', contact: { email: 'lee@example.com', name: 'Lee', properties: { firstName: 'Lee' }, tags: [], consent: 'subscribed', suppressed: false }, trigger: { properties: {} }, changes: [], ...over });
+const flowIssues = (found: { code: string; pointer: string }[]) => found.map(i => i.code + ' ' + i.pointer);
+test('flows core: the welcome example validates, and the published JSON Schema accepts it and refuses an unknown field', async () => {
+  const { checkDefinition, flowExample, flowJsonSchema, estimatedMaxSends, sendSteps } = await flowsCore(), { z } = await import('zod');
+  const example = flowExample();
+  assert.deepEqual(checkDefinition(example), { definition: example, issues: [] });
+  assert.equal(estimatedMaxSends(example), 3); assert.deepEqual(sendSteps(example).map(s => s.node), ['welcome', 'upgrade', 'tip']);
+  const published = flowJsonSchema(), schema = z.fromJSONSchema(published as any);
+  assert.equal(published.$schema, 'https://json-schema.org/draft/2020-12/schema');
+  assert.equal(schema.safeParse(example).success, true);
+  for (const extra of [{ ...example, goal: { tag: 'upgraded' } }, { ...example, steps: { ...example.steps, done: { type: 'exit', reason: 'completed', note: 'x' } } }, { ...example, trigger: { ...example.trigger, where: {} } }]) {
+    assert.equal(schema.safeParse(extra).success, false);
+    assert.notDeepEqual(checkDefinition(extra).issues, []);
+  }
+});
+test('flows core: each issue names its code and points at the problem', async () => {
+  const { checkDefinition, flowExample } = await flowsCore();
+  const cases: [string, (d: any) => void, string[]][] = [
+    ['schema', d => { d.steps.welcome.template.revision = 0; }, ['SCHEMA_INVALID /steps/welcome/template/revision']],
+    ['unknown next', d => { d.steps.tip.next = 'nowhere'; }, ['UNKNOWN_STEP /steps/tip/next', 'UNREACHABLE_STEP /steps/done']],
+    ['unknown start', d => { d.start = 'first'; }, ['UNKNOWN_STEP /start']],
+    ['unreachable', d => { d.steps.extra = { type: 'wait', duration: 'P1D', next: 'done' }; }, ['UNREACHABLE_STEP /steps/extra']],
+    ['cycle', d => { d.steps.tip.next = 'welcome'; }, ['CYCLE /steps/tip/next', 'UNREACHABLE_STEP /steps/done']],
+    ['no exit', d => { delete d.steps.tip.next; }, ['SCHEMA_INVALID /steps/tip/next', 'NO_EXIT /steps/tip', 'UNREACHABLE_STEP /steps/done']],
+    ['too many steps', d => { for (const n of ['a', 'b', 'c']) d.steps[n] = { type: 'exit', reason: 'completed' }; }, ['TOO_MANY_STEPS /steps', 'UNREACHABLE_STEP /steps/a', 'UNREACHABLE_STEP /steps/b', 'UNREACHABLE_STEP /steps/c']],
+    ['too many sends', d => { d.steps.extra = { type: 'send', kind: 'marketing', template: { id: 'tpl_extra', revision: 1 }, variables: {}, next: 'done' }; d.steps.tip.next = 'extra'; }, ['TOO_MANY_SENDS /steps']],
+    ['wait range', d => { d.steps.waitTwo.duration = 'P31D'; }, ['WAIT_OUT_OF_RANGE /steps/waitTwo/duration']],
+    ['run too long', d => { d.steps.waitTwo.duration = 'P30D'; d.steps.waitThree.duration = 'P30D'; d.steps.tip = { type: 'wait', duration: 'P30D', next: 'last' }; d.steps.last = { type: 'wait', duration: 'PT1M', next: 'done' }; }, ['RUN_TOO_LONG /steps/last/duration']],
+    ['exactly 90 days is allowed', d => { d.steps.waitTwo.duration = 'P30D'; d.steps.waitThree.duration = 'P30D'; d.steps.tip = { type: 'wait', duration: 'P30D', next: 'done' }; }, []],
+    ['caps', d => { d.caps = { perContact24h: 4, perFlow24h: 31 }; }, ['CAPS_OUT_OF_RANGE /caps/perContact24h', 'CAPS_OUT_OF_RANGE /caps/perFlow24h']],
+    ['fallback', d => { delete d.steps.welcome.variables.firstName.fallback; }, ['FALLBACK_REQUIRED /steps/welcome/variables/firstName/fallback']],
+    // Each feature of a later release is named once at its own pointer, with a hint, and no schema complaint repeats it.
+    ['goal', d => { d.goal = { tag: 'paid' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /goal']],
+    ['exitWhen', d => { d.exitWhen = { tag: 'paid' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /exitWhen']],
+    ['cooldown', d => { d.cooldown = 'P7D'; }, ['UNSUPPORTED_IN_THIS_RELEASE /cooldown']],
+    ['afterExit', d => { d.reentry = 'afterExit'; }, ['UNSUPPORTED_IN_THIS_RELEASE /reentry']],
+    ['tag trigger', d => { d.trigger = { type: 'tagAdded', tag: 'trial' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /trigger/type']],
+    ['date trigger', d => { d.trigger = { type: 'dateAttribute', property: 'renewsOn', at: '09:00', zone: { iana: 'UTC' } }; }, ['UNSUPPORTED_IN_THIS_RELEASE /trigger/type']],
+    ['trigger condition', d => { d.trigger.where = { eventProperty: { key: 'plan', operator: 'set' } }; }, ['UNSUPPORTED_IN_THIS_RELEASE /trigger/where']],
+    ['branch', d => { d.steps.upgrade = { type: 'branch', if: { tag: 'upgraded' }, then: 'waitThree', else: 'waitThree' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /steps/upgrade']],
+    ['window', d => { d.steps.waitTwo = { type: 'wait', window: { days: [1], open: '09:00', close: '17:00', zone: { iana: 'UTC' } }, next: 'upgrade' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /steps/waitTwo/window']],
+    ['webhook', d => { d.steps.upgrade = { type: 'webhook', endpointId: 'hook', fields: {}, next: 'waitThree' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /steps/upgrade']],
+    ['update', d => { d.steps.upgrade = { type: 'addTag', tag: 'welcomed', next: 'waitThree' }; }, ['UNSUPPORTED_IN_THIS_RELEASE /steps/upgrade']],
+    ['transactional', d => { d.steps.upgrade.kind = 'transactional'; }, ['UNSUPPORTED_IN_THIS_RELEASE /steps/upgrade/kind']],
+    ['predicate', d => { d.steps.upgrade.skipIf = { attribute: { key: 'plan', type: 'string', operator: 'eq', value: 'pro' } }; }, ['UNSUPPORTED_IN_THIS_RELEASE /steps/upgrade/skipIf']],
+  ];
+  for (const [label, change, expected] of cases) {
+    const definition = flowExample(); change(definition);
+    const { issues } = checkDefinition(definition);
+    assert.deepEqual(flowIssues(issues).sort(), [...expected].sort(), label);
+    for (const found of issues) {
+      assert.match(found.message, /^\S.*\.$/, label);
+      if (found.pointer.startsWith('/steps/')) assert.equal(found.node, found.pointer.split('/')[2], label);
+      if (found.code === 'UNSUPPORTED_IN_THIS_RELEASE') assert.ok(found.hint, label);
+    }
+  }
+});
+test('flows core: every problem in a definition comes back in one answer', async () => {
+  const { checkDefinition, flowExample } = await flowsCore();
+  const d: any = flowExample();
+  Object.assign(d, { schemaVersion: 2, name: '', from: 'team.example.com', goal: { tag: 'paid' }, caps: { perContact24h: 9, perFlow24h: 1 } });
+  d.steps.welcome.variables = { firstName: { ref: 'contact.properties.firstName' }, '9lives': { literal: 'x' } };
+  d.steps.upgrade.skipIf = { tag: 'Not A Tag' }; d.steps.waitThree.duration = 'P45D'; d.steps.tip.next = 'missing'; d.steps.stray = { type: 'exit', reason: 'completed' };
+  const { definition, issues } = checkDefinition(d);
+  assert.equal(definition, null);
+  assert.deepEqual(flowIssues(issues).sort(), ['CAPS_OUT_OF_RANGE /caps/perContact24h', 'FALLBACK_REQUIRED /steps/welcome/variables/firstName/fallback', 'SCHEMA_INVALID /from', 'SCHEMA_INVALID /name', 'SCHEMA_INVALID /schemaVersion', 'SCHEMA_INVALID /steps/upgrade/skipIf/tag', 'SCHEMA_INVALID /steps/welcome/variables/9lives', 'UNKNOWN_STEP /steps/tip/next', 'UNREACHABLE_STEP /steps/done', 'UNREACHABLE_STEP /steps/stray', 'UNSUPPORTED_IN_THIS_RELEASE /goal', 'WAIT_OUT_OF_RANGE /steps/waitThree/duration']);
+});
+test('flows core: hostile definitions get a bounded answer quickly and never throw', async () => {
+  const { checkDefinition, flowExample } = await flowsCore();
+  const padded = (bytes: number) => { const d: any = { ...flowExample(), pad: '' }; d.pad = 'x'.repeat(bytes - JSON.stringify(d).length); assert.equal(JSON.stringify(d).length, bytes); return d; };
+  const nest = (depth: number, leaf: unknown, wrap: (inner: unknown) => unknown) => { let value = leaf; for (let i = 0; i < depth; i++) value = wrap(value); return value; };
+  const many = (count: number, step: unknown) => Object.fromEntries(Array.from({ length: count }, (_, i) => ['s' + i, step]));
+  const started = performance.now();
+  assert.deepEqual(flowIssues(checkDefinition(padded(64 * 1024 + 1)).issues), ['SCHEMA_INVALID ']);
+  assert.deepEqual(flowIssues(checkDefinition(padded(64 * 1024)).issues), ['SCHEMA_INVALID /pad']);
+  assert.deepEqual(flowIssues(checkDefinition({ ...flowExample(), start: 's0', steps: many(10_000, { type: 'exit', reason: 'completed' }) }).issues), ['SCHEMA_INVALID ']);
+  // Under the size limit but far over the step limit: the answer is capped and still leads with the limit.
+  const crowded = checkDefinition({ ...flowExample(), start: 's0', steps: many(3_000, 0) }).issues;
+  assert.ok(crowded.length <= 100); assert.equal(crowded[0]!.code, 'TOO_MANY_STEPS');
+  // About 60 KiB and 40 KiB of JSON: under the size limit, and deeper than JSON.stringify itself can go.
+  const objects = nest(10_000, {}, inner => ({ a: inner })), arrays = nest(20_000, [], inner => [inner]);
+  assert.deepEqual(flowIssues(checkDefinition({ ...flowExample(), goal: objects }).issues), ['UNSUPPORTED_IN_THIS_RELEASE /goal']);
+  const deepLiteral: any = flowExample(); deepLiteral.steps.welcome.variables.firstName = { literal: arrays };
+  assert.deepEqual(flowIssues(checkDefinition(deepLiteral).issues), ['SCHEMA_INVALID /steps/welcome/variables/firstName/literal']);
+  for (const [field, value] of [['name', 'n'.repeat(60_000)], ['from', 'a'.repeat(30_000) + '@' + 'b.'.repeat(10_000)], ['start', 'A'.repeat(60_000)]] as const) assert.ok(checkDefinition({ ...flowExample(), [field]: value }).issues.every(i => i.pointer === '/' + field), field);
+  // Step and variable names that are also Object.prototype's keys stay data: none is mistaken for a step or silently dropped.
+  const proto = checkDefinition(JSON.parse('{"schemaVersion":1,"name":"P","from":"team@example.com","trigger":{"type":"event","name":"user.signed_up"},"reentry":"once","caps":{"perContact24h":1,"perFlow24h":1},"start":"constructor","steps":{"constructor":{"type":"wait","duration":"P1D","next":"toString"},"__proto__":{"type":"exit","reason":"completed"}}}'));
+  assert.equal(proto.definition, null);
+  assert.deepEqual(flowIssues(proto.issues).sort(), ['SCHEMA_INVALID /steps/__proto__', 'UNKNOWN_STEP /steps/constructor/next', 'UNREACHABLE_STEP /steps/__proto__']);
+  const variable: any = flowExample(); variable.steps.welcome.variables = JSON.parse('{"__proto__":{"literal":"x"}}');
+  assert.deepEqual(flowIssues(checkDefinition(variable).issues), ['SCHEMA_INVALID /steps/welcome/variables/__proto__']);
+  for (const value of [null, 'flow', 7, [], [flowExample()], undefined]) assert.deepEqual(flowIssues(checkDefinition(value).issues), ['SCHEMA_INVALID ']);
+  assert.ok(performance.now() - started < 2_000, 'hostile definitions are checked in milliseconds');
+});
+test('flows core: the welcome timeline, with a tag added during the first wait, and with an unsubscribe', async () => {
+  const { simulate, flowExample } = await flowsCore(), def = flowExample();
+  const welcome = { at: '2026-11-29T09:00:00.000Z', node: 'welcome', result: 'sent', subject: 'Welcome, Lee', templateId: 'tpl_welcome', templateRevision: 2, nextAt: '2026-12-01T09:00:00.000Z' };
+  const waitTwo = { at: '2026-11-29T09:00:00.000Z', node: 'waitTwo', result: 'waited', nextAt: '2026-12-01T09:00:00.000Z' };
+  const waitThree = { at: '2026-12-01T09:00:00.000Z', node: 'waitThree', result: 'waited', nextAt: '2026-12-04T09:00:00.000Z' };
+  const tail = [{ at: '2026-12-04T09:00:00.000Z', node: 'tip', result: 'sent', subject: 'One useful shortcut', templateId: 'tpl_tip', templateRevision: 4 }, { at: '2026-12-04T09:00:00.000Z', node: 'done', result: 'completed' }];
+  assert.deepEqual(simulate(def, flowEmails, flowLee()), { truncated: false, timeline: [welcome, waitTwo, { at: '2026-12-01T09:00:00.000Z', node: 'upgrade', result: 'sent', subject: 'Ready to upgrade?', templateId: 'tpl_upgrade', templateRevision: 1, nextAt: '2026-12-04T09:00:00.000Z' }, waitThree, ...tail] });
+  assert.deepEqual(simulate(def, flowEmails, flowLee({ changes: [{ at: '2026-11-30T12:00:00Z', patch: { addTags: ['upgraded'] } }] })), { truncated: false, timeline: [welcome, waitTwo, { at: '2026-12-01T09:00:00.000Z', node: 'upgrade', result: 'skipped', reason: 'tag:upgraded' }, waitThree, ...tail] });
+  // The person is re-checked before every step, so an unsubscribe during a wait ends the run when the wait is over and nothing is sent after it.
+  assert.deepEqual(simulate(def, flowEmails, flowLee({ changes: [{ at: '2026-11-30T12:00:00Z', patch: { consent: 'unsubscribed' } }] })), { truncated: false, timeline: [welcome, waitTwo, { at: '2026-12-01T09:00:00.000Z', node: 'waitTwo', result: 'exited', reason: 'unsubscribed' }] });
+});
+test('flows core: unknown consent, suppressed and deleted people are not enrolled, and a change at the same instant as a step applies first', async () => {
+  const { simulate, flowExample } = await flowsCore(), def = flowExample(), lee = flowLee().contact;
+  const refused = (input: Json) => simulate(def, flowEmails, flowLee(input)).timeline;
+  assert.deepEqual(refused({ contact: { ...lee, consent: 'unknown' } }), [{ at: '2026-11-29T09:00:00.000Z', node: 'welcome', result: 'not_enrolled', reason: 'consent_missing' }]);
+  assert.deepEqual(refused({ contact: { ...lee, suppressed: true } }), [{ at: '2026-11-29T09:00:00.000Z', node: 'welcome', result: 'not_enrolled', reason: 'suppressed' }]);
+  assert.deepEqual(refused({ changes: [{ at: '2026-11-29T09:00:00Z', patch: { deleted: true } }] }), [{ at: '2026-11-29T09:00:00.000Z', node: 'welcome', result: 'not_enrolled', reason: 'contact_deleted' }]);
+  assert.deepEqual(refused({ changes: [{ at: '2026-11-29T09:00:00Z', patch: { consent: 'unsubscribed' } }] }), [{ at: '2026-11-29T09:00:00.000Z', node: 'welcome', result: 'not_enrolled', reason: 'unsubscribed' }]);
+  const sameInstant = simulate(def, flowEmails, flowLee({ changes: [{ at: '2026-12-01T09:00:00Z', patch: { addTags: ['upgraded'] } }] })).timeline;
+  assert.deepEqual(sameInstant.find(row => row.node === 'upgrade'), { at: '2026-12-01T09:00:00.000Z', node: 'upgrade', result: 'skipped', reason: 'tag:upgraded' });
+  const oneMsLater = simulate(def, flowEmails, flowLee({ changes: [{ at: '2026-12-01T09:00:00.001Z', patch: { addTags: ['upgraded'] } }] })).timeline;
+  assert.equal(oneMsLater.find(row => row.node === 'upgrade')!.result, 'sent');
+});
+test('flows core: a simulation stops at until, and refuses input outside its bounds', async () => {
+  const { simulate, flowExample } = await flowsCore(), def = flowExample();
+  const cut = simulate(def, flowEmails, flowLee({ until: '2026-12-02T00:00:00Z' }));
+  assert.equal(cut.truncated, true);
+  assert.deepEqual(cut.timeline.map(row => row.node + ' ' + row.result), ['welcome sent', 'waitTwo waited', 'upgrade sent', 'waitThree waited']);
+  assert.equal(simulate(def, flowEmails, flowLee({ until: '2026-12-04T09:00:00Z' })).truncated, false);
+  const refusal = (input: Json, field: string) => assert.throws(() => simulate(def, flowEmails, flowLee(input)), (e: any) => e.status === 422 && e.code === 'SIMULATION_INPUT_INVALID' && e.field === field);
+  refusal({ until: '2027-02-27T09:00:00.001Z' }, 'until');
+  refusal({ until: '2026-11-29T08:59:59Z' }, 'until');
+  refusal({ clock: 'tomorrow' }, 'clock');
+  refusal({ changes: Array.from({ length: 101 }, () => ({ at: '2026-11-30T00:00:00Z', patch: {} })) }, 'changes');
+  refusal({ changes: [{ at: '2026-11-30T12:00:00Z', patch: {} }, { at: '2026-11-30T11:00:00Z', patch: {} }] }, 'changes.1.at');
+  refusal({ changes: [{ at: '2026-11-28T12:00:00Z', patch: {} }] }, 'changes.0.at');
+  refusal({ until: '2026-12-01T00:00:00Z', changes: [{ at: '2026-12-02T00:00:00Z', patch: {} }] }, 'changes.0.at');
+});
+test('flows core: values fall back when missing or null, and a subject fills only its own {{name}} placeholders', async () => {
+  const { bindValues, simulate, flowExample } = await flowsCore();
+  const variables = { plan: { ref: 'event.properties.plan', fallback: 'free' }, first: { ref: 'contact.properties.firstName', fallback: 'there' }, name: { ref: 'contact.name', fallback: 'friend' }, email: { ref: 'contact.email', fallback: 'x' }, count: { literal: 3 }, own: { ref: 'contact.properties.toString', fallback: 'none' }, shape: { ref: 'contact.properties.nested', fallback: 'flat' } } as const;
+  assert.deepEqual(bindValues(variables, { contact: { email: 'lee@example.com', properties: { firstName: null, nested: { a: 1 } } }, event: { properties: { plan: 'pro' } } }), { plan: 'pro', first: 'there', name: 'friend', email: 'lee@example.com', count: 3, own: 'none', shape: 'flat' });
+  const reserved = bindValues(JSON.parse('{"__proto__":{"literal":"kept"}}'), { contact: { email: 'a@example.com', properties: {} }, event: { properties: {} } });
+  assert.deepEqual(Object.keys(reserved), ['__proto__']); assert.equal(Object.getPrototypeOf(reserved), Object.prototype);
+  const subject = (firstName: unknown) => simulate(flowExample(), flowEmails, flowLee({ contact: { ...flowLee().contact, properties: { firstName } } })).timeline[0]!.subject;
+  assert.equal(subject(null), 'Welcome, there');
+  for (const text of ['{{other}}', '{{ firstName }}', '{{#each x}}', '${process.env}', '<b>Lee</b>']) assert.equal(subject(text), 'Welcome, ' + text);
+});
+test('flows core: the address is the one value the renderer adds; a step binds every other placeholder, and may not bind email', async () => {
+  const { checkDefinition, simulate, flowExample } = await flowsCore();
+  const subject = (text: string, contact: Json = {}, variables?: Json) => {
+    const def: any = flowExample(); if (variables) def.steps.welcome.variables = variables;
+    return simulate(def, { ...flowEmails, welcome: { ...flowEmails.welcome, subject: text } }, flowLee({ contact: { ...flowLee().contact, ...contact } })).timeline[0]!.subject;
+  };
+  assert.equal(subject('Hi {{email}}'), 'Hi lee@example.com');
+  assert.equal(subject('Hi {{name}}', {}, { name: { ref: 'contact.name', fallback: 'there' } }), 'Hi Lee');
+  assert.equal(subject('Hi {{name}}', { name: undefined }, { name: { ref: 'contact.name', fallback: 'there' } }), 'Hi there');
+  // The contact's name is never supplied by itself: an unbound {{name}} is the renderer's missing-variable refusal.
+  assert.throws(() => subject('Hi {{name}}'), (e: any) => e.code === 'MISSING_TEMPLATE_VARIABLE');
+  const bound: any = flowExample(); bound.steps.welcome.variables.email = { literal: 'someone@example.com' };
+  const { definition, issues } = checkDefinition(bound);
+  assert.equal(definition, null);
+  assert.deepEqual(issues.map(i => [i.code, i.pointer, i.node, i.message]), [['SCHEMA_INVALID', '/steps/welcome/variables/email', 'welcome', "Remove email: every email already has the person's address as {{email}}."]]);
+});
+test('flows core: decide re-checks the person before every step and names the reason', async () => {
+  const { decide, entryRefusal, enter, flowExample } = await flowsCore(), def = flowExample();
+  const facts = (over: Json = {}): any => ({ consent: 'subscribed', suppressed: false, deleted: false, risky: false, tags: [], ...over });
+  assert.deepEqual([facts(), facts({ risky: true }), facts({ consent: 'unknown', risky: true }), facts({ consent: 'unknown', suppressed: true, suppressionReason: 'hard_bounce' }), facts({ suppressed: true }), facts({ consent: 'unsubscribed', suppressed: true }), facts({ deleted: true, consent: 'unsubscribed' })].map(entryRefusal), [null, 'risky', 'consent_missing', 'hard_bounce', 'suppressed', 'unsubscribed', 'contact_deleted']);
+  assert.deepEqual(decide(def, 'waitTwo', facts({ consent: 'unknown' })), { kind: 'advance', next: 'upgrade' });
+  assert.deepEqual(decide(def, 'welcome', facts({ consent: 'unknown', tags: ['upgraded'] })), { kind: 'exit', reason: 'consent_missing' });
+  assert.deepEqual(decide(def, 'upgrade', facts({ tags: ['upgraded'] })), { kind: 'skip', reason: 'tag:upgraded', next: 'waitThree' });
+  assert.deepEqual(decide(def, 'tip', facts({ tags: ['upgraded'] })), { kind: 'send', next: 'done' });
+  assert.deepEqual(decide(def, 'done', facts()), { kind: 'complete' });
+  assert.deepEqual(decide(def, 'done', facts({ suppressed: true, suppressionReason: 'complaint' })), { kind: 'exit', reason: 'complaint' });
+  const at = new Date('2026-11-29T09:00:00Z');
+  assert.deepEqual([enter(def, 'waitTwo', at).dueAt.toISOString(), enter(def, 'welcome', at).dueAt.toISOString(), enter(def, 'done', at).dueAt.toISOString()], ['2026-12-01T09:00:00.000Z', '2026-11-29T09:00:00.000Z', '2026-11-29T09:00:00.000Z']);
+  assert.throws(() => decide(def, 'constructor', facts()));
+});
+// ---- flows core, review round 1: bounded work on hostile definitions, and the schema and validator agreeing ----
+test('flows core: 4,000 variables without fallbacks are one complaint about how many there are, found in milliseconds', async t => {
+  const { checkDefinition, flowExample, flowJsonSchema } = await flowsCore(), { z } = await import('zod');
+  // A long step name makes every pointer long, as a hostile author would: the old coverage scan compared each with each.
+  const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', node = 'w'.repeat(48);
+  const name = (i: number) => { let s = ''; do { s = letters[i % 52] + s; i = Math.floor(i / 52) - 1; } while (i >= 0); return s; };
+  const d: any = flowExample(); d.start = node; d.steps[node] = d.steps.welcome; delete d.steps.welcome;
+  d.steps[node].variables = Object.fromEntries(Array.from({ length: 4_000 }, (_, i) => [name(i), { ref: 1 }]));
+  assert.ok(JSON.stringify(d).length < 64 * 1024);
+  const started = performance.now(), { definition, issues } = checkDefinition(d), ms = performance.now() - started;
+  t.diagnostic(`4,000 variables checked in ${ms.toFixed(1)} ms`);
+  assert.ok(ms < 150, `4,000 variables took ${ms.toFixed(0)} ms`);
+  assert.equal(definition, null);
+  assert.deepEqual(flowIssues(issues), [`SCHEMA_INVALID /steps/${node}/variables`]);
+  assert.match(issues[0]!.message, /at most 50 variables/);
+  // The published JSON Schema carries the same bound.
+  const many = (count: number) => { const v: any = flowExample(); v.steps.welcome.variables = Object.fromEntries(Array.from({ length: count }, (_, i) => ['v' + i, { literal: 'x' }])); return v; };
+  const published = z.fromJSONSchema(flowJsonSchema() as any);
+  assert.deepEqual([published.safeParse(many(50)).success, published.safeParse(many(51)).success, checkDefinition(many(50)).issues.length], [true, false, 0]);
+});
+test('flows core: a wrong reference beside a missing fallback is named too, and the schema refuses a blank name and a __proto__ variable as the validator does', async () => {
+  const { checkDefinition, flowExample, flowJsonSchema } = await flowsCore(), { z } = await import('zod');
+  const published = z.fromJSONSchema(flowJsonSchema() as any);
+  const ref: any = flowExample(); ref.steps.welcome.variables = { firstName: { ref: 'contact.firstName' } };
+  assert.deepEqual(flowIssues(checkDefinition(ref).issues).sort(), ['FALLBACK_REQUIRED /steps/welcome/variables/firstName/fallback', 'SCHEMA_INVALID /steps/welcome/variables/firstName/ref']);
+  // A name of only spaces would be stored as Untitled flow: it is no name.
+  const blank = { ...flowExample(), name: '   ' };
+  assert.deepEqual([flowIssues(checkDefinition(blank).issues), published.safeParse(blank).success], [['SCHEMA_INVALID /name'], false]);
+  const proto: any = flowExample(); proto.steps.welcome.variables = JSON.parse('{"__proto__":{"literal":"x"}}');
+  assert.deepEqual([flowIssues(checkDefinition(proto).issues), published.safeParse(proto).success], [['SCHEMA_INVALID /steps/welcome/variables/__proto__'], false]);
+});
+test('flows core: a stored draft counts a list\'s brackets before reading an entry, and a number as wide as the table writes it', async () => {
+  const { boundedDraft } = await import('./src/flows/routes.js');
+  const refused = (draft: Record<string, unknown>) => assert.throws(() => boundedDraft(draft), (e: any) => e.status === 422 && e.code === 'VALIDATION_FAILED' && e.field === 'definition');
+  // 100,000 entries: refused on the list's own length, without reading one of them.
+  let reads = 0;
+  const flat = new Proxy(Array(100_000).fill(0), { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) reads++; return Reflect.get(target, key, receiver); } });
+  refused({ a: flat }); assert.equal(reads, 0);
+  // An empty object costs its two brackets like anything else: 30,000 of them are 90 KiB, though none has a key to count.
+  refused({ a: Array.from({ length: 30_000 }, () => ({})) });
+  // 1e308 is six characters here and 309 digits in jsonb::text: 450 of them would not fit the table.
+  const wide = { name: 'Wide', a: Array(450).fill(1e308) };
+  assert.ok(JSON.stringify(wide).length < 4 * 1024);
+  refused(wide); refused({ a: Array(450).fill(-1.5e-308) });
+  const small = { name: 'Small', a: Array(450).fill(1.5), b: Array(450).fill(1e20) };
+  assert.equal(boundedDraft(small), small);
+});
 test('rules: compiler diagnostics, linear regex, plain scores and atomic step/output budgets',async()=>{
   const {compileRitual,runRitual}=await import('./src/rituals/engine.js');const source=(s:string)=>`export default function route(email,ctx){\n${s}\n}`;
   for(const body of ['Date.now()','fetch(email.subject)','webhook[email.subject]()','email.forward("a@example.org")','while(true){}','const r=omens(email,{news:email.subject})','hold()','forward[email.subject]()'])assert.throws(()=>compileRitual(source(body)),/Line 2, column/);
@@ -4099,7 +4321,8 @@ describe('Public contract and authentication', () => {
     assert.deepEqual(ids, new Set(dashboardReference.keys()));
     // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
     assert.deepEqual(unreleased, new Set(unreleasedOperations));
-    const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt'];
+    const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt',
+      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation'];
     for (const schema of theirs) {
       assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
     }
@@ -8043,6 +8266,8 @@ describe('Hosted MCP OAuth and tools', () => {
           if(op.method!=='get')continue;gets++;
           const path=op.path.replace(/\{([^}]+)\}/g,(_,field:string)=>encodeURIComponent(dummy((spec.paths[op.path].get.parameters??[]).find((p:Json)=>p.in==='path'&&p.name===field)?.schema)));
           const status=(await dispatchAsActor(app,new Request(`${PUBLIC_ORIGIN}${path}`,{headers:{accept:'application/json'}}),runtime,grantActor,{requestId:`req_${'0'.repeat(32)}`,clientIp:null,userAgent:null})).status;
+          // A switched-off feature (flows/gate.ts) is neither listed nor answered: its routes are the unknown-route 404.
+          if(op.feature==='flows'&&!runtime.config.flows){assert.deepEqual([receiving.has(name),status],[false,404],name);continue;}
           assert.equal(receiving.has(name),status!==401&&status!==403,`${name}: listed=${receiving.has(name)}, REST ${status}`);
         }
         assert.ok(gets>=80,String(gets));
@@ -8104,6 +8329,8 @@ describe('Hosted MCP OAuth and tools', () => {
           if (op.method !== 'get') continue; gets++;
           const path = op.path.replace(/\{([^}]+)\}/g, (_, field: string) => encodeURIComponent(dummy((spec.paths[op.path].get.parameters ?? []).find((p: Json) => p.in === 'path' && p.name === field)?.schema)));
           const reply = await request('GET', path, bearer);
+          // A switched-off feature (flows/gate.ts) is neither listed nor answered: its routes are the unknown-route 404.
+          if (op.feature === 'flows' && !runtime.config.flows) { if (ops.has(name) || reply.status !== 404) mismatches.push(`${label} ${name}: listed=${ops.has(name)}, REST ${reply.status} while flows are off`); continue; }
           if (ops.has(name) !== (reply.status !== 401 && reply.status !== 403)) mismatches.push(`${label} ${name}: listed=${ops.has(name)}, REST ${reply.status} ${reply.body?.error?.code}`);
         }
         assert.ok(gets >= 80, String(gets));
@@ -15950,6 +16177,425 @@ describe('Flows inputs', () => {
   });
 });
 
+
+// Flows: a definition judged against its workspace (src/flows/validate.ts), called directly inside a rolled-back fixture.
+// Shared by the flows validation and definitions tests.
+type FlowFixture = { wid: string; definition: () => any; ids: Record<'welcome' | 'upgrade' | 'tip', string>;
+  publish: (templateId: string, subject: string, html: string) => Promise<number>; check: (definition: unknown, wid?: string) => Promise<{ issues: string[]; result: any }> };
+// A Hosted workspace that may send marketing from flows.invalid, with its postal address and the welcome flow's three published templates.
+async function flowsFixture(t: TestContext, scenario: (f: FlowFixture & { runtime: import('./src/core/types.js').Runtime; db: pg.Client; local: (method: string, path: string, body?: Json, environment?: 'test' | 'live', headers?: Record<string, string>) => Promise<Reply>; request: typeof http; fetch: (request: Request) => Promise<Response> }) => Promise<void>) {
+  await simulatedSesFixture(t, async ({ runtime, db, local, request, fetch }) => {
+    const { drizzle } = await import('drizzle-orm/node-postgres'), { validateDefinition } = await import('./src/flows/validate.js'), { flowExample } = await import('./src/flows/definition.js');
+    const wid = runtime.config.workspaceId, pool = '444455556666';
+    Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
+    await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket) VALUES ($1,$2,$3,'ready','fixture')`, [REGION, pool, `arn:aws:sns:${REGION}:${pool}:bane-feedback`]);
+    await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [wid, REGION, pool]);
+    await db.query(`UPDATE provider_connection_regions SET tenant_state='ready' WHERE connection_id=$1`, [wid]);
+    await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ('flows.invalid',$1,$1,'verified')`, [wid]);
+    const publish = async (templateId: string, subject: string, html: string) => {
+      const current = ok(await local('GET', `/v1/templates/${templateId}`));
+      const saved = ok(await local('PATCH', `/v1/templates/${templateId}`, { revision: current.revision, draft: { ...current.draft, subject, html } }));
+      ok(await local('POST', `/v1/templates/${templateId}/publish`, { revision: saved.revision }));
+      return (await db.query('SELECT published_revision FROM campaign_templates WHERE id=$1', [templateId])).rows[0].published_revision as number;
+    };
+    const made = async (name: string, subject: string, html: string) => { const id = ok(await local('POST', '/v1/templates', { name }), 201).id as string; return { id, revision: await publish(id, subject, html) }; };
+    const welcome = await made('Welcome', 'Welcome, {{firstName}}', '<p>Hello {{firstName}}, and welcome.</p>');
+    const upgrade = await made('Upgrade', 'Ready to upgrade?', '<p>Upgrade when you are ready.</p>');
+    const tip = await made('Tip', 'One useful shortcut', '<p>Press K to search.</p>');
+    const definition = () => {
+      const d: any = flowExample(); d.from = 'team@flows.invalid';
+      for (const [node, template] of [['welcome', welcome], ['upgrade', upgrade], ['tip', tip]] as const) d.steps[node].template = { id: template.id, revision: template.revision };
+      return d;
+    };
+    // Another executor on the same transaction, so the sender check runs in its savepoint.
+    const tx = drizzle(db);
+    const check = async (input: unknown, workspace = wid) => { const result = await validateDefinition(runtime, tx, workspace, input); return { result, issues: result.issues.map(i => (i.code + ' ' + i.pointer).trim()) }; };
+    await scenario({ runtime, db, local, request, fetch, wid, definition, ids: { welcome: welcome.id, upgrade: upgrade.id, tip: tip.id }, publish, check });
+  });
+}
+
+describe('Flows validation', () => {
+  test('the welcome flow over three published templates is valid, and its emails are the published copies', async t => {
+    await flowsFixture(t, async ({ runtime, check, definition, ids }) => {
+      const { validateDefinition } = await import('./src/flows/validate.js'), { simulate } = await import('./src/flows/simulate.js');
+      const { result, issues } = await check(definition());
+      assert.deepEqual(issues, []);
+      assert.deepEqual(result.definition, definition());
+      // Each step names the revision its template was published at, so the emails carry exactly that one.
+      const revision = (node: string) => definition().steps[node].template.revision;
+      assert.deepEqual(result.emails, { welcome: { templateId: ids.welcome, templateRevision: revision('welcome'), subject: 'Welcome, {{firstName}}' }, upgrade: { templateId: ids.upgrade, templateRevision: revision('upgrade'), subject: 'Ready to upgrade?' }, tip: { templateId: ids.tip, templateRevision: revision('tip'), subject: 'One useful shortcut' } });
+      assert.deepEqual(result.templates.welcome.published, { subject: 'Welcome, {{firstName}}', previewText: null, fromName: null, replyTo: [], html: '<p>Hello {{firstName}}, and welcome.</p>', unsubscribePageUrl: null });
+      assert.equal(result.postalAddress, FIXTURE_POSTAL_ADDRESS);
+      // The same answer on the runtime's own executor (no savepoint).
+      assert.deepEqual((await validateDefinition(runtime, runtime.db, runtime.config.workspaceId, definition())).issues, []);
+      const lee = { clock: '2026-11-29T09:00:00Z', contact: { email: 'lee@example.com', properties: { firstName: 'Lee' }, tags: [], consent: 'subscribed' as const, suppressed: false }, trigger: { properties: {} }, changes: [] };
+      assert.deepEqual(simulate(result.definition, result.emails, lee).timeline.filter(row => row.result === 'sent').map(row => row.subject), ['Welcome, Lee', 'Ready to upgrade?', 'One useful shortcut']);
+    });
+  });
+  test('each contextual issue names its code and points at the step and field', async t => {
+    await flowsFixture(t, async ({ db, local, wid, check, definition, ids, publish }) => {
+      // Each case changes the workspace inside a savepoint that is rolled back after it.
+      const scoped = async (label: string, change: (d: any) => Promise<unknown> | void, expected: string[]) => {
+        await db.query('SAVEPOINT flow_case');
+        try { const d = definition(); await change(d); assert.deepEqual((await check(d)).issues.sort(), [...expected].sort(), label); }
+        finally { await db.query('ROLLBACK TO SAVEPOINT flow_case'); }
+      };
+      await scoped('unverified from', d => { d.from = 'team@elsewhere.invalid'; }, ['FROM_NOT_VERIFIED /from']);
+      await scoped('subdomain of a verified domain', d => { d.from = 'team@news.flows.invalid'; }, []);
+      await scoped('no postal address', () => db.query('UPDATE workspaces SET postal_address=NULL WHERE id=$1', [wid]), ['POSTAL_ADDRESS_REQUIRED']);
+      await scoped('missing template', d => { d.steps.welcome.template.id = 'tpl_missing'; }, ['TEMPLATE_NOT_FOUND /steps/welcome/template/id']);
+      await scoped('never published', async d => { d.steps.upgrade.template.id = ok(await local('POST', '/v1/templates', { name: 'Draft only' }), 201).id; }, ['TEMPLATE_NOT_PUBLISHED /steps/upgrade/template/id']);
+      await scoped('archived', () => db.query('UPDATE campaign_templates SET archived_at=now() WHERE id=$1', [ids.tip]), ['TEMPLATE_NOT_PUBLISHED /steps/tip/template/id']);
+      await scoped('republished', async d => { assert.ok(await publish(ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>') > d.steps.tip.template.revision); }, ['TEMPLATE_REVISION_CHANGED /steps/tip/template/revision']);
+      await scoped('attachment in the copy', () => db.query(`UPDATE campaign_templates SET published=jsonb_set(published,'{attachments}','["asset_fixture"]') WHERE id=$1`, [ids.upgrade]), ['TEMPLATE_HAS_ATTACHMENTS /steps/upgrade/template/id']);
+      await scoped('linked asset', () => db.query(`INSERT INTO template_asset_links(workspace_id,asset_id,template_id,stage) VALUES ($1,'asset_fixture',$2,'published')`, [wid, ids.upgrade]), ['TEMPLATE_HAS_ATTACHMENTS /steps/upgrade/template/id']);
+      await scoped('copy that does not render', () => db.query(`UPDATE campaign_templates SET published=jsonb_set(published,'{subject}','"Hi {{#if vip}}friend{{/if}}"') WHERE id=$1`, [ids.upgrade]), ['TEMPLATE_CONTENT_INVALID /steps/upgrade/template/id']);
+      await scoped('unbound placeholder', d => { d.steps.welcome.variables = {}; }, ['UNBOUND_TEMPLATE_VARIABLE /steps/welcome/variables/firstName']);
+      // Campaigns never fill in preview text, so binding plan would not help: the template has to change.
+      await scoped('placeholder in the preview text', () => db.query(`UPDATE campaign_templates SET published=jsonb_set(published,'{previewText}','"Your plan: {{plan}}"') WHERE id=$1`, [ids.upgrade]), ['TEMPLATE_CONTENT_INVALID /steps/upgrade/template']);
+      await scoped('placeholder in the preview text, though the step binds it', async d => {
+        await db.query(`UPDATE campaign_templates SET published=jsonb_set(published,'{previewText}','"Your plan: {{plan}}"') WHERE id=$1`, [ids.upgrade]); d.steps.upgrade.variables = { plan: { literal: 'free' } };
+      }, ['TEMPLATE_CONTENT_INVALID /steps/upgrade/template']);
+      await scoped('email is always bound', async d => { d.steps.tip.template.revision = await publish(ids.tip, 'For {{email}}', '<p>Sent to {{email}}.</p>'); }, []);
+      await scoped('unknown topic', d => { d.steps.upgrade.topicId = 'topic_missing'; }, ['TOPIC_NOT_FOUND /steps/upgrade/topicId']);
+      const topic = ok(await local('POST', '/v1/topics', { name: unique('flow-topic') }), 201);
+      await scoped('active topic', d => { d.steps.upgrade.topicId = topic.id; }, []);
+      await scoped('archived topic', async d => { ok(await local('PATCH', `/v1/topics/${topic.id}`, { archived: true })); d.steps.upgrade.topicId = topic.id; }, ['TOPIC_NOT_FOUND /steps/upgrade/topicId']);
+      const { result } = await check({ ...definition(), from: 'team@elsewhere.invalid' });
+      for (const found of result.issues) assert.match(found.message, /^\S.*\.$/);
+    });
+  });
+  test('structural and contextual faults come back together, and another workspace\'s template and topic are not found', async t => {
+    await flowsFixture(t, async ({ db, wid, check, definition }) => {
+      const other = unique('flows-other');
+      await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [other]);
+      await db.query(`INSERT INTO campaign_templates(id,workspace_id,draft,published,published_revision) VALUES ($1,$2,$3,$3,1)`, ['tpl_' + other, other, JSON.stringify({ name: 'Theirs', description: '', subject: 'Theirs', replyTo: [], html: '<p>Theirs.</p>', attachments: [] })]);
+      await db.query(`INSERT INTO audience_topics(id,workspace_id,name,subscribed_by_default) VALUES ($1,$2,'Theirs',true)`, ['topic_' + other, other]);
+      await db.query('UPDATE workspaces SET postal_address=NULL WHERE id=$1', [wid]);
+      const d = definition();
+      d.from = 'team@elsewhere.invalid'; d.steps.welcome.template.id = 'tpl_' + other; d.steps.upgrade.topicId = 'topic_' + other;
+      d.steps.stray = { type: 'exit', reason: 'completed' }; d.steps.waitThree.duration = 'P31D';
+      const { issues, result } = await check(d);
+      assert.deepEqual(issues.sort(), ['FROM_NOT_VERIFIED /from', 'POSTAL_ADDRESS_REQUIRED', 'TEMPLATE_NOT_FOUND /steps/welcome/template/id', 'TOPIC_NOT_FOUND /steps/upgrade/topicId', 'UNREACHABLE_STEP /steps/stray', 'WAIT_OUT_OF_RANGE /steps/waitThree/duration']);
+      assert.ok(result.definition, 'the shape parsed, so the contextual checks ran beside the graph checks');
+      // From the other workspace, this one's templates are not found either.
+      assert.deepEqual((await check(definition(), other)).issues.filter(i => i.startsWith('TEMPLATE')).sort(), ['TEMPLATE_NOT_FOUND /steps/tip/template/id', 'TEMPLATE_NOT_FOUND /steps/upgrade/template/id', 'TEMPLATE_NOT_FOUND /steps/welcome/template/id']);
+      // A shape that does not parse gets its schema issues only: nothing is read.
+      assert.deepEqual((await check({ ...definition(), name: '' })).issues, ['SCHEMA_INVALID /name']);
+    });
+  });
+  test('the digest is stable, changes with the definition, a republished template or the postal address, and validating writes nothing', async t => {
+    await flowsFixture(t, async ({ db, check, definition, ids, publish }) => {
+      const { flowDigest } = await import('./src/flows/validate.js');
+      const counts = async () => (await db.query(`SELECT (SELECT count(*) FROM campaign_templates)::int AS templates, (SELECT count(*) FROM audience_contacts)::int AS contacts, (SELECT count(*) FROM jobs)::int AS jobs, (SELECT count(*) FROM sending_emails)::int AS emails`)).rows[0];
+      const before = await counts();
+      const first = (await check(definition())).result, again = (await check(definition())).result;
+      assert.deepEqual(await counts(), before);
+      const base = await flowDigest(first.definition, first.templates, first.postalAddress);
+      assert.match(base, /^[0-9a-f]{64}$/);
+      assert.equal(await flowDigest(again.definition, again.templates, again.postalAddress), base);
+      assert.notEqual(await flowDigest({ ...first.definition, name: 'Welcome to Acme, again' }, first.templates, first.postalAddress), base);
+      assert.notEqual(await flowDigest(first.definition, first.templates, first.postalAddress + '\nSuite 2'), base);
+      // Republishing the same words is still a new published revision, so the pinned copy changed.
+      const revision = await publish(ids.upgrade, 'Ready to upgrade?', '<p>Upgrade when you are ready.</p>');
+      const republished = definition(); republished.steps.upgrade.template.revision = revision;
+      const after = (await check(republished)).result;
+      assert.deepEqual(after.issues, []);
+      assert.notEqual(await flowDigest(after.definition, after.templates, after.postalAddress), base);
+      // A republished copy with new words, under an unchanged definition: only the template moved the digest.
+      const pinned = after.templates;
+      await publish(ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>');
+      const moved = (await check(republished)).result;
+      assert.equal(moved.templates.tip.published.subject, 'Two useful shortcuts');
+      assert.notEqual(await flowDigest(after.definition, moved.templates, after.postalAddress), await flowDigest(after.definition, pinned, after.postalAddress));
+    });
+  });
+});
+// ---- Flows definitions (src/flows/routes.ts): the schema, drafts, validation and simulation over HTTP ----
+describe('Flows definitions', () => {
+  // The validation fixture's workspace with the switch on (it is already Hosted). Everything rolls back.
+  async function defsOn(t: TestContext, scenario: Parameters<typeof flowsFixture>[1]) {
+    await flowsFixture(t, async fixture => {
+      fixture.runtime.config.flows = true;
+      cleanup(t, async () => { fixture.runtime.config.flows = false; });
+      await scenario(fixture);
+    });
+  }
+  const at = (day: number, hour = 9) => new Date(Date.UTC(2026, 10, 29 + day, hour)).toISOString();
+
+  test('switched off, every flow definition route answers as a path no route answers', async t => {
+    const key = await keyFixture(t), body = { definition: { name: 'Off' } };
+    for (const [method, path, payload] of [['GET', '/v1/flows/schema'], ['POST', '/v1/flows', body], ['GET', '/v1/flows'], ['GET', '/v1/flows/flw_1'], ['PUT', '/v1/flows/flw_1/draft', body],
+      ['POST', '/v1/flows/validate', body], ['POST', '/v1/flows/flw_1/simulate', { revision: 1, clock: at(0) }]] as [string, string, Json?][]) for (const credential of [key.secret, undefined]) {
+      const headers = { 'if-match': '"1"', 'Idempotency-Key': unique('flows-off') }, sibling = path.replace('/v1/flows', '/v1/flowsx');
+      const [flows, other] = [await http(method, path, credential, payload, headers), await http(method, sibling, credential, payload, headers)];
+      assert.equal(flows.status, credential ? 404 : 401, `${method} ${path}`);
+      assert.deepEqual([flows.status, flows.body.error.code, flows.body.error.message], [other.status, other.body.error.code, other.body.error.message], `${method} ${path}`);
+    }
+  });
+
+  test('switched on, the schema publishes the definition and its limits, and its example validates once it names this workspace\'s sender and templates', async t => {
+    await defsOn(t, async ({ local, definition }) => {
+      const { flowExample, flowJsonSchema } = await import('./src/flows/definition.js'), { FLOW_LIMITS } = await import('./src/flows/limits.js');
+      const schema = ok(await local('GET', '/v1/flows/schema'));
+      assert.deepEqual([schema.schemaVersion, schema.definition, schema.example], [1, flowJsonSchema(), flowExample()]);
+      assert.deepEqual([schema.limits.steps, schema.limits.sends, schema.limits.flowsPerWorkspace, schema.limits.definitionBytes], [FLOW_LIMITS.steps, FLOW_LIMITS.sends, FLOW_LIMITS.flowsPerWorkspace, FLOW_LIMITS.definitionBytes]);
+      // As published it names example ids and example.com: structurally sound, and refused only for what this workspace lacks.
+      const raw = ok(await local('POST', '/v1/flows/validate', { definition: schema.example }));
+      assert.deepEqual([raw.valid, raw.estimatedMaxSends, raw.issues.map((i: Json) => `${i.code} ${i.pointer}`).sort()],
+        [false, 3, ['FROM_NOT_VERIFIED /from', 'TEMPLATE_NOT_FOUND /steps/tip/template/id', 'TEMPLATE_NOT_FOUND /steps/upgrade/template/id', 'TEMPLATE_NOT_FOUND /steps/welcome/template/id']]);
+      assert.deepEqual(ok(await local('POST', '/v1/flows/validate', { definition: definition() })), { valid: true, issues: [], estimatedMaxSends: 3 });
+    });
+  });
+
+  test('switched on, validateFlow reports each workspace problem at its pointer, and structural and contextual faults together', async t => {
+    await defsOn(t, async ({ local, db, wid, definition, ids, publish }) => {
+      const issues = async (d: Json) => ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => `${i.code} ${i.pointer}`.trim()).sort();
+      const scoped = async (label: string, change: (d: Json) => Promise<unknown> | void, expected: string[]) => {
+        await db.query('SAVEPOINT flow_route_case');
+        try { const d = definition(); await change(d); assert.deepEqual(await issues(d), [...expected].sort(), label); }
+        finally { await db.query('ROLLBACK TO SAVEPOINT flow_route_case'); }
+      };
+      await scoped('republished after the step was written', async d => { assert.ok(await publish(ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>') > d.steps.tip.template.revision); }, ['TEMPLATE_REVISION_CHANGED /steps/tip/template/revision']);
+      await scoped('never published', async d => { d.steps.upgrade.template.id = ok(await local('POST', '/v1/templates', { name: 'Draft only' }), 201).id; }, ['TEMPLATE_NOT_PUBLISHED /steps/upgrade/template/id']);
+      await scoped('archived', () => db.query('UPDATE campaign_templates SET archived_at=now() WHERE id=$1', [ids.tip]), ['TEMPLATE_NOT_PUBLISHED /steps/tip/template/id']);
+      await scoped('unbound variable', d => { d.steps.welcome.variables = {}; }, ['UNBOUND_TEMPLATE_VARIABLE /steps/welcome/variables/firstName']);
+      await scoped('preview text with a placeholder', () => db.query(`UPDATE campaign_templates SET published=jsonb_set(published,'{previewText}','"Hi {{firstName}}"') WHERE id=$1`, [ids.welcome]), ['TEMPLATE_CONTENT_INVALID /steps/welcome/template']);
+      await scoped('no postal address', () => db.query('UPDATE workspaces SET postal_address=NULL WHERE id=$1', [wid]), ['POSTAL_ADDRESS_REQUIRED']);
+      await scoped('unverified from', d => { d.from = 'team@elsewhere.invalid'; }, ['FROM_NOT_VERIFIED /from']);
+      await scoped('unknown topic', d => { d.steps.upgrade.topicId = 'topic_missing'; }, ['TOPIC_NOT_FOUND /steps/upgrade/topicId']);
+      // Several at once, of both kinds, in one answer: graph and limit problems leave the shape intact, so the workspace is asked too.
+      await scoped('together', d => { d.from = 'team@elsewhere.invalid'; d.steps.tip.template.id = 'tpl_missing'; d.steps.waitThree.duration = 'P31D'; d.steps.stray = { type: 'exit', reason: 'completed' }; },
+        ['FROM_NOT_VERIFIED /from', 'TEMPLATE_NOT_FOUND /steps/tip/template/id', 'UNREACHABLE_STEP /steps/stray', 'WAIT_OUT_OF_RANGE /steps/waitThree/duration']);
+      // A wrong shape is all structural: nothing is asked of the workspace until the definition parses.
+      await scoped('wrong shape', d => { d.from = 'team@elsewhere.invalid'; d.caps.perContact24h = 9; }, ['CAPS_OUT_OF_RANGE /caps/perContact24h']);
+      // The shape alone wrong: structural issues, and nothing read from the workspace.
+      assert.deepEqual(ok(await local('POST', '/v1/flows/validate', { definition: { name: 'Half' } })).estimatedMaxSends, 0);
+    });
+  });
+
+  test('switched on, drafts are created, listed, read and replaced under If-Match, kept as sent even when invalid, at most 20, and a create replays its Idempotency-Key', async t => {
+    await defsOn(t, async ({ local, db, wid, definition }) => {
+      const made = await local('POST', '/v1/flows', { definition: definition() });
+      const flow = ok(made, 201);
+      assert.match(flow.id, /^flw_/); assert.equal(made.headers.get('etag'), '"1"');
+      const { id: _id, createdAt: _created, updatedAt: _updated, definition: saved, ...fields } = flow;
+      assert.deepEqual([fields, saved], [{ workspaceId: wid, name: 'Welcome to Acme', state: 'draft', revision: 1, live: null, pendingReview: null }, definition()]);
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}`)), flow);
+      assert.deepEqual(ok(await local('GET', '/v1/flows')).data, [{ id: flow.id, createdAt: flow.createdAt, updatedAt: flow.updatedAt, ...fields }]);
+      // Replaced only from the revision it is at, quoted or bare; the name follows the definition.
+      const put = (d: Json, ifMatch?: string) => local('PUT', `/v1/flows/${flow.id}/draft`, { definition: d }, undefined, ifMatch === undefined ? {} : { 'if-match': ifMatch });
+      const second = await put({ ...definition(), name: 'Welcome, take two' }, '"1"');
+      assert.deepEqual([ok(second).revision, ok(second).name, second.headers.get('etag')], [2, 'Welcome, take two', '"2"']);
+      assert.match(error(await put(definition(), '"1"'), 409, 'VERSION_CONFLICT').message, /revision 2, not 1/);
+      assert.equal(error(await put(definition()), 422, 'VALIDATION_FAILED').field, 'if-match');
+      // Kept as sent: an incomplete draft, and one without a usable name.
+      assert.deepEqual([ok(await put({ steps: {} }, '2')).revision, ok(await local('GET', `/v1/flows/${flow.id}`)).name, ok(await local('GET', `/v1/flows/${flow.id}`)).definition], [3, 'Untitled flow', { steps: {} }]);
+      // Too large or too deep is refused before it is kept.
+      assert.equal(error(await put({ name: 'Big', note: 'x'.repeat(66_000) }, '3'), 422, 'VALIDATION_FAILED').field, 'definition');
+      let deep: Json = {}; for (let i = 0; i < 40; i++) deep = { deep };
+      assert.equal(error(await local('POST', '/v1/flows', { definition: deep }), 422, 'VALIDATION_FAILED').field, 'definition');
+      // A create with an Idempotency-Key, repeated, is the same flow.
+      const key = { 'Idempotency-Key': unique('flows-create') }, once = ok(await local('POST', '/v1/flows', { definition: { name: 'Keyed' } }, undefined, key), 201);
+      const twice = await local('POST', '/v1/flows', { definition: { name: 'Keyed' } }, undefined, key);
+      assert.deepEqual([ok(twice, 201).id, twice.headers.get('idempotent-replayed')], [once.id, 'true']);
+      // 20 a workspace: the 21st is refused, and nothing is kept for it.
+      const count = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
+      while (await count() < 20) ok(await local('POST', '/v1/flows', { definition: { name: 'Filler' } }), 201);
+      error(await local('POST', '/v1/flows', { definition: { name: 'One too many' } }), 409, 'FLOW_LIMIT_REACHED');
+      assert.equal(await count(), 20);
+      // Pages by ID, every flow once.
+      const first = ok(await local('GET', '/v1/flows?limit=15')), rest = ok(await local('GET', `/v1/flows?limit=15&cursor=${first.nextCursor}`));
+      assert.deepEqual([first.data.length, rest.data.length, rest.nextCursor, new Set([...first.data, ...rest.data].map((f: Json) => f.id)).size], [15, 5, null, 20]);
+    });
+  });
+
+  test('switched on, another workspace\'s flow is not found, and its templates are not this workspace\'s to name', async t => {
+    await defsOn(t, async ({ local, db, definition }) => {
+      const other = unique('flows-other'), theirs = 'flw_' + randomUUID().replaceAll('-', '');
+      await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [other]);
+      await db.query(`INSERT INTO flows(workspace_id,id,name,draft,created_by) VALUES ($1,$2,'Theirs',$3,'k')`, [other, theirs, JSON.stringify(definition())]);
+      await db.query(`INSERT INTO campaign_templates(id,workspace_id,draft,published,published_revision) VALUES ($1,$2,$3,$3,2)`, ['tpl_' + other, other, JSON.stringify({ name: 'Theirs', description: '', subject: 'Theirs', replyTo: [], html: '<p>Theirs.</p>', attachments: [] })]);
+      error(await local('GET', `/v1/flows/${theirs}`), 404, 'NOT_FOUND');
+      error(await local('PUT', `/v1/flows/${theirs}/draft`, { definition: { name: 'Mine now' } }, undefined, { 'if-match': '1' }), 404, 'NOT_FOUND');
+      error(await local('POST', `/v1/flows/${theirs}/simulate`, { revision: 1, clock: at(0) }), 404, 'NOT_FOUND');
+      assert.deepEqual(ok(await local('GET', '/v1/flows')).data, []);
+      assert.equal((await db.query('SELECT name FROM flows WHERE id=$1', [theirs])).rows[0].name, 'Theirs');
+      const d = definition(); d.steps.tip.template = { id: 'tpl_' + other, revision: 2 };
+      assert.deepEqual(ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => i.code), ['TEMPLATE_NOT_FOUND']);
+    });
+  });
+
+  test('switched on, simulateFlow gives the welcome flow\'s three timelines from the published templates and writes nothing', async t => {
+    await defsOn(t, async ({ local, db, wid, definition, ids, publish, runtime }) => {
+      const { flowDigest, validateDefinition } = await import('./src/flows/validate.js');
+      const flow = ok(await local('POST', '/v1/flows', { definition: definition() }), 201), rev = (node: string) => definition().steps[node].template.revision;
+      const simulate = (extra: Json = {}) => local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: at(0), contact: { properties: { firstName: 'Lee' } }, ...extra });
+      const sent = (day: number, node: 'welcome' | 'upgrade' | 'tip', subject: string, nextAt?: string) => ({ at: at(day), node, result: 'sent', subject, templateId: ids[node], templateRevision: rev(node), ...nextAt ? { nextAt } : {} });
+      const waited = (day: number, node: string, until: number) => ({ at: at(day), node, result: 'waited', nextAt: at(until) });
+      const tables = ['flows', 'audience_contacts', 'audience_contact_tags', 'flow_events', 'flow_input_receipts', 'jobs', 'sending_emails', 'sending_idempotency'];
+      const rows = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].count)])));
+      const before = await rows();
+      // Signed up on 29 Nov at 09:00: welcome then, the upgrade on 1 Dec, the tip on 4 Dec.
+      const free = ok(await simulate());
+      assert.deepEqual(free.timeline, [sent(0, 'welcome', 'Welcome, Lee', at(2)), waited(0, 'waitTwo', 2), sent(2, 'upgrade', 'Ready to upgrade?', at(5)), waited(2, 'waitThree', 5), sent(5, 'tip', 'One useful shortcut'), { at: at(5), node: 'done', result: 'completed' }]);
+      assert.equal(free.truncated, false);
+      // Tagged upgraded on 30 Nov: the upgrade email is skipped, the tip still comes.
+      const tagged = ok(await simulate({ changes: [{ at: at(1), patch: { addTags: ['upgraded'] } }] }));
+      assert.deepEqual(tagged.timeline, [sent(0, 'welcome', 'Welcome, Lee', at(2)), waited(0, 'waitTwo', 2), { at: at(2), node: 'upgrade', result: 'skipped', reason: 'tag:upgraded' }, waited(2, 'waitThree', 5), sent(5, 'tip', 'One useful shortcut'), { at: at(5), node: 'done', result: 'completed' }]);
+      // Unsubscribed on 30 Nov: the run ends when the wait falls due, and nothing is sent after it.
+      const gone = ok(await simulate({ changes: [{ at: at(1), patch: { consent: 'unsubscribed' } }] }));
+      assert.deepEqual(gone.timeline, [sent(0, 'welcome', 'Welcome, Lee', at(2)), waited(0, 'waitTwo', 2), { at: at(2), node: 'waitTwo', result: 'exited', reason: 'unsubscribed' }]);
+      // The default person has no first name: the step's fallback. Unknown consent never enters. A stop before the end is truncated.
+      assert.equal(ok(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: at(0) })).timeline[0].subject, 'Welcome, there');
+      assert.deepEqual(ok(await simulate({ contact: { consent: 'unknown' } })).timeline, [{ at: at(0), node: 'welcome', result: 'not_enrolled', reason: 'consent_missing' }]);
+      assert.deepEqual([ok(await simulate({ until: at(1) })).truncated, ok(await simulate({ until: at(1) })).timeline.length], [true, 2]);
+      // The digest is what an approval binds: the same read gives the same one, a republished template another.
+      const checked = await validateDefinition(runtime, runtime.db, wid, definition());
+      assert.equal(free.digest, await flowDigest(checked.definition!, checked.templates, checked.postalAddress)); assert.equal(tagged.digest, free.digest);
+      assert.deepEqual(await rows(), before, 'simulating writes nothing');
+      // A stale revision, and a draft that does not validate, are refused.
+      error(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 2, clock: at(0) }), 409, 'VERSION_CONFLICT');
+      await publish(ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>');
+      const stale = error(await simulate(), 422, 'FLOW_INVALID');
+      assert.deepEqual(stale.details.map((i: Json) => `${i.code} ${i.pointer}`), ['TEMPLATE_REVISION_CHANGED /steps/tip/template/revision']);
+      // Pointed at the new revision, it simulates again, with another digest; changes out of time order are refused.
+      const fixed = definition(); fixed.steps.tip.template.revision = (await db.query('SELECT published_revision FROM campaign_templates WHERE id=$1', [ids.tip])).rows[0].published_revision;
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: fixed }, undefined, { 'if-match': '"1"' }));
+      const republished = ok(await simulate({ revision: 2 }));
+      assert.deepEqual([republished.timeline.at(-2).subject, republished.digest === free.digest], ['Two useful shortcuts', false]);
+      assert.equal(error(await simulate({ revision: 2, changes: [{ at: at(2), patch: {} }, { at: at(1), patch: {} }] }), 422, 'SIMULATION_INPUT_INVALID').field, 'changes.1.at');
+    });
+  });
+
+  test('switched on, a read-only key reads and checks flows but cannot save one, and a key limited to sender domains reaches none', async t => {
+    await defsOn(t, async ({ local, request, definition }) => {
+      const key = async (body: Json) => { const made = ok(await local('POST', '/v1/api-keys', { name: unique('flows-key'), ...body }), 201); secrets.add(made.secret); return made.secret as string; };
+      const [reader, limited] = [await key({ permissions: ['read'] }), await key({ permissions: ['read', 'send', 'manage'], domains: ['flows.invalid'] })];
+      const flow = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      ok(await request('GET', `/v1/flows/${flow.id}`, reader)); ok(await request('POST', '/v1/flows/validate', reader, { definition: definition() }));
+      ok(await request('POST', `/v1/flows/${flow.id}/simulate`, reader, { revision: 1, clock: at(0) }));
+      const refused = error(await request('POST', '/v1/flows', reader, { definition: definition() }), 403, 'PERMISSION_DENIED').required;
+      assert.deepEqual([refused.permission, refused.level], ['audience', 'write']);
+      error(await request('PUT', `/v1/flows/${flow.id}/draft`, reader, { definition: definition() }, { 'if-match': '1' }), 403, 'PERMISSION_DENIED');
+      for (const [method, path] of [['GET', '/v1/flows'], ['GET', `/v1/flows/${flow.id}`], ['POST', '/v1/flows/validate']])
+        assert.match(error(await request(method, path, limited, method === 'GET' ? undefined : { definition: definition() }), 403, 'UNRESTRICTED_KEY_REQUIRED').message, /The workspace audience needs/, path);
+    });
+  });
+
+  // ---- review round 1: bodies bounded before anything costly, keys left free by refusals, sendable templates ----
+  // A body as raw text, from the dashboard session: some of these are deeper than JSON.stringify can write.
+  const rawAs = (fetch: (request: Request) => Promise<Response>) => async (method: string, path: string, text: string, headers: Record<string, string> = {}): Promise<Reply> => {
+    const response = await fetch(new Request(PUBLIC_ORIGIN + path, { method, headers: { origin: PUBLIC_ORIGIN, cookie: manager!.cookie, 'x-bane-environment': 'live', 'content-type': 'application/json', ...headers }, body: text }));
+    return { status: response.status, body: await response.json(), headers: response.headers };
+  };
+
+  test('switched on, a create too deep or too large to store is refused 422, logs no error and leaves its Idempotency-Key free', async t => {
+    await defsOn(t, async ({ local, db, wid, fetch }) => {
+      const raw = rawAs(fetch), count = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
+      const keyed = (key: string) => ({ 'Idempotency-Key': key });
+      // 10,000 levels in about 20 KB: refused by the draft's depth bound, before the key is hashed or claimed.
+      const errors = t.mock.method(console, 'error', () => {});
+      const deep = error(await raw('POST', '/v1/flows', '{"definition":{"a":' + '['.repeat(10_000) + ']'.repeat(10_000) + '}}', keyed('flows-deep')), 422, 'VALIDATION_FAILED');
+      errors.mock.restore();
+      assert.equal(deep.field, 'definition');
+      assert.deepEqual(errors.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes('"level":"error"')), []);
+      const made = await local('POST', '/v1/flows', { definition: { name: 'After deep' } }, undefined, keyed('flows-deep'));
+      assert.deepEqual([made.status, made.headers.get('idempotent-replayed')], [201, null]);
+      // A replay is the same answer, ETag included.
+      const again = await local('POST', '/v1/flows', { definition: { name: 'After deep' } }, undefined, keyed('flows-deep'));
+      assert.deepEqual([ok(again, 201), again.headers.get('idempotent-replayed'), again.headers.get('etag')], [ok(made, 201), 'true', '"1"']);
+      // A draft that merely looks like it holds a secret (a token field, 20 levels down) is replayed like any other.
+      let nested: Json = { token: 'nm_looks_like_a_key' }; for (let i = 0; i < 20; i++) nested = { a: nested };
+      const secretish = ok(await local('POST', '/v1/flows', { definition: { name: 'Nested', nested } }, undefined, keyed('flows-nested')), 201);
+      assert.equal(ok(await local('POST', '/v1/flows', { definition: { name: 'Nested', nested } }, undefined, keyed('flows-nested')), 201).id, secretish.id);
+      // 450 copies of 1e308: 3 KiB as sent, 140 KB once jsonb writes each in full. Refused on create, update and validate.
+      const wide = { name: 'Wide', a: Array(450).fill(1e308) }, before = await count();
+      assert.equal(error(await local('POST', '/v1/flows', { definition: wide }, undefined, keyed('flows-wide')), 422, 'VALIDATION_FAILED').field, 'definition');
+      ok(await local('POST', '/v1/flows', { definition: { name: 'After wide' } }, undefined, keyed('flows-wide')), 201);
+      assert.equal(error(await local('PUT', `/v1/flows/${made.body.id}/draft`, { definition: wide }, undefined, { 'if-match': '1' }), 422, 'VALIDATION_FAILED').field, 'definition');
+      error(await local('POST', '/v1/flows/validate', { definition: wide }), 422, 'VALIDATION_FAILED');
+      assert.equal(await count(), before + 1);
+      // The table's own size check, made small here, is the same refusal should a draft ever pass the count and not fit.
+      await db.query('SAVEPOINT flows_small_table');
+      try {
+        await db.query("ALTER TABLE flows DROP CONSTRAINT flows_draft_size, ADD CONSTRAINT flows_draft_size CHECK (octet_length(draft::text) <= 200) NOT VALID");
+        const big = { name: 'Big enough', note: 'x'.repeat(300) };
+        assert.equal(error(await local('POST', '/v1/flows', { definition: big }, undefined, keyed('flows-table')), 422, 'VALIDATION_FAILED').field, 'definition');
+        ok(await local('POST', '/v1/flows', { definition: { name: 'Fits' } }, undefined, keyed('flows-table')), 201);
+        assert.equal(error(await local('PUT', `/v1/flows/${made.body.id}/draft`, { definition: big }, undefined, { 'if-match': '1' }), 422, 'VALIDATION_FAILED').field, 'definition');
+      } finally { await db.query('ROLLBACK TO SAVEPOINT flows_small_table'); }
+    });
+  });
+
+  test('switched on, If-Match takes only the revision itself, and a create replays its key once the workspace is at its limit', async t => {
+    await defsOn(t, async ({ local, db, wid }) => {
+      const flow = ok(await local('POST', '/v1/flows', { definition: { name: 'Matched' } }), 201);
+      const put = (ifMatch: string) => local('PUT', `/v1/flows/${flow.id}/draft`, { definition: { name: 'Matched' } }, undefined, { 'if-match': ifMatch });
+      for (const ifMatch of ['*', '"01"', '"1.0"', '" 1"', '2']) error(await put(ifMatch), 409, 'VERSION_CONFLICT');
+      assert.equal(ok(await put('W/"1"')).revision, 2);
+      const count = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
+      while (await count() < 19) ok(await local('POST', '/v1/flows', { definition: { name: 'Filler' } }), 201);
+      const key = { 'Idempotency-Key': unique('flows-last') }, last = ok(await local('POST', '/v1/flows', { definition: { name: 'Last' } }, undefined, key), 201);
+      const replay = await local('POST', '/v1/flows', { definition: { name: 'Last' } }, undefined, key);
+      assert.deepEqual([ok(replay, 201).id, replay.headers.get('idempotent-replayed')], [last.id, 'true']);
+      error(await local('POST', '/v1/flows', { definition: { name: 'Over' } }), 409, 'FLOW_LIMIT_REACHED');
+    });
+  });
+
+  test('switched on, a published template that cannot be sent is TEMPLATE_CONTENT_INVALID at its step, and a draft naming one is not simulated', async t => {
+    await defsOn(t, async ({ local, db, definition, ids }) => {
+      const found = async (d: Json) => ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => [`${i.code} ${i.pointer}`, i.message]);
+      // Published straight after it was made: no subject and no body, which a template may be and a send may not.
+      const blank = ok(await local('POST', '/v1/templates', { name: 'Blank' }), 201);
+      ok(await local('POST', `/v1/templates/${blank.id}/publish`, { revision: ok(await local('GET', `/v1/templates/${blank.id}`)).revision }));
+      const blankDraft = definition(); blankDraft.steps.upgrade.template = { id: blank.id, revision: (await db.query('SELECT published_revision FROM campaign_templates WHERE id=$1', [blank.id])).rows[0].published_revision };
+      const issues = await found(blankDraft);
+      assert.deepEqual(issues.map((i: string[]) => i[0]), ['TEMPLATE_CONTENT_INVALID /steps/upgrade/template', 'TEMPLATE_CONTENT_INVALID /steps/upgrade/template']);
+      assert.match(issues[0][1], new RegExp(`^Template ${blank.id} cannot be sent: it has no subject\\. Fix it and publish it again\\.$`));
+      assert.match(issues[1][1], /it has no content to send\./);
+      // Each refusal of the send schema itself, made in the published copy.
+      const scoped = async (label: string, change: string, message: RegExp) => {
+        await db.query('SAVEPOINT flow_unsendable');
+        try {
+          await db.query(`UPDATE campaign_templates SET published=${change} WHERE id=$1`, [ids.upgrade]);
+          const got = await found(definition());
+          assert.deepEqual(got.map((i: string[]) => i[0]), ['TEMPLATE_CONTENT_INVALID /steps/upgrade/template'], label); assert.match(got[0][1], message, label);
+        } finally { await db.query('ROLLBACK TO SAVEPOINT flow_unsendable'); }
+      };
+      await scoped('subject of spaces', `jsonb_set(published,'{subject}','"   "')`, /it has no subject\./);
+      await scoped('subject with a line break', `jsonb_set(published,'{subject}','"Ready\\nto upgrade?"')`, /its subject has a line break\./);
+      await scoped('subject too long', `jsonb_set(published,'{subject}',to_jsonb(repeat('x', 999)))`, /its subject is longer than 998 characters\./);
+      await scoped('no body', `published - 'html'`, /it has no content to send\./);
+      const flow = ok(await local('POST', '/v1/flows', { definition: blankDraft }), 201);
+      const refused = error(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: at(0) }), 422, 'FLOW_INVALID');
+      assert.deepEqual(refused.details.map((i: Json) => `${i.code} ${i.pointer}`), ['TEMPLATE_CONTENT_INVALID /steps/upgrade/template', 'TEMPLATE_CONTENT_INVALID /steps/upgrade/template']);
+    });
+  });
+
+  test('switched on, every request under /v1/flows is bounded at 256 KiB before it is parsed, and a large flat list is refused at once', async t => {
+    await defsOn(t, async ({ local, request, definition }) => {
+      const reader = ok(await local('POST', '/v1/api-keys', { name: unique('flows-reader'), permissions: ['read'] }), 201).secret as string; secrets.add(reader);
+      const list = (bytes: number) => ({ definition: { a: Array(Math.floor(bytes / 2)).fill(0) } });
+      // A read-only key's 1 MiB validate, and a 300 KiB draft: neither body reaches a parser.
+      assert.match(error(await request('POST', '/v1/flows/validate', reader, list(1024 * 1024)), 413, 'REQUEST_TOO_LARGE').message, /256 KiB/);
+      const flow = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      error(await local('PUT', `/v1/flows/${flow.id}/draft`, list(300 * 1024), undefined, { 'if-match': '1' }), 413, 'REQUEST_TOO_LARGE');
+      // 200 KiB of one flat list fits the raw bound and is refused on its length, before any entry is read.
+      const started = performance.now(), flat = error(await request('POST', '/v1/flows/validate', reader, list(200 * 1024)), 422, 'VALIDATION_FAILED');
+      assert.deepEqual([flat.field, performance.now() - started < 500], ['definition', true]);
+    });
+  });
+
+  test('switched off, a large body to a flows route gets what a path no route answers gets', async t => {
+    const key = await keyFixture(t), big = { definition: { a: Array(512 * 1024).fill(0) } };
+    for (const [method, path] of [['POST', '/v1/flows/validate'], ['PUT', '/v1/flows/flw_1/draft']]) {
+      const [flows, other] = [await http(method, path, key.secret, big, { 'if-match': '1' }), await http(method, path.replace('/v1/flows', '/v1/flowsx'), key.secret, big, { 'if-match': '1' })];
+      assert.deepEqual([flows.status, flows.body.error.code, flows.body.error.message], [other.status, other.body.error.code, other.body.error.message], path);
+    }
+  });
+});
+
 describe('Lists, compound segments, imports and exports', () => {
   test('memberships are idempotent, pagination is stable, compound rules and unknown-history exclusions affect counts', async t => {
     const key = await keyFixture(t);
@@ -17921,7 +18567,9 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         'createRoute', 'createRuleFromRecipe', 'createEndpoint', 'createInboxConnection', 'createInbox', 'createInboxFolder', 'createInboxAppPassword', 'createInboundSubdomain', 'createInboundAddress', 'createInboundWebhook',
         'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink',
         // Keep their receipts in flow_input_receipts for 30 days (src/flows/inputs.ts), never here.
-        'identifyContact', 'trackAppEvent'];
+        'identifyContact', 'trackAppEvent',
+        // A create the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
+        'createFlow'];
       assert.deepEqual([...routes.keys()].sort(), [...expires, ...kept].sort(), 'every route that takes an Idempotency-Key is classified');
       // Paths one step off a send route.
       const near = ['/v1/campaigns/id1/id2/test', '/v1/campaigns/test', '/v1/domains/id1/id2/test-send', '/v1/inbound/threads/id1', '/v1/inbound/threads/id1/id2/reply',

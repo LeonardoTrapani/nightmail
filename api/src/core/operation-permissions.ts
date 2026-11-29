@@ -93,6 +93,9 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   previewContactImport: needs('audience', 'write', 'workspace'), listContactImports: needs('audience', 'read', 'workspace'), getContactImport: needs('audience', 'read', 'workspace'),
   commitContactImport: needs('audience', 'write', 'workspace'),
   identifyContact: needs('audience', 'write', 'workspace'), trackAppEvent: needs('audience', 'write', 'workspace'),
+  getFlowSchema: needs('audience', 'read', 'workspace'), listFlows: needs('audience', 'read', 'workspace'), getFlow: needs('audience', 'read', 'workspace'),
+  validateFlow: needs('audience', 'read', 'workspace'), simulateFlow: needs('audience', 'read', 'workspace'),
+  createFlow: needs('audience', 'write', 'workspace', adminLasting), updateFlowDraft: needs('audience', 'write', 'workspace', adminLasting),
   queryAudience: needs('audience', 'read', 'workspace'), planAudienceMutation: needs('audience', 'write', 'workspace', admin), applyAudiencePlan: needs('audience', 'write', 'workspace', admin),
   // Templates and their assets. Any key reads them, one limited to sender domains included; changing them takes the whole workspace.
   listCampaignTemplates: needs('audience', 'read'), createCampaignTemplate: needs('audience', 'write', 'workspace'), getCampaignTemplate: needs('audience', 'read'),

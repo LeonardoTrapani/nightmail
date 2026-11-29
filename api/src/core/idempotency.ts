@@ -140,8 +140,8 @@ export async function idempotent<T extends Record<string, unknown>>(db: Database
 }
 
 /**
- * Every create accepts Idempotency-Key. Sends, uploads, thread starts and replies, campaign drafts and launches and
- * domain creation use idempotent() in their own handlers; this middleware covers the rest. Its claim commits before
+ * Every create accepts Idempotency-Key. Sends, uploads, thread starts and replies, campaign drafts and launches,
+ * domain creation and flows use idempotent() in their own handlers; this middleware covers the rest. Its claim commits before
  * the handler runs, so a duplicate sees it in flight. A committed reservation prevents a second create if the
  * worker loses the result after the handler commits. A handler that fails after it attempted a database write may
  * have committed (a lost acknowledgement, a failed read after the write), so its key keeps an unknown outcome

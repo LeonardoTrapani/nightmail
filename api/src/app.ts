@@ -99,7 +99,10 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
         const [{ registerAudience }, { registerTopics }, { registerFlowInputs }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js'), import('./flows/inputs.js')]);
         return (target: App) => { registerAudience(target); registerTopics(target); registerFlowInputs(target); };
       }
-      case 'flows': return (await import('./flows/events.js')).registerAppEvents;
+      case 'flows': {
+        const [{ registerAppEvents }, { registerFlows }] = await Promise.all([import('./flows/events.js'), import('./flows/routes.js')]);
+        return (target: App) => { registerAppEvents(target); registerFlows(target); };
+      }
       case 'audience-query': return (await import('./audience/query.js')).registerAudienceQuery;
       case 'newsletters': return (await import('./campaigns/newsletters.js')).registerNewsletters;
       case 'templates': return (await import('./sending/templates.js')).registerTemplates;
@@ -154,6 +157,15 @@ const ROUTE_HINTS: [RegExp, RegExp, string][] = [
 ];
 /** A flows route while flows are off (flows/gate.ts): it answers as a path no route answers. */
 const flowsOff = (c: Ctx) => !c.env?.config?.flows && flowsRoute(c.req.method, c.req.path);
+// Matched routes whose raw body is bounded below the 12 MiB default before anything parses it ('*' is any method). A
+// route switched off is not matched, so it keeps the unknown-route bound.
+const BODY_LIMITS: [method: string, path: RegExp, bytes: number][] = [
+  // An app event is at most 8 KiB of JSON (flows/events.ts): its raw body is bounded as an unknown route's is.
+  ['POST', /^\/v1\/app-events$/, 64 * 1024],
+  // A flow definition is at most 64 KiB of JSON (flows/routes.ts boundedDraft): no flows route, now or later, takes more than this.
+  ['*', /^\/v1\/flows(?:\/|$)/, 256 * 1024],
+];
+const bodyLimit = (c: Ctx) => BODY_LIMITS.find(([method, path]) => (method === '*' || method === c.req.method) && path.test(c.req.path))?.[2];
 const routeHint = (method: string, path: string) => { const hint = ROUTE_HINTS.find(([m, p]) => m.test(method) && p.test(path)); return hint ? ` ${hint[2]}` : ''; };
 export function unmatchedTemplate(path: string) {
   // Empty segments stay (a trailing or doubled slash is often the whole mistake: POST /v1/domains/ matches nothing).
@@ -390,8 +402,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
       // The raw-byte attachment upload reads and bounds its own body (a whole file, up to 25 MiB) once it holds the
       // isolate memory for it (sending/mime.ts), so it is not buffered here first.
       if (!(c.req.method==='POST' && c.req.path==='/v1/attachments/upload' && c.get('actor')))
-        // An app event is at most 8 KiB of JSON (flows/events.ts): its raw body is bounded as an unknown route's is.
-        await boundRequestBody(c,snsIngress(c.req.path)||c.req.path==='/v1/billing/stripe'?512*1024:matched && c.get('actor') && !(c.req.method==='POST' && c.req.path==='/v1/app-events')?undefined:64*1024);
+        await boundRequestBody(c,snsIngress(c.req.path)||c.req.path==='/v1/billing/stripe'?512*1024:matched && c.get('actor')?bodyLimit(c):64*1024);
     }
     // Reserve isolate memory for contact-import previews before Hono parses the 5 MiB JSON body (after boundRequestBody
     // finished reading the wire bytes, so stalled slow uploads never hold a lease). Check domain scope, editContent
@@ -550,8 +561,8 @@ export async function createOpenApiApp(): Promise<App> {
     import('./mailbox/routes.js'), import('./auth/workspaces.js'), import('./ses/byo/connections.js'), import('./mcp/server.js'), import('./analytics/public-stats.js'), import('./domains/overview-setup.js'), import('./operator/routes.js'),
     import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js'),
   ]));
-  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }, { registerAppEvents }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js'), import('./flows/events.js')]));
-  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAppEvents(full); registerAudienceQuery(full); registerNewsletters(full);
+  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }, { registerAppEvents }, { registerFlows }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js'), import('./flows/events.js'), import('./flows/routes.js')]));
+  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAppEvents(full); registerFlows(full); registerAudienceQuery(full); registerNewsletters(full);
   registerTemplates(full); registerSending(full); registerOperations(full); registerSesRegions(full); registerMailbox(full);
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);

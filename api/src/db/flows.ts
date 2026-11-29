@@ -17,3 +17,8 @@ export const flowEvents = pgTable('flow_events', { ...scope(), id: text('id').no
   t => [primaryKey({ columns: [t.workspaceId, t.id] }), index('flow_events_contact').on(t.workspaceId, t.contactId, t.name, t.occurredAt.desc()), index('flow_events_received').on(t.receivedAt)]);
 export const flowInputUsage = pgTable('flow_input_usage', { ...scope(), day: date('day', { mode: 'string' }).notNull(), events: integer('events').notNull().default(0) },
   t => [primaryKey({ columns: [t.workspaceId, t.day] })]);
+// A workspace's flows (src/flows/routes.ts, migration 601): each one's draft, and once activation exists its live version.
+export const flows = pgTable('flows', { ...scope(), id: text('id').notNull(), name: text('name').notNull(), state: text('state').$type<'draft' | 'active' | 'paused'>().notNull().default('draft'),
+  revision: integer('revision').notNull().default(1), draft: jsonb('draft').$type<Record<string, unknown>>().notNull(), liveVersion: integer('live_version'), triggerKind: text('trigger_kind'), triggerKey: text('trigger_key'),
+  activatedAt: at('activated_at'), createdBy: text('created_by').notNull(), createdAt: at('created_at').notNull().defaultNow(), updatedAt: at('updated_at').notNull().defaultNow() },
+  t => [primaryKey({ columns: [t.workspaceId, t.id] }), index('flows_active_trigger').on(t.workspaceId, t.triggerKind, t.triggerKey).where(sql`${t.state} = 'active'`)]);

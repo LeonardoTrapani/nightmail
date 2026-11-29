@@ -70,6 +70,7 @@ SKIP.retryInboundWebhookDelivery='Requires an exhausted run-owned inbound delive
 SKIP.sendFeedback='Files a ticket in the support inbox that staff read; covered by isolated acceptance.';
 SKIP.identifyContact='Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
 SKIP.trackAppEvent='Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
+for (const op of ['getFlowSchema', 'createFlow', 'updateFlowDraft', 'listFlows', 'getFlow', 'validateFlow', 'simulateFlow'] as const) SKIP[op] = 'Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
 // The receiving MVP (routing, rules, endpoints, agent inboxes) is exercised end to end by the isolated acceptance
 // suite. Live steps need a run-owned receiving host and the R2 mail store on dev; until then each operation is
 // listed here by ID so the report shows it as skipped, never silently covered.

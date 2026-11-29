@@ -63,6 +63,13 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `updateTopic` | `lists` · `updateTopic` · sending |
 | `identifyContact` | `flows` · `identify` · sending |
 | `trackAppEvent` | `flows` · `trackEvent` · sending |
+| `getFlowSchema` | `flows` · `schema` · sending |
+| `createFlow` | `flows` · `create` · sending |
+| `listFlows` | `flows` · `list` · sending |
+| `getFlow` | `flows` · `get` · sending |
+| `updateFlowDraft` | `flows` · `updateDraft` · sending |
+| `validateFlow` | `flows` · `validate` · sending |
+| `simulateFlow` | `flows` · `simulate` · sending |
 | `queryAudience` | `audience` · `query` · sending |
 | `planAudienceMutation` | `audience` · `plan` · sending |
 | `applyAudiencePlan` | `audience` · `apply` · sending |

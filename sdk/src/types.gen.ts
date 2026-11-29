@@ -1225,6 +1225,216 @@ export type TrackAppEventInput = {
  */
 export type AppEventName = string;
 
+export type FlowSchema = {
+    schemaVersion: 1;
+    /**
+     * The JSON Schema (2020-12) of exactly what this release accepts.
+     */
+    definition: {
+        [key: string]: unknown;
+    };
+    limits: {
+        definitionBytes: number;
+        steps: number;
+        sends: number;
+        waitMinMs: number;
+        waitMaxMs: number;
+        runMaxMs: number;
+        flowsPerWorkspace: number;
+        activeFlowsPerEvent: number;
+        pilotEnrollments: number;
+    };
+    /**
+     * The welcome flow: three emails, the second skipped for a person tagged upgraded.
+     */
+    example: {
+        [key: string]: unknown;
+    };
+};
+
+export type Flow = {
+    id: string;
+    workspaceId: string;
+    /**
+     * The definition’s name, or Untitled flow while it has none.
+     */
+    name: string;
+    state: 'draft' | 'active' | 'paused';
+    /**
+     * Counts saves of the draft; send it as If-Match to updateFlowDraft and as revision to simulateFlow.
+     */
+    revision: number;
+    /**
+     * The version people are enrolled in, or null while the flow has never been activated.
+     */
+    live: {
+        version: number;
+        digest: string;
+        publishedAt: string;
+    } | null;
+    /**
+     * An activation waiting for a person to confirm it, or null.
+     */
+    pendingReview: {
+        id: string;
+        kind: 'activate' | 'resume';
+        expiresAt: string;
+        reviewUrl: string;
+    } | null;
+    createdAt: string;
+    updatedAt: string;
+    /**
+     * The draft as last saved.
+     */
+    definition: {
+        [key: string]: unknown;
+    };
+};
+
+export type FlowDraftInput = {
+    /**
+     * A flow definition (getFlowSchema has its JSON Schema and an example), at most 64 KiB of JSON. A draft may be incomplete or invalid; validateFlow lists its problems.
+     */
+    definition: {
+        [key: string]: unknown;
+    };
+};
+
+export type FlowSummary = {
+    id: string;
+    workspaceId: string;
+    /**
+     * The definition’s name, or Untitled flow while it has none.
+     */
+    name: string;
+    state: 'draft' | 'active' | 'paused';
+    /**
+     * Counts saves of the draft; send it as If-Match to updateFlowDraft and as revision to simulateFlow.
+     */
+    revision: number;
+    /**
+     * The version people are enrolled in, or null while the flow has never been activated.
+     */
+    live: {
+        version: number;
+        digest: string;
+        publishedAt: string;
+    } | null;
+    /**
+     * An activation waiting for a person to confirm it, or null.
+     */
+    pendingReview: {
+        id: string;
+        kind: 'activate' | 'resume';
+        expiresAt: string;
+        reviewUrl: string;
+    } | null;
+    createdAt: string;
+    updatedAt: string;
+};
+
+export type FlowValidation = {
+    valid: boolean;
+    /**
+     * Every problem at once, structural and against this workspace (sender, postal address, templates, topics).
+     */
+    issues: Array<FlowIssue>;
+    /**
+     * The most emails one person can get from one run; 0 while the definition’s shape is wrong.
+     */
+    estimatedMaxSends: number;
+};
+
+export type FlowIssue = {
+    /**
+     * A JSON Pointer into the definition; empty for the workspace as a whole.
+     */
+    pointer: string;
+    /**
+     * The step it is about.
+     */
+    node?: string;
+    code: string;
+    message: string;
+    hint?: string;
+};
+
+export type FlowSimulation = {
+    /**
+     * What a person approving this draft would approve: the definition with today’s published templates and the postal address, as sha256 hex.
+     */
+    digest: string;
+    timeline: Array<{
+        at: string;
+        node: string;
+        result: 'sent' | 'skipped' | 'waited' | 'completed' | 'exited' | 'not_enrolled';
+        reason?: string;
+        /**
+         * The subject as this person would get it.
+         */
+        subject?: string;
+        templateId?: string;
+        templateRevision?: number;
+        nextAt?: string;
+    }>;
+    /**
+     * The clock reached until before the run ended.
+     */
+    truncated: boolean;
+};
+
+export type SimulateFlowInput = {
+    /**
+     * The draft revision you read: a different one is 409 VERSION_CONFLICT.
+     */
+    revision: number;
+    /**
+     * When the event arrives, and the simulated clock starts.
+     */
+    clock: string;
+    /**
+     * A made-up person; no contact is read. Defaults: lee@example.com, no name, properties or tags, consent subscribed, not suppressed.
+     */
+    contact?: {
+        email?: string;
+        name?: string;
+        properties?: {
+            [key: string]: string | number | boolean | null;
+        };
+        tags?: Array<ContactTag>;
+        consent?: 'subscribed' | 'unknown' | 'unsubscribed';
+        suppressed?: boolean;
+    };
+    /**
+     * The event’s properties.
+     */
+    trigger?: {
+        properties?: {
+            [key: string]: string | number | boolean | null;
+        };
+    };
+    /**
+     * What happens to the person and when, in time order (at most 100). A change at the same instant as a step applies first.
+     */
+    changes?: Array<{
+        at: string;
+        patch: {
+            addTags?: Array<ContactTag>;
+            removeTags?: Array<ContactTag>;
+            properties?: {
+                [key: string]: string | number | boolean | null;
+            };
+            consent?: 'subscribed' | 'unknown' | 'unsubscribed';
+            suppressed?: boolean;
+            deleted?: boolean;
+        };
+    }>;
+    /**
+     * Where the clock stops, at most 90 days after clock. Defaults to 90 days.
+     */
+    until?: string;
+};
+
 export type AudienceQueryResult = {
     columns: Array<string>;
     rows: Array<{
@@ -11277,6 +11487,485 @@ export type TrackAppEventResponses = {
 };
 
 export type TrackAppEventResponse = TrackAppEventResponses[keyof TrackAppEventResponses];
+
+export type GetFlowSchemaData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/v1/flows/schema';
+};
+
+export type GetFlowSchemaErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowSchemaError = GetFlowSchemaErrors[keyof GetFlowSchemaErrors];
+
+export type GetFlowSchemaResponses = {
+    /**
+     * Success
+     */
+    200: FlowSchema;
+};
+
+export type GetFlowSchemaResponse = GetFlowSchemaResponses[keyof GetFlowSchemaResponses];
+
+export type ListFlowsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        cursor?: string;
+        limit?: number;
+    };
+    url: '/v1/flows';
+};
+
+export type ListFlowsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type ListFlowsError = ListFlowsErrors[keyof ListFlowsErrors];
+
+export type ListFlowsResponses = {
+    /**
+     * Success
+     */
+    200: {
+        data: Array<FlowSummary>;
+        nextCursor: string | null;
+    };
+};
+
+export type ListFlowsResponse = ListFlowsResponses[keyof ListFlowsResponses];
+
+export type CreateFlowData = {
+    body: FlowDraftInput;
+    headers?: {
+        /**
+         * Optional. Makes retries safe. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. This route's keys do not expire: a repeat with the same key replays the original result at any later time. Without a key, every request is processed, so a retried send can deliver twice.
+         */
+        'Idempotency-Key'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/flows';
+};
+
+export type CreateFlowErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type CreateFlowError = CreateFlowErrors[keyof CreateFlowErrors];
+
+export type CreateFlowResponses = {
+    /**
+     * Success
+     */
+    201: Flow;
+};
+
+export type CreateFlowResponse = CreateFlowResponses[keyof CreateFlowResponses];
+
+export type GetFlowData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}';
+};
+
+export type GetFlowErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowError = GetFlowErrors[keyof GetFlowErrors];
+
+export type GetFlowResponses = {
+    /**
+     * Success
+     */
+    200: Flow;
+};
+
+export type GetFlowResponse = GetFlowResponses[keyof GetFlowResponses];
+
+export type UpdateFlowDraftData = {
+    body: FlowDraftInput;
+    headers: {
+        /**
+         * The revision you read, from getFlow or the last ETag, quoted or not.
+         */
+        'if-match': string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/draft';
+};
+
+export type UpdateFlowDraftErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type UpdateFlowDraftError = UpdateFlowDraftErrors[keyof UpdateFlowDraftErrors];
+
+export type UpdateFlowDraftResponses = {
+    /**
+     * Success
+     */
+    200: Flow;
+};
+
+export type UpdateFlowDraftResponse = UpdateFlowDraftResponses[keyof UpdateFlowDraftResponses];
+
+export type ValidateFlowData = {
+    body: FlowDraftInput;
+    path?: never;
+    query?: never;
+    url: '/v1/flows/validate';
+};
+
+export type ValidateFlowErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type ValidateFlowError = ValidateFlowErrors[keyof ValidateFlowErrors];
+
+export type ValidateFlowResponses = {
+    /**
+     * Success
+     */
+    200: FlowValidation;
+};
+
+export type ValidateFlowResponse = ValidateFlowResponses[keyof ValidateFlowResponses];
+
+export type SimulateFlowData = {
+    body: SimulateFlowInput;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/simulate';
+};
+
+export type SimulateFlowErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type SimulateFlowError = SimulateFlowErrors[keyof SimulateFlowErrors];
+
+export type SimulateFlowResponses = {
+    /**
+     * Success
+     */
+    200: FlowSimulation;
+};
+
+export type SimulateFlowResponse = SimulateFlowResponses[keyof SimulateFlowResponses];
 
 export type QueryAudienceData = {
     body: {

@@ -78,7 +78,7 @@ const EXCLUDED = new Set<string>(['receiveSesSnsEvent', 'receiveCloudFormationSn
 // Self-hosted SES region writes: Hosted always refuses these with 409 CONNECTION_MANAGED_REGION.
 const SELF_HOSTED_ONLY = new Set(['configureRegion', 'provisionRegion', 'configureRegionAutoValidation']);
 // POST operations that change nothing: no confirm argument, read-only hint, read permission.
-export const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule', 'queryAudience', 'previewSegment', 'previewEmail', 'checkEmail']);
+export const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule', 'queryAudience', 'previewSegment', 'previewEmail', 'checkEmail', 'validateFlow', 'simulateFlow']);
 // Writes whose calls need no confirm argument. Access to every operation is decided by its
 // REST permission below, never by the HTTP method; confirm=true marks only state changes.
 const NO_CONFIRM = new Set(['planAudienceMutation', 'sendFeedback']);
@@ -293,7 +293,7 @@ const DESCRIPTIONS: Record<string, string> = {
 const PATH_IDS: Record<string, string> = {
   'mcp-connections': 'connectionId', agents: 'agentId', 'agent-tokens': 'tokenId', 'api-keys': 'keyId', keys: 'keyId',
   contacts: 'contactId', lists: 'listId', newsletters: 'newsletterId', segments: 'segmentId', topics: 'topicId', 'contact-imports': 'importId', templates: 'templateId', 'template-assets': 'assetId',
-  emails: 'emailId', payments: 'paymentId', attachments: 'attachmentId', campaigns: 'campaignId', domains: 'domainId', webhooks: 'webhookId', routes: 'routeId', inboxes: 'inboxId',
+  emails: 'emailId', payments: 'paymentId', attachments: 'attachmentId', campaigns: 'campaignId', domains: 'domainId', webhooks: 'webhookId', routes: 'routeId', inboxes: 'inboxId', flows: 'flowId',
 };
 
 function descriptionFor(name: string, operation: ObjectValue): string {
