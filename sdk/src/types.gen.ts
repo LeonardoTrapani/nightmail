@@ -6644,6 +6644,11 @@ export type InboundWebhookDelivery = {
     updatedAt: string;
 };
 
+export type WorkspaceDeletionRequest = {
+    requested: boolean;
+    requestedAt: string | null;
+};
+
 export type WorkspaceMember = {
     id: string;
     userId: string;
@@ -26102,6 +26107,203 @@ export type ListInboundWebhookDeliveriesResponses = {
 };
 
 export type ListInboundWebhookDeliveriesResponse = ListInboundWebhookDeliveriesResponses[keyof ListInboundWebhookDeliveriesResponses];
+
+export type CancelWorkspaceDeletionRequestData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/v1/workspaces/current/deletion-request';
+};
+
+export type CancelWorkspaceDeletionRequestErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type CancelWorkspaceDeletionRequestError = CancelWorkspaceDeletionRequestErrors[keyof CancelWorkspaceDeletionRequestErrors];
+
+export type CancelWorkspaceDeletionRequestResponses = {
+    /**
+     * Success
+     */
+    200: WorkspaceDeletionRequest;
+};
+
+export type CancelWorkspaceDeletionRequestResponse = CancelWorkspaceDeletionRequestResponses[keyof CancelWorkspaceDeletionRequestResponses];
+
+export type GetWorkspaceDeletionRequestData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/v1/workspaces/current/deletion-request';
+};
+
+export type GetWorkspaceDeletionRequestErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetWorkspaceDeletionRequestError = GetWorkspaceDeletionRequestErrors[keyof GetWorkspaceDeletionRequestErrors];
+
+export type GetWorkspaceDeletionRequestResponses = {
+    /**
+     * Success
+     */
+    200: WorkspaceDeletionRequest;
+};
+
+export type GetWorkspaceDeletionRequestResponse = GetWorkspaceDeletionRequestResponses[keyof GetWorkspaceDeletionRequestResponses];
+
+export type RequestWorkspaceDeletionData = {
+    body: {
+        confirm: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/workspaces/current/deletion-request';
+};
+
+export type RequestWorkspaceDeletionErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type RequestWorkspaceDeletionError = RequestWorkspaceDeletionErrors[keyof RequestWorkspaceDeletionErrors];
+
+export type RequestWorkspaceDeletionResponses = {
+    /**
+     * Success
+     */
+    200: WorkspaceDeletionRequest;
+};
+
+export type RequestWorkspaceDeletionResponse = RequestWorkspaceDeletionResponses[keyof RequestWorkspaceDeletionResponses];
 
 export type CreateWorkspaceData = {
     body: {

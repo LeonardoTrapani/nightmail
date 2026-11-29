@@ -167,6 +167,7 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   retryInboundWebhookDelivery: needs('configuration', 'write', 'workspace', admin), listInboundWebhookDeliveries: needs('configuration', 'write', 'workspace', admin),
   // Workspaces, members, invitations and bring-your-own AWS: a person's.
   createWorkspace: people('any', 'dashboard'), renameCurrentWorkspace: people('admin', 'dashboard'),
+  getWorkspaceDeletionRequest: people('owner', 'dashboard'), requestWorkspaceDeletion: people('owner', 'dashboard'), cancelWorkspaceDeletionRequest: people('owner', 'dashboard'),
   listWorkspaceMembers: signedIn('admin', 'read'), inviteWorkspaceMember: signedIn('admin', 'write'), createWorkspaceInvitation: signedIn('admin', 'write'), listWorkspaceInvitations: signedIn('admin', 'read'),
   revokeWorkspaceInvitation: signedIn('admin', 'write'), updateWorkspaceMember: people('admin', 'dashboard'), removeWorkspaceMember: people('admin', 'dashboard'),
   getWorkspaceInvitation: people('any', 'dashboard'), acceptWorkspaceInvitation: people('any', 'dashboard'),

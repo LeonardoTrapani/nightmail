@@ -18,7 +18,7 @@ export const activityApi = {
 // What each action reads as. An action not listed here (a newer API) shows its raw name.
 const labels: Record<string, string> = {
   'member.invite': 'Invited a member', 'member.invite_revoke': 'Revoked an invitation', 'member.join': 'Joined the workspace', 'member.role_change': 'Changed a member’s role', 'member.remove': 'Removed a member',
-  'workspace.create': 'Created the workspace', 'workspace.rename': 'Renamed the workspace', 'settings.update': 'Updated settings', 'settings.inbound_policy': 'Changed the inbound policy',
+  'workspace.create': 'Created the workspace', 'workspace.rename': 'Renamed the workspace', 'workspace.deletion_request': 'Requested deletion of the workspace', 'workspace.deletion_cancel': 'Cancelled the deletion request', 'settings.update': 'Updated settings', 'settings.inbound_policy': 'Changed the inbound policy',
   'api_key.create': 'Created an API key', 'api_key.update': 'Changed an API key', 'api_key.revoke': 'Revoked an API key',
   'agent_token.create': 'Created an agent token', 'agent_token.revoke': 'Revoked an agent token', 'mcp_connection.revoke': 'Revoked an agent', 'mcp_connection.bind': 'Set an agent’s default workspace',
   'inbox_key.create': 'Created an API key', 'inbox_key.revoke': 'Revoked an API key', 'inbox_connection.create': 'Connected an agent to inboxes', 'app_password.create': 'Created an app password', 'app_password.revoke': 'Revoked an app password',

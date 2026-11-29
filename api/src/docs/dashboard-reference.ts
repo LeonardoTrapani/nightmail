@@ -16,6 +16,7 @@ export const dashboardReference: ReadonlyMap<string, string | null> = new Map([
   ['releaseSenderStanding', null],
   ['createWorkspace', null],
   ['renameCurrentWorkspace', null],
+  ['getWorkspaceDeletionRequest', null], ['requestWorkspaceDeletion', null], ['cancelWorkspaceDeletionRequest', null],
   ['updateWorkspaceMember', null],
   ['removeWorkspaceMember', null],
   ['getWorkspaceInvitation', null],

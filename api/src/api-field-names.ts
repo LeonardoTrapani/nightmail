@@ -669,6 +669,8 @@ export const API_FIELD_NAMES: readonly string[] = [
   "requestFrom",
   "requestId",
   "requestIds",
+  "requested",
+  "requestedAt",
   "requireDmarc",
   "required",
   "requiredNotice",

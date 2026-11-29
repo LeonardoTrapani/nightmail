@@ -46,6 +46,8 @@ const CARDS = {
   blocklisted: { emoji: ':rotating_light:', label: 'Blocklist replies' },
   support_ai_cost: { emoji: ':money_with_wings:', label: 'Support AI cost' },
   amazon_account: { emoji: ':cloud:', label: 'Amazon account' },
+  deletion_requested: { emoji: ':wastebasket:', label: 'Deletion requested' },
+  deletion_cancelled: { emoji: ':leftwards_arrow_with_hook:', label: 'Deletion request cancelled' },
 } as const;
 // The installation's own cards, about no one workspace: queued under 'platform' and opening the Operator area.
 const PLATFORM_KINDS = new Set<string>(['share_full', 'signin_slow', 'signups_low', 'signups_full', 'support_ai_cost', 'amazon_account']);
@@ -93,7 +95,7 @@ export function operatorCard(publicUrl: string, p: Record<string, unknown>, work
   const card = CARDS[kind];
   const words = kind === 'signup' && whole(p.signedUp) && whole(p.limit) ? `${name}. ${count(p.signedUp)} of ${count(p.limit)}.`
     : kind === 'paused' ? `${name}${typeof p.reason === 'string' && Object.hasOwn(REASONS, p.reason) ? `, ${REASONS[p.reason as keyof typeof REASONS]}` : ''}.`
-    : kind === 'marketing_held' ? `${name}.`
+    : kind === 'marketing_held' || kind === 'deletion_requested' || kind === 'deletion_cancelled' ? `${name}.`
     : kind === 'amazon_paused' ? `${name}${typeof p.region === 'string' && p.region ? `, ${p.region}` : ''}.`
     : kind === 'daily_limit' && whole(p.used) && whole(p.limit) ? `${name}, ${count(p.used)} of ${count(p.limit)}.`
     : kind === 'share_full' && whole(p.used) && whole(p.share) ? `${count(p.used)} of ${count(p.share)}.`
@@ -131,6 +133,15 @@ async function queue(db: DbExecutor, workspace: string | SQL, kind: Kind, data: 
     log('warn', { code: 'OPERATOR_ALERT_NOT_QUEUED', workspaceId, kind });
     return false;
   }
+}
+
+/**
+ * Deletion requested, or its request cancelled: "Driftwood.", every time (src/auth/workspace-deletion.ts). Called after
+ * the request committed, so it can't block or fail it. One statement; never throws.
+ */
+export async function alertDeletionRequest(runtime: Runtime, db: DbExecutor, workspaceId: string, kind: 'deletion_requested' | 'deletion_cancelled') {
+  if (!runtime.config.operatorSlackWebhookUrl) return false;
+  return queue(db, workspaceId, kind, {}, { daily: false, episode: String(Date.now()) });
 }
 
 /**

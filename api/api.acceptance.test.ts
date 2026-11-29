@@ -5976,6 +5976,63 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
       error(await local('GET', '/v1/me', undefined, removed, select(a.org.id)), 403, 'WORKSPACE_ACCESS_DENIED');
       assert.equal(await originAllowed(runtime, runtime.db, { ...queued, actorKeyId: `user_${removed === guest ? me.id : owner.userId}` }), false);
     });
+
+  test('workspace deletion request: only an owner asks, asking again keeps its time, and another workspace is untouched', async mx => {
+    const t = mx, [{ createApp }, { loadConfig }, { drizzle }] = await Promise.all([import('./src/app.js'), import('./src/config.js'), import('drizzle-orm/node-postgres')]);
+    const app = createApp(), origin = 'https://mock-oauth.bane.dev';
+    const pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL }); cleanup(t, () => pool.end());
+    const runtime: import('./src/core/types.js').Runtime = { db: drizzle(pool), config: loadConfig({ ...process.env, PUBLIC_URL: origin, MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', NIGHTMAIL_HOSTED_SCREEN: 'false', BANE_HOSTED_SCREEN: 'false' }), snsCertificateState: new SnsCertificateState(), storage: { async put() { throw Error('unused'); }, async get() { throw Error('unused'); }, async delete() { throw Error('unused'); } } };
+    const local = async (method: string, path: string, body?: Json, cookie?: string, headers: Record<string, string> = {}) => http(method, path, undefined, body, { origin, ...(cookie ? { cookie } : {}), ...headers }, 5000, origin, r => app.fetch(r, runtime));
+    const base = '/v1/workspaces/current', select = (id: string) => ({ 'X-Nightmail-Workspace': id });
+    async function workspaceFixture(email: string, own: boolean) {
+      const f = await seedSession(authDb!, { email }); cleanup(t, async () => { await pool.query('DELETE FROM nightmail_users WHERE id=$1', [f.userId]); });
+      await pool.query('DELETE FROM workspace_members WHERE user_id=$1', [f.userId]);
+      const org = { id: 'ws_' + randomUUID().replaceAll('-', ''), name: 'Fixture organization', slug: unique('slug') };
+      if (own) {
+        await pool.query('UPDATE nightmail_sessions SET staff=true WHERE user_id=$1', [f.userId]);
+        await pool.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$2,$3)', [org.id, org.name, org.slug]);
+        cleanup(t, async () => { await pool.query('DELETE FROM ses_installation_settings WHERE workspace_id=$1', [org.id]); await pool.query('DELETE FROM workspaces WHERE id=$1', [org.id]); });
+        await pool.query("INSERT INTO workspace_members VALUES($1,$2,$3,'owner',now())", [randomUUID(), org.id, f.userId]);
+        await pool.query('INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES($1,$2,$3,$4::jsonb)', [org.id, randomUUID(), REGION, JSON.stringify([REGION])]);
+      }
+      return { org, cookie: f.cookie.replace(/^nightmail\./, '__Host-nightmail.') };
+    }
+    const a = await workspaceFixture(address(), true), b = await workspaceFixture(address(), true);
+    const adminEmail = address(), memberEmail = address();
+    const admin = (await workspaceFixture(adminEmail, false)).cookie, member = (await workspaceFixture(memberEmail, false)).cookie;
+    for (const [cookie, email, role] of [[admin, adminEmail, 'admin'], [member, memberEmail, 'member']] as const) {
+      const invitation = ok(await local('POST', `${base}/invitations`, { email, role }, a.cookie), 201);
+      assert.equal(ok(await local('POST', `/v1/workspaces/invitations/${invitation.id}/accept`, undefined, cookie)).workspaceId, a.org.id);
+    }
+    assert.deepEqual([ok(await local('GET', '/v1/me', undefined, admin, select(a.org.id))).role, ok(await local('GET', '/v1/me', undefined, member, select(a.org.id))).role], ['admin', 'member']);
+    const path = `${base}/deletion-request`, other = () => local('GET', path, undefined, b.cookie, select(b.org.id));
+    const key = ok(await local('POST', '/v1/api-keys', { name: unique('deletion-key'), permissions: ['read'] }, a.cookie, select(a.org.id)), 201);
+    cleanup(t, async () => { await pool.query('DELETE FROM api_keys WHERE id=$1', [key.id]); });
+    // Another workspace of the same installation starts and ends without a request.
+    assert.deepEqual(ok(await other()), { requested: false, requestedAt: null });
+    // A key is never a person: all three operations are for a signed-in dashboard session.
+    for (const [method, body] of [['GET', undefined], ['POST', { confirm: a.org.name }], ['DELETE', undefined]] as const)
+      error(await http(method, path, key.secret, body, { origin, ...select(a.org.id) }, 5000, origin, r => app.fetch(r, runtime)), 403, 'DASHBOARD_AUTH_REQUIRED');
+    for (const cookie of [admin, member]) {
+      error(await local('GET', path, undefined, cookie, select(a.org.id)), 403, 'OWNER_REQUIRED');
+      error(await local('POST', path, { confirm: a.org.name }, cookie, select(a.org.id)), 403, 'OWNER_REQUIRED');
+    }
+    assert.deepEqual(ok(await local('GET', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null });
+    error(await local('POST', path, { confirm: a.org.name.toUpperCase() }, a.cookie, select(a.org.id)), 422, 'CONFIRMATION_MISMATCH');
+    assert.deepEqual(ok(await local('GET', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null });
+    const requested = ok(await local('POST', path, { confirm: a.org.name }, a.cookie, select(a.org.id)));
+    assert.equal(requested.requested, true);
+    assert.match(requested.requestedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/);
+    assert.deepEqual(ok(await local('POST', path, { confirm: a.org.name }, a.cookie, select(a.org.id))), { requested: true, requestedAt: requested.requestedAt });
+    // Nothing else changes: the workspace's own key still reads it.
+    assert.equal(ok(await http('GET', '/v1/me', key.secret, undefined, { origin, ...select(a.org.id) }, 5000, origin, r => app.fetch(r, runtime))).workspaceId, a.org.id);
+    // The trail records the request once; the second POST and the wrong name wrote nothing.
+    assert.deepEqual(ok(await local('GET', '/v1/activity?action=workspace.deletion_request&limit=10', undefined, a.cookie, select(a.org.id))).data.map((entry: Json) => entry.action), ['workspace.deletion_request']);
+    assert.deepEqual(ok(await local('DELETE', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null });
+    assert.deepEqual(ok(await local('DELETE', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null }, 'A second cancel changes nothing.');
+    assert.deepEqual(ok(await local('GET', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null });
+    assert.deepEqual(ok(await other()), { requested: false, requestedAt: null });
+  });
 });
 
 // Every permission refusal keeps its status, code and message, and adds what it needs: error.required, the same as the

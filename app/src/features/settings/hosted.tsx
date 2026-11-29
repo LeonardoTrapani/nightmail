@@ -1,8 +1,8 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { Link } from 'react-router'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, ChevronRight, Lock } from 'lucide-react'
-import { Button, ConfirmDialog, Dialog, ErrorState, Identifier, Input, Select, Skeleton, SkeletonText, StatusBadge, MutationError } from '../../components/ui'
+import { Button, ConfirmDialog, Dialog, ErrorState, Field, Identifier, Input, Select, Skeleton, SkeletonText, StatusBadge, MutationError, fieldError } from '../../components/ui'
 import { FocusPicker } from '../../components/FocusPicker'
 import { focusLabels, useSaveFocus, type WorkspaceFocus } from '../../data/focus'
 import { useApiDef, useApiMutation, useSession, useWorkspaceAccess } from '../../data/context'
@@ -12,7 +12,7 @@ import { queries } from '../../data/queries'
 import type { Agent, DisconnectSummary, ProviderConnection, WorkspaceMembership } from '../../data/types'
 import { AwsDisconnectDialog } from './aws-disconnect'
 import { roleLabel, useMembershipCache, workspaceApi } from '../../data/workspaces'
-import { ago, label, number } from '../../lib/format'
+import { ago, date, label, number } from '../../lib/format'
 import { useSenderScore } from '../score'
 import { inEvaluation, limitSummary, useSendingLimit } from '../overview/setup'
 import { openScoreAbout } from '../../lib/score-about'
@@ -60,7 +60,55 @@ function WorkspaceRows() {
     <SettingsCard title="Developer">
       <Row title="Workspace ID">{id ? <Identifier value={id} head={id.length} copyLabel="Copy workspace ID" /> : <span className="muted">—</span>}</Row>
     </SettingsCard>
+    {current?.role === 'owner' && <DeletionRow name={current.name} />}
   </>
+}
+// An owner's request to have the workspace and its data deleted: an operator carries it out by hand within 30 days, and
+// the owner can take the request back. Nothing else stops meanwhile. One card and one row whatever the answer, so the
+// section never moves when it lands.
+const deletionRequestKey = ['nightmail', 'workspace-deletion-request'] as const
+function DeletionRow({ name }: { name: string }) {
+  const client = useQueryClient()
+  const request = useQuery({ queryKey: deletionRequestKey, queryFn: ({ signal }) => workspaceApi.deletionRequest(signal) })
+  const cancel = useApiMutation(() => workspaceApi.cancelDeletion(), undefined, false, false)
+  const [requesting, setRequesting] = useState(false), [cancelling, setCancelling] = useState(false)
+  const requested = request.data?.requested === true
+  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric', timeZone: 'UTC' })}. We’ll email you when it’s done.`
+  return <SettingsCard danger>
+    <Row title="Delete workspace" action={requested ? <Button onClick={() => setCancelling(true)}>Cancel request</Button>
+      : <Button variant="danger" disabled={request.isPending} onClick={() => setRequesting(true)}>Delete workspace</Button>}>
+      {/* Cut at the edge of its column with the whole sentence in the title, as the postal address row is. */}
+      {requested && <span className="settings-address"><span className="settings-address__value muted" title={requestedLine}>{requestedLine}</span></span>}
+    </Row>
+    {requesting && <DeleteWorkspaceDialog name={name} onOpenChange={setRequesting} />}
+    {/* Asked with no body of its own: the row above says what is being cancelled. */}
+    <ConfirmDialog open={cancelling} onOpenChange={setCancelling} title="Cancel the deletion request?" description="" confirmLabel="Cancel request" pending={cancel.isPending}
+      onConfirm={async () => { client.setQueryData(deletionRequestKey, await cancel.mutateAsync(undefined)) }} />
+  </SettingsCard>
+}
+// Typing the workspace's name is the confirmation; what was typed stays if the API refuses it.
+function DeleteWorkspaceDialog({ name, onOpenChange }: { name: string; onOpenChange: (open: boolean) => void }) {
+  const client = useQueryClient()
+  const [typed, setTyped] = useState('')
+  const save = useApiMutation((_api, confirm: string) => workspaceApi.requestDeletion(confirm), undefined, false, false)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    try {
+      client.setQueryData(deletionRequestKey, await save.mutateAsync(typed))
+      onOpenChange(false)
+    } catch { /* shown in the dialog */ }
+  }
+  const error = fieldError(save.error, 'confirm')
+  return <Dialog open onOpenChange={next => { if (!save.isPending) onOpenChange(next) }} title="Delete this workspace?"
+    description="We’ll delete this workspace and its data within 30 days and email you when it’s done. Sending keeps working until then."
+    footer={<><Button disabled={save.isPending} onClick={() => onOpenChange(false)}>Cancel</Button><Button variant="danger" type="submit" form="delete-workspace" loading={save.isPending} disabled={typed !== name}>Request deletion</Button></>}>
+    <form id="delete-workspace" className="stack" onSubmit={submit}>
+      {!error && <MutationError error={save.error} />}
+      <Field label={`Type “${name}” to confirm`} htmlFor="delete-workspace-confirm" error={error}>
+        <Input id="delete-workspace-confirm" value={typed} maxLength={120} disabled={save.isPending} onChange={event => { setTyped(event.target.value); if (save.error) save.reset() }} />
+      </Field>
+    </form>
+  </Dialog>
 }
 // The address every campaign footer shows, on one line; owners and admins change it in a dialog (a campaign's Send asks
 // for it too when it is missing). Edit keeps its place and label whatever loads, so nothing moves.

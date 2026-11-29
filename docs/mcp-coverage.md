@@ -265,6 +265,9 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `rotateInboundWebhookSecret` | `inboundWebhooks` · `rotateSecret` · endpoints |
 | `retryInboundWebhookDelivery` | `inboundWebhooks` · `retry` · endpoints |
 | `listInboundWebhookDeliveries` | `inboundWebhooks` · `deliveries` · endpoints |
+| `getWorkspaceDeletionRequest` | Human step: account administration in a signed-in dashboard session (members, invitations, workspaces, BYO AWS). |
+| `requestWorkspaceDeletion` | Human step: account administration in a signed-in dashboard session (members, invitations, workspaces, BYO AWS). |
+| `cancelWorkspaceDeletionRequest` | Human step: account administration in a signed-in dashboard session (members, invitations, workspaces, BYO AWS). |
 | `createWorkspace` | Human step: account administration in a signed-in dashboard session (members, invitations, workspaces, BYO AWS). |
 | `renameCurrentWorkspace` | Human step: account administration in a signed-in dashboard session (members, invitations, workspaces, BYO AWS). |
 | `listWorkspaceMembers` | `settings` · `members` · admin |

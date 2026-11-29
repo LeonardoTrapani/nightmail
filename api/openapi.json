@@ -19460,6 +19460,24 @@
           "updatedAt"
         ]
       },
+      "WorkspaceDeletionRequest": {
+        "type": "object",
+        "properties": {
+          "requested": {
+            "type": "boolean"
+          },
+          "requestedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "requested",
+          "requestedAt"
+        ]
+      },
       "WorkspaceMember": {
         "type": "object",
         "properties": {

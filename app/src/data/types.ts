@@ -466,6 +466,8 @@ export interface Identity { /** GET /v1/me: this workspace's focus; null until c
 
 export type WorkspaceRole = 'owner' | 'admin' | 'member'
 export interface WorkspaceMembership { id: string; name: string; slug: string; role: WorkspaceRole }
+// GET, POST and DELETE /v1/workspaces/current/deletion-request: whether an owner has asked for the workspace to be deleted, and when.
+export interface WorkspaceDeletionRequest { requested: boolean; requestedAt: string | null }
 // GET /v1/overview/setup: Overview's setup and next steps in one read. A part is null where its own list would refuse the caller.
 export interface OverviewSetup { domains: Domain[] | null; apiKeys: { active: number } | null; emails: { any: boolean }; webhooks: { total: number } | null; invitations: { pending: number } | null; progress?: SetupProgress | null }
 export interface WorkspaceMember { id: string; userId: string; email: string; name: string; role: WorkspaceRole }

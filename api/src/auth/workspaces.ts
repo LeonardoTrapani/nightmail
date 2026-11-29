@@ -15,6 +15,7 @@ import { operatorRoleOf, type OperatorRole } from '../operator/identity.js';
 import { productName } from '../brand.js';
 import { shownName } from './customer-notices.js';
 import type { Config } from '../core/types.js';
+import { registerWorkspaceDeletion } from './workspace-deletion.js';
 
 export const WorkspaceRole = z.enum(['owner', 'admin', 'member']);
 type Role = z.infer<typeof WorkspaceRole>;
@@ -190,6 +191,7 @@ async function invite(c: Ctx, input: z.infer<typeof Invite>) {
 }
 
 export function registerWorkspaces(app: App) {
+  registerWorkspaceDeletion(app);
   app.openapi(createRoute({ method: 'post', path: '/v1/workspaces', operationId: 'createWorkspace', tags, security,
     description: `Create another workspace you own. Hosted: staff only for now (decided at sign-in; everyone else gets 403 WORKSPACE_LIMIT, and GET /v1/me says so in canCreateWorkspace), up to ${maxOwnedWorkspaces} per account. Select it with X-Nightmail-Workspace.`,
     request: { body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) }, responses: { 201: response(Workspace), ...errors } }), async c => {

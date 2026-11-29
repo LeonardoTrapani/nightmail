@@ -1,12 +1,16 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { request } from './live'
-import type { CreatedWorkspaceInvitation, Identity, WorkspaceInvitation, WorkspaceInvitationPreview, WorkspaceMember, WorkspaceMembership, WorkspaceRole } from './types'
+import type { CreatedWorkspaceInvitation, Identity, WorkspaceDeletionRequest, WorkspaceInvitation, WorkspaceInvitationPreview, WorkspaceMember, WorkspaceMembership, WorkspaceRole } from './types'
 
 // Multi-tenant workspace administration. Only reachable when /v1/me reports multiTenant; the memberships come with it (identity.workspaces).
 const current = '/v1/workspaces/current'
 export const workspaceApi = {
   create: (name: string) => request<WorkspaceMembership>('/v1/workspaces', { method: 'POST', body: { name } }),
   rename: (name: string) => request<WorkspaceMembership>(current, { method: 'PATCH', body: { name } }),
+  // An owner's request to have the workspace and its data deleted; cancelling it deletes the request.
+  deletionRequest: (signal?: AbortSignal) => request<WorkspaceDeletionRequest>(`${current}/deletion-request`, { signal }),
+  requestDeletion: (confirm: string) => request<WorkspaceDeletionRequest>(`${current}/deletion-request`, { method: 'POST', body: { confirm } }),
+  cancelDeletion: () => request<WorkspaceDeletionRequest>(`${current}/deletion-request`, { method: 'DELETE' }),
   members: async (signal?: AbortSignal) => (await request<{ data: WorkspaceMember[] }>(`${current}/members`, { signal })).data,
   updateMember: (id: string, role: WorkspaceRole) => request<{ id: string; role: WorkspaceRole }>(`${current}/members/${encodeURIComponent(id)}`, { method: 'PATCH', body: { role } }),
   removeMember: (id: string) => request(`${current}/members/${encodeURIComponent(id)}`, { method: 'DELETE' }),

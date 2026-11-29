@@ -333,6 +333,9 @@ async function devBoundaries() {
   // Intentionally sequential: don't issue a burst of requests against dashboard endpoints.
   for (const op of ['listWorkspaceMembers','listWorkspaceInvitations','listAgents'] as const) await denied(op,{});
   await denied('renameCurrentWorkspace',{body:{name:'E2E'}});
+  await denied('getWorkspaceDeletionRequest',{});
+  await denied('requestWorkspaceDeletion',{body:{confirm:'E2E'}});
+  await denied('cancelWorkspaceDeletionRequest',{});
   await denied('inviteWorkspaceMember',{body:invite});
   await denied('createWorkspaceInvitation',{body:invite});
   await denied('revokeWorkspaceInvitation',{query:fake});

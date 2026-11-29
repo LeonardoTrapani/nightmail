@@ -233,6 +233,8 @@ const pages = ids => [
   // fixture has a mail gateway).
   ['SMTP & IMAP', '/smtp-imap', { from: '/api-keys' }],
   ['Settings', '/settings', { from: '/overview' }],
+  // An owner's Delete workspace card, its dialog open (settings/hosted.tsx): the request is typed for, never made here.
+  ['Settings · delete workspace dialog', '/settings', { dialog: 'Delete workspace' }],
   ['Settings · members', '/settings#members', { from: '/settings' }],
   ['Settings · webhooks', '/settings#webhooks', { from: '/settings' }],
   ['Settings · activity', '/settings#activity', { from: '/settings' }],
