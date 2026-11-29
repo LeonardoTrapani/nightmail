@@ -12,7 +12,6 @@
 .newsletter-growth__bars { flex: 1; display: flex; align-items: flex-end; gap: var(--space-4); min-height: 0; }
 .newsletter-growth__bars span { flex: 1; min-width: 0; border-radius: var(--radius-2xs); background: var(--color-accent-data); }
 .newsletter-growth__caption { display: flex; justify-content: space-between; gap: var(--space-16); height: var(--leading-xs); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
-.newsletter-issue { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* When an issue went out reads as data: mono, a size down, like the counts beside it. */
 .newsletter-issues .ui-table td[data-col='sent'] { font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
 .newsletter-new > .ui-field { max-width: 420px; }

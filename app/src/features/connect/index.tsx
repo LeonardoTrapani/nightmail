@@ -1,8 +1,8 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
-import { Link, useSearchParams } from 'react-router'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useSearchParams } from 'react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Check, LogOut, X } from 'lucide-react'
-import { Alert, Button, Checkbox, Field, Input, Select } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, Field, Input, Select } from '../../components/ui'
 import { BootLoader } from '../../components/BootLoader'
 import { ThemeToggle } from '../../components/ThemeToggle'
 import { NightmailWordmark } from '../../components/NightmailLogo'
@@ -15,6 +15,7 @@ import { productName } from '../../../../api/src/brand'
 import { agentKeyName } from '../../../../api/src/agent/key-name'
 import '../onboarding/onboarding.css'
 import './connect.css'
+import { rise } from '../onboarding/rise'
 
 // /connect: where a person approves an agent that started the device flow (api/src/agent/setup.ts). The agent shows a
 // code and this link; the person signs in, checks the code, chooses the workspace and approves or denies. Its key is the
@@ -28,7 +29,6 @@ function readCode(value: string | null) {
   const code = (value ?? '').toUpperCase().replace(/[\s-]/g, '')
   return CODE.test(code) ? `${code.slice(0, 4)}-${code.slice(4)}` : null
 }
-const rise = (i: number) => ({ '--i': i }) as CSSProperties
 
 export function ConnectPage() {
   const session = useSession()
@@ -171,7 +171,7 @@ function Decided({ decision, workspace, onAnother }: { decision: Decision; works
         <span>{approved ? 'Your agent gets its key on its next check, within seconds. You can close this page.' : 'You can close this page.'}</span></p>
     </div>
     <div className="onboarding-connect-actions">
-      {approved && <Link className="ui-button ui-button--secondary ui-button--md" to="/api-keys">Open API keys</Link>}
+      {approved && <ButtonLink to="/api-keys">Open API keys</ButtonLink>}
       <Button variant="ghost" onClick={onAnother}>Use another code</Button>
     </div>
   </div>

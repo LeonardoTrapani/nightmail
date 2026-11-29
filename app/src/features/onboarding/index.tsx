@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useGuardedMutation } from '../../lib/single-flight'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronRight, LogOut, Send, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, ChevronRight, LogOut, Send, X } from 'lucide-react'
 import { Alert, Button, ErrorState, ErrorText, Field, Input, useToast } from '../../components/ui'
 import { LiveStatus } from '../../components/motion'
 import { BootLoader } from '../../components/BootLoader'
@@ -17,7 +17,7 @@ import { useSaveFocus } from '../../data/focus'
 import { clearLandingFocus, readLandingFocus } from '../../data/landing-focus'
 import { GetStarted } from './get-started'
 import { analytics } from '../../lib/analytics'
-import { ConnectAwsRegional, PendingDomain, createStack, domainHint, waitingForStack } from './aws'
+import { ConnectAwsHead, ConnectAwsRegional, PendingDomain, domainHint, waitingForStack } from './aws'
 import { DnsWaitNote, DomainRecords, useDnsSetup, useDomain } from '../settings/domain-records'
 import { queries } from '../../data/queries'
 import { usePrefetchQueries } from '../../data/prefetch'
@@ -27,6 +27,7 @@ import './onboarding.css'
 import { NightmailWordmark } from '../../components/NightmailLogo'
 import { productName } from '../../../../api/src/brand'
 import { invalidate, resourceOf } from '../../data/invalidation'
+import { rise } from './rise'
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 // Bring-your-own verification is resumable; keep retrying while AWS confirms the feedback subscription.
@@ -99,7 +100,6 @@ export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> 
 
 // Each step stands on its own heading: no step indicator. A step with somewhere to go back to has a Back link at its top.
 type View = 'loading' | 'choose' | 'connect' | 'domain' | 'imported' | 'records' | 'start' | 'error'
-const rise = (index: number) => ({ '--i': index }) as CSSProperties
 // Connected stays on screen this long before Add domain takes over.
 const CONNECTED_HOLD_MS = 1400
 type AwsPhase = 'idle' | 'connecting' | 'connected' | 'done'
@@ -375,15 +375,7 @@ function ConnectAwsStep({ state, connection, onBack, onHosted }: { state: Connec
   const connected = state === 'ready'
   const active = connectStates.find(item => item.key === state) ?? connectStates[0]
   return <div className="onboarding onboarding--narrow">
-    <div className="onboarding-intro onb-rise" style={rise(0)}>
-      <button type="button" className="onboarding-back" onClick={onBack} disabled={connected}><ArrowLeft size={14} aria-hidden />Back</button>
-      <h1 className="onboarding-title">Connect your AWS account</h1>
-    </div>
-    <div className="onboarding-connect-actions onb-rise" style={rise(1)} inert={connected}>
-      {link ? <a className="ui-button ui-button--primary ui-button--md" href={link} target="_blank" rel="noopener noreferrer">{createStack}<ArrowUpRight size={16} aria-hidden /></a>
-        : <Button variant="primary" loading>{createStack}<ArrowUpRight size={16} aria-hidden /></Button>}
-      <Button variant="ghost" onClick={onHosted}>Use Hosted mail instead</Button>
-    </div>
+    <ConnectAwsHead link={link} connected={connected} onBack={onBack} onHosted={onHosted} />
     {/* Every status is laid out in one cell, so moving from Waiting to Connected never changes the height. */}
     <div className="onboarding-connect-status onb-rise" style={rise(2)} data-state={state}>
       <span className="onboarding-connect-mark" aria-hidden="true"><span className="onboarding-connect-dot" /><Check size={14} strokeWidth={3} /><X size={14} strokeWidth={3} /></span>

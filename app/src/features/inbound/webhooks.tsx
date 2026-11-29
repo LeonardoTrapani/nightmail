@@ -134,11 +134,11 @@ function WebhookDetail() {
         <SectionHeader title="Recent deliveries" />
         {deliveries.error ? <ErrorState error={deliveries.error} onRetry={() => void deliveries.refetch()} /> : <DataTable skeletonRows={3} minRows={3} rows={deliveries.data ?? []} rowKey={row => row.id} empty={<EmptyState title="No deliveries yet" />}
           columns={[
-            { key: 'time', label: 'Time (UTC)', width: 200, render: row => <span className="muted mailbox-nowrap">{date(row.createdAt, { month: 'short', day: 'numeric', timeZone: 'UTC' })} · {time(row.createdAt)}</span> },
-            { key: 'status', label: 'Status', width: 120, render: row => <StatusBadge status={deliveryStatus[row.status].label} tone={deliveryStatus[row.status].tone} /> },
-            { key: 'code', label: 'Response', width: 100, render: row => row.lastStatusCode ?? '—' },
-            { key: 'attempts', label: 'Attempts', width: 90, render: row => row.attemptCount },
-            { key: 'event', label: 'Event', render: row => <code className="settings-break">{row.eventId}</code> },
+            { key: 'time', label: 'Time (UTC)', width: 200, card: 'title', render: row => <span className="muted mailbox-nowrap">{date(row.createdAt, { month: 'short', day: 'numeric', timeZone: 'UTC' })} · {time(row.createdAt)}</span>, cardRender: row => `${date(row.createdAt, { month: 'short', day: 'numeric', timeZone: 'UTC' })} · ${time(row.createdAt)} UTC` },
+            { key: 'status', label: 'Status', width: 120, card: 'aside', render: row => <StatusBadge status={deliveryStatus[row.status].label} tone={deliveryStatus[row.status].tone} /> },
+            { key: 'code', label: 'Response', width: 100, card: 'field', render: row => row.lastStatusCode ?? '—' },
+            { key: 'attempts', label: 'Attempts', width: 90, card: 'inline', render: row => row.attemptCount, cardRender: row => `${row.attemptCount} ${row.attemptCount === 1 ? 'attempt' : 'attempts'}` },
+            { key: 'event', label: 'Event', card: 'line', render: row => <code className="settings-break">{row.eventId}</code>, cardRender: row => <code>{row.eventId}</code> },
           ]} />}
       </section>
       <section className="section section--bordered stack">

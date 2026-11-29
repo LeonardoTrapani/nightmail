@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react'
 import { AlignCenter, AlignLeft, AlignRight, Bold, Braces, ChevronRight, ImagePlus, Italic, MoreHorizontal, Redo2, Shapes, SlidersHorizontal, Type, Undo2, X, type LucideIcon } from 'lucide-react'
 import {
-  Button, ControlSkeleton, Field, Icon, IconButton, LoadingRegion, PageHeader, SearchField, SectionHeader,
-  Select, Skeleton, SkeletonText, StatusBadge, TableSkeleton, Tabs, type SkeletonColumn,
+  Button, ControlSkeleton, Field, Icon, IconButton, LoadingRegion, PageHeader, SearchField,
+  Select, SkeletonText, StatusBadge, TableSkeleton, type SkeletonColumn,
 } from '../../components/ui'
 import { Notices } from '../../components/Notices'
 import { CampaignsHeader } from './header'

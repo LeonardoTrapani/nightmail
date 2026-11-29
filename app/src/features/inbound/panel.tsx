@@ -2,8 +2,7 @@
 // diagram an address's page shows. Test sends a sample through the saved rules and marks the path it took; it replaces
 // Trace. An address typed in the search that has no row of its own shows where its mail would go, and creates it.
 import { useEffect, useId, useState } from 'react'
-import { Link } from 'react-router'
-import { Button } from '../../components/ui'
+import { Button, ButtonLink } from '../../components/ui'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { defaultSample, EntryFlow, OutcomeFlow, TestBar, testAddress, useFlowTest, type Sample } from './flow'
 import type { Overview, RouteEntry } from './overview'
@@ -41,7 +40,7 @@ export function FlowPanel({ entry, lookup, overview, onEdit, onCreate, mailLink 
     <div className="flow-panel__actions">
       {lookup && onCreate && <Button variant="primary" onClick={() => onCreate(lookup)}>Create this address</Button>}
       {entry && <Button onClick={() => onEdit(entry)}>Edit</Button>}
-      {mail && <Link className="ui-button ui-button--secondary ui-button--md" to={mail}>Mail</Link>}
+      {mail && <ButtonLink to={mail}>Mail</ButtonLink>}
       <Button type="submit" form={formId} loading={test.pending}>Test</Button>
     </div>
     <TestBar id={formId} address={address} test={test} sample={sample} onSample={setSample} decisions={decisions} />

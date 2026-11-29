@@ -6,7 +6,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { Archive, Ban, CodeXml, Forward, Hash, MessageSquare, ShieldAlert, Sparkles, Split, Star, Webhook, X, type LucideIcon } from 'lucide-react'
-import { Alert, Button, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, SearchField, SecretInput, Select, Switch, Textarea, useToast, type SelectOption } from '../../components/ui'
+import { Alert, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, SearchField, SecretInput, Select, Switch, Textarea, useToast, type SelectOption } from '../../components/ui'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { chunk } from '../../lib/preloadable'
 import { useDebounced } from '../../lib/pagination'
@@ -130,9 +130,9 @@ export function RulesTab({ overview, refresh }: { overview: Overview; refresh: (
   const runsOn = (r: OverviewRule) => r.addresses.length ? <Addresses list={r.addresses} />
     : <Link className="rcv-add" to={`${rulePath(r.key)}#attach`} onClick={e => e.stopPropagation()}>Not attached · attach</Link>
   return <div className="stack rcv-tab">
-    {overview.rules.length > 0 && <div className="rcv-kindline"><Link className="ui-button ui-button--secondary ui-button--md" to="/receiving/rules/new">New rule</Link></div>}
+    {overview.rules.length > 0 && <div className="rcv-kindline"><ButtonLink to="/receiving/rules/new">New rule</ButtonLink></div>}
     <DataTable className="rcv-table recipe-table" rows={overview.rules} rowKey={r => r.key} rowHref={r => rulePath(r.key)}
-      empty={<EmptyState title="No rules yet" action={<Link className="ui-button ui-button--secondary ui-button--md" to="/receiving/rules/new">New rule</Link>} />}
+      empty={<EmptyState title="No rules yet" action={<ButtonLink to="/receiving/rules/new">New rule</ButtonLink>} />}
       columns={[
         { key: 'what', label: 'Rule', card: 'title', render: r => <span className="recipe-row" data-off={!r.enabled || undefined}><RecipeIcon id={r.recipe?.id ?? null} /><span className="recipe-sentence"><RuleLine rule={r} keyName={r.key} endpoints={overview.endpoints} /></span></span> },
         { key: 'on', label: 'Runs on', width: '26%', card: 'line', render: runsOn, cardRender: r => <span className="recipe-card-line">{runsOn(r)}</span> },
@@ -201,7 +201,7 @@ export function NewRulePage() {
         {/* For those who code: tucked away, one line. */}
         <section className="recipe-group recipe-advanced" aria-labelledby="recipes-script">
           <h2 id="recipes-script">Advanced</h2>
-          <div className="cluster"><Link className="ui-button ui-button--ghost ui-button--sm recipe-agent-link" to={`/receiving/rules/new/script${suffix}`}><CodeXml size={14} aria-hidden="true" />Write code</Link><AskAgentLink address={agentAddress} /></div>
+          <div className="cluster"><ButtonLink variant="ghost" size="sm" className="recipe-agent-link" to={`/receiving/rules/new/script${suffix}`}><CodeXml size={14} aria-hidden="true" />Write code</ButtonLink><AskAgentLink address={agentAddress} /></div>
         </section>
       </div>}
     <SplitChooser condition={choosing} onClose={() => { setChoosing(null); setSplitSearch('') }} addresses={splittable} search={splitSearch} onSearch={setSplitSearch} searchable={options.hasMore || Boolean(splitSearch)} hasMore={options.hasMore} loadingMore={options.loadingMore} onLoadMore={options.loadMore} />
@@ -252,7 +252,7 @@ function RecipeForm({ recipeId }: { recipeId: string }) {
   if (error && !(catalog.data && overview.data && !options.isPending)) return <div className="stack inbound-stack">{header()}<ErrorState error={error} onRetry={() => { void catalog.refetch(); void overview.refetch(); void options.refetch() }} /></div>
   if (!catalog.data || !overview.data || options.isPending || resolvedPreset.pending) return <div className="stack inbound-stack recipe-page">{header()}
     <LoadingRegion label="Loading the form"><div className="recipe-form" aria-hidden="true">{ritualRecipes.find(r => r.id === recipeId)?.decisions && <Skeleton width="50%" height={14} />}<FieldSkeleton /><FieldSkeleton /></div></LoadingRegion></div>
-  if (!recipe) return <div className="stack inbound-stack">{header()}<EmptyState title={`No recipe named ${recipeId}`} action={<Link className="ui-button ui-button--secondary ui-button--md" to="/receiving/rules/new">New rule</Link>} /></div>
+  if (!recipe) return <div className="stack inbound-stack">{header()}<EmptyState title={`No recipe named ${recipeId}`} action={<ButtonLink to="/receiving/rules/new">New rule</ButtonLink>} /></div>
   return <RecipeEditor key={recipe.id} recipe={recipe} overview={overview.data}
     addresses={mergeAddresses(resolvedPreset.items, options.items)} preset={preset} header={header} back={back}
     addressSearch={addressSearch} onAddressSearch={setAddressSearch} addressSearchable={options.hasMore || Boolean(addressSearch)}
@@ -438,7 +438,7 @@ function RecipeEditor({ recipe, overview, addresses, preset, header, back, addre
       {general && !forwardSenderNeeded(error) && <Alert tone="danger">{general}</Alert>}
       <ForwardSenderOffer error={error} onCreated={box => { setForwardFrom(box.id); setError(null); refetchAddresses(); return save() }} />
       <div className="recipe-form__actions">
-        <Link className="ui-button ui-button--ghost ui-button--md" to={back}>Cancel</Link>
+        <ButtonLink variant="ghost" to={back}>Cancel</ButtonLink>
         <Button variant="primary" type="submit" loading={busy}>Save</Button>
       </div>
     </form>

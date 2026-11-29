@@ -12,14 +12,14 @@ import { ApiError, campaignEditable, errorText, campaignResumable, type Api, typ
 import { PostalAddressDialog } from '../../components/PostalAddress'
 import { newsletterPath, useNewsletterOf, useShowNewsletter } from '../newsletters/shared'
 import {
-  Button, Checkbox, ConfirmDialog, Dialog, DropdownMenu, EmptyState, ErrorState,
+  Button, ButtonLink, Checkbox, ConfirmDialog, Dialog, DropdownMenu, EmptyState, ErrorState,
   Field, Icon, IconButton, Input, PageHeader, SectionHeader, Select, SkeletonText,
   StatusBadge, Tabs, useToast,
 } from '../../components/ui'
 import { EmailPreview } from '../../components/EmailPreview'
 import { Notices } from '../../components/Notices'
 import { Checks, checksCount, checksSummary, LOW_SENDABILITY } from '../../components/EmailInsight'
-import { date, label, number, percent } from '../../lib/format'
+import { label, number, percent } from '../../lib/format'
 import { CampaignRouteSkeleton } from './skeletons'
 import { riskBreakdown } from '../audience/consent'
 import { CampaignPacing, CampaignProgress, SendEstimateLine, SummaryLine, campaignDisplayStatus, campaignLogs, campaignPollInterval, maxPerDay, maxRatePercent, minPerDay, minRatePercent, perDayError, ratePercentError } from './CampaignProgress'
@@ -41,6 +41,7 @@ import { campaignVersion, useCampaignSync } from './useCampaignSync'
 import { ComposerSkeleton } from './skeletons'
 import { StaticEmailBody } from './composer-preview'
 import { composerLoading, invalidSender } from './copy'
+import { campaignRoute, campaignWritable, day } from './shared'
 import { AddressList, PrivateAddress } from '../../components/PrivateAddress'
 import { localLabel, parseUtc, ScheduleField, scheduleError, utcLabel } from '../../components/ScheduleField'
 import { useSingleFlight } from '../../lib/single-flight'
@@ -66,7 +67,6 @@ const unsubscribePageError = (value = '') => {
   return 'Enter an https:// address without a user name or password.'
 }
 const nobodyEligible = 'Nobody on this list can receive campaigns yet. Mark contacts as subscribed or choose another list.'
-const campaignRoute = (campaign: Pick<Campaign, 'id'>, view: 'edit' | 'review') => `/campaigns/${encodeURIComponent(campaign.id)}/${view}`
 function campaignReadinessError(campaign: Campaign) {
   const missing = [!campaign.name.trim() && 'a campaign name', !campaign.subject.trim() && 'a subject', !validEmail(campaign.fromEmail.trim()) && 'a valid sender email address', !campaign.listId && 'a recipient list', !campaign.html.trim() && 'email content'].filter(Boolean)
   return missing.length ? `Add ${missing.join(', ')}.` : ''
@@ -94,7 +94,7 @@ export function CampaignEditorPage() {
   }
   if (!id && !multiTenant && !fallbackRegion) {
     if (regions.isPending) return <CampaignRouteSkeleton kind="editor" isNew />
-    return <><PageHeader title="Create campaign" backTo="/campaigns" />{regions.isError ? <ErrorState error={regions.error} onRetry={() => regions.refetch()} /> : <EmptyState title="No sending region" action={<Link className="ui-button ui-button--secondary ui-button--md" to="/settings#workspace">Choose a default region</Link>} />}</>
+    return <><PageHeader title="Create campaign" backTo="/campaigns" />{regions.isError ? <ErrorState error={regions.error} onRetry={() => regions.refetch()} /> : <EmptyState title="No sending region" action={<ButtonLink to="/settings#workspace">Choose a default region</ButtonLink>} />}</>
   }
   return <CampaignEditorLoader key={scope.current.key} id={id} fallbackRegion={fallbackRegion} preserveEditor={next => {scope.current.createdId = next.id}} />
 }
@@ -119,7 +119,7 @@ function CampaignEditorLoader({ id, fallbackRegion, preserveEditor }: { id?: str
   useEffect(() => {
     if (query.data) console.info(`[${productName} timing] campaign content ready`, { navigationMs: Number(performance.now().toFixed(1)), revision: query.data.revision })
   }, [query.data])
-  if (opened.current === undefined && query.data !== undefined && (query.data === null || (!query.data.archivedAt && campaignEditable(query.data)))) opened.current = query.data
+  if (opened.current === undefined && query.data !== undefined && (query.data === null || campaignWritable(query.data))) opened.current = query.data
   // Once opened, background refetches must never unmount an unsaved working copy.
   if (issueOf && opened.current === null && !newsletter.data) return newsletter.isError ? <ErrorState error={newsletter.error} onRetry={() => newsletter.refetch()} /> : <CampaignRouteSkeleton kind="editor" isNew />
   if (opened.current !== undefined) return <CampaignEditor initial={opened.current} newsletter={newsletter.data} fallbackRegion={fallbackRegion} preserveEditor={preserveEditor} />
@@ -284,7 +284,7 @@ function CampaignEditor({ initial, newsletter, fallbackRegion, preserveEditor }:
   // back (maybe nothing), and autosave saves on their revision.
   function rebase(theirs: Campaign, prefer?: 'mine' | 'theirs'): Set<MergeField> | null {
     const base = acceptedRef.current
-    if (!base || theirs.id !== base.id || olderCampaign(theirs, base) || theirs.archivedAt || !campaignEditable(theirs)) return null
+    if (!base || theirs.id !== base.id || olderCampaign(theirs, base) || !campaignWritable(theirs)) return null
     const { input, conflicts, taken } = mergeCampaign(campaignInput(base), formRef.current, campaignInput(theirs), bodyEdits.current !== bodySaved.current, prefer ?? 'mine')
     if (conflicts.length && !prefer) return null
     rememberAttachments(theirs)
@@ -307,7 +307,7 @@ function CampaignEditor({ initial, newsletter, fallbackRegion, preserveEditor }:
   useEffect(() => room.onSave(save => { if (save.by.id !== self) authors.current.set(save.revision, save.by); sync.checkNow() }), [room.onSave, sync.checkNow, self])
   const current = remote ?? accepted
   const unavailable = Boolean(sync.error && 'status' in sync.error && [401, 403, 404].includes(Number(sync.error.status)))
-  const readOnly = unavailable || Boolean(current && (current.archivedAt || !campaignEditable(current)))
+  const readOnly = unavailable || Boolean(current && !campaignWritable(current))
   const controlsDisabled = preparing || attachmentsBusy || composerBusy || loadingLatest || readOnly
   const replyToProblem = replyToError(replyToText)
   const replyToValidation = replyToLeft ? replyToProblem : ''
@@ -322,7 +322,7 @@ function CampaignEditor({ initial, newsletter, fallbackRegion, preserveEditor }:
   useEffect(() => { if (!remote || busy()) return; if (!dirtyRef.current) applyRemote(remote); else rebase(remote) }, [remote, pending, dirty])
   // Both changed the same field: keep these edits there, or load theirs there. Everything else merges either way.
   // A version that can't take edits any more (sent, archived) has nothing to merge into: loading it drops yours.
-  const remoteLocked = Boolean(remote && (remote.archivedAt || !campaignEditable(remote)))
+  const remoteLocked = Boolean(remote && !campaignWritable(remote))
   const conflicts = remote && accepted && !remoteLocked ? mergeCampaign(campaignInput(accepted), form, campaignInput(remote), bodyEdits.current !== bodySaved.current, 'mine').conflicts : []
   async function loadLatest(prefer: 'mine' | 'theirs') {
     if (!acceptedRef.current || pending) return
@@ -602,7 +602,7 @@ function CampaignControlFallback({ id, state, error, refreshing, onRetry }: { id
   }
   return <div className="campaign-review">
     <CampaignBar back={state.archivedAt ? '/campaigns?archived=true' : '/campaigns'} title={<h1 className="studio-title">Campaign</h1>} status={<StatusBadge status={campaignDisplayStatus(state)} />}
-      actions={<Link className="ui-button ui-button--secondary ui-button--md" to={campaignLogs(id)}>View logs</Link>} />
+      actions={<ButtonLink to={campaignLogs(id)}>View logs</ButtonLink>} />
     <div className="campaign-review__body stack">
       <div className="campaign-scheduled" data-tone="warning" role="status">
         <div className="campaign-scheduled__text">
@@ -653,7 +653,7 @@ export function CampaignReviewPage() {
   const stats = useCampaignStats(query.data)
   // Whether a draft may be a required notice is read beside it, so the Recipients choice is there from the first frame.
   const settings = useApiDef(queries.workspaceSettings())
-  const editableDraft = Boolean(query.data && !query.data.archivedAt && campaignEditable(query.data))
+  const editableDraft = Boolean(query.data && campaignWritable(query.data))
   const prefetch = usePrefetchQueries()
   useEffect(() => {
     const saved = query.data
@@ -675,7 +675,7 @@ export function CampaignReviewPage() {
 // The server renders block HTML into the styled email; the review shows that rendering, not the blocks.
 function CampaignRenderedPreview({ campaign, transform = html => html }: { campaign: Campaign; transform?: (html: string) => string }) {
   const preview = useApiQuery(['campaign-preview', campaign.id, campaign.revision], (api, signal) => api.campaigns.preview(campaign.id, signal))
-  if (preview.isPending) return <div className="ui-email-preview campaign-preview-loading" role="status"><SkeletonText width="55%" lineHeight={28} /><SkeletonText /><SkeletonText width="80%" /></div>
+  if (preview.isPending) return <div className="ui-email-preview" role="status"><SkeletonText width="55%" lineHeight={28} /><SkeletonText /><SkeletonText width="80%" /></div>
   if (preview.isError) return <ErrorState error={preview.error} onRetry={() => void preview.refetch()} />
   return <EmailPreview html={transform(preview.data.html)} title="Campaign email preview" attachmentIds={campaign.attachments} respectStyles remoteImages />
 }
@@ -729,9 +729,8 @@ function useReadCampaign(latest: Campaign, room: Room, refresh: () => void) {
   const [read, setRead] = useState(() => { const kept = readHere.get(latest.id); return kept && (kept.revision ?? 1) < (latest.revision ?? 1) ? kept : latest })
   useEffect(() => { readHere.set(read.id, read) }, [read])
   const [authors, setAuthors] = useState<ReadonlyMap<number, string>>(new Map())
-  const editable = (version: Campaign) => !version.archivedAt && campaignEditable(version)
   const from = read.revision ?? 1, to = latest.revision ?? 1
-  const unread = read.id === latest.id && editable(read) && editable(latest) && to > from
+  const unread = read.id === latest.id && campaignWritable(read) && campaignWritable(latest) && to > from
     && Array.from({ length: to - from }, (_, i) => from + 1 + i).some(revision => !savedHere.get(latest.id)?.has(revision))
   useEffect(() => { if (!unread && read !== latest) setRead(latest) }, [unread, read, latest])
   const latestRef = useRef(latest), refreshRef = useRef(refresh)
@@ -926,7 +925,6 @@ const campaignFinished = (campaign: Campaign) => ['done', 'canceled'].includes(c
 // A finished campaign's lifetime figures: opens and clicks, and its outcomes once its emails are past the history.
 // The review waits for them, so its results open whole.
 const useCampaignStats = (campaign: Campaign | undefined) => useApiQuery(['campaign-stats', campaign?.id ?? ''], (api, signal) => api.campaigns.stats(campaign!.id, signal), { enabled: Boolean(campaign && campaignFinished(campaign)) })
-const day = (value: string) => date(value, { month: 'short', day: 'numeric', ...(new Date(value).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) })
 
 // Only the outcomes that happened, each opening its emails in Logs; opens and clicks as the newsletter's issues show them.
 // A count links only when Logs lists exactly that many: Canceled, and Recipients with some never queued, stay plain.
@@ -962,9 +960,8 @@ function CampaignResults({ campaign, stats: statsQuery }: { campaign: Campaign; 
 }
 
 function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, refresh }: { campaign: Campaign; stats: ReturnType<typeof useCampaignStats>; settings: ReturnType<typeof useApiDef<WorkspaceSettings>>; stale: boolean; refreshing: boolean; refresh: () => void }) {
-  const navigate = useNavigate()
   // Review joins the draft's room too: someone still writing sees you here, and you see them.
-  const { present, room } = useCampaignPresence(!latest.archivedAt && campaignEditable(latest) ? latest.id : null, 'review')
+  const { present, room } = useCampaignPresence(campaignWritable(latest) ? latest.id : null, 'review')
   const { campaign, unread, by, readAgain } = useReadCampaign(latest, room, refresh)
   // An issue goes back to its newsletter, and the sidebar marks it.
   const issueOf = useNewsletterOf(campaign.listId), thing = issueOf ? 'issue' : 'campaign'
@@ -992,7 +989,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
   const { canAdminister, multiTenant } = useWorkspaceAccess()
   const origin = multiTenant ? '' : ` from ${campaign.regionId}`
 
-  const draft = !campaign.archivedAt && campaignEditable(campaign)
+  const draft = campaignWritable(campaign)
   const readinessError = campaignReadinessError(campaign)
   const fallbacks = campaign.draft?.defaults ?? {}
   const keys = placeholders(campaign.subject, campaign.previewText, campaign.html)
@@ -1103,7 +1100,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
     ...(unreadNote ? [['warning', unreadNote] as ['warning', ReactNode]] : []),
     ...(error ? [['danger', error] as ['danger', ReactNode]] : []),
   ]
-  const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={issueOf?.name ?? 'Campaigns'} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <Link className="ui-button ui-button--secondary ui-button--md" to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</Link>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
+  const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={issueOf?.name ?? 'Campaigns'} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <ButtonLink to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</ButtonLink>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
   const dialogs = <>
     <ConfirmDialog open={confirmation !== null} onOpenChange={open => { if (!open && !sendMutation.isPending) setConfirmation(null) }} title={confirmation?.mode === 'schedule' ? `Schedule this ${thing}?` : `Send this ${thing} now?`} description={confirmation?.mode === 'schedule' ? `Send “${campaign.name}”${origin} to ${recipients}${audienceName} on ${utcLabel(confirmation.scheduledAt!)} (${localLabel(confirmation.scheduledAt!)}).${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can change this until sending starts.` : `Send “${campaign.name}”${origin} to ${recipients}${audienceName} now.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can’t undo this.`} confirmLabel={confirmation?.mode === 'schedule' ? 'Schedule' : 'Send now'} onConfirm={confirmSend} pending={sendMutation.isPending} />
     {draft && testOpen && <TestEmailDialog campaign={campaign} open={testOpen} onOpenChange={setTestOpen} />}
@@ -1150,7 +1147,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
               </dl>
               {missingFallbacks.length > 0 && <p className="review-detail review-warn">{missingFallbacks.map(key => `{{${key}}}`).join(', ')} {missingFallbacks.length === 1 ? 'needs' : 'need'} a fallback, or contacts without a value stop the send.</p>}
               {!campaign.requiredNotice && <UnsubscribePageField campaign={campaign} disabled={sendMutation.isPending} />}
-              <div className="review-actions"><Link className="ui-button ui-button--secondary ui-button--md" to={`${campaignRoute(campaign, 'edit')}#message`}>Edit</Link><Button disabled={!campaignMessageReady(campaign)} onClick={() => setTestOpen(true)}>Send test</Button></div>
+              <div className="review-actions"><ButtonLink to={`${campaignRoute(campaign, 'edit')}#message`}>Edit</ButtonLink><Button disabled={!campaignMessageReady(campaign)} onClick={() => setTestOpen(true)}>Send test</Button></div>
             </div>
             <div className="review-message__preview">{seen.has('message') && <CampaignRenderedPreview campaign={campaign} transform={previewHtml} />}</div>
           </div>

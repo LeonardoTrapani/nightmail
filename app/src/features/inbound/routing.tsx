@@ -2,7 +2,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { Link } from 'react-router'
-import { Alert, Button, Checkbox, ConfirmDialog, Dialog, ErrorState, Field, Input, SearchField, Select, Switch, fieldError, MutationError } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, ConfirmDialog, Dialog, ErrorState, Field, Input, SearchField, Select, Switch, fieldError, MutationError } from '../../components/ui'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { useDebounced } from '../../lib/pagination'
 import { useApi, useApiDef, useApiMutation, useRequestScope } from '../../data/context'
@@ -111,7 +111,7 @@ function RouteDialog({ draft, version, destinations, owners, onClose, addressSea
       {items.length ? <div className="settings-choices">{items.map(d => <Checkbox key={d.id} checked={selected.includes(d.id)} disabled={!!d.declined && !selected.includes(d.id)} onCheckedChange={on => toggle(d.id, on)}
         label={<span className="settings-cell-stack"><span>{d.kind === 'inbox' && d.name === d.detail ? <PrivateAddress value={d.name} /> : d.name}{d.paused ? ' (paused)' : d.waiting ? ` (${d.waiting.toLowerCase()})` : ''}</span>{d.detail !== d.name && <span className="ui-field__hint">{d.kind === 'webhook' ? d.detail : <PrivateAddress value={d.detail} />}</span>}</span>} />)}</div> : <p className="muted">{empty}</p>}
       {/* Slack and Discord are a rule's to post, never a route's: the way there sits beside New webhook. */}
-      {kind === 'webhook' && <div className="cluster"><Button size="sm" onClick={() => setCreating('webhook')}>New webhook</Button><Link className="ui-button ui-button--ghost ui-button--sm" to="/receiving/rules/new">Slack or Discord</Link></div>}
+      {kind === 'webhook' && <div className="cluster"><Button size="sm" onClick={() => setCreating('webhook')}>New webhook</Button><ButtonLink variant="ghost" size="sm" to="/receiving/rules/new">Slack or Discord</ButtonLink></div>}
       {kind === 'forward' && <div className="cluster"><Button size="sm" onClick={() => setCreating('forward')}>New forward</Button></div>}
     </fieldset>
   }

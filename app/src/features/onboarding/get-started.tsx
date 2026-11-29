@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, Send } from 'lucide-react'
-import { Button, CopyButton, ErrorText, SecretCode, Tabs } from '../../components/ui'
+import { Button, ButtonLink, CopyButton, ErrorText, SecretCode, Tabs } from '../../components/ui'
 import { CopyAction } from '../../components/motion'
 import { useApiMutation, usePublicOrigin, useSession, useWorkspaceAccess } from '../../data/context'
 import { invalidate, resourceOf } from '../../data/invalidation'
@@ -192,6 +192,6 @@ function ByHand({ from, onCreated }: { from: string | null; onCreated: () => voi
       </div>
       <div className="developer-client-panels developer-client-panels--fit" data-pending={!ready || undefined} data-sensitive={secret ? true : undefined}>{sendLanguages.map(item => <pre key={item.value} className="developer-code developer-client-panel" tabIndex={item.value === language ? 0 : -1} aria-label={`${item.label} example`} data-active={item.value === language || undefined} inert={item.value !== language}><code><MaskedText text={snippets[item.value as 'curl' | 'sdk']} /></code></pre>)}</div>
     </div>
-    <a className="ui-button ui-button--ghost ui-button--md onb-docs" href="/docs#quickstart" target="_blank" rel="noopener" data-analytics="onboarding/start/docs">Read the docs<ArrowUpRight size={16} aria-hidden /></a>
+    <ButtonLink variant="ghost" className="onb-docs" href="/docs#quickstart" target="_blank" rel="noopener" data-analytics="onboarding/start/docs">Read the docs<ArrowUpRight size={16} aria-hidden /></ButtonLink>
   </>
 }

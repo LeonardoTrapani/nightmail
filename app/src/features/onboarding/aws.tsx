@@ -1,7 +1,7 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, X } from 'lucide-react'
-import { Alert, Button, Checkbox, Dialog, Field, Input, Select, Textarea } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, Dialog, Field, Input, Select, Textarea } from '../../components/ui'
 import { BootLoader } from '../../components/BootLoader'
 import { useGuardedMutation } from '../../lib/single-flight'
 import { useApiQuery } from '../../data/context'
@@ -11,10 +11,10 @@ import { domainPattern, normalizeDomain } from '../../lib/domain'
 import { ApiError, errorText, type ByoCandidate, type ByoRegion, type ProviderConnection } from '../../data/types'
 import { productName } from '../../../../api/src/brand'
 import { cleanupStatus, DisconnectDetails } from '../settings/aws-disconnect'
+import { rise } from './rise'
 
 // Connect AWS for a connected account (role template 6.0): the stack reports itself, the account is checked, then the
 // owner picks what sends. Every state keeps the same title and one status row, so moving on never shifts the page.
-const rise = (index: number) => ({ '--i': index }) as CSSProperties
 // Shared with the earlier connect step (index.tsx), so the same moment reads the same.
 export const createStack = 'Create stack in AWS'
 export const waitingForStack = 'Waiting for the stack in AWS…'
@@ -48,6 +48,21 @@ function StatusRow({ state, text }: { state: 'awaiting_role' | 'provisioning' | 
   </div>
 }
 
+/** Both connect steps' title and ways forward: open the stack in AWS (a spinner until its link exists) or take Hosted mail. */
+export function ConnectAwsHead({ link, connected, onBack, onHosted }: { link?: string | null; connected: boolean; onBack: () => void; onHosted: () => void }) {
+  return <>
+    <div className="onboarding-intro onb-rise" style={rise(0)}>
+      <button type="button" className="onboarding-back" onClick={onBack} disabled={connected}><ArrowLeft size={14} aria-hidden />Back</button>
+      <h1 className="onboarding-title">Connect your AWS account</h1>
+    </div>
+    <div className="onboarding-connect-actions onb-rise" style={rise(1)} inert={connected}>
+      {link ? <ButtonLink variant="primary" href={link} target="_blank" rel="noopener noreferrer">{createStack}<ArrowUpRight size={16} aria-hidden /></ButtonLink>
+        : <Button variant="primary" loading>{createStack}<ArrowUpRight size={16} aria-hidden /></Button>}
+      <Button variant="ghost" onClick={onHosted}>Use Hosted mail instead</Button>
+    </div>
+  </>
+}
+
 // Before the stack reports: the link, the live status, and why AWS last refused it.
 function WaitForStack({ connection, onBack, onHosted }: Omit<Props, 'onChosen'>) {
   const link = connection?.quickCreateUrl
@@ -56,15 +71,7 @@ function WaitForStack({ connection, onBack, onHosted }: Omit<Props, 'onChosen'>)
   const state = connected ? 'ready' : error ? 'failed' : 'awaiting_role'
   const text = connected ? `Account ${account(connection!.awsAccountId!)} connected` : error ? 'The stack didn’t connect' : waitingForStack
   return <div className="onboarding onboarding--narrow">
-    <div className="onboarding-intro onb-rise" style={rise(0)}>
-      <button type="button" className="onboarding-back" onClick={onBack} disabled={connected}><ArrowLeft size={14} aria-hidden />Back</button>
-      <h1 className="onboarding-title">Connect your AWS account</h1>
-    </div>
-    <div className="onboarding-connect-actions onb-rise" style={rise(1)} inert={connected}>
-      {link ? <a className="ui-button ui-button--primary ui-button--md" href={link} target="_blank" rel="noopener noreferrer">{createStack}<ArrowUpRight size={16} aria-hidden /></a>
-        : <Button variant="primary" loading>{createStack}<ArrowUpRight size={16} aria-hidden /></Button>}
-      <Button variant="ghost" onClick={onHosted}>Use Hosted mail instead</Button>
-    </div>
+    <ConnectAwsHead link={link} connected={connected} onBack={onBack} onHosted={onHosted} />
     <StatusRow state={state} text={text} />
     {error && !connected ? <Alert tone="danger">{error}</Alert> : null}
   </div>

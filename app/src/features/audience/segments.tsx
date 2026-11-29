@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import { useNavigate, useParams } from 'react-router'
 import { Braces, ListFilter, Plus, X } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import { ApiError, type Segment } from '../../data/types'
-import { SearchField, Button, DataTable, EmptyState, ErrorState, Field, IconButton, Input, LoadingRegion, PageHeader, Pagination, SectionHeader, Select, Textarea, fieldError, MutationError } from '../../components/ui'
+import { SearchField, Button, ButtonLink, DataTable, EmptyState, ErrorState, Field, IconButton, Input, LoadingRegion, PageHeader, Pagination, SectionHeader, Select, Textarea, fieldError, MutationError } from '../../components/ui'
 import { AudienceRouteSkeleton, AudienceSummarySkeleton, segmentColumns } from './skeletons'
 import { date, ListPicker, number, ruleSummary } from './shared'
 import { useAdaptivePageSize } from '../../lib/pagination'
@@ -12,7 +12,7 @@ import { AudienceHeader } from './header'
 
 function SegmentsEmpty({ search, onClear }: { search: string; onClear: () => void }) {
   return search ? <EmptyState title="No matching segments" action={<Button onClick={onClear}>Clear search</Button>} />
-    : <EmptyState title="No segments yet" action={<Link className="ui-button ui-button--secondary ui-button--md" to="/audience/segments/new">Create segment</Link>} />
+    : <EmptyState title="No segments yet" action={<ButtonLink to="/audience/segments/new">Create segment</ButtonLink>} />
 }
 
 export function SegmentsPage() {
@@ -21,7 +21,7 @@ export function SegmentsPage() {
   const [search, setSearch] = useState('')
   useEffect(() => setPage(1), [adaptivePageSize])
   const query = useApiQuery(['segments', { page, search, pageSize: adaptivePageSize }], (api, signal) => api.segments.list({ page, search, pageSize: adaptivePageSize }, signal))
-  return <div className="audience-page"><AudienceHeader actions={<Link className="ui-button ui-button--primary ui-button--md" to="/audience/segments/new">Create segment</Link>} /><div className="data-toolbar"><SearchField className="search-box--list" aria-label="Search segments" placeholder="Search segments" value={search} onChange={event => { setSearch(event.target.value); setPage(1) }} /></div>{query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <><DataTable tableRef={tableRef} rows={query.data?.items ?? []} loading={query.isPending} skeletonRows={adaptivePageSize} minRows={adaptivePageSize} rowKey={row => row.id} rowHref={row => `/audience/segments/${row.id}`} empty={<SegmentsEmpty search={search} onClear={() => { setSearch(''); setPage(1) }} />} columns={[{ ...segmentColumns[0], render: row => <span className="audience-cell-text" title={row.name}>{row.name}</span> }, { ...segmentColumns[1], render: row => { const text = ruleSummary(row.rule); return <span className="audience-cell-text" title={text}>{text}</span> } }, { ...segmentColumns[2], render: row => date(row.updatedAt) }]} />{query.data && <Pagination page={query.data.page} pageSize={adaptivePageSize} nextCursor={query.data.nextCursor} onPageChange={setPage} />}</>}</div>
+  return <div className="audience-page"><AudienceHeader actions={<ButtonLink variant="primary" to="/audience/segments/new">Create segment</ButtonLink>} /><div className="data-toolbar"><SearchField className="search-box--list" aria-label="Search segments" placeholder="Search segments" value={search} onChange={event => { setSearch(event.target.value); setPage(1) }} /></div>{query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <><DataTable tableRef={tableRef} rows={query.data?.items ?? []} loading={query.isPending} skeletonRows={adaptivePageSize} minRows={adaptivePageSize} rowKey={row => row.id} rowHref={row => `/audience/segments/${row.id}`} empty={<SegmentsEmpty search={search} onClear={() => { setSearch(''); setPage(1) }} />} columns={[{ ...segmentColumns[0], render: row => <span className="audience-cell-text" title={row.name}>{row.name}</span> }, { ...segmentColumns[1], render: row => { const text = ruleSummary(row.rule); return <span className="audience-cell-text" title={text}>{text}</span> } }, { ...segmentColumns[2], render: row => date(row.updatedAt) }]} />{query.data && <Pagination page={query.data.page} pageSize={adaptivePageSize} nextCursor={query.data.nextCursor} onPageChange={setPage} />}</>}</div>
 }
 
 // The editor for the API's public segment rule: a leaf {field, operator, value}, {field, operator, days} or a property's
@@ -182,7 +182,7 @@ function SegmentEditor({ initial, onCreated }: { initial: Segment | null; onCrea
   const ruleChanged = Boolean(saved) && (json !== null ? (() => { try { return signature(JSON.parse(json)) !== saved!.rule } catch { return true } })() : canonical(fromBuilder(builder)) !== saved!.rule)
   return <div className="audience-page"><PageHeader title={saved ? 'Edit segment' : 'Create segment'} backTo="/audience/segments" actions={<Button variant="primary" type="submit" form="segment-editor" loading={save.isPending}>Save segment</Button>} />
     <form id="segment-editor" className="stack audience-editor" noValidate onSubmit={event => { event.preventDefault(); void submit() }}>
-      <div className="audience-name"><Field label="Segment name" htmlFor="segment-name" error={checked && !name.trim() ? 'Name this segment, for example “Engaged customers”.' : fieldError(save.error, 'name')}><Input id="segment-name" maxLength={200} value={name} onChange={event => { setName(event.target.value); save.reset() }} /></Field></div>
+      <Field label="Segment name" htmlFor="segment-name" error={checked && !name.trim() ? 'Name this segment, for example “Engaged customers”.' : fieldError(save.error, 'name')}><Input id="segment-name" maxLength={200} value={name} onChange={event => { setName(event.target.value); save.reset() }} /></Field>
       <section className="section stack"><SectionHeader title="Conditions" actions={<Button variant="ghost" size="sm" onClick={toggleJson}>{json === null ? <><Braces size={14} aria-hidden="true" />Edit as JSON</> : <><ListFilter size={14} aria-hidden="true" />Use the rule builder</>}</Button>} />
                 {json === null ? <>
           <div className="cluster"><span>Match</span><Select className="audience-match" aria-label="Match conditions" value={builder.match} onValueChange={value => update({ ...builder, match: value as Builder['match'] })} options={[{ value: 'all', label: 'all of these conditions' }, { value: 'any', label: 'any of these conditions' }]} /></div>

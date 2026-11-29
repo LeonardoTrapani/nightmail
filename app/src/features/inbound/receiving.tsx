@@ -4,7 +4,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearchParams } from 'react-router'
 import { Check, X } from 'lucide-react'
-import { Button, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, PageHeader, Pagination, SearchField, Select, StatusBadge, Tabs, useToast } from '../../components/ui'
+import { Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, PageHeader, Pagination, SearchField, Select, StatusBadge, Tabs, useToast } from '../../components/ui'
 import { useApiDef, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { useResolvedAddresses } from '../../data/addresses'
@@ -79,11 +79,11 @@ function GettingStarted({ overview, onCreate }: { overview: Overview; onCreate: 
   // can start before any of it.
   // The step to take now is the primary button; New address waits on the first, as the header's does.
   return <ol className="rcv-steps">
-    {step(1, live.length > 0, 'Receive on a domain', !live.length && <Link className="ui-button ui-button--primary ui-button--md" to={sendOnly[0] ? `/domains/${sendOnly[0].id}` : '/domains'}>Set up receiving</Link>)}
+    {step(1, live.length > 0, 'Receive on a domain', !live.length && <ButtonLink variant="primary" to={sendOnly[0] ? `/domains/${sendOnly[0].id}` : '/domains'}>Set up receiving</ButtonLink>)}
     {step(2, false, 'Create an address', <Button variant={live.length ? 'primary' : 'secondary'} disabled={!live.length} onClick={onCreate}>New address</Button>)}
     {/* Rules run on an address, and a forward asks its recipient from one: both wait on the second step, as it waits on the first. */}
     {step(3, false, 'Add a rule or a destination', <div className="cluster"><Button variant="secondary" disabled>New rule</Button><Button variant="secondary" disabled>New destination</Button></div>)}
-    <li className="rcv-steps__aside"><Link className="ui-button ui-button--ghost ui-button--md" to="/receiving/inboxes">Try an agent inbox</Link></li>
+    <li className="rcv-steps__aside"><ButtonLink variant="ghost" to="/receiving/inboxes">Try an agent inbox</ButtonLink></li>
   </ol>
 }
 

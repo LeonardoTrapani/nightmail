@@ -1,4 +1,4 @@
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { basicSetup } from 'codemirror'
@@ -10,7 +10,7 @@ import { Decoration, EditorView, type DecorationSet } from '@codemirror/view'
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, X } from 'lucide-react'
-import { Button, Checkbox, ConfirmDialog, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, SearchField, Select, Sheet, Skeleton, Textarea, useToast, type MenuItem } from '../../components/ui'
+import { Button, ButtonLink, Checkbox, ConfirmDialog, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, SearchField, Select, Sheet, Skeleton, Textarea, useToast, type MenuItem } from '../../components/ui'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { useDebounced } from '../../lib/pagination'
 import { isAbortError, request } from '../../data/live'
@@ -526,7 +526,7 @@ export function RulePage() {
   const title = wanted || 'New rule'
   if (!canAdminister) return <div className="stack inbound-stack"><PageHeader title={title} backTo={LIST} /><EmptyState title={concepts.rules.adminOnly} /></div>
   if (loadError) return <div className="stack inbound-stack"><PageHeader title={title} backTo={LIST} /><ErrorState error={loadError} onRetry={() => location.reload()} /></div>
-  if (missing) return <div className="stack inbound-stack"><PageHeader title={title} backTo={LIST} /><EmptyState title={'No rule named ' + wanted} action={<Link className="ui-button ui-button--secondary ui-button--md" to={LIST}>Rules</Link>} /></div>
+  if (missing) return <div className="stack inbound-stack"><PageHeader title={title} backTo={LIST} /><EmptyState title={'No rule named ' + wanted} action={<ButtonLink to={LIST}>Rules</ButtonLink>} /></div>
   const ready = !!saved && !addresses.isPending && !resolvedTargets.pending && recent.isFetched
   const builder = split && opened ? splitBuilderPath(opened, atts.filter(b => b.rule === opened).map(b => b.target), knownAddresses) : null
   const items: MenuItem[] = [

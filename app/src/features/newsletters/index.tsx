@@ -1,24 +1,23 @@
 import { useEffect, useId, useState, type FormEvent } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
-import { useApi, useApiDef, useApiQuery, useWorkspaceAccess } from '../../data/context'
+import { useApi, useApiDef, useWorkspaceAccess } from '../../data/context'
 import { usePrefetchQueries } from '../../data/prefetch'
 import { queries, walkSendingDomains } from '../../data/queries'
 import { campaignEditable, errorText, type Campaign, type Newsletter, type NewsletterReaders } from '../../data/types'
-import { Button, DataTable, EmptyState, ErrorState, Field, Input, PageHeader, Pagination, SkeletonText, StatusBadge, type Column } from '../../components/ui'
+import { Button, ButtonLink, DataTable, EmptyState, ErrorState, Field, Input, PageHeader, Pagination, SkeletonText, StatusBadge, type Column } from '../../components/ui'
 import { date, number, percent } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { AdminOnlyPage } from '../settings/admin-only'
 import { CampaignSenderInput, SenderLines } from '../campaigns/CampaignSenderInput'
 import { campaignDisplayStatus, campaignPollInterval } from '../campaigns/CampaignProgress'
+import { campaignPath, campaignWritable, day } from '../campaigns/shared'
 import { useQueryClient } from '@tanstack/react-query'
 import { composer } from '../campaigns/composer-chunk'
 import { onIdle, warmCampaignEditor } from '../campaigns/composer-content'
 import { issuesRequest, newIssuePath, newsletterPath, readersPath, rememberIssuesShape, useNewsletters, useRememberNewsletter } from './shared'
 import { IssuesSkeleton, ReadersSkeleton, issueColumns, newsletterColumns } from './skeletons'
 import './newsletters.css'
-
-const day = (value: string) => date(value, { month: 'short', day: 'numeric', ...(new Date(value).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) })
 
 // ---------------------------------------------------------------- readers
 const DAY_MS = 86_400_000
@@ -43,7 +42,7 @@ function Readers({ newsletter }: { newsletter: Newsletter }) {
   return <section className="newsletter-readers">
     <div className="newsletter-readers__count">
       <Link to={readersPath(newsletter.id)}><strong>{readers ? number(readers.count) : '—'}</strong> {readers?.count === 1 ? 'reader' : 'readers'}</Link>
-      {readers?.count === 0 && <Link className="ui-button ui-button--secondary ui-button--md" to={readersPath(newsletter.id)}>Add readers</Link>}
+      {readers?.count === 0 && <ButtonLink to={readersPath(newsletter.id)}>Add readers</ButtonLink>}
     </div>
     {readers && readers.daily.some(Boolean) ? <Growth readers={readers} /> : <div className="newsletter-growth" />}
   </section>
@@ -66,9 +65,8 @@ function sentLine(issue: Campaign) {
   if (status !== 'done') return <Sent issue={issue} />
   return [day(sentAt(issue)), `${number(issue.recipients)} ${issue.recipients === 1 ? 'reader' : 'readers'}`, rate(issue, 'opened') && `${rate(issue, 'opened')} opened`].filter(Boolean).join(' · ')
 }
-const issuePath = (issue: Campaign) => `/campaigns/${encodeURIComponent(issue.id)}/${campaignEditable(issue) ? 'edit' : 'review'}`
 const renders: Record<string, Pick<Column<Campaign>, 'render' | 'cardRender'>> = {
-  subject: { render: issue => <span className="newsletter-issue" title={issue.subject.trim() || issue.name}>{issue.subject.trim() || issue.name}</span> },
+  subject: { render: issue => <span className="ui-clip" title={issue.subject.trim() || issue.name}>{issue.subject.trim() || issue.name}</span> },
   sent: { render: issue => <Sent issue={issue} />, cardRender: sentLine },
   recipients: { render: issue => launched(issue) ? number(issue.recipients) : '' },
   opened: { render: issue => rate(issue, 'opened') },
@@ -102,7 +100,7 @@ function NewsletterView() {
     <PageHeader title={newsletter.data?.name ?? named ?? <SkeletonText width={140} lineHeight={24} />} actions={<Button variant="primary" onPointerEnter={() => void composer.preload().catch(() => {})} onClick={() => navigate(newIssuePath(id))}>New issue</Button>} />
     {newsletter.data ? <Readers newsletter={newsletter.data} /> : <ReadersSkeleton />}
     {issues.isError ? <ErrorState error={issues.error} onRetry={() => void issues.refetch()} /> : issues.isPending ? <IssuesSkeleton id={id} />
-      : <DataTable className="newsletter-issues" rows={rows} rowKey={issue => issue.id} rowHref={issuePath} onRowIntent={issue => { if (!issue.archivedAt && campaignEditable(issue)) void warmCampaignEditor(cache, api, issue.id); else void warm([queries.campaign(issue.id)]) }}
+      : <DataTable className="newsletter-issues" rows={rows} rowKey={issue => issue.id} rowHref={campaignPath} onRowIntent={issue => { if (campaignWritable(issue)) void warmCampaignEditor(cache, api, issue.id); else void warm([queries.campaign(issue.id)]) }}
           empty={<EmptyState title="No issues yet" />} columns={issueColumns(engagement).map(column => ({ ...column, ...renders[column.key]! }))} />}
     {issues.data && <Pagination page={issues.data.page} pageSize={issues.data.pageSize} total={issues.data.total} nextCursor={issues.data.nextCursor} count={issues.data.items.length} onPageChange={value => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(value)); return next })} />}
   </div>

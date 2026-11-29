@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router'
-import { Archive, Inbox, Mail, MailOpen, Paperclip, Reply, Search, Star, Trash2, Undo2, X } from 'lucide-react'
-import { Alert, Button, Checkbox, ConfirmDialog, Dialog, EmptyState, ErrorState, Field, IconButton, Input, Pagination, Select, SkeletonText, StatusBadge, Textarea, useToast, fieldError, MutationError, ErrorText } from '../../components/ui'
+import { Archive, Inbox, Mail, MailOpen, Paperclip, Reply, Star, Trash2, Undo2, X } from 'lucide-react'
+import { Alert, Button, Checkbox, ConfirmDialog, Dialog, EmptyState, ErrorState, Field, IconButton, Input, Pagination, SearchField, Select, SkeletonText, StatusBadge, Textarea, useToast, fieldError, MutationError, ErrorText } from '../../components/ui'
 import { ReceivedEmailPreview } from '../../components/EmailPreview'
 import { useApi, useApiDef, useApiMutation, useApiQuery, useSession, useWorkspaceAccess } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
@@ -373,7 +373,7 @@ export function AddressMail({ addressId, hidden = false, enabled = true }: { add
     <div className="mailbox-layout">
       <aside className="mailbox-list" aria-label="Conversations">
         <div className="mailbox-toolbar">
-          <div className="search-box mailbox-search"><Search size={16} /><Input type="search" aria-label="Search conversations" placeholder="Search mail" value={search} onChange={event => { setSearch(event.target.value); pagination.reset() }} /></div>
+          <SearchField className="mailbox-search" aria-label="Search conversations" placeholder="Search mail" value={search} onChange={event => { setSearch(event.target.value); pagination.reset() }} />
           {/* The views are one picker beside search: the address's own tabs are the page's only row of tabs. */}
           <Select className="mailbox-view" aria-label="Conversation view" value={view} onValueChange={value => { pagination.reset(); change({ view: value === 'inbox' ? null : value, thread: null, message: null }) }} options={views} />
           <Button onClick={() => setComposing(true)} disabled={!addresses.has(addressId)}>New message</Button>

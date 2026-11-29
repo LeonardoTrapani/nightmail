@@ -3,7 +3,7 @@ import { Link } from 'react-router'
 import { useApiMutation, useWorkspaceAccess } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import { ApiError, type ImportPreview, type RiskBreakdown } from '../../data/types'
-import { Alert, Button, Checkbox, DataTable, Dialog, Field, Input, Select, fieldError, MutationError } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, DataTable, Dialog, Field, Input, Select, fieldError, MutationError } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { evidenceRequired, ListPicker, nameTitle, number, riskBreakdown } from './shared'
 import { AddressText } from '../../components/AddressText'
@@ -248,7 +248,7 @@ export function ImportContactsDialog({ listId: initialListId = '', onClose }: { 
   const riskyHref = listId ? `/audience/lists/${listId}?status=risky` : '/audience?status=risky'
   if (result) {
     const imported = result.imported, subscribed = result.subscribed ?? 0, risky = riskyCount(result.risky)
-    return <Dialog open onOpenChange={open => { if (!open) onClose() }} title="Import complete" footer={<>{!consent && imported > 0 && <Link className="ui-button ui-button--secondary ui-button--md" to={unknownHref} onClick={onClose}>Review unknown contacts</Link>}<Button variant="primary" onClick={onClose}>Done</Button></>}><div className="stack audience-result">
+    return <Dialog open onOpenChange={open => { if (!open) onClose() }} title="Import complete" footer={<>{!consent && imported > 0 && <ButtonLink to={unknownHref} onClick={onClose}>Review unknown contacts</ButtonLink>}<Button variant="primary" onClick={onClose}>Done</Button></>}><div className="stack audience-result">
       <p>{plural(imported, 'contact')} imported{consent ? ` · ${number(subscribed)} marked subscribed${subscribed < imported ? ` · ${number(imported - subscribed)} kept their earlier consent` : ''}` : ''}.</p>
       {!consent && imported > 0 && <p>They can’t receive campaigns until they consent.</p>}
       {risky && <p>{risky}: {riskBreakdown(result.risky!.byReason, number)}. {riskySkipped} <Link to={riskyHref} onClick={onClose}>Review them</Link></p>}
@@ -260,7 +260,7 @@ export function ImportContactsDialog({ listId: initialListId = '', onClose }: { 
       <div className="stack audience-import-fields" hidden={Boolean(preview)}>
         {/* The columns are the mapping below once a file is read; the row and size limits are the file's errors. */}
         <Field label="Add to list" htmlFor="import-list" hint={canAdminister ? undefined : 'Only owners and admins can add contacts to a list.'}><ListPicker id="import-list" emptyLabel="No list" value={listId} disabled={locked || !canAdminister} onChange={value => { setListId(value); resetPreview() }} /></Field>
-        <Field label="CSV file" htmlFor="import-file"><div className="audience-import-file"><Input type="file" id="import-file" accept=".csv,text/csv" disabled={locked} onClick={event => { event.currentTarget.value = '' }} onChange={event => void readFile(event.target.files?.[0])} /><a className="ui-button ui-button--ghost ui-button--md" href={sampleHref} download="contacts-sample.csv">Sample CSV</a></div></Field>
+        <Field label="CSV file" htmlFor="import-file"><div className="audience-import-file"><Input type="file" id="import-file" accept=".csv,text/csv" disabled={locked} onClick={event => { event.currentTarget.value = '' }} onChange={event => void readFile(event.target.files?.[0])} /><ButtonLink variant="ghost" href={sampleHref} download="contacts-sample.csv">Sample CSV</ButtonLink></div></Field>
         {csv && <div className="form-grid">{targets.map(target => <Field key={target.value} label={target.label} htmlFor={`map-${target.value}`} error={fieldError(review.error, `mapping.${target.value}`)}>
           <Select id={`map-${target.value}`} disabled={locked} value={mapping[target.value] ?? ''} onValueChange={value => { setMapping({ ...mapping, [target.value]: value }); resetPreview() }} options={[{ value: '', label: 'Do not import' }, ...(target.value === 'name' && combinedAvailable ? [{ value: COMBINED, label: 'First + last name' }] : []), ...headers.map(header => ({ value: header, label: header }))]} />
         </Field>)}</div>}

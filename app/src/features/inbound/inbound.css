@@ -160,14 +160,13 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
   .alias-list .ui-icon-button { grid-area: 1 / 2 / 3 / 3; }
 }
 
-/* Mail routing: shared search width and one-line clipping. */
-.receiving-search { width: 240px; }
-.inbox-clip { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Mail routing: the inbox search's width and one-line clipping. */
+.search-box.receiving-search { width: 240px; }
 /* Agent inboxes and their messages: the address or subject takes the slack, the figures keep their widths, so a narrow
    window scrolls the table sideways before the first column gets too short. */
 .inbox-table .ui-table { min-width: 720px; }
 .receiving-clip { max-width: 100%; overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
-@media (max-width: 720px) { .receiving-search { width: 100%; } }
+@media (max-width: 720px) { .search-box.receiving-search { width: 100%; } }
 /* Route editor: the choices and the delete action. */
 .routing-choices { display: grid; gap: var(--space-8); min-width: 0; margin: 0; padding: 0; border: 0; }
 .routing-choices > .settings-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-12) var(--space-24); }

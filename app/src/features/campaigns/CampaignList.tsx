@@ -15,6 +15,7 @@ import { useSearchDraft } from '../../lib/pagination'
 import { CampaignArchiveButton } from './CampaignArchiveButton'
 import { campaignDisplayStatus, campaignPollInterval } from './CampaignProgress'
 import { CampaignsHeader } from './header'
+import { campaignPath, campaignWritable } from './shared'
 import './campaigns.css'
 
 // Simulated sends count as delivered here (the review page lists them apart). Past the email history the stored totals
@@ -22,7 +23,6 @@ import './campaigns.css'
 const delivered = (campaign: Campaign): number | null => (campaign.counts?.total ?? 0) > 0 ? (campaign.counts!.byStatus.delivered ?? 0) + (campaign.counts!.byStatus.simulated ?? 0)
   : campaign.stats ? campaign.stats.delivered : campaign.counts ? null : campaign.delivered
 const deliveredShare = (campaign: Campaign) => { const count = ['sent', 'done'].includes(campaign.status) && campaign.recipients > 0 ? delivered(campaign) : null; return count === null ? null : count / campaign.recipients }
-const campaignPath = (campaign: Campaign) => `/campaigns/${encodeURIComponent(campaign.id)}/${!campaign.archivedAt && campaignEditable(campaign) ? 'edit' : 'review'}`
 
 export function CampaignsPage() {
   const navigate = useNavigate()
@@ -49,7 +49,7 @@ export function CampaignsPage() {
   // On page 1 idle, warm the top editable draft (campaign JSON + inline images) so phone taps and zero-hover
   // clicks open with body text and images already in cache.
   const idleWarmId = !archived && !filtered && page === 1
-    ? (query.data?.items ?? []).find(row => !row.archivedAt && campaignEditable(row))?.id ?? ''
+    ? (query.data?.items ?? []).find(row => campaignWritable(row))?.id ?? ''
     : ''
   useEffect(() => {
     if (!idleWarmId) return

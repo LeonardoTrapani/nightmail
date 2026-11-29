@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Link } from 'react-router'
 import { PrivateAddress } from '../../components/PrivateAddress'
-import { Alert, Button, Checkbox, CopyButton, Dialog, Field, Input, SearchField, SecretInput, Select, type Tone } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, CopyButton, Dialog, Field, Input, SearchField, SecretInput, Select, type Tone } from '../../components/ui'
 import { request } from '../../data/live'
 import { ApiError, errorText, type InboundAddress, type WebhookSecrets } from '../../data/types'
 import { useAddressOptions } from '../../data/addresses'
@@ -154,7 +153,7 @@ export function EndpointDialog({ open, onOpenChange, onCreated, onSaved, editing
 export function CreatedEndpointDialog({ created, onClose, writeRule = true }: { created: (Endpoint & { secret?: string }) | null; onClose: () => void; writeRule?: boolean }) {
   const call = created ? `${created.call}${created.type === 'slack' ? '({ text: `New mail from ${email.from.address}` })' : created.type === 'discord' ? '({ content: `New mail from ${email.from.address}` })' : created.type === 'webhook' ? '({ subject: email.subject })' : '()'}` : ''
   return <Dialog sensitive={Boolean(created?.secret)} open={!!created} onOpenChange={next => { if (!next) onClose() }} title={created?.status === 'pending' ? 'Confirmation sent' : 'Destination created'}
-    footer={<><Button onClick={onClose}>Done</Button>{writeRule && <Link className="ui-button ui-button--primary ui-button--md" to="/receiving/rules/new" onClick={onClose}>New rule</Link>}</>}>
+    footer={<><Button onClick={onClose}>Done</Button>{writeRule && <ButtonLink variant="primary" to="/receiving/rules/new" onClick={onClose}>New rule</ButtonLink>}</>}>
     {created && <div className="stack">
       {created.type === 'forward' && <ForwardAsked endpoint={created} />}
       <Field label="Call it from a rule"><div className="settings-copy-cell"><code>{call}</code><CopyButton value={call} label="Copy call" /></div></Field>
@@ -200,7 +199,7 @@ export function ForwardSenderOffer({ error, onCreated }: { error: unknown; onCre
       : need.reason === 'builtin_members_only' ? <>Your built-in domain emails only members of this workspace. Forward to your sign-in address, or add your own domain.</>
       : <>Forwarding first emails them a request to confirm, from one of your addresses, and no domain of yours receives mail yet.</>}
     {need.suggested && <div className="cluster forward-sender-offer"><Button size="sm" variant="primary" loading={busy} onClick={() => void create()}>Create it and continue</Button></div>}
-    {next && <div className="cluster forward-sender-offer"><Link className="ui-button ui-button--secondary ui-button--sm" to={next.to}>{next.label}</Link></div>}
+    {next && <div className="cluster forward-sender-offer"><ButtonLink size="sm" to={next.to}>{next.label}</ButtonLink></div>}
     {failed !== null && <p className="ui-field__error" role="alert">{errorText(failed)}</p>}
   </Alert>
 }

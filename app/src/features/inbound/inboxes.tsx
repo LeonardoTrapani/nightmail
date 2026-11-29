@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from 'react-router'
 import { request } from '../../data/live'
-import { Alert, Button, Checkbox, ConfirmDialog, DropdownMenu, CopyButton, DataTable, Dialog, EmptyState, ErrorState, Field, Input, PageHeader, Pagination, PaginationSkeleton, SectionHeader, Select, SkeletonText, StatusBadge, type Tone, fieldError, MutationError } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, ConfirmDialog, DropdownMenu, CopyButton, DataTable, Dialog, EmptyState, ErrorState, Field, Input, PageHeader, Pagination, PaginationSkeleton, SearchField, SectionHeader, Select, SkeletonText, StatusBadge, type Tone, fieldError, MutationError } from '../../components/ui'
 import { useApiDef, useApiMutation, useApiQuery, useWorkspaceAccess } from '../../data/context'
 import { cancelOwnQueries, forgetResource, inboxForget, invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
@@ -108,7 +108,7 @@ export function AgentInboxesPage() {
   const inboxes = useApiQuery(['agent-inboxes', q, cursor ?? null], (api, signal) => api.inboxes.list({ search: q || undefined, cursor }, signal), { interval: 30_000, keepPrevious: true })
   return <div className="stack inbound-stack">
     <PageHeader title="Agent inboxes" backTo="/receiving?kind=inbox" actions={<>
-      <Input className="receiving-search" type="search" aria-label="Search inboxes" placeholder="Search address or name" value={search} onChange={event => { setSearch(event.target.value); pagination.reset() }} />
+      <SearchField className="receiving-search" aria-label="Search inboxes" placeholder="Search address or name" value={search} onChange={event => { setSearch(event.target.value); pagination.reset() }} />
       {canAdminister && <ConnectAgentButton />}
       {canAdminister && <Button variant="primary" onClick={() => setCreating(true)} data-analytics="inboxes/create">New agent inbox</Button>}
     </>} />
@@ -118,7 +118,7 @@ export function AgentInboxesPage() {
         columns={[
           // An inbox's card: its address and status, its name or type, then expiry and mail counts.
           { key: 'address', label: 'Address', card: 'title', render: row => <span className="mailbox-address"><span className="receiving-clip"><PrivateAddress value={row.address} /></span>{row.type === 'sandbox' && <StatusBadge status="Sandbox" tone="neutral" />}</span>, cardRender: row => <PrivateAddress value={row.address} /> },
-          { key: 'name', label: 'Name', width: '20%', card: 'line', render: row => row.name ? <span className="inbox-clip" title={row.name}>{row.name}</span> : <span className="muted">—</span>, cardRender: row => [row.name, row.type === 'sandbox' ? 'Sandbox' : null].filter(Boolean).join(' · ') || 'Agent inbox' },
+          { key: 'name', label: 'Name', width: '20%', card: 'line', render: row => row.name ? <span className="ui-clip" title={row.name}>{row.name}</span> : <span className="muted">—</span>, cardRender: row => [row.name, row.type === 'sandbox' ? 'Sandbox' : null].filter(Boolean).join(' · ') || 'Agent inbox' },
           { key: 'status', label: 'Status', width: 112, card: 'aside', render: row => <StatusBadge status={statusLabel[row.status]} tone={statusTone[row.status]} /> },
           { key: 'expires', label: 'Expires', width: 112, card: 'line', render: row => row.status === 'deleting' ? <span className="muted">Now</span> : row.expiresAt ? expiresIn(row.expiresAt)!.replace(/^Expires /, '') : <span className="muted">Never</span>, cardRender: row => row.status === 'deleting' ? 'Deleting now' : row.expiresAt ? expiresIn(row.expiresAt) : 'Never expires' },
           { key: 'messages', label: 'Messages', width: 88, align: 'right', card: 'inline', render: row => number(row.usage.messages), cardRender: row => `${number(row.usage.messages)} ${row.usage.messages === 1 ? 'message' : 'messages'}` },
@@ -149,7 +149,7 @@ function MessageDialog({ inboxId, messageId, onClose }: { inboxId: string; messa
         {m.extract.links.length > 0 && <div><dt>Links</dt><dd className="stack">{m.extract.links.slice(0, 5).map(link => <span key={link.href} className="settings-cell-stack"><span className="settings-break">{link.text || link.href}</span><span className="muted settings-break">{new URL(link.href).host}{link.mismatch && ' · text names another site'}</span></span>)}</dd></div>}
       </dl>}
       <div className="mailbox-message__body">{m.text || <span className="muted">No text.</span>}</div>
-      {m.attachments.length > 0 && <ul className="mailbox-attachments">{m.attachments.map(file => <li key={file.id}>{file.url ? <a className="ui-button ui-button--secondary ui-button--sm" href={file.url} rel="noreferrer">{file.filename} <span className="muted">{fileSize(file.size)}</span></a> : <span className="muted">{file.filename} · not scanned</span>}</li>)}</ul>}
+      {m.attachments.length > 0 && <ul className="mailbox-attachments">{m.attachments.map(file => <li key={file.id}>{file.url ? <ButtonLink size="sm" href={file.url} rel="noreferrer">{file.filename} <span className="muted">{fileSize(file.size)}</span></ButtonLink> : <span className="muted">{file.filename} · not scanned</span>}</li>)}</ul>}
     </div>}
   </Dialog>
 }
@@ -239,7 +239,7 @@ function InboxDetail({ id }: { id: string }) {
   const codes = (messages.data?.data ?? []).some(m => m.extract.codes.length > 0)
   return <div className="stack inbound-stack">
     <PageHeader title={b ? <PrivateAddress value={b.address} /> : <SkeletonText width={260} lineHeight={28} />} backTo={route} actions={b && <>
-      {b.type === 'ephemeral' && <Link className="ui-button ui-button--secondary ui-button--md" to={`/receiving/inbox?address=${encodeURIComponent(b.id)}`}>Open in inbox</Link>}
+      {b.type === 'ephemeral' && <ButtonLink to={`/receiving/inbox?address=${encodeURIComponent(b.id)}`}>Open in inbox</ButtonLink>}
       {canAdminister && b.status !== 'deleting' && <Button onClick={() => setEditing(true)}>Edit</Button>}
       {canAdminister && b.status==='active' && <ConnectAgentButton inboxId={id} />}
       {canAdminister && b.status !== 'deleting' && <Button variant="danger" onClick={() => setConfirmDelete(true)}>Delete</Button>}
@@ -268,8 +268,8 @@ function InboxDetail({ id }: { id: string }) {
           empty={<EmptyState title="No mail yet" action={b?.type === 'sandbox' && b.status === 'active' && canAdminister ? <Button loading={simulate.isPending} onClick={() => void simulate.mutateAsync().catch(() => undefined)}>Send test mail</Button> : undefined} />}
           columns={[
             // A message's card: its subject and status, then the sender and any code it carries.
-            { key: 'from', label: 'From', width: '22%', card: 'line', render: row => <span className="inbox-clip"><Sender name={row.from.name} address={row.from.address} nameOnly /></span> },
-            { key: 'subject', label: 'Subject', card: 'title', render: row => <span className="inbox-clip" title={row.snippet ? `${row.subject || '(no subject)'}: ${row.snippet}` : undefined}>{row.subject || '(no subject)'}{row.snippet && <span className="muted"> · {row.snippet}</span>}</span>, cardRender: row => row.subject || '(no subject)' },
+            { key: 'from', label: 'From', width: '22%', card: 'line', render: row => <span className="ui-clip"><Sender name={row.from.name} address={row.from.address} nameOnly /></span> },
+            { key: 'subject', label: 'Subject', card: 'title', render: row => <span className="ui-clip" title={row.snippet ? `${row.subject || '(no subject)'}: ${row.snippet}` : undefined}>{row.subject || '(no subject)'}{row.snippet && <span className="muted"> · {row.snippet}</span>}</span>, cardRender: row => row.subject || '(no subject)' },
             ...(codes ? [{ key: 'code', width: 128, label: 'Code found', card: 'inline' as const, render: (row: InboxMessage) => row.extract.codes[0] ? <code>{row.extract.codes[0]}</code> : <span className="muted">—</span>, cardRender: (row: InboxMessage) => row.extract.codes[0] ? <>Code <code>{row.extract.codes[0]}</code></> : 'No code' }] : []),
             { key: 'state', label: 'Status', width: 120, card: 'aside', render: row => { const state = messageState(row); return <StatusBadge status={state.label} tone={state.tone} /> } },
             { key: 'received', label: 'Received', width: 112, align: 'right', card: 'field', render: row => when(row.receivedAt) },
@@ -279,14 +279,14 @@ function InboxDetail({ id }: { id: string }) {
     </section>
     {canAdminister && settled && <section className="section stack" aria-labelledby="agent-inbox-keys">
       {/* The list checks the first 1,000 active keys; past that, API keys has the rest. */}
-      <SectionHeader title={<span id="agent-inbox-keys">API keys for this inbox</span>} actions={keys.data && !keys.data.complete && <Link className="ui-button ui-button--ghost ui-button--sm" to="/api-keys">More in API keys</Link>} />
+      <SectionHeader title={<span id="agent-inbox-keys">API keys for this inbox</span>} actions={keys.data && !keys.data.complete && <ButtonLink variant="ghost" size="sm" to="/api-keys">More in API keys</ButtonLink>} />
       {keys.error ? <ErrorState error={keys.error} onRetry={() => void keys.refetch()} /> : <DataTable loading={keys.isPending} skeletonRows={1} rows={keys.data?.data ?? []} rowKey={key => key.id}
         empty={<EmptyState title="No keys" />}
         columns={[
           // A key's card: its name and when it was last used, what it can do, and Revoke in the row menu.
           { key: 'name', label: 'Name', width: '30%', card: 'title', render: key => key.name },
           { key: 'prefix', label: 'Key', width: 160, card: 'line', render: key => <code>{key.prefix}…</code> },
-          { key: 'permissions', label: 'Can', card: 'field', render: key => { const can = key.access.mail.map(p => permissionWords[p] ?? p).join(' · '); return <span className="inbox-clip" title={can}>{can}</span> }, cardRender: key => key.access.mail.map(p => permissionWords[p] ?? p).join(' · ') },
+          { key: 'permissions', label: 'Can', card: 'field', render: key => { const can = key.access.mail.map(p => permissionWords[p] ?? p).join(' · '); return <span className="ui-clip" title={can}>{can}</span> }, cardRender: key => key.access.mail.map(p => permissionWords[p] ?? p).join(' · ') },
           { key: 'used', label: 'Last used', width: 128, align: 'right', card: 'aside', render: key => key.lastUsedAt ? date(key.lastUsedAt) : <span className="muted">Never</span> },
           { key: 'revoke', label: '', align: 'right', width: 100, card: 'end', render: key => <Button variant="danger" size="sm" aria-label={`Revoke ${key.name}`} onClick={() => setRevoking(key)}>Revoke</Button>,
             cardRender: key => <DropdownMenu label={`Actions for ${key.name}`} title={key.name} items={[{ label: 'Revoke key', destructive: true, onSelect: () => setRevoking(key) }]} /> },

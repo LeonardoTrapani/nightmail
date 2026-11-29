@@ -13,7 +13,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { Alert, Button, ConfirmDialog, Dialog, Field, Input, SearchField, Select, StatusDot, type SelectOption } from '../../components/ui'
+import { Alert, Button, ButtonLink, ConfirmDialog, Dialog, Field, Input, SearchField, Select, StatusDot, type SelectOption } from '../../components/ui'
 import { CopyAction } from '../../components/motion'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { useDebounced } from '../../lib/pagination'
@@ -92,7 +92,7 @@ function MxRecord({ setup, state }: { setup: CreatedReceiving; state: ReturnType
   return <>
     {record && <>Mail arrives once this MX record is live: <code>{record.name}</code> MX {record.priority} <code>{record.value}</code>. {rootMxWarning(setup.host)}</>}
     {!verified && <> Its domain is still being verified, so mail waits for that too.</>}
-    {record && <div className="cluster builder-receiving-actions"><CopyAction value={record.value} label="Copy the MX value" size="sm" text="Copy value" /><Link className="ui-button ui-button--secondary ui-button--sm" to={`/domains/${setup.domainId}`}>Its domain’s records</Link></div>}
+    {record && <div className="cluster builder-receiving-actions"><CopyAction value={record.value} label="Copy the MX value" size="sm" text="Copy value" /><ButtonLink size="sm" to={`/domains/${setup.domainId}`}>Its domain’s records</ButtonLink></div>}
     <span className="builder-receiving-status"><StatusDot tone={status.tone}>{status.label}</StatusDot></span>
   </>
 }
@@ -641,7 +641,7 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
   const footer = step === 'address' ? <><Button onClick={() => close()}>Cancel</Button><Button variant="primary" type="submit" form="builder-address" loading={checkingAddress} disabled={boxes.isPending}>Next</Button></>
     : step === 'flow' && asking ? <><Button onClick={() => onOpenChange(false)}>Cancel</Button><Button variant="primary" onClick={() => { setReplace(true); setPlan({ ...base!.plan, split: true, condition: split!, value: '' }) }}>Replace it</Button></>
     : step === 'flow' ? <>{editing || saved ? <Button disabled={busy} onClick={() => close()}>Cancel</Button> : <Button disabled={busy} onClick={() => setStep('address')}>Back</Button>}{fits && <Button variant="primary" type="submit" form="builder-flow" loading={busy} disabled={!ready || conflict}>Save</Button>}</>
-    : <>{saved && <Link className="ui-button ui-button--secondary ui-button--md" to={`/receiving/addresses/${saved.id}`} onClick={() => onOpenChange(false)}>Open address</Link>}<Button variant="primary" onClick={() => onOpenChange(false)}>Done</Button></>
+    : <>{saved && <ButtonLink to={`/receiving/addresses/${saved.id}`} onClick={() => onOpenChange(false)}>Open address</ButtonLink>}<Button variant="primary" onClick={() => onOpenChange(false)}>Done</Button></>
   const picker = (side: Side, routeOnly: boolean) => <div className="stack">
     {(boxes.hasMore || Boolean(boxSearch)) && <SearchField aria-label="Search addresses" placeholder="Search addresses" value={boxSearch} onChange={event => setBoxSearch(event.target.value)} />}
     <DestinationPicker id={`builder-${side}`} value={draft[side]} onChange={value => set({ [side]: value })} target={draft.targets[side] ?? ''} onTarget={value => set({ targets: { ...draft.targets, [side]: value } })} own={own} boxes={allBoxes} overview={overview.data!} routeOnly={routeOnly} error={errors[side]} domain={own.split('@')[1]} />
@@ -655,8 +655,8 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
     {!addressError && EMAIL.test(typed) && turnsOn(typed.split('@')[1]!) && domainOf(typed.split('@')[1]!) && <TurnOnReceiving host={typed.split('@')[1]!} domainId={domainOf(typed.split('@')[1]!)!.id} />}
     {onPattern && pattern && <div className="cluster"><Button size="sm" onClick={() => { onOpenChange(false); onPattern(pattern) }}>{pattern.startsWith('*@') ? 'Edit the catch-all' : 'Set up the wildcard'}</Button></div>}
     {(fixes.length > 0 || mailFromDomainId) && <div className="cluster builder-fixes">{fixes.map(fix => <Button key={fix} size="sm" onClick={() => { setForm({ ...form, address: fix }); setErrors({}); setCodes({}); setRefused([]) }}>Use {fix}</Button>)}
-      {mailFromDomainId && <Link className="ui-button ui-button--ghost ui-button--sm" to={`/domains/${mailFromDomainId}`} onClick={leaveTo(`/domains/${mailFromDomainId}`)}>Change the MAIL FROM subdomain</Link>}</div>}
-    {existing && <div className="cluster"><Link className="ui-button ui-button--secondary ui-button--sm" to={`/receiving/addresses/${existing.id}?tab=flow`} onClick={() => onOpenChange(false)}>Open it</Link></div>}
+      {mailFromDomainId && <ButtonLink variant="ghost" size="sm" to={`/domains/${mailFromDomainId}`} onClick={leaveTo(`/domains/${mailFromDomainId}`)}>Change the MAIL FROM subdomain</ButtonLink>}</div>}
+    {existing && <div className="cluster"><ButtonLink size="sm" to={`/receiving/addresses/${existing.id}?tab=flow`} onClick={() => onOpenChange(false)}>Open it</ButtonLink></div>}
     <Field label="Display name" htmlFor="builder-address-name"><Input id="builder-address-name" value={form.displayName} onChange={e => setForm({ ...form, displayName: e.target.value })} /></Field>
     <details className="inbound-advanced" open={!!form.lifetime || !!form.publicAddress || !!errors.publicAddress || undefined}>
       <summary>More options</summary>

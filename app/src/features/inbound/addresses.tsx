@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
-import { Alert, Button, ConfirmDialog, EmptyState, ErrorState, Field, IconButton, Input, KeyValues, LoadingRegion, PageHeader, Select, SkeletonText, Tabs, useToast, fieldError, MutationError } from '../../components/ui'
+import { Alert, Button, ButtonLink, ConfirmDialog, EmptyState, ErrorState, Field, IconButton, Input, KeyValues, LoadingRegion, PageHeader, Select, SkeletonText, Tabs, useToast, fieldError, MutationError } from '../../components/ui'
 import { useApiMutation, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { addressForget, cancelOwnQueries, forgetResource, invalidate } from '../../data/invalidation'
 import { date, number } from '../../lib/format'
@@ -88,7 +88,7 @@ function AddressPath({ address, overview }: { address: InboundAddress; overview:
           <Select aria-label="Rule to attach" value={ritual} onValueChange={setRitual} options={[{ value: '', label: 'Attach a rule…' }, ...available.map(r => ({ value: r.key, text: r.key, label: <RuleLine rule={r} keyName={r.key} endpoints={overview.data?.endpoints} /> }))]} />
           <Button size="sm" disabled={!ritual || busy || attached.length >= RITUALS_PER_ADDRESS} onClick={() => void attach(list => [...list, { rule: ritual, target: address.id, continue: !!available.find(r => r.key === ritual)?.recipe }], `${ritual} attached.`)}>Attach</Button>
         </div>}
-        <div className="addr-step__actions"><Link className="ui-button ui-button--ghost ui-button--sm" to={`/receiving/rules/new?address=${encodeURIComponent(address.id)}`}>New rule</Link></div>
+        <div className="addr-step__actions"><ButtonLink variant="ghost" size="sm" to={`/receiving/rules/new?address=${encodeURIComponent(address.id)}`}>New rule</ButtonLink></div>
       </div>
     </section>
     <span className="addr-arrow" aria-hidden="true">→</span>
@@ -188,7 +188,7 @@ export function InboundAddressDetailPage() {
   const [building, setBuilding] = useState(false)
   const input = edited ?? (current ? formOf(current) : null)
   // Only a failed first load replaces the page: a later refetch that fails keeps the Settings form and its edits.
-  if (gone) return <><PageHeader title="Address" backTo="/receiving" /><EmptyState title="This address no longer exists" description="Its mail stays in Logs." action={<Link className="ui-button ui-button--secondary ui-button--md" to="/receiving">Back to addresses</Link>} /></>
+  if (gone) return <><PageHeader title="Address" backTo="/receiving" /><EmptyState title="This address no longer exists" description="Its mail stays in Logs." action={<ButtonLink to="/receiving">Back to addresses</ButtonLink>} /></>
   if (address.error && !current) return <><PageHeader title="Address" backTo="/receiving" /><ErrorState error={address.error} onRetry={() => void address.refetch()} /></>
   const base = input?.base
   const dirty = !!base && !!input && (input.displayName.trim() !== (base.displayName ?? '') || !sameList(input.aliases.list, base.aliases) || !!input.aliases.draft.trim())
@@ -205,7 +205,6 @@ export function InboundAddressDetailPage() {
     try { setInput(formOf(await save.mutateAsync(patch))) } catch { /* Shown in the form. */ }
   }
   const focus = (target: () => HTMLElement | null) => { const el = target(); el?.scrollIntoView({ block: 'center' }); el?.focus() }
-  const focusSettings = (target: () => HTMLElement | null) => { show('settings'); requestAnimationFrame(() => requestAnimationFrame(() => focus(target))) }
   const expired = !!current?.expiresAt && Date.parse(current.expiresAt) <= Date.now()
   return <div className="stack inbound-stack addr-root" data-tab={tab}>
     <PageHeader title={current ? <PrivateAddress value={current.address} /> : <SkeletonText width={240} lineHeight={28} />} backTo={tab === 'mail' && params.get('thread') ? `/receiving/addresses/${id}` : '/receiving'} />
@@ -216,7 +215,7 @@ export function InboundAddressDetailPage() {
     <AddressMail addressId={id} hidden={tab !== 'mail'} enabled={!deleted} />
     {tab === 'mail' ? null
       : !current || (tab === 'flow' && overview.data === undefined && !overview.error) ? <LoadingRegion label="Loading address"><div className="addr-skeleton" aria-hidden="true"><span /><span /><span /></div></LoadingRegion>
-      : tab === 'flow' ? <div className="stack addr-page">{waitingDomain && <Alert tone="warning" title={`${host} is waiting for its MX record`}>Mail to this address arrives once it’s published.<div className="cluster builder-receiving-actions"><Link className="ui-button ui-button--secondary ui-button--sm" to={`/domains/${waitingDomain.id}`}>See the record</Link></div></Alert>}
+      : tab === 'flow' ? <div className="stack addr-page">{waitingDomain && <Alert tone="warning" title={`${host} is waiting for its MX record`}>Mail to this address arrives once it’s published.<div className="cluster builder-receiving-actions"><ButtonLink size="sm" to={`/domains/${waitingDomain.id}`}>See the record</ButtonLink></div></Alert>}
         {editing || !entry || !overview.data
         ? <>{entry && overview.data && entry.rules.filter(key => isSplit(overview.data!.rules.find(r => r.key === key))).length > 1 && <Alert tone="info">It splits its mail with more than one rule. Open a rule to change it.</Alert>}
           <AddressPath address={current} overview={overview} />

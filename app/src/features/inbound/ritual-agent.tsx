@@ -3,7 +3,7 @@
 // the workspace's first address.
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
-import { Button, Dialog, Disclosure } from '../../components/ui'
+import { Button, ButtonLink, Dialog, Disclosure } from '../../components/ui'
 import { CopyAction } from '../../components/motion'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useApiDef, useSession, useWorkspaceAccess } from '../../data/context'
@@ -37,7 +37,7 @@ export function AskAgentLink({ address }: { address: string | null }) {
   return <>
     <Button variant="ghost" size="sm" className="recipe-agent-link" onClick={() => setOpen(true)}>Ask your agent</Button>
     <Dialog open={open} onOpenChange={setOpen} className="ritual-agent-dialog" title="Ask your agent"
-      footer={<><Link className="ui-button ui-button--ghost ui-button--md" to={guides.mcp}>How MCP works</Link><Button onClick={() => setOpen(false)}>Done</Button></>}>
+      footer={<><ButtonLink variant="ghost" to={guides.mcp}>How MCP works</ButtonLink><Button onClick={() => setOpen(false)}>Done</Button></>}>
       {open && <AgentSetup address={address} />}
     </Dialog>
   </>
