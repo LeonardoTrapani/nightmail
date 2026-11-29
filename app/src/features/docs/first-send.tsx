@@ -2,8 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { useGuardedMutation } from '../../lib/single-flight'
 import { Send } from 'lucide-react'
-import { Alert, Button, ErrorText, SectionHeader, Tabs } from '../../components/ui'
-import { CopyAction } from '../../components/motion'
+import { Alert, Button, CopyButton, ErrorText, SectionHeader, Tabs } from '../../components/ui'
 import { useApiDef, usePublicOrigin, useSession } from '../../data/context'
 import { request } from '../../data/live'
 import { queries } from '../../data/queries'
@@ -107,7 +106,7 @@ export function FirstSend({ domain, apiKey = null, title = 'Send your first emai
     <SectionHeader title={title} />
     <div className="developer-client-bar">
       <Tabs label="Example language" value={language} onValueChange={setLanguage} items={sendLanguages} />
-      <CopyAction key={language} value={snippets[language as 'curl' | 'sdk']} label={`Copy ${language === 'curl' ? 'cURL' : 'TypeScript'} example`} variant="ghost" size="sm" compact className="developer-copy-icon" />
+      <CopyButton key={language} value={snippets[language as 'curl' | 'sdk']} label={`Copy ${language === 'curl' ? 'cURL' : 'TypeScript'} example`} look="compact" variant="ghost" size="sm" className="developer-copy-icon" />
     </div>
     <div className="developer-client-panels developer-client-panels--fit" data-sensitive={apiKey ? true : undefined}>{sendLanguages.map(item => <pre key={item.value} className="developer-code developer-client-panel" tabIndex={0} aria-label={`${item.label} example`} data-active={item.value === language || undefined} inert={item.value !== language}><code><MaskedText text={snippets[item.value as 'curl' | 'sdk']} /></code></pre>)}</div>
     {!compact && <p className="muted developer-copy">To test each outcome without a real inbox, send to {simulator.map((address, index) => <span key={address}>{index > 0 && (index === simulator.length - 1 ? ' or ' : ', ')}<code>{address}</code></span>)}. They use your daily limit like any send, but never count towards your sender score.</p>}

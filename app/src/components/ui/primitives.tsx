@@ -35,8 +35,8 @@ export const ButtonLink = forwardRef<HTMLAnchorElement, ButtonLinkProps>(functio
   return props.href === undefined ? <Link data-component="ButtonLink" {...props as LinkProps} ref={ref} className={classes} /> : <a data-component="ButtonLink" {...props} ref={ref} className={classes} />;
 });
 /** A key to press (⌘K, Esc, ↵), as a small mono cap; hidden on touch screens, which have no keyboard (ui.css, .ui-kbd). */
-export function Kbd({ children, className }: { children: ReactNode; className?: string }) {
-  return <kbd className={cx('ui-kbd', className)}>{children}</kbd>;
+export function Kbd({ className, ...props }: HTMLAttributes<HTMLElement>) {
+  return <kbd {...props} className={cx('ui-kbd', className)} />;
 }
 export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: string }>(function IconButton({ label, className, variant = 'ghost', loading, children, ...props }, ref) {
   // A caller's title (for example why the action is unavailable) wins over the label.
@@ -547,4 +547,23 @@ export function CopyButton({ value, label = 'Copy', look = 'icon', text, variant
     </button>
     {status}
   </>;
+}
+/**
+ * Code to copy: a <pre> with its CopyButton right after it (the docs' painted pages pair them so: docs/prerender.tsx,
+ * copies). `label` names the code; the button says Copy `label` and forgets Copied when the code changes.
+ * - `beside` (default, the docs' examples): the button right of the code, which wraps. Styles: docs.css, .docs-quickstart-code.
+ * - `corner` (setup commands and configs): the button over the code's top-right corner. The code keeps its lines and
+ *   scrolls sideways, or wraps on a phone (`wrap="phone"`) or at every width (`wrap="always"`). Styles: developer.css,
+ *   .developer-snippet.
+ */
+export function CodeBlock({ code, label, look = 'beside', wrap }: { code: string; label: string; look?: 'beside' | 'corner'; wrap?: 'phone' | 'always' }) {
+  const corner = look === 'corner';
+  return <div className={corner ? 'developer-snippet' : 'docs-quickstart-code'}>
+    <pre className={corner ? cx('developer-code', wrap === 'phone' && 'developer-code--wrap', wrap === 'always' && 'developer-code--wrap-always') : 'docs-code'} tabIndex={0} aria-label={label}><code>{code}</code></pre>
+    <CopyButton key={code} value={code} label={`Copy ${label}`} look="compact" variant="ghost" size="sm" className={cx('developer-copy-icon', corner && 'developer-snippet__copy')} />
+  </div>;
+}
+/** An HTTP method (get, post, patch, put, delete) as an uppercase mono chip whose ink says which. Styles: docs.css, [data-method]. */
+export function MethodBadge({ method }: { method: string }) {
+  return <span data-method={method}>{method}</span>;
 }

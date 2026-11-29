@@ -4,9 +4,8 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { ArrowUpRight, Check } from 'lucide-react'
-import { Alert, Button, Checkbox, Dialog, ErrorState, Field, SearchField, Select, Tabs } from '../../components/ui'
+import { Alert, Button, Checkbox, CodeBlock, CopyButton, Dialog, ErrorState, Field, SearchField, Select, Tabs } from '../../components/ui'
 import { usePhone } from '../../lib/media'
-import { CopyAction } from '../../components/motion'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useApiDef, useApiQuery, usePublicOrigin, useSession, useWorkspaceAccess } from '../../data/context'
 import { AgentPromptPanel, agentPrompt, useAgentSetup } from './agent-setup'
@@ -46,7 +45,7 @@ export function McpSignInSetup({ label = 'Agent', urlLine = true, picker = false
   const client = shared ?? own, setClient = onClient ?? setOwn
   const phone = usePhone()
   const shown = url ?? mcpServerUrl('https://example.com')
-  const urlRow = <div className="developer-url connect-agent__url" data-pending={!url || undefined} inert={!url}><code>{shown}</code><CopyAction value={shown} label="Copy MCP URL" variant="ghost" size="sm" compact className="developer-copy-icon" /></div>
+  const urlRow = <div className="developer-url connect-agent__url" data-pending={!url || undefined} inert={!url}><code>{shown}</code><CopyButton value={shown} label="Copy MCP URL" look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></div>
   return <div className="stack connect-agent__setup" aria-busy={!url || undefined}>
     {urlLine && urlRow}
     {picker || phone ? <Select aria-label={label} value={client} onValueChange={value => setClient(value as McpSignInClient)} options={signInTabs} /> : <Tabs label={label} value={client} onValueChange={value => setClient(value as McpSignInClient)} items={signInTabs} />}
@@ -55,10 +54,7 @@ export function McpSignInSetup({ label = 'Agent', urlLine = true, picker = false
       return <div key={value} className="stack developer-client-panel connect-agent__panel" data-active={value === client || undefined} inert={value !== client}>
         {!urlLine && !setup.command && (!setup.link || web) && urlRow}
         {setup.link && <a className="ui-button ui-button--secondary ui-button--md connect-agent__open" href={setup.link.href} {...web ? { target: '_blank', rel: 'noopener noreferrer' } : {}}>{setup.link.label}{web && <ArrowUpRight size={14} aria-hidden="true" />}</a>}
-        {setup.command && <div className="developer-snippet">
-          <pre className="developer-code connect-agent__command" tabIndex={0} aria-label={`${mcpSignInNames[value]} command`}><code>{setup.command}</code></pre>
-          <CopyAction value={setup.command} label={`Copy ${mcpSignInNames[value]} command`} variant="ghost" size="sm" compact className="developer-copy-icon developer-snippet__copy" />
-        </div>}
+        {setup.command && <CodeBlock code={setup.command} label={`${mcpSignInNames[value]} command`} look="corner" wrap="always" />}
         {/* The command box already says to run it; Codex's longer first step says more, so it stays. */}
         <ol className="developer-steps">{setup.steps.filter(step => step !== 'Run it in a terminal.').map(step => <li key={step}>{step}</li>)}</ol>
       </div>
@@ -76,10 +72,7 @@ export function McpClientSetup({ client, onClient, url, auth, label = 'MCP clien
     <div className="developer-client-panels" data-sensitive={kind === 'key' || undefined}>{mcpClients.map(value => {
       const snippet = mcpSnippet(value, url, auth)
       return <div key={value} className="stack developer-client-panel" data-active={value === client || undefined} inert={value !== client}>
-        <div className="developer-snippet">
-          <pre className={snippet.startsWith('claude ') ? 'developer-code developer-code--wrap' : 'developer-code'} tabIndex={0} aria-label={`${mcpClientNames[value]} setup`}><code>{snippet}</code></pre>
-          <CopyAction key={`${value}:${snippet.length}`} value={snippet} label={`Copy ${mcpClientNames[value]} setup`} variant="ghost" size="sm" compact className="developer-copy-icon developer-snippet__copy" />
-        </div>
+        <CodeBlock code={snippet} label={`${mcpClientNames[value]} setup`} look="corner" wrap={snippet.startsWith('claude ') ? 'phone' : undefined} />
         <ol className="developer-steps">{mcpClientSteps(value, auth).map(step => <li key={step}>{step}</li>)}</ol>
       </div>
     })}</div>

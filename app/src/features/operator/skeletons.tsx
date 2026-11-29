@@ -2,9 +2,8 @@ import { forwardRef, type ReactNode } from 'react'
 import { ArrowUpRight, ChevronDown, Download } from 'lucide-react'
 import { Link, useLocation } from 'react-router'
 import { useSession } from '../../data/context'
-import { Button, ButtonLink, type ButtonProps, EmptyState, FacetRail, LoadingRegion, Meter, MetricRow, PageHeader, SearchField, SectionHeader, Select, Skeleton, Sparkline, SplitPane, TableSkeleton, Tabs, type FacetGroup, type SkeletonColumn, type Tone } from '../../components/ui'
+import { Button, ButtonLink, type ButtonProps, CopyButton, EmptyState, FacetRail, LoadingRegion, Meter, MetricRow, PageHeader, SearchField, SectionHeader, Select, Skeleton, Sparkline, SplitPane, TableSkeleton, Tabs, type FacetGroup, type SkeletonColumn, type Tone } from '../../components/ui'
 import type { AbuseBand, DeliverabilityWindow } from '../../data/operator'
-import { CopyAction } from '../../components/motion'
 import { supportAgentPrompt } from '../../data/support-agents'
 import './operator.css'
 
@@ -260,7 +259,7 @@ export const agentColumnDefs: SkeletonColumn[] = [
   { key: 'actions', label: '', width: 56, card: 'end' },
 ]
 /** The page's header, the same loading and loaded: Copy for your agent copies the prompt that sets an agent up. */
-export const AgentsHeader = () => <PageHeader title="Your agents" backTo="/support" actions={<CopyAction className="op-agents-copy" value={supportAgentPrompt(window.location.origin)} label="Copy for your agent" text="Copy for your agent" />} />
+export const AgentsHeader = () => <PageHeader title="Your agents" backTo="/support" actions={<CopyButton className="op-agents-copy" value={supportAgentPrompt(window.location.origin)} label="Copy for your agent" look="button" text="Copy for your agent" />} />
 export const AgentsLead = () => <p className="op-agents-lead muted">Agents you approved to work the support inbox as you.</p>
 export function OperatorAgentsSkeleton() {
   return <>

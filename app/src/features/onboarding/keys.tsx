@@ -1,12 +1,8 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef } from 'react'
 
 // Onboarding is keyboard-first: Enter continues, ⌘/Ctrl+Enter sends, Esc skips, a number picks an option. Each control
-// that has a key shows it (Kbd); touch screens, which have no keyboard to press it on, hide the hints (onboarding.css).
-
-/** A key hint inside a control. */
-export function Kbd({ children }: { children: ReactNode }) {
-  return <kbd className="ui-kbd" aria-hidden="true">{children}</kbd>
-}
+// that has a key shows it (components/ui Kbd, aria-hidden inside the control); touch screens, which have no keyboard to
+// press it on, hide the hints (onboarding.css).
 
 const typing = (target: EventTarget | null) => target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
 const control = (target: EventTarget | null) => target instanceof HTMLElement && (typing(target) || ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName) || target.getAttribute('role') === 'button')

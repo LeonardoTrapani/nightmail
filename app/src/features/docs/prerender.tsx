@@ -95,7 +95,7 @@ function marked(fragment: string, form: string): string {
   if (depth !== 0) throw new Error('A window\u2019s form of a page leaves an element open.')
   return out
 }
-/** Each copy button (the app's CopyAction) names the element whose text it copies (data-shell-copy), for app/painted-boot.js:
+/** Each copy button (the app's CopyButton) names the element whose text it copies (data-shell-copy), for app/painted-boot.js:
  *  the code it follows, the example's open panel, or the agent prompt's box (which its card shows above the button). A copy
  *  button it can't place stops the build. */
 function copies(html: string, path: string): string {

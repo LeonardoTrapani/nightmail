@@ -3,8 +3,7 @@
 // the workspace's first address.
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
-import { Button, ButtonLink, Dialog, Disclosure } from '../../components/ui'
-import { CopyAction } from '../../components/motion'
+import { Button, ButtonLink, CopyButton, Dialog, Disclosure } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useApiDef, useSession, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
@@ -68,7 +67,7 @@ function AgentSetup({ address }: { address: string | null }) {
       <h3 className="ritual-agent__heading">Ask it</h3>
       <ul className="ritual-agent__prompts">{prompts(address, workspace).map(p => <li key={p.text} className="ritual-agent__prompt">
         <span>{p.shown}</span>
-        <CopyAction value={p.text} label="Copy prompt" variant="ghost" size="sm" compact />
+        <CopyButton value={p.text} label="Copy prompt" look="compact" variant="ghost" size="sm" />
       </li>)}</ul>
     </div>
   </div>

@@ -29,7 +29,6 @@
 .rcv-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: var(--control-height); }
 .rcv-toolbar__end { display: flex; align-items: center; gap: var(--space-8); flex: none; }
 .rcv-domain { width: 200px; }
-.rcv-filters { display: flex; flex-wrap: wrap; gap: var(--space-4); margin-left: calc(-1 * var(--space-8)); }
 /* A tab's own actions, on the right above its table. */
 .rcv-kindline { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); }
 .rcv-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); font-family: var(--font-mono); font-size: var(--text-sm); transition: opacity 160ms ease-out; }
@@ -88,8 +87,6 @@
    shows its rules then where its mail goes. */
 @media (max-width: 640px) {
   .rcv-toolbar { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: var(--space-8); }
-  .rcv-filters { flex-wrap: nowrap; margin: calc(-1 * var(--focus-reach)) calc(-1 * var(--bleed, 0px)); padding: var(--focus-reach) var(--bleed, 0px) var(--focus-reach) calc(var(--bleed, 0px) - var(--space-8)); overflow-x: auto; }
-  .rcv-filter { flex: none; height: 36px; }
   .rcv-toolbar__end { flex-direction: column; align-items: stretch; }
   .rcv-domain { width: 100%; }
   .rcv-kindline { flex-wrap: wrap; gap: var(--space-8); }

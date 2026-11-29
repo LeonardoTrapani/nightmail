@@ -13,8 +13,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { Alert, Button, ButtonLink, ConfirmDialog, Dialog, Field, Input, SearchField, Select, StatusDot, type SelectOption } from '../../components/ui'
-import { CopyAction } from '../../components/motion'
+import { Alert, Button, ButtonLink, ConfirmDialog, CopyButton, Dialog, Field, Input, SearchField, Select, StatusDot, type SelectOption } from '../../components/ui'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { useDebounced } from '../../lib/pagination'
 import { PrivateAddress } from '../../components/PrivateAddress'
@@ -92,7 +91,7 @@ function MxRecord({ setup, state }: { setup: CreatedReceiving; state: ReturnType
   return <>
     {record && <>Mail arrives once this MX record is live: <code>{record.name}</code> MX {record.priority} <code>{record.value}</code>. {rootMxWarning(setup.host)}</>}
     {!verified && <> Its domain is still being verified, so mail waits for that too.</>}
-    {record && <div className="cluster builder-receiving-actions"><CopyAction value={record.value} label="Copy the MX value" size="sm" text="Copy value" /><ButtonLink size="sm" to={`/domains/${setup.domainId}`}>Its domain’s records</ButtonLink></div>}
+    {record && <div className="cluster builder-receiving-actions"><CopyButton value={record.value} label="Copy the MX value" look="button" size="sm" text="Copy value" /><ButtonLink size="sm" to={`/domains/${setup.domainId}`}>Its domain’s records</ButtonLink></div>}
     <span className="builder-receiving-status"><StatusDot tone={status.tone}>{status.label}</StatusDot></span>
   </>
 }

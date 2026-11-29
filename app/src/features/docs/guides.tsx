@@ -3,7 +3,7 @@
 // completions, so it can't drift from what the compiler accepts.
 import type { ReactNode } from 'react'
 import { Link } from 'react-router'
-import { CopyAction } from '../../components/motion'
+import { CodeBlock } from '../../components/ui'
 import { builtins, ctxFields, emailFields, endpointPayloads, RITUALS_PER_ADDRESS, type Field } from '../../../../api/src/ritual-schema'
 import { webhookSignatureGuide } from '../../../../api/src/webhook-signature-guide'
 import { agentSetupGuide } from '../../../../api/src/agent/setup-guide'
@@ -20,7 +20,7 @@ export type Guide = { id: string; title: string; summary: string; body: () => Re
 // Examples are written for the hosted origin; this installation's own goes in their place, as in the API reference.
 function Code({ children: raw, label }: { children: string; label: string }) {
   const origin = usePublicOrigin(), children = origin ? raw.replaceAll(publicOrigin, origin) : raw
-  return <div className="docs-quickstart-code"><pre className="docs-code" tabIndex={0} aria-label={label}><code>{children}</code></pre><CopyAction value={children} label={`Copy ${label}`} variant="ghost" size="sm" compact className="developer-copy-icon" /></div>
+  return <CodeBlock code={children} label={label} />
 }
 const slug = (title: string) => title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 // Each section has an anchor (/docs/rules#sender-lists); a # beside the heading shows on hover and focus.

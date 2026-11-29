@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowRight, ChevronRight, Copy, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Alert, Button, CopyButton, DataTable, DropdownMenu, Icon, StatusBadge, useCopy, type MenuItem, type Tone } from '../../components/ui'
-import { CopyAction, LiveStatus, type LiveState } from '../../components/motion'
+import { LiveStatus, type LiveState } from '../../components/motion'
 import { useApi, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { useRefreshListsOnChange } from '../../data/invalidation'
@@ -199,7 +199,7 @@ const breakable = (text: string) => text.split('.').flatMap((part, index) => ind
 function CopyText({ label, display, value, copyLabel }: { label: string; display: string; value: string; copyLabel: string }) {
   return <div className="dns-cell">
     <span className="sr-only">{label}</span>
-    <span className="dns-text"><code title={value}>{breakable(display)}</code><CopyAction value={value} label={copyLabel} variant="ghost" size="sm" compact className="dns-copy" /></span>
+    <span className="dns-text"><code title={value}>{breakable(display)}</code><CopyButton value={value} label={copyLabel} look="compact" variant="ghost" size="sm" className="dns-copy" /></span>
   </div>
 }
 

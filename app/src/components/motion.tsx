@@ -1,12 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Check } from 'lucide-react'
-import { CopyButton, cx, type CopyButtonProps, type Tone } from './ui'
+import { cx, type Tone } from './ui'
 import './motion.css'
-
-// A labelled copy button (CopyButton's button look), or its icon alone when `compact`.
-export function CopyAction({ compact = false, label, ...props }: Omit<CopyButtonProps, 'look' | 'label'> & { label: string; compact?: boolean }) {
-  return <CopyButton {...props} label={label} look={compact ? 'compact' : 'button'} />
-}
 
 export type LiveState = 'pending' | 'verified' | 'failed'
 const liveTone: Record<LiveState, Tone> = { pending: 'warning', verified: 'success', failed: 'danger' }

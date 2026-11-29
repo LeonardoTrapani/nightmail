@@ -34,7 +34,7 @@ export const BASIC = 'U+0020-007E,U+00A0,U+00A9,U+00AB,U+00AE,U+00B7,U+00BB,U+00
 export const FIRST_FONTS = [{ family: 'Inter', file: 'inter-basic.woff2', weight: '100 900' }, { family: 'OpenTUI Mono', file: 'opentui-regular-basic.woff2', weight: '400' }, { family: 'OpenTUI Mono', file: 'opentui-bold-basic.woff2', weight: '700' }].map(font => ({ ...font, url: `/fonts/${font.file}` }))
 export const firstFaces = FIRST_FONTS.map(font => `@font-face{font-family:'${font.family}';src:url(${font.url}) format('woff2');font-style:normal;font-weight:${font.weight};font-display:swap;unicode-range:${BASIC}}`).join('')
 /** What a script may set before the app is up, which the page's CSS may select: public/theme.js on <html> before the first
- *  paint, and painted-boot.js on a copy button it has copied with (data-copied, as the app's CopyAction). */
+ *  paint, and painted-boot.js on a copy button it has copied with (data-copied, as the app's CopyButton). */
 export const THEME_ATTRIBUTES = ['data-theme', 'data-shell', 'data-member', 'data-overview-panel', 'style', 'data-copied']
 export const WHOLE_FACES = /@font-face\{font-family:(?:Inter|OpenTUI Mono|"Inter"|"OpenTUI Mono");[^}]*\}/g
 

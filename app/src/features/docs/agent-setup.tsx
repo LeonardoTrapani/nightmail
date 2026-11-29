@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode, type UIEvent } from 'react'
 import { Check } from 'lucide-react'
-import { SectionHeader } from '../../components/ui'
-import { CopyAction } from '../../components/motion'
+import { CopyButton, SectionHeader } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { isMailbox } from '../../lib/private-address'
 import { useApiQuery } from '../../data/context'
@@ -158,7 +157,7 @@ export function AgentSetupStatus({ setup, idle }: { setup: AgentSetup | null; id
  */
 export function AgentPromptPanel({ value, preview, setup, idle, line, pending = false }: { value: string | (() => Promise<string>); preview: string; setup: AgentSetup | null; idle?: ReactNode; line: ReactNode; pending?: boolean }) {
   return <>
-    <div className="agent-prompt__actions" data-pending={pending || undefined} inert={pending}><CopyAction value={value} label="Copy agent prompt" text="Copy agent prompt" variant="primary" /></div>
+    <div className="agent-prompt__actions" data-pending={pending || undefined} inert={pending}><CopyButton value={value} label="Copy agent prompt" look="button" text="Copy agent prompt" variant="primary" /></div>
     {setup ? <AgentSetupStatus setup={setup} idle={idle} /> : <p className="muted agent-prompt__line">{line}</p>}
     <PromptBox text={preview} />
   </>

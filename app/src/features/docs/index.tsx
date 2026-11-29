@@ -2,8 +2,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef,
 import { useIsFetching, useQuery } from '@tanstack/react-query'
 import { ArrowUpRight, Braces, ChevronDown, FileText, Package } from 'lucide-react'
 import { Link, Navigate, useLocation, useNavigationType, useParams } from 'react-router'
-import { Alert, Button, EmptyState, ErrorState, Icon, Input, SkeletonText, SubNav, Tabs } from '../../components/ui'
-import { CopyAction } from '../../components/motion'
+import { Alert, Button, CodeBlock, CopyButton, EmptyState, ErrorState, Icon, Input, MethodBadge, SkeletonText, SubNav, Tabs } from '../../components/ui'
 import { useApiDef, useCanonicalOrigin, useSession, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { preferredSendingDomain } from '../../lib/domain'
@@ -54,7 +53,7 @@ function Quickstart({ steps }: { steps: QuickstartStep[] }) {
   steps = steps.map(step => step.code ? { ...step, code: here(step.code, origin) } : step)
   return <section id="quickstart" className="docs-section docs-quickstart" aria-labelledby="docs-quickstart"><h2 id="docs-quickstart">Quickstart</h2>
     <ol>{steps.map(step => <li key={step.title}><strong>{step.title}.</strong> {step.text}
-      {step.code && <div className="docs-quickstart-code"><pre className="docs-code" tabIndex={0}><code>{step.code}</code></pre><CopyAction value={step.code} label={`Copy ${step.title} example`} variant="ghost" size="sm" compact className="developer-copy-icon" /></div>}</li>)}</ol>
+      {step.code && <CodeBlock code={step.code} label={`${step.title} example`} />}</li>)}</ol>
   </section>
 }
 
@@ -97,13 +96,13 @@ function OperationPage({ document, operation: raw }: {document: Document; operat
   return <article className="docs-operation">
     <header className="docs-operation-header">
       <h1>{operation.summary}</h1>
-      <div className="docs-endpoint"><span data-method={operation.method}>{operation.method}</span><code>{operation.path}</code><CopyAction value={operation.path} label="Copy endpoint path" variant="ghost" size="sm" compact className="developer-copy-icon" /></div>
+      <div className="docs-endpoint"><MethodBadge method={operation.method} /><code>{operation.path}</code><CopyButton value={operation.path} label="Copy endpoint path" look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></div>
       {operation.description && <p>{operation.description}</p>}
       {operation.permission && <p className="muted">{operation.permission}</p>}
     </header>
     {sample && <section className="docs-section" aria-labelledby="docs-example-title">
       <h2 id="docs-example-title">Example</h2>
-      <div className="docs-example-bar"><Tabs label="Example language" value={sample.label} onValueChange={setLanguage} items={operation.samples.map(item => ({value: item.label, label: item.label}))} /><CopyAction key={`${operation.id}:${language}`} value={sample.source} label="Copy code example" variant="ghost" size="sm" compact className="developer-copy-icon" /></div>
+      <div className="docs-example-bar"><Tabs label="Example language" value={sample.label} onValueChange={setLanguage} items={operation.samples.map(item => ({value: item.label, label: item.label}))} /><CopyButton key={`${operation.id}:${language}`} value={sample.source} label="Copy code example" look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></div>
       {/* Every language shares one cell, so switching tabs never changes the section's height. */}
       <div className="docs-example-panels">{operation.samples.map(item => <pre key={item.label} className="docs-code" tabIndex={0} aria-label={`${item.label} example`} data-active={item.label === sample.label || undefined} inert={item.label !== sample.label}><code>{item.source}</code></pre>)}</div>
     </section>}
@@ -202,7 +201,7 @@ function DocsAgentPrompt() {
       <Button variant="ghost" size="sm" className="docs-agent__more" aria-expanded={open} aria-controls="agent-prompt-text" onClick={() => setOpen(!open)}>
         {open ? 'Collapse' : 'Show the whole prompt'}<Icon icon={ChevronDown} size="sm" className="docs-chevron" />
       </Button>
-      <CopyAction value={setup && copy ? copy : prompt ?? ''} label="Copy agent prompt" text="Copy agent prompt" variant="primary" />
+      <CopyButton value={setup && copy ? copy : prompt ?? ''} label="Copy agent prompt" look="button" text="Copy agent prompt" variant="primary" />
     </div>
   </section>
 }
@@ -234,7 +233,7 @@ function DocsOverview({ document, all }: {document: Document; all: Operation[]})
       <section id="guides" className="docs-section" aria-labelledby="docs-guides"><h2 id="docs-guides">Guides</h2><div className="docs-resource-list">
         {guides.map(guide => <Link key={guide.id} to={`/docs/${guide.id}`}><strong>{guide.title}</strong><span>{guide.summary}</span></Link>)}
       </div></section>
-      <section id="sdk" className="docs-section"><h2>TypeScript SDK</h2><p className="muted">Generated client and types, <a href={`https://www.npmjs.com/package/${sdkPackage}`}>published on npm</a>. Call it from a trusted server with an API key.</p><div className="docs-install"><code>{install}</code><CopyAction value={install} label="Copy install command" variant="ghost" size="sm" compact className="developer-copy-icon" /></div></section>
+      <section id="sdk" className="docs-section"><h2>TypeScript SDK</h2><p className="muted">Generated client and types, <a href={`https://www.npmjs.com/package/${sdkPackage}`}>published on npm</a>. Call it from a trusted server with an API key.</p><div className="docs-install"><code>{install}</code><CopyButton value={install} label="Copy install command" look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></div></section>
       <section id="formats" className="docs-section"><h2>Documentation formats</h2><div className="docs-resource-list">
         <a href="/docs.md"><strong>Markdown reference</strong><span>API index for agents and text tools, with a complete reference per tag.</span></a>
         <a href="/llms.txt"><strong>Agent index</strong><span>Canonical links to every focused operation page.</span></a>
@@ -242,7 +241,7 @@ function DocsOverview({ document, all }: {document: Document; all: Operation[]})
       </div></section>
       <section id="sending-limits" className="docs-section" aria-labelledby="sending-limits-title"><h2 id="sending-limits-title">How sending limits work</h2><SendingLimitsGuide /></section>
       <section id="operations" className="docs-section"><h2 className="docs-section-heading">API operations<span>{all.length}</span></h2>
-        <div className="docs-overview-groups">{groups.map(group => <section key={group}><h3>{tagTitle(group)}<span>{all.filter(operation => operation.tag === group).length}</span></h3><div>{all.filter(operation => operation.tag === group).map(operation => <Link key={operation.id} to={operationPath(operation.id)}><span data-method={operation.method}>{operation.method}</span><span>{operation.summary}</span><code>{operation.path}</code></Link>)}</div></section>)}</div>
+        <div className="docs-overview-groups">{groups.map(group => <section key={group}><h3>{tagTitle(group)}<span>{all.filter(operation => operation.tag === group).length}</span></h3><div>{all.filter(operation => operation.tag === group).map(operation => <Link key={operation.id} to={operationPath(operation.id)}><MethodBadge method={operation.method} /><span>{operation.summary}</span><code>{operation.path}</code></Link>)}</div></section>)}</div>
       </section>
     </div>
   </article>
@@ -328,7 +327,7 @@ export function DocsView({ spec, all, page, missing, title, site, inShell, pendi
     if (inner.top < outer.top || inner.bottom > outer.bottom - 24) box.scrollTop += inner.top - outer.top - outer.height / 3
   }, [active, all.length])
   // The contents list what the search matches; the phone's picker always lists every page.
-  const item = (to: string, label: string, method?: string) => ({ to, label, current: active === to, ...method && { lead: <span data-method={method}>{method}</span>, text: `${method.toUpperCase()} ${label}` } })
+  const item = (to: string, label: string, method?: string) => ({ to, label, current: active === to, ...method && { lead: <MethodBadge method={method} />, text: `${method.toUpperCase()} ${label}` } })
   const guideItems = (list: Guide[], overview: boolean) => [...overview ? [item('/docs', 'Overview and quickstart')] : [], ...list.map(guide => item(`/docs/${guide.id}`, guide.title))]
   const operationGroups = (list: Operation[]) => [...new Set(list.map(operation => operation.tag))].map(group => ({ title: tagTitle(group), items: list.filter(operation => operation.tag === group).map(operation => item(operationPath(operation.id), operation.summary, operation.method)) }))
   const shownGroups = [...shownGuides.length ? [{ title: 'Guides', items: guideItems(shownGuides, !q) }] : [], ...pending ? [] : operationGroups(filtered)]

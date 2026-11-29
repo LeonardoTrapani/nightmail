@@ -72,7 +72,7 @@
 .ui-dialog--sheet.connect-agent-dialog .ui-dialog__footer:has(> .connect-agent__aside + .connect-agent__aside) > .ui-button { flex: none; }
 :is(.connect-agent__url, .developer-client-panels)[data-pending] { visibility: hidden; }
 /* A command wraps inside its box at every width, so all of it is in view. */
-.developer-snippet > .developer-code.connect-agent__command { white-space: pre-wrap; overflow-wrap: anywhere; }
+.developer-snippet > .developer-code.developer-code--wrap-always { white-space: pre-wrap; overflow-wrap: anywhere; }
 .connect-agent__open { align-self: flex-start; gap: var(--space-6); }
 .connect-agent__open svg { width: 14px; height: 14px; }
 .connect-agent__who > :last-child:not(:first-child) { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }

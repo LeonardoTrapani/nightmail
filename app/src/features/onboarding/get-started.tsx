@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, Send } from 'lucide-react'
-import { Button, ButtonLink, CopyButton, ErrorText, SecretCode, Tabs } from '../../components/ui'
-import { CopyAction } from '../../components/motion'
+import { Button, ButtonLink, CopyButton, ErrorText, Kbd, SecretCode, Tabs } from '../../components/ui'
 import { useApiMutation, usePublicOrigin, useSession, useWorkspaceAccess } from '../../data/context'
 import { invalidate, resourceOf } from '../../data/invalidation'
 import { usePrefetchRoute } from '../../data/prefetch'
@@ -12,7 +11,7 @@ import { AgentPromptPanel, MaskedText, agentPrompt, useAgentSetup } from '../doc
 import { TestSentLine, TestSentSizer, sendLanguages, sendSnippets, useTestSend } from '../docs/first-send'
 import { useDomain } from '../settings/domain-records'
 import { BUILTIN_CAPS, BUILTIN_UNSUPPORTED, builtinLimitsText } from '../../../../api/src/domains/builtin-limits'
-import { Kbd, useStepKeys } from './keys'
+import { useStepKeys } from './keys'
 import '../docs/developer.css'
 
 type Tab = 'agent' | 'hand'
@@ -111,7 +110,7 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
     <TestEmail domain={testDomain} sends={sends} recheck={() => void domain.refetch()} onLeave={onFinish} onSent={() => { setActed(true); rewarm() }} onSettled={rewarm} />
     <div className="onboarding-actions">
       <Button onClick={onFinish} data-analytics={acted ? 'onboarding/finish' : 'onboarding/skip'}>
-        <span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined} aria-hidden={acted || undefined}>Skip to dashboard</span><span data-active={acted || undefined} aria-hidden={!acted || undefined}>Go to dashboard</span></span><Kbd>↵</Kbd>
+        <span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined} aria-hidden={acted || undefined}>Skip to dashboard</span><span data-active={acted || undefined} aria-hidden={!acted || undefined}>Go to dashboard</span></span><Kbd aria-hidden="true">↵</Kbd>
       </Button>
     </div>
   </div>
@@ -188,7 +187,7 @@ function ByHand({ from, onCreated }: { from: string | null; onCreated: () => voi
     <div className="onb-send">
       <div className="developer-client-bar">
         <Tabs label="Example language" value={language} onValueChange={setLanguage} items={sendLanguages} />
-        <span data-pending={!ready || undefined} inert={!ready} className="onb-send__copy"><CopyAction key={language} value={snippets[language as 'curl' | 'sdk']} label={`Copy ${language === 'curl' ? 'cURL' : 'TypeScript'} example`} variant="ghost" size="sm" compact className="developer-copy-icon" /></span>
+        <span data-pending={!ready || undefined} inert={!ready} className="onb-send__copy"><CopyButton key={language} value={snippets[language as 'curl' | 'sdk']} label={`Copy ${language === 'curl' ? 'cURL' : 'TypeScript'} example`} look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></span>
       </div>
       <div className="developer-client-panels developer-client-panels--fit" data-pending={!ready || undefined} data-sensitive={secret ? true : undefined}>{sendLanguages.map(item => <pre key={item.value} className="developer-code developer-client-panel" tabIndex={item.value === language ? 0 : -1} aria-label={`${item.label} example`} data-active={item.value === language || undefined} inert={item.value !== language}><code><MaskedText text={snippets[item.value as 'curl' | 'sdk']} /></code></pre>)}</div>
     </div>
