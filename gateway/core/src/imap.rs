@@ -169,14 +169,16 @@ impl Imap {
         }
         s.synced = f.highest;
         s.announce_flags(f, &mut r, false);
-        let entries: BTreeMap<_, _> = f.entries.iter().map(|e| (e.uid, e)).collect();
+        // Every store keeps entries in strictly ascending UID order; the lookups below rely on it.
+        debug_assert!(f.entries.is_sorted_by(|a, b| a.uid < b.uid));
         let mut i = 0;
         // With QRESYNC the expunged UIDs go first, in one VANISHED, and the FETCHes follow with the new numbers.
         let mut gone = vec![];
         let mut changed = Reply::default();
         let (condstore, qresync) = (self.condstore, self.qresync);
         s.view.retain_mut(|(uid, modseq)| {
-            if let Some(e) = entries.get(uid) {
+            if let Ok(j) = f.entries.binary_search_by_key(uid, |e| e.uid) {
+                let e = &f.entries[j];
                 i += 1;
                 if e.modseq != *modseq {
                     let line = format!(
@@ -975,16 +977,14 @@ impl Imap {
                                     let max = sel.view.last().map_or(0, |v| v.0);
                                     for (i, (u, _)) in sel.view.iter().enumerate() {
                                         if let Ok(j) = f.entries.binary_search_by_key(u, |e| e.uid)
-                                            && criteria.as_ref().iter().all(|k| {
-                                                search::planned(
-                                                    k,
-                                                    &f.entries[j],
-                                                    i as u32 + 1,
-                                                    sel.view.len() as u32,
-                                                    max,
-                                                    &hits,
-                                                )
-                                            })
+                                            && search::planned_all(
+                                                criteria.as_ref(),
+                                                &f.entries[j],
+                                                i as u32 + 1,
+                                                sel.view.len() as u32,
+                                                max,
+                                                &hits,
+                                            )
                                         {
                                             found.push(if *uid { *u } else { i as u32 + 1 });
                                         }
@@ -1055,15 +1055,13 @@ impl Imap {
                                 bytes_left = bytes_left
                                     .checked_sub(loaded.raw.len().saturating_mul(scans))
                                     .ok_or(Error::Limit)?;
-                                if criteria.as_ref().iter().all(|k| {
-                                    search::matches(
-                                        k,
-                                        loaded,
-                                        i as u32 + 1,
-                                        sel.view.len() as u32,
-                                        sel.view.last().map_or(0, |v| v.0),
-                                    )
-                                }) {
+                                if search::matches_all(
+                                    criteria.as_ref(),
+                                    loaded,
+                                    i as u32 + 1,
+                                    sel.view.len() as u32,
+                                    sel.view.last().map_or(0, |v| v.0),
+                                ) {
                                     found.push(if *uid { *u } else { i as u32 + 1 })
                                 }
                             }
