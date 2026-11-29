@@ -5,7 +5,7 @@ import { useApiDef, useApiQuery, useLogsVisibility, useRegion, useWorkspaceAcces
 import { queries } from '../../data/queries'
 import { usePrefetchQueries } from '../../data/prefetch'
 import type { LogDirection, LogEntry, TimeRange } from '../../data/types'
-import { Button, DataTable, EmptyState, ErrorState, Icon, Input, PaginationSkeleton, Pagination, Select, Tabs } from '../../components/ui'
+import { Button, DataTable, EmptyState, ErrorState, Icon, Input, PaginationSkeleton, Pagination, Select } from '../../components/ui'
 import { date, label, time } from '../../lib/format'
 import { downloadCsv } from '../../lib/download'
 import { isReceivedId, logsViewColumns, logCsvRows, logHref, logRowLabel, useLogRowIntent } from './rows'
@@ -15,10 +15,10 @@ import { ReceivedEmailDetailPage } from './received-detail'
 import { useScheduledActions } from './scheduled'
 import { useMediaQuery } from '../../lib/media'
 import { LogsBody, logStatuses, pickerStatuses, receivedStatuses, withStream, type LogFilters } from './facets'
-import { keptRangeStart, logRange, logRanges, touchRangeStart } from './range'
+import { keptRangeStart, logRange, touchRangeStart } from './range'
+import { LogsDirection, LogsHeader } from './skeletons'
 import { useLogFacets } from './facet-query'
 
-const directions = [{ value: 'all', label: 'All' }, { value: 'sent', label: 'Sent' }, { value: 'received', label: 'Received' }]
 const option = (value: string) => ({ value, label: value === 'all' ? 'All statuses' : label(value) })
 const streams = [{ value: 'all', label: 'All streams' }, { value: 'transactional', label: 'Transactional' }, { value: 'marketing', label: 'Marketing' }]
 export const logDirection = (view: string | null, campaignId?: string): LogDirection => campaignId ? 'sent' : view === 'sent' || view === 'received' ? view : 'all'
@@ -40,19 +40,6 @@ export function LogsPage() {
   const [params] = useSearchParams()
   const campaignId = params.get('campaign') || undefined
   return <Logs key={`${regionId}:${campaignId ?? ''}`} regionId={regionId} campaignId={campaignId} />
-}
-// The console's one control strip opens with the title, the direction and the range; the search, filters and export
-// follow in the same 40px bar (Logs below). The sidebar's region selector already names the region; repeat it only when
-// it is hidden or a campaign filter shows another region. Hosted logs span every region and name none.
-function LogsHeader({ regionId, direction, onDirection, locked, range, onRange }: { regionId: string; direction: LogDirection; onDirection: (value: LogDirection) => void; locked?: boolean; range: TimeRange; onRange: (value: TimeRange) => void }) {
-  const selected = useRegion().regionId
-  const { canAdminister, multiTenant } = useWorkspaceAccess()
-  return <div className="logs-bar__head"><h1 className="logs-bar__title">Logs</h1>{!multiTenant && (!canAdminister || regionId !== selected) && <span className="logs-bar__region">{regionId}</span>}
-    <div className="cluster logs-controls">
-      <Tabs label="Direction" value={direction} onValueChange={value => onDirection(value as LogDirection)} disabled={locked} items={directions} />
-      <Tabs label="Time range" value={range} onValueChange={value => onRange(value as TimeRange)} items={logRanges} />
-    </div>
-  </div>
 }
 // Everything that decides the rows is in the URL (view, q, status, stream, page), so Back from an email, a reload or a
 // shared link shows the same page of the same list. Filters replace the entry instead of adding one per keystroke.
@@ -121,12 +108,12 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
   // An export is the rows on screen for the filters shown: while the next filter's rows load, the previous rows stay up
   // but can't be exported, and neither can rows while the search box holds text the list hasn't searched for yet.
   const exportable = !authorizationLost && Boolean(query.data?.items.length) && !query.isPlaceholderData && draft.trim() === searched
-  return <div className="logs-page"><div className="logs-bar"><LogsHeader regionId={campaign.data?.regionId ?? regionId} direction={direction} onDirection={setDirection} locked={Boolean(campaignId)} range={range} onRange={value => update({ range: value === '30d' ? null : value })} />
-    <div className="logs-bar__tools">{campaignId && <Button variant="secondary" size="sm" aria-label={`Remove campaign filter: ${campaign.data?.name ?? campaignId}`} onClick={clearCampaign} title={campaign.data?.name}><span className="logs-campaign-chip">Campaign:<span className="logs-campaign-chip__name">{campaign.data?.name ?? campaignId}</span></span><Icon icon={X} size="sm" /></Button>}<div className="search-box logs-search"><Icon icon={Search} size="sm" /><Input type="search" aria-label="Search logs" placeholder="Search logs" maxLength={200} value={draft} onChange={event => type(event.target.value)} /><kbd className="ui-kbd" aria-hidden="true">/</kbd></div>
+  const shownRegion = campaign.data?.regionId ?? regionId
+  return <div className="logs-page"><LogsHeader region={!multiTenant && (!canAdminister || shownRegion !== regionId) ? shownRegion : undefined} range={range} onRange={value => update({ range: value === '30d' ? null : value })}
+    end={<Button className="logs-export" aria-label="Export this page as CSV" title="Download the rows on this page as a CSV file" disabled={!exportable} onClick={() => downloadCsv(campaignId ? `nightmail-${campaignId}-logs-page.csv` : 'nightmail-logs-page.csv', logCsvRows(query.data?.items ?? [], !multiTenant))}><Icon icon={Download} /><span>Export</span></Button>} />
+    <div className="logs-toolbar"><LogsDirection value={direction} onChange={setDirection} disabled={Boolean(campaignId)} />{campaignId && <Button variant="secondary" size="sm" aria-label={`Remove campaign filter: ${campaign.data?.name ?? campaignId}`} onClick={clearCampaign} title={campaign.data?.name}><span className="logs-campaign-chip">Campaign:<span className="logs-campaign-chip__name">{campaign.data?.name ?? campaignId}</span></span><Icon icon={X} size="sm" /></Button>}<div className="search-box logs-search"><Icon icon={Search} size="sm" /><Input type="search" aria-label="Search logs" placeholder="Search logs" maxLength={200} value={draft} onChange={event => type(event.target.value)} /><kbd className="ui-kbd" aria-hidden="true">/</kbd></div>
       <Select className="logs-filter" aria-label="Email status" value={visibleStatus} onValueChange={setStatus} options={['all', ...pickerStatuses(visibleStatuses, visibleStatus)].map(value => ({ ...option(value), disabled: !withStream(value, stream) }))} />
-      <Select className="logs-filter" aria-label="Email stream filter" value={stream} disabled={receivedOnly} onValueChange={value => update({ stream: value })} options={streams} />
-      <Button className="logs-export" aria-label="Export this page as CSV" title="Download the rows on this page as a CSV file" disabled={!exportable} onClick={() => downloadCsv(campaignId ? `nightmail-${campaignId}-logs-page.csv` : 'nightmail-logs-page.csv', logCsvRows(query.data?.items ?? [], !multiTenant))}><Icon icon={Download} /><span>Export</span></Button></div>
-    </div>
+      <Select className="logs-filter" aria-label="Email stream filter" value={stream} disabled={receivedOnly} onValueChange={value => update({ stream: value })} options={streams} /></div>
     {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <LogsBody counts={cut?.counts} asOf={cut?.asOf} from={cut?.from} viewKey={authorizationLost ? `denied:${view}` : view} filters={filters} blank={blank}>
       <DataTable<LogEntry> className="logs-table" tableRef={tableRef} loading={authorizationLost || query.isPending || (campaignOnly && campaign.isPending)} skeletonRows={pageSize} minRows={pageSize} rows={authorizationLost ? [] : query.data?.items ?? []} rowKey={row => `${query.isPlaceholderData ? 'previous:' : ''}${row.direction}:${row.id}`} rowHref={logHref} rowLabel={logRowLabel} onRowIntent={rowIntent} columns={scheduled.columns(logsViewColumns(direction))}
         empty={campaignOnly && campaign.isError && !campaign.data ? <ErrorState error={campaign.error} onRetry={() => campaign.refetch()} />

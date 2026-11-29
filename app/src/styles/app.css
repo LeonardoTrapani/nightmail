@@ -11,7 +11,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 :is(.sidebar, .topbar, .mobile-bar, .tab-bar, .onboarding-header, .signed-out) { --color-hover: var(--color-deep-hover); --color-active-bg: var(--color-deep-active); --color-pressed: var(--color-deep-active); --color-control: var(--color-deep-control); --color-control-hover: var(--color-deep-control-hover); --color-control-focus: var(--color-deep-control-focus); --color-control-pressed: var(--color-deep-control-pressed); }
 /* The one surface step beyond the page (layer-1: the email preview's matte, a phone's card, a notice) keeps the same
    distance to its hover, focus, selection and controls as the canvas does: the raised set, a step off layer-1. */
-:is(.email-detail__preview, .ui-card, .ui-alert) { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); }
+:is(.email-detail__preview, .ui-card, .ui-alert, .mail-card, .settings-card) { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); }
 /* A selected row already wears the selection fill: keyboard focus on it takes one step past it. */
 .ui-table tr[data-selected]:is(:focus-visible, :has(.ui-row-link:focus-visible)) > td { background-color: var(--color-raised-control-focus); }
 .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 20; display: flex; flex-direction: column; width: var(--sidebar-width); padding: 0; overflow-y: auto; background: var(--color-deep); }
@@ -286,8 +286,6 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .search-box .ui-input { padding-left: var(--space-32); width: min(392px, 100%); }
 .search-box.search-box--list { width: 320px; flex-shrink: 0; }
 .logs-page { display: flex; flex: 1; min-height: 0; flex-direction: column; }
-.logs-page > .ui-page-header { margin-bottom: var(--space-12); }
-.logs-page > .data-toolbar { padding-bottom: var(--space-12); }
 /* A log stream: 32px mono rows (--row-height-log) on an ultra-quiet alternating band, no rules; the subject in Inter.
    The exception to the tables' row height, shared with the support inbox's list (features/support-inbox). Hover and
    selection (ui.css) outrank the band. */
@@ -299,10 +297,6 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 /* The time: a muted date, the bright time. */
 .log-time { color: var(--color-text); white-space: nowrap; }
 .log-time__date { color: var(--color-faint); }
-/* The direction tabs sit in the page header, at control height, like Overview's range. */
-.logs-controls { flex-wrap: nowrap; gap: var(--space-12); }
-.logs-controls .ui-tabs { min-height: var(--control-height); }
-.logs-controls .ui-tab { height: var(--control-height); }
 .logs-table .ui-table th { padding-block: 0; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-weight: 400; letter-spacing: var(--tracking-label); text-transform: uppercase; }
 .logs-table .ui-table td { padding-block: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .logs-table .ui-table :is(th, td):last-child { padding-inline: var(--space-6); text-overflow: clip; }

@@ -1,6 +1,8 @@
-import { Button, Checkbox, ControlSkeleton, FieldSkeleton, LoadingRegion, PageHeader, SectionHeader, Skeleton, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn } from '../../components/ui'
+import { Button, Checkbox, ControlSkeleton, FieldSkeleton, Identifier, LoadingRegion, PageHeader, SectionHeader, Skeleton, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn } from '../../components/ui'
 import { useRegion, useSession, useWorkspaceAccess } from '../../data/context'
-import { MailSection } from '../docs/mail-settings'
+import { MailCards, SmtpImapHeader } from './mail-cards'
+import { ownersOnly, Row, SettingsCard, SettingsFrame, useSettingsSection } from './sections'
+import { AdminOnly } from './admin-only'
 import './settings.css'
 import './domain-records.css'
 import './api-keys.css'
@@ -138,7 +140,7 @@ export function TeamSkeleton() {
 
 export function WorkspaceFormSkeleton() {
   return <LoadingRegion label="Loading workspace" className="settings-loading-body">
-    <section id="workspace" className="section stack settings-group settings-rule"><SectionHeader title="Workspace" actions={<ControlSkeleton width={70} />} /><FieldSkeleton label="Name" /><FieldSkeleton label="Postal address" multiline /></section>
+    <section id="workspace" className="section stack settings-group settings-workspace settings-rule"><SectionHeader title="Workspace" actions={<ControlSkeleton width={70} />} /><FieldSkeleton label="Name" /><FieldSkeleton label="Postal address" multiline /></section>
   </LoadingRegion>
 }
 
@@ -176,26 +178,47 @@ export function DomainDetailSkeleton() {
   </LoadingRegion>
 }
 
-// SMTP & IMAP as it loads: both sections' settings (they come with the session, so they are the page's own) and the
-// app passwords table under IMAP's, so nothing moves when they arrive. Without a mail gateway there is no such page, so
+// SMTP & IMAP as it loads: both cards (their settings come with the session, so they are the page's own) and the app
+// passwords table under them, so nothing moves when they arrive. Without a mail gateway there is no such page, so
 // no skeleton either; a member gets the page's own locked note, never a flash of the hosts and settings before it.
 export function SmtpImapRouteSkeleton() {
   const mailServers = useSession()?.identity?.mailServers, { canAdminister } = useWorkspaceAccess()
   if (!mailServers || !canAdminister) return null
-  return <LoadingRegion className="stack" label="Loading SMTP and IMAP">
-    <PageHeader title="SMTP & IMAP" />
-    <div className="keys-sections">
-      <section className="section stack"><SectionHeader title="SMTP" /><MailSection kind="smtp" /></section>
-      <section className="section stack"><SectionHeader title="IMAP" /><MailSection kind="imap" /><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys.filter(column => column.key !== 'type')} rows={3} /></section>
-    </div>
+  return <LoadingRegion className="stack mail-page" label="Loading SMTP and IMAP">
+    <SmtpImapHeader />
+    <MailCards />
+    <section className="section stack"><SectionHeader title="App passwords" /><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys.filter(column => column.key !== 'type')} rows={3} /></section>
   </LoadingRegion>
 }
 
-export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 'domains' | 'domain' | 'settings' | 'webhook'; isNew?: boolean }) {
+// Hosted settings as they load: the list of sections as it will be, and General's cards (Members' tables) with their
+// values to come, so the title and the list never move and the section fills in place.
+function HostedSettingsSkeleton() {
+  const { section, label, locked, nav } = useSettingsSection()
+  const { canAdminister } = useWorkspaceAccess()
+  const identity = useSession()?.identity, id = identity?.workspaceId
+  const name = identity?.workspaces?.find(workspace => workspace.id === id)?.name
+  const edit = canAdminister ? <Button disabled>Edit</Button> : ownersOnly
+  return <SettingsFrame nav={nav} section={section}>
+    {locked ? <AdminOnly title={label} /> : section === 'members' ? <TeamSkeleton /> : section === 'general' && <LoadingRegion label="Loading settings" className="settings-loading-body">
+      <SettingsCard title="Workspace">
+        <Row title="Name">{canAdminister ? <div className="settings-name"><ControlSkeleton width={360} /></div> : name ? <span className="cluster settings-inline settings-readonly"><span>{name}</span>{ownersOnly}</span> : <SkeletonText width={160} />}</Row>
+        <Row title="Postal address" action={edit}><span className="settings-address"><SkeletonText width={200} /></span></Row>
+        <Row title="Focus" action={edit}><span className="settings-address"><SkeletonText width={140} /></span></Row>
+      </SettingsCard>
+      <SettingsCard title="Developer"><Row title="Workspace ID">{id ? <Identifier value={id} head={id.length} copyLabel="Copy workspace ID" /> : <SkeletonText width={240} />}</Row></SettingsCard>
+    </LoadingRegion>}
+  </SettingsFrame>
+}
+
+export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 'domains' | 'domain' | 'settings' | 'mcp' | 'webhook'; isNew?: boolean }) {
   const { regionId } = useRegion()
   const { multiTenant } = useWorkspaceAccess()
   if (kind === 'domain') return <DomainDetailSkeleton />
   if (kind === 'webhook') return <LoadingRegion className="stack settings-page" label="Loading webhook"><PageHeader title={isNew ? 'Add webhook' : <SkeletonText width={240} lineHeight={28} />} backTo="/settings#webhooks" actions={isNew ? undefined : <><Skeleton width={70} /><ControlSkeleton width="calc(5ch + 26px)" /><ControlSkeleton width={128} /></>} /><WebhookBodySkeleton isNew={isNew} /></LoadingRegion>
+  // A connected agent's page (mcp-approval.tsx) as it loads: its title and its account row to come.
+  if (kind === 'mcp') return <LoadingRegion className="stack mcp-approval" label="Loading connected agent"><PageHeader title="Connected agent" backTo="/settings#account" /><SectionHeader title="Account" /><div className="settings-rows"><div className="settings-row"><Skeleton width={220} height={20} /></div></div></LoadingRegion>
+  if (kind === 'settings' && multiTenant) return <HostedSettingsSkeleton />
   if (kind === 'settings') return <LoadingRegion className="stack settings-ses settings-page" label="Loading settings"><PageHeader title="Settings" />{!multiTenant && <><SesSendingSkeleton regionId={regionId} /><WorkspaceFormSkeleton /></>}</LoadingRegion>
   if (kind === 'keys') return <LoadingRegion className="stack" label="Loading API keys"><PageHeader title="API keys" actions={<Button variant="primary" disabled>Create key</Button>} /><div className="keys-sections"><section className="section stack"><div className="data-toolbar keys-toolbar"><Tabs label="Type" value="all" onValueChange={() => {}} disabled items={keyTypes.filter(item => item.value !== 'app')} /><div className="keys-inactive"><Checkbox label="Show inactive" checked={false} onCheckedChange={() => {}} disabled /></div></div><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys} rows={3} /></section></div></LoadingRegion>
   return <LoadingRegion className="stack" label="Loading domains"><PageHeader title="Domains" actions={<ControlSkeleton width="calc(10ch + 26px)" />} /><TableSkeleton className="domains-table" columns={domainColumns(multiTenant)} rows={3} pagination /></LoadingRegion>

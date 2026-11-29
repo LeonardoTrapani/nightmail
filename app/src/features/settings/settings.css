@@ -179,6 +179,8 @@
 
 .page-surface > .settings-page.stack { gap: var(--space-16); }
 .page-surface > .settings-page.stack > .ui-page-header { margin-bottom: calc(var(--page-gap) - var(--space-16)); }
+/* Self-hosted Workspace: its fields keep to a name's and an address's width rather than the page's. */
+.settings-workspace > .ui-field { max-width: 360px; }
 /* Sections part by space alone. */
 .settings-rule { padding-top: var(--space-16); }
 .settings-ses .settings-discovery-section { gap: var(--space-12); }

@@ -223,7 +223,7 @@ const routes = <>
       <Route handle={{ skeleton: <SettingsRouteSkeleton kind="keys" /> }} path="api-keys" element={<ApiKeysPage />} /><Route handle={{ skeleton: <SmtpImapRouteSkeleton /> }} path="smtp-imap" element={<SmtpImapPage />} />
       <Route handle={{ skeleton: <SettingsRouteSkeleton kind="domains" /> }} path="domains" element={<DomainsPage />} /><Route handle={{ skeleton: <SettingsRouteSkeleton kind="domain" /> }} path="domains/:id" element={<DomainDetailPage />} />
       <Route handle={{ skeleton: <SettingsRouteSkeleton kind="settings" /> }}>
-        <Route path="settings" element={<SettingsPage />} /><Route path="settings/mcp/:id" element={<McpApprovalPage />} />
+        <Route path="settings" element={<SettingsPage />} /><Route handle={{ skeleton: <SettingsRouteSkeleton kind="mcp" /> }} path="settings/mcp/:id" element={<McpApprovalPage />} />
         <Route handle={{ skeleton: <SettingsRouteSkeleton kind="webhook" isNew /> }} path="settings/webhooks/new" element={<WebhookDetailPage />} /><Route handle={{ skeleton: <SettingsRouteSkeleton kind="webhook" /> }} path="settings/webhooks/:id" element={<WebhookDetailPage />} />
         <Route path="settings/webhooks" element={<Moved to={() => '/settings#webhooks'} />} /><Route path="settings/workspace" element={<Moved to={() => '/settings#workspace'} />} /><Route path="settings/account" element={<Moved to={() => '/settings#account'} />} />
       </Route>

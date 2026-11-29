@@ -25,16 +25,35 @@
 .keys-toolbar { align-items: center; gap: var(--space-8) var(--space-16); min-height: var(--control-height); }
 .keys-inactive { margin-left: auto; }
 @media (max-width: 640px) { .keys-toolbar { flex-wrap: wrap; } .keys-inactive { margin-left: 0; } }
-/* SMTP & IMAP (and the secret dialog after creating a login): key/value rows. A host is as small as the rest of its row
-   and wraps rather than being cut; its copy button (shown on hover, always on touch) is a 44 px target on touch. */
+/* The secret dialog after creating a login: key/value rows. A host is as small as the rest of its row and wraps rather
+   than being cut; its copy button (shown on hover, always on touch) is a 44 px target on touch. */
 .mail-settings .ui-identifier__value { font-size: inherit; white-space: normal; overflow-wrap: anywhere; }
 .mail-settings .ui-button { font-family: var(--font-body); }
 .mail-settings__server { display: flex; flex-direction: column; align-items: flex-start; }
-.mail-settings__password { display: inline-flex; margin-block: calc(-1 * var(--space-4)); }
 @media (pointer: coarse), (max-width: 899px) {
   .mail-settings .ui-identifier .ui-icon-button { position: relative; }
   .mail-settings .ui-identifier .ui-icon-button::after { content: ''; position: absolute; inset: -10px; }
-  .mail-settings__password .ui-button { min-height: 44px; }
+}
+/* SMTP & IMAP: two borderless cards side by side (one column below 900px), each its icon and purpose, its settings as
+   rows on one label column, then the button that makes its password, level across both cards; app passwords below. */
+.mail-page__intro { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
+.mail-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
+.mail-card { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding: var(--space-20); border-radius: var(--radius-lg); background: var(--color-layer-1); scroll-margin-top: var(--space-16); }
+.mail-card__head { display: flex; align-items: flex-start; gap: var(--space-8); }
+.mail-card__head > svg { flex: none; margin-block: calc((var(--leading-md) - var(--space-16)) / 2); color: var(--color-muted); }
+.mail-card__text { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.mail-card__text h2 { margin: 0; font-size: var(--text-md); line-height: var(--leading-md); font-weight: var(--font-weight-semibold); }
+.mail-card__text p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
+.mail-card__facts.ui-kv { grid-template-columns: 96px minmax(0, 1fr); }
+/* A host's Copy button keeps to the row's 16px line, so every row of a card is as tall as the next. */
+.mail-card__facts .ui-identifier .ui-icon-button { margin-block: calc(-1 * var(--space-4)); }
+.mail-card__server { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+.mail-card__ports { color: var(--color-muted); }
+.mail-card__note { color: var(--color-muted); font-family: var(--font-body); }
+.mail-card__foot { display: flex; margin-top: auto; }
+@media (max-width: 899px) {
+  .mail-cards { grid-template-columns: minmax(0, 1fr); }
+  .mail-card__foot .ui-button { min-height: 44px; }
 }
 /* Secondary links under the API key form for SMTP login and app password. */
 .keys-alt { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); margin-top: var(--space-16); font-size: var(--text-sm); }

@@ -1,4 +1,6 @@
-/* Hosted settings: the list of sections (SubNav) beside one section at a time, its top level with the list's first group. */
+/* Hosted settings: a narrower list of sections (SubNav) beside one section at a time, its top level with the list's first
+   group. */
+.hosted-settings > .ui-subnav-layout { --subnav-width: 192px; }
 .hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding-top: var(--subnav-head); animation: section-enter 120ms ease-out both; }
 @container subnav (width < 880px) { .hosted-settings__content { padding-top: 0; } }
 .hosted-settings__content > .ui-section-header { margin-bottom: calc(-1 * var(--space-8)); }
@@ -47,7 +49,7 @@
 .settings-score { display: inline-flex; align-items: baseline; gap: var(--space-8); padding: 0; border: 0; background: none; color: var(--color-text); font: inherit; text-decoration: none; cursor: pointer; }
 /* The postal address on one line, cut at the edge with the full address in its title (on a phone it wraps); Edit stays at the end. */
 /* The cluster fills the control, so its box is the same while the address loads and after. */
-.settings-address { flex: 1; justify-content: flex-start; min-width: 0; }
+.settings-address { display: flex; flex: 1; align-items: center; justify-content: flex-start; min-width: 0; }
 .settings-address__value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .settings-address > svg { flex: none; color: var(--color-muted); }
 .settings-readonly { min-width: 0; }
@@ -59,8 +61,30 @@
 .settings-score svg { align-self: center; color: var(--color-muted); transition: transform 160ms var(--ease-out-strong); }
 @media (hover: hover) and (pointer: fine) { .settings-score:hover svg { transform: translate(2px, -2px); } .settings-score:hover svg.lucide-chevron-right { transform: translateX(2px); } }
 .settings-score:focus-visible { background: var(--color-hover); text-decoration: none; }
-.settings-danger { margin-top: var(--space-24); }
-.settings-danger .settings-row__label > span:first-child { color: var(--color-danger); }
+
+/* A section's settings sit on borderless cards one surface step up, parted by the column's gap: a title (and its link)
+   over the rows. Inside a card every row is three columns above a phone, a 160px label, the value, and its action at the
+   row's end (Edit, Sign out, Disconnect), 44px tall so nothing moves as values load; the bottom padding is smaller by
+   the last row's own space, and a card with no title has that smaller padding at its top too. The rows' selector stays at
+   one class's weight (:where), so a row that stacks on a tablet (.settings-mcp, below) still does. A name field keeps to
+   a name's width. A danger card holds only what can't be undone, its label in the danger tone. */
+.settings-card { display: flex; flex-direction: column; min-width: 0; padding: var(--space-20) var(--space-20) var(--space-12); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.settings-card:not(:has(> .settings-card__head)) { padding-top: var(--space-12); }
+.settings-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: var(--control-height); margin-bottom: var(--space-4); }
+.settings-card__head > h2 { margin: 0; font-size: var(--text-md); line-height: var(--leading-md); font-weight: var(--font-weight-semibold); }
+.settings-card__link { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-decoration: none; }
+@media (hover: hover) and (pointer: fine) { .settings-card__link:hover { color: var(--color-text); } }
+.settings-card__link:focus-visible { color: var(--color-text); }
+.settings-row__action { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-8); }
+.settings-row__action > svg { flex: none; color: var(--color-muted); }
+.settings-card .settings-name-input.ui-input { flex: 0 1 360px; }
+.settings-card--danger .settings-row__label > span:first-child { color: var(--color-danger); }
+@media (min-width: 641px) {
+  :where(.settings-card .settings-rows) > .settings-row { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--space-16); height: 44px; }
+  :where(.settings-card .settings-rows) > .settings-row:not(:has(> .settings-row__action)) { grid-template-columns: 160px minmax(0, 1fr); }
+  /* The name's text starts on the values' edge, its fill hanging the field's padding outside it. */
+  .settings-card .settings-name { margin-inline-start: calc(-1 * var(--control-pad-x)); }
+}
 
 /* Phone: each row puts its label above a full-width control when the control is a field. */
 @media (max-width: 640px) {
@@ -70,8 +94,8 @@
   .settings-row__label a::after { content: ''; position: absolute; inset-block: -14px; inset-inline: 0; }
   .settings-score { position: relative; }
   .settings-score::after { content: ''; position: absolute; inset-block: -12px; inset-inline: 0; }
-  .settings-row:has(.settings-name, .settings-address, .settings-inline:not(.settings-version) > code, .private-address) { grid-template-columns: minmax(0, 1fr); gap: var(--space-8); padding-block: var(--space-12); }
-  .settings-row:has(.settings-name, .settings-address, .settings-inline:not(.settings-version) > code, .private-address) .settings-row__control { justify-content: flex-start; text-align: left; }
+  .settings-row:has(.settings-name, .settings-address, .settings-inline:not(.settings-version) > code, .private-address, .ui-identifier) { grid-template-columns: minmax(0, 1fr); gap: var(--space-8); padding-block: var(--space-12); }
+  .settings-row:has(.settings-name, .settings-address, .settings-inline:not(.settings-version) > code, .private-address, .ui-identifier) .settings-row__control { justify-content: flex-start; text-align: left; }
   .settings-address { flex: 1; justify-content: space-between; }
   .settings-address__value { white-space: normal; overflow: visible; text-overflow: clip; }
   /* The score loads late: its control fills the row, so the figure arriving moves nothing. */
@@ -82,6 +106,21 @@
   .settings-version .ui-button[aria-hidden='true'] { display: inline-flex; visibility: hidden; }
   .settings-name { justify-content: flex-start; }
   .settings-name-input.ui-input { flex: 1; width: auto; }
+}
+/* On a card, an agent's Revoke sits at the row's end with the other rows' actions. */
+.settings-card .settings-mcp { flex: 1; min-width: 0; }
+.settings-card .settings-mcp .ui-button--danger { margin-inline-start: auto; }
+/* Phone: a card row with an action puts it level with the label, the value under both (or alone with the label when it
+   has none). A postal address stays on one line, cut at the edge (Edit shows it whole), so its arriving moves nothing. */
+@media (max-width: 640px) {
+  .settings-card .settings-rows > .settings-row:has(> .settings-row__action) { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'label action' 'value value'; row-gap: var(--space-4); }
+  .settings-card .settings-row:has(> .settings-row__action) > .settings-row__label { grid-area: label; align-self: center; }
+  .settings-card .settings-row:has(> .settings-row__action) > .settings-row__control { grid-area: value; justify-content: flex-start; text-align: left; }
+  .settings-card .settings-rows > .settings-row:has(> .settings-row__action):has(> .settings-row__control:empty) { grid-template-areas: 'label action'; row-gap: 0; }
+  .settings-card .settings-row:has(> .settings-row__action) > .settings-row__control:empty { display: none; }
+  .settings-card .settings-address__value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .settings-card .settings-row:has(> .settings-row__action) > .settings-row__action { grid-area: action; }
+  .settings-card .settings-row__action .ui-button { min-height: 44px; }
 }
 /* An approval's four controls need more room than one row offers on tablets and phones: stack them under the name. */
 @media (max-width: 900px) {

@@ -226,33 +226,36 @@
 .log-subject > .log-thread { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 18px; padding: 0 var(--space-6); overflow: visible; border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); font-variant-numeric: tabular-nums; line-height: 18px; }
 
 /* ── Console: Logs and a sent email, edge to edge from 900 px ── */
-/* Logs: one 40px strip (the title, direction, range, search with its / key, filters, export) over the facet rail and
-   the dense stream, no rule under it. Segmented switches (a solid track and a solid selected segment), not underlined
-   tabs, so the strip reads as one row of controls. */
-.logs-bar { display: flex; flex: none; align-items: center; gap: var(--space-12); min-height: 40px; padding: 0 var(--space-16); }
-.logs-bar__head { display: flex; flex: none; align-items: center; gap: var(--space-12); min-width: 0; }
-.logs-bar__title { margin: 0; font-size: var(--text-title); line-height: var(--leading-title); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-title); }
-.logs-bar__region { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
-.logs-bar .logs-controls { flex-wrap: nowrap; gap: var(--space-8); }
-.logs-bar .logs-controls .ui-tabs { gap: 0; height: var(--control-height); min-height: 0; margin: 0; padding: var(--space-2); overflow: visible; border-radius: var(--radius-sm); background: var(--color-control); }
-.logs-bar .logs-controls .ui-tabs__marker { display: none; }
-.logs-bar .logs-controls .ui-tab { height: calc(var(--control-height) - 2 * var(--space-2)); padding: 0 var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-xs); transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
-.logs-bar .logs-controls .ui-tabs:last-child .ui-tab { min-width: 38px; font-family: var(--font-mono); }
-.logs-bar .logs-controls .ui-tab::before { content: ''; position: absolute; inset: calc(-1 * var(--space-2)) 0; }
-.logs-bar .logs-controls .ui-tab[aria-selected='true'] { background: var(--color-segment); color: var(--color-text); }
-.logs-bar .logs-controls .ui-tab:focus-visible:not([aria-selected='true']) { background: var(--color-control-focus); }
-.logs-bar .logs-controls .ui-tab[aria-selected='true']:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
-.logs-bar__tools { display: flex; flex: 1; align-items: center; justify-content: flex-end; gap: var(--space-8); min-width: 0; }
-.logs-search.search-box { flex: 1 1 280px; width: auto; min-width: 160px; max-width: 420px; }
+/* Logs: every page's header (Overview's 44px strip: the title 16px in, the range and Export on the right), then one
+   28px toolbar (the direction, the search with its / key, the filters), over the facet rail and the dense stream, no
+   rule anywhere. Segmented switches (a solid track and a solid selected segment), as Overview's range. */
+.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: 44px; min-height: 44px; margin: 0; padding: 0 var(--space-16); }
+.logs-strip > .cluster:last-child { flex-wrap: nowrap; gap: var(--space-8); min-width: 0; }
+.logs-strip__region { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.logs-page .logs-controls { flex-wrap: nowrap; gap: var(--space-8); }
+.logs-page .logs-controls .ui-tabs { gap: 0; height: var(--control-height); min-height: 0; margin: 0; padding: var(--space-2); overflow: visible; border-radius: var(--radius-sm); background: var(--color-control); }
+.logs-page .logs-controls .ui-tabs__marker { display: none; }
+.logs-page .logs-controls .ui-tab { height: calc(var(--control-height) - 2 * var(--space-2)); padding: 0 var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-xs); transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
+.logs-strip .logs-controls .ui-tab { min-width: 38px; font-family: var(--font-mono); }
+.logs-page .logs-controls .ui-tab::before { content: ''; position: absolute; inset: calc(-1 * var(--space-2)) 0; }
+.logs-page .logs-controls .ui-tab[aria-selected='true'] { background: var(--color-segment); color: var(--color-text); }
+.logs-page .logs-controls .ui-tab:focus-visible:not([aria-selected='true']) { background: var(--color-control-focus); }
+.logs-page .logs-controls .ui-tab[aria-selected='true']:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.logs-toolbar { display: flex; flex: none; align-items: center; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: 0 var(--space-16) var(--space-8); }
+.logs-search.search-box { flex: 0 1 360px; width: auto; min-width: 160px; }
 .logs-search.search-box .ui-input { width: 100%; padding-inline-end: var(--space-32); }
 .logs-search > .ui-kbd { position: absolute; right: 5px; background: var(--color-kbd-inset); pointer-events: none; }
-.logs-bar .ui-select-trigger.logs-filter, .logs-bar .logs-filter { width: 140px; min-width: 0; }
-@media (max-width: 1279px) { .logs-export { width: var(--control-height); padding: 0; } .logs-export > span { display: none; } }
-@media (min-width: 900px) and (max-width: 1180px) {
-  .logs-bar { flex-wrap: wrap; row-gap: var(--space-6); padding-block: var(--space-6); }
-  .logs-bar__tools { flex-basis: 100%; justify-content: flex-start; }
-  .logs-search.search-box { max-width: none; }
+.logs-toolbar .ui-select-trigger.logs-filter, .logs-toolbar .logs-filter { width: 140px; min-width: 0; }
+.logs-toolbar .logs-search + .logs-filter { margin-inline-start: auto; }
+/* A campaign's chip leaves the filters too little room on a narrow desktop: the direction and the chip keep the first line,
+   the search and the filters take the next. */
+@media (min-width: 900px) and (max-width: 1120px) {
+  .logs-toolbar:has(.logs-campaign-chip) { flex-wrap: wrap; row-gap: var(--space-8); }
+  .logs-toolbar:has(.logs-campaign-chip)::after { content: ''; flex-basis: 100%; order: 1; }
+  .logs-toolbar:has(.logs-campaign-chip) > :is(.logs-search, .logs-filter) { order: 2; }
+  .logs-toolbar:has(.logs-campaign-chip) .logs-search.search-box { flex: 1 1 auto; }
 }
+@media (max-width: 1279px) { .logs-export { width: var(--control-height); padding: 0; } .logs-export > span { display: none; } }
 /* The body sits on the page's 16px gutter. The rail: 188px on a solid surface step of its own (#141414 dark, #F6F6F6
    light), 16px inside, 8px from the stream, no rule; its rows' hover and selection take the frame's solid steps. The
    stream: 32px rows on their quiet band under a sticky 28px head bar, its text 12px inside the bar. */
@@ -267,21 +270,21 @@
 .logs-page .logs-table .ui-table thead th { position: sticky; top: 0; z-index: 2; }
 .logs-page .logs-table .ui-table :is(th, td):first-child, .ov-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
 .logs-page .logs-table + .ui-pagination, .logs-page .ui-pagination { min-height: 40px; padding: var(--space-4) 0 0 var(--space-12); }
-/* The compact shell scrolls the document inside the page's margins: the strip wraps (title and switches, then the search
-   and filters) and every control is a 44px target. */
+/* The compact shell scrolls the document inside the page's margins: the header wraps as Overview's does, the toolbar
+   wraps (the direction, then the search, then the filters) and every control is a 44px target. */
 @media (max-width: 899px) {
-  .logs-bar { flex-wrap: wrap; row-gap: var(--space-8); min-height: 0; margin-bottom: var(--space-12); padding: 0 0 var(--space-4); }
+  .logs-page > .ui-page-header.logs-strip { flex-wrap: wrap; height: auto; min-height: 0; margin-bottom: var(--space-12); padding: 0; }
   .ui-split.logs-split { padding: 0; }
-  .logs-bar__head { flex: 1 1 100%; flex-wrap: wrap; row-gap: var(--space-8); }
-  .logs-bar .logs-controls { margin-left: auto; }
-  .logs-bar .logs-controls .ui-tab { min-width: 44px; }
-  .logs-bar__tools { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; }
-  .logs-search.search-box { flex: 1 1 100%; max-width: none; }
-  .logs-bar .ui-select-trigger.logs-filter, .logs-bar .logs-filter { flex: 1 1 0; width: auto; }
+  .logs-page .logs-controls .ui-tab { min-width: 44px; }
+  .logs-toolbar { flex-wrap: wrap; row-gap: var(--space-8); margin-bottom: var(--space-12); padding: 0; }
+  .logs-search.search-box { flex: 1 1 100%; order: 1; }
+  .logs-toolbar .ui-select-trigger.logs-filter, .logs-toolbar .logs-filter { flex: 1 1 0; order: 2; width: auto; }
+  .logs-toolbar .logs-search + .logs-filter { margin-inline-start: 0; }
 }
 @media (max-width: 640px) {
-  .logs-bar .logs-controls { flex: 1 1 100%; justify-content: space-between; margin-left: 0; }
-  .logs-bar .logs-controls .ui-tab { padding-inline: var(--space-8); }
+  .logs-toolbar > .logs-controls { flex: 1 1 100%; }
+  .logs-toolbar > .logs-controls .ui-tabs { flex: 1; }
+  .logs-toolbar > .logs-controls .ui-tab { flex: 1; padding-inline: var(--space-8); }
 }
 
 /* A sent email on a desktop, with no rule anywhere: a 44px bar on the canvas (back, the kind as a solid mono tag, the

@@ -3,6 +3,7 @@ import { Download, Search } from 'lucide-react'
 import { useSearchParams } from 'react-router'
 import { useRegion, useWorkspaceAccess } from '../../data/context'
 import { BackLink, Button, FactsRow, Icon, Input, LoadingRegion, PageHeader, Select, Skeleton, SkeletonText, TableSkeleton, Tabs, type Fact } from '../../components/ui'
+import type { LogDirection, TimeRange } from '../../data/types'
 import { rememberedPageSize } from '../../lib/pagination'
 import { logsViewColumnDefs } from './rows'
 import { label } from '../../lib/format'
@@ -13,7 +14,21 @@ import './logs.css'
 // The sent email's skeleton draws the preview's toolbar and frame, whose styles live with EmailInsight (a lazy chunk):
 // they load with the skeleton, so its placeholders hold their size before that chunk arrives.
 import '../../components/email-insight.css'
-// Exactly the loaded page: the header with the direction tabs, the toolbar and the table with its remembered page size.
+const directions = [{ value: 'all', label: 'All' }, { value: 'sent', label: 'Sent' }, { value: 'received', label: 'Received' }]
+/** Logs' header, in every page's place (Overview's 44px strip): the title, then on the right the region when it needs
+ *  naming, the range and Export. The direction, search and filters are the toolbar under it. The sidebar's region
+ *  selector already names the region; repeat it only when it is hidden or a campaign filter shows another region.
+ *  Hosted logs span every region and name none. Shared with the skeleton (`region` decided by the caller). */
+export function LogsHeader({ region, range, onRange, disabled, end }: { region?: string; range: TimeRange; onRange: (value: TimeRange) => void; disabled?: boolean; end: ReactNode }) {
+  return <PageHeader className="logs-strip" title="Logs" actions={<>{region && <span className="logs-strip__region">{region}</span>}
+    <div className="cluster logs-controls"><Tabs label="Time range" value={range} onValueChange={value => onRange(value as TimeRange)} disabled={disabled} items={logRanges} /></div>{end}</>} />
+}
+/** The direction as a segmented switch, the toolbar's first control. */
+export function LogsDirection({ value, onChange, disabled }: { value: LogDirection; onChange: (value: LogDirection) => void; disabled?: boolean }) {
+  return <div className="cluster logs-controls"><Tabs label="Direction" value={value} onValueChange={next => onChange(next as LogDirection)} disabled={disabled} items={directions} /></div>
+}
+// Exactly the loaded page: the header with the range and Export, the toolbar with the direction, and the table with its
+// remembered page size.
 export function LogsRouteSkeleton() {
   const { regionId } = useRegion()
   const { canAdminister, multiTenant } = useWorkspaceAccess()
@@ -24,8 +39,8 @@ export function LogsRouteSkeleton() {
   const statusLabel = status && status !== 'all' ? label(status) : 'All statuses', streamLabel = direction !== 'received' && status !== 'received' && status !== 'spam' && (stream === 'transactional' || stream === 'marketing') ? label(stream) : 'All streams'
   // The filters beside the list, as Logs lists them for this direction, without counts yet.
   const statuses = logStatuses(direction, { campaign, canAdminister }), streams = direction !== 'received' && !receivedStatuses.includes(status ?? '')
-  return <div className="logs-page"><div className="logs-bar"><div className="logs-bar__head"><h1 className="logs-bar__title">Logs</h1>{!multiTenant && !canAdminister && <span className="logs-bar__region">{regionId}</span>}<div className="cluster logs-controls"><Tabs label="Direction" value={direction} onValueChange={() => {}} disabled items={[{ value: 'all', label: 'All' }, { value: 'sent', label: 'Sent' }, { value: 'received', label: 'Received' }]} /><Tabs label="Time range" value={logRange(params.get('range'))} onValueChange={() => {}} disabled items={logRanges} /></div></div>
-    <div className="logs-bar__tools">{campaign && <Skeleton width={160} height="var(--control-height-sm)" />}<div className="search-box logs-search"><Icon icon={Search} size="sm" /><Input type="search" aria-label="Search logs" placeholder="Search logs" disabled /><kbd className="ui-kbd" aria-hidden="true">/</kbd></div><Select className="logs-filter" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: statusLabel }]} /><Select className="logs-filter" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: streamLabel }]} /><Button className="logs-export" disabled><Icon icon={Download} /><span>Export</span></Button></div></div>
+  return <div className="logs-page"><LogsHeader region={!multiTenant && !canAdminister ? regionId : undefined} range={logRange(params.get('range'))} onRange={() => {}} disabled end={<Button className="logs-export" disabled><Icon icon={Download} /><span>Export</span></Button>} />
+    <div className="logs-toolbar"><LogsDirection value={direction} onChange={() => {}} disabled />{campaign && <span className="logs-campaign-chip"><Skeleton width={160} height="var(--control-height-sm)" /></span>}<div className="search-box logs-search"><Icon icon={Search} size="sm" /><Input type="search" aria-label="Search logs" placeholder="Search logs" disabled /><kbd className="ui-kbd" aria-hidden="true">/</kbd></div><Select className="logs-filter" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: statusLabel }]} /><Select className="logs-filter" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: streamLabel }]} /></div>
     <LogsBody counts={undefined} filters={{ statuses, status: status ?? 'all', streams }}><TableSkeleton className="logs-table" columns={logsViewColumnDefs(direction)} rows={rememberedPageSize('logs') || 16} pagination /></LogsBody></div>
 }
 // Sent and received mail open in one layout (email-detail.tsx, received-detail.tsx); only what the data holds differs.

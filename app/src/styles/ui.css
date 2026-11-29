@@ -613,6 +613,26 @@ button.ui-facet[aria-pressed='true']:focus-visible { background: var(--color-con
 :is(.search-box, .ui-disclosure > summary, .ui-select-trigger) > .ui-icon { color: var(--color-muted); }
 
 /* ── Page patterns (components/ui/patterns.tsx) ── */
+/* One title line for every page. Overview's and Logs' 44px strips put a page's title 16px in and centred 22px down the
+   surface, or 22px under a banner; a padded page's 28px header row starts 16px down (a page gap under a banner), so the
+   first header of a padded page (the page's root, its first child, or that child's first child, so a skeleton's title sits
+   where the page's will) rises to start 8px down (8px under a banner), centring its title on the same line, its actions
+   with it. SubNav's title (Settings) does the same, and the column beside it starts that much higher with it. A studio's
+   own bar (campaign and template compose) spans the surface's top already, so it stays. The compact shell stacks its own
+   way, so this is the desktop's. */
+.app-shell:not(.app-shell--compact) .page-surface > :not(.standing-banner, .page-notice) { --page-head-lift: var(--space-8); }
+.app-shell:not(.app-shell--compact) .page-surface > :is(.standing-banner, .page-notice) + :not(.standing-banner, .page-notice) { --page-head-lift: calc(var(--page-gap) - var(--space-8)); }
+.app-shell:not(.app-shell--compact) .page-surface > .ui-page-header:is(:first-child, :is(.standing-banner, .page-notice) + *),
+.app-shell:not(.app-shell--compact) .page-surface > :not(.standing-banner, .page-notice, .ov-page, .logs-page, .email-detail, .campaign-compose-page):is(:first-child, :is(.standing-banner, .page-notice) + *) > .ui-page-header:is(:first-child, .sr-only:first-child + *),
+.app-shell:not(.app-shell--compact) .page-surface > :not(.standing-banner, .page-notice, .ov-page, .logs-page, .email-detail, .campaign-compose-page):is(:first-child, :is(.standing-banner, .page-notice) + *) > :not(.campaign-compose-page):is(:first-child, .sr-only:first-child + *) > .ui-page-header:is(:first-child, .sr-only:first-child + *) {
+  margin-top: calc(var(--page-head-settle, 0px) - var(--page-head-lift));
+}
+/* A subtitle under the title makes the header taller than a control, so its title sits at the header's top rather than
+   centred in 28px: it rises only as far as puts the title on the same line. A rule's page (inbound/rituals.tsx) gains its
+   subtitle after it mounts, so it keeps one height throughout. */
+.ui-page-header:not(.ui-page-header--eyebrow, .rule-page > *):has(> .cluster > .ui-page-header__text) { --page-head-settle: calc((var(--control-height) - var(--leading-title)) / 2); }
+.app-shell:not(.app-shell--compact) .page-surface > .ui-subnav-frame:is(:first-child, :is(.standing-banner, .page-notice) + *) > .ui-subnav-layout { --subnav-head: calc(var(--control-height) + var(--space-16) - var(--page-head-lift)); }
+.app-shell:not(.app-shell--compact) .page-surface > .ui-subnav-frame:is(:first-child, :is(.standing-banner, .page-notice) + *) .ui-subnav__title { margin-top: calc(-1 * var(--page-head-lift)); }
 /* List: the header, its tabs, one toolbar row, the table and its pagination, top to bottom in the page's column. */
 .ui-list-page { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .ui-list-page > :not(.ui-table-scroll, .ui-cards) { flex-shrink: 0; }

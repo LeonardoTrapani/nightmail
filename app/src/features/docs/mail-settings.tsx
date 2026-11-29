@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Button, Identifier, KeyValues } from '../../components/ui'
+import { Identifier, KeyValues } from '../../components/ui'
 import { useSession } from '../../data/context'
 
 /** The hosts mail apps connect to, or null when this installation has no IMAP/SMTP gateway. */
@@ -25,11 +25,3 @@ export function MailSettings({ username, password = 'The secret above', imap = f
 
 /** The username an app signs in to SMTP with, beside any API key that can send (an SMTP login). */
 export const SmtpUsername = () => <Identifier value="apikey" copyLabel="Copy username" />
-
-/** The SMTP & IMAP page's two sections: the settings, and the button that makes the password as the password's value.
- *  Without `onCreate` (the page loading) the button waits, disabled, where it will be. */
-export function MailSection({ kind, onCreate }: { kind: 'smtp' | 'imap'; onCreate?: () => void }) {
-  const password = (button: string) => <span className="mail-settings__password"><Button size="sm" disabled={!onCreate} onClick={onCreate}>{button}</Button></span>
-  return kind === 'smtp' ? <MailSettings username={<SmtpUsername />} password={password('Create SMTP login')} />
-    : <MailSettings imap username="The inbox’s address" password={password('Create app password')} />
-}

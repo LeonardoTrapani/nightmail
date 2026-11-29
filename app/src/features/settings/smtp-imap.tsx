@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router'
-import { EmptyState, PageHeader, SectionHeader, SecretDialog } from '../../components/ui'
+import { EmptyState, SectionHeader, SecretDialog } from '../../components/ui'
 import { useWorkspaceAccess } from '../../data/context'
-import { MailSection, MailSettings, useMailServers } from '../docs/mail-settings'
+import { MailSettings, useMailServers } from '../docs/mail-settings'
+import { MailCards, SmtpImapHeader } from './mail-cards'
 import { AdminOnlyPage } from './admin-only'
 import { CreateKeyDialog, type CreatedSecret } from './create-key'
 import { KeyTable } from './key-table'
@@ -31,21 +32,15 @@ function SmtpImap() {
     const frame = requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({ block: 'start' }))
     return () => cancelAnimationFrame(frame)
   }, [hash, key])
-  return <div className="stack">
-    <PageHeader title="SMTP & IMAP" />
-    <div className="keys-sections">
-      <section id="smtp" className="section stack" aria-label="SMTP">
-        <SectionHeader title="SMTP" />
-        <MailSection kind="smtp" onCreate={() => setCreating('smtp')} />
-      </section>
-      <section id="imap" className="section stack" aria-label="IMAP">
-        <SectionHeader title="IMAP" />
-        <MailSection kind="imap" onCreate={() => setCreating('app')} />
-        {/* App passwords are ordinary credentials, listed as on API keys' App passwords tab; which of them open which
-            inbox is the Inbox line of each row. */}
-        <KeyTable type="app" showRevoked={false} />
-      </section>
-    </div>
+  return <div className="stack mail-page">
+    <SmtpImapHeader />
+    <MailCards onCreate={setCreating} />
+    {/* App passwords are ordinary credentials, listed as on API keys' App passwords tab; which of them open which inbox
+        is the Inbox line of each row. */}
+    <section className="section stack" aria-label="App passwords">
+      <SectionHeader title="App passwords" />
+      <KeyTable type="app" showRevoked={false} />
+    </section>
     {creating && <CreateKeyDialog open onOpenChange={next => { if (!next) setCreating(null) }} initial={creating === 'smtp' ? { smtp: true } : { app: true }} onCreated={setSecret} />}
     <SecretDialog secret={secret?.secret ?? null} title={secret?.title ?? 'Created'} description={secret?.description} onClose={() => setSecret(null)}>{secret?.mail && <MailSettings username={secret.mail.username} imap={secret.mail.imap} smtp={secret.mail.smtp} />}</SecretDialog>
   </div>

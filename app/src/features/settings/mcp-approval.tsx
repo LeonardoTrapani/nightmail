@@ -8,7 +8,8 @@ import { accountApi, accountsKey } from '../../data/accounts'
 import { useApiDef, useApiMutation, useSession } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
-import { McpApproval, Row } from './hosted'
+import { McpApproval } from './hosted'
+import { Row } from './sections'
 import { agentAccess, connectionTitle } from './key-labels'
 
 // One connected agent (/settings/mcp/<id>), linked from Settings and the rules page. One agent is one account: the account
