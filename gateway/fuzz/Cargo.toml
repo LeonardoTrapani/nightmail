@@ -14,4 +14,10 @@ path = "fuzz_targets/wire.rs"
 test = false
 doc = false
 bench = false
+[[bin]]
+name = "mx_session"
+path = "fuzz_targets/mx_session.rs"
+test = false
+doc = false
+bench = false
 [workspace]
