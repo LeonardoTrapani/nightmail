@@ -1,4 +1,5 @@
 import { boundedHtmlFragment } from '../../sending/bounded-html.js';
+import { htmlToPlain } from '../store.js';
 import type { DefaultTreeAdapterMap } from 'parse5';
 
 // Normalise the text shown to an agent, not the canonical MIME or stored headers.
@@ -96,13 +97,14 @@ export function visibleMail(text: string | null, html: string | null, extract = 
   }
   return { text: visible.trim(), hiddenContent, extract: { codes: [...codes], links } };
 }
-/** Visible plain text of a stored message: invisible Unicode stripped from plain text, or CSS-hidden HTML and invisible Unicode stripped when there is no plain text. */
+/**
+ * The plain text of a stored message, as it was read before hidden-content stripping was tried on it: its text part as
+ * written, or its HTML as text (htmlToPlain) when it has none. Nothing is removed. `hiddenContent` only reports what
+ * the stricter reading (displayText, visibleMail) would have removed, as a warning to treat the text as untrusted:
+ * that reading blanked ordinary HTML mail and broke non-English text, so it no longer decides what is returned.
+ */
 export function safeMailText(text: string | null | undefined, html: string | null | undefined): { text: string; hiddenContent: boolean } {
-  if (text != null) {
-    const cleaned = displayText(text);
-    return { text: cleaned, hiddenContent: cleaned !== text };
-  }
+  if (text != null) return { text, hiddenContent: displayText(text) !== text };
   if (!html) return { text: '', hiddenContent: false };
-  const visible = visibleMail(null, html);
-  return { text: visible.text, hiddenContent: visible.hiddenContent };
+  return { text: htmlToPlain(html), hiddenContent: visibleMail(null, html).hiddenContent };
 }

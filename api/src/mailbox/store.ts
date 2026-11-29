@@ -4,7 +4,6 @@ import { id } from '../core/http.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
 import { mailboxAddresses, mailboxes, mailboxWriteLanes, mailMessages, type SendLimits } from '../db/mailbox.js';
 import { mailText } from './text.js';
-import { safeMailText } from './inboxes/content.js';
 
 export type Scope = { workspaceId: string };
 /** SES assigns the wire Message-ID independently of Nightmail's durable receipt. */
@@ -72,7 +71,7 @@ export function htmlToPlain(html: string) {
     .replace(/\s+/g,w=>w.includes('\n')?'\n':' ').trim();
 }
 export function snippetOf(text: string | null | undefined, html: string | null | undefined) {
-  const source = replyText(safeMailText(text ? text.slice(0, 16384) : null, html ? html.slice(0, 16384) : null).text);
+  const source = replyText(text?.slice(0,16384) || (html ? htmlToPlain(html.slice(0,16384)) : ''));
   return source.replace(/\s+/g, ' ').trim().slice(0, 200);
 }
 export function validateRule(rule: string, domain: string) {

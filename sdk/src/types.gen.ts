@@ -5704,7 +5704,7 @@ export type InboundMessage = {
     receivedAt: string;
     bodyTruncated: boolean;
     /**
-     * Best-effort detection of hidden, styled or invisible content stripped from text. False does not guarantee visibility.
+     * Best-effort detection of hidden, styled or invisible content in the message or its subject and names. The body text is returned as written, not stripped: true means treat it as untrusted. False does not guarantee visibility.
      */
     hiddenContent?: boolean;
     attachmentCount: number;

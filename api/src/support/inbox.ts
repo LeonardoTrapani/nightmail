@@ -83,7 +83,7 @@ const EmailSource = z.object({
   id: z.string(), subject: z.string(), from: MailAddress, to: z.array(MailAddress), cc: z.array(MailAddress), receivedAt: z.string(),
   text: z.string().describe(`The email's text, quoted history included (the first ${EMAIL_TEXT_LIMIT} characters).`), replyText: z.string().describe('The text without its quoted history.'),
   textTruncated: z.boolean().describe('More text than this, or part of the email was too large to store: read the email itself.'),
-  hiddenContent: z.boolean().describe('Best-effort detection of hidden, styled or invisible content stripped from text.'), hasHtml: z.boolean(),
+  hiddenContent: z.boolean().describe('Best-effort detection of hidden, styled or invisible content in the message or its subject and names. The body text is returned as written, not stripped.'), hasHtml: z.boolean(),
   attachments: z.array(z.object({ id: z.string(), filename: z.string(), contentType: z.string(), size: z.number().int(), inline: z.boolean(), available: z.boolean().describe('Scanned clean, so it can be opened.') })),
 }).describe('A customer email: the message as it arrived at the support address.');
 const EmailFull = z.object({ id: z.string(), text: z.string(), replyText: z.string(), html: z.string().nullable(), htmlTooComplex: z.boolean(), bodyTruncated: z.boolean(), hiddenContent: z.boolean() });
