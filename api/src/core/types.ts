@@ -190,7 +190,8 @@ export interface Config {
   liveEnabled: boolean;
   simulatedSes: { latencyMs: number; maxSendRate: number; deliveryDelayMs: number };
   // Pacing target relative to the provider quota: factor (1.1 aims 10% above) and an optional absolute live rate.
-  dispatch: { rateFactor: number; txReservePercent?: number; targetRate?: number; dailyHeadroomPercent: number; customerSharePercent: number };
+  /** `bulk`: campaign copies share SES SendBulkEmail calls (DISPATCH_BULK_SEND; src/sending/bulk.ts). */
+  dispatch: { rateFactor: number; txReservePercent?: number; targetRate?: number; dailyHeadroomPercent: number; customerSharePercent: number; bulk?: boolean };
   encryptionKey: string;
   previousEncryptionKey?: string;
   awsAccountId?: string;

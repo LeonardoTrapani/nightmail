@@ -1,9 +1,9 @@
 import { sql } from 'drizzle-orm';
-import type { SESv2Client, SendEmailCommandInput } from '@aws-sdk/client-sesv2';
+import type { SESv2Client, SendEmailCommandInput, BulkEmailEntryResult } from '@aws-sdk/client-sesv2';
 import { ModuleLoadError, ApiError, logError, databaseCodeOf } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
-import type { Runtime, Actor, DbExecutor } from '../core/types.js';
+import type { Runtime, DbExecutor } from '../core/types.js';
 import type { EmailSnapshot, EmailStatus } from '../db/sending.js';
 import { QUOTA_REFRESH_MS } from './schemas.js';
 import { formattedSender, attachmentReads, storageUnavailable } from './mime.js';
@@ -14,6 +14,7 @@ import { SEND_LIMITS } from './limits.js';
 import { SesBodyError } from '../ses/body.js';
 import { withMemory, sendReservation } from '../core/isolate-memory.js';
 import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, loadDispatchTransport, initialGate } from './quota.js';
+import { type SendUnit, type BulkPlan, sendUnits, bulkKey, bulkRequest, emailTags, trackingOverrides, BULK_MAX_ENTRIES, BULK_REFUSED_MS } from './bulk.js';
 import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue } from './claim.js';
 
 // The dispatcher is a long-lived loop, hosted by a Durable Object on Cloudflare and by the
@@ -50,70 +51,124 @@ export interface DispatcherOptions {
 }
 export interface DispatcherReport { claimed: number; sent: number; deferred: number; skipped: number; batches: number; idle: boolean; durationMs: number; timings: Record<string, number>; statements: number; quotaRetryAt?: number; paceRetryAt?: number }
 
-async function sendOne(runtime: Runtime, a: Actor, ses: SESv2Client, item: Prepared): Promise<Outcome> {
+// An account pause (SES_ACCOUNT_SENDING_PAUSED) holds mail for at most a day from when it began; then it is rejected.
+const pauseExpiry = (mail: Mail) => mail.errorCode==='SES_ACCOUNT_SENDING_PAUSED' && mail.accountPauseStartedAt ? Date.parse(mail.accountPauseStartedAt)+86400000 : Infinity;
+const pauseExpired = (mail: Mail, providerCalled: boolean): Outcome => ({mail,type:'reject',errorCode:'SES_ACCOUNT_PAUSE_EXPIRED',data:{code:'SES_ACCOUNT_PAUSE_EXPIRED',providerCalled,retryable:false}});
+const tenantPaused = (mail: Mail): Outcome => ({ mail, type: 'reject', errorCode: 'SES_TENANT_SENDING_PAUSED', data: { code: 'SES_TENANT_SENDING_PAUSED', retryable: false } });
+function accountPaused(mail: Mail): Outcome {
+  const expires = pauseExpiry(mail);
+  if (Date.now()>=expires) return pauseExpired(mail, true);
+  return {mail,type:'provider_throttled',errorCode:'SES_ACCOUNT_SENDING_PAUSED',data:{code:'SES_ACCOUNT_SENDING_PAUSED',retryable:true},requeueAt:new Date(Math.min(expires,Date.now()+300000)).toISOString()};
+}
+const dailyExhausted = (mail: Mail): Outcome => ({ mail, type: 'provider_throttled', errorCode: 'SES_DAILY_QUOTA_EXHAUSTED', data: { code: 'SES_DAILY_QUOTA_EXHAUSTED', retryable: true } });
+function throttled(item: Prepared): Outcome {
+  const wait = jittered(THROTTLE_MS * 2 ** Math.min(item.rateRetries, 10), THROTTLE_MAX_MS);
+  return { mail: item.mail, type: 'provider_throttled', errorCode: 'SES_THROTTLED', data: { code: 'SES_THROTTLED', retryable: true, attempt: item.rateRetries + 1 }, requeueAt: new Date(Date.now() + wait).toISOString() };
+}
+// SES refused a bulk call, or one of its entries, for a reason a SendEmail of the same message might not share (the
+// IAM policy, the template): SES sent nothing, so the email goes back to the queue and its next attempt is a SendEmail,
+// which gives the verdict a single message gets.
+const bulkRefused = (mail: Mail, refusal: string, extra: Record<string, unknown> = {}): Outcome => ({ mail, type: 'dispatch_deferred', errorCode: 'SES_BULK_REFUSED',
+  data: { code: 'SES_BULK_REFUSED', providerCalled: true, retryable: true, refusal, ...extra }, requeueAt: new Date(Date.now() + jittered(THROTTLE_MS, THROTTLE_MAX_MS)).toISOString() });
+/** The SES client an email is sent with: its sending domain's own session for a v5 BYO connection, else the owner's. */
+const clientOf = (item: Prepared) => item.owner.sendClient?.((item.review?.draft.binding ?? item.mail.snapshot.binding)?.domain ?? '') ?? item.owner.ses;
+
+/** The outcome of a provider call that threw, for one of the emails it carried. `bulk`: the call was a SendBulkEmail. */
+function providerFailure(runtime: Runtime, item: Prepared, error: unknown, bulk = false): Outcome {
+  const mail = item.mail, s = item.snapshot;
+  const failure = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number; requestId?: string } };
+  const status = failure.$metadata?.httpStatusCode;
+  const { denial, diagnostics } = redactDenial(runtime, failure);
+  // The log keeps the denied action and AWS request ID; the resource and AWS's message stay in the email's own event.
+  // A bulk call's denial is logged once by its caller.
+  if (denial && !bulk) log('error', { code: 'SES_ACCESS_DENIED', emailId: mail.id, region: s.region, deniedAction: diagnostics.deniedAction, awsRequestId: diagnostics.awsRequestId });
+  const definitive = status !== undefined && status >= 400 && status < 500;
+  // Only a definitive provider refusal proves non-acceptance. A transport error,
+  // 5xx or missing message ID remains ambiguous and must not be auto-replayed.
+  if (definitive && (['InvalidClientTokenId','SignatureDoesNotMatch','UnrecognizedClientException','ExpiredToken','ExpiredTokenException'].includes(failure.name ?? '') ||
+    (status === 403 && /security token included in the request is (?:invalid|expired)|request signature we calculated does not match|access key id you provided does not exist/i.test(failure.message ?? '')))) {
+    const backoff = Math.min(300_000, 5000 * 2 ** Math.min(6,mail.dispatchVersion));
+    return {mail,type:'provider_throttled',errorCode:'SES_CREDENTIALS_INVALID',data:{code:'SES_CREDENTIALS_INVALID',retryable:true},requeueAt:new Date(Date.now()+backoff).toISOString()};
+  }
+  const pause = /\b(?:paused|disabled|suspended)\b/i;
+  if (definitive && item.owner.tenantName && /\btenant\b/i.test(failure.message ?? '') && (failure.name === 'SendingPausedException' || pause.test(failure.message ?? ''))) return tenantPaused(mail);
+  if (definitive && (failure.name==='SendingPausedException' || failure.name==='AccountSuspendedException' ||
+    (/\baccount\b/i.test(failure.message??'') && /\bsend(?:ing)?\b/i.test(failure.message??'') && pause.test(failure.message??'')))) return accountPaused(mail);
+  // SES distinguishes its rolling daily ceiling from ordinary per-second throttling by message.
+  // Daily exhaustion is not a failed delivery and must never burn the five rate-retry attempts.
+  if ((status === 429 || status === 400) && /daily (?:message |sending )?quota exceeded/i.test(failure.message ?? '')) return dailyExhausted(mail);
+  // Per-second throttling: every 429, and a 400 SES names as throttling ("Maximum sending rate exceeded"). The account
+  // is busy, not refusing this message, so it waits longer each time and is never rejected for it.
+  // Whole words only: a refusal that names an address like throttle@example.com is a refusal.
+  if (status === 429 || (status === 400 && (/^(?:Throttl|TooManyRequests|RequestThrottled)/i.test(failure.name ?? '') || /maximum sending rate exceeded|\brate exceeded\b|\bthrottl(?:ed|ing)\b/i.test(failure.message ?? '')))) return throttled(item);
+  if (definitive && bulk) return bulkRefused(mail, failure.name ?? 'SES_REJECTED', diagnostics);
+  return definitive
+    ? { mail, type: 'reject', errorCode: failure.name ?? 'SES_REJECTED', data: { code: failure.name ?? 'SES_REJECTED', retryable: false, ...diagnostics } }
+    : { mail, type: 'acceptance_unknown', errorCode: 'SES_ACCEPTANCE_UNKNOWN', data: { code: 'SES_ACCEPTANCE_UNKNOWN', retryable: false, ...diagnostics } };
+}
+
+async function sendOne(runtime: Runtime, item: Prepared): Promise<Outcome> {
   const s = item.snapshot, mail = item.mail;
-  const expires=mail.errorCode==='SES_ACCOUNT_SENDING_PAUSED' && mail.accountPauseStartedAt ? Date.parse(mail.accountPauseStartedAt)+86400000 : Infinity;
-  const expired=(providerCalled:boolean):Outcome=>({mail,type:'reject',errorCode:'SES_ACCOUNT_PAUSE_EXPIRED',data:{code:'SES_ACCOUNT_PAUSE_EXPIRED',providerCalled,retryable:false}});
-  if (Date.now()>=expires) return expired(false);
+  if (Date.now()>=pauseExpiry(mail)) return pauseExpired(mail, false);
   const request: SendEmailCommandInput = { FromEmailAddress: formattedSender(s.from, s.fromName), Destination: { ToAddresses: s.to, CcAddresses: s.cc, BccAddresses: s.bcc }, ReplyToAddresses: s.replyTo,
-    ConfigurationSetName: runtime.config.configurationSets[s.kind], EmailTags: [{ Name: 'bane_email_id', Value: mail.id }, { Name: 'bane_workspace_id', Value: a.workspaceId }, { Name: 'bane_priority', Value: s.kind }],
-    ConfigurationOverrides: { Tracking: { OpenTrackingEnabled: s.tracking ? 'ENABLED' : 'DISABLED', ClickTrackingEnabled: s.tracking ? 'ENABLED' : 'DISABLED' } },
+    ConfigurationSetName: runtime.config.configurationSets[s.kind], EmailTags: emailTags(item), ConfigurationOverrides: trackingOverrides(item),
     ...(item.owner.tenantName ? { TenantName: item.owner.tenantName } : {}), Content: item.content,
   };
   const command = new item.owner.transport.SendEmailCommand(request);
-  const client = item.owner.sendClient?.((item.review?.draft.binding ?? mail.snapshot.binding)?.domain ?? '') ?? ses;
   try {
-    const result = await client.send(command);
+    const result = await clientOf(item).send(command);
     if (!result.MessageId) return { mail, type: 'acceptance_unknown', errorCode: 'SES_ACCEPTANCE_UNKNOWN', data: { code: 'SES_MESSAGE_ID_MISSING' } };
     return { mail, type: 'accepted', providerId: result.MessageId, data: {} };
   } catch (error) {
     if (error instanceof ModuleLoadError) throw error;
     // The request body could not be written: thrown before the request handler, so SES never saw this message.
     if (error instanceof SesBodyError) return { mail, type: 'reject', errorCode: 'SES_REQUEST_UNBUILT', data: { code: 'SES_REQUEST_UNBUILT', providerCalled: false, retryable: false } };
-    const failure = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number; requestId?: string } };
-    const status = failure.$metadata?.httpStatusCode;
-    const { denial, diagnostics } = redactDenial(runtime, failure);
-    // The log keeps the denied action and AWS request ID; the resource and AWS's message stay in the email's own event.
-    if (denial) log('error', { code: 'SES_ACCESS_DENIED', emailId: mail.id, region: s.region, deniedAction: diagnostics.deniedAction, awsRequestId: diagnostics.awsRequestId });
-    const providerRetries = item.rateRetries;
-    const definitive = status !== undefined && status >= 400 && status < 500;
-    // Only a definitive provider refusal proves non-acceptance. A transport error,
-    // 5xx or missing message ID remains ambiguous and must not be auto-replayed.
-    if (definitive && (['InvalidClientTokenId','SignatureDoesNotMatch','UnrecognizedClientException','ExpiredToken','ExpiredTokenException'].includes(failure.name ?? '') ||
-      (status === 403 && /security token included in the request is (?:invalid|expired)|request signature we calculated does not match|access key id you provided does not exist/i.test(failure.message ?? '')))) {
-      const backoff = Math.min(300_000, 5000 * 2 ** Math.min(6,mail.dispatchVersion));
-      return {mail,type:'provider_throttled',errorCode:'SES_CREDENTIALS_INVALID',data:{code:'SES_CREDENTIALS_INVALID',retryable:true},requeueAt:new Date(Date.now()+backoff).toISOString()};
-    }
-    const pause = /\b(?:paused|disabled|suspended)\b/i;
-    if (definitive && item.owner.tenantName && /\btenant\b/i.test(failure.message ?? '') && (failure.name === 'SendingPausedException' || pause.test(failure.message ?? ''))) {
-      return { mail, type: 'reject', errorCode: 'SES_TENANT_SENDING_PAUSED', data: { code: 'SES_TENANT_SENDING_PAUSED', retryable: false } };
-    }
-    if (definitive && (failure.name==='SendingPausedException' || failure.name==='AccountSuspendedException' ||
-      (/\baccount\b/i.test(failure.message??'') && /\bsend(?:ing)?\b/i.test(failure.message??'') && pause.test(failure.message??'')))) {
-      if (Date.now()>=expires) return expired(true);
-      return {mail,type:'provider_throttled',errorCode:'SES_ACCOUNT_SENDING_PAUSED',data:{code:'SES_ACCOUNT_SENDING_PAUSED',retryable:true},requeueAt:new Date(Math.min(expires,Date.now()+300000)).toISOString()};
-    }
-    // SES distinguishes its rolling daily ceiling from ordinary per-second throttling by message.
-    // Daily exhaustion is not a failed delivery and must never burn the five rate-retry attempts.
-    if ((status === 429 || status === 400) && /daily (?:message |sending )?quota exceeded/i.test(failure.message ?? '')) {
-      return { mail, type: 'provider_throttled', errorCode: 'SES_DAILY_QUOTA_EXHAUSTED', data: { code: 'SES_DAILY_QUOTA_EXHAUSTED', retryable: true } };
-    }
-    // Per-second throttling: every 429, and a 400 SES names as throttling ("Maximum sending rate exceeded"). The account
-    // is busy, not refusing this message, so it waits longer each time and is never rejected for it.
-    // Whole words only: a refusal that names an address like throttle@example.com is a refusal.
-    if (status === 429 || (status === 400 && (/^(?:Throttl|TooManyRequests|RequestThrottled)/i.test(failure.name ?? '') || /maximum sending rate exceeded|\brate exceeded\b|\bthrottl(?:ed|ing)\b/i.test(failure.message ?? '')))) {
-      const wait = jittered(THROTTLE_MS * 2 ** Math.min(providerRetries, 10), THROTTLE_MAX_MS);
-      return { mail, type: 'provider_throttled', errorCode: 'SES_THROTTLED', data: { code: 'SES_THROTTLED', retryable: true, attempt: providerRetries + 1 }, requeueAt: new Date(Date.now() + wait).toISOString() };
-    }
-    return definitive
-      ? { mail, type: 'reject', errorCode: failure.name ?? 'SES_REJECTED', data: { code: failure.name ?? 'SES_REJECTED', retryable: false, ...diagnostics } }
-      : { mail, type: 'acceptance_unknown', errorCode: 'SES_ACCEPTANCE_UNKNOWN', data: { code: 'SES_ACCEPTANCE_UNKNOWN', retryable: false, ...diagnostics } };
+    return providerFailure(runtime, item, error);
   }
+}
+
+// One SendBulkEmail entry's result, in the order of the entries sent. SUCCESS with a message ID is the email's acceptance;
+// throttling, the daily quota and a pause are what the same SendEmail error would be; any other failure sent nothing and
+// is tried again as a SendEmail. A message ID on anything but SUCCESS is ambiguous and never replayed.
+function entryOutcome(item: Prepared, result: BulkEmailEntryResult): Outcome {
+  const mail = item.mail;
+  if (result.Status === 'SUCCESS') return result.MessageId ? { mail, type: 'accepted', providerId: result.MessageId, data: {} } : { mail, type: 'acceptance_unknown', errorCode: 'SES_ACCEPTANCE_UNKNOWN', data: { code: 'SES_MESSAGE_ID_MISSING' } };
+  if (result.MessageId) return { mail, type: 'acceptance_unknown', errorCode: 'SES_ACCEPTANCE_UNKNOWN', data: { code: 'SES_ACCEPTANCE_UNKNOWN', retryable: false, bulkStatus: result.Status ?? null } };
+  switch (result.Status) {
+    case 'ACCOUNT_THROTTLED': return throttled(item);
+    case 'ACCOUNT_DAILY_QUOTA_EXCEEDED': return dailyExhausted(mail);
+    case 'ACCOUNT_SENDING_PAUSED': case 'ACCOUNT_SUSPENDED': case 'CONFIGURATION_SET_SENDING_PAUSED':
+      return item.owner.tenantName && /\btenant\b/i.test(result.Error ?? '') ? tenantPaused(mail) : accountPaused(mail);
+    default: return bulkRefused(mail, result.Status ?? 'UNKNOWN');
+  }
+}
+
+/** One SendBulkEmail call for copies that share a plan (src/sending/bulk.ts); each email gets its own outcome, in order. */
+async function sendBulk(runtime: Runtime, items: Prepared[], plan: BulkPlan): Promise<Outcome[]> {
+  const outcomes = new Map<Prepared, Outcome>(), live: Prepared[] = [];
+  for (const item of items) if (Date.now() >= pauseExpiry(item.mail)) outcomes.set(item, pauseExpired(item.mail, false)); else live.push(item);
+  if (live.length === 1) outcomes.set(live[0]!, await sendOne(runtime, live[0]!));
+  else if (live.length) {
+    const first = live[0]!, s = first.snapshot, request = bulkRequest(live, plan);
+    try {
+      const results = (await clientOf(first).send(new first.owner.transport.SendBulkEmailCommand(request))).BulkEmailEntryResults ?? [];
+      // One result per entry, in order. Any other count can't be matched to the entries, and none is replayed.
+      live.forEach((item, i) => outcomes.set(item, results.length === live.length ? entryOutcome(item, results[i]!)
+        : { mail: item.mail, type: 'acceptance_unknown', errorCode: 'SES_ACCEPTANCE_UNKNOWN', data: { code: 'SES_BULK_RESULTS_MISMATCH', retryable: false, entries: live.length, results: results.length } }));
+    } catch (error) {
+      if (error instanceof ModuleLoadError) throw error;
+      if (error instanceof SesBodyError) for (const item of live) outcomes.set(item, { mail: item.mail, type: 'reject', errorCode: 'SES_REQUEST_UNBUILT', data: { code: 'SES_REQUEST_UNBUILT', providerCalled: false, retryable: false } });
+      else for (const item of live) outcomes.set(item, providerFailure(runtime, item, error, true));
+      const refused = outcomes.get(first);
+      if (refused?.errorCode === 'SES_BULK_REFUSED') log('warn', { code: 'SES_BULK_REFUSED', region: s.region, entries: live.length, refusal: refused.data.refusal, deniedAction: refused.data.deniedAction, awsRequestId: refused.data.awsRequestId });
+    }
+  }
+  return items.map(item => outcomes.get(item)!);
 }
 
 // `finishing` collects campaigns whose rows this run moved out of the queue; they are checked for completion in one
 // statement once the queue is draining (a short batch, the time budget or the end of the run), never per group.
-type Lane = { attachmentBytes:number; advanced: number; bytesReleased?:Promise<void>; notifyBytes?:()=>void; deferred: DeferredStream[]; gate: GateState; refresh?: Promise<boolean>; held: { recipients: number }; pacing: Pacing; shadowOn: boolean; options: Required<Pick<DispatcherOptions, 'batchSize' | 'sendConcurrency' | 'quotaRefreshMs'>> & DispatcherOptions; finishing: Map<string, CampaignRef>; send: (item: Prepared, deadline: number) => Promise<Outcome>; record: (outcomes: Outcome[]) => Promise<void>; counters: DispatcherReport; phase: <T>(name: string, work: () => Promise<T>) => Promise<T> };
+type Lane = { attachmentBytes:number; advanced: number; bytesReleased?:Promise<void>; notifyBytes?:()=>void; deferred: DeferredStream[]; gate: GateState; refresh?: Promise<boolean>; held: { recipients: number }; pacing: Pacing; shadowOn: boolean; options: Required<Pick<DispatcherOptions, 'batchSize' | 'sendConcurrency' | 'quotaRefreshMs'>> & DispatcherOptions; finishing: Map<string, CampaignRef>; send: (unit: SendUnit, deadline: number) => Promise<Outcome[]>; record: (outcomes: Outcome[]) => Promise<void>; counters: DispatcherReport; phase: <T>(name: string, work: () => Promise<T>) => Promise<T> };
 function chunk<T>(items: T[], size: number): T[][] { const out: T[][] = []; for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size)); return out; }
 const cost = (item: Prepared) => item.snapshot.to.length + item.snapshot.cc.length + item.snapshot.bcc.length;
 const quotaRetry = (gate: GateState, refreshMs: number) => Math.ceil(Math.max(Date.now() + Math.min(1000, refreshMs), gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
@@ -171,46 +226,60 @@ function pacedSender(gate: GateState, options: DispatcherOptions, pacing: Pacing
     if (queues.transactional.length && active < maxConc && txAt <= now) { queues.transactional.shift()!.start(); pump(); return; }
     if (!queues.transactional.length && queues.marketing.length && active < mktConc && mktAt <= now) { queues.marketing.shift()!.start(); pump(); }
   }
-  return (item: Prepared, deadline: number) => new Promise<Outcome>((resolve, reject) => {
-    const queuedAt = Date.now(), s = item.snapshot;
+  // One provider call per unit: a SendEmail, or a SendBulkEmail that takes as many evenly spaced slots as it has recipients.
+  return ({ items, plan }: SendUnit, deadline: number) => new Promise<Outcome[]>((resolve, reject) => {
+    const queuedAt = Date.now(), s = items[0]!.snapshot, recipients = items.reduce((n, item) => n + cost(item), 0);
     queues[s.kind].push({ deadline, defer() {
-      held.recipients -= cost(item);
-      item.trace.paceMs = Date.now() - queuedAt;
+      held.recipients -= recipients;
       const accountUntil=(gate.accountPauseAt??0)+300000,outage=(gate.outageUntil??0)>Date.now();
       const until=accountUntil>Date.now()?accountUntil:outage?gate.outageUntil:gate.dailyBlockedUntil;
       const code=accountUntil>Date.now()?'SES_ACCOUNT_SENDING_PAUSED':outage?'SES_UNAVAILABLE':gate.dailyBlockedUntil?'SES_DAILY_QUOTA_EXHAUSTED':undefined;
       if (!until) counters.idle = false; // Work is still due, possibly on a different shard.
-      resolve({ mail: item.mail, type: 'dispatch_deferred', errorCode:code, data:{code:code??'PACING_WAIT',providerCalled:false}, requeueAt:new Date(until??Date.now()).toISOString(), trace: item.trace });
+      resolve(items.map(item => { item.trace.paceMs = Date.now() - queuedAt;
+        return { mail: item.mail, type: 'dispatch_deferred', errorCode:code, data:{code:code??'PACING_WAIT',providerCalled:false}, requeueAt:new Date(until??Date.now()).toISOString(), trace: item.trace }; }));
     }, start() {
-      held.recipients -= cost(item);
+      held.recipients -= recipients;
       active++;
       counters.timings.pace = (counters.timings.pace ?? 0) + Date.now() - queuedAt;
-      reserve(gate, cost(item), options.shard, pacing, s.kind);
+      reserve(gate, recipients, options.shard, pacing, s.kind);
       const sendAt = Date.now();
-      item.trace.paceMs = sendAt - queuedAt; outbound.ses++;
-      sendOne(item.owner.runtime, item.owner.a, item.owner.ses, item).then(outcome => {
-        item.trace.sesMs = Date.now() - sendAt;
-        outcome.trace = item.trace;
-        if (outcome.type === 'provider_throttled' && outcome.errorCode !== 'SES_DAILY_QUOTA_EXHAUSTED') brake(gate, s.kind);
-        if (outcome.type === 'accepted') delete gate.outageStreak;
-        // Every ambiguous answer (no response, 5xx, or success without a MessageId) opens it; the specific code stays in the
-        // event data. Calls already in flight when SES went quiet share one window; only a failed probe doubles the next.
-        if (outcome.type === 'acceptance_unknown' && (gate.outageUntil ?? 0) <= Date.now()) {
-          gate.outageUntil = Date.now() + Math.min(OUTAGE_MAX_MS, OUTAGE_MS * 2 ** (gate.outageStreak ?? 0));
-          gate.outageStreak = (gate.outageStreak ?? 0) + 1;
-          gate.brakeUntil = gate.nextAllowedAt = Math.max(gate.nextAllowedAt, gate.outageUntil);
-          counters.paceRetryAt = gate.nextAllowedAt;
+      for (const item of items) item.trace.paceMs = sendAt - queuedAt;
+      outbound.ses++;
+      const owner = items[0]!.owner;
+      (plan && items.length > 1 ? sendBulk(owner.runtime, items, plan) : sendOne(owner.runtime, items[0]!).then(outcome => [outcome])).then(outcomes => {
+        outcomes.forEach((outcome, i) => { const trace = items[i]!.trace; trace.sesMs = Date.now() - sendAt; outcome.trace = trace; });
+        // Acceptances first: in a bulk call whose entries disagree, a throttle, pause or ambiguous answer is the one the gate keeps.
+        // An account pause any entry reported stands, whatever the other entries said.
+        const accountPause = (o: Outcome) => o.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || (o.errorCode==='SES_ACCOUNT_PAUSE_EXPIRED' && !!o.data.providerCalled);
+        const paused = outcomes.some(accountPause);
+        for (const outcome of [...outcomes].sort((x, y) => Number(y.type === 'accepted') - Number(x.type === 'accepted'))) {
+          if (outcome.type === 'provider_throttled' && outcome.errorCode !== 'SES_DAILY_QUOTA_EXHAUSTED') brake(gate, s.kind);
+          if (outcome.type === 'accepted') delete gate.outageStreak;
+          // Every ambiguous answer (no response, 5xx, or success without a MessageId) opens it; the specific code stays in the
+          // event data. Calls already in flight when SES went quiet share one window; only a failed probe doubles the next.
+          if (outcome.type === 'acceptance_unknown' && (gate.outageUntil ?? 0) <= Date.now()) {
+            gate.outageUntil = Date.now() + Math.min(OUTAGE_MAX_MS, OUTAGE_MS * 2 ** (gate.outageStreak ?? 0));
+            gate.outageStreak = (gate.outageStreak ?? 0) + 1;
+            gate.brakeUntil = gate.nextAllowedAt = Math.max(gate.nextAllowedAt, gate.outageUntil);
+            counters.paceRetryAt = gate.nextAllowedAt;
+          }
+          if (accountPause(outcome)) {
+            gate.accountPauseAt=Date.now();gate.brakeUntil=gate.nextAllowedAt=Math.max(gate.nextAllowedAt,gate.accountPauseAt+300000);
+            counters.paceRetryAt=gate.nextAllowedAt;
+          } else if (outcome.data.providerCalled!==false && !paused) delete gate.accountPauseAt;
+          if (outcome.errorCode === 'SES_DAILY_QUOTA_EXHAUSTED') {
+            const period = Math.max(options.accountId ? 1000 : 0, options.quotaRefreshMs ?? QUOTA_REFRESH_MS);
+            gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + period, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
+            outcome.requeueAt = new Date(gate.dailyBlockedUntil).toISOString(); counters.quotaRetryAt = gate.dailyBlockedUntil;
+          }
+          // Refused bulk mail goes again as SendEmail in a moment: the run says when, so an idle shard wakes for it. A whole call
+          // refused (most often an IAM policy without ses:SendBulkEmail) keeps this shard on SendEmail for a while.
+          if (outcome.errorCode === 'SES_BULK_REFUSED') {
+            counters.paceRetryAt = Math.min(counters.paceRetryAt ?? Infinity, Date.parse(outcome.requeueAt!));
+            if (outcomes.every(o => o.errorCode === 'SES_BULK_REFUSED')) gate.bulkRefusedUntil = Date.now() + BULK_REFUSED_MS;
+          }
         }
-        if (outcome.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || (outcome.errorCode==='SES_ACCOUNT_PAUSE_EXPIRED' && outcome.data.providerCalled)) {
-          gate.accountPauseAt=Date.now();gate.brakeUntil=gate.nextAllowedAt=Math.max(gate.nextAllowedAt,gate.accountPauseAt+300000);
-          counters.paceRetryAt=gate.nextAllowedAt;
-        } else if (outcome.data.providerCalled!==false) delete gate.accountPauseAt;
-        if (outcome.errorCode === 'SES_DAILY_QUOTA_EXHAUSTED') {
-          const period = Math.max(options.accountId ? 1000 : 0, options.quotaRefreshMs ?? QUOTA_REFRESH_MS);
-          gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + period, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));
-          outcome.requeueAt = new Date(gate.dailyBlockedUntil).toISOString(); counters.quotaRetryAt = gate.dailyBlockedUntil;
-        }
-        resolve(outcome);
+        resolve(outcomes);
       }, reject).finally(() => { active--; outbound.ses--; pump(); });
     } });
     pump();
@@ -429,7 +498,12 @@ async function dispatchPrepared(base: Runtime, lane: Lane, prepared: Prepared[])
   let busyUntil: number | undefined;
   const busyWake = () => { busyUntil ??= Date.now() + CLAIM_BUSY_MS; counters.paceRetryAt = Math.min(counters.paceRetryAt ?? Infinity, busyUntil); };
   const ordered = interleaveByOwner(prepared, item => item.snapshot.kind, item => item.mail.workspaceId, counters.batches + (options.shard?.index ?? 0));
-  for (const candidates of chunk(ordered, options.sendConcurrency)) {
+  // Campaign copies that can share a SendBulkEmail call go out together (src/sending/bulk.ts), each call at most a
+  // second of this shard's marketing rate; a group still claims at most sendConcurrency provider calls.
+  const bulkLimit = (gate.bulkRefusedUntil ?? 0) > Date.now() ? 1 : Math.min(BULK_MAX_ENTRIES, Math.floor(marketingShardRate(gate, options.shard, lane.pacing)));
+  const units = sendUnits(ordered, bulkLimit, item => item.owner.bulk ? bulkKey(item, clientOf(item)) : undefined);
+  for (const calls of chunk(units, options.sendConcurrency)) {
+    const candidates = calls.flatMap(unit => unit.items);
     if (options.stop?.()) { for (const item of candidates) { unpaced.push(item.mail); counters.claimed--; counters.deferred++; } continue; }
     // Hold daily capacity synchronously across lanes before the durable attempt. A canceled/lost
     // claim returns it; a provider start moves it from held to sent. Rate slots are never held here.
@@ -507,9 +581,10 @@ async function dispatchPrepared(base: Runtime, lane: Lane, prepared: Prepared[])
       void write.catch(() => {}); // Observe immediately; propagate the write error when the batch joins.
       pendingRecords.push(write);
     };
-    const sends = await phase('send', () => Promise.allSettled(attempting.map(async item => {
-      ready.push(await lane.send(item, claimDeadline));
-      if (++received < attempting.length) cancel ??= (options.schedulePartialFlush ?? schedulePartialFlush)(flush);
+    const claimed = calls.map(unit => ({ ...unit, items: unit.items.filter(item => statuses.get(item.mail.id) === 'attempting') })).filter(unit => unit.items.length);
+    const sends = await phase('send', () => Promise.allSettled(claimed.map(async unit => {
+      ready.push(...await lane.send(unit, claimDeadline));
+      if ((received += unit.items.length) < attempting.length) cancel ??= (options.schedulePartialFlush ?? schedulePartialFlush)(flush);
     })));
     flush();
     for (const send of sends) if (send.status === 'rejected') { await Promise.all(pendingRecords); throw send.reason; }

@@ -205,6 +205,9 @@ const values = z.object({
   HOSTED_CUSTOMER_SHARE_PERCENT: z.coerce.number().min(0).max(100).default(50),
   // Absolute live SES target in recipients per second; replaces the quota-derived rate when set.
   DISPATCH_TARGET_RATE: optional(z.coerce.number().int().min(1).max(100000)),
+  // on: campaign copies of one review share SES SendBulkEmail calls, up to 50 each (src/sending/bulk.ts). Needs
+  // ses:SendBulkEmail beside ses:SendEmail in the sending policy; a refused call falls back to SendEmail for an hour.
+  DISPATCH_BULK_SEND: z.enum(['on', 'off']).default('off'),
   AWS_ACCESS_KEY_ID: optional(z.string()), AWS_SECRET_ACCESS_KEY: optional(z.string()), AWS_SESSION_TOKEN: optional(z.string()),
   AWS_RUNTIME_CREDENTIALS: z.string().optional(),
   // Requests per minute allowed for each API key, agent token, MCP grant and mailbox key.
@@ -462,7 +465,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
     previousEncryptionKey: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET ? deriveEncryptionKey(v.PREVIOUS_NIGHTMAIL_ROOT_SECRET) : v.ENCRYPTION_KEY,
     publicUrl: url.origin, linkHost, linkHosts, linkWarmup: v.NIGHTMAIL_LINK_WARMUP, linkedImages: (v.CAMPAIGN_IMAGES ?? (url.protocol === 'https:' ? 'linked' : 'embedded')) === 'linked', sesFeedbackUrl: v.SES_FEEDBACK_URL, regions, liveEnabled: v.ENABLE_LIVE_SES === 'true',
     simulatedSes: { latencyMs: v.SIMULATED_SES_LATENCY_MS, maxSendRate: v.SIMULATED_SES_RATE, deliveryDelayMs: v.SIMULATED_SES_DELIVERY_DELAY_MS },
-    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT },
+    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.DISPATCH_BULK_SEND === 'on' },
     aws,
     // Resource names and trusted feedback bindings are hydrated from persisted setup state.
     snsTopicArns: [], inboundTopicArns: [],
