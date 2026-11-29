@@ -1,0 +1,672 @@
+//! The database: the pool, every statement this server runs, and what its failures mean to a caller.
+
+use std::error::Error as _;
+use std::io;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use serde_json::Value;
+use tokio::time::timeout;
+use tokio_postgres::types::{FromSql, Json, ToSql, Type};
+use tokio_postgres::{Error, NoTls, Row};
+
+use crate::auth::KeyRow;
+use crate::clock;
+use crate::config::{Connection, Owned};
+use crate::emails::{Found, MailRow, strings};
+use crate::respond::Failure;
+
+/// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
+const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Statement {
+    pub name: &'static str,
+    pub sql: &'static str,
+    pub params: &'static [Type],
+}
+
+/// The one email of an ID that a key may see: api/src/sending/schemas.ts mailWhere over api/src/campaigns/views.ts emailColumns.
+macro_rules! visible_email {
+    ($gate:literal, $workspace:literal, $id:literal, $permissions:literal, $domains:literal) => {
+        concat!(
+            r#"  SELECT e.campaign_id IS NULL AND e.snapshot->'untrustedContent' IS DISTINCT FROM 'false'::jsonb AS untrusted_content,
+    e.id AS email_id, e.region, e.campaign_id, e.from_address,
+    coalesce(e.snapshot->>'fromName', CASE WHEN e.review_id IS NOT NULL THEN
+      (SELECT cr.draft->>'fromName' FROM sending_campaign_reviews cr WHERE cr.id = e.review_id) END) AS from_name,
+    e.snapshot->>'kind' AS kind, e.to_addresses, e.cc_addresses, e.bcc_addresses, e.subject, e.status, e.provider_id, e.simulated,
+    e.attempt_started_at::text AS attempt_started_at, e.error_code, e.suppression_reason, e.scheduled_at::text AS scheduled_at,
+    e.created_at::text AS created_at, e.updated_at::text AS updated_at
+  FROM sending_emails e
+"#,
+            r#"  WHERE "#,
+            $gate,
+            r#"("#,
+            $permissions,
+            r#" ? 'manage' OR "#,
+            $permissions,
+            r#" ? 'read')
+    AND e.workspace_id = "#,
+            $workspace,
+            r#" AND e.id = "#,
+            $id,
+            r#"
+    AND (jsonb_array_length("#,
+            $domains,
+            r#") = 0 OR (
+      EXISTS (SELECT FROM jsonb_array_elements_text("#,
+            $domains,
+            r#") d(name)
+        WHERE (reverse(lower(split_part(e.from_address, '@', 2))) || '.') COLLATE "C" >= reverse(lower(d.name)) || '.'
+          AND (reverse(lower(split_part(e.from_address, '@', 2))) || '.') COLLATE "C" < reverse(lower(d.name)) || '/')
+      AND e.campaign_id IS NULL AND e.snapshot->'testCampaignId' = 'null'::jsonb))
+    AND ((jsonb_array_length("#,
+            $domains,
+            r#") = 0 AND "#,
+            $permissions,
+            r#" ? 'manage')
+      OR NOT (e.snapshot @> '{"mailbox":true}'::jsonb
+        OR EXISTS (SELECT FROM mail_messages m WHERE m.workspace_id = e.workspace_id AND m.sending_email_id = e.id)))
+  LIMIT 1"#
+        )
+    };
+}
+
+/// The key, its charge and, for a working key no approval stands behind, the email: credentialCtes and apiKeyRow of
+/// api/src/auth/keys.ts. Parameters: the minute budget, the key's hash, this process's clock, the email's ID. The final
+/// query must not name `touched`.
+pub static KEY_GET_EMAIL: Statement = Statement {
+    name: "key_get_email",
+    params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT],
+    sql: concat!(
+        r#"WITH credential AS MATERIALIZED (
+  SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
+    k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+  AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
+      (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
+  FROM api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
+      SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
+    ), touched AS (
+      UPDATE "api_keys" k SET last_used_at = $3::timestamptz FROM credential, budget WHERE k.id = credential.id
+        AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+    )
+"#,
+        r#"SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.agent_setup,
+  credential.expires_at, credential.revoked_at, credential.revoked_via, credential.ended, credential.max_requests, budget.used, mail.*
+FROM credential LEFT JOIN budget ON true
+LEFT JOIN LATERAL (
+"#,
+        visible_email!(
+            "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL\n    AND ",
+            "credential.workspace_id",
+            "$4",
+            "credential.permissions",
+            "credential.domains"
+        ),
+        "\n) mail ON true"
+    ),
+};
+
+/// For a key an approval made: whether that approval is active and manages the key's workspace (api/src/auth/oidc-resource.ts
+/// externalMcpGrant, for lasting use), and the email. No row when it does not. Parameters: the key's workspace, the approval,
+/// the issuer, multi-tenant, the allowed subjects, the email's ID, the key's permissions and domains. Never part of the
+/// statement above: that one updates api_keys, and revoking an approval locks the approval first and the key after it.
+pub static GRANT_GET_EMAIL: Statement = Statement {
+    name: "grant_get_email",
+    params: &[
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::BOOL,
+        Type::JSONB,
+        Type::TEXT,
+        Type::JSONB,
+        Type::JSONB,
+    ],
+    sql: concat!(
+        r#"WITH locked AS MATERIALIZED (SELECT m.workspace_id, m.role, g.permissions, i.user_id, g.expires_at, nightmail_approval_active(g) AS active FROM nightmail_resource_grants g
+JOIN nightmail_oidc_identities i ON (g.issuer, g.subject, g.user_id) = (i.issuer, i.subject, i.user_id)
+JOIN nightmail_users u ON u.id=i.user_id
+JOIN workspace_members m ON m.workspace_id = $1 AND m.user_id = i.user_id
+WHERE g.id = $2 AND g.issuer = $3 AND NOT g.revoked
+  AND m.role IN ('owner','admin','member')
+  AND ($4 OR (m.role IN ('owner','admin') AND $5::jsonb ? i.subject)) FOR SHARE OF g, i, m, u),
+approval AS MATERIALIZED (
+  SELECT workspace_id FROM locked WHERE active AND role IN ('owner','admin') AND 'manage' = ANY(permissions)
+)
+SELECT mail.*
+FROM approval
+LEFT JOIN LATERAL (
+"#,
+        visible_email!("", "approval.workspace_id", "$6", "$7", "$8"),
+        "\n) mail ON true"
+    ),
+};
+
+/// Everything this server sends, for `--check-statements`.
+pub static STATEMENTS: [&Statement; 2] = [&KEY_GET_EMAIL, &GRANT_GET_EMAIL];
+
+pub struct Database {
+    pool: Pool,
+}
+
+impl Database {
+    /// Connects to nothing yet.
+    pub fn new(connection: &Connection) -> Option<Self> {
+        let recycling = ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        };
+        let manager = Manager::from_config(connection.postgres.clone(), NoTls, recycling);
+        let pool = Pool::builder(manager).max_size(connection.pool);
+        Some(Self {
+            pool: pool.build().ok()?,
+        })
+    }
+
+    async fn connection(&self) -> Result<Object, Failure> {
+        match timeout(CHECKOUT_TIMEOUT, self.pool.get()).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(deadpool_postgres::PoolError::Backend(error))) => Err(failure(&error)),
+            Ok(Err(_)) => Err(Failure::internal()),
+            Err(_) => Err(unavailable()),
+        }
+    }
+
+    /// Parse, bind and execute in one round trip, unnamed: safe behind a transaction pooler.
+    async fn query(
+        &self,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, Failure> {
+        let typed: Vec<_> = values
+            .iter()
+            .copied()
+            .zip(statement.params.iter().cloned())
+            .collect();
+        let connection = self.connection().await?;
+        let rows = connection.query_typed(statement.sql, &typed).await;
+        rows.map_err(|error| failure(&error))
+    }
+
+    pub async fn key_get_email(
+        &self,
+        rate_limit: i32,
+        key_hash: &str,
+        id: &str,
+    ) -> Result<Option<KeyRow>, Failure> {
+        let values: [&(dyn ToSql + Sync); 4] = [&rate_limit, &key_hash, &clock::now_iso(), &id];
+        let rows = self.query(&KEY_GET_EMAIL, &values).await?;
+        rows.first().map(key_row).transpose()
+    }
+
+    /// Nothing when the approval is not active.
+    pub async fn grant_get_email(
+        &self,
+        settings: &Owned,
+        key: &KeyRow,
+        grant_id: &str,
+        id: &str,
+    ) -> Result<Option<Found>, Failure> {
+        let values: [&(dyn ToSql + Sync); 8] = [
+            &key.workspace_id,
+            &format!("mcp_{grant_id}"),
+            &settings.account_issuer,
+            &settings.multi_tenant,
+            &Json(&settings.allowed_subjects),
+            &id,
+            &Json(&key.permissions),
+            &Json(&key.domains),
+        ];
+        let rows = self.query(&GRANT_GET_EMAIL, &values).await?;
+        Ok(rows.first().map(mail_row))
+    }
+
+    /// Has Postgres check every statement against its schema; the failing one's name and SQLSTATE.
+    pub async fn check(&self) -> Result<(), String> {
+        let code = |failure: Failure| failure.database_code.unwrap_or_else(|| "-----".into());
+        let connection = self.connection().await;
+        let connection = connection.map_err(|failed| format!("connect {}", code(failed)))?;
+        for statement in STATEMENTS {
+            let prepared = connection.prepare_typed(statement.sql, statement.params);
+            prepared
+                .await
+                .map_err(|error| format!("{} {}", statement.name, code(failure(&error))))?;
+        }
+        Ok(())
+    }
+}
+
+fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {
+    row.try_get(name).map_err(|_| Failure::internal())
+}
+
+fn list(row: &Row, name: &str) -> Result<Vec<String>, Failure> {
+    let value: Value = column(row, name)?;
+    let list = strings(&value).ok_or_else(Failure::internal)?;
+    Ok(list.into_iter().map(str::to_owned).collect())
+}
+
+fn key_row(row: &Row) -> Result<KeyRow, Failure> {
+    Ok(KeyRow {
+        workspace_id: column(row, "workspace_id")?,
+        permissions: list(row, "permissions")?,
+        domains: list(row, "domains")?,
+        grant_id: column(row, "grant_id")?,
+        agent_setup: column(row, "agent_setup")?,
+        expires_at: column(row, "expires_at")?,
+        revoked_at: column(row, "revoked_at")?,
+        revoked_via: column(row, "revoked_via")?,
+        ended: column(row, "ended")?,
+        max_requests: column(row, "max_requests")?,
+        used: column(row, "used")?,
+        mail: mail_row(row),
+    })
+}
+
+fn mail_row(row: &Row) -> Found {
+    let Some(id) = column(row, "email_id")? else {
+        return Ok(None);
+    };
+    Ok(Some(MailRow {
+        untrusted_content: column(row, "untrusted_content")?,
+        id,
+        region: column(row, "region")?,
+        campaign_id: column(row, "campaign_id")?,
+        from: column(row, "from_address")?,
+        from_name: column(row, "from_name")?,
+        kind: column(row, "kind")?,
+        to: column(row, "to_addresses")?,
+        cc: column(row, "cc_addresses")?,
+        bcc: column(row, "bcc_addresses")?,
+        subject: column(row, "subject")?,
+        status: column(row, "status")?,
+        provider_id: column(row, "provider_id")?,
+        simulated: column(row, "simulated")?,
+        attempt_started_at: column(row, "attempt_started_at")?,
+        error_code: column(row, "error_code")?,
+        suppression_reason: column(row, "suppression_reason")?,
+        scheduled_at: column(row, "scheduled_at")?,
+        created_at: column(row, "created_at")?,
+        updated_at: column(row, "updated_at")?,
+    }))
+}
+
+/// What a driver error is to the caller. Its text is never logged or answered.
+fn failure(error: &Error) -> Failure {
+    let Some(database) = error.as_db_error() else {
+        let dropped = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .is_some_and(|source| connection_lost(source.kind()));
+        return if dropped || error.is_closed() {
+            unavailable()
+        } else {
+            Failure::internal()
+        };
+    };
+    refused(database.code().code(), database.message())
+}
+
+/// api/src/core/errors.ts TRANSIENT_SOCKET_CODES, and a connection that ended (TRANSIENT_DRIVER_MESSAGE).
+fn connection_lost(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | TimedOut
+            | UnexpectedEof
+    )
+}
+
+/// api/src/core/errors.ts describeApiFailure, for what Postgres refused.
+fn refused(code: &str, message: &str) -> Failure {
+    let transient = matches!(
+        code,
+        "58000" | "53300" | "57P01" | "57P02" | "57P03" | "25006" | "53100" | "57014" | "55P03"
+    );
+    let mut failure =
+        if transient || code.starts_with("08") || code == "XX000" && read_only_cluster(message) {
+            unavailable()
+        } else {
+            match code {
+            "40P01" | "40001" => Failure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DATABASE_CONFLICT",
+                "The request conflicted with a concurrent change and was rolled back. Retry it.",
+            )
+            .retry("1"),
+            "22021" | "22P05" => Failure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VALIDATION_FAILED",
+                "Request fields are invalid: text cannot contain the NUL character (U+0000).",
+            ),
+            _ => Failure::internal(),
+        }
+        };
+    failure.database_code = Some(code.to_owned());
+    failure
+}
+
+fn read_only_cluster(message: &str) -> bool {
+    message
+        .strip_prefix("pg_readonly: invalid statement because cluster is read-only")
+        .is_some_and(|rest| {
+            !rest.starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+        })
+}
+
+fn unavailable() -> Failure {
+    Failure::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "DATABASE_UNAVAILABLE",
+        "The database is briefly unavailable. Retry the request.",
+    )
+    .retry("1")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, oneshot};
+
+    /// One answer of the stand-in below.
+    pub(crate) enum Reply {
+        /// Columns with their types, and one row of values in the binary format (none at all for no row).
+        Rows(Vec<(&'static str, Type)>, Option<Vec<Option<Vec<u8>>>>),
+        Error(&'static str, &'static str),
+        /// Nothing until the sender speaks, then no row.
+        Held(oneshot::Receiver<()>),
+        HangUp,
+    }
+
+    /// What arrived before one Sync: each message's tag, in order, and the Parse message's contents.
+    pub(crate) struct Seen {
+        pub tags: String,
+        pub parse: Vec<u8>,
+    }
+
+    /// Speaks just enough of Postgres's protocol to one connection at a time to answer each statement with the next reply.
+    pub(crate) async fn stand_in(
+        replies: Vec<Reply>,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            'connections: while let Ok((mut stream, _)) = listener.accept().await {
+                let length = stream.read_u32().await.unwrap();
+                let mut startup = vec![0; length as usize - 4];
+                stream.read_exact(&mut startup).await.unwrap();
+                let mut greeting = message(b'R', &0_u32.to_be_bytes());
+                greeting.extend(message(b'Z', b"I"));
+                stream.write_all(&greeting).await.unwrap();
+                while let Some(request) = request(&mut stream).await {
+                    // A statement the check prepared, being closed.
+                    if request.tags == "CS" {
+                        stream.write_all(&message(b'3', b"")).await.unwrap();
+                        stream.write_all(&message(b'Z', b"I")).await.unwrap();
+                        continue;
+                    }
+                    let bound = request.tags.contains('B');
+                    sender.send(request).unwrap_or_default();
+                    let answer = match replies.next() {
+                        Some(Reply::Rows(columns, values)) => rows(bound, &columns, values),
+                        Some(Reply::Error(code, text)) => {
+                            let fields = format!("SERROR\0C{code}\0M{text}\0\0");
+                            message(b'E', fields.as_bytes())
+                        }
+                        Some(Reply::Held(released)) => {
+                            released.await.unwrap();
+                            rows(bound, &[], None)
+                        }
+                        Some(Reply::HangUp) | None => continue 'connections,
+                    };
+                    stream.write_all(&answer).await.unwrap();
+                    stream.write_all(&message(b'Z', b"I")).await.unwrap();
+                }
+            }
+        });
+        (address, seen)
+    }
+
+    async fn request(stream: &mut TcpStream) -> Option<Seen> {
+        let mut seen = Seen {
+            tags: String::new(),
+            parse: Vec::new(),
+        };
+        loop {
+            let tag = stream.read_u8().await.ok()?;
+            let length = stream.read_u32().await.ok()?;
+            let mut body = vec![0; length as usize - 4];
+            stream.read_exact(&mut body).await.ok()?;
+            seen.tags.push(tag.into());
+            match tag {
+                b'P' => seen.parse = body,
+                b'S' => return Some(seen),
+                b'X' => return None,
+                _ => {}
+            }
+        }
+    }
+
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut message = vec![tag];
+        message.extend(u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+        message.extend(body);
+        message
+    }
+
+    fn rows(
+        bound: bool,
+        columns: &[(&str, Type)],
+        values: Option<Vec<Option<Vec<u8>>>>,
+    ) -> Vec<u8> {
+        let count = u16::try_from(columns.len()).unwrap().to_be_bytes();
+        let mut description = count.to_vec();
+        for (name, kind) in columns {
+            description.extend(name.as_bytes());
+            description.extend([0; 7]);
+            description.extend(kind.oid().to_be_bytes());
+            description.extend((-1_i16).to_be_bytes());
+            description.extend((-1_i32).to_be_bytes());
+            description.extend(1_u16.to_be_bytes());
+        }
+        let mut answer = message(b'1', b"");
+        if bound {
+            answer.extend(message(b'2', b""));
+        }
+        answer.extend(message(b't', &0_u16.to_be_bytes()));
+        answer.extend(message(b'T', &description));
+        if let Some(values) = values {
+            let mut data = count.to_vec();
+            for value in values {
+                let length = value
+                    .as_ref()
+                    .map_or(-1, |v| i32::try_from(v.len()).unwrap());
+                data.extend(length.to_be_bytes());
+                data.extend(value.unwrap_or_default());
+            }
+            answer.extend(message(b'D', &data));
+        }
+        answer.extend(message(b'C', b"SELECT 1\0"));
+        answer
+    }
+
+    fn code_of(failure: &Failure) -> (u16, &'static str, bool, Option<&'static str>) {
+        (
+            failure.status.as_u16(),
+            failure.code,
+            failure.retryable,
+            failure.retry_after,
+        )
+    }
+
+    #[test]
+    fn what_postgres_refuses_reads_as_the_typescript_api_says_it() {
+        let transient = (503, "DATABASE_UNAVAILABLE", true, Some("1"));
+        let conflict = (503, "DATABASE_CONFLICT", true, Some("1"));
+        let text = (422, "VALIDATION_FAILED", false, None);
+        let internal = (500, "INTERNAL_ERROR", false, None);
+        for (codes, expected) in [
+            (
+                &[
+                    "58000", "53300", "57P01", "57P02", "57P03", "25006", "53100", "57014",
+                    "55P03", "08000", "08006", "08P01",
+                ][..],
+                transient,
+            ),
+            (&["40P01", "40001"], conflict),
+            (&["22021", "22P05"], text),
+            (
+                &[
+                    "XX000", "21000", "28P01", "3D000", "42P01", "42703", "42883", "53200",
+                    "57000", "40003", "0A000",
+                ],
+                internal,
+            ),
+        ] {
+            for code in codes {
+                let failure = refused(code, "never shown");
+                assert_eq!(code_of(&failure), expected, "{code}");
+                assert_eq!(failure.database_code.as_deref(), Some(*code));
+                assert!(!failure.message.contains("never shown"));
+            }
+        }
+        assert_eq!(
+            refused("08006", "").message,
+            "The database is briefly unavailable. Retry the request."
+        );
+        assert_eq!(
+            refused("40001", "").message,
+            "The request conflicted with a concurrent change and was rolled back. Retry it."
+        );
+        assert_eq!(
+            refused("22021", "").message,
+            "Request fields are invalid: text cannot contain the NUL character (U+0000)."
+        );
+        assert_eq!(
+            refused("42P01", "").message,
+            "Unexpected server failure. Use the request ID to locate the server log."
+        );
+    }
+
+    #[test]
+    fn a_read_only_cluster_is_told_by_its_message() {
+        let prefix = "pg_readonly: invalid statement because cluster is read-only";
+        for (message, expected) in [
+            (prefix.to_owned(), 503),
+            (format!("{prefix}, retry"), 503),
+            (format!("{prefix} x"), 503),
+            (format!("{prefix}x"), 500),
+            (format!("{prefix}_"), 500),
+            (format!(" {prefix}"), 500),
+        ] {
+            assert_eq!(refused("XX000", &message).status, expected, "{message}");
+        }
+        assert_eq!(refused("XX001", prefix).status, 500);
+    }
+
+    #[test]
+    fn a_lost_connection_is_unavailable() {
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(connection_lost(kind));
+        }
+        assert!(!connection_lost(io::ErrorKind::HostUnreachable));
+        assert!(!connection_lost(io::ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn every_parameter_a_statement_names_is_declared() {
+        for statement in STATEMENTS {
+            let last = statement.params.len();
+            for n in 1..=last {
+                assert!(
+                    statement.sql.contains(&format!("${n}")),
+                    "{} ${n}",
+                    statement.name
+                );
+            }
+            assert!(!statement.sql.contains(&format!("${}", last + 1)));
+        }
+        let mut names: Vec<_> = STATEMENTS.iter().map(|statement| statement.name).collect();
+        names.dedup();
+        assert_eq!(names.len(), STATEMENTS.len());
+    }
+
+    #[test]
+    fn the_touch_stays_out_of_the_final_query() {
+        assert_eq!(KEY_GET_EMAIL.sql.matches("touched").count(), 1);
+        assert!(!KEY_GET_EMAIL.sql.contains("FOR SHARE"));
+        assert_eq!(
+            GRANT_GET_EMAIL
+                .sql
+                .matches("FOR SHARE OF g, i, m, u")
+                .count(),
+            1
+        );
+        assert!(!GRANT_GET_EMAIL.sql.contains("api_keys"));
+    }
+
+    #[tokio::test]
+    async fn the_check_names_the_statement_that_failed() {
+        let empty = || Reply::Rows(vec![], None);
+        for (replies, expected) in [
+            (vec![empty(), empty()], Ok(())),
+            (
+                vec![Reply::Error("42P01", "x")],
+                Err("key_get_email 42P01".to_owned()),
+            ),
+            (
+                vec![empty(), Reply::Error("42703", "x")],
+                Err("grant_get_email 42703".to_owned()),
+            ),
+        ] {
+            let (address, _seen) = stand_in(replies).await;
+            assert_eq!(database(address).check().await, expected);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let refused = database(address).check().await;
+        assert_eq!(refused, Err("connect -----".to_owned()));
+    }
+
+    pub(crate) fn database(address: SocketAddr) -> Database {
+        let url = format!("postgres://api@{address}/test");
+        Database::new(&Connection {
+            postgres: url.parse().unwrap(),
+            pool: 1,
+        })
+        .unwrap()
+    }
+}

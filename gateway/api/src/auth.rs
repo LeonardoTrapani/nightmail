@@ -1,0 +1,400 @@
+//! API keys: what one looks like, and what the statement's row says about it (api/src/auth/keys.ts bearerActor).
+
+use axum::http::StatusCode;
+use sha2::{Digest, Sha256};
+
+use crate::clock;
+use crate::emails::Found;
+use crate::respond::Failure;
+
+/// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
+/// is not this server's to answer.
+pub fn bearer_key(authorization: &[u8]) -> Option<&str> {
+    let value = str::from_utf8(authorization.trim_ascii()).ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && is_api_key(token)).then_some(token)
+}
+
+fn is_api_key(token: &str) -> bool {
+    ["nm_", "bane_", "os_live_", "os_"].iter().any(|prefix| {
+        let named = token
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+        let secret = token.as_bytes().get(prefix.len()..).unwrap_or_default();
+        named && secret.len() == 64 && secret.iter().all(u8::is_ascii_hexdigit)
+    })
+}
+
+/// api/src/core/http.ts digest: SHA-256 in lower-case hex.
+pub fn digest(text: &str) -> String {
+    use std::fmt::Write;
+    Sha256::digest(text)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            // Writing to a String does not fail.
+            write!(hex, "{byte:02x}").unwrap_or_default();
+            hex
+        })
+}
+
+/// The key statement's row.
+#[derive(Debug)]
+pub struct KeyRow {
+    pub workspace_id: String,
+    pub permissions: Vec<String>,
+    pub domains: Vec<String>,
+    pub grant_id: Option<String>,
+    pub agent_setup: bool,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub revoked_via: Option<String>,
+    pub ended: bool,
+    pub max_requests: i32,
+    /// Nothing for a key that has ended: it is not charged.
+    pub used: Option<i32>,
+    /// What the same statement read for a key no approval stands behind.
+    pub mail: Found,
+}
+
+impl KeyRow {
+    pub fn manages(&self) -> bool {
+        self.may("manage")
+    }
+    fn may(&self, permission: &str) -> bool {
+        self.permissions.iter().any(|held| held == permission)
+    }
+}
+
+/// The key, if it works now and is within its minute budget. The budget is judged first.
+pub fn working_key(row: Option<KeyRow>) -> Result<KeyRow, Failure> {
+    let Some(key) = row else {
+        let message = "The API key is invalid or has been revoked.";
+        return Err(Failure::unauthorized(message));
+    };
+    if key.used.is_some_and(|used| used > key.max_requests) {
+        let message = format!(
+            "This key exceeded its {}-request minute budget. Retry after the window resets.",
+            key.max_requests
+        );
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        return Err(Failure::new(status, "REQUEST_RATE_LIMITED", message).retry("60"));
+    }
+    if let Some(at) = &key.revoked_at {
+        return Err(revoked(at, key.revoked_via.as_deref(), key.agent_setup));
+    }
+    if key.ended {
+        return Err(expired(key.expires_at.as_deref()));
+    }
+    Ok(key)
+}
+
+fn revoked(at: &str, via: Option<&str>, agent: bool) -> Failure {
+    let Some(at) = clock::iso_from_postgres(at) else {
+        return Failure::internal();
+    };
+    let via = match via {
+        Some("dashboard") => " from the dashboard",
+        Some("api") => " with an API key",
+        Some("mcp") => " over MCP",
+        _ => "",
+    };
+    let again = if agent {
+        "get a new one by running setup again: a fresh agent prompt from the person, or a device code (POST /v1/agent/device)."
+    } else {
+        "use another key, or create one in the dashboard under API keys → Create key."
+    };
+    let message = format!(
+        "This key was revoked on {} at {} UTC{via}; {again}",
+        &at[..10],
+        &at[11..19]
+    );
+    let mut failure = Failure::new(StatusCode::UNAUTHORIZED, "KEY_REVOKED", message);
+    failure.revoked_at = Some(at);
+    failure
+}
+
+fn expired(at: Option<&str>) -> Failure {
+    let Some(at) = at.and_then(clock::iso_from_postgres) else {
+        return Failure::internal();
+    };
+    Failure::unauthorized(format!(
+        "This API key expired at {at}. A later expiry or none (API keys → Edit, or updateApiKey with expiresAt) brings it back with the same secret."
+    ))
+}
+
+/// For a key whose approval ended, or no longer manages the key's workspace.
+pub fn approval_ended() -> Failure {
+    Failure::unauthorized("The originating management approval is no longer active.")
+}
+
+/// Refuses a key that may not read sent mail (api/src/core/access.ts missingPermission).
+pub fn may_read(key: &KeyRow) -> Result<(), Failure> {
+    if key.manages() || key.may("read") {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Sent mail: read.",
+        limits(key)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+    failure.needs_read = true;
+    Err(failure)
+}
+
+/// api/src/core/errors.ts credentialLimits, for a key with neither manage nor read.
+fn limits(key: &KeyRow) -> String {
+    let domains = match key.domains.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        [one, two, more @ ..] => format!("{one}, {two} and {} more", more.len()),
+    };
+    match (key.may("send"), domains.is_empty()) {
+        (true, true) => "This key can only send.".to_owned(),
+        (true, false) => format!("This key can only send from {domains}."),
+        (false, true) => "This key can only read.".to_owned(),
+        (false, false) => format!("This key can only read mail sent from {domains}."),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::respond::RequestId;
+
+    pub(crate) fn key(permissions: &[&str], domains: &[&str]) -> KeyRow {
+        let owned = |list: &[&str]| list.iter().map(|text| (*text).to_owned()).collect();
+        KeyRow {
+            workspace_id: "ws_0".into(),
+            permissions: owned(permissions),
+            domains: owned(domains),
+            grant_id: None,
+            agent_setup: false,
+            expires_at: None,
+            revoked_at: None,
+            revoked_via: None,
+            ended: false,
+            max_requests: 1200,
+            used: Some(1),
+            mail: Ok(None),
+        }
+    }
+
+    fn body(failure: &Failure) -> String {
+        failure.body(&RequestId::from_u128(0)).replace(
+            ",\"requestId\":\"req_00000000000000000000000000000000\"",
+            "",
+        )
+    }
+
+    fn refused(row: Option<KeyRow>) -> Failure {
+        working_key(row).unwrap_err()
+    }
+
+    #[test]
+    fn a_bearer_key_is_one_of_the_five_prefixes_and_64_hex() {
+        let hex = "0123456789abcdefABCDEF".repeat(3)[..64].to_owned();
+        for prefix in ["nm_", "bane_", "os_", "os_live_", "NM_", "Os_LiVe_"] {
+            let key = format!("{prefix}{hex}");
+            for scheme in ["Bearer", "bearer", "BEARER", "bEaReR"] {
+                let value = format!("{scheme} {key}");
+                assert_eq!(bearer_key(value.as_bytes()), Some(key.as_str()), "{value}");
+            }
+            let padded = format!(" \tBearer {key}\t ");
+            assert_eq!(bearer_key(padded.as_bytes()), Some(key.as_str()));
+        }
+        let key = format!("nm_{hex}");
+        for value in [
+            String::new(),
+            "Bearer".into(),
+            "Bearer ".into(),
+            key.clone(),
+            format!("Bearer  {key}"),
+            format!("Bearer\t{key}"),
+            format!("Basic {key}"),
+            format!("Bearer {key}, Bearer {key}"),
+            format!("Bearer {key} x"),
+            format!("Bearer {}", &key[..66]),
+            format!("Bearer {key}0"),
+            format!("Bearer nm_{}g", &hex[..63]),
+            format!("Bearer nm_test_{hex}"),
+            format!("Bearer os_test_{hex}"),
+            format!("Bearer bane_live_{hex}"),
+            format!("Bearer nm_live_{hex}"),
+            format!("Bearer nm_mbx_{hex}"),
+            format!("Bearer nm_setup_{hex}"),
+            format!("Bearer nm_agent_{hex}"),
+            format!("Bearer x{key}"),
+            format!("Bearer nm-{hex}"),
+            format!("Bearer {hex}"),
+            format!("Bearer é{}", &key[2..]),
+            format!("Bearer oſ_{hex}"),
+        ] {
+            assert_eq!(bearer_key(value.as_bytes()), None, "{value}");
+        }
+        assert_eq!(bearer_key(b"Bearer nm_\xff"), None);
+    }
+
+    #[test]
+    fn the_hash_is_of_the_key_as_sent() {
+        assert_eq!(
+            digest("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            digest(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_ne!(digest("nm_a"), digest("NM_A"));
+    }
+
+    #[test]
+    fn an_unknown_key() {
+        let failure = refused(None);
+        assert_eq!(failure.status, 401);
+        assert_eq!(failure.retry_after, None);
+        assert_eq!(
+            body(&failure),
+            r#"{"error":{"code":"AUTH_INVALID","message":"The API key is invalid or has been revoked.","retryable":false}}"#
+        );
+    }
+
+    #[test]
+    fn the_minute_budget_is_judged_before_everything_else() {
+        let over = KeyRow {
+            used: Some(10_001),
+            max_requests: 10_000,
+            grant_id: Some("g".into()),
+            revoked_at: Some("2026-11-29 14:30:00+00".into()),
+            ended: true,
+            ..key(&[], &[])
+        };
+        let failure = refused(Some(over));
+        assert_eq!(failure.status, 429);
+        assert_eq!(failure.retry_after, Some("60"));
+        assert_eq!(
+            body(&failure),
+            r#"{"error":{"code":"REQUEST_RATE_LIMITED","message":"This key exceeded its 10000-request minute budget. Retry after the window resets.","retryable":true}}"#
+        );
+        for used in [Some(1), Some(1200), None] {
+            let within = KeyRow {
+                used,
+                ..key(&["read"], &[])
+            };
+            assert!(working_key(Some(within)).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_revoked_key_says_when_and_where() {
+        let row = |via: Option<&str>, at: &str, agent_setup| KeyRow {
+            ended: true,
+            used: None,
+            expires_at: Some("2020-01-01 00:00:00+00".into()),
+            revoked_at: Some(at.into()),
+            revoked_via: via.map(str::to_owned),
+            agent_setup,
+            ..key(&["manage"], &[])
+        };
+        for (via, words) in [
+            (Some("dashboard"), " from the dashboard"),
+            (Some("api"), " with an API key"),
+            (Some("mcp"), " over MCP"),
+            (Some("console"), ""),
+            (Some("script"), ""),
+            (None, ""),
+        ] {
+            let failure = refused(Some(row(via, "2026-11-29 14:30:12.9996+00", false)));
+            assert_eq!(failure.status, 401);
+            assert_eq!(
+                body(&failure),
+                format!(
+                    r#"{{"error":{{"code":"KEY_REVOKED","message":"This key was revoked on 2026-11-29 at 14:30:12 UTC{words}; use another key, or create one in the dashboard under API keys → Create key.","retryable":false,"details":[{{"revokedAt":"2026-11-29T14:30:12.999Z"}}]}}}}"#
+                )
+            );
+        }
+        let agent = refused(Some(row(Some("api"), "2026-11-29 23:30:00-05:30", true)));
+        assert_eq!(
+            body(&agent),
+            r#"{"error":{"code":"KEY_REVOKED","message":"This key was revoked on 2026-11-30 at 05:00:00 UTC with an API key; get a new one by running setup again: a fresh agent prompt from the person, or a device code (POST /v1/agent/device).","retryable":false,"details":[{"revokedAt":"2026-11-30T05:00:00.000Z"}]}}"#
+        );
+        assert_eq!(
+            refused(Some(row(None, "infinity", false))),
+            Failure::internal()
+        );
+    }
+
+    #[test]
+    fn an_expired_key_says_when() {
+        let row = |at: Option<&str>| KeyRow {
+            ended: true,
+            used: None,
+            expires_at: at.map(str::to_owned),
+            ..key(&["manage"], &[])
+        };
+        let failure = refused(Some(row(Some("2026-11-29 20:00:00.0019+05:30"))));
+        assert_eq!(failure.status, 401);
+        assert_eq!(
+            body(&failure),
+            r#"{"error":{"code":"AUTH_INVALID","message":"This API key expired at 2026-11-29T14:30:00.001Z. A later expiry or none (API keys → Edit, or updateApiKey with expiresAt) brings it back with the same secret.","retryable":false}}"#
+        );
+        for at in [None, Some("-infinity")] {
+            assert_eq!(refused(Some(row(at))), Failure::internal());
+        }
+    }
+
+    #[test]
+    fn an_approval_that_ended() {
+        assert_eq!(approval_ended().status, 401);
+        assert_eq!(
+            body(&approval_ended()),
+            r#"{"error":{"code":"AUTH_INVALID","message":"The originating management approval is no longer active.","retryable":false}}"#
+        );
+    }
+
+    #[test]
+    fn reading_needs_read_or_manage() {
+        for permissions in [
+            &["read"][..],
+            &["manage"],
+            &["send", "read"],
+            &["send", "manage"],
+        ] {
+            assert_eq!(may_read(&key(permissions, &["acme.com"])), Ok(()));
+        }
+        for (permissions, domains, sentence) in [
+            (&["send"][..], &[][..], "This key can only send."),
+            (
+                &["send"],
+                &["acme.com"],
+                "This key can only send from acme.com.",
+            ),
+            (
+                &["send"],
+                &["acme.com", "b.example"],
+                "This key can only send from acme.com and b.example.",
+            ),
+            (
+                &["send"],
+                &["a.co", "b.co", "c.co", "d.co"],
+                "This key can only send from a.co, b.co and 2 more.",
+            ),
+            (&[], &[], "This key can only read."),
+            (
+                &[],
+                &["acme.com"],
+                "This key can only read mail sent from acme.com.",
+            ),
+        ] {
+            let failure = may_read(&key(permissions, domains)).unwrap_err();
+            assert_eq!(failure.status, 403);
+            assert_eq!(failure.retry_after, None);
+            assert_eq!(
+                body(&failure),
+                format!(
+                    r#"{{"error":{{"code":"PERMISSION_DENIED","message":"{sentence} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Sent mail: read.","retryable":false,"required":{{"permission":"sentMail","level":"read"}}}}}}"#
+                )
+            );
+        }
+    }
+}

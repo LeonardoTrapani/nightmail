@@ -17239,6 +17239,327 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     assert.ok(visible.every(row => /@(?:[^@]+\.)?allowed\.example\.com$/i.test(row.from)), JSON.stringify(visible.map(row => row.from)));
   });
 
+  // GET /v1/emails/{id} with an API key, over HTTP only: the Rust server owns this request (gateway/api), and these tests are
+  // what it is held to. They compare raw bytes and stored text, so a re-formatted timestamp or a moved key fails.
+  type RawReply = Reply & { raw: string };
+  const EMAIL_WORKSPACE = 'default'; // The self-hosted fixture's workspace, which keyFixture's keys belong to.
+  async function emailReads(t: TestContext) {
+    const db = await fixtureDatabase(t), { SECURITY_HEADERS } = await import('./src/core/security-headers.js');
+    const call = async (method: string, path: string, key?: string, headers: Record<string, string> = {}): Promise<RawReply> => {
+      let raw = '';
+      const reply = await http(method, path, key, undefined, headers, 5_000, BASE, async request => { const response = await fetch(request); raw = await response.clone().text(); return response; });
+      return { ...reply, raw };
+    };
+    const read = (key: string | undefined, id: string, headers?: Record<string, string>) => call('GET', `/v1/emails/${id}`, key, headers);
+    // What every answer of this route has: its headers by status, and the ones it never has.
+    const answered = (reply: RawReply, status: number): RawReply => {
+      assert.equal(reply.status, status, diagnostic(reply));
+      const header = (name: string) => reply.headers.get(name);
+      assert.match(header('x-request-id') ?? '', /^req_[0-9a-f]{32}$/);
+      assert.deepEqual([header('content-type'), header('cache-control'), header('content-length')], ['application/json', 'no-store', String(Buffer.byteLength(reply.raw))]);
+      assert.equal(Object.keys(SECURITY_HEADERS).length, 6);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) assert.equal(header(name), value, name);
+      // Timed once the key is accepted: one entry, and none on a refused key or a spent budget.
+      if ([401, 429].includes(status)) assert.equal(header('server-timing'), null); else assert.match(header('server-timing') ?? '', /^budget-db;dur=\d+\.\d$/);
+      assert.deepEqual([header('retry-after'), header('nightmail-required-permission')], [status === 429 ? '60' : null, status === 403 ? 'sent_mail=read' : null]);
+      for (const name of ['www-authenticate', 'vary', 'etag', 'content-encoding', 'set-cookie', 'access-control-allow-origin']) assert.equal(header(name), null, name);
+      assert.deepEqual([...reply.headers.keys()].filter(name => /rate-?limit/.test(name)), []);
+      return reply;
+    };
+    const refused = (reply: RawReply, status: number, code: string, message: string, rest: Json = {}) => {
+      answered(reply, status);
+      assert.equal(reply.raw, JSON.stringify({ error: { code, message, requestId: reply.headers.get('x-request-id'), retryable: status === 429, ...rest } }));
+    };
+    const missing = (reply: RawReply) => refused(reply, 404, 'NOT_FOUND', 'Email was not found.');
+    const unknown = (reply: RawReply) => refused(reply, 401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.');
+    // Stored rows. None is due: the runner dispatches nothing here.
+    const emails: string[] = [], host = `${unique('read')}.example.com`;
+    const store = async (row: { workspace?: string; from?: string; subject?: string; status?: string; snapshot?: Json; campaign?: string; review?: string; more?: Json } = {}) => {
+      const id = `em_${randomUUID().replaceAll('-', '')}`, more = row.more ?? {};
+      emails.push(id);
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,campaign_id,review_id,review_ordinal,from_address,to_addresses,cc_addresses,bcc_addresses,subject,status,provider_id,snapshot,simulated,
+          attempt_started_at,error_code,suppression_reason,scheduled_at,created_at,updated_at)
+        SELECT $1,$2,$3,'fixture',$4,$5,$6::int,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12,$13,$14::jsonb,true,CASE WHEN $15::bool THEN made+interval '0.5 seconds' END,$16,$17,CASE WHEN $18::bool THEN made+interval '2 days' END,made+interval '0.123456 seconds',made+interval '2 seconds'
+        FROM date_trunc('second',now()-interval '1 hour') made`, [id, row.workspace ?? EMAIL_WORKSPACE, REGION, row.campaign ?? null, row.review ?? null, row.review ? 1 : null, row.from ?? `hello@${host}`,
+        JSON.stringify(more.to ?? ['reader@example.net']), JSON.stringify(more.cc ?? []), JSON.stringify(more.bcc ?? []), row.subject ?? 'Receipt', row.status ?? 'delivered', more.provider ?? null,
+        JSON.stringify(row.snapshot ?? { kind: 'transactional', testCampaignId: null }), !!more.attempted, more.error ?? null, more.suppression ?? null, !!more.scheduled]);
+      return id;
+    };
+    cleanup(t, async () => { await db.query('DELETE FROM sending_emails WHERE id=ANY($1)', [emails]); });
+    // Budgets. A row deleted before one request says whether that request was charged, whichever minute it ran in.
+    const budget = async (key: Key) => (await db.query('SELECT used, ctid::text AS ctid, window_start::text AS minute FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2', [EMAIL_WORKSPACE, key.id])).rows[0] as { used: number; ctid: string; minute: string } | undefined;
+    const forget = (key: Key) => db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2', [EMAIL_WORKSPACE, key.id]);
+    const charged = async (key: Key, work: () => Promise<unknown>) => { await forget(key); await work(); return (await budget(key))?.used ?? 0; };
+    const keyed = async (options?: Parameters<typeof keyFixture>[1]) => { const key = await keyFixture(t, options); cleanup(t, async () => { await forget(key); }); return key; };
+    const seed = (key: Key, count: number) => db.query(`INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('minute',now()),$3)
+      ON CONFLICT(workspace_id,key_id) DO UPDATE SET window_start=excluded.window_start,used=excluded.used`, [EMAIL_WORKSPACE, key.id, count]);
+    const limited = async (key: Key, id: string) => refused(await read(key.secret, id), 429, 'REQUEST_RATE_LIMITED', 'This key exceeded its 1200-request minute budget. Retry after the window resets.');
+    // Work on a seeded budget happens in one database minute: repeated at most once, only when the minute ended inside it.
+    const minute = async () => (await db.query("SELECT date_trunc('minute',clock_timestamp())::text AS at")).rows[0].at as string;
+    const inOneMinute = async (work: () => Promise<void>) => {
+      const at = await minute();
+      try { await work(); } catch (cause) {
+        if (await minute() === at) throw cause;
+        await work();
+      }
+    };
+    return { db, call, read, answered, refused, missing, unknown, store, host, budget, charged, keyed, seed, limited, inOneMinute };
+  }
+
+  test('getEmail with an API key over HTTP: the exact body and headers, the mail each key sees, redacted subjects, and id and credential shapes', async t => {
+    const { db, call, read, answered, refused, missing, unknown, store, host, charged, keyed } = await emailReads(t);
+    const full = await keyed(), reader = await keyed({ permissions: ['read'] }), sender = await keyed({ permissions: ['send'] });
+    const domainReader = await keyed({ permissions: ['read'], domains: [host] }), domainManager = await keyed({ permissions: ['manage'], domains: [`other.${host}`, host] });
+
+    // The body: these keys in this order, every one present, timestamps as the text Postgres gives and nothing escaped that JSON doesn't need.
+    const body = async (id: string, set: { untrustedContent: boolean; fromName: string | null; status?: string; subject?: string }) => {
+      const { rows: [row] } = await db.query(`SELECT region,campaign_id,from_address,snapshot->>'kind' AS kind,to_addresses,cc_addresses,bcc_addresses,subject,status,provider_id,simulated,error_code,suppression_reason,
+        attempt_started_at::text,scheduled_at::text,created_at::text,updated_at::text FROM sending_emails WHERE id=$1`, [id]);
+      return { untrustedContent: set.untrustedContent, id, region: row.region, campaignId: row.campaign_id, from: row.from_address, fromName: set.fromName, kind: row.kind, to: row.to_addresses, cc: row.cc_addresses, bcc: row.bcc_addresses,
+        subject: set.subject ?? row.subject, status: set.status ?? row.status, providerId: row.provider_id, simulated: row.simulated, attemptStartedAt: row.attempt_started_at, errorCode: row.error_code, suppressionReason: row.suppression_reason,
+        scheduled: row.status === 'scheduled', scheduledAt: row.scheduled_at, createdAt: row.created_at, updatedAt: row.updated_at };
+    };
+    const subject = 'Grüße "quoted" \\ / \b\f\n\r\t\u0001\u001f\u007f\u2028 <&> 😀', direct = await store({ subject, snapshot: { kind: 'transactional', testCampaignId: null, fromName: 'Ünï "Acme"', untrustedContent: false },
+      more: { to: ['b@example.net', 'a@example.net'], cc: ['c@example.net'], bcc: ['d@example.net'], provider: unique('provider'), attempted: true } });
+    const shown = answered(await read(full.secret, direct), 200), expected = await body(direct, { untrustedContent: false, fromName: 'Ünï "Acme"' });
+    assert.deepEqual(Object.keys(shown.body), ['untrustedContent', 'id', 'region', 'campaignId', 'from', 'fromName', 'kind', 'to', 'cc', 'bcc', 'subject', 'status', 'providerId', 'simulated', 'attemptStartedAt', 'errorCode', 'suppressionReason',
+      'scheduled', 'scheduledAt', 'createdAt', 'updatedAt']);
+    assert.equal(shown.raw, JSON.stringify(expected));
+    assert.deepEqual([shown.body.subject, shown.body.suppressionReason, 'suppressionReason' in shown.body], [subject, null, true]);
+    // Not ISO 8601: a space, the session's offset, and only the fractional digits there are.
+    assert.match(shown.body.createdAt, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.123456[+-]\d\d(?::\d\d)?$/);
+    assert.match(shown.body.attemptStartedAt, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.5[+-]\d\d(?::\d\d)?$/);
+    assert.match(shown.body.updatedAt, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[+-]\d\d(?::\d\d)?$/);
+    // Stored without untrustedContent or fromName; a scheduled send reads queued, a queued one waiting to be retried is not scheduled.
+    const scheduled = await store({ status: 'scheduled', more: { scheduled: true } }), queued = await store({ status: 'queued', more: { scheduled: true } });
+    const suppressed = await store({ status: 'suppressed', snapshot: { kind: 'marketing', testCampaignId: null }, more: { error: 'RECIPIENT_SUPPRESSED', suppression: 'COMPLAINT' } });
+    for (const [id, status, waits] of [[scheduled, 'queued', true], [queued, 'queued', false], [suppressed, 'suppressed', false]] as const) {
+      const reply = answered(await read(full.secret, id), 200);
+      assert.equal(reply.raw, JSON.stringify(await body(id, { untrustedContent: true, fromName: null, status })), status);
+      assert.deepEqual([reply.body.scheduled, typeof reply.body.scheduledAt], [waits, id === suppressed ? 'object' : 'string']);
+    }
+    // A campaign email without its own fromName takes its frozen review's, and its own when it has one.
+    const campaign = unique('cmp'), reviews = [unique('rev'), unique('rev')];
+    cleanup(t, async () => { await db.query('DELETE FROM sending_campaign_reviews WHERE id=ANY($1)', [reviews]); });
+    for (const review of reviews) await db.query("INSERT INTO sending_campaign_reviews(id,workspace_id,campaign_id,revision,draft,content_hash) VALUES($1,$2,$3,1,$4::jsonb,'synthetic')", [review, EMAIL_WORKSPACE, campaign, JSON.stringify({ fromName: 'Acme News' })]);
+    const inherited = await store({ campaign, review: reviews[0], status: 'sent', snapshot: { kind: 'marketing' } }), own = await store({ campaign, review: reviews[1], status: 'sent', snapshot: { kind: 'marketing', fromName: 'Own name' } });
+    for (const [id, fromName] of [[inherited, 'Acme News'], [own, 'Own name']] as const) assert.equal(answered(await read(reader.secret, id), 200).raw, JSON.stringify(await body(id, { untrustedContent: false, fromName })));
+
+    // Which mail: another workspace's is nobody's; mailbox mail needs manage without a domain limit; a domain-limited key,
+    // manage included, reads direct mail sent from its domains and their subdomains, in any letter case.
+    const elsewhere = await store({ workspace: unique('other-workspace') });
+    const test = await store({ snapshot: { kind: 'transactional', testCampaignId: campaign } }), legacy = await store({ snapshot: { kind: 'transactional' } });
+    const mailbox = await store({ snapshot: { kind: 'transactional', testCampaignId: null, mailbox: true } }), conversation = await store(), thread = unique('thread'), message = unique('msg');
+    cleanup(t, async () => { await db.query('DELETE FROM mail_messages WHERE id=$1', [message]); await db.query('DELETE FROM mail_threads WHERE id=$1', [thread]); });
+    // The outbound copy's status needs no sync: the runner never sees the row that asks for one.
+    await db.query('BEGIN');
+    await db.query('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [thread, EMAIL_WORKSPACE]);
+    await db.query("INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,sending_email_id,status) VALUES($1,$2,'outbound',$3,$4,$5,'delivered')", [message, EMAIL_WORKSPACE, thread, REGION, conversation]);
+    await db.query('DELETE FROM mail_outbound_sync WHERE id=$1', [message]);
+    await db.query('COMMIT');
+    const sub = await store({ from: `a@mail.${host}` }), upper = await store({ from: `A@${host.toUpperCase()}` }), lookalike = await store({ from: `a@not${host}` }), suffixed = await store({ from: `a@${host}.example.net` }), foreign = await store({ from: 'a@example.org' });
+    const keys = { full, reader, domainReader, domainManager };
+    for (const [name, id, sees] of [['direct', direct, ['full', 'reader', 'domainReader', 'domainManager']], ['subdomain', sub, ['full', 'reader', 'domainReader', 'domainManager']], ['upper case', upper, ['full', 'reader', 'domainReader', 'domainManager']],
+      ['lookalike', lookalike, ['full', 'reader']], ['suffixed', suffixed, ['full', 'reader']], ['foreign', foreign, ['full', 'reader']], ['campaign', inherited, ['full', 'reader']], ['campaign test', test, ['full', 'reader']], ['legacy', legacy, ['full', 'reader']],
+      ['mailbox', mailbox, ['full']], ['conversation', conversation, ['full']], ['another workspace', elsewhere, []], ['none', 'em_missing', []]] as [string, string, string[]][])
+      for (const [who, key] of Object.entries(keys)) {
+        const reply = await read(key.secret, id);
+        if (sees.includes(who)) assert.equal(answered(reply, 200).body.id, id, `${who} ${name}`); else { assert.equal(reply.status, 404, `${who} ${name}`); missing(reply); }
+      }
+
+    // Subjects: without manage every capability is withheld, and nothing that only resembles one is.
+    const hex = (digits: string, n: number) => digits.repeat(Math.ceil(n / digits.length)).slice(0, n), url = (n: number) => hex('aZ09_-', n);
+    const leave = `u_${hex('0f', 64)}`, forward = `fwd_${hex('9a', 64)}`, stop = `con_${hex('4c', 32)}.${url(43)}`, link = `${url(24)}.${url(43)}`;
+    const subjects: [string, string][] = [[`Leave ${leave} now`, 'Leave [redacted] now'], [`${forward}, ${stop}`, '[redacted], [redacted]'], [`https://x.example/overview?link=${link}&b=1`, 'https://x.example/overview?link=[redacted]&b=1'], [`link=${link}`, 'link=[redacted]'],
+      [`élink=${link}`, 'élink=[redacted]'], [`😀link=${link} 😀${leave}😀`, '😀link=[redacted] 😀[redacted]😀'], [`xlink=${link} _link=${link} 0link=${link} LINK=${link}`, `xlink=${link} _link=${link} 0link=${link} LINK=${link}`],
+      [`con_${hex('4c', 32)}.${url(38)}-link=${link}`, '[redacted]=[redacted]'], [`x${leave}`, 'x[redacted]'], [`${leave}a${leave}${leave}`, '[redacted]a[redacted][redacted]'], [`${forward}f ${stop}f link=${link}f`, '[redacted]f [redacted]f link=[redacted]f'],
+      [`link=${url(25)}.${url(43)} link= ${link} ${link}`, `link=${url(25)}.${url(43)} link= ${link} ${link}`], [`${leave.slice(0, -1)} ${leave.toUpperCase()} u_${hex('AB', 64)} ${stop.slice(0, -1)} link=${link.slice(0, -1)}`, `${leave.slice(0, -1)} ${leave.toUpperCase()} u_${hex('AB', 64)} ${stop.slice(0, -1)} link=${link.slice(0, -1)}`]];
+    for (const [stored, redacted] of subjects) {
+      const id = await store({ subject: stored });
+      for (const key of [reader, domainReader]) assert.equal(answered(await read(key.secret, id), 200).raw, JSON.stringify(await body(id, { untrustedContent: true, fromName: null, subject: redacted })));
+      for (const key of [full, domainManager]) assert.equal(answered(await read(key.secret, id), 200).body.subject, stored);
+    }
+
+    // Ids. The path is decoded before it is matched; over 120 characters is refused before the key's permissions are looked at.
+    assert.equal(answered(await read(reader.secret, `%65m_${direct.slice(3)}`), 200).body.id, direct);
+    assert.equal(answered(await call('GET', `/v1/%65mails/${direct}`, reader.secret), 200).body.id, direct);
+    assert.equal(answered(await read(reader.secret, `${direct}?fields=/x&id=y`), 200).body.id, direct);
+    missing(await read(reader.secret, 'send')); missing(await read(reader.secret, 'a%2Fb')); missing(await read(reader.secret, 'e'.repeat(120)));
+    for (const key of [reader, sender]) refused(await read(key.secret, 'e'.repeat(121)), 422, 'VALIDATION_FAILED', 'Request fields are invalid: id: Too big: expected string to have <=120 characters.', { field: 'id' });
+    assert.equal((await read(sender.secret, 'e'.repeat(120))).status, 403);
+    assert.match(error(await read(reader.secret, `${direct}/`), 404, 'NOT_FOUND').message, /^Route not found: .* exists: send it without the extra slash\./);
+    // HEAD is the same request without its body, charged like it.
+    for (const [id, status] of [[direct, 200], ['em_missing', 404]] as const) {
+      let head: RawReply | undefined;
+      assert.equal(await charged(reader, async () => { head = await call('HEAD', `/v1/emails/${id}`, reader.secret); }), 1);
+      assert.deepEqual([head!.status, head!.raw, head!.headers.get('content-type')], [status, '', 'application/json']);
+    }
+    // Credentials: the scheme in any case, then one space; the bearer alone decides, whatever cookie or header comes with it.
+    for (const scheme of ['bearer', 'BEARER', 'bEaReR']) assert.equal(answered(await read(undefined, direct, { authorization: `${scheme} ${reader.secret}` }), 200).body.id, direct);
+    // The prefixes keys had before work here too; the retired test ones don't.
+    for (const prefix of ['bane_', 'os_', 'os_live_', 'nm_test_']) {
+      const secret = prefix + Buffer.from(randomBytes(32)).toString('hex'), keyId = unique('legacy-key');
+      secrets.add(secret);
+      cleanup(t, async () => { await db.query('DELETE FROM api_request_budgets WHERE key_id=$1', [keyId]); await db.query('DELETE FROM api_keys WHERE id=$1', [keyId]); });
+      await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'fixture',$3,$4,'["read"]','[]')`, [keyId, EMAIL_WORKSPACE, createHash('sha256').update(secret).digest('hex'), secret.slice(0, 14)]);
+      const reply = await read(secret, direct);
+      if (prefix === 'nm_test_') unknown(reply); else assert.equal(answered(reply, 200).body.id, direct, prefix);
+    }
+    unknown(await read(undefined, direct, { authorization: `Bearer  ${reader.secret}` }));
+    const tokenSubject = await store({ subject: leave }), cookie = { cookie: manager!.cookie, origin: PUBLIC_ORIGIN };
+    assert.equal(answered(await read(reader.secret, tokenSubject, cookie), 200).body.subject, '[redacted]', 'A session cookie beside a key adds nothing.');
+    unknown(await read('not-a-valid-key', direct, cookie));
+    const ignored = answered(await read(reader.secret, direct, { 'x-request-id': 'req_mine', 'x-nightmail-workspace': 'elsewhere', 'x-nightmail-account': 'elsewhere', 'idempotency-key': 'mine', 'if-none-match': '*', range: 'bytes=0-1', accept: 'text/html', 'accept-encoding': 'gzip' }), 200);
+    assert.deepEqual([ignored.body, ignored.headers.get('x-request-id') === 'req_mine'], [{ ...expected }, false]);
+    assert.equal(answered(await read(reader.secret, direct, { 'x-nightmail-environment': 'Live' }), 200).body.id, direct);
+    assert.equal((await read(reader.secret, direct, { 'x-nightmail-environment': 'test' })).body.error.code, 'ENVIRONMENT_REMOVED');
+    // Two Authorization headers are one value, "Bearer a, Bearer a", which is no key.
+    const { request: rawRequest } = await import('node:http'), target = new URL(`/v1/emails/${direct}`, BASE);
+    const doubled = await new Promise<{ status?: number; raw: string }>((done, fail) => {
+      rawRequest({ host: target.hostname, port: target.port, path: target.pathname, headers: { Authorization: [`Bearer ${reader.secret}`, `Bearer ${reader.secret}`] as unknown as string, Connection: 'close' } }, response => {
+        let raw = ''; response.setEncoding('utf8').on('data', chunk => { raw += chunk; }).on('end', () => done({ status: response.statusCode, raw })).on('error', fail);
+      }).on('error', fail).end();
+    });
+    assert.deepEqual([doubled.status, JSON.parse(doubled.raw).error.code, JSON.parse(doubled.raw).error.message], [401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.']);
+  });
+
+  test('getEmail with an API key over HTTP: unknown, revoked, expired and send-only keys, and the minute budget they are or are not charged', async t => {
+    const { db, read, answered, refused, missing, unknown, store, host, budget, charged, keyed, seed, limited, inOneMinute } = await emailReads(t);
+    const full = await keyed(), reader = await keyed({ permissions: ['read'] }), id = await store();
+    unknown(await read(`nm_${Buffer.from(randomBytes(32)).toString('hex')}`, id));
+    assert.equal(await charged(reader, async () => unknown(await read(reader.secret.toUpperCase(), id))), 0, 'Another letter case is another secret, and charges nobody.');
+
+    // A send-only key: what it can do, by its sender domains, and how it gets Read. The same for an email that isn't there.
+    const denied = (limits: string) => `This key can only send${limits}. Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Sent mail: read.`;
+    let sender: Key | undefined;
+    for (const [domains, limits] of [[[], ''], [[host], ` from ${host}`], [[host, 'b.example'], ` from ${host} and b.example`], [['z.example', host, 'b.example'], ` from z.example, ${host} and 1 more`], [['z.example', 'y.example', host, 'b.example'], ' from z.example, y.example and 2 more']] as [string[], string][]) {
+      sender = await keyed({ permissions: ['send'], domains });
+      refused(await read(sender.secret, id), 403, 'PERMISSION_DENIED', denied(limits), { required: { permission: 'sentMail', level: 'read' } });
+    }
+    refused(await read(sender!.secret, 'em_missing'), 403, 'PERMISSION_DENIED', denied(' from z.example, y.example and 2 more'), { required: { permission: 'sentMail', level: 'read' } });
+
+    // Revoked: when (UTC, milliseconds cut off, not rounded), from where by its newest revocation, and what to do.
+    const another = 'use another key, or create one in the dashboard under API keys → Create key.', setup = 'get a new one by running setup again: a fresh agent prompt from the person, or a device code (POST /v1/agent/device).';
+    const revokedAt = async (key: Key) => (await db.query(`SELECT to_char(date_trunc('milliseconds',revoked_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM api_keys WHERE id=$1`, [key.id])).rows[0].at as string;
+    const revoked = async (key: Key, via: string, rest = another, headers: Record<string, string> = {}) => {
+      const at = await revokedAt(key);
+      assert.match(at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+      refused(await read(key.secret, id, headers), 401, 'KEY_REVOKED', `This key was revoked on ${at.slice(0, 10)} at ${at.slice(11, 19)} UTC${via}; ${rest}`, { details: [{ revokedAt: at }] });
+    };
+    const revoke = async (key: Key, by: string) => { ok(await http('POST', `/v1/api-keys/${key.id}/revoke`, by)); };
+    const [dashboard, api, unaudited, agent] = [await keyed({ permissions: ['read'] }), await keyed({ permissions: ['read'] }), await keyed({ permissions: ['read'] }), await keyed({ permissions: ['read'] })];
+    await revoke(dashboard, MANAGER); await revoke(api, full.secret);
+    await db.query("UPDATE api_keys SET agent_setup_id='ags_fixture' WHERE id=$1", [agent.id]); await revoke(agent, MANAGER);
+    await db.query("UPDATE api_keys SET revoked_at=date_trunc('second',now())-interval '1 day'+interval '0.9996 seconds' WHERE id=$1", [unaudited.id]);
+    // Revoked wins over expired and over a spent budget, and a session cookie doesn't stand in for the key.
+    await db.query("UPDATE api_keys SET expires_at=now()-interval '2 hours' WHERE id=$1", [api.id]);
+    await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('minute',now()),1201)", [EMAIL_WORKSPACE, api.id]);
+    await revoked(api, ' with an API key');
+    assert.equal((await budget(api))!.used, 1201);
+    assert.equal(await charged(dashboard, () => revoked(dashboard, ' from the dashboard', another, { cookie: manager!.cookie, origin: PUBLIC_ORIGIN })), 0);
+    assert.equal(await charged(agent, () => revoked(agent, ' from the dashboard', setup)), 0);
+    await revoked(unaudited, '');
+    assert.match(await revokedAt(unaudited), /\.999Z$/);
+    // A later revocation from somewhere without a wording of its own is the one that counts.
+    cleanup(t, async () => { await db.query("DELETE FROM audit_events WHERE target_id=$1 AND via='script'", [dashboard.id]); });
+    await db.query(`INSERT INTO audit_events(at,workspace_id,actor_type,via,action,target_type,target_id,retain_until) SELECT moment,$1,'operator','script','api_key.revoke','api_key',$2,moment+interval '1 millisecond' FROM clock_timestamp() moment`, [EMAIL_WORKSPACE, dashboard.id]);
+    await revoked(dashboard, '');
+
+    // Expired: when, and that the same secret comes back.
+    const expired = await keyed({ permissions: ['read'] });
+    await db.query("UPDATE api_keys SET expires_at=date_trunc('second',now())-interval '1 hour'+interval '0.9996 seconds' WHERE id=$1", [expired.id]);
+    const { rows: [{ at: expiredAt }] } = await db.query(`SELECT to_char(date_trunc('milliseconds',expires_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM api_keys WHERE id=$1`, [expired.id]);
+    assert.match(expiredAt, /\.999Z$/);
+    assert.equal(await charged(expired, async () => refused(await read(expired.secret, id), 401, 'AUTH_INVALID', `This API key expired at ${expiredAt}. A later expiry or none (API keys → Edit, or updateApiKey with expiresAt) brings it back with the same secret.`)), 0);
+    for (const key of [dashboard, api, unaudited, agent, expired]) assert.equal((await db.query('SELECT last_used_at FROM api_keys WHERE id=$1', [key.id])).rows[0].last_used_at, null, 'A refused key was not used.');
+    await db.query("UPDATE api_keys SET expires_at=now()+interval '1 hour' WHERE id=$1", [expired.id]);
+    assert.equal(answered(await read(expired.secret, id), 200).body.id, id);
+
+    // One charge for every answer to a working key, whatever it is, and last_used_at at most once a minute.
+    const used = async (key: Key) => (await db.query('SELECT last_used_at::text AS at FROM api_keys WHERE id=$1', [key.id])).rows[0].at as string | null;
+    const setUsed = async (key: Key, at: string) => { await db.query(`UPDATE api_keys SET last_used_at=${at} WHERE id=$1`, [key.id]); return used(key); };
+    for (const [key, path, status] of [[reader, id, 200], [reader, 'em_missing', 404], [sender!, id, 403], [sender!, 'e'.repeat(121), 422]] as const) {
+      await setUsed(key, 'NULL');
+      assert.equal(await charged(key, async () => answered(await read(key.secret, path), status)), 1, String(status));
+      assert.ok(await used(key), `${status} is a use of the key.`);
+    }
+    const old = await setUsed(reader, "now()-interval '2 minutes'");
+    answered(await read(reader.secret, id), 200);
+    const touched = await used(reader);
+    assert.notEqual(touched, old);
+    const recent = await setUsed(reader, 'now()');
+    answered(await read(reader.secret, id), 200); missing(await read(reader.secret, 'em_missing'));
+    assert.equal(await used(reader), recent, 'Not again within the minute.');
+
+    // The budget: refused past the limit, before the key's permissions; the refusals after that write nothing and wait for no
+    // lock on the row.
+    const holder = await fixtureDatabase(t);
+    await inOneMinute(async () => {
+      await seed(reader, 1199);
+      answered(await read(reader.secret, id), 200);
+      assert.equal((await budget(reader))!.used, 1200, 'The last request inside the budget.');
+      await setUsed(reader, 'NULL');
+      await limited(reader, id);
+      assert.ok(await used(reader), 'The request that crosses the limit is a use of the key.');
+      const crossed = (await budget(reader))!;
+      assert.equal(crossed.used, 1201);
+      for (const path of [id, 'em_missing', 'e'.repeat(121)]) await limited(reader, path);
+      await holder.query('BEGIN');
+      try {
+        await holder.query('SELECT 1 FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2 FOR UPDATE', [EMAIL_WORKSPACE, reader.id]);
+        await limited(reader, id);
+      } finally { await holder.query('ROLLBACK'); }
+      assert.deepEqual(await budget(reader), crossed);
+      await seed(sender!, 1200); await limited(sender!, id);
+    });
+    // The next minute starts again at one.
+    await db.query("UPDATE api_request_budgets SET window_start=date_trunc('minute',now())-interval '1 minute',used=1201 WHERE workspace_id=$1 AND key_id=$2", [EMAIL_WORKSPACE, reader.id]);
+    const before = (await budget(reader))!;
+    answered(await read(reader.secret, id), 200);
+    const after = (await budget(reader))!;
+    assert.deepEqual([after.used, after.minute === before.minute], [1, false]);
+  });
+
+  test('getEmail with an API key an MCP approval made, over HTTP: accepted while the approval is active with manage, refused and charged when not; a key revoked over MCP says so', async t => {
+    const { db, read, answered, refused, store, charged, keyed, seed, limited, inOneMinute } = await emailReads(t), { mintResourceToken } = await import('./scripts/fixture-issuer.js');
+    const { token, consentId } = mintResourceToken(`${PUBLIC_ORIGIN}/mcp`, manager!.userId, 'bane:read bane:manage offline_access');
+    cleanup(t, async () => { await db.query('DELETE FROM nightmail_resource_grants WHERE grant_key=$1', [consentId]); });
+    const tool = async (name: string, args: Json) => {
+      const reply = await http('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { confirm: true, ...args } } }, { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' });
+      const { result } = ok(reply);
+      assert.equal(result.isError, false, redact(result));
+      return result.structuredContent as Json;
+    };
+    const leave = `u_${'ab'.repeat(32)}`, id = await store({ subject: leave }), gone = await keyed({ permissions: ['read'] });
+    const made = async (permissions: string[]) => { const key = await tool('createApiKey', { body: { name: unique('approval'), permissions } }) as Key; secrets.add(key.secret); cleanup(t, async () => { await http('POST', `/v1/api-keys/${key.id}/revoke`, MANAGER); await db.query('DELETE FROM api_request_budgets WHERE key_id=$1', [key.id]); }); return key; };
+    const reader = await made(['read']), full = await made(['manage']), sender = await made(['send']);
+    await tool('revokeApiKey', { keyId: gone.id });
+    const over = await read(gone.secret, id), { revokedAt } = over.body.error.details[0];
+    refused(over, 401, 'KEY_REVOKED', `This key was revoked on ${revokedAt.slice(0, 10)} at ${revokedAt.slice(11, 19)} UTC over MCP; use another key, or create one in the dashboard under API keys → Create key.`, { details: [{ revokedAt }] });
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM mail_grant_objects WHERE grant_id=$1 AND kind='api_key' AND resource=ANY($2)", [consentId, [reader.id, full.id, sender.id]])).rows[0].n, 3);
+
+    // The key's own permissions decide, not the approval's: a read key sees no capability, a send key reads nothing.
+    const accepted = async () => {
+      assert.equal(await charged(reader, async () => assert.equal(answered(await read(reader.secret, id), 200).body.subject, '[redacted]')), 1);
+      assert.equal(await charged(full, async () => assert.equal(answered(await read(full.secret, id), 200).body.subject, leave)), 1);
+      assert.equal(await charged(sender, async () => answered(await read(sender.secret, id), 403)), 1);
+    };
+    const ended = async () => assert.equal(await charged(reader, async () => refused(await read(reader.secret, id), 401, 'AUTH_INVALID', 'The originating management approval is no longer active.')), 1);
+    const grant = (set: string) => db.query(`UPDATE nightmail_resource_grants SET ${set} WHERE grant_key=$1`, [consentId]);
+    await accepted();
+    // The sign-in token's end is not the approval's.
+    await grant("expires_at=now()-interval '1 second'"); await accepted();
+    await grant("permissions='{read}'"); await ended();
+    await grant("permissions='{read,manage}'"); await accepted();
+    // Its person must still be an owner or admin here.
+    await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [EMAIL_WORKSPACE, manager!.userId]);
+    try { await ended(); } finally { await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [EMAIL_WORKSPACE, manager!.userId]); }
+    await accepted();
+    // 30 days without a new sign-in token end it. A spent budget is refused before the approval is looked at.
+    await grant("issued_at=floor(extract(epoch FROM now()-interval '30 days'))::bigint-1,expires_at=now()-interval '30 days'"); await ended();
+    await inOneMinute(async () => { await seed(reader, 1200); await limited(reader, id); });
+  });
+
   test('SES wire limits are enforced at admission including generated headers and stored attachment metadata', async t => {
     await simulatedSesFixture(t, async ({runtime,local,db}) => {
       const headers = (n:number) => Array.from({length:n},(_,i)=>({name:`X-Fixture-${i}`,value:'v'}));

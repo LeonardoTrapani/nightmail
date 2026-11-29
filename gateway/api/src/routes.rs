@@ -1,0 +1,1094 @@
+//! Which requests this server answers itself, and the ledger that says so. Everything else passes through.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Extension, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING, UPGRADE};
+use axum::http::{Method, StatusCode, Version};
+use axum::response::Response;
+use serde_json::Value;
+use tokio::time::Instant;
+
+use crate::auth::{bearer_key, digest};
+use crate::db::Database;
+use crate::emails::{self, Outcome};
+use crate::guard::{Admission, Failures, Verdict, counts_failures};
+use crate::log::{self, RequestLine};
+use crate::proxy::{Proxy, admission_peer, forward};
+use crate::respond::{Failure, RequestId, add_timing, respond};
+use crate::server::Peer;
+use crate::{clock, config};
+
+pub struct Route {
+    pub operation_id: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    /// Which of the operation's requests this server answers.
+    pub shape: &'static str,
+}
+
+const GET_EMAIL: Route = Route {
+    operation_id: "getEmail",
+    method: "GET",
+    path: "/v1/emails/{id}",
+    shape: "bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, headers of at most 15,000 bytes (not HEAD)",
+};
+pub const OWNED: [Route; 1] = [GET_EMAIL];
+
+/// api/src/brand.ts requestHeaderNames('environment').
+const ENVIRONMENT: [&str; 3] = [
+    "x-nightmail-environment",
+    "x-bane-environment",
+    "x-opensend-environment",
+];
+/// Node refuses a request whose head (request line and header lines) is more than 16 KiB.
+const HEAD_BYTES: usize = 15_000;
+
+/// What answering requests takes.
+pub struct Owned {
+    pub db: Database,
+    pub settings: config::Owned,
+    pub admission: Admission,
+    pub failures: Failures,
+    /// The minute now.
+    pub clock: fn() -> u64,
+}
+
+impl Owned {
+    pub fn new(settings: config::Owned) -> Option<Self> {
+        Some(Self {
+            db: Database::new(&settings.connection)?,
+            settings,
+            admission: Admission::default(),
+            failures: Failures::default(),
+            clock: clock::minute,
+        })
+    }
+}
+
+struct App {
+    proxy: Proxy,
+    owned: Option<Arc<Owned>>,
+}
+
+/// Without `owned` every request passes through.
+pub fn router(proxy: Proxy, owned: Option<Owned>) -> Router {
+    let owned = owned.map(Arc::new);
+    Router::new()
+        .fallback(dispatch)
+        .with_state(Arc::new(App { proxy, owned }))
+}
+
+async fn dispatch(
+    State(app): State<Arc<App>>,
+    Extension(Peer(peer)): Extension<Peer>,
+    request: Request,
+) -> Response {
+    match &app.owned {
+        Some(owned) => guarded(&app.proxy, owned, peer, request).await,
+        None => forward(&app.proxy, peer, request).await,
+    }
+}
+
+async fn guarded(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    request: Request,
+) -> Response {
+    let started = Instant::now();
+    let minute = (owned.clock)();
+    let address = admission_peer(peer);
+    // AWS publishes from few addresses: its callbacks are not counted (api/src/server.ts, snsIngress).
+    let sns = request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/v1/events/ses" | "/v1/events/cloudformation"
+        );
+    let admitted = sns || owned.admission.admit(minute, &address);
+    let peer_hash = digest(&address);
+    let Some(target) = get_email_target(&request) else {
+        let counted = counts_failures(request.uri().path(), request.headers())
+            && owned.failures.check(minute, &peer_hash) != Verdict::Uncounted;
+        let response = forward(proxy, peer, request).await;
+        if counted && response.status() == StatusCode::UNAUTHORIZED {
+            owned.failures.failed(minute, &peer_hash);
+        }
+        return response;
+    };
+    if !admitted {
+        return refuse(
+            "admission",
+            "ADMISSION_RATE_LIMITED",
+            "Too many requests from this connection. Retry after one minute.",
+        );
+    }
+    let verdict = owned.failures.check(minute, &peer_hash);
+    if verdict == Verdict::Refused {
+        return refuse(
+            "public-failure",
+            "PUBLIC_RATE_LIMITED",
+            "Too many failed public requests from this connection. Retry after one minute.",
+        );
+    }
+    let request_id = RequestId::new();
+    // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
+    let answer = {
+        let owned = owned.clone();
+        async move {
+            let Target { id, key_hash } = target;
+            let outcome = emails::get_email(&owned.db, &owned.settings, &key_hash, &id).await;
+            let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
+            if unauthorized && verdict == Verdict::Counted {
+                owned.failures.failed(minute, &peer_hash);
+            }
+            finish(&request_id, started, Some(outcome))
+        }
+    };
+    let answered = tokio::spawn(answer).await;
+    answered.unwrap_or_else(|_| finish(&request_id, started, None))
+}
+
+/// The response and its line; without an outcome the request's task died.
+fn finish(request_id: &RequestId, started: Instant, outcome: Option<Outcome>) -> Response {
+    let died = Err(Failure::internal());
+    let (result, workspace, timing) = match &outcome {
+        Some(outcome) => (
+            &outcome.result,
+            outcome.workspace.as_deref(),
+            Some(outcome.timing),
+        ),
+        None => (&died, None, None),
+    };
+    let mut response = match result {
+        Ok(body) => respond(StatusCode::OK, request_id, body.clone()),
+        Err(failure) => failure.response(request_id),
+    };
+    if let (Some(_), Some(took)) = (workspace, timing) {
+        add_timing(&mut response, took);
+    }
+    let line = RequestLine {
+        request_id,
+        route: "/v1/emails/:id",
+        status: response.status().as_u16(),
+        took: started.elapsed(),
+        failure: result.as_ref().err(),
+        workspace,
+        timing,
+    };
+    line.write();
+    response
+}
+
+/// A guard's 429 (api/src/core/http.ts admissionDenied and publicFailureDenied): its own line instead of a request line.
+fn refuse(operation: &'static str, code: &'static str, message: &'static str) -> Response {
+    let request_id = RequestId::new();
+    let fields = vec![
+        ("requestId", request_id.to_string().into()),
+        ("code", code.into()),
+        ("operation", operation.into()),
+    ];
+    log::write("warn", fields);
+    Failure::new(StatusCode::TOO_MANY_REQUESTS, code, message)
+        .retry("60")
+        .response(&request_id)
+}
+
+#[derive(Debug, PartialEq)]
+struct Target {
+    id: String,
+    key_hash: String,
+}
+
+/// The request, if it is one this server answers: decided without the database, and nothing when in doubt. The TypeScript
+/// server keeps every odd spelling of path, host and credential.
+fn get_email_target(request: &Request) -> Option<Target> {
+    let (uri, headers) = (request.uri(), request.headers());
+    if request.method() != Method::GET
+        || request.version() != Version::HTTP_11
+        || uri.scheme().is_some()
+        || uri.authority().is_some()
+    {
+        return None;
+    }
+    let id = uri.path().strip_prefix("/v1/emails/")?;
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
+    if !(1..=120).contains(&id.len()) || !id.bytes().all(plain) {
+        return None;
+    }
+    let only = |name| {
+        let mut values = headers.get_all(name).iter();
+        let first = values.next()?;
+        values.next().is_none().then(|| first.as_bytes())
+    };
+    if !plain_host(str::from_utf8(only(HOST)?).ok()?) {
+        return None;
+    }
+    let bodiless = [TRANSFER_ENCODING, EXPECT, UPGRADE]
+        .iter()
+        .all(|name| !headers.contains_key(name))
+        && headers
+            .get_all(CONTENT_LENGTH)
+            .iter()
+            .all(|length| length == "0");
+    let environment = ENVIRONMENT.iter().any(|name| headers.contains_key(*name));
+    // As Node counts it: "GET ", the target with its query, " HTTP/1.1" and each line's ": " and line ending.
+    let target = uri
+        .path_and_query()
+        .map_or(0, |target| target.as_str().len());
+    let head = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + 4)
+        .sum::<usize>()
+        + target
+        + 17;
+    if !bodiless || environment || head > HEAD_BYTES {
+        return None;
+    }
+    let key = bearer_key(only(AUTHORIZATION)?)?;
+    Some(Target {
+        id: id.to_owned(),
+        key_hash: digest(key),
+    })
+}
+
+/// A host Node takes without a second look (@hono/node-server reValidHost) and that a URL can hold: it answers a bare 500
+/// for one that cannot be, such as 256.256.256.256.
+fn plain_host(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    let port = port.is_none_or(|port| {
+        let digits = port.bytes().all(|byte| byte.is_ascii_digit());
+        let range = match port.len() {
+            4 => b'1'..=b'9',
+            5 => b'1'..=b'5',
+            _ => return false,
+        };
+        digits
+            && port
+                .bytes()
+                .next()
+                .is_some_and(|first| range.contains(&first))
+    });
+    let allowed = |byte: u8| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    };
+    if !port || !name.bytes().all(allowed) {
+        return false;
+    }
+    if name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // A name whose last label is a number is read as an IPv4 address, and an xn-- label is decoded: either can be refused.
+    let labels = name.strip_suffix('.').unwrap_or(name);
+    let last = labels.rsplit('.').next().unwrap_or_default();
+    let number = last.bytes().all(|byte| byte.is_ascii_digit()) || last.starts_with("0x");
+    let letter = name.bytes().any(|byte| byte.is_ascii_lowercase());
+    letter && !number && !labels.split('.').any(|label| label.starts_with("xn--"))
+}
+
+/// The contract this server's routes are held to.
+pub const OPENAPI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../api/openapi.json");
+
+/// Every operation of the contract: its path, method and ID.
+fn operations(openapi: &Value) -> Vec<(&str, String, &str)> {
+    let mut operations = Vec::new();
+    for (path, methods) in openapi["paths"].as_object().into_iter().flatten() {
+        for (method, operation) in methods.as_object().into_iter().flatten() {
+            if let Some(id) = operation["operationId"].as_str() {
+                operations.push((path.as_str(), method.to_uppercase(), id));
+            }
+        }
+    }
+    operations.sort();
+    operations
+}
+
+/// gateway/api/PARITY.md.
+pub fn ledger(openapi: &Value) -> String {
+    let mut text = String::from(LEDGER_HEAD);
+    for (path, method, id) in operations(openapi) {
+        let owned = OWNED
+            .iter()
+            .find(|route| (route.path, route.method, route.operation_id) == (path, &method, id));
+        let owner = owned.map_or("typescript".to_owned(), |route| {
+            format!("rust: {}", route.shape)
+        });
+        text.push_str(&format!("| {id} | {method} | {path} | {owner} |\n"));
+    }
+    text
+}
+
+const LEDGER_HEAD: &str = "\
+# Parity ledger
+
+Generated by `nightmail-api --parity-ledger` from the crate's route table and api/openapi.json. Do not edit: a test fails
+when this file differs.
+
+`typescript`: the request passes through. `rust`: this server answers requests of the shape named; every other request to
+the operation passes through.
+
+Not owned yet for the Rust rows: health counters (a Rust answer adds nothing to `health_minutes`). Also still to come: the
+read comparison mode, benchmark tooling, TLS to the database and named prepared statements.
+
+| Operation | Method | Path | Owner |
+| --- | --- | --- | --- |
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::{Reply, Seen, database, stand_in};
+    use crate::db::{GRANT_GET_EMAIL, KEY_GET_EMAIL};
+    use crate::emails::tests::TRANSACTIONAL;
+    use crate::proxy::tests::{WAIT, exchange, head, values};
+    use crate::respond::SECURITY_HEADERS;
+    use axum::body::Body;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::{sleep, timeout};
+    use tokio_postgres::types::Type;
+
+    const KEY: &str = "nm_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const ID: &str = "em_019ad0e1b2c374d5a6f7089abcdef012";
+
+    fn bearer() -> String {
+        format!("Bearer {KEY}")
+    }
+
+    fn request(method: &str, target: &str, headers: &[(&str, &str)]) -> Request {
+        let mut request = axum::http::Request::builder().method(method).uri(target);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
+    /// Whether a request is owned, with a good host and key unless `headers` names its own.
+    fn owns(method: &str, target: &str, headers: &[(&str, &str)]) -> bool {
+        let bearer = bearer();
+        let mut all = headers.to_vec();
+        for default in [("host", "127.0.0.1:8787"), ("authorization", &bearer)] {
+            if !headers.iter().any(|(name, _)| *name == default.0) {
+                all.push(default);
+            }
+        }
+        get_email_target(&request(method, target, &all)).is_some()
+    }
+
+    #[test]
+    fn an_owned_request_names_its_email_and_the_hash_of_its_key() {
+        let bearer = bearer();
+        let headers = [("host", "api.example"), ("authorization", bearer.as_str())];
+        let target = get_email_target(&request("GET", &format!("/v1/emails/{ID}"), &headers));
+        assert_eq!(
+            target,
+            Some(Target {
+                id: ID.into(),
+                key_hash: digest(KEY),
+            })
+        );
+    }
+
+    #[test]
+    fn only_plain_paths_are_owned() {
+        let long = "a".repeat(120);
+        for target in [
+            "/v1/emails/abc",
+            "/v1/emails/send",
+            "/v1/emails/-_A9",
+            "/v1/emails/abc?",
+            "/v1/emails/abc?x=/y",
+            "/v1/emails/abc?x=%2F..&y=a b".split(' ').next().unwrap(),
+            &format!("/v1/emails/{long}"),
+        ] {
+            assert!(owns("GET", target, &[]), "{target}");
+        }
+        for target in [
+            "/",
+            "/v1/emails",
+            "/v1/emails?x",
+            "/v1/emails/",
+            "/v1/emails//",
+            "/v1/emails/abc/",
+            "/v1/emails/abc/events",
+            "/v1/emails//abc",
+            "/v1//emails/abc",
+            "//v1/emails/abc",
+            "/V1/emails/abc",
+            "/v1/Emails/abc",
+            "/v1/emails/%61bc",
+            "/v1/%65mails/abc",
+            "/v1/emails/a%2Fb",
+            "/v1/emails%2Fabc",
+            "/v1/emails/%2565",
+            "/v1/emails/%25",
+            "/v1/emails/%",
+            "/v1/emails/%ff",
+            "/v1/emails/%00",
+            "/v1/emails/.",
+            "/v1/emails/..",
+            "/v1/emails/%2e%2e/x",
+            "/v1/emails/../emails/abc",
+            "/v1/emails/a.b",
+            "/v1/emails/a;b",
+            "/v1/emails/a+b",
+            "/v1/emails/a%20b",
+            "/v1/emails/:id",
+            "/v1/emails/a\\b",
+            "/v1/emails/é",
+            "/v1/emails/a~",
+            "/v1/campaigns/abc",
+            "http://127.0.0.1:8787/v1/emails/abc",
+            &format!("/v1/emails/{long}a"),
+        ] {
+            // A target the parser refuses never becomes a request at all.
+            if target.parse::<axum::http::Uri>().is_ok() {
+                assert!(!owns("GET", target, &[]), "{target}");
+            }
+        }
+        for method in [
+            "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE", "get", "QUERY",
+        ] {
+            assert!(!owns(method, "/v1/emails/abc", &[]), "{method}");
+        }
+        for version in [Version::HTTP_10, Version::HTTP_2] {
+            let bearer = bearer();
+            let headers = [("host", "a"), ("authorization", bearer.as_str())];
+            let mut request = request("GET", "/v1/emails/abc", &headers);
+            *request.version_mut() = version;
+            assert_eq!(get_email_target(&request), None);
+        }
+    }
+
+    #[test]
+    fn only_hosts_node_takes_are_owned() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "127.0.0.1:8787",
+            "api.nightmail.dev",
+            "a_b-c.example:59999",
+            "a:1000",
+            "a:9999",
+            "1a.example",
+            "256.example",
+            "a.example.",
+        ] {
+            assert!(owns("GET", "/v1/emails/abc", &[("host", host)]), "{host}");
+        }
+        for host in [
+            "",
+            "256.256.256.256",
+            "1.2.3",
+            "127.1",
+            "1",
+            "0x7f.1",
+            "0x7f",
+            "a.256",
+            "a.1.",
+            "a.0x1",
+            "010.0.0.1",
+            "...",
+            "_",
+            "xn--a.example",
+            "a.xn--b",
+            "A.example",
+            "[::1]",
+            "[::1]:8787",
+            "a b",
+            "a/b",
+            "a@b",
+            "a:80",
+            "a:443",
+            "a:0999",
+            "a:60000",
+            "a:65535",
+            "a:100000",
+            "a:",
+            "a:x",
+            "a:1000:1000",
+            "é.example",
+        ] {
+            assert!(!owns("GET", "/v1/emails/abc", &[("host", host)]), "{host}");
+        }
+        let two = [("host", "a"), ("host", "a")];
+        assert!(!owns("GET", "/v1/emails/abc", &two));
+        let bearer = bearer();
+        let none = [("authorization", bearer.as_str())];
+        assert_eq!(
+            get_email_target(&request("GET", "/v1/emails/abc", &none)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_one_well_formed_bearer_key_is_owned() {
+        let bearer = bearer();
+        let upper = format!("bEARER {}", KEY.to_uppercase());
+        let padded = format!(" {bearer}\t");
+        for value in [bearer.as_str(), &upper, &padded] {
+            let headers = [("authorization", value)];
+            assert!(owns("GET", "/v1/emails/abc", &headers), "{value}");
+        }
+        for value in [
+            "".to_owned(),
+            "Bearer".into(),
+            "Basic YTpi".into(),
+            KEY.into(),
+            format!("Bearer  {KEY}"),
+            format!("Bearer\t{KEY}"),
+            format!("{bearer}, {bearer}"),
+            format!("{bearer}0"),
+            "Bearer nm_agent_0123".into(),
+            "Bearer nm_mbx_0123".into(),
+            format!("Bearer {}", "a".repeat(17_000)),
+        ] {
+            let headers = [("authorization", value.as_str())];
+            assert!(!owns("GET", "/v1/emails/abc", &headers), "{value}");
+        }
+        let two = [
+            ("authorization", bearer.as_str()),
+            ("authorization", bearer.as_str()),
+        ];
+        assert!(!owns("GET", "/v1/emails/abc", &two));
+        let cookie = [("host", "a"), ("cookie", "nightmail.session_token=a")];
+        assert_eq!(
+            get_email_target(&request("GET", "/v1/emails/abc", &cookie)),
+            None
+        );
+    }
+
+    #[test]
+    fn bodies_environments_and_large_headers_are_not_owned() {
+        for header in [
+            ("content-length", "0"),
+            ("cookie", "nightmail.session_token=a"),
+            ("x-nightmail-account", "a"),
+            ("x-nightmail-workspace", "a"),
+            ("x-request-id", "a"),
+            ("idempotency-key", "a"),
+            ("if-none-match", "*"),
+            ("range", "bytes=0-1"),
+            ("accept-encoding", "gzip"),
+            ("connection", "close"),
+        ] {
+            assert!(owns("GET", "/v1/emails/abc", &[header]), "{header:?}");
+        }
+        for header in [
+            ("content-length", "1"),
+            ("content-length", "00"),
+            ("content-length", ""),
+            ("transfer-encoding", "chunked"),
+            ("expect", "100-continue"),
+            ("upgrade", "h2c"),
+            ("x-nightmail-environment", "live"),
+            ("x-bane-environment", ""),
+            ("x-opensend-environment", "test"),
+        ] {
+            assert!(!owns("GET", "/v1/emails/abc", &[header]), "{header:?}");
+        }
+        // The request line 4 + 14 + 11 and the last line ending 2; each header line its name, value and 4:
+        // host 4 + 14, authorization 13 + 74, x and its value.
+        let filler = "a".repeat(15_000 - 31 - 22 - 91 - 5);
+        assert!(owns("GET", "/v1/emails/abc", &[("x", &filler)]));
+        let longer = format!("{filler}a");
+        assert!(!owns("GET", "/v1/emails/abc", &[("x", &longer)]));
+        // The query is part of the head, and so is the framing of many small headers.
+        let query = format!("/v1/emails/abc?q={}", "a".repeat(15_000));
+        assert!(!owns("GET", &query, &[]));
+        let many: Vec<(String, &str)> = (0..2_000)
+            .map(|n| format!("x{n}"))
+            .map(|name| (name, "y"))
+            .collect();
+        let many: Vec<(&str, &str)> = many
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect();
+        assert!(!owns("GET", "/v1/emails/abc", &many));
+    }
+
+    fn openapi() -> Value {
+        serde_json::from_str(&std::fs::read_to_string(OPENAPI).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn owned_routes_are_the_contracts() {
+        let openapi = openapi();
+        let operations = operations(&openapi);
+        for route in OWNED {
+            let found: Vec<_> = operations
+                .iter()
+                .filter(|(_, _, id)| *id == route.operation_id)
+                .map(|(path, method, _)| (*path, method.as_str()))
+                .collect();
+            assert_eq!(
+                found,
+                [(route.path, route.method)],
+                "{}",
+                route.operation_id
+            );
+            assert!(!route.shape.contains('|'));
+        }
+        assert!(operations.len() > 200);
+    }
+
+    #[test]
+    fn the_ledger_is_current() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/PARITY.md");
+        let checked_in = std::fs::read_to_string(path).unwrap_or_default();
+        let stale = "gateway/api/PARITY.md is stale: write `nightmail-api --parity-ledger` to it";
+        assert!(checked_in == ledger(&openapi()), "{stale}");
+    }
+
+    /// A server whose database is the stand-in and whose upstream answers 401 to everything.
+    struct Server {
+        address: SocketAddr,
+        owned: Arc<Owned>,
+        statements: mpsc::UnboundedReceiver<Seen>,
+        upstream: mpsc::UnboundedReceiver<String>,
+    }
+
+    async fn server(replies: Vec<Reply>) -> Server {
+        let (postgres, statements) = stand_in(replies).await;
+        serving(postgres, statements).await
+    }
+
+    async fn serving(postgres: SocketAddr, statements: mpsc::UnboundedReceiver<Seen>) -> Server {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        let (sender, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = upstream.accept().await {
+                sender.send(head(&mut stream).await).unwrap_or_default();
+                let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream";
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let settings = config::Owned {
+            connection: config::Connection {
+                postgres: format!("postgres://api@{postgres}").parse().unwrap(),
+                pool: 1,
+            },
+            rate_limit: 1200,
+            account_issuer: "https://account.example".into(),
+            multi_tenant: false,
+            allowed_subjects: vec!["s".into()],
+        };
+        let config = config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: target.to_string().parse().unwrap(),
+            header_timeout: WAIT,
+            owned: None,
+        };
+        let owned = Arc::new(Owned {
+            db: database(postgres),
+            settings,
+            admission: Admission::default(),
+            failures: Failures::default(),
+            clock: || 7,
+        });
+        let app = App {
+            proxy: Proxy::new(&config),
+            owned: Some(owned.clone()),
+        };
+        let router = Router::new().fallback(dispatch).with_state(Arc::new(app));
+        let listener = TcpListener::bind(config.listen).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let never = std::future::pending();
+        tokio::spawn(async move {
+            crate::server::serve(listener, router, never, Duration::ZERO).await;
+        });
+        Server {
+            address,
+            owned,
+            statements,
+            upstream: seen,
+        }
+    }
+
+    fn get(path: &str) -> String {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
+        )
+    }
+
+    fn get_email() -> String {
+        get(&format!("/v1/emails/{ID}?x=1"))
+    }
+
+    /// The columns and values of the key statement, then those of the email, as Postgres sends them.
+    fn text(value: &str) -> Option<Vec<u8>> {
+        Some(value.as_bytes().to_vec())
+    }
+    fn jsonb(value: &str) -> Option<Vec<u8>> {
+        Some([b"\x01", value.as_bytes()].concat())
+    }
+    type Cells = Vec<(&'static str, Type, Option<Vec<u8>>)>;
+
+    fn key_cells(permissions: &str, grant: Option<&str>) -> Cells {
+        vec![
+            ("key_id", Type::TEXT, text("key_1")),
+            ("workspace_id", Type::TEXT, text("ws_1")),
+            ("permissions", Type::JSONB, jsonb(permissions)),
+            ("domains", Type::JSONB, jsonb("[]")),
+            ("grant_id", Type::TEXT, grant.and_then(text)),
+            ("agent_setup", Type::BOOL, Some(vec![0])),
+            ("expires_at", Type::TEXT, None),
+            ("revoked_at", Type::TEXT, None),
+            ("revoked_via", Type::TEXT, None),
+            ("ended", Type::BOOL, Some(vec![0])),
+            (
+                "max_requests",
+                Type::INT4,
+                Some(1200_i32.to_be_bytes().into()),
+            ),
+            ("used", Type::INT4, Some(3_i32.to_be_bytes().into())),
+        ]
+    }
+
+    fn mail_cells() -> Cells {
+        vec![
+            ("untrusted_content", Type::BOOL, Some(vec![0])),
+            ("email_id", Type::TEXT, text(ID)),
+            ("region", Type::TEXT, text("us-east-2")),
+            ("campaign_id", Type::TEXT, None),
+            ("from_address", Type::TEXT, text("hello@acme.com")),
+            ("from_name", Type::TEXT, text("Acme")),
+            ("kind", Type::TEXT, text("transactional")),
+            (
+                "to_addresses",
+                Type::JSONB,
+                jsonb("[\"reader@example.net\"]"),
+            ),
+            ("cc_addresses", Type::JSONB, jsonb("[]")),
+            ("bcc_addresses", Type::JSONB, jsonb("[]")),
+            ("subject", Type::TEXT, text("Your receipt")),
+            ("status", Type::TEXT, text("delivered")),
+            ("provider_id", Type::TEXT, text("010f019ad0e1-example")),
+            ("simulated", Type::BOOL, Some(vec![0])),
+            (
+                "attempt_started_at",
+                Type::TEXT,
+                text("2026-11-29 14:30:00.5+00"),
+            ),
+            ("error_code", Type::TEXT, None),
+            ("suppression_reason", Type::TEXT, None),
+            ("scheduled_at", Type::TEXT, None),
+            (
+                "created_at",
+                Type::TEXT,
+                text("2026-11-29 14:30:00.123456+00"),
+            ),
+            ("updated_at", Type::TEXT, text("2026-11-29 14:30:02.001+00")),
+        ]
+    }
+
+    fn no_mail_cells() -> Cells {
+        let empty = |(name, kind, _)| (name, kind, None);
+        mail_cells().into_iter().map(empty).collect()
+    }
+
+    fn row(cells: Vec<Cells>) -> Reply {
+        let cells: Cells = cells.into_iter().flatten().collect();
+        let columns = cells.iter().map(|(name, kind, _)| (*name, kind.clone()));
+        let columns = columns.collect();
+        let values = cells.into_iter().map(|(_, _, value)| value).collect();
+        Reply::Rows(columns, Some(values))
+    }
+
+    fn nothing() -> Reply {
+        Reply::Rows(vec![], None)
+    }
+
+    fn sent_as(statement: &crate::db::Statement, seen: &Seen) {
+        assert_eq!(seen.tags, "PBDES", "one round trip");
+        let unnamed = format!("\0{}\0", statement.sql);
+        assert!(
+            seen.parse.starts_with(unnamed.as_bytes()),
+            "unnamed, verbatim"
+        );
+        let types = &seen.parse[unnamed.len()..];
+        let mut declared = u16::try_from(statement.params.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        for kind in statement.params {
+            declared.extend(kind.oid().to_be_bytes());
+        }
+        assert_eq!(types, declared);
+    }
+
+    /// The answer's status and body, after checking what every answer carries.
+    fn read(answer: &str) -> (u16, &str, &str) {
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status = head[9..12].parse().unwrap();
+        for (name, value) in SECURITY_HEADERS {
+            assert_eq!(values(head, name), [value]);
+        }
+        assert_eq!(values(head, "content-type"), ["application/json"]);
+        assert_eq!(values(head, "cache-control"), ["no-store"]);
+        assert_eq!(values(head, "content-length"), [body.len().to_string()]);
+        let id = values(head, "x-request-id")[0];
+        assert!(id.starts_with("req_") && id.len() == 36);
+        if status != 200 {
+            assert!(body.contains(&format!("\"requestId\":\"{id}\"")));
+        }
+        (status, head, body)
+    }
+
+    fn timed(head: &str) -> bool {
+        let values = values(head, "server-timing");
+        for value in &values {
+            let dur = value.strip_prefix("budget-db;dur=").unwrap();
+            let (whole, tenth) = dur.split_once('.').unwrap();
+            assert!(whole.parse::<u32>().is_ok() && tenth.len() == 1);
+        }
+        assert!(values.len() < 2);
+        !values.is_empty()
+    }
+
+    #[tokio::test]
+    async fn one_round_trip_reads_an_email() {
+        let mail = row(vec![key_cells("[\"read\"]", None), mail_cells()]);
+        let mut server = server(vec![mail]).await;
+        let answer = exchange(server.address, &get_email()).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!((status, body), (200, TRANSACTIONAL));
+        assert!(timed(head));
+        assert!(values(head, "retry-after").is_empty());
+        sent_as(&KEY_GET_EMAIL, &server.statements.recv().await.unwrap());
+        assert!(server.statements.try_recv().is_err());
+        assert!(server.upstream.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn refusals_before_and_after_the_key_is_accepted() {
+        let mut revoked = key_cells("[\"manage\"]", None);
+        revoked[7].2 = text("2026-11-29 14:30:12.9996+00");
+        revoked[8].2 = text("dashboard");
+        revoked[9].2 = Some(vec![1]);
+        revoked[11].2 = None;
+        let mut over = key_cells("[\"manage\"]", None);
+        over[11].2 = Some(1201_i32.to_be_bytes().into());
+        let mut unreadable = key_cells("[\"manage\"]", None);
+        unreadable[2].2 = jsonb("[1]");
+        let mut odd = mail_cells();
+        odd[6].2 = None;
+        let replies = vec![
+            nothing(),
+            row(vec![revoked, no_mail_cells()]),
+            row(vec![over, no_mail_cells()]),
+            Reply::Error("40P01", "deadlock"),
+            Reply::Error("42P01", "x"),
+            row(vec![unreadable, no_mail_cells()]),
+            row(vec![key_cells("[\"send\"]", None), no_mail_cells()]),
+            row(vec![key_cells("[\"read\"]", None), no_mail_cells()]),
+            row(vec![key_cells("[\"read\"]", None), odd]),
+        ];
+        let mut server = server(replies).await;
+        for (status, code, retry, timing) in [
+            (401, "AUTH_INVALID", None, false),
+            (401, "KEY_REVOKED", None, false),
+            (429, "REQUEST_RATE_LIMITED", Some("60"), false),
+            (503, "DATABASE_CONFLICT", Some("1"), false),
+            (500, "INTERNAL_ERROR", None, false),
+            (500, "INTERNAL_ERROR", None, false),
+            (403, "PERMISSION_DENIED", None, true),
+            (404, "NOT_FOUND", None, true),
+            (500, "INTERNAL_ERROR", None, true),
+        ] {
+            let answer = exchange(server.address, &get_email()).await;
+            let (got, head, body) = read(&answer);
+            assert_eq!(got, status, "{body}");
+            assert!(body.starts_with(&format!("{{\"error\":{{\"code\":\"{code}\",")));
+            assert_eq!(
+                values(head, "retry-after").first().copied(),
+                retry,
+                "{code}"
+            );
+            assert_eq!(timed(head), timing, "{code}");
+            let permission = values(head, "nightmail-required-permission");
+            assert_eq!(
+                permission.first().copied(),
+                (status == 403).then_some("sent_mail=read")
+            );
+            server.statements.recv().await.unwrap();
+        }
+        assert!(server.statements.try_recv().is_err());
+        assert_eq!(
+            server.owned.failures.count(&digest("127.0.0.1")),
+            2,
+            "only the 401s"
+        );
+        assert!(server.upstream.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_key_an_approval_made_takes_a_second_statement() {
+        let key = || row(vec![key_cells("[\"manage\"]", Some("g1")), no_mail_cells()]);
+        let replies = vec![
+            key(),
+            row(vec![mail_cells()]),
+            key(),
+            row(vec![no_mail_cells()]),
+            key(),
+            nothing(),
+            key(),
+            Reply::Error("57014", "x"),
+        ];
+        let mut server = server(replies).await;
+        for (status, timing) in [(200, true), (404, true), (401, false), (503, false)] {
+            let answer = exchange(server.address, &get_email()).await;
+            let (got, head, body) = read(&answer);
+            assert_eq!(got, status, "{body}");
+            assert_eq!(timed(head), timing);
+            if status == 200 {
+                assert_eq!(body, TRANSACTIONAL);
+            }
+            sent_as(&KEY_GET_EMAIL, &server.statements.recv().await.unwrap());
+            sent_as(&GRANT_GET_EMAIL, &server.statements.recv().await.unwrap());
+        }
+        assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 1);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_is_away_is_a_retryable_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let refused = serving(address, mpsc::unbounded_channel().1).await;
+        let dropped = server(vec![Reply::HangUp]).await;
+        for server in [refused, dropped] {
+            let answer = exchange(server.address, &get_email()).await;
+            let (status, head, body) = read(&answer);
+            assert_eq!(status, 503);
+            assert!(body.starts_with(
+                "{\"error\":{\"code\":\"DATABASE_UNAVAILABLE\",\"message\":\"The database is briefly unavailable. Retry the request.\","
+            ));
+            assert!(body.ends_with(",\"retryable\":true}}"));
+            assert_eq!(values(head, "retry-after"), ["1"]);
+            assert!(!timed(head));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_goes_away_does_not_stop_its_statement() {
+        let (release, released) = oneshot::channel();
+        let mut server = server(vec![Reply::Held(released)]).await;
+        let mut client = TcpStream::connect(server.address).await.unwrap();
+        client.write_all(get_email().as_bytes()).await.unwrap();
+        timeout(WAIT, server.statements.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        // Long enough for the connection to notice; were it not, the statement would still have to finish.
+        sleep(Duration::from_millis(200)).await;
+        release.send(()).unwrap();
+        let peer = digest("127.0.0.1");
+        timeout(WAIT, async {
+            while server.owned.failures.count(&peer) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_requests_refuse_owned_ones_only() {
+        let mut server = server(vec![]).await;
+        // 401s relayed for credentialed /v1 requests; the second kind carries no credential.
+        for _ in 0..40 {
+            let answer = exchange(server.address, &get("/v1/me")).await;
+            assert!(answer.ends_with("upstream"));
+            let bare = "GET /v1/me HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+            exchange(server.address, bare).await;
+        }
+        assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);
+        let answer = exchange(server.address, &get_email()).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, 429);
+        assert!(body.starts_with(
+            "{\"error\":{\"code\":\"PUBLIC_RATE_LIMITED\",\"message\":\"Too many failed public requests from this connection. Retry after one minute.\",\"requestId\":\"req_"
+        ));
+        assert!(body.ends_with(",\"retryable\":true}}"));
+        assert_eq!(values(head, "retry-after"), ["60"]);
+        assert!(!timed(head));
+        assert!(server.statements.try_recv().is_err(), "uncharged");
+        assert!(
+            exchange(server.address, &get("/v1/me"))
+                .await
+                .ends_with("upstream")
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_counts_everything_and_refuses_owned_requests_only() {
+        let server = server(vec![]).await;
+        for _ in 0..5998 {
+            assert!(server.owned.admission.admit(7, "127.0.0.1"));
+        }
+        // AWS's callbacks are relayed uncounted, as the Node server leaves them out.
+        let callback = get("/v1/events/ses").replace("GET ", "POST ");
+        assert!(
+            exchange(server.address, &callback)
+                .await
+                .ends_with("upstream")
+        );
+        assert!(
+            exchange(server.address, &get("/health"))
+                .await
+                .ends_with("upstream")
+        );
+        // The pass-through request was the 5999th, so this is the 6000th and the last one admitted.
+        assert!(server.owned.admission.admit(7, "127.0.0.1"));
+        let answer = exchange(server.address, &get_email()).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, 429);
+        assert!(body.starts_with(
+            "{\"error\":{\"code\":\"ADMISSION_RATE_LIMITED\",\"message\":\"Too many requests from this connection. Retry after one minute.\",\"requestId\":\"req_"
+        ));
+        assert!(body.ends_with(",\"retryable\":true}}"));
+        assert_eq!(values(head, "retry-after"), ["60"]);
+        assert!(
+            exchange(server.address, &get("/health"))
+                .await
+                .ends_with("upstream")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_not_owned_reaches_the_upstream_as_it_came() {
+        let mut server = server(vec![]).await;
+        let path = format!("/v1/emails/{ID}");
+        for request in [
+            get(&format!("{path}/")),
+            get("/v1/emails/%61bc?x=1"),
+            get(&path).replace("GET ", "HEAD "),
+            get(&path).replace("Bearer ", "Bearer  "),
+            get(&path).replace("\r\n\r\n", "\r\nX-Nightmail-Environment: test\r\n\r\n"),
+            get(&path).replace("\r\n\r\n", "\r\nContent-Length: 2\r\n\r\nhi"),
+            get(&path).replace("\r\n\r\n", "\r\nAuthorization: Bearer x\r\n\r\n"),
+        ] {
+            exchange(server.address, &request).await;
+            let seen = server.upstream.recv().await.unwrap();
+            assert_eq!(seen.lines().next(), request.lines().next());
+            assert_eq!(
+                values(&seen, "authorization"),
+                values(&request, "authorization")
+            );
+            for name in ["x-nightmail-environment", "content-length", "host"] {
+                assert_eq!(values(&seen, name), values(&request, name), "{name}");
+            }
+        }
+        assert!(server.statements.try_recv().is_err());
+    }
+}

@@ -39,6 +39,8 @@ export NIGHTMAIL_HYGIENE_LISTS=off NIGHTMAIL_HYGIENE_DNS=off
 # Migrate once; isolate global auth fixtures, row locks, storage and prototype
 # mocks between the two processes. Never parallelize tests inside one database.
 node --import tsx src/migrate.ts
+# Every statement the Rust server owns must prepare against the schema just migrated; it names the one that doesn't.
+if [[ ${API_TARGET:-} == rust ]]; then "$rust_api" --check-statements; fi
 shard() (
   export HOME="$HOME/$1" PORT="$2" DATABASE_URL="$DATABASE_URL$3" S3_ENDPOINT="http://127.0.0.1:$4"
   export PUBLIC_URL="http://127.0.0.1:$PORT" API_BASE_URL="http://127.0.0.1:$PORT"
@@ -59,7 +61,9 @@ shard() (
   node -e 'require("../.github/s3-fixture/node_modules/@20minutes/s3rver/lib/cli").parseAsync([process.argv[0], "s3rver", ...process.argv.slice(1)]).catch(error => { console.error(error.message); process.exitCode = 1; })' -- -a "$HOST" -p "$4" -d "$HOME/objects" --no-vhost-buckets --allow-mismatched-signatures --configure-bucket fixture > "$HOME/storage.log" 2>&1 & pids+=("$!")
   if [[ ${API_TARGET:-} == rust ]]; then
     PORT=$((PORT+2000)) NIGHTMAIL_TEST_TRUSTED_FRONT=1 node --import tsx src/server.ts > "$HOME/server.log" 2>&1 & pids+=("$!")
-    HOST=127.0.0.1 PORT=$PORT NIGHTMAIL_TS_UPSTREAM="http://127.0.0.1:$((PORT+2000))" "$rust_api" > "$HOME/rust.log" 2>&1 & pids+=("$!")
+    # The Rust server inherits what this shard's Node server reads: DATABASE_URL (its own database), ACCOUNT_ISSUER and
+    # AUTH_ALLOWED_SUBJECTS. Nothing here sets API_RATE_LIMIT_PER_MINUTE or MULTI_TENANT, so both use their (same) defaults.
+    HOST=127.0.0.1 PORT=$PORT NIGHTMAIL_DB_POOL=4 NIGHTMAIL_TS_UPSTREAM="http://127.0.0.1:$((PORT+2000))" "$rust_api" > "$HOME/rust.log" 2>&1 & pids+=("$!")
   else
     node --import tsx src/server.ts > "$HOME/server.log" 2>&1 & pids+=("$!")
   fi

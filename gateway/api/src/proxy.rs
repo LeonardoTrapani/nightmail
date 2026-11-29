@@ -7,23 +7,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use axum::Error;
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{Extension, Request, State};
+use axum::extract::Request;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
 use axum::http::uri::{Authority, PathAndQuery, Scheme, Uri};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
-use axum::{Error, Router};
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use serde_json::json;
 use tokio::time::{Instant, sleep_until};
-use uuid::Uuid;
 
 use crate::config::Config;
-use crate::server::Peer;
+use crate::respond::{Failure, RequestId};
 
 /// api/src/brand.ts clientIpHeader, clientNetworkHeader and legacyClientIpHeaders: never believed from a client.
 const CLIENT_IP: HeaderName = HeaderName::from_static("x-nightmail-client-ip");
@@ -43,55 +41,35 @@ const HOP_BY_HOP: [&str; 8] = [
     "transfer-encoding",
     "upgrade",
 ];
-/// api/src/core/security-headers.ts SECURITY_HEADERS.
-const SECURITY_HEADERS: [(&str, &str); 6] = [
-    (
-        "content-security-policy",
-        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'sha256-KR8oxv/piV2tVuY/BDtT/MaYc89vuvcpMliZqOKhXmc='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' https://media.nightmail.dev https://media.dev.nightmail.dev; connect-src 'self' https://support.nightmail.dev wss://support.nightmail.dev https://support.dev.nightmail.dev wss://support.dev.nightmail.dev https://support.bane.mx wss://support.bane.mx https://support.dev.bane.mx wss://support.dev.bane.mx https://media.nightmail.dev https://media.dev.nightmail.dev; frame-src 'self' blob:; worker-src 'self' blob:; form-action 'self'",
-    ),
-    ("x-frame-options", "DENY"),
-    ("x-content-type-options", "nosniff"),
-    ("referrer-policy", "no-referrer"),
-    (
-        "permissions-policy",
-        "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
-    ),
-    (
-        "strict-transport-security",
-        "max-age=31536000; includeSubDomains",
-    ),
-];
 const UNAVAILABLE: &str = "UPSTREAM_UNAVAILABLE";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Below Node's 5 s keep-alive, so a request is not written to a connection the upstream is just closing.
 const POOL_IDLE: Duration = Duration::from_secs(3);
 
-struct Proxy {
+pub struct Proxy {
     client: Client<HttpConnector, Upload>,
     upstream: Authority,
     header_timeout: Duration,
 }
 
-pub fn router(config: &Config) -> Router {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-    let client = Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(POOL_IDLE)
-        .build(connector);
-    Router::new().fallback(forward).with_state(Arc::new(Proxy {
-        client,
-        upstream: config.upstream.clone(),
-        header_timeout: config.header_timeout,
-    }))
+impl Proxy {
+    pub fn new(config: &Config) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE)
+            .build(connector);
+        Self {
+            client,
+            upstream: config.upstream.clone(),
+            header_timeout: config.header_timeout,
+        }
+    }
 }
 
-async fn forward(
-    State(proxy): State<Arc<Proxy>>,
-    Extension(Peer(peer)): Extension<Peer>,
-    request: Request,
-) -> Response {
+pub async fn forward(proxy: &Proxy, peer: SocketAddr, request: Request) -> Response {
     let started = Instant::now();
     let method = request.method().clone();
     if method == Method::CONNECT {
@@ -105,7 +83,7 @@ async fn forward(
     let Some(outgoing) = outgoing(request, &proxy.upstream, peer, progress.clone()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match send(&proxy, outgoing, &progress).await {
+    match send(proxy, outgoing, &progress).await {
         Some(response) => incoming(response),
         // The client broke off its own upload, or sent it malformed: not the upstream's failure.
         None if progress.broken.load(Ordering::Relaxed) => StatusCode::BAD_REQUEST.into_response(),
@@ -204,7 +182,7 @@ fn end_to_end(headers: &HeaderMap, drop: &[&str]) -> HeaderMap {
 
 /// api/src/core/http.ts admissionPeer of the address Node gives for this socket: IPv4 as it is (also when mapped into
 /// IPv6), IPv6 as its /64. Node adds the interface to a link-local address, which admissionPeer refuses as unknown.
-fn admission_peer(peer: SocketAddr) -> String {
+pub fn admission_peer(peer: SocketAddr) -> String {
     let SocketAddr::V6(v6) = peer else {
         return peer.ip().to_string();
     };
@@ -220,11 +198,11 @@ fn admission_peer(peer: SocketAddr) -> String {
 
 /// The API's error envelope (api/src/core/errors.ts apiFailureBody) for a request the upstream did not answer.
 fn unavailable(method: &Method, started: Instant) -> Response {
-    let request_id = format!("req_{}", Uuid::new_v4().simple());
+    let request_id = RequestId::new();
     let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::error!(
         event = "request",
-        requestId = request_id,
+        requestId = request_id.to_string(),
         route = "proxy",
         // A client can make up a method; only the ones HTTP defines are written.
         method = if STANDARD_METHODS.contains(method) {
@@ -236,24 +214,13 @@ fn unavailable(method: &Method, started: Instant) -> Response {
         durationMs = duration,
         code = UNAVAILABLE,
     );
-    let body = json!({ "error": {
-        "code": UNAVAILABLE,
-        "message": "The API is briefly unavailable. Retry the request.",
-        "requestId": request_id,
-        "retryable": true,
-    } });
-    (
+    Failure::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        SECURITY_HEADERS,
-        [
-            ("content-type", "application/json"),
-            ("cache-control", "no-store"),
-            ("retry-after", "1"),
-            ("x-request-id", &request_id),
-        ],
-        body.to_string(),
+        UNAVAILABLE,
+        "The API is briefly unavailable. Retry the request.",
     )
-        .into_response()
+    .retry("1")
+    .response(&request_id)
 }
 
 const STANDARD_METHODS: [Method; 8] = [
@@ -340,14 +307,16 @@ impl HttpBody for Download {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::respond::SECURITY_HEADERS;
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::{sleep, timeout};
 
-    const WAIT: Duration = Duration::from_secs(5);
+    pub(crate) const WAIT: Duration = Duration::from_secs(5);
     const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
     async fn proxy_to(upstream: SocketAddr, header_timeout: Duration) -> SocketAddr {
@@ -355,18 +324,20 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             upstream: upstream.to_string().parse().unwrap(),
             header_timeout,
+            owned: None,
         };
         let listener = TcpListener::bind(config.listen).await.unwrap();
         let address = listener.local_addr().unwrap();
         let never = std::future::pending();
         tokio::spawn(async move {
-            crate::server::serve(listener, router(&config), never, Duration::ZERO).await;
+            let router = crate::routes::router(Proxy::new(&config), None);
+            crate::server::serve(listener, router, never, Duration::ZERO).await;
         });
         address
     }
 
     /// Reads up to and including the blank line that ends a head.
-    async fn head(stream: &mut TcpStream) -> String {
+    pub(crate) async fn head(stream: &mut TcpStream) -> String {
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
             bytes.push(stream.read_u8().await.unwrap());
@@ -401,7 +372,7 @@ mod tests {
     }
 
     /// One request on its own connection; the whole response, as text.
-    async fn exchange(proxy: SocketAddr, request: &str) -> String {
+    pub(crate) async fn exchange(proxy: SocketAddr, request: &str) -> String {
         let mut client = TcpStream::connect(proxy).await.unwrap();
         client.write_all(request.as_bytes()).await.unwrap();
         let mut answer = String::new();
@@ -414,7 +385,7 @@ mod tests {
         format!("GET {target} HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n{headers}\r\n")
     }
 
-    fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
+    pub(crate) fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
         head.lines()
             .filter_map(|line| line.split_once(": "))
             .filter(|(key, _)| key.eq_ignore_ascii_case(name))

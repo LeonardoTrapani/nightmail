@@ -1,8 +1,16 @@
-//! Nightmail's Rust API server. It owns no route yet: every request passes through to the TypeScript API (api/src/server.ts).
+//! Nightmail's Rust API server. It answers the requests its route table owns; every other one passes through to the
+//! TypeScript API (api/src/server.ts).
 
+mod auth;
+mod clock;
 mod config;
+mod db;
+mod emails;
+mod guard;
 mod log;
 mod proxy;
+mod respond;
+mod routes;
 mod server;
 
 use std::env;
@@ -16,35 +24,83 @@ const DRAIN: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     log::init(env::var("DEPLOY_SHA").ok().as_deref());
-    let config = match config::Config::load(|name| env::var_os(name)) {
-        Ok(config) => config,
-        Err(invalid) => {
-            tracing::error!(code = "CONFIG_INVALID", field = invalid.0);
-            return ExitCode::FAILURE;
-        }
+    let ended = match env::args_os().nth(1) {
+        None => serve(),
+        Some(command) if command == "--check-statements" => check_statements(),
+        Some(command) if command == "--parity-ledger" => parity_ledger(),
+        Some(_) => Err("ARGUMENT_INVALID".into()),
     };
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime,
-        Err(_) => {
-            tracing::error!(code = "STARTUP_FAILED");
-            return ExitCode::FAILURE;
-        }
-    };
-    let ended = runtime.block_on(run(config));
-    // A lookup of the upstream's name may still hold a blocking thread; it must not delay the exit.
-    runtime.shutdown_background();
     match ended {
         Ok(()) => ExitCode::SUCCESS,
-        Err(code) => {
-            tracing::error!(code);
+        Err(Stopped { code, field }) => {
+            tracing::error!(code, field);
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(config: config::Config) -> Result<(), &'static str> {
+/// Why the process ended, and the variable behind it.
+struct Stopped {
+    code: &'static str,
+    field: Option<&'static str>,
+}
+
+impl From<&'static str> for Stopped {
+    fn from(code: &'static str) -> Self {
+        Self { code, field: None }
+    }
+}
+
+impl From<config::Invalid> for Stopped {
+    fn from(invalid: config::Invalid) -> Self {
+        Self {
+            code: "CONFIG_INVALID",
+            field: Some(invalid.0),
+        }
+    }
+}
+
+fn serve() -> Result<(), Stopped> {
+    block_on(run(config::Config::load(|name| env::var_os(name))?))
+}
+
+fn block_on(work: impl Future<Output = Result<(), Stopped>>) -> Result<(), Stopped> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|_| "STARTUP_FAILED")?;
+    let ended = runtime.block_on(work);
+    // A lookup of the upstream's name may still hold a blocking thread; it must not delay the exit.
+    runtime.shutdown_background();
+    ended
+}
+
+/// Has Postgres check every statement against the schema DATABASE_URL holds.
+fn check_statements() -> Result<(), Stopped> {
+    let connection = config::Connection::load(|name| env::var_os(name))?
+        .ok_or(config::Invalid("DATABASE_URL"))?;
+    block_on(async {
+        let database = db::Database::new(&connection).ok_or("STARTUP_FAILED")?;
+        database.check().await.map_err(|failed| {
+            println!("{failed}");
+            "STATEMENT_REFUSED".into()
+        })
+    })
+}
+
+/// Prints gateway/api/PARITY.md.
+fn parity_ledger() -> Result<(), Stopped> {
+    let text = std::fs::read_to_string(routes::OPENAPI).map_err(|_| "OPENAPI_UNREADABLE")?;
+    let openapi = serde_json::from_str(&text).map_err(|_| "OPENAPI_UNREADABLE")?;
+    print!("{}", routes::ledger(&openapi));
+    Ok(())
+}
+
+async fn run(config: config::Config) -> Result<(), Stopped> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|_| "STARTUP_FAILED")?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "STARTUP_FAILED")?;
+    let proxy = proxy::Proxy::new(&config);
+    let owned = match config.owned {
+        Some(settings) => Some(routes::Owned::new(settings).ok_or("STARTUP_FAILED")?),
+        None => None,
+    };
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "LISTEN_FAILED")?;
@@ -53,6 +109,6 @@ async fn run(config: config::Config) -> Result<(), &'static str> {
     let stop = async {
         tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
     };
-    server::serve(listener, proxy::router(&config), stop, DRAIN).await;
+    server::serve(listener, routes::router(proxy, owned), stop, DRAIN).await;
     Ok(())
 }

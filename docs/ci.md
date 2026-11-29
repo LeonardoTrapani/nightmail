@@ -190,7 +190,7 @@ A flaky check costs every PR a re-run and teaches everyone to ignore red. The po
 
 ### Acceptance through the Rust front (`acceptance-rust`)
 
-`acceptance-rust` runs the same four acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), whenever the gateway or the API changed. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
+`acceptance-rust` runs the same four acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), whenever the gateway or the API changed. Before the shards start, `nightmail-api --check-statements` prepares every SQL statement the Rust server owns against the migrated schema; a statement that no longer fits fails the job by name. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
 
 ### CLS shards
 
