@@ -9047,7 +9047,7 @@ export type CreateContactData = {
             [key: string]: string | number | boolean | null;
         };
         /**
-         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission.
+         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
          */
         listIds?: Array<string>;
     };
@@ -9265,7 +9265,7 @@ export type UpdateContactData = {
          */
         riskAllowed?: boolean;
         /**
-         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission.
+         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
          */
         listIds?: Array<string>;
     };

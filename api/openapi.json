@@ -24520,7 +24520,7 @@
                       "maxLength": 120
                     },
                     "maxItems": 200,
-                    "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission."
+                    "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember."
                   }
                 },
                 "required": [
@@ -24918,7 +24918,7 @@
                       "maxLength": 120
                     },
                     "maxItems": 200,
-                    "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission."
+                    "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember."
                   }
                 },
                 "additionalProperties": false

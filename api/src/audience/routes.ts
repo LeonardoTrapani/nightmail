@@ -84,6 +84,10 @@ export function registerAudience(app: App) {
           const changed = desiredLists.length !== currentSet.size || desiredLists.some(listId => !currentSet.has(listId));
           if (changed) {
             if (!canManage) actor(c, 'manage');
+            // A read returns at most CONTACT_LIST_IDS_SINGLE_MAX of a contact's lists and listIds names no more, so nobody
+            // can have seen, or can keep, every membership of a contact on more lists than that: a replacement would
+            // silently remove the ones past it.
+            if (currentSet.size > CONTACT_LIST_IDS_SINGLE_MAX) throw new ApiError(409, 'CONTACT_LISTS_TOO_MANY', `This contact is on more than ${CONTACT_LIST_IDS_SINGLE_MAX} lists, more than listIds can name. Change its lists one at a time with addListMembers and removeListMember.`, 'listIds');
             await tx.delete(listMembers).where(and(scope(listMembers, identity), eq(listMembers.contactId, contactId), desiredLists.length ? notInArray(listMembers.listId, desiredLists) : undefined));
             if (desiredLists.length) await tx.insert(listMembers).values(desiredLists.map(listId => ({ ...scopeValues(identity), listId, contactId }))).onConflictDoNothing();
           }

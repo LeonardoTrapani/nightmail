@@ -54369,6 +54369,23 @@ test('contacts: listIds on createContact and updateContact reconcile atomically 
     const unchanged = ok(await local('GET', `/v1/contacts/${created.id}`));
     assert.equal(unchanged.name, 'Member Edited');
     assert.deepEqual(unchanged.listIds, [listB.id, listC.id].sort());
+
+    // 7. A contact on more lists than a read returns (200) is never replaced: the editor that read 200 of 201, unchecks
+    //    one and saves the 199 it has left would otherwise also remove the membership it never saw.
+    const many = ok(await local('POST', '/v1/contacts', { email: `many-${unique('c')}@example.net`, name: 'Many' }), 201);
+    await db.query(`INSERT INTO audience_lists(id,workspace_id,name) SELECT 'lst_many_' || lpad(g::text, 3, '0'), $1, 'Many ' || g FROM generate_series(1, 201) g`, [wid]);
+    await db.query(`INSERT INTO audience_list_members(workspace_id,list_id,contact_id) SELECT $1, 'lst_many_' || lpad(g::text, 3, '0'), $2 FROM generate_series(1, 201) g`, [wid, many.id]);
+    const memberships = async () => (await db.query('SELECT count(*)::int AS n FROM audience_list_members WHERE workspace_id=$1 AND contact_id=$2', [wid, many.id])).rows[0].n;
+    const seen = ok(await local('GET', `/v1/contacts/${many.id}`)).listIds as string[];
+    assert.deepEqual([seen.length, seen.includes('lst_many_201')], [200, false], 'The read shows 200 of the 201.');
+    const refusal = error(await local('PATCH', `/v1/contacts/${many.id}`, { name: 'Should Rollback', listIds: seen.slice(1) }), 409, 'CONTACT_LISTS_TOO_MANY');
+    assert.equal(refusal.field, 'listIds');
+    assert.deepEqual([await memberships(), ok(await local('GET', `/v1/contacts/${many.id}`)).name], [201, 'Many'], 'Nothing was removed and the profile edit rolled back with it.');
+    // The profile alone still saves, and one list at a time still changes memberships; at 200 a replacement is whole again.
+    assert.equal(ok(await local('PATCH', `/v1/contacts/${many.id}`, { name: 'Many Lists' })).name, 'Many Lists');
+    ok(await local('DELETE', `/v1/lists/lst_many_201/members/${many.id}`));
+    ok(await local('PATCH', `/v1/contacts/${many.id}`, { listIds: seen.slice(1) }), 200);
+    assert.equal(await memberships(), 199);
   });
 });
 
