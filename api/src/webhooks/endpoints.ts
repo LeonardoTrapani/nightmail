@@ -315,9 +315,10 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
   if (q.paused !== undefined) set.paused = q.paused;
   // A new URL answers a reconfirm mark; a forward has no URL to send again (its address is shown and fixed), so resuming clears it.
   if (q.url !== undefined || (row.type === 'forward' && q.paused !== undefined)) set.reconfirm = false;
-  // Shown once in the response: a moved inbound-format webhook's new secret, and the verification token of a webhook
-  // that is (or becomes) inbound format. Derived here, inside the caller's transaction, so a secret that can't be read
-  // (503 KEY_ROTATION_REQUIRED) rolls the change back instead of committing a format whose token was never shown.
+  // Shown once in the response: the new secret of a webhook that moved while inbound format or became inbound format,
+  // and with it the verification token while it is inbound format. The token is only ever derived from a secret made
+  // here, never read back from the stored one: switching format away and back would otherwise return the live token
+  // without replacing it.
   const disclosed: { secret?: string; verificationToken?: string } = {};
   if (row.type === 'webhook') {
     const eventTypes = q.eventTypes && [...new Set(q.eventTypes)], events = eventTypes ?? row.eventTypes;
@@ -328,12 +329,10 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
     if (junk === 'include') await enableRouting(tx, w);
     const url = q.url === undefined ? undefined : webhookUrl(c.env, q.url), moved = url !== undefined && url !== row.url;
     // A new URL drops the custom headers meant for the old one, unless new ones come with it. Moving an inbound-format
-    // webhook also replaces its secret, which its verification token is derived from.
+    // webhook, or switching a webhook to inbound format, also replaces its secret, which its verification token is derived from.
     const headers = q.headers ?? (moved ? [] : undefined), binding = webhookSecretBinding(w, row.id);
-    const rotatedSecret = moved && (format === 'inbound' || row.format === 'inbound') ? webhookSecret() : undefined;
-    if (rotatedSecret) disclosed.secret = rotatedSecret;
-    if (format === 'inbound' && (rotatedSecret || row.format !== 'inbound'))
-      Object.assign(disclosed, await inboundToken(format, rotatedSecret ?? await decrypt(c.env, row.encryptedSecret!, binding)));
+    const rotatedSecret = (moved && (format === 'inbound' || row.format === 'inbound')) || (format === 'inbound' && row.format !== 'inbound') ? webhookSecret() : undefined;
+    if (rotatedSecret) Object.assign(disclosed, { secret: rotatedSecret }, await inboundToken(format, rotatedSecret));
     Object.assign(set, { name: q.name, description: q.description, eventTypes, mailboxIds: q.addressIds, format: q.format && format, junk: q.junk !== undefined || format !== row.format ? junk : undefined,
       include: q.include, timeoutSeconds: q.timeoutSeconds, retryAttempts: q.retryAttempts, url, encryptedHeaders: await encryptWebhookHeaders(c.env, headers, binding),
       encryptedSecret: rotatedSecret ? await encrypt(c.env, rotatedSecret, binding) : undefined });
@@ -739,8 +738,8 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     return c.json({ data: await Promise.all(page.map(row => webhookView(c, row, approvals.get(row.id) ?? null))), nextCursor: rows.length > q.limit ? page.at(-1)!.id : null }, 200);
   });
   app.openapi(createRoute({ method: 'get', path: `${path}/{id}`, operationId: 'getInboundWebhook', security, tags, request: { params: IdParams }, responses: { 200: response(InboundWebhookSchema), ...errors } }), async c => c.json(await webhookView(c, await getWebhook(c.env.db, readAccess(c).workspaceId, c.req.valid('param').id)), 200));
-  app.openapi(createRoute({ method: 'patch', path: `${path}/{id}`, operationId: 'updateInboundWebhook', security, tags, description: 'Only supplied fields change. Changing format resets junk to that format\'s default unless junk is supplied too. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret (and verificationToken while inbound) once; switching to inbound format returns its verificationToken once.', request: { params: IdParams, body: json(patch.openapi('UpdateInboundWebhook')) }, responses: { 200: response(InboundWebhookSchema.extend({
-    secret: z.string().optional().describe('New signing secret, shown once when moving an inbound-format webhook to a new URL.'),
+  app.openapi(createRoute({ method: 'patch', path: `${path}/{id}`, operationId: 'updateInboundWebhook', security, tags, description: 'Only supplied fields change. Changing format resets junk to that format\'s default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once.', request: { params: IdParams, body: json(patch.openapi('UpdateInboundWebhook')) }, responses: { 200: response(InboundWebhookSchema.extend({
+    secret: z.string().optional().describe('New signing secret, shown once when moving an inbound-format webhook to a new URL or switching to inbound format.'),
     verificationToken: z.string().optional().describe('inbound format: the X-Webhook-Verification-Token value, shown once when switching to inbound format or moving its URL.'),
   }).openapi('UpdatedInboundWebhook')), ...errors } }), async c => {
     const input = c.req.valid('json'), webhookId = c.req.valid('param').id;

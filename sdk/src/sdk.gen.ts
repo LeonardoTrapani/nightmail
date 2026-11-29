@@ -5527,7 +5527,7 @@ export const getInboundWebhook = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret (and verificationToken while inbound) once; switching to inbound format returns its verificationToken once.
+ * Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once.
  */
 export const updateInboundWebhook = <ThrowOnError extends boolean = false>(options: Options<UpdateInboundWebhookData, ThrowOnError>): RequestResult<UpdateInboundWebhookResponses, UpdateInboundWebhookErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboundWebhookResponses, UpdateInboundWebhookErrors, ThrowOnError>({
     security: [

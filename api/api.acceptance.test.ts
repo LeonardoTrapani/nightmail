@@ -46659,7 +46659,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(lastHeaders.get('x-webhook-verification-token'), epMoved.verificationToken);
         assert.equal(await verifyWebhook(lastBody, lastHeaders, epMoved.secret), true);
 
-        // Switching nightmail -> inbound without moving the URL keeps the secret and discloses the derived verificationToken.
+        // Switching nightmail -> inbound without moving the URL rotates the secret and discloses it with its verificationToken.
         const native = ok(await local('POST', '/v1/inbound/webhooks', {
           key: 'nm-switch', url: `https://${unique('nm1')}.example.org/hook`, format: 'nightmail', eventTypes: ['message.received'],
         }), 201);
@@ -46667,18 +46667,34 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const switchedRes = await local('PATCH', `/v1/inbound/webhooks/${native.id}`, { format: 'inbound' });
         const switched = ok(switchedRes);
         assert.equal(switchedRes.headers.get('cache-control'), 'no-store');
-        assert.equal(switched.secret, undefined);
+        assert.match(switched.secret, /^whsec_/);
+        assert.notEqual(switched.secret, native.secret);
         assert.ok(switched.verificationToken);
         ok(await local('POST', `/v1/inbound/webhooks/${native.id}/test`, {}));
         assert.equal(lastHeaders.get('x-webhook-verification-token'), switched.verificationToken);
-        assert.equal(await verifyWebhook(lastBody, lastHeaders, native.secret), true);
+        assert.equal(await verifyWebhook(lastBody, lastHeaders, switched.secret), true);
+
+        // Switching format away and back never returns the live token: away discloses nothing and keeps the secret,
+        // and the switch back replaces the secret, so the token it returns is a new one (and the old one stops working).
+        const away = ok(await local('PATCH', `/v1/inbound/webhooks/${created.id}`, { format: 'nightmail' }));
+        assert.equal(away.secret, undefined);
+        assert.equal(away.verificationToken, undefined);
+        const againRes = await local('PATCH', `/v1/inbound/webhooks/${created.id}`, { format: 'inbound' });
+        const again = ok(againRes);
+        assert.equal(againRes.headers.get('cache-control'), 'no-store');
+        assert.match(again.secret, /^whsec_/);
+        assert.notEqual(again.secret, epMoved.secret);
+        assert.ok(again.verificationToken && again.verificationToken !== epMoved.verificationToken);
+        ok(await local('POST', `/v1/inbound/webhooks/${created.id}/test`, {}));
+        assert.equal(lastHeaders.get('x-webhook-verification-token'), again.verificationToken);
+        assert.equal(await verifyWebhook(lastBody, lastHeaders, again.secret), true);
 
         // Switching inbound -> nightmail while moving the URL rotates and returns secret, without verificationToken.
         const backRes = await local('PATCH', `/v1/inbound/webhooks/${native.id}`, { format: 'nightmail', url: `https://${unique('nm2')}.example.org/hook` });
         const back = ok(backRes);
         assert.equal(backRes.headers.get('cache-control'), 'no-store');
         assert.match(back.secret, /^whsec_/);
-        assert.notEqual(back.secret, native.secret);
+        assert.notEqual(back.secret, switched.secret);
         assert.equal(back.verificationToken, undefined);
         ok(await local('POST', `/v1/inbound/webhooks/${native.id}/test`, {}));
         assert.equal(await verifyWebhook(lastBody, lastHeaders, back.secret), true);
@@ -46688,12 +46704,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(sameFormat.secret, undefined);
         assert.equal(sameFormat.verificationToken, undefined);
 
-        // A secret that can't be read refuses the switch to inbound format and changes nothing: the token is never lost.
+        // The switch to inbound format never reads the stored secret, so one that can't be read is replaced, not an error.
         await db.query("UPDATE mailbox_webhooks SET encrypted_secret='corrupt' WHERE workspace_id=$1 AND id=$2", [runtime.config.workspaceId, native.id]);
-        error(await local('PATCH', `/v1/inbound/webhooks/${native.id}`, { format: 'inbound', description: 'unreadable' }), 503, 'KEY_ROTATION_REQUIRED');
-        const kept = ok(await local('GET', `/v1/inbound/webhooks/${native.id}`));
-        assert.equal(kept.format, 'nightmail');
-        assert.notEqual(kept.description, 'unreadable');
+        const replaced = ok(await local('PATCH', `/v1/inbound/webhooks/${native.id}`, { format: 'inbound' }));
+        assert.match(replaced.secret, /^whsec_/);
+        ok(await local('POST', `/v1/inbound/webhooks/${native.id}/test`, {}));
+        assert.equal(lastHeaders.get('x-webhook-verification-token'), replaced.verificationToken);
+        assert.equal(await verifyWebhook(lastBody, lastHeaders, replaced.secret), true);
       } finally { runtime.webhookFetch = transport; }
     });
   });

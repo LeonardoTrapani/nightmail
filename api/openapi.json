@@ -19165,7 +19165,7 @@
             "properties": {
               "secret": {
                 "type": "string",
-                "description": "New signing secret, shown once when moving an inbound-format webhook to a new URL."
+                "description": "New signing secret, shown once when moving an inbound-format webhook to a new URL or switching to inbound format."
               },
               "verificationToken": {
                 "type": "string",
@@ -69048,7 +69048,7 @@
         "tags": [
           "Inbound webhooks"
         ],
-        "description": "Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret (and verificationToken while inbound) once; switching to inbound format returns its verificationToken once.",
+        "description": "Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once.",
         "parameters": [
           {
             "schema": {

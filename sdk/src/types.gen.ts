@@ -6538,7 +6538,7 @@ export type InboundWebhookList = {
 
 export type UpdatedInboundWebhook = InboundWebhook & {
     /**
-     * New signing secret, shown once when moving an inbound-format webhook to a new URL.
+     * New signing secret, shown once when moving an inbound-format webhook to a new URL or switching to inbound format.
      */
     secret?: string;
     /**
