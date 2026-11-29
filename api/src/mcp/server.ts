@@ -6,7 +6,7 @@ import { denied, requiredFor, type Required, ModuleLoadError } from '../core/err
 import { requestOrigin, withOuterRequest, type Actor, type MailboxAccess, type App, type Ctx, type Runtime } from '../core/types.js';
 import { getMcpGrantActor, withMcpAuthorization } from './auth.js';
 import { chooseWorkspace, setDefaultWorkspace, WorkspaceChoice, type McpConnection } from '../auth/oidc-resource.js';
-import { buildMcpCatalog, TOOLSETS, ALWAYS_LISTED, EMAIL_SEND_CONFIRMATION, EMAIL_SEND_ROUTING, FEEDBACK_INSTRUCTIONS, type McpOperation } from './catalog.js';
+import { buildMcpCatalog, TOOLSETS, ALWAYS_LISTED, EMAIL_SEND_CONFIRMATION, EMAIL_SEND_ROUTING, FEEDBACK_INSTRUCTIONS, READ_ONLY_POSTS, type McpOperation } from './catalog.js';
 import { fingerprintTag, issueLegacySession, MAX_LEGACY_SESSION_CHARS, staleLegacySession, toolSnapshot } from './session.js';
 import { describeAction, describeTool, listedTool, resourceActions, resourceTools } from './resources.js';
 import { inboxKeyBearer, mcpServerName, productName } from '../brand.js';
@@ -19,9 +19,8 @@ const INPUT_LIMIT = 12 * 1024 * 1024;
 const MCP_REST_RESPONSE_LIMIT = 4 * 1024 * 1024;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const WIRE_LIMIT = RESPONSE_LIMIT + 1024 * 1024;
-const READ_ONLY_POST_OPS = new Set(['queryAudience', 'previewSegment', 'previewEmail', 'testRules', 'checkRule', 'testRouting']);
 const isMutatingOp = (op: Pick<McpOperation, 'method' | 'tool'>) =>
-  !['get', 'head'].includes(op.method.toLowerCase()) && !READ_ONLY_POST_OPS.has(op.tool.name);
+  !['get', 'head'].includes(op.method.toLowerCase()) && !READ_ONLY_POSTS.has(op.tool.name);
 const SUMMARY_FIELDS = ['id', 'workspaceId', 'listId', 'status', 'state', 'imported', 'subscribed', 'added', 'removed', 'updated', 'created', 'skipped', 'failed', 'queued', 'revision', 'version', 'createdAt', 'updatedAt', 'committedAt'] as const;
 function extractWriteSummary(head: string, tail: string): ObjectValue {
   const out: ObjectValue = {};

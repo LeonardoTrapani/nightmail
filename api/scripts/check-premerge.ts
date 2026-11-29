@@ -614,8 +614,6 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
     pollAgentDeviceToken: 'unauthenticated OAuth device-flow poll',
     createDomain: 'unique by domain name per workspace; regional BYO reads Idempotency-Key in-handler',
     addReceivingHost: 'unique by hostname per domain',
-    inviteWorkspaceMember: 'unique per email in workspace',
-    createWorkspaceInvitation: 'unique per email in workspace',
     createConnection: 'workspace singleton BYO AWS connection setup',
     contactSupport: 'unauthenticated public support form (no workspace credential)',
     createBillingCardSetup: 'ephemeral Stripe SetupIntent client_secret for dashboard card entry',

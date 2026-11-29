@@ -210,7 +210,7 @@ export const ErrorSchema = z.object({ error: z.object({ code: z.string(), messag
     credential: z.enum(['dashboard', 'signIn', 'lasting', 'notDelegated']).optional().describe('The kind of credential: dashboard (a signed-in dashboard session), signIn (an MCP sign-in), lasting (anything but a temporary agent token) or notDelegated (a dashboard session, or an API key no MCP approval made).'),
     person: z.enum(['admin', 'owner']).optional().describe('A person, never a key: a signed-in dashboard session or their own MCP sign-in, with this role in the workspace (admin is an owner or admin). The workspace, its members, invitations and billing are a person\'s.'),
   }).optional().describe(`On a 403 permission refusal: what the request needs that this credential lacks. The ${requiredHeader} header says the same.`) }) }).openapi('ApiError');
-export const errors = Object.fromEntries([400, 401, 403, 404, 409, 413, 422, 429, 500, 503].map(status => [status, { description: 'Request failed; use error.code and requestId to diagnose.', content: { 'application/json': { schema: ErrorSchema } } }]));
+export const errors = Object.fromEntries([400, 401, 402, 403, 404, 409, 413, 422, 429, 500, 503].map(status => [status, { description: 'Request failed; use error.code and requestId to diagnose.', content: { 'application/json': { schema: ErrorSchema } } }]));
 // Transient database failures: the same request or job works once the database has recovered.
 // Connection failures: the statement never reached the database or the connection dropped. Hyperdrive reports its own
 // (pool exhausted, origin refused the connection) as SQLSTATE 58000; Postgres passes 53300 (too many connections),

@@ -1,5 +1,6 @@
 import { z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
+import { isoTime } from '../core/http.js';
 import type { Config, Runtime } from '../core/types.js';
 import { receivingPolicy } from '../mailbox/ingest/input.js';
 
@@ -40,8 +41,7 @@ export async function approvalTies(runtime: Runtime, w: string, kinds: TiedKind[
     FROM mail_grant_objects o JOIN nightmail_resource_grants g ON g.grant_key = o.grant_id
     WHERE o.workspace_id = ${w} AND o.kind = ANY(${sql.param(kinds)}::text[]) AND o.resource = ANY(${sql.param(ids)}::text[])
     GROUP BY o.workspace_id, o.kind, o.resource`);
-  const iso = (value: string) => new Date(value).toISOString();
-  return new Map(rows.map(r => [r.resource, { active: r.active, endsAt: iso(r.ends_at), owners: r.owners.map(o => ({ id: o.id, endsAt: iso(o.endsAt), active: o.active })) }]));
+  return new Map(rows.map(r => [r.resource, { active: r.active, endsAt: isoTime(r.ends_at)!, owners: r.owners.map(o => ({ id: o.id, endsAt: isoTime(o.endsAt)!, active: o.active })) }]));
 }
 export const approvalTie = async (runtime: Runtime, w: string, kinds: TiedKind[], id: string) => (await approvalTies(runtime, w, kinds, [id])).get(id) ?? null;
 

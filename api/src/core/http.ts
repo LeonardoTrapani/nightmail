@@ -54,8 +54,15 @@ export function id(prefix: string) { return `${prefix}_${crypto.randomUUID().rep
  * differ, come in no particular order.
  */
 export function rowId(prefix: string) { return `${prefix}_${Date.now().toString(16).padStart(12, '0')}7${crypto.randomUUID().replaceAll('-', '').slice(13)}`; }
-/** A timestamp as the API returns it (ISO 8601, UTC), from Postgres text ("2026-11-13 10:00:00.123+00") or ISO. */
-export const isoTime = (value: string | null | undefined) => value ? new Date(value.includes('T') ? value : value.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00')).toISOString() : null;
+/** A timestamp as the API returns it (ISO 8601, UTC), from a Date, Unix milliseconds, Postgres text ("2026-11-13 10:00:00.123+00") or ISO. */
+export function isoTime(value: Date | number): string;
+export function isoTime(value: string | Date | number | null | undefined): string | null;
+export function isoTime(value: string | Date | number | null | undefined): string | null {
+  if (value == null || value === '') return null;
+  return typeof value === 'string'
+    ? new Date(value.includes('T') ? value : value.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00')).toISOString()
+    : new Date(value).toISOString();
+}
 /** A (created_at, id) page cursor, bound to its resource and filters; microseconds survive the round trip. */
 export function readCursor(value: string | undefined, binding: string): { at: string; id: string } | null {
   if (!value) return null;

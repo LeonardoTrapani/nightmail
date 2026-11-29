@@ -5,7 +5,7 @@ import { probationReason, type ProbationReason } from '../sending/hosted-sending
 import { productName } from '../brand.js';
 import { actor, dashboardSession } from '../core/access.js';
 import { ApiError, requiredOf, restrictedArea, unrestrictedRequired, errors } from '../core/errors.js';
-import { json, response, security } from '../core/http.js';
+import { isoTime, json, response, security } from '../core/http.js';
 import type { App, Runtime } from '../core/types.js';
 import { burstFor, EVALUATION, evaluateLadder, FACTOR_KEYS, FREEZE_FLOOR, GOOD_STANDING, GROWTH, GRADE_BANDS, GRADES, gradeOf, marketingHourFor, nextBand, quality, reserveFor, round, stepRank, STEPS, type DayEvidence, type DomainAuth, type Factor, type Reason, type Step } from '../standing-model.js';
 import { emailAccepted, emailBounced, emailComplained, emailDelivered, emailHas } from '../sending/outcomes.js';
@@ -82,7 +82,6 @@ type Stored = { workspace_id: string; phase: 'seed' | 'calibrating' | 'graded'; 
 type Row = { standing: Stored | null; history: { date: string; score: number }[]; last30: number; override: number | null; override_expires_at: string | null; exempt: boolean; minute_cap: number | null; pool_pace: number | null;
   growth: { cap: number; used: number; until: string } | null; probation: ProbationReason | null;
   restore_until: string | null; restore_cap: number | null; paused_at: string | null; days: DayEvidence[] | null; domains: DomainAuth[] | null; screened: boolean; display?: SenderScore | null };
-const iso = (v: string | null | undefined) => v ? new Date(v).toISOString() : null;
 /** The standing job runs every ten minutes (standingTick), so an evaluation's wait ends at most this much later. */
 const JOB_MINUTES = 10;
 
@@ -171,27 +170,27 @@ export function scoreView(row: Row, now = new Date()): SenderScore {
   // As admission computes it (hosted_allowance_read): the base is the override or the score's limit (none in good
   // standing); a resume caps it, with or without a base, unless the workspace is exempt.
   const base = row.exempt && !overrideActive ? null : overrideActive ? row.override! : s.daily_limit;
-  const restore = (base !== null || !row.exempt) && row.restore_until && Date.parse(row.restore_until) > now.getTime() && row.restore_cap && (base === null || row.restore_cap < base) ? { daily: row.restore_cap, until: iso(row.restore_until)! } : null;
+  const restore = (base !== null || !row.exempt) && row.restore_until && Date.parse(row.restore_until) > now.getTime() && row.restore_cap && (base === null || row.restore_cap < base) ? { daily: row.restore_cap, until: isoTime(row.restore_until)! } : null;
   const daily = restore ? restore.daily : base;
   // The pace admission applies (hosted_minute_cap), and what it allows in an hour and a day without a daily limit.
   const perMinute = row.minute_cap ?? burstFor(daily);
   const up = score === null || overrideActive || row.exempt ? null : nextBand(score);
   const next = up && { limit: up.limit ?? (row.pool_pace ?? burstFor(null)) * 1440, atScore: up.min, unlimited: up.limit === null };
   // The growth pace, while it is tighter than the per-minute pace's hour.
-  const growth = row.growth && row.growth.cap < perMinute * 60 ? { hourly: row.growth.cap, used: Math.min(row.growth.used, row.growth.cap), until: iso(row.growth.until)! } : null;
-  const release = s.release_until && Date.parse(s.release_until) > now.getTime() && s.release_percent ? { percent: s.release_percent, until: iso(s.release_until)! } : null;
+  const growth = row.growth && row.growth.cap < perMinute * 60 ? { hourly: row.growth.cap, used: Math.min(row.growth.used, row.growth.cap), until: isoTime(row.growth.until)! } : null;
+  const release = s.release_until && Date.parse(s.release_until) > now.getTime() && s.release_percent ? { percent: s.release_percent, until: isoTime(s.release_until)! } : null;
   return {
-    state: score === null ? 'warmup' : 'graded', emails: { firstEmails: Math.min(s.first_recipients, EVALUATION.recipients), last30Days: row.last30 }, needed: EVALUATION.recipients, calibratedAt: iso(s.calibrated_at),
+    state: score === null ? 'warmup' : 'graded', emails: { firstEmails: Math.min(s.first_recipients, EVALUATION.recipients), last30Days: row.last30 }, needed: EVALUATION.recipients, calibratedAt: isoTime(s.calibrated_at),
     gradedBy: s.phase === 'calibrating' && s.calibrated_at ? new Date(Date.parse(s.calibrated_at) + (EVALUATION.waitMinutes + JOB_MINUTES) * 60_000).toISOString() : null,
     score, grade: score === null ? null : gradeOf(score), target: round(Number(s.target)), raw: round(Number(s.quality)), ...grades(score), factors: s.factors, history: row.history.map(h => ({ date: h.date, score: Number(h.score) })),
     limit: { daily, unlimited: daily === null, source: overrideActive ? 'override' : row.exempt ? 'exempt' : score === null ? 'calibrating' : 'score', band: s.band_limit ?? perMinute * 1440, next,
-      override: overrideActive ? { daily: row.override!, expiresAt: iso(row.override_expires_at) } : null, restore,
-      strikeCapUntil: s.strike_until && Date.parse(s.strike_until) > now.getTime() ? iso(s.strike_until) : null, growth,
+      override: overrideActive ? { daily: row.override!, expiresAt: isoTime(row.override_expires_at) } : null, restore,
+      strikeCapUntil: s.strike_until && Date.parse(s.strike_until) > now.getTime() ? isoTime(s.strike_until) : null, growth,
       perMinute, marketingPerHour: daily === null ? perMinute * 60 : marketingHourFor(daily), transactionalReserve: daily === null ? 0 : overrideActive ? Math.ceil(daily * 0.1) : reserveFor(daily, s.phase !== 'graded') },
-    standing: { step: s.step, reasons: s.reasons, since: iso(s.since)!, pauseKind: s.step === 'pause' ? s.pause_kind : null,
+    standing: { step: s.step, reasons: s.reasons, since: isoTime(s.since)!, pauseKind: s.step === 'pause' ? s.pause_kind : null,
       marketingHeld: (stepRank(s.step) >= stepRank('restrict') && !release) || s.marketing_hold, marketingRelease: release, strikes: s.strikes.length,
       selfService: selfService(s, now.getTime()), version: s.version, sequence: Number(s.sequence), probation: row.probation },
-    computedAt: iso(s.computed_at) ?? now.toISOString(),
+    computedAt: isoTime(s.computed_at) ?? now.toISOString(),
   };
 }
 function grades(score: number | null) {

@@ -55,19 +55,30 @@ export class NightmailError extends Error {
   }
 }
 
+export const NIGHTMAIL_TIMEOUT_MS = 15_000;
+const MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024;
+/** Composes a deadline with an optional caller AbortSignal. */
+export const timeoutSignal = (ms: number, signal?: AbortSignal): AbortSignal =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+
 /**
  * Nightmail's public API over the BANE_API binding, with the support address's API key, or (`intake`) the key for the
  * abuse@, privacy@ and legal@ addresses.
  */
 export function nightmailApi(env: Env, which: 'support' | 'intake' = 'support') {
   const key = which === 'intake' ? env.BANE_INTAKE_INBOX_KEY : env.BANE_SUPPORT_INBOX_KEY, secret = which === 'intake' ? 'BANE_INTAKE_INBOX_KEY' : 'BANE_SUPPORT_INBOX_KEY';
-  async function call<T>(method: string, path: string, body?: unknown, idempotencyKey?: string): Promise<T> {
+  async function call<T>(method: string, path: string, body?: unknown, idempotencyKey?: string, signal?: AbortSignal): Promise<T> {
     if (!key) throw new MissingSecret(secret);
     const headers: Record<string, string> = { authorization: `Bearer ${key}`, accept: 'application/json', 'user-agent': 'nightmail-support' };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
-    const response = await env.BANE_API.fetch(`${env.NIGHTMAIL_ORIGIN}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    const text = await response.text();
+    const response = await env.BANE_API.fetch(`${env.NIGHTMAIL_ORIGIN}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: timeoutSignal(NIGHTMAIL_TIMEOUT_MS, signal) });
+    const length = Number(response.headers.get('content-length') ?? 0);
+    const bytes = length > MAX_API_RESPONSE_BYTES ? (await response.body?.cancel(), null) : await readCapped(response.body, MAX_API_RESPONSE_BYTES);
+    if (bytes === null) {
+      throw new NightmailError(response.ok ? 502 : response.status, 'RESPONSE_TOO_LARGE', `${productName} response exceeded ${MAX_API_RESPONSE_BYTES} bytes`, response.headers.get('x-request-id'), response.headers.get('retry-after'));
+    }
+    const text = new TextDecoder().decode(bytes);
     let parsed: unknown = null; try { parsed = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
     if (!response.ok) {
       const error = (parsed as { error?: { code?: string; message?: string; requestId?: string } } | null)?.error;
@@ -82,11 +93,12 @@ export function nightmailApi(env: Env, which: 'support' | 'intake' = 'support') 
      */
     message: (messageId: string) => call<InboundMessage>('GET', `/v1/inbound/messages/${encodeURIComponent(messageId)}?includeAuthentication=true`),
     /** One attachment's bytes (≤ limit, else null), through the short-lived signed link Nightmail returns for it. */
-    async part(messageId: string, partId: string, limit: number): Promise<Uint8Array | null> {
-      const { url } = await call<{ url: string }>('GET', `/v1/inbound/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(partId)}`);
+    async part(messageId: string, partId: string, limit: number, signal?: AbortSignal): Promise<Uint8Array | null> {
+      const { url } = await call<{ url: string }>('GET', `/v1/inbound/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(partId)}`, undefined, undefined, signal);
       // Mail stored in R2 is served by Nightmail itself: stay on the binding for Nightmail's origin, and fetch other storage directly.
       // Workers have no redirect: 'error'; a redirect is not followed, and fails the ok check below.
-      const response = new URL(url).origin === new URL(env.NIGHTMAIL_ORIGIN).origin ? await env.BANE_API.fetch(url, { redirect: 'manual' }) : await fetch(url, { redirect: 'manual' });
+      const init: RequestInit = { redirect: 'manual', signal: timeoutSignal(NIGHTMAIL_TIMEOUT_MS, signal) };
+      const response = new URL(url).origin === new URL(env.NIGHTMAIL_ORIGIN).origin ? await env.BANE_API.fetch(url, init) : await fetch(url, init);
       if (!response.ok) throw new NightmailError(response.status, 'ATTACHMENT_UNAVAILABLE', `Storage answered ${response.status} for an attachment`, null, response.headers.get('retry-after'));
       if (Number(response.headers.get('content-length') ?? 0) > limit) { await response.body?.cancel(); return null; }
       return readCapped(response.body, limit);

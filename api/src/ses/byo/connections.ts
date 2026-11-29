@@ -3,7 +3,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { auditContext, auditInsert, recordAudit, type AuditContext } from '../../auth/audit.js';
 import { ApiError, denied, errors, logError, ModuleLoadError, notFound, wrapModuleLoad } from '../../core/errors.js';
 import { assertSesConfigured, isSimulatedSes } from '../../core/ses.js';
-import { id, json, response } from '../../core/http.js';
+import { id, isoTime, json, response } from '../../core/http.js';
 import { log } from '../../log.js';
 import type { App, Ctx, Runtime, JobHandler } from '../../core/types.js';
 import { caller, assume, platformCredentials } from './credentials.js';
@@ -129,10 +129,9 @@ export function connectionSummaryQuery(runtime: Runtime, wid: string) {
 export function connectionSummaryOf(runtime: Runtime, row: ConnectionSummaryRow | null | undefined): z.infer<typeof ConnectionSummary> | null {
   if (!row) return null;
   const builtin = runtime.config.multiTenant && runtime.config.builtinDomain ? runtime.config.builtinScope : null;
-  const iso = (value: string | null | undefined) => value ? new Date(value).toISOString() : null;
   const allowance = row.allowance;
   return { kind: row.kind, region: row.region, state: row.state, tenant: row.tenant_state, sendingPause: row.paused_at ? { at: new Date(row.paused_at).toISOString(), reason: row.pause_reason! } : null,
-    sendingLimit: allowance ? { cap: allowance.cap, used: Number(allowance.used), resetAt: iso(allowance.resetAt), nextCap: allowance.nextCap ?? null, nextCapAt: iso(allowance.nextCapAt) } : null,
+    sendingLimit: allowance ? { cap: allowance.cap, used: Number(allowance.used), resetAt: isoTime(allowance.resetAt), nextCap: allowance.nextCap ?? null, nextCapAt: isoTime(allowance.nextCapAt) } : null,
     standing: allowance ? { step: (allowance.step ?? 'ok') as 'ok', marketingHeld: !!allowance.marketingHeld } : null,
     domains: { total: row.domains, verified: row.verified_domains }, sent: row.sent, received: row.received, ...(row.attention ? { attention: row.attention } : {}),
     // Sending from the built-in domain closes once a domain of the workspace's own verifies (send_admission).

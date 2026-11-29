@@ -7396,6 +7396,10 @@ export type BindMcpConnectionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -7466,6 +7470,10 @@ export type ListAgentsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -7526,6 +7534,10 @@ export type RevokeAgentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -7594,6 +7606,10 @@ export type GetCurrentIdentityErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -7746,6 +7762,10 @@ export type ListAgentTokensErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -7815,6 +7835,10 @@ export type CreateAgentTokenErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -7875,6 +7899,10 @@ export type RevokeAgentTokenErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -7946,6 +7974,10 @@ export type ListApiKeysErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -8007,6 +8039,10 @@ export type CreateApiKeyErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8085,6 +8121,10 @@ export type ListApiKeyChangesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -8145,6 +8185,10 @@ export type RevokeApiKeyErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8220,6 +8264,10 @@ export type UpdateApiKeyErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -8278,6 +8326,10 @@ export type CreateAgentSetupTokenErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8341,6 +8393,10 @@ export type GetAgentSetupTokenErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8411,6 +8467,10 @@ export type ExchangeAgentSetupTokenErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8488,6 +8548,10 @@ export type StartAgentDeviceAuthorizationErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -8552,6 +8616,10 @@ export type PollAgentDeviceTokenErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8621,6 +8689,10 @@ export type LookUpAgentDeviceErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -8679,6 +8751,10 @@ export type ListWaitingAgentDevicesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8745,6 +8821,10 @@ export type ApproveAgentDeviceErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8815,6 +8895,10 @@ export type DenyAgentDeviceErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -8898,6 +8982,10 @@ export type ListContactsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -8975,6 +9063,10 @@ export type CreateContactErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9035,6 +9127,10 @@ export type DeleteContactErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9101,6 +9197,10 @@ export type GetContactErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9183,6 +9283,10 @@ export type UpdateContactErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9246,6 +9350,10 @@ export type ListContactConsentEventsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9346,6 +9454,10 @@ export type UpdateContactConsentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9412,6 +9524,10 @@ export type ListContactListsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9482,6 +9598,10 @@ export type CreateContactListErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9542,6 +9662,10 @@ export type DeleteContactListErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9611,6 +9735,10 @@ export type GetContactListErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9674,6 +9802,10 @@ export type UpdateContactListErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9754,6 +9886,10 @@ export type ListListMembersErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9822,6 +9958,10 @@ export type AddListMembersErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -9885,6 +10025,10 @@ export type RemoveListMemberErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -9956,6 +10100,10 @@ export type ListSegmentsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10023,6 +10171,10 @@ export type CreateSegmentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10083,6 +10235,10 @@ export type DeleteSegmentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -10152,6 +10308,10 @@ export type GetSegmentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10218,6 +10378,10 @@ export type UpdateSegmentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10280,6 +10444,10 @@ export type PreviewSegmentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -10353,6 +10521,10 @@ export type ListContactImportsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -10447,6 +10619,10 @@ export type PreviewContactImportErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10510,6 +10686,10 @@ export type GetContactImportErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10570,6 +10750,10 @@ export type CommitContactImportErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -10642,6 +10826,10 @@ export type ListTopicsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -10722,6 +10910,10 @@ export type CreateTopicErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10795,6 +10987,10 @@ export type UpdateTopicErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10861,6 +11057,10 @@ export type QueryAudienceErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -10924,6 +11124,10 @@ export type PlanAudienceMutationErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -10995,6 +11199,10 @@ export type ApplyAudiencePlanErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11056,6 +11264,10 @@ export type ListNewslettersErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -11123,6 +11335,10 @@ export type CreateNewsletterErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11183,6 +11399,10 @@ export type DeleteNewsletterErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -11249,6 +11469,10 @@ export type GetNewsletterErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11309,6 +11533,10 @@ export type UpdateNewsletterErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -11379,6 +11607,10 @@ export type ListCampaignTemplatesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11443,6 +11675,10 @@ export type CreateCampaignTemplateErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11503,6 +11739,10 @@ export type DeleteCampaignTemplateErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -11572,6 +11812,10 @@ export type GetCampaignTemplateErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11632,6 +11876,10 @@ export type UpdateCampaignTemplateErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -11700,6 +11948,10 @@ export type PublishCampaignTemplateErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11762,6 +12014,10 @@ export type PreviewCampaignTemplateErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -11830,6 +12086,10 @@ export type RenderCampaignTemplatePreviewImageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11895,6 +12155,10 @@ export type SetCampaignTemplateArchivedErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -11953,6 +12217,10 @@ export type UploadTemplateAssetErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -12017,6 +12285,10 @@ export type ImportTemplateImageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12077,6 +12349,10 @@ export type DeleteTemplateAssetErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -12146,6 +12422,10 @@ export type GetTemplateAssetErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12209,6 +12489,10 @@ export type GetTemplateAssetContentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12269,6 +12553,10 @@ export type CheckEmailErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -12339,6 +12627,10 @@ export type SendEmailErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12406,6 +12698,10 @@ export type SendEmailBatchErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12464,6 +12760,10 @@ export type PreviewEmailErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -12558,6 +12858,10 @@ export type ListEmailsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12624,6 +12928,10 @@ export type GetEmailErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12687,6 +12995,10 @@ export type GetEmailDetailErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12747,6 +13059,10 @@ export type GetEmailContentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -12816,6 +13132,10 @@ export type ListEmailEventsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12882,6 +13202,10 @@ export type CancelEmailErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -12942,6 +13266,10 @@ export type RescheduleEmailErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13012,6 +13340,10 @@ export type UploadAttachmentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13072,6 +13404,10 @@ export type DeleteAttachmentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13138,6 +13474,10 @@ export type GetAttachmentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13198,6 +13538,10 @@ export type GetAttachmentContentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13283,6 +13627,10 @@ export type ListCampaignsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13353,6 +13701,10 @@ export type CreateCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13413,6 +13765,10 @@ export type DeleteCampaignErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13479,6 +13835,10 @@ export type GetCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13539,6 +13899,10 @@ export type UpdateCampaignErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13605,6 +13969,10 @@ export type GetCampaignStatsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13663,6 +14031,10 @@ export type GetCampaignContentGuideErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13726,6 +14098,10 @@ export type PreviewCampaignErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13797,6 +14173,10 @@ export type PreviewCampaignAudienceErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13857,6 +14237,10 @@ export type RenderCampaignPreviewImageErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -13923,6 +14307,10 @@ export type GetCampaignStateErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -13983,6 +14371,10 @@ export type SetCampaignArchivedErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14055,6 +14447,10 @@ export type TestCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14121,6 +14517,10 @@ export type SendCampaignErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14193,6 +14593,10 @@ export type ScheduleCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14262,6 +14666,10 @@ export type CancelCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14324,6 +14732,10 @@ export type PauseCampaignErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14392,6 +14804,10 @@ export type ResumeCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14452,6 +14868,10 @@ export type SetCampaignPacingErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14520,6 +14940,10 @@ export type UnscheduleCampaignErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14580,6 +15004,10 @@ export type RescheduleCampaignErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14644,6 +15072,10 @@ export type GetWorkspaceSettingsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14702,6 +15134,10 @@ export type UpdateWorkspaceSettingsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14765,6 +15201,10 @@ export type GetSesSettingsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14834,6 +15274,10 @@ export type ListDomainsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -14892,6 +15336,10 @@ export type CreateDomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -14965,6 +15413,10 @@ export type RemoveDomainMailFromErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15025,6 +15477,10 @@ export type ConfigureDomainMailFromErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15091,6 +15547,10 @@ export type ChooseReceivingHostErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15151,6 +15611,10 @@ export type SendDomainTestEmailErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15222,6 +15686,10 @@ export type GetDomainDnsSetupErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15289,6 +15757,10 @@ export type CompleteDomainDnsSetupErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15340,6 +15812,10 @@ export type DeleteDomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15408,6 +15884,10 @@ export type GetDomainErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15468,6 +15948,10 @@ export type VerifyDomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15535,6 +16019,10 @@ export type ListWebhooksErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15593,6 +16081,10 @@ export type CreateWebhookErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15659,6 +16151,10 @@ export type DeleteWebhookErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15719,6 +16215,10 @@ export type GetWebhookErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15785,6 +16285,10 @@ export type UpdateWebhookErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15845,6 +16349,10 @@ export type RevealWebhookSecretErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -15911,6 +16419,10 @@ export type RotateWebhookSecretErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -15971,6 +16483,10 @@ export type TestWebhookErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16040,6 +16556,10 @@ export type ListWebhookDeliveriesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16101,6 +16621,10 @@ export type GetWebhookDeliveryErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16168,6 +16692,10 @@ export type RetryWebhookDeliveryErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16229,6 +16757,10 @@ export type ReceiveCloudFormationSnsEventErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16287,6 +16819,10 @@ export type ReceiveSesSnsEventErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16353,6 +16889,10 @@ export type UnsubscribeByLinkErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * The link is malformed or unknown: an HTML page saying so to a browser (Accept: text/html), the JSON error otherwise.
@@ -16413,6 +16953,10 @@ export type UnsubscribeOneClickErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16487,6 +17031,10 @@ export type GetMetricsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16545,6 +17093,10 @@ export type GetSenderScoreErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16609,6 +17161,10 @@ export type ReleaseSenderStandingErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16667,6 +17223,10 @@ export type GetUsageErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16731,6 +17291,10 @@ export type ListRegionsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16791,6 +17355,10 @@ export type ConfigureRegionErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16859,6 +17427,10 @@ export type DiscoverRegionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -16919,6 +17491,10 @@ export type ProvisionRegionErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -16985,6 +17561,10 @@ export type ConfigureRegionAutoValidationErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -17045,6 +17625,10 @@ export type GetRoutingErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17117,6 +17701,10 @@ export type ApplyRoutingErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -17178,6 +17766,10 @@ export type ListRoutesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17248,6 +17840,10 @@ export type CreateRouteErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17323,6 +17919,10 @@ export type DeleteRouteErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -17386,6 +17986,10 @@ export type GetRouteErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17458,6 +18062,10 @@ export type UpdateRouteErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17534,6 +18142,10 @@ export type GetRoutingAuditErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -17598,6 +18210,10 @@ export type ListRoutingVersionsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17670,6 +18286,10 @@ export type GetRoutingVersionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -17739,6 +18359,10 @@ export type RestoreRoutingVersionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -17797,6 +18421,10 @@ export type TestRoutingErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17861,6 +18489,10 @@ export type ListRuleVersionsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -17933,6 +18565,10 @@ export type RestoreRuleVersionErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -18047,6 +18683,10 @@ export type SetDecisionOptInsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18150,6 +18790,10 @@ export type ListEndpointsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18208,6 +18852,10 @@ export type CreateEndpointErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -18277,6 +18925,10 @@ export type DeleteEndpointErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18343,6 +18995,10 @@ export type GetEndpointErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18406,6 +19062,10 @@ export type UpdateEndpointErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -18477,6 +19137,10 @@ export type SendEndpointVerificationErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18540,6 +19204,10 @@ export type TestEndpointErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -18612,6 +19280,10 @@ export type CreateInboxConnectionErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -18696,6 +19368,10 @@ export type GetRuleVersionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18766,6 +19442,10 @@ export type CheckRuleErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18824,6 +19504,10 @@ export type GetRuleTypingsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -18888,6 +19572,10 @@ export type ListRuleTemplatesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -18946,6 +19634,10 @@ export type ListRuleRecipesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -19024,6 +19716,10 @@ export type CreateRuleFromRecipeErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -19148,6 +19844,10 @@ export type UpdateRuleFromRecipeErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -19252,6 +19952,10 @@ export type DeleteRuleErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -19353,6 +20057,10 @@ export type GetRuleErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -19426,6 +20134,10 @@ export type UpdateRuleErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -19538,6 +20250,10 @@ export type SaveRuleErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -19664,6 +20380,10 @@ export type AttachRulesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -19762,6 +20482,10 @@ export type GetRulesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -19925,6 +20649,10 @@ export type ApplyRulesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -20096,6 +20824,10 @@ export type TestRulesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -20163,6 +20895,10 @@ export type ListInboxFoldersErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -20264,6 +21000,10 @@ export type CreateInboxFolderErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -20334,6 +21074,10 @@ export type DeleteInboxFolderErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -20411,6 +21155,10 @@ export type UpdateInboxFolderErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -20492,6 +21240,10 @@ export type DeleteInboxMessageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -20565,6 +21317,10 @@ export type GetInboxMessageErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -20650,6 +21406,10 @@ export type UpdateInboxMessageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -20728,6 +21488,10 @@ export type MoveInboxMessageErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -20812,6 +21576,10 @@ export type CopyInboxMessageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -20887,6 +21655,10 @@ export type ExpungeInboxFolderErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -20955,6 +21727,10 @@ export type GetInboxChangesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21020,6 +21796,10 @@ export type ListInboxAppPasswordsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -21108,6 +21888,10 @@ export type CreateInboxAppPasswordErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21177,6 +21961,10 @@ export type ListAppPasswordsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21238,6 +22026,10 @@ export type RevokeInboxAppPasswordErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -21316,6 +22108,10 @@ export type ListInboxesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -21453,6 +22249,10 @@ export type CreateInboxErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21520,6 +22320,10 @@ export type DeleteInboxErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21584,6 +22388,10 @@ export type GetInboxErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -21659,6 +22467,10 @@ export type UpdateInboxErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21724,6 +22536,10 @@ export type SimulateInboxMessageErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -21825,6 +22641,10 @@ export type ListInboxMessagesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -21887,6 +22707,10 @@ export type GetInboxAttachmentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -21953,6 +22777,10 @@ export type ReleaseRetiredAddressErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22011,6 +22839,10 @@ export type GetInboundScanPolicyErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22075,6 +22907,10 @@ export type UpdateInboundScanPolicyErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22133,6 +22969,10 @@ export type ListInboundDomainsErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22199,6 +23039,10 @@ export type GetInboundDomainErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22259,6 +23103,10 @@ export type UpdateInboundDomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22325,6 +23173,10 @@ export type CheckInboundDomainErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22385,6 +23237,10 @@ export type EnableInboundDomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22451,6 +23307,10 @@ export type DisableInboundDomainErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22514,6 +23374,10 @@ export type ListReceivingHostsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22574,6 +23438,10 @@ export type AddReceivingHostErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22645,6 +23513,10 @@ export type RemoveReceivingHostErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22706,6 +23578,10 @@ export type UpdateReceivingHostErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22776,6 +23652,10 @@ export type ListInboundSubdomainsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22836,6 +23716,10 @@ export type CreateInboundSubdomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -22903,6 +23787,10 @@ export type RemoveInboundSubdomainErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -22967,6 +23855,10 @@ export type GetInboundSubdomainErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23028,6 +23920,10 @@ export type UpdateInboundSubdomainErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23102,6 +23998,10 @@ export type ListInboundAddressesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23160,6 +24060,10 @@ export type CreateInboundAddressErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23234,6 +24138,10 @@ export type DeleteInboundAddressErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23300,6 +24208,10 @@ export type GetInboundAddressErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23363,6 +24275,10 @@ export type UpdateInboundAddressErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23435,6 +24351,10 @@ export type SetInboundAddressFlowErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23511,6 +24431,10 @@ export type ListInboundThreadsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23575,6 +24499,10 @@ export type CreateInboundThreadErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23651,6 +24579,10 @@ export type GetInboundThreadErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23711,6 +24643,10 @@ export type UpdateInboundThreadErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23790,6 +24726,10 @@ export type ListInboundMessagesErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -23874,6 +24814,10 @@ export type GetInboundMessageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -23943,6 +24887,10 @@ export type GetInboundAttachmentErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24009,6 +24957,10 @@ export type DownloadInboundAttachmentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -24097,6 +25049,10 @@ export type ListLogsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24177,6 +25133,10 @@ export type GetInboundOverviewErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24248,6 +25208,10 @@ export type ListInboundEndpointsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24314,6 +25278,10 @@ export type ReplyToInboundThreadErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -24400,6 +25368,10 @@ export type ListInboundEventsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24475,6 +25447,10 @@ export type ListInboundWebhooksErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24533,6 +25509,10 @@ export type CreateInboundWebhookErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -24604,6 +25584,10 @@ export type DeleteInboundWebhookErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24664,6 +25648,10 @@ export type GetInboundWebhookErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -24730,6 +25718,10 @@ export type UpdateInboundWebhookErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24790,6 +25782,10 @@ export type TestInboundWebhookErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -24856,6 +25852,10 @@ export type RedeliverInboundMessageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -24916,6 +25916,10 @@ export type RotateInboundWebhookSecretErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -24980,6 +25984,10 @@ export type RetryInboundWebhookDeliveryErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -25049,6 +26057,10 @@ export type ListInboundWebhookDeliveriesErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25109,6 +26121,10 @@ export type CreateWorkspaceErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -25175,6 +26191,10 @@ export type RenameCurrentWorkspaceErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25233,6 +26253,10 @@ export type ListWorkspaceMembersErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -25299,6 +26323,10 @@ export type InviteWorkspaceMemberErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25359,6 +26387,10 @@ export type RevokeWorkspaceInvitationErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -25426,6 +26458,10 @@ export type ListWorkspaceInvitationsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25489,6 +26525,10 @@ export type CreateWorkspaceInvitationErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25549,6 +26589,10 @@ export type RemoveWorkspaceMemberErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -25620,6 +26664,10 @@ export type UpdateWorkspaceMemberErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25686,6 +26734,10 @@ export type GetWorkspaceInvitationErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25749,6 +26801,10 @@ export type AcceptWorkspaceInvitationErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25809,6 +26865,10 @@ export type DeleteConnectionErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -25879,6 +26939,10 @@ export type GetConnectionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -25939,6 +27003,10 @@ export type CreateConnectionErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -26010,6 +27078,10 @@ export type ListConnectionRegionsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26068,6 +27140,10 @@ export type RefreshConnectionScanErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -26139,6 +27215,10 @@ export type ImportConnectionDomainsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26205,6 +27285,10 @@ export type RequestConnectionProductionAccessErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26266,6 +27350,10 @@ export type UpdateConnectionStackErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26324,6 +27412,10 @@ export type GetConnectionRegionStatusErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -26446,6 +27538,10 @@ export type VerifyConnectionErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26540,6 +27636,10 @@ export type GetOverviewSetupErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26619,6 +27719,10 @@ export type ListActivityErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -26713,6 +27817,10 @@ export type ContactSupportErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26771,6 +27879,10 @@ export type GetBillingErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -26849,6 +27961,10 @@ export type GetBillingUsageErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -26915,6 +28031,10 @@ export type ListBillingLedgerErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -26988,6 +28108,10 @@ export type ListBillingPaymentsErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -27051,6 +28175,10 @@ export type GetBillingPaymentErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -27118,6 +28246,10 @@ export type CreateBillingTopUpErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -27192,6 +28324,10 @@ export type CreateBillingTopUpLinkErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -27257,6 +28393,10 @@ export type UpdateBillingAutoRechargeErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -27315,6 +28455,10 @@ export type DeleteBillingPaymentMethodErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
@@ -27379,6 +28523,10 @@ export type CreateBillingCardSetupErrors = {
     /**
      * Request failed; use error.code and requestId to diagnose.
      */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
     403: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
@@ -27440,6 +28588,10 @@ export type SendFeedbackErrors = {
      * Request failed; use error.code and requestId to diagnose.
      */
     401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
     /**
      * Request failed; use error.code and requestId to diagnose.
      */

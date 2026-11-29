@@ -81,7 +81,6 @@ export async function endpointRows(db: DbExecutor, w: string, q: { name?: string
 }
 /** Held when the approval that created or changed it was removed. Its URL is write-only, so resuming takes the URL again; a forward shows its address. */
 const needsUrl = (r: Pick<EndpointRow, 'paused' | 'reconfirm' | 'type'>) => r.paused && r.reconfirm && r.type !== 'forward';
-const iso = (v: string | Date | null) => (v === null ? null : new Date(v).toISOString());
 type EndpointStatus = 'ready' | 'pending' | 'expired' | 'declined' | 'paused';
 export function endpointStatus(r: Pick<EndpointRow, 'type' | 'paused' | 'verified' | 'declined_at' | 'expires_at'>): EndpointStatus {
   const expired = r.type === 'forward' && !r.verified && !r.declined_at && r.expires_at !== null && new Date(r.expires_at).getTime() <= Date.now();
@@ -149,12 +148,12 @@ export async function endpointView(runtime: Runtime, w: string, r: EndpointRow):
   const payload = endpointPayloads[r.type].signature(name).replace(/^endpoints\.[^(]+/, call);
   const nextStep = {
     ready: r.type === 'forward' ? `Call it from a rule: ${payload}. Or forward a route's mail to it: add forward:${name} to the route's to.` : `Call it from a rule: ${payload}.`,
-    pending: `Waiting for ${target} to open the confirmation link (expires ${iso(r.expires_at)}). Only the recipient can confirm. A route or rule may name it meanwhile: mail received from the moment they choose Allow is forwarded, never mail received before. Resend with sendEndpointVerification if it was lost.`,
+    pending: `Waiting for ${target} to open the confirmation link (expires ${isoTime(r.expires_at)}). Only the recipient can confirm. A route or rule may name it meanwhile: mail received from the moment they choose Allow is forwarded, never mail received before. Resend with sendEndpointVerification if it was lost.`,
     expired: `The confirmation link expired. Send a new one with sendEndpointVerification.`,
-    declined: `${target} declined or stopped forwards. A new request is possible 30 days after ${iso(r.declined_at)}.`,
+    declined: `${target} declined or stopped forwards. A new request is possible 30 days after ${isoTime(r.declined_at)}.`,
     paused: needsUrl(r) ? `Deliveries were held when the approval that created or changed this endpoint was removed. Resume by sending its URL again: updateEndpoint { "url": "…", "paused": false }.` : `Deliveries are held. Resume with updateEndpoint { "paused": false }.`,
   }[status];
-  return { id: r.id, name, type: r.type, status, call, target, policy, expiresAt: status === 'pending' || status === 'expired' ? iso(r.expires_at) : null, requestFrom: r.type === 'forward' ? r.request_from : null, nextStep, createdAt: iso(r.created_at)! };
+  return { id: r.id, name, type: r.type, status, call, target, policy, expiresAt: status === 'pending' || status === 'expired' ? isoTime(r.expires_at) : null, requestFrom: r.type === 'forward' ? r.request_from : null, nextStep, createdAt: isoTime(r.created_at)! };
 }
 const missingEndpoint = (name: string) => new ApiError(404, 'NOT_FOUND', `No endpoint named ${name}. List them with listEndpoints.`);
 

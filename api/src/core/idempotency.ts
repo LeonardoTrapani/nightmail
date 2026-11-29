@@ -155,6 +155,7 @@ export const AUTHENTICATED_CREATES = [
   /^\/v1\/template-assets\/import$/,
   /^\/v1\/routing\/routes$/,
   /^\/v1\/(?:rules\/recipes|workspaces|audience-query\/plan|feedback)$/,
+  /^\/v1\/workspaces\/current\/(?:invitations|members)$/,
   // A retried top-up returns the same Checkout link or charge instead of starting a second payment.
   /^\/v1\/billing\/(?:top-ups|top-up-links)$/,
 ];

@@ -1,15 +1,14 @@
 import { createHmac } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
-import { digest } from '../core/http.js';
+import { digest, isoTime } from '../core/http.js';
 import { log } from '../log.js';
 import type { Runtime } from '../core/types.js';
 import { analyticsStore, ANALYTICS_ROOT } from './traffic.js';
 import type { AnalyticsRow } from './routes.js';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
-const iso = (ms: number) => new Date(ms).toISOString();
-export const partition = (ms: number) => 'dt=' + iso(ms).slice(0,10) + '/h=' + iso(ms).slice(11,13);
+export const partition = (ms: number) => 'dt=' + isoTime(ms).slice(0,10) + '/h=' + isoTime(ms).slice(11,13);
 const milestones = new Set(['signed_up','domain_verified','first_send']);
 // Anyone can post, and most dimensions are free-form (referrer host, UTM tags, path slugs, click targets): bound an hour's
 // rows, visitor codes and memory. Past a metric's group limit the rest of its events fold into one overflow group.
@@ -20,7 +19,7 @@ type Group = { metric: string; dimensions: Dimensions; events: number; ids: Set<
 
 /** Reread every compacted part for this hour: interrupted deletes and late batches may produce overlapping parts. */
 export async function rollupHour(runtime: Runtime, ms: number) {
-  const hour = iso(ms), prefix = ANALYTICS_ROOT + 'events/' + partition(ms) + '/', store = analyticsStore(runtime);
+  const hour = isoTime(ms), prefix = ANALYTICS_ROOT + 'events/' + partition(ms) + '/', store = analyticsStore(runtime);
   // Optimistic compare-and-swap: no Postgres connection is held while we read object storage.
   const previous = (await runtime.db.execute<{ snapshot: string }>(sql`SELECT snapshot FROM analytics_hours WHERE hour=${hour}`)).rows[0]?.snapshot;
   const keys: string[] = [];
@@ -95,7 +94,7 @@ export function exportRange(from: string | undefined, to: string | undefined, gr
   const a = parse(from), b = parse(to), unit = grain === 'day' ? DAY : HOUR;
   if (!['hour','day'].includes(grain) || !Number.isFinite(a+b) || a%unit || b%unit || b<=a || b-a>31*DAY)
     throw new ApiError(422,'VALIDATION_FAILED','Use UTC grain-aligned from and to bounds, at most 31 days apart, and grain hour or day.');
-  return { from:iso(a), to:iso(b), grain };
+  return { from:isoTime(a), to:isoTime(b), grain };
 }
 export async function exportRollups(runtime: Runtime, range: ReturnType<typeof exportRange>) {
   const { from,to,grain } = range;
@@ -113,13 +112,13 @@ export async function pushDue(runtime: Runtime, now: number) {
   const push = runtime.config.analyticsPush;
   if (!push) return;
   for (let i=0;i<24;i++) {
-    const { rows:[job] } = await runtime.db.execute<{hour:Date;revision:number;attempts:number}>(sql`UPDATE analytics_hours SET attempts=attempts+1,push_after=${iso(now+300_000)}
-      WHERE hour=(SELECT hour FROM analytics_hours WHERE push_after<=${iso(now)} ORDER BY push_after,hour LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING hour,revision,attempts`);
+    const { rows:[job] } = await runtime.db.execute<{hour:Date;revision:number;attempts:number}>(sql`UPDATE analytics_hours SET attempts=attempts+1,push_after=${isoTime(now+300_000)}
+      WHERE hour=(SELECT hour FROM analytics_hours WHERE push_after<=${isoTime(now)} ORDER BY push_after,hour LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING hour,revision,attempts`);
     if (!job) break;
-    const ms = new Date(job.hour).getTime(), hour=iso(ms);
+    const ms = new Date(job.hour).getTime(), hour=isoTime(ms);
     let ok = false;
     try {
-      const data = await exportRollups(runtime,{grain:'hour',from:hour,to:iso(ms+HOUR)});
+      const data = await exportRollups(runtime,{grain:'hour',from:hour,to:isoTime(ms+HOUR)});
       const body = JSON.stringify({ ...data, revision:job.revision }), timestamp=String(Math.floor(Date.now()/1000));
       const signature = createHmac('sha256',push.secret).update(timestamp+'.'+body).digest('hex');
       // Workers refuse redirect:'error'; 'manual' never follows, and a 3xx is not ok, so it retries.
@@ -127,7 +126,7 @@ export async function pushDue(runtime: Runtime, now: number) {
         headers:{'content-type':'application/json','x-nightmail-timestamp':timestamp,'x-nightmail-signature':'sha256='+signature},body});
       ok=response.ok; await response.body?.cancel();
     } catch { /* Retry the hour from the durable queue. Never log the destination, body or secret. */ }
-    const next = ok ? null : iso(now+Math.min(24,2**Math.min(job.attempts-1,5))*HOUR);
+    const next = ok ? null : isoTime(now+Math.min(24,2**Math.min(job.attempts-1,5))*HOUR);
     await runtime.db.execute(sql`UPDATE analytics_hours SET push_after=${next} WHERE hour=${hour} AND revision=${job.revision} AND attempts=${job.attempts}`);
     if (!ok) log('warn',{code:'ANALYTICS_PUSH_RETRY',hour,attempt:job.attempts});
   }

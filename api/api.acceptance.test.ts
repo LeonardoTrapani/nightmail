@@ -761,7 +761,9 @@ test('ritual regex tests run on a bounded matcher: its state is charged as steps
   }
 });
 test('MCP: every API operation is a tool or a documented human step, and docs/mcp-coverage.md is generated',async()=>{
-  const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
+  const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,READ_ONLY_POSTS,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
+  assert.ok((spec.paths as Json)['/v1/emails/send']?.post?.responses?.['402'], 'OpenAPI documents 402 BALANCE_EXHAUSTED');
+  assert.ok(READ_ONLY_POSTS.has('checkEmail'), 'checkEmail stays in shared READ_ONLY_POSTS');
   const markdown=coverageMarkdown(catalog,spec as Json);assert.doesNotMatch(markdown,/UNCOVERED/);assert.equal(String(await readFile(new URL('../docs/mcp-coverage.md',import.meta.url))),markdown,'Run bun run mcp:coverage');
   // Tools that return received mail, or text derived from it, carry the untrusted-content notice.
   // So do an email's events and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
@@ -3291,10 +3293,13 @@ test('an MCP client name is shown as one short line of the characters that are d
     const names:Record<string,string>={long:`Desk\u202E\u2066 hel\u200Bper\u2069\u202C\r\n\u0007notes ${'x'.repeat(400)}`,
       shaped:'\u200D👩\u200D💻 ❤\uFE0F\uFE0F می\u200Cخواهم Sup\u00ADport\u034F\u200D',blank:'\u034F\u00AD\u206A',cells:'\u2800 \u3164\u{E0041}\uFEFF'};
     for(const [id,name] of Object.entries(names)) await db.query("INSERT INTO nightmail_expired_approvals(id,user_id,client_id,name,scopes,created_at,updated_at) VALUES($1,$2,$1,$3,'{bane:read}',now(),now())",['legacy_name_'+id,manager.userId,name]);
+    await db.query("INSERT INTO nightmail_expired_approvals(id,user_id,client_id,name,scopes,created_at,updated_at) VALUES($1,$2,$1,'Hosted Agent','{openid,nightmail:read,nightmail:send}',now(),now())",['hosted_expired_scopes',manager.userId]);
     const [{drizzle},{loadConfig},{createApp}]=await Promise.all([import('drizzle-orm/node-postgres'),import('./src/config.js'),import('./src/app.js')]);
     const runtime:import('./src/core/types.js').Runtime={config:loadConfig({...process.env,PUBLIC_URL:PUBLIC_ORIGIN}),db:drizzle(db),snsCertificateState:new SnsCertificateState(),storage:{async put(){throw Error('unused');},async get(){throw Error('unused');},async delete(){throw Error('unused');}}};
-    const {data}=await (await createApp().fetch(new Request(PUBLIC_ORIGIN+'/v1/agents?includeInactive=true',{headers:{cookie:manager.cookie}}),runtime)).json() as {data:{id:string;name:string|null}[]};
+    const {data}=await (await createApp().fetch(new Request(PUBLIC_ORIGIN+'/v1/agents?includeInactive=true',{headers:{cookie:manager.cookie}}),runtime)).json() as {data:{id:string;name:string|null;permissions:string[]}[]};
     const shown=(id:string)=>data.find(g=>g.id==='legacy_name_'+id)?.name;
+    assert.deepEqual(data.find(g=>g.id==='legacy_name_long')?.permissions,['read']);
+    assert.deepEqual(data.find(g=>g.id==='hosted_expired_scopes')?.permissions,['read','send']);
     const label=`Desk helper notes ${'x'.repeat(142)}`;
     assert.equal(label.length,160);
     assert.equal(shown('long'),label,'Reordering marks, invisible and control characters go; the name is cut at 160.');
@@ -4553,6 +4558,12 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         await pool.query('DELETE FROM workspace_invitations WHERE id=$1', [made.id]);
         await pool.query('UPDATE nightmail_users SET email_verified=true WHERE id=$1', [member.userId]);
         error(await invite(), 409, 'ALREADY_INVITED_OR_MEMBER');
+        for (const resource of ['invitations', 'members']) {
+          const key = unique('idem-invite'), target = address().toLowerCase();
+          const first = ok(await local('POST', `${base}/${resource}`, { email: target, role: 'member' }, owner.cookie, { ...select(owner.org.id), 'idempotency-key': key }), 201);
+          const replay = ok(await local('POST', `${base}/${resource}`, { email: target, role: 'member' }, owner.cookie, { ...select(owner.org.id), 'idempotency-key': key }), 201);
+          assert.equal(replay.id, first.id, `${resource} create replays 201 with Idempotency-Key`);
+        }
       });
       await mx.test('deprecation notices preserve invitation responses and count only the older route', async t => {
         const owner = await workspaceFixture(address(), true);
@@ -16879,7 +16890,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       const kept = ['createAgentToken', 'createApiKey', 'updateApiKey', 'createContact', 'createContactList', 'createNewsletter', 'createSegment', 'createTopic', 'previewContactImport', 'planAudienceMutation', 'createCampaignTemplate',
         'uploadTemplateAsset', 'importTemplateImage', 'uploadAttachment', 'uploadAttachmentBytes', 'createCampaign', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'createWebhook',
         'createRoute', 'createRuleFromRecipe', 'createEndpoint', 'createInboxConnection', 'createInbox', 'createInboxFolder', 'createInboxAppPassword', 'createInboundSubdomain', 'createInboundAddress', 'createInboundWebhook',
-        'createWorkspace', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink'];
+        'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink'];
       assert.deepEqual([...routes.keys()].sort(), [...expires, ...kept].sort(), 'every route that takes an Idempotency-Key is classified');
       // Paths one step off a send route.
       const near = ['/v1/campaigns/id1/id2/test', '/v1/campaigns/test', '/v1/domains/id1/id2/test-send', '/v1/inbound/threads/id1', '/v1/inbound/threads/id1/id2/reply',

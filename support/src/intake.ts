@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
-import { nightmailApi, NightmailError, senderOf, type InboundMessage } from './nightmail.js';
+import { NIGHTMAIL_TIMEOUT_MS, nightmailApi, NightmailError, senderOf, timeoutSignal, type InboundMessage } from './nightmail.js';
 import type { Env } from './env.js';
-import { attachmentLink, safeName, storeImage } from './attachments.js';
+import { attachmentLink, readCapped, safeName, storeImage } from './attachments.js';
 import { cleanImage, ImageRejected, IMAGE_TYPES, MAX_IMAGE_BYTES } from './image.js';
 import { countToday, holdOverCap, mailAllowed, ticketAllowed } from './limits.js';
 import { fileTicket, INTAKE_MODEL, ticketEmail, type FiledTicket, type TicketContext } from './tickets.js';
@@ -21,6 +21,7 @@ export const INTAKE = { abuse: { type: 'abuse_report', severity: 'P3', label: 'a
 export type Mailbox = keyof typeof INTAKE;
 const MAX_FILES = 5;
 const MAX_IMAGE_ATTEMPTS = 3; // Optional evidence, not a retry limit on the message or any of its obligations.
+const MAX_ERROR_BYTES = 64 * 1024;
 type Incoming = { threadId: string; messageId: string; mailbox: Mailbox; address?: string | null };
 type Decision = {
   message?: InboundMessage; admission?: Awaited<ReturnType<typeof mailAllowed>>;
@@ -108,9 +109,12 @@ export class SupportIntake extends DurableObject<Env> {
   private async send(request: Send, credential: string | undefined, secret: string) {
     if (!credential) throw new MissingSecret(secret);
     const response = await external(this.env.BANE_API.fetch(`${this.env.NIGHTMAIL_ORIGIN}${request.path}`, { method: 'POST',
-      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json', 'idempotency-key': request.key, 'user-agent': 'nightmail-support' }, body: JSON.stringify(request.body) }));
+      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json', 'idempotency-key': request.key, 'user-agent': 'nightmail-support' }, body: JSON.stringify(request.body),
+      signal: timeoutSignal(NIGHTMAIL_TIMEOUT_MS) }));
     if (!response.ok) {
-      const body = await response.json<{ error?: { code?: string; requestId?: string } }>().catch(() => null);
+      const bytes = await readCapped(response.body, MAX_ERROR_BYTES).catch(() => null);
+      let body: { error?: { code?: string; requestId?: string } } | null = null;
+      if (bytes) try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { /* not JSON */ }
       throw new NightmailError(response.status, body?.error?.code ?? 'NIGHTMAIL_ERROR', 'Intake send failed', body?.error?.requestId ?? response.headers.get('x-request-id'), response.headers.get('retry-after'));
     }
     await response.body?.cancel();

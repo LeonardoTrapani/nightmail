@@ -4,7 +4,7 @@ import { ApiError, denied, errors, requiredOf } from '../core/errors.js';
 import { IdParams, response, security } from '../core/http.js';
 import type { App, Ctx } from '../core/types.js';
 import {protectedResourceMetadata} from '../auth/oidc-resource.js';
-import { productName } from '../brand.js';
+import { oauthScopePrefixes, productName } from '../brand.js';
 export {authorizeResource as withMcpAuthorization,externalMcpGrant as getMcpGrantActor,approvalUse} from '../auth/oidc-resource.js';
 import {auditContext,auditInsert} from '../auth/audit.js';
 import {AgentTokenRecord} from '../auth/keys.js';
@@ -100,11 +100,12 @@ export function registerMcpAuth(app:App) {
     const user=owner(c),a=c.get('actor'),w=a.workspaceId,all=c.req.valid('query').includeInactive==='true';
     const admin=a.role==='owner'||a.role==='admin',live=all?sql``:sql`AND t.revoked_at IS NULL AND t.expires_at>now()`;
     const status=sql`CASE WHEN g.revoked THEN 'revoked' WHEN NOT nightmail_approval_active(g) THEN 'expired' ELSE 'active' END`;
+    const scopePrefixes=oauthScopePrefixes.map(prefix=>`${prefix}:`);
     const {rows}=await c.env.db.execute<AgentRow>(sql`
       WITH agents AS (
         SELECT g.id,g.user_id,g.client_id,g.client_id AS name,g.profile,g.permissions,g.workspace_id,g.created_at,g.last_used_at,${status} AS status,true AS own
           FROM nightmail_resource_grants g WHERE g.user_id=${user} ${all?sql``:sql`AND nightmail_approval_active(g)`}
-        ${all?sql`UNION ALL SELECT e.id,e.user_id,e.client_id,e.name,NULL,ARRAY(SELECT substr(s,6) FROM unnest(e.scopes) s WHERE s LIKE 'bane:%'),NULL,e.created_at,NULL,'expired',true FROM nightmail_expired_approvals e WHERE e.user_id=${user}`:sql``}
+        ${all?sql`UNION ALL SELECT e.id,e.user_id,e.client_id,e.name,NULL,ARRAY(SELECT substr(s,length(p)+1) FROM unnest(e.scopes) s,unnest(${sql.param(scopePrefixes)}::text[]) p WHERE left(s,length(p))=p),NULL,e.created_at,NULL,'expired',true FROM nightmail_expired_approvals e WHERE e.user_id=${user}`:sql``}
         UNION ALL SELECT g.id,g.user_id,g.client_id,g.client_id,g.profile,g.permissions,NULL,g.created_at,g.last_used_at,${status},false
           FROM nightmail_resource_grants g WHERE ${admin} AND g.user_id<>${user} ${all?sql``:sql`AND nightmail_approval_active(g)`} AND EXISTS(SELECT FROM agent_tokens t WHERE t.workspace_id=${w} AND t.grant_id=g.id ${live})
         ORDER BY 11 DESC,8 DESC LIMIT 200)

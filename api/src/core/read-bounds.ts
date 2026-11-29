@@ -13,8 +13,6 @@ export const READ_MAX_ACTIVE_PER_WORKSPACE = 2;
 export const READ_MAX_WAITING_PER_WORKSPACE = 4;
 /** Maximum total queued bounded reads across all workspaces before answering retryable 503. */
 export const READ_MAX_WAITERS = 32;
-/** Backwards-compatible alias for the estimated working memory of one 512 KiB bounded read. */
-export const READ_RESERVATION_BYTES = 2 * 1024 * 1024;
 
 /** Tunable read-pool deadlines (exported for tests). */
 export const READ_POOL_LIMITS = {

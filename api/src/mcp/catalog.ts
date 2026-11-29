@@ -75,7 +75,7 @@ const EXCLUDED = new Set<string>(['receiveSesSnsEvent', 'receiveCloudFormationSn
 // Self-hosted SES region writes: Hosted always refuses these with 409 CONNECTION_MANAGED_REGION.
 const SELF_HOSTED_ONLY = new Set(['configureRegion', 'provisionRegion', 'configureRegionAutoValidation']);
 // POST operations that change nothing: no confirm argument, read-only hint, read permission.
-const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule', 'queryAudience', 'previewSegment', 'previewEmail', 'checkEmail']);
+export const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule', 'queryAudience', 'previewSegment', 'previewEmail', 'checkEmail']);
 // Writes whose calls need no confirm argument. Access to every operation is decided by its
 // REST permission below, never by the HTTP method; confirm=true marks only state changes.
 const NO_CONFIRM = new Set(['planAudienceMutation', 'sendFeedback']);

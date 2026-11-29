@@ -1,6 +1,6 @@
 import { createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
-import { id } from '../core/http.js';
+import { id, isoTime } from '../core/http.js';
 import { log } from '../log.js';
 import type { Config, Database, DbExecutor, JobHandler, Runtime } from '../core/types.js';
 import { productName } from '../brand.js';
@@ -269,7 +269,6 @@ export async function queueSignupsReconcile(runtime: Runtime) {
   if (gone) log('warn', { code: 'CUSTOMERS_LIST_MISSING', workspaceId: customers, listId: gone.list_id });
 }
 
-const iso = (at: string) => new Date(at).toISOString();
 /** A name as a contact's: one line of visible text with a letter, no address or link, at most 200 characters; else none. */
 function contactName(raw: string | null | undefined) {
   const name = (raw ?? '').normalize('NFC').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 200).trim();
@@ -299,20 +298,20 @@ async function syncAddress(db: Database, list: SignupsList, address: string): Pr
     if (signup) {
       // They asked on the waitlist first when the sign-up consumed a row; else signing up was the asking.
       const result = await upsertListContact(tx, list, list.listId, { email: address, name: contactName(signup.name),
-        properties: { status: 'signed_up', ...byAddress, signed_up_at: iso(signup.at), ...signup.joinedAt ? { joined_at: iso(signup.joinedAt) } : {},
-          ...signup.attempts !== null ? { attempts: signup.attempts } : {}, ...signup.letInAt ? { let_in_at: iso(signup.letInAt) } : {} },
-        consent: signup.joinedAt ? waitlistConsent(signup.joinedAt) : { source: `${productName} sign-up`, evidence: 'Signed up for an account with this verified address.', occurredAt: iso(signup.at) } });
+        properties: { status: 'signed_up', ...byAddress, signed_up_at: isoTime(signup.at)!, ...signup.joinedAt ? { joined_at: isoTime(signup.joinedAt)! } : {},
+          ...signup.attempts !== null ? { attempts: signup.attempts } : {}, ...signup.letInAt ? { let_in_at: isoTime(signup.letInAt)! } : {} },
+        consent: signup.joinedAt ? waitlistConsent(signup.joinedAt) : { source: `${productName} sign-up`, evidence: 'Signed up for an account with this verified address.', occurredAt: isoTime(signup.at)! } });
       return { result, version: waiting?.version ?? null, attempts: waiting?.attempts ?? null };
     }
     if (!waiting) return { result: 'gone' as const, version: null, attempts: null };
     const result = await upsertListContact(tx, list, list.listId, { email: address, name: contactName(waiting.name), fromWaitlist: true,
-      properties: { status: waiting.letInAt ? 'let_in' : 'waiting', ...byAddress, joined_at: iso(waiting.joinedAt), attempts: waiting.attempts, ...waiting.letInAt ? { let_in_at: iso(waiting.letInAt) } : {} },
+      properties: { status: waiting.letInAt ? 'let_in' : 'waiting', ...byAddress, joined_at: isoTime(waiting.joinedAt)!, attempts: waiting.attempts, ...waiting.letInAt ? { let_in_at: isoTime(waiting.letInAt)! } : {} },
       consent: waitlistConsent(waiting.joinedAt) });
     return { result, version: waiting.version, attempts: waiting.attempts };
   });
 }
 // They asked for access: subscribed from when they first asked, unless they decided otherwise since.
-const waitlistConsent = (joinedAt: string) => ({ source: `${productName} waitlist`, evidence: 'Asked for access by signing in with this verified address while sign-ups were closed, and joined the waitlist.', occurredAt: iso(joinedAt) });
+const waitlistConsent = (joinedAt: string) => ({ source: `${productName} waitlist`, evidence: 'Asked for access by signing in with this verified address while sign-ups were closed, and joined the waitlist.', occurredAt: isoTime(joinedAt)! });
 
 const BATCH = 100, RUN_MS = 10_000;
 type Counts = Partial<Record<ListContactResult | 'removed' | 'skipped', number>>;
@@ -435,7 +434,7 @@ async function writeCustomer(db: Database, workspaceId: string, listId: string, 
     const { rows: [written] } = await tx.execute<Written>(sql`SELECT workspace_id,list_id,email FROM nightmail_customers WHERE user_id=${userId}`);
     // No longer qualifies (taken off as one that left), or written meanwhile.
     if (!account || (written?.workspace_id === workspaceId && written.list_id === listId && written.email === account.email)) return 'skipped';
-    const since = iso(account.signed_up ?? account.created_at);
+    const since = isoTime(account.signed_up ?? account.created_at)!;
     const result = await upsertListContact(tx, { workspaceId }, listId, { email: account.email, name: contactName(account.signup_name ?? account.name), consentAgain: true,
       properties: { ...await addressProperties(account.email), signed_up_at: since, joined_via: account.signed_up ? 'sign-up' : 'admitted' }, consent: customerConsent(since) });
     if (result === 'no_list') return result;
