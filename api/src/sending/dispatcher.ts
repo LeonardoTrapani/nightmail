@@ -13,7 +13,7 @@ import { outbound } from '../screening/calls.js';
 import { SEND_LIMITS } from './limits.js';
 import { SesBodyError } from '../ses/body.js';
 import { withMemory, sendReservation } from '../core/isolate-memory.js';
-import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, loadDispatchTransport, initialGate } from './quota.js';
+import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, shardLeaseSize, loadDispatchTransport, initialGate } from './quota.js';
 import { type SendUnit, type BulkPlan, sendUnits, bulkKey, bulkRequest, emailTags, trackingOverrides, BULK_MAX_ENTRIES, BULK_REFUSED_MS } from './bulk.js';
 import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue } from './claim.js';
 
@@ -501,9 +501,12 @@ async function dispatchPrepared(base: Runtime, lane: Lane, prepared: Prepared[])
   let busyUntil: number | undefined;
   const busyWake = () => { busyUntil ??= Date.now() + CLAIM_BUSY_MS; counters.paceRetryAt = Math.min(counters.paceRetryAt ?? Infinity, busyUntil); };
   const ordered = interleaveByOwner(prepared, item => item.snapshot.kind, item => item.mail.workspaceId, counters.batches + (options.shard?.index ?? 0));
-  // Campaign copies that can share a SendBulkEmail call go out together (src/sending/bulk.ts), each call at most a
-  // second of this shard's marketing rate; a group still claims at most sendConcurrency provider calls.
-  const bulkLimit = (gate.bulkRefusedUntil ?? 0) > Date.now() ? 1 : Math.min(BULK_MAX_ENTRIES, Math.floor(marketingShardRate(gate, options.shard, lane.pacing)));
+  // Campaign copies that can share a SendBulkEmail call go out together (src/sending/bulk.ts), each call at most two
+  // seconds of this shard's marketing rate (bounded by one second of the account's rate and BULK_MAX_ENTRIES, well
+  // inside MAX_PRE_SEND_MS); a group still claims at most sendConcurrency provider calls.
+  const mktShardRate = marketingShardRate(gate, options.shard, lane.pacing);
+  const mktAccountRate = marketingShardRate(gate, undefined, lane.pacing);
+  const bulkLimit = (gate.bulkRefusedUntil ?? 0) > Date.now() ? 1 : Math.min(BULK_MAX_ENTRIES, Math.floor(mktAccountRate), Math.floor(mktShardRate * 2));
   const units = sendUnits(ordered, bulkLimit, item => item.owner.bulk ? bulkKey(item, clientOf(item)) : undefined);
   for (const calls of chunk(units, options.sendConcurrency)) {
     const candidates = calls.flatMap(unit => unit.items);
@@ -625,7 +628,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   const pacing: Pacing = { rateFactor: runtime.config.dispatch.rateFactor, txReservePercent: runtime.config.dispatch.txReservePercent ?? 15, targetRate: runtime.config.dispatch.targetRate, live: !isSimulatedSes(runtime) };
   const held = { recipients: 0 };
   const runClients = new Map<string, SESv2Client>();
-  const lane: Lane = { attachmentBytes:0,advanced:0,deferred: [], gate, pacing, shadowOn: !!runtime.config.shadow, held, finishing: new Map(), send: pacedSender(gate, options, pacing, counters, held), record: outcomeRecorder(ready => recordBatch(runtime, lane, ready)), counters, phase, options: { ...options, batchSize: options.batchSize ?? 24, sendConcurrency: options.sendConcurrency ?? 6, quotaRefreshMs: options.quotaRefreshMs ?? QUOTA_REFRESH_MS } };
+  const lane: Lane = { attachmentBytes:0,advanced:0,deferred: [], gate, pacing, shadowOn: !!runtime.config.shadow, held, finishing: new Map(), send: pacedSender(gate, options, pacing, counters, held), record: outcomeRecorder(ready => recordBatch(runtime, lane, ready)), counters, phase, options: { ...options, batchSize: options.batchSize ?? (runtime.config.dispatch.bulk ? shardLeaseSize(gate.quota?.maxSendRate, options.shard?.count ?? 1, true) : 24), sendConcurrency: options.sendConcurrency ?? 6, quotaRefreshMs: options.quotaRefreshMs ?? QUOTA_REFRESH_MS } };
   // The owner cursor rotates where each lease starts, so every owner gets a turn, but a lease
   // never wraps past the last owner. One that started after the cursor and reached the end
   // empty-handed has not looked at the owners before it: with exactly a lease's worth of owners

@@ -14,6 +14,7 @@ import { eventTypes, type EventType, snsReceipts, type PublishedEvent, events, w
 import { now, scoped, publishEvent } from '../webhooks/crypto.js';
 
 export const loadSendingOps = lazyModule(() => import('../sending/events.js'));
+const loadStanding = lazyModule(() => import('../standing/engine.js'));
 export const eventSchema = z.object({ id: z.string(), type: z.enum(eventTypes), createdAt: z.string(), workspaceId: z.string(), region: z.string().nullable(), data: EmailEventData }).openapi('Event');
 export function verifySesAccount(runtime: Runtime, message: unknown, topicArn: string) {
   const accountId = (message as { mail?: { sendingAccountId?: unknown } } | null)?.mail?.sendingAccountId;
@@ -87,14 +88,14 @@ export function routineInput(item: FeedbackItem, enqueueOther = false): RoutineI
  */
 export async function ingestFeedbackBatch(runtime: Runtime, items: FeedbackItem[]): Promise<{ ok: boolean; error?: string }[]> {
   const { ingestRoutineSesEvents } = await loadSendingOps();
+  const standing = runtime.config.multiTenant && items.some(item => !simulatedTopic(item.topicArn) && item.message?.source === 'aws.ses') ? await loadStanding() : null;
   const outcomes: { ok: boolean; error?: string }[] = items.map(() => ({ ok: false }));
   const group: { index: number; input: RoutineIngress }[] = [];
   const other: { index: number; item: FeedbackItem; workspaceId: string }[] = [];
   for (const [index, item] of items.entries()) {
     // An SES tenant status change from EventBridge, published to the pool's own feedback topic (src/standing/engine.ts).
     // A database failure propagates, so the queue redelivers it.
-    const standing = runtime.config.multiTenant && !simulatedTopic(item.topicArn) && item.message?.source === 'aws.ses' ? await import('../standing/engine.js') : null;
-    const tenantEvent = standing?.tenantStatusEvent(item.message);
+    const tenantEvent = standing && !simulatedTopic(item.topicArn) && item.message?.source === 'aws.ses' ? standing.tenantStatusEvent(item.message) : null;
     if (standing && tenantEvent) {
       const refused = await standing.ingestTenantStatus(runtime, tenantEvent, item);
       outcomes[index] = refused ? { ok: false, error: refused } : { ok: true }; continue;

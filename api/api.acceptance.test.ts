@@ -26044,11 +26044,14 @@ describe('Operational configuration and public event boundaries', () => {
         // from where it stopped, and neither draws on the manual budget (nothing was asked for by hand).
         ok(await local('PATCH', path, { paused: true }));
         const parked = ['spent', 'partial'].map(label => `whd_${unique(label).replaceAll('-', '')}`);
-        for (const [i, deliveryId] of parked.entries()) await db.query(`INSERT INTO operation_deliveries(id,workspace_id,webhook_id,event_id,payload,status,attempt_count,generation,last_error)
-          VALUES ($1,$2,$3,$4,$5,'paused',$6,2,'ENDPOINT_PAUSED')`, [deliveryId, runtime.config.workspaceId, endpoint.id, `evt_parked_${i}_${deliveryId}`, JSON.stringify({ id: `evt_parked_${i}_${deliveryId}`, type: 'email.delivered', createdAt: new Date().toISOString(), workspaceId: runtime.config.workspaceId, region: null, data: {} }), i === 0 ? 10 : 4]);
+        for (const [i, deliveryId] of parked.entries()) await db.query(`INSERT INTO operation_deliveries(id,workspace_id,webhook_id,event_id,payload,status,attempt_count,generation,last_error,last_status_code)
+          VALUES ($1,$2,$3,$4,$5,'paused',$6,2,'ENDPOINT_PAUSED',503)`, [deliveryId, runtime.config.workspaceId, endpoint.id, `evt_parked_${i}_${deliveryId}`, JSON.stringify({ id: `evt_parked_${i}_${deliveryId}`, type: 'email.delivered', createdAt: new Date().toISOString(), workspaceId: runtime.config.workspaceId, region: null, data: {} }), i === 0 ? 10 : 4]);
         ok(await local('PATCH', path, { paused: false }));
         assert.deepEqual((await db.query('SELECT status, last_error, generation FROM operation_deliveries WHERE id=$1', [parked[0]])).rows, [{ status: 'failed', last_error: 'WEBHOOK_RETRIES_EXHAUSTED', generation: 2 }]);
-        assert.deepEqual((await db.query('SELECT status, generation FROM operation_deliveries WHERE id=$1', [parked[1]])).rows, [{ status: 'pending', generation: 3 }]);
+        assert.deepEqual((await db.query('SELECT status, last_error, last_status_code, generation FROM operation_deliveries WHERE id=$1', [parked[1]])).rows, [{ status: 'pending', last_error: null, last_status_code: null, generation: 3 }]);
+        const resumedDetail = ok(await local('GET', `${path}/deliveries/${parked[1]}`));
+        assert.equal(resumedDetail.lastError, null);
+        assert.equal(resumedDetail.lastStatusCode, null);
         assert.deepEqual((await db.query("SELECT attempts, payload->>'generation' AS generation FROM jobs WHERE workspace_id=$1 AND type='operation.webhook' AND status='pending' AND payload->>'deliveryId' = ANY($2)", [runtime.config.workspaceId, parked])).rows, [{ attempts: 4, generation: '3' }]);
         assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0].used, (await import('./src/core/jobs.js')).MANUAL_DELIVERY_BUDGET);
         throw rollback;
@@ -43349,6 +43352,83 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query("UPDATE mailbox_webhook_deliveries SET last_redelivery_at=now()-interval '11 minutes' WHERE id=$1",[delivery.id]);
         await db.query('UPDATE mailbox_manual_delivery_budget SET used=1000 WHERE workspace_id=$1',[wid]);error(await local('POST',path,{}),429,'WEBHOOK_REDELIVERY_LIMIT');assert.equal((await db.query('SELECT status FROM mailbox_webhook_deliveries WHERE id=$1',[delivery.id])).rows[0].status,'delivered');
       });
+      await t.test('routing: inbound webhook inline body truncation avoids mid-UTF-8 U+FFFD corruption across emoji and CJK boundaries', async () => {
+        const { truncateUtf8 } = await import('./src/mailbox/inbound/webhook.js');
+        // Unit boundaries: 2-byte (é), 3-byte CJK (雪), 4-byte emoji (🚀) at every possible cut offset.
+        for (const [sample, expected] of [
+          ['aé', [[0, '', true], [1, 'a', true], [2, 'a', true], [3, 'aé', false]]],
+          ['a雪b', [[1, 'a', true], [2, 'a', true], [3, 'a', true], [4, 'a雪', true], [5, 'a雪b', false]]],
+          ['a🚀b', [[1, 'a', true], [2, 'a', true], [3, 'a', true], [4, 'a', true], [5, 'a🚀', true], [6, 'a🚀b', false]]],
+        ] as const) {
+          for (const [limit, value, truncated] of expected) {
+            const res = truncateUtf8(sample, limit);
+            assert.equal(res.value, value);
+            assert.equal(res.truncated, truncated);
+            assert.ok(res.bytes <= limit && !res.value.includes('\uFFFD'));
+          }
+        }
+        const BODY_LIMIT = 256 * 1024;
+        const [{ mailboxEventJobs }, { deliverInboundWebhook }] = await Promise.all([
+          import('./src/mailbox/events.js'), import('./src/mailbox/inbound/webhook.js'),
+        ]);
+        // Inbound format: place a 4-byte emoji and a 3-byte CJK straddling the remaining BODY_INLINE_LIMIT boundary
+        // (HTML comment keeps cleanedContent.html small so parsedData.htmlBody stays inlined under the 512 KiB POST cap).
+        const textPrefix = 'x'.repeat(1000);
+        const emojiHtmlPrefix = '<!--' + 'a'.repeat(BODY_LIMIT - 1000 - 9) + '-->';
+        const cjkHtmlPrefix = '<!--' + 'b'.repeat(BODY_LIMIT - 1000 - 8) + '-->';
+        let lastMsg: Json = compatMail;
+        for (const [label, htmlPrefix, tail] of [['emoji', emojiHtmlPrefix, '🚀tail'], ['cjk', cjkHtmlPrefix, '雪tail']] as const) {
+          const msg = await ingest('utf8-' + label, ['unknown@receive.example']);
+          lastMsg = msg;
+          await db.query('UPDATE mail_messages SET text=$2, html=$3, size_bytes=700000 WHERE id=$1', [msg.id, textPrefix, htmlPrefix + tail]);
+          const delivery = (await db.query("SELECT id, generation FROM mailbox_webhook_deliveries WHERE workspace_id=$1 AND webhook_id=$2 AND payload->>'messageId'=$3", [wid, inbound.id, msg.id])).rows[0];
+          const seen: Json[] = [];
+          runtime.webhookFetch = async (_url, init) => {
+            const raw = String(init.body);
+            assert.ok(!raw.includes('\uFFFD'), 'Inbound webhook JSON must never emit U+FFFD.');
+            seen.push(JSON.parse(raw));
+            return { status: 204 };
+          };
+          await mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: delivery.id, generation: delivery.generation }, { id: unique('utf8-inb'), workspaceId: wid, attempts: 1 });
+          assert.equal(seen.length, 1);
+          const payload = seen[0]!;
+          assert.equal(payload.email.bodyTruncated, true);
+          const outText = payload.email.parsedData.textBody as string, outHtml = payload.email.parsedData.htmlBody as string;
+          assert.ok(!outText.includes('\uFFFD') && !outHtml.includes('\uFFFD'));
+          assert.ok(Buffer.byteLength(outText) + Buffer.byteLength(outHtml) <= BODY_LIMIT);
+          assert.equal(outText, textPrefix);
+          assert.equal(outHtml, htmlPrefix);
+        }
+        // Bane format (format = 'bane', include = ['message']): verify both text and html at emoji/CJK boundaries.
+        const encSecret = (await db.query('SELECT encrypted_secret FROM mailbox_webhooks WHERE id=$1', [inbound.id])).rows[0].encrypted_secret as string;
+        for (const [tIn, hIn, tOut, hOut] of [
+          ['a'.repeat(BODY_LIMIT - 2) + '🚀tail', '<p>ignored</p>', 'a'.repeat(BODY_LIMIT - 2), ''],
+          ['b'.repeat(BODY_LIMIT - 1) + '雪tail', '<p>ignored</p>', 'b'.repeat(BODY_LIMIT - 1), ''],
+          [textPrefix, 'y'.repeat(BODY_LIMIT - 1000 - 2) + '🚀after', textPrefix, 'y'.repeat(BODY_LIMIT - 1000 - 2)],
+        ] as const) {
+          await db.query('UPDATE mail_messages SET text=$2, html=$3, size_bytes=700000 WHERE id=$1', [lastMsg.id, tIn, hIn]);
+          const baneSeen: Json[] = [];
+          runtime.webhookFetch = async (_url, init) => {
+            const raw = String(init.body);
+            assert.ok(!raw.includes('\uFFFD'), 'Bane webhook JSON must never emit U+FFFD.');
+            baneSeen.push(JSON.parse(raw));
+            return { status: 204 };
+          };
+          const baneEventId = 'mev_' + unique('baneutf8').replaceAll('-', '');
+          await deliverInboundWebhook(runtime, wid, {
+            delivery_id: 'mwd_' + unique('baneutf8').replaceAll('-', ''), generation: 0, event_id: baneEventId, synthetic: false,
+            webhook_id: inbound.id, url: 'https://hooks.example.org/bane-utf8', name: 'Bane', format: 'bane', include: ['message'],
+            timeout_seconds: 2, encrypted_secret: encSecret, encrypted_headers: null,
+            payload: { id: baneEventId, type: 'message.received', cursor: '0', createdAt: new Date().toISOString(), addressId: null, threadId: lastMsg.threadId, messageId: lastMsg.id, data: {} },
+          });
+          assert.equal(baneSeen.length, 1);
+          const banePayload = baneSeen[0]!;
+          assert.equal(banePayload.data.message.bodyTruncated, true);
+          assert.equal(banePayload.data.message.text, tOut);
+          assert.equal(banePayload.data.message.html, hOut);
+          assert.ok(Buffer.byteLength(banePayload.data.message.text) + Buffer.byteLength(banePayload.data.message.html) <= BODY_LIMIT);
+        }
+      });
       await t.test('routing: junk reaches only webhooks with junk include, as message.junk', async () => {
         await call('PATCH', '/v1/inbound/policy', { spam: 'store' });
         await call('PATCH', '/v1/routing/routes/support', { to: [box.id, hook.id, inbound.id] });
@@ -50679,6 +50759,93 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.ok(pair.reduce((n, item) => n + Buffer.byteLength(item.content.Simple.Body.Html.Data), 0) / 2 < BULK_REQUEST_BYTES);
     assert.equal(bulkPlan(pair), 'large');
     assert.deepEqual(sendUnits(pair, 50, key).map(unit => [unit.items.length, !!unit.plan]), [[1, false], [1, false]]);
+  });
+
+  test('publishEvent: batched webhook fan-out creates matching deliveries and jobs across multiple endpoints and delivers identically', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const [{ publishEvent }, { webhookJob }, { countEnqueued }] = await Promise.all([
+        import('./src/webhooks/crypto.js'), import('./src/webhooks/deliveries.js'), import('./src/core/jobs.js'),
+      ]);
+      const active = [
+        ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/fanout-1', eventTypes: ['email.delivered'] }), 201),
+        ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/fanout-2', eventTypes: ['email.delivered', 'email.bounced'] }), 201),
+        ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/fanout-3', eventTypes: ['email.delivered'], regions: [REGION] }), 201),
+      ];
+      const paused = ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/fanout-paused', eventTypes: ['email.delivered'], paused: true }), 201);
+      const otherEvent = ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/fanout-bounce', eventTypes: ['email.bounced'] }), 201);
+      const wakes: Array<[number | undefined, string | undefined]> = [];
+      runtime.wake = async (count, kind) => { wakes.push([count, kind]); };
+      const event = { id: 'evt_' + unique('fanout').replaceAll('-', ''), type: 'email.delivered' as const, createdAt: new Date().toISOString(), workspaceId: runtime.config.workspaceId, region: REGION, data: { emailId: 'em_fanout_1' } };
+      const enqueued = await countEnqueued(() => publishEvent(runtime, event));
+      assert.equal(enqueued, 3);
+      assert.deepEqual(wakes, [[3, 'webhook']]);
+      // Duplicate publishEvent with the same event ID is an idempotent no-op.
+      const duplicateEnqueued = await countEnqueued(() => publishEvent(runtime, event));
+      assert.equal(duplicateEnqueued, 0);
+      assert.deepEqual(wakes, [[3, 'webhook']]);
+      const rows = (await db.query('SELECT id, webhook_id, status, payload FROM operation_deliveries WHERE workspace_id=$1 AND event_id=$2 ORDER BY webhook_id', [runtime.config.workspaceId, event.id])).rows;
+      assert.deepEqual(rows.map(r => r.webhook_id).sort(), active.map(w => w.id).sort());
+      assert.ok(!rows.some(r => r.webhook_id === paused.id || r.webhook_id === otherEvent.id));
+      const queuedJobs = (await db.query("SELECT id, payload FROM jobs WHERE workspace_id=$1 AND type='operation.webhook' AND status='pending' AND payload->>'deliveryId' = ANY($2)", [runtime.config.workspaceId, rows.map(r => r.id)])).rows;
+      assert.equal(queuedJobs.length, 3);
+      const delivered: Array<{ url: string; body: string; sig: string; wid: string; ts: string }> = [];
+      runtime.webhookFetch = async (url, init) => {
+        const h = new Headers(init.headers);
+        delivered.push({ url: String(url), body: String(init.body), sig: h.get('webhook-signature') ?? '', wid: h.get('webhook-id') ?? '', ts: h.get('webhook-timestamp') ?? '' });
+        return { status: 204 };
+      };
+      for (const job of queuedJobs) await webhookJob(runtime, job.payload, { id: job.id, workspaceId: runtime.config.workspaceId, attempts: 1 });
+      assert.equal(delivered.length, 3);
+      assert.deepEqual(delivered.map(d => d.url).sort(), ['https://example.com/fanout-1', 'https://example.com/fanout-2', 'https://example.com/fanout-3']);
+      const byUrl = new Map([['https://example.com/fanout-1', active[0]!.secret as string], ['https://example.com/fanout-2', active[1]!.secret as string], ['https://example.com/fanout-3', active[2]!.secret as string]]);
+      for (const d of delivered) {
+        assert.deepEqual(JSON.parse(d.body), event);
+        const secret = byUrl.get(d.url)!;
+        const expectedSig = 'v1,' + createHmac('sha256', Buffer.from(secret.slice(6), 'base64')).update(`${d.wid}.${d.ts}.${d.body}`).digest('base64');
+        assert.equal(d.sig, expectedSig);
+      }
+      const settled = (await db.query('SELECT status FROM operation_deliveries WHERE workspace_id=$1 AND event_id=$2', [runtime.config.workspaceId, event.id])).rows;
+      assert.deepEqual(settled, [{ status: 'delivered' }, { status: 'delivered' }, { status: 'delivered' }]);
+    });
+  });
+
+  test('bulk send: 200/s 8-shard lease sizing batches 48 recipients into one SendBulkEmail call while non-bulk still leases 24', async t => {
+    const { shardLeaseSize, initialGate } = await import('./src/sending/quota.js');
+    assert.deepEqual([shardLeaseSize(200, 8), shardLeaseSize(200, 8, false), shardLeaseSize(200, 8, true)], [24, 24, 48]);
+    assert.deepEqual([shardLeaseSize(14, 8, true), shardLeaseSize(50, 8, true), shardLeaseSize(1000, 40, true), shardLeaseSize(2, 1, true)], [6, 18, 48, 6]);
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      const { dispatchDue, runDispatcher } = await import('./src/sending/dispatcher.js');
+      runtime.config.dispatch.rateFactor = 1;
+      Object.assign(runtime.config.simulatedSes, { maxSendRate: 200 });
+      const { calls } = await bulkCalls(t);
+      const shard = { index: 0, count: 8 };
+      const warmGate = () => {
+        const g = initialGate();
+        g.quota = { maxSendRate: 200, max24HourSend: 50_000, sentLast24Hours: 0, checkedAt: Date.now() };
+        g.refreshAt = Date.now() + 60_000;
+        return g;
+      };
+      // Bulk enabled: 48-recipient lease at 25/s per shard goes out in a single 48-entry SendBulkEmail call.
+      runtime.config.dispatch.bulk = true;
+      const bulkCmp = await bulkCampaign(db, runtime, local, Array.from({ length: 48 }, (_, i) => 'Bulk ' + i));
+      await run('campaign.run');
+      const bulkReport = await dispatchDue(runtime, REGION, { shard, gate: warmGate() });
+      assert.equal(bulkReport.sent, 48);
+      assert.deepEqual(calls.map(c => [c.name, c.input.BulkEmailEntries?.length]), [['SendBulkEmailCommand', 48]]);
+      assert.ok((await emailsOf(db, bulkCmp.id)).every(r => r.status === 'accepted'));
+
+      // Non-bulk: single batch with shardLeaseSize(200, 8, false) still leases 24 and sends 24 SendEmail calls.
+      calls.length = 0;
+      runtime.config.dispatch.bulk = false;
+      const singleCmp = await bulkCampaign(db, runtime, local, Array.from({ length: 48 }, (_, i) => 'Single ' + i));
+      await run('campaign.run');
+      const singleReport = await runDispatcher(runtime, { region: REGION, shard, lanes: 1, batchSize: shardLeaseSize(200, 8, false), gate: warmGate(), until: Date.now() });
+      assert.equal(singleReport.sent, 24);
+      assert.equal(calls.length, 24);
+      assert.ok(calls.every(c => c.name === 'SendEmailCommand'));
+      const remaining = (await emailsOf(db, singleCmp.id)).filter(r => r.status === 'queued').length;
+      assert.equal(remaining, 24);
+    });
   });
 
   test('campaign detail counts a large sending campaign once per cache window, keeps delivery current and is exact once done', async t => {

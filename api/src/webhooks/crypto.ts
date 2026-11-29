@@ -8,9 +8,10 @@ import { unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiEr
 import { digest, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
-import { JobDeferred, enqueue } from '../core/jobs.js';
+import { JobDeferred, noteEnqueued } from '../core/jobs.js';
 import { retryAfterMs } from '../rituals/retry.js';
 import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox/events.js';
+import { jobs } from '../db/core.js';
 import { endpoints } from '../db/mailbox.js';
 import { webhooks, type PublishedEvent, eventTypes, events, deliveries } from '../db/operations.js';
 import { productName } from '../brand.js';
@@ -179,15 +180,17 @@ export async function publishEvent(runtime: Runtime, event: PublishedEvent, wake
     const inserted = await tx.insert(events).values(event).onConflictDoNothing().returning({ id: events.id });
     if (!inserted.length) return 0;
     const endpoints = await tx.select().from(webhooks).where(and(scoped(webhooks, event), eq(webhooks.paused, false)));
-    let count = 0;
-    for (const endpoint of endpoints) {
-      if (!endpoint.eventTypes.includes(event.type) || (endpoint.regions && event.region !== null && !endpoint.regions.includes(event.region))) continue;
-      const deliveryId = rowId('whd');
-      await tx.insert(deliveries).values({ id: deliveryId, workspaceId: event.workspaceId, webhookId: endpoint.id, eventId: event.id, payload: event });
-      await enqueue(tx, { type: 'operation.webhook', workspaceId: event.workspaceId, payload: { deliveryId, generation: 0 } });
-      count++;
+    const queued = endpoints.filter(endpoint =>
+      endpoint.eventTypes.includes(event.type) && (!endpoint.regions || event.region === null || endpoint.regions.includes(event.region))
+    ).map(endpoint => ({ endpoint, deliveryId: rowId('whd') }));
+    if (!queued.length) return 0;
+    for (let offset = 0; offset < queued.length; offset += 1000) {
+      const group = queued.slice(offset, offset + 1000);
+      await tx.insert(deliveries).values(group.map(({ endpoint, deliveryId }) => ({ id: deliveryId, workspaceId: event.workspaceId, webhookId: endpoint.id, eventId: event.id, payload: event })));
+      await tx.insert(jobs).values(group.map(({ deliveryId }) => ({ id: rowId('job'), type: 'operation.webhook', workspaceId: event.workspaceId, payload: { deliveryId, generation: 0 } })));
     }
-    return count;
+    return queued.length;
   });
+  if (readyJobs > 0) noteEnqueued(readyJobs);
   if (wake && readyJobs > 0) try { await runtime.wake?.(readyJobs,'webhook'); } catch { log('warn', { eventId: event.id, code: 'QUEUE_WAKE_FAILED', message: 'The event is committed; the scheduler will recover pending deliveries.' }); }
 }

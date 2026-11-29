@@ -172,7 +172,7 @@ export class DispatcherShard extends DurableObject<Env> {
       const resized = desired() !== identity.shard.count;
       const report = resized ? undefined : await runDispatcher(runtime, {
         ...identity, gate, priorityWake: this.priorityWake,
-        until: started + RUN_MS, lanes: 2, batchSize: deps.shardLeaseSize(gate.quota?.maxSendRate,identity.shard.count), sendConcurrency: 6, wakeMs,
+        until: started + RUN_MS, lanes: 2, batchSize: deps.shardLeaseSize(gate.quota?.maxSendRate,identity.shard.count,runtime.config.dispatch.bulk), sendConcurrency: 6, wakeMs,
         onGate: state => persistGate(state), stop: () => desired() !== identity.shard.count,
       });
       await persistGate(gate, true);

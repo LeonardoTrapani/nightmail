@@ -14,6 +14,19 @@ const s3commands = lazyModule(() => import('@aws-sdk/client-s3'));
 const POST_LIMIT=512*1024, RAW_INLINE_LIMIT = POST_LIMIT,
   BODY_INLINE_LIMIT = 256 * 1024;
 
+/** Truncates `value` to at most `maxBytes` UTF-8 bytes without splitting a multi-byte character. */
+export function truncateUtf8(value: string, maxBytes: number): { value: string; bytes: number; truncated: boolean } {
+  const buf = Buffer.from(value);
+  if (maxBytes <= 0) return { value: '', bytes: 0, truncated: buf.length > 0 };
+  if (buf.length <= maxBytes) return { value, bytes: buf.length, truncated: false };
+  let end = maxBytes;
+  if ((buf[end]! & 0xc0) === 0x80) {
+    while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80) end--;
+    if (end > 0) end--;
+  }
+  return { value: buf.subarray(0, end).toString('utf8'), bytes: end, truncated: true };
+}
+
 /** The static inbound-format token, derived from the signing secret so rotating the secret rotates it too. */
 export const verificationToken = (secret: string) => hmac(secret, 'inbound-verification-token');
 
@@ -141,8 +154,8 @@ function inboundPayload(m: RenderMessage, parts: Part[], raw: string | null, roo
 }
 /** Nightmail's event, plus the message (text and HTML capped at 256 KiB together) and raw MIME when the webhook includes them. */
 function banePayload(event: Event, m: RenderMessage, parts: Part[], raw: string | null, root: string, include: string[]) {
-  const text = Buffer.from(m.text ?? '').subarray(0, BODY_INLINE_LIMIT),
-    html = Buffer.from(m.html ?? '').subarray(0, BODY_INLINE_LIMIT - text.length);
+  const text = truncateUtf8(m.text ?? '', BODY_INLINE_LIMIT),
+    html = truncateUtf8(m.html ?? '', text.truncated ? 0 : BODY_INLINE_LIMIT - text.bytes);
   const message = {
     id: m.id,
     threadId: m.threadId,
@@ -155,9 +168,9 @@ function banePayload(event: Event, m: RenderMessage, parts: Part[], raw: string 
     replyTo: m.replyTo,
     receivedAt: m.receivedAt,
     authentication: { dmarc: m.verdicts?.dmarc ?? null },
-    text: text.toString(),
-    html: html.toString(),
-    bodyTruncated: m.bodyTruncated || text.length + html.length < Buffer.byteLength(m.text ?? '') + Buffer.byteLength(m.html ?? ''),
+    text: text.value,
+    html: html.value,
+    bodyTruncated: m.bodyTruncated || text.truncated || html.truncated,
     attachments: parts.map((p) => ({ ...p, url: `${root}/parts/${encodeURIComponent(p.id)}` })),
   };
   return {
@@ -204,9 +217,10 @@ async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: stri
       : await loadMessage(runtime, w, event.messageId, format === 'inbound' || include.includes('raw'));
     const root = `${runtime.config.publicUrl.replace(/\/$/, '')}/v1/inbound/messages/${encodeURIComponent(message.id)}`;
     if (format === 'inbound') {
-      const text=Buffer.from(message.text??'').subarray(0,BODY_INLINE_LIMIT), html=Buffer.from(message.html??'').subarray(0,BODY_INLINE_LIMIT-text.length);
-      const truncated=text.length+html.length<Buffer.byteLength(message.text??'')+Buffer.byteLength(message.html??'');
-      const compact={...message,text:message.text===null?null:text.toString(),html:message.html===null?null:html.toString()};
+      const text = truncateUtf8(message.text ?? '', BODY_INLINE_LIMIT),
+        html = truncateUtf8(message.html ?? '', text.truncated ? 0 : BODY_INLINE_LIMIT - text.bytes);
+      const truncated = text.truncated || html.truncated;
+      const compact = { ...message, text: message.text === null ? null : text.value, html: message.html === null ? null : html.value };
       const body = inboundPayload(compact, parts, raw, root, event.data.recipients?.[0] ?? message.envelopeTo[0] ?? message.to[0]?.address ?? '', {
         id: h.webhook_id,
         name: h.name ?? h.webhook_id,

@@ -177,7 +177,7 @@ async function resumeParked(db: DbExecutor, workspaceId: string, webhookId: stri
     ), exhausted AS (
       UPDATE operation_deliveries d SET status='failed', last_error='WEBHOOK_RETRIES_EXHAUSTED', updated_at=now() FROM parked p WHERE d.id=p.id AND p.attempt_count>=${WEBHOOK_ATTEMPTS}
     ), resumed AS (
-      UPDATE operation_deliveries d SET status='pending', generation=d.generation+1, updated_at=now() FROM parked p WHERE d.id=p.id AND p.attempt_count<${WEBHOOK_ATTEMPTS} RETURNING d.id, d.generation, d.attempt_count
+      UPDATE operation_deliveries d SET status='pending', generation=d.generation+1, last_error=NULL, last_status_code=NULL, updated_at=now() FROM parked p WHERE d.id=p.id AND p.attempt_count<${WEBHOOK_ATTEMPTS} RETURNING d.id, d.generation, d.attempt_count
     ), queued AS (
       INSERT INTO jobs(id, workspace_id, type, payload, attempts)
       SELECT public.row_id('job'), ${workspaceId}, 'operation.webhook', jsonb_build_object('deliveryId', id, 'generation', generation), attempt_count FROM resumed

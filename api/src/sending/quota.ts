@@ -68,7 +68,8 @@ export function shardsForRate(rate: number | null | undefined, fallback = 1, max
   return Math.min(cap, Math.max(1, Math.floor(fallback) || 1));
 }
 // Round up to a multiple of sendConcurrency (6) so a batch never ends in a 1-row tail claim.
-export const shardLeaseSize=(rate:number|undefined,count:number)=>rate!==undefined && count>1 ? Math.min(24,Math.max(6,Math.ceil(rate/count/6)*6)) : 24;
+// With bulk sending enabled, allow up to 48 (~2 s of a 25/s shard) so a lease fills a SendBulkEmail call (max 50).
+export const shardLeaseSize=(rate:number|undefined,count:number,bulk=false)=>{const cap=bulk?48:24;return rate!==undefined && (count>1 || bulk) ? Math.min(cap,Math.max(6,Math.ceil(rate*(bulk?2:1)/count/6)*6)) : cap;};
 export type Pacing = { rateFactor: number; txReservePercent?: number; targetRate?: number; live: boolean };
 const RECENT_TX_MS = 2000;
 export const txReadyAt = (gate: GateState, now: number) => Math.max(gate.txAllowedAt ?? 0, (gate.brakeUntil ?? 0) > now ? gate.nextAllowedAt : 0);
