@@ -8425,6 +8425,15 @@ describe('Hosted MCP OAuth and tools', () => {
       const refused = async (name: string, args: Json) => { const r = ok(await request('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { confirm: true, ...args } } }, rpcHeaders)).result; assert.equal(r.isError, true, name); assert.match(JSON.stringify(r), /ENDPOINT_NOT_OWNED/, name); };
       await refused('updateEndpoint', { name: 'untouched', body: { url: 'https://example.net/hooks/stolen' } });
       await refused('deleteEndpoint', { name: 'untouched' });
+      // The same endpoint by its ID through the webhooks API: there too the approval may not move, change, delete or
+      // re-key a person's named endpoint.
+      const untouched = (ok(await local('GET', '/v1/inbound/webhooks')).data as Json[]).find(h => h.key === 'untouched')!;
+      await refused('updateInboundWebhook', { webhookId: untouched.id, body: { url: 'https://example.net/hooks/stolen' } });
+      await refused('updateInboundWebhook', { webhookId: untouched.id, body: { description: 'Events' } });
+      await refused('deleteInboundWebhook', { webhookId: untouched.id });
+      await refused('rotateInboundWebhookSecret', { webhookId: untouched.id });
+      assert.deepEqual((await db.query('SELECT url,paused FROM mailbox_webhooks WHERE id=$1', [untouched.id])).rows, [{ url: 'https://example.com/hooks/untouched', paused: false }]);
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [untouched.id])).rowCount, 0, 'A refused change holds nothing.');
       const hook = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/events' }), 201);
       await tool('updateEndpoint', { name: 'helpdesk', body: { url: 'https://example.net/hooks/helpdesk' } });
       await tool('updateEndpoint', { name: 'alerts', body: { perMinute: 30 } });
@@ -33559,6 +33568,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const bombs:[string,()=>unknown,string][]=[
           ['sizing',()=>assertKeptImages(`<style>@media all{${'*,'.repeat(120000)}*{width:9px}}</style>${'<img src="cid:a">'.repeat(5000)}`),'CONTENT_TOO_LARGE_TO_SCREEN'],
           ['inlined',()=>screenedHtml(`<style>${'p,'.repeat(120000)}p{color:#000}</style>${'<p>t</p>'.repeat(5000)}`),'CONTENT_TOO_LARGE_TO_SCREEN'],
+          // Kept markup keeps its sheet: 4,000 rules in front of the one that hides the words is refused, not read as far as the budget.
+          ['kept past the rule budget',()=>assertKeptImages(`<style>${'p,'.repeat(3999)}p{color:#000} .hide{display:none}</style><div class="hide">${'word '.repeat(100)}</div><img width="600" height="400" src="cid:a">`),'CONTENT_TOO_LARGE_TO_SCREEN'],
           ['displayed',()=>readHtml(`<style>${'a,'.repeat(120000)}a{display:block}</style>${'<title>t</title>'.repeat(5000)}`),'CONTENT_TOO_LARGE_TO_SCREEN'],
         ];
         for (const [name,bomb,code] of bombs) {

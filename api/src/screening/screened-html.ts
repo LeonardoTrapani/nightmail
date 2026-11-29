@@ -478,10 +478,14 @@ function matchesCompound(facts: Facts, compound: Compound): boolean {
 /** The sheets of a message as a function from an element to the declarations its rules give it, in cascade order
  *  (least to most authoritative), with the element's own style attribute last. Bounded by sheet size, rule count and
  *  matching steps; a message past the step budget is too large to screen. */
-function inliner(sheets: string[], tree: Map<Element, Facts>) {
+function inliner(sheets: string[], tree: Map<Element, Facts>, kept = false) {
   const parsed: Rule[] = [];
   const text = sheets.join('\n');
   if (text.length <= MAX_SHEET_BYTES) rules(stripComments(text), parsed);
+  // Markup delivered as written keeps its sheets: one this reading stopped short of (too long, or at the rule budget)
+  // could hide the words that pay for its pictures in a rule past the stop, so it is refused, as sizingRules refuses
+  // it. A probation copy drops the sheets, so there the rules read are all that apply.
+  if (kept && (text.length > MAX_SHEET_BYTES || parsed.length >= MAX_RULES)) throw tooLarge();
   // Indexed by the subject compound's first class, id or type, with the classes and ids a selector needs anywhere.
   const index = new Map<string, { rule: Rule; needs: string[] }[]>();
   for (const rule of parsed) {
@@ -772,7 +776,7 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   const sheets: string[] = [];
   const collect = (parent: Parent) => { for (const node of parent.childNodes) if (isElement(node) && node.namespaceURI === HTML) { if (node.tagName === 'style') sheets.push(node.childNodes.map(child => isText(child) ? child.value : '').join('')); else collect(node); } else if (!isElement(node) && 'childNodes' in node) collect(node as unknown as Parent); };
   collect(root);
-  const styles = inliner(sheets, survey(root));
+  const styles = inliner(sheets, survey(root), kept);
   let seenText = false, words = 0, imageArea = 0;
   // Kept markup: an element's own background image, and every picture under a node this reading leaves out.
   const attribute = (element: Element, name: string) => element.attrs.find(a => a.name === name)?.value;
