@@ -4,6 +4,8 @@
 /* Onboarding's controls: a step above the dashboard's 28px (32px), the touch size (44px) on touch screens. */
 .onboarding-shell { --onb-control-height: calc(var(--control-height-sm) + var(--space-8)); display: flex; flex-direction: column; height: 100dvh; background: var(--color-deep); }
 .onboarding-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: 48px; padding: var(--space-8) var(--space-12) var(--space-8) var(--space-16); }
+/* What a new customer is told about our own email, at the foot's left. */
+.onboarding-news { flex: none; margin: 0; padding: var(--space-8) var(--space-16) var(--space-12); color: var(--color-faint); font-size: var(--text-sm); line-height: var(--leading-sm); }
 .onboarding-header .wordmark, .onboarding-header .theme-toggle { position: relative; inset: auto; }
 .onboarding-signout > svg { display: none; }
 .onboarding-header-actions { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }

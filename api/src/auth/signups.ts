@@ -406,7 +406,7 @@ export async function customersList(db: Database, workspaceId: string): Promise<
 }
 /**
  * The notice a "Nightmail account" record rests on, as its policy version: the Privacy Policy and Terms that say customers
- * get product news and service status emails, and the line under every sign-in button, published together on that date
+ * get product news and service status emails, and the line a new customer is shown (under the sign-in buttons; from the homepage, on Get started), published together on that date
  * (app/src/features/legal/content, their `updated`); change it with them. A record is dated when the account signed up or
  * was made, so one dated before the notice is someone who signed up before it existed: the record doesn't claim they saw
  * it, and signed_up_at is what a send filters on.

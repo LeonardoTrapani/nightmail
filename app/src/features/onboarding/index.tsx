@@ -93,6 +93,7 @@ export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> 
       {session?.notice && <div className="page-notice onboarding-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}
       <OnboardingSteps stage={stage} />
     </main>
+    <p className="onboarding-news">We’ll email you product news and service status. Unsubscribe any time.</p>
     <AgentWaiting />
     {support.mode && <SupportHost chat={support} />}
   </div>

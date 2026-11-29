@@ -22,15 +22,21 @@
 :root:has(.chy) body { background: #050607; }
 /* Nothing on this page shows a focus ring (Ryan's call: a ring round a photographed object breaks the picture). */
 .chy :focus, .chy :focus-visible { outline: none; }
-/* The site's bar (components/PublicHeader.tsx, its room tone) lies across the top of the room, over the page: the page
-   keeps its one screen, and the set stands clear of the bar (--bar, its height: one row, two on a phone), under the
-   remote when that is carried up there. Only its controls take a press. The set is as tall as leaves room for the bar,
-   the table's front edge, the way in's line and the two lines of terms under it (--h's 106 px, with the page's own
-   edges), so the whole page is one screen. */
-.chy > .public-header[data-tone] { position: absolute; z-index: 3; inset: env(safe-area-inset-top, 0px) 0 auto; pointer-events: none; }
-.chy > .public-header > * { pointer-events: auto; }
+/* Across the top of the room, over the page, two marks and nothing else (Ryan's call): Anomaly's on the left, opening
+   anoma.ly, and the repository's on the right. The page keeps its one screen, and the set stands clear of them (--bar),
+   under the remote when that is carried up there. Only the marks take a press. The set is as tall as leaves room for
+   the bar, the table's front edge, the way in's line and the terms under it (--h's 106 px, with the page's own edges),
+   so the whole page is one screen. */
+.chy-top { position: absolute; z-index: 3; inset: env(safe-area-inset-top, 0px) 0 auto; display: flex; align-items: center; justify-content: space-between; height: 64px; padding-inline: 24px 18px; pointer-events: none; }
+.chy-top > * { pointer-events: auto; }
+.chy-anomaly, .chy-github { display: grid; place-items: center; color: var(--room-soft); transition: color .15s; -webkit-tap-highlight-color: transparent; }
+.chy-anomaly svg { display: block; }
+.chy-github { width: 44px; height: 44px; }
+.chy-anomaly:active, .chy-github:active, .chy-anomaly:focus-visible, .chy-github:focus-visible { color: var(--ink); }
+@media (hover: hover) { .chy-anomaly:hover, .chy-github:hover { color: var(--ink); } }
+@media (max-width: 640px) { .chy-top { height: 56px; padding-inline: 20px 8px; } .chy-anomaly svg { width: auto; height: 30px; } }
 .chy-col { --table: .155; --bar: 0px; --h: min((100dvh - 106px - var(--bar)) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; max-width: 48rem; margin: 0 auto; padding: calc(var(--bar) + 12px) 0 20px; text-align: center; }
-.chy-home .chy-col { --bar: var(--topbar-height); }
+.chy-home .chy-col { --bar: 52px; }
 
 
 /* The scene is one photograph: the television on its table in a dark room, lit by its own screen, the glass open so
@@ -129,15 +135,8 @@
 .chy-notice .ui-tone--danger { color: #F2A79E; }
 .chy-consent { margin: 0; color: var(--faint); font-size: 13px; line-height: 18px; }
 .chy-consent a { color: inherit; }
-/* Copy for your agent, after the terms and API docs: a word like theirs, underlined as they are, with its two words in
-   one cell (Copied takes no more room). Its press reaches a little round the words, for a thumb. */
-.chy-copy { position: relative; display: inline-grid; padding: 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; cursor: pointer; transition: color .15s; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
-.chy-copy::after { content: ''; position: absolute; inset: -10px -4px; }
-.chy-copy > span { grid-area: 1 / 1; justify-self: start; text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; transition: opacity .16s ease-out; }
-.chy-copy > span:last-child, .chy-copy[data-copied] > span:first-child { opacity: 0; }
-.chy-copy[data-copied] > span:last-child { opacity: 1; }
-.chy .chy-consent a:focus-visible, .chy-copy:focus-visible, .chy-copy[data-copied] { color: var(--ink); }
-@media (hover: hover) { .chy .chy-consent a:hover, .chy-copy:hover { color: var(--ink); } }
+.chy .chy-consent a:focus-visible { color: var(--ink); }
+@media (hover: hover) { .chy .chy-consent a:hover { color: var(--ink); } }
 
 /* A phone: the set is at the top of the screen and the whole of it fits the width, with the same narrow margin
    either side, so nothing of it is cut and it is centred as a whole; the way in and the terms sit under it on the same centre line. */
@@ -146,7 +145,7 @@
   /* the page's foot padding is part of the first screen, so the page does not scroll by it */
   /* the set starts under the bar, which is two rows here */
   .chy-col { --h: calc((100vw - 20px) / 1.3587); min-height: calc(100dvh - 24px); justify-content: flex-start; padding-top: calc(var(--bar) + env(safe-area-inset-top, 0px)); }
-  .chy-home .chy-col { --bar: calc(2 * var(--topbar-height) + 4px); }
+  .chy-home .chy-col { --bar: 60px; }
   .chy-set { left: 0; }
   /* The rest of the screen is shared out, so none of it is left empty at the foot: the way in stands in the middle of
      what is under the table (the empty first item balances the terms line), and the terms are at the foot. The

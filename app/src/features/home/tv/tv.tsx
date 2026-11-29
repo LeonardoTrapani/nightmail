@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link } from 'react-router'
-import { productName, publicOrigin } from '../../../../../api/src/brand'
-import { CopyButton } from '../../../components/ui'
-import { SignInConsent } from '../../../components/LegalLinks'
+import { productName, repositoryUrl } from '../../../../../api/src/brand'
 import { NightmailWordmark } from '../../../components/NightmailLogo'
-import { PublicHeader } from '../../../components/PublicHeader'
+import { AnomalyLogo } from '../../../components/AnomalyLogo'
+import { GitHubMark } from '../../../components/GitHubMark'
 import type { HomeProps, HomeStart } from '..'
 import { useSignupsFull } from '../signups-open'
 import { StartButton } from '../start'
@@ -612,11 +611,6 @@ function Dial({ y, label, stops, index, onIndex, onAngle }: { y: number; label: 
 const Label = ({ start, under }: { start: HomeStart; under?: boolean }) => <div className={`chyp${under ? ' chyp-under' : ''}`}><StartButton start={start} className="chyp-go" /></div>
 
 /** What "Copy for your agent" copies: the homepage's Markdown twin, whose steps an agent follows (pricing/readable.ts). */
-const AGENT_INSTRUCTION = `Set up ${productName} to send email from this project. Read ${publicOrigin}/index.md and follow its steps for agents.`
-// In the terms line, set as its links are. Its two words share one cell, so saying Copied moves nothing.
-const CopyForAgent = () => <CopyButton look="inline" className="chy-copy" value={AGENT_INSTRUCTION} label="Copy for your agent" />
-// After the terms (or alone, for someone signed in): the full price list, the API's docs and the agent's way in.
-const More = ({ lead }: { lead?: boolean }) => <>{lead && <span aria-hidden="true"> · </span>}<a href="/pricing">Pricing</a><span aria-hidden="true"> · </span><a href="/docs">API docs</a><span aria-hidden="true"> · </span><CopyForAgent /></>
 
 /** home.html's first screen (app/home-tv.ts: this page as first rendered, with a still of the tape behind the glass),
  *  over this one until now: it goes, handing its focus on to the same control here (the label, or the glass). */
@@ -624,9 +618,9 @@ function takeOver(set: HTMLElement | null) {
   const shell = document.getElementById('home-shell')
   if (!shell) return
   const active = shell.contains(document.activeElement) ? document.activeElement : null
-  const headerHref = active?.closest('.public-header a')?.getAttribute('href')
-  const focused = headerHref ? `.public-header a[href="${CSS.escape(headerHref)}"]`
-    : ['.public-header__action', '.chyp-go', '.chy-screen'].find(control => active?.closest(control))
+  const headerHref = active?.closest('.chy-top a')?.getAttribute('href')
+  const focused = headerHref ? `.chy-top a[href="${CSS.escape(headerHref)}"]`
+    : ['.chyp-go', '.chy-screen'].find(control => active?.closest(control))
   // Get started pressed there is on its way here too: its play mark goes on blinking in step (tv.css, chyp-play).
   const blink = shell.querySelector('.chyp-go[data-busy]')?.getAnimations({ subtree: true })[0]?.startTime
   if (blink != null) for (const label of set?.closest('.chy')?.querySelectorAll('.chyp-go[data-busy]') ?? []) for (const step of label.getAnimations({ subtree: true })) step.startTime = blink
@@ -744,7 +738,10 @@ export function TvHome({ start, notice }: HomeProps) {
   // The room: the site's bar across its top (the wordmark, the sections, the repository and a quiet way in: the label
   // on the table stays the page's own), then the page itself.
   return <div className="chy chy-home">
-    <PublicHeader tone="room" />
+    <header className="chy-top">
+      <a className="chy-anomaly" href="https://anoma.ly" target="_blank" rel="noopener" title="Anomaly (opens in a new tab)"><AnomalyLogo height={36} /></a>
+      <a className="chy-github" href={repositoryUrl} target="_blank" rel="noopener" aria-label={`${productName} on GitHub`} title={`${productName} on GitHub`}><GitHubMark size={20} /></a>
+    </header>
     <main className="chy-col">
       {/* In words, for whoever can't watch the picture (words.tsx): what it is here, the rest after the way in. */}
       <Heading />
@@ -774,7 +771,7 @@ export function TvHome({ start, notice }: HomeProps) {
       </div>
       <div className="chy-under">
         <div className="chy-way"><Label start={way} under /><div className="chy-notice">{said}</div></div>
-        {visitor ? <SignInConsent className="chy-consent" after={<More lead />} /> : <p className="chy-consent"><More /></p>}
+        {visitor && <p className="sign-in-consent chy-consent">By continuing you agree to the <Link to="/legal/terms">Terms of Service</Link> and <Link to="/legal/privacy">Privacy Policy</Link>.</p>}
       </div>
       <Words />
     </main>
