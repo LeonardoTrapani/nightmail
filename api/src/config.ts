@@ -22,6 +22,10 @@ const REMOVED_ALLOWLISTS = ['AUTH_ALLOWED_EMAILS', 'AUTH_ALLOWED_DOMAINS']; // R
 const values = z.object({
   NIGHTMAIL_ROOT_SECRET: z.string().min(32),
   MAILGW_API_TOKEN: optional(z.string().min(32)),
+  // Our own inbound mail server (src/protocol/mx.ts, hosted only): the key it signs with, and the region whose shared
+  // receiving bucket it stores into. Off unless both are set.
+  MX_INBOUND_TOKEN: optional(z.string().min(32)),
+  NIGHTMAIL_MX_INBOUND_REGION: optional(z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/)),
   // The domain whose imap. and smtp. hosts reach the mail gateway, as the dashboard shows them (the gateway's TLS
   // certificate names both). Defaults to PUBLIC_URL's host. Shown only while MAILGW_API_TOKEN is set.
   MAILGW_PUBLIC_DOMAIN: optional(z.string().trim().toLowerCase().max(240).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/)),
@@ -291,7 +295,7 @@ const featureSettings = {
   supportLogs: ['CF_OBSERVABILITY_TOKEN', 'CF_OBSERVABILITY_ACCOUNT_ID', 'CF_OBSERVABILITY_SCRIPT'],
   domainConnect: ['DOMAIN_CONNECT_PRIVATE_KEY', 'DOMAIN_CONNECT_KEY_ID'],
   analyticsPush: ['ANALYTICS_PUSH_URL', 'ANALYTICS_PUSH_SECRET'],
-  mailGateway: ['MAILGW_API_TOKEN', 'MAILGW_PUBLIC_DOMAIN'],
+  mailGateway: ['MAILGW_API_TOKEN', 'MAILGW_PUBLIC_DOMAIN'], mxInbound: ['MX_INBOUND_TOKEN', 'NIGHTMAIL_MX_INBOUND_REGION'],
   stripe: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_AUTOMATIC_TAX', 'STRIPE_API_BASE'],
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
@@ -334,6 +338,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
   if (Boolean(v.ANALYTICS_PUSH_URL) !== Boolean(v.ANALYTICS_PUSH_SECRET)) disabled('analyticsPush');
   if (Boolean(v.STRIPE_SECRET_KEY) !== Boolean(v.STRIPE_WEBHOOK_SECRET)) disabled('stripe');
   if (v.MAILGW_PUBLIC_DOMAIN && !v.MAILGW_API_TOKEN) disabled('mailGateway');
+  if (v.NIGHTMAIL_MX_INBOUND_REGION && !v.MX_INBOUND_TOKEN) disabled('mxInbound');
   const logSettings = [v.CF_OBSERVABILITY_TOKEN, v.CF_OBSERVABILITY_ACCOUNT_ID, v.CF_OBSERVABILITY_SCRIPT];
   if (logSettings.some(Boolean) && !logSettings.every(Boolean)) disabled('supportLogs');
   if (Boolean(v.ACCOUNT_CLIENT_ID) !== Boolean(v.ACCOUNT_CLIENT_PRIVATE_KEY)) throw new ApiError(503,'CONFIG_INVALID','Set both ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY.');
@@ -424,6 +429,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
   return {
     // Retained internal storage namespace, not an installation setting or browser-provided tenant ID.
     workspaceId: 'default', multiTenant: v.MULTI_TENANT === 'true', authSecret: v.NIGHTMAIL_ROOT_SECRET, previousAuthSecret: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET,mailGatewayToken:v.MAILGW_API_TOKEN,
+    mxInbound: v.MULTI_TENANT === 'true' && v.MX_INBOUND_TOKEN && v.NIGHTMAIL_MX_INBOUND_REGION ? { token: v.MX_INBOUND_TOKEN, region: v.NIGHTMAIL_MX_INBOUND_REGION } : undefined,
     mailServers: v.MAILGW_API_TOKEN ? mailServerHosts(v.MAILGW_PUBLIC_DOMAIN ?? url.hostname) : undefined,
     platformAccount: v.NIGHTMAIL_PLATFORM_AWS_ACCOUNT, platformDomainWorkspace: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE : undefined, notifyFrom: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_NOTIFY_FROM : undefined,
     builtinDomain: v.MULTI_TENANT==='true' ? builtinParent(v.NIGHTMAIL_BUILTIN_DOMAIN, [url.origin, ...previousOrigins]) : undefined, builtinScope: v.NIGHTMAIL_BUILTIN_SEND_SCOPE,

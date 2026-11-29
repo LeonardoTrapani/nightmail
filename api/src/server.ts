@@ -1,4 +1,4 @@
-import {gatewayLane} from './protocol/admission.js';
+import {gatewayLane,mxLane} from './protocol/admission.js';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getPath } from 'hono/utils/url';
@@ -111,7 +111,8 @@ try {
     const current = Math.floor(Date.now() / 60000);
     if (current !== minute) { peers.clear(); protocol.clear(); minute = current; }
     const address = admissionPeer(connection.incoming.socket.remoteAddress ?? 'unknown');
-    const lane = gatewayLane(request.method,getPath(request),request.headers,runtime.config.mailGatewayToken);
+    const lane = gatewayLane(request.method,getPath(request),request.headers,runtime.config.mailGatewayToken)
+      ?? mxLane(request.method,getPath(request),request.headers,runtime.config.mxInbound?.token);
     const buckets = lane ? protocol : peers;
     if (!(snsIngress(getPath(request)) && request.method==='POST')) {
       const key = lane ?? address;

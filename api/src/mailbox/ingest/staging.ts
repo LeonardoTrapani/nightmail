@@ -69,7 +69,8 @@ const stagingJob:JobHandler=async(runtime,payload,job)=>{
       const page=await s3.send(new ListObjectsV2Command({Bucket:bucket,ExpectedBucketOwner:account,Prefix:STAGING_PREFIX,StartAfter:typeof payload.after==='string'?payload.after:p?STAGING_PREFIX+bounds[p]:undefined,MaxKeys:256}));
       const objects=(page.Contents??[]).flatMap(o=>{
         const mid=o.Key?.slice(STAGING_PREFIX.length);
-        return mid && mid!=='AMAZON_SES_SETUP_NOTIFICATION' && (!end || mid<=end) && o.Key===STAGING_PREFIX+mid && sesIdPattern.test(mid) && o.ETag && o.LastModified && o.LastModified.getTime()<Date.now()-3600_000?[{mid,etag:o.ETag,at:o.LastModified.toISOString()}]:[];
+        // An mx- object is our own mail server's (protocol/mx.ts): uncommitted, it was never acknowledged and simply expires.
+        return mid && mid!=='AMAZON_SES_SETUP_NOTIFICATION' && !mid.startsWith('mx-') && (!end || mid<=end) && o.Key===STAGING_PREFIX+mid && sesIdPattern.test(mid) && o.ETag && o.LastModified && o.LastModified.getTime()<Date.now()-3600_000?[{mid,etag:o.ETag,at:o.LastModified.toISOString()}]:[];
       });
       if(objects.length) await runtime.db.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload)
         SELECT ${orphan}||':'||${bucket}||':'||mid,${orphan},${job.workspaceId},jsonb_build_object('bucket',${bucket}::text,'topic',${r.topic}::text,'shared',${r.owner===null}::boolean,'mid',mid,'etag',etag,'at',at)

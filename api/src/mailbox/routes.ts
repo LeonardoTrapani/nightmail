@@ -637,6 +637,7 @@ function registerAddresses(app: App) {
 import { endInbox, registerInboxes } from './inboxes/routes.js';
 import { registerMailObjects } from './object-route.js';
 import {registerMailGateway} from '../protocol/gateway.js';
+import {registerMxInbound} from '../protocol/mx.js';
 export function registerMailbox(app: App) {
   registerRouting(app);
   registerRituals(app);
@@ -652,6 +653,7 @@ export function registerMailbox(app: App) {
   registerInboxes(app, access);
   registerMailObjects(app);
   registerMailGateway(app);
+  registerMxInbound(app);
   app.openapi(createRoute({method:'delete',path:'/v1/inbound/retired/{address}',operationId:'releaseRetiredAddress',tags:['Inbound addresses'],security,summary:'Release a retired address',description:'Release a retired address for reuse (workspace admin).',request:{params:z.object({address:z.email().max(254)})},responses:{200:response(Ok),...errors}}),async c=>{
     const v=admin(c);await c.env.db.execute(sql`WITH released AS (DELETE FROM mail_retired_addresses WHERE workspace_id=${v.workspaceId} AND address=${c.req.valid('param').address.toLowerCase()} RETURNING address),
       audit AS (${auditInsert(auditContext(c),{action:'address.release',workspaceId:v.workspaceId,target:{type:'address',id:sql`released.address`},before:sql`jsonb_build_object('address',released.address)`},{from:sql`released`})}) SELECT 1`);return c.json({ok:true as const},200);

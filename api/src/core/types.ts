@@ -82,6 +82,8 @@ export interface Config {
   workspaceId: string;
   authSecret: string;
   mailGatewayToken?:string;
+  /** Our own inbound mail server (src/protocol/mx.ts), hosted only; absent while it is off. */
+  mxInbound?: { token: string; region: string };
   /** The mail gateway's IMAP and SMTP hosts for mail clients (MAILGW_PUBLIC_DOMAIN); set only while the gateway is. */
   mailServers?: { imap: string; smtp: string };
   previousAuthSecret?: string;

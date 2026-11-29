@@ -33,7 +33,7 @@ const operatorPath = (pathname: string) => pathname === '/v1/operator' || pathna
 const supportPath = (pathname: string) => pathname === '/v1/support' || pathname.startsWith('/v1/support/');
 function routeGroupFor(pathname: string): RouteGroup | null {
   if (pathname.startsWith('/i/')) return 'linked-images';
-  if(pathname==='/internal/v1/mail')return 'mailbox';
+  if(pathname==='/internal/v1/mail' || pathname==='/internal/v1/mx')return 'mailbox';
   if (pathname === '/internal/v1/analytics' || pathname === '/internal/v1/analytics/export') return 'analytics';
   if (pathname === '/internal/v1/database-disk') return 'disk-alert';
   if (pathname === '/v1/public/stats' || pathname === '/v1/public/signups') return 'public-stats';
@@ -222,7 +222,7 @@ function unmatchedPath(c: Ctx, workspace: string | undefined) {
 }
 function principalOf(c: Ctx, route: string) {
   const actor = c.get('actor') as Ctx['var']['actor'] | undefined;
-  if (route === '/internal/v1/mail') return 'gateway';
+  if (route === '/internal/v1/mail' || route === '/internal/v1/mx') return 'gateway';
   return c.get('principal')?.type ?? actor?.credential ?? (actor ? 'internal' : c.get('mailboxAccess') ? 'inboxKey' : 'anonymous');
 }
 // One line per request: what the nightly report (scripts/nightly-report.ts) counts. Successes are sampled (core.log).
@@ -378,7 +378,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   app.use('*', async (c, next) => {
     // MCP has its own streaming reader after OAuth; inbound authenticates its
     // own scoped keys. Unknown routes and public forms are not upload routes.
-    if (c.req.path!=='/internal/v1/mail' && c.req.path!=='/mcp' && !/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) && !c.req.path.startsWith('/v1/inbound/')) {
+    if (c.req.path!=='/internal/v1/mail' && c.req.path!=='/internal/v1/mx' && c.req.path!=='/mcp' && !/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) && !c.req.path.startsWith('/v1/inbound/')) {
       const matched=c.req.matchedRoutes.some(r=>r.method===c.req.method && !r.path.endsWith('*'));
       // The raw-byte attachment upload reads and bounds its own body (a whole file, up to 25 MiB) once it holds the
       // isolate memory for it (sending/mime.ts), so it is not buffered here first.

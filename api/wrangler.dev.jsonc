@@ -23,6 +23,8 @@
     // Mail apps connect to imap.dev.bane.mx and smtp.dev.bane.mx, the names on dev's gateway certificate. Shown only
     // while the deploy binds MAILGW_API_TOKEN (bane:mailGatewayEnabled in infra/pulumi/Pulumi.dev.yaml).
     "MAILGW_PUBLIC_DOMAIN": "dev.bane.mx",
+    // NIGHTMAIL_MX_INBOUND_REGION is not set, so our own inbound mail server (src/protocol/mx.ts) is off. Setting it here
+    // turns it on while MX_INBOUND_TOKEN is bound.
     // The earlier origin, still served (see wrangler.prod.jsonc). Removed by the cutover.
     "PREVIOUS_PUBLIC_URLS": "https://dev.bane.mx",
     // The nightmail-* topics' SNS subscriptions (infra/pulumi stage.origin). A signed confirmation is accepted only
