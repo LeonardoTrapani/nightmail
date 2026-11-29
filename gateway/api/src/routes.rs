@@ -15,6 +15,7 @@ use crate::auth::{bearer_key, digest};
 use crate::db::Database;
 use crate::emails::{self, Outcome};
 use crate::guard::{Admission, Failures, Verdict, counts_failures};
+use crate::health::Counters;
 use crate::log::{self, RequestLine};
 use crate::proxy::{Proxy, admission_peer, forward};
 use crate::respond::{Failure, RequestId, add_timing, respond};
@@ -52,6 +53,8 @@ pub struct Owned {
     pub settings: config::Owned,
     pub admission: Admission,
     pub failures: Failures,
+    /// The requests answered, for health_minutes.
+    pub health: Counters,
     /// The minute now.
     pub clock: fn() -> u64,
 }
@@ -63,6 +66,7 @@ impl Owned {
             settings,
             admission: Admission::default(),
             failures: Failures::default(),
+            health: Counters::default(),
             clock: clock::minute,
         })
     }
@@ -74,8 +78,7 @@ struct App {
 }
 
 /// Without `owned` every request passes through.
-pub fn router(proxy: Proxy, owned: Option<Owned>) -> Router {
-    let owned = owned.map(Arc::new);
+pub fn router(proxy: Proxy, owned: Option<Arc<Owned>>) -> Router {
     Router::new()
         .fallback(dispatch)
         .with_state(Arc::new(App { proxy, owned }))
@@ -144,15 +147,20 @@ async fn guarded(
             if unauthorized && verdict == Verdict::Counted {
                 owned.failures.failed(minute, &peer_hash);
             }
-            finish(&request_id, started, Some(outcome))
+            finish(&request_id, started, Some(outcome), &owned.health)
         }
     };
     let answered = tokio::spawn(answer).await;
-    answered.unwrap_or_else(|_| finish(&request_id, started, None))
+    answered.unwrap_or_else(|_| finish(&request_id, started, None, &owned.health))
 }
 
-/// The response and its line; without an outcome the request's task died.
-fn finish(request_id: &RequestId, started: Instant, outcome: Option<Outcome>) -> Response {
+/// The response, its line and its count; without an outcome the request's task died.
+fn finish(
+    request_id: &RequestId,
+    started: Instant,
+    outcome: Option<Outcome>,
+    health: &Counters,
+) -> Response {
     let died = Err(Failure::internal());
     let (result, workspace, timing) = match &outcome {
         Some(outcome) => (
@@ -179,6 +187,7 @@ fn finish(request_id: &RequestId, started: Instant, outcome: Option<Outcome>) ->
         timing,
     };
     line.write();
+    health.count(line.status, line.took, workspace, line.failure);
     response
 }
 
@@ -332,8 +341,8 @@ when this file differs.
 `typescript`: the request passes through. `rust`: this server answers requests of the shape named; every other request to
 the operation passes through.
 
-Not owned yet for the Rust rows: health counters (a Rust answer adds nothing to `health_minutes`). Also still to come: the
-read comparison mode, benchmark tooling, TLS to the database and named prepared statements.
+A Rust answer is counted in `health_minutes` as the TypeScript server counts it. Still to come for the Rust rows: the read
+comparison mode, benchmark tooling, TLS to the database and named prepared statements.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
@@ -692,6 +701,7 @@ mod tests {
             settings,
             admission: Admission::default(),
             failures: Failures::default(),
+            health: Counters::default(),
             clock: || 7,
         });
         let app = App {
@@ -928,6 +938,22 @@ mod tests {
             "only the 401s"
         );
         assert!(server.upstream.try_recv().is_err());
+        // Each answer as countRequest counts it, the error line of each 5xx first.
+        let counted: Vec<_> = server.owned.health.counted();
+        let expected = [
+            ("route", "GET /v1/emails/:id", 9),
+            ("status", "4xx", 5),
+            ("error", "DATABASE_CONFLICT", 1),
+            ("status", "5xx", 4),
+            ("code", "DATABASE_CONFLICT", 1),
+            ("sqlstate", "40P01", 1),
+            ("error", "INTERNAL_ERROR", 3),
+            ("code", "INTERNAL_ERROR", 3),
+            ("sqlstate", "42P01", 1),
+            ("read", "ws_1", 3),
+        ];
+        let expected = expected.map(|(kind, key, n)| (kind.to_owned(), key.to_owned(), n));
+        assert_eq!(counted, expected);
     }
 
     #[tokio::test]
@@ -1028,6 +1054,8 @@ mod tests {
                 .await
                 .ends_with("upstream")
         );
+        // Neither the guard's 429 nor what passed through is counted here.
+        assert!(server.owned.health.counted().is_empty());
     }
 
     #[tokio::test]
@@ -1063,6 +1091,7 @@ mod tests {
                 .await
                 .ends_with("upstream")
         );
+        assert!(server.owned.health.counted().is_empty());
     }
 
     #[tokio::test]

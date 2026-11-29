@@ -7,6 +7,7 @@ mod config;
 mod db;
 mod emails;
 mod guard;
+mod health;
 mod log;
 mod proxy;
 mod respond;
@@ -15,6 +16,7 @@ mod server;
 
 use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -98,13 +100,19 @@ async fn run(config: config::Config) -> Result<(), Stopped> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "STARTUP_FAILED")?;
     let proxy = proxy::Proxy::new(&config);
     let owned = match config.owned {
-        Some(settings) => Some(routes::Owned::new(settings).ok_or("STARTUP_FAILED")?),
+        Some(settings) => Some(Arc::new(
+            routes::Owned::new(settings).ok_or("STARTUP_FAILED")?,
+        )),
         None => None,
     };
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "LISTEN_FAILED")?;
     let port = listener.local_addr().map_err(|_| "LISTEN_FAILED")?.port();
+    // Ends with the runtime: nothing is written on the way out, as with the Node server.
+    if let Some(owned) = &owned {
+        tokio::spawn(health::flush_every(owned.clone()));
+    }
     tracing::info!(code = "API_READY", port);
     let stop = async {
         tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde_json::Value;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::types::{FromSql, Json, ToSql, Type};
 use tokio_postgres::{Error, NoTls, Row};
 
@@ -15,6 +15,7 @@ use crate::auth::KeyRow;
 use crate::clock;
 use crate::config::{Connection, Owned};
 use crate::emails::{Found, MailRow, strings};
+use crate::health;
 use crate::respond::Failure;
 
 /// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
@@ -161,8 +162,32 @@ LEFT JOIN LATERAL (
     ),
 };
 
+/// api/src/operator/health/counters.ts WRITE_LIMITS, verbatim: what the health write runs under, transaction-local.
+pub static HEALTH_LIMITS: Statement = Statement {
+    name: "health_limits",
+    params: &[],
+    sql: "SELECT set_config('lock_timeout','1000',true),set_config('statement_timeout','3000',true)",
+};
+
+/// api/src/operator/health/counters.ts flushCounters, verbatim as drizzle sends it. Parameter: the batch. It writes the rows
+/// in key order, so two processes writing the same minute never deadlock.
+pub static HEALTH_MINUTES: Statement = Statement {
+    name: "health_minutes",
+    params: &[Type::JSONB],
+    sql: "INSERT INTO health_minutes AS m (minute,kind,key,n,errors,ms,slowest,hist)
+      SELECT date_trunc('minute',now()),r.kind,r.key,r.n,r.errors,r.ms,r.slowest,CASE WHEN r.hist IS NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(r.hist)::int) END
+      FROM jsonb_to_recordset($1::jsonb) r(kind text,key text,n int,errors int,ms bigint,slowest int,hist jsonb) ORDER BY r.kind,r.key
+      ON CONFLICT (minute,kind,key) DO UPDATE SET n=m.n+excluded.n,errors=m.errors+excluded.errors,ms=m.ms+excluded.ms,slowest=greatest(m.slowest,excluded.slowest),
+        hist=CASE WHEN m.hist IS NULL THEN excluded.hist WHEN excluded.hist IS NULL THEN m.hist ELSE ARRAY(SELECT a+b FROM unnest(m.hist,excluded.hist) WITH ORDINALITY u(a,b,i) ORDER BY i) END",
+};
+
 /// Everything this server sends, for `--check-statements`.
-pub static STATEMENTS: [&Statement; 2] = [&KEY_GET_EMAIL, &GRANT_GET_EMAIL];
+pub static STATEMENTS: [&Statement; 4] = [
+    &KEY_GET_EMAIL,
+    &GRANT_GET_EMAIL,
+    &HEALTH_LIMITS,
+    &HEALTH_MINUTES,
+];
 
 pub struct Database {
     pool: Pool,
@@ -237,6 +262,36 @@ impl Database {
         ];
         let rows = self.query(&GRANT_GET_EMAIL, &values).await?;
         Ok(rows.first().map(mail_row))
+    }
+
+    /// Writes the health counters in a transaction of their own (flushCounters): START TRANSACTION, the limits, the insert, COMMIT, all
+    /// within `deadline` (the connection included). A connection whose write did not commit is closed: its rollback, or a
+    /// statement still running, must never be in front of a request's statement on the same connection.
+    pub async fn write_health(&self, rows: &[health::Row], deadline: Duration) -> bool {
+        let end = Instant::now() + deadline;
+        let Ok(Ok(mut connection)) = timeout_at(end, self.pool.get()).await else {
+            return false;
+        };
+        let batch = Json(rows);
+        let written = timeout_at(end, async {
+            let transaction = connection.transaction().await?;
+            transaction.query_typed(HEALTH_LIMITS.sql, &[]).await?;
+            let params: [(&(dyn ToSql + Sync), Type); 1] = [(&batch, Type::JSONB)];
+            transaction.query_typed(HEALTH_MINUTES.sql, &params).await?;
+            transaction.commit().await
+        })
+        .await;
+        if matches!(written, Ok(Ok(()))) {
+            return true;
+        }
+        drop(Object::take(connection));
+        false
+    }
+
+    /// The connections the pool holds.
+    #[cfg(test)]
+    pub fn connections(&self) -> usize {
+        self.pool.status().size
     }
 
     /// Has Postgres check every statement against its schema; the failing one's name and SQLSTATE.
@@ -403,10 +458,12 @@ pub(crate) mod tests {
         HangUp,
     }
 
-    /// What arrived before one Sync: each message's tag, in order, and the Parse message's contents.
+    /// What arrived before one Sync, or one simple Query: each message's tag, in order, the Parse (or Query) message's
+    /// contents and the Bind message's.
     pub(crate) struct Seen {
         pub tags: String,
         pub parse: Vec<u8>,
+        pub bind: Vec<u8>,
     }
 
     /// Speaks just enough of Postgres's protocol to one connection at a time to answer each statement with the next reply.
@@ -426,6 +483,13 @@ pub(crate) mod tests {
                 greeting.extend(message(b'Z', b"I"));
                 stream.write_all(&greeting).await.unwrap();
                 while let Some(request) = request(&mut stream).await {
+                    // START TRANSACTION, COMMIT or ROLLBACK: seen, and always taken.
+                    if request.tags == "Q" {
+                        sender.send(request).unwrap_or_default();
+                        stream.write_all(&message(b'C', b"OK\0")).await.unwrap();
+                        stream.write_all(&message(b'Z', b"I")).await.unwrap();
+                        continue;
+                    }
                     // A statement the check prepared, being closed.
                     if request.tags == "CS" {
                         stream.write_all(&message(b'3', b"")).await.unwrap();
@@ -441,13 +505,20 @@ pub(crate) mod tests {
                             message(b'E', fields.as_bytes())
                         }
                         Some(Reply::Held(released)) => {
-                            released.await.unwrap();
+                            // The test ended, or let go: either way this connection is done waiting.
+                            if released.await.is_err() {
+                                continue 'connections;
+                            }
                             rows(bound, &[], None)
                         }
                         Some(Reply::HangUp) | None => continue 'connections,
                     };
-                    stream.write_all(&answer).await.unwrap();
-                    stream.write_all(&message(b'Z', b"I")).await.unwrap();
+                    // A client that closed its connection (a write past its deadline) is not waiting for this.
+                    if stream.write_all(&answer).await.is_err()
+                        || stream.write_all(&message(b'Z', b"I")).await.is_err()
+                    {
+                        continue 'connections;
+                    }
                 }
             }
         });
@@ -458,6 +529,7 @@ pub(crate) mod tests {
         let mut seen = Seen {
             tags: String::new(),
             parse: Vec::new(),
+            bind: Vec::new(),
         };
         loop {
             let tag = stream.read_u8().await.ok()?;
@@ -467,6 +539,11 @@ pub(crate) mod tests {
             seen.tags.push(tag.into());
             match tag {
                 b'P' => seen.parse = body,
+                b'B' => seen.bind = body,
+                b'Q' => {
+                    seen.parse = body;
+                    return Some(seen);
+                }
                 b'S' => return Some(seen),
                 b'X' => return None,
                 _ => {}
@@ -641,7 +718,7 @@ pub(crate) mod tests {
     async fn the_check_names_the_statement_that_failed() {
         let empty = || Reply::Rows(vec![], None);
         for (replies, expected) in [
-            (vec![empty(), empty()], Ok(())),
+            (vec![empty(), empty(), empty(), empty()], Ok(())),
             (
                 vec![Reply::Error("42P01", "x")],
                 Err("key_get_email 42P01".to_owned()),
@@ -649,6 +726,10 @@ pub(crate) mod tests {
             (
                 vec![empty(), Reply::Error("42703", "x")],
                 Err("grant_get_email 42703".to_owned()),
+            ),
+            (
+                vec![empty(), empty(), empty(), Reply::Error("42P01", "x")],
+                Err("health_minutes 42P01".to_owned()),
             ),
         ] {
             let (address, _seen) = stand_in(replies).await;
