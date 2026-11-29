@@ -11,12 +11,12 @@ import { GlassLink, NotesToolbar, noteColumnDefs, StaffOnly, useOperatorTabs } f
 import { InfiniteMore } from './shared'
 import { errorText } from '../../data/types'
 import { useDebounced } from '../../lib/pagination'
+import { columnDef } from '../../lib/columns'
 
 // Every UI note across the dashboard (staff's ⌘-click notes, features/ui-notes): filter by status, type and text, open
 // one for its screenshot and everything captured with it, change status in bulk, and make the key an agent uses to fetch
 // and resolve them (api/scripts/ui-notes.ts). operator:read sees them; the operator role changes them.
 const NotFound = StaffOnly
-const def = (key: string) => noteColumnDefs.find(column => column.key === key)!
 const kindLabel = (kind: string) => kind[0]!.toUpperCase() + kind.slice(1)
 const statusTone: Record<NoteStatus, Tone> = { open: 'warning', in_progress: 'info', fixed: 'success', wontfix: 'neutral' }
 const Status = ({ status }: { status: NoteStatus }) => <StatusBadge status={statusLabel[status]} tone={statusTone[status]} />
@@ -54,15 +54,15 @@ export function OperatorNotesPage() {
   const openOnPage = (note: UiNote) => { setUiNotesMode(true); navigate(note.page.path) }
   const allChecked = rows.length > 0 && rows.every(row => selected.has(row.id))
   const columns: Column<UiNote>[] = [
-    { ...def('select'), label: canAct && rows.length ? <Checkbox checked={allChecked} onCheckedChange={on => setSelected(on ? new Set(rows.map(row => row.id)) : new Set())} label={<span className="sr-only">Select all</span>} /> : '',
+    { ...columnDef(noteColumnDefs, 'select'), label: canAct && rows.length ? <Checkbox checked={allChecked} onCheckedChange={on => setSelected(on ? new Set(rows.map(row => row.id)) : new Set())} label={<span className="sr-only">Select all</span>} /> : '',
       render: note => canAct ? <Checkbox checked={selected.has(note.id)} onCheckedChange={on => toggle(note.id, on)} label={<span className="sr-only">Select note</span>} /> : null },
-    { ...def('shot'), render: note => <Thumb note={note} /> },
-    { ...def('note'), render: note => <span className="op-cell" title={note.body}>{note.severity === 'high' && <span className="op-flags">High · </span>}{note.body}</span>, cardRender: note => `${note.severity === 'high' ? 'High · ' : ''}${note.body}` },
-    { ...def('status'), render: note => <Status status={note.status} /> },
-    { ...def('page'), render: note => <span className="op-cell op-muted-id" title={note.page.path}>{note.page.route}</span> },
-    { ...def('kind'), render: note => kindLabel(note.kind) },
-    { ...def('created'), render: note => <span className="op-cell" title={`${shortDateTime(note.createdAt)} UTC`}>{relativeTime(note.createdAt)}{note.author?.name ? ` · ${note.author.name.split(' ')[0]}` : ''}</span>, cardRender: note => relativeTime(note.createdAt) },
-    { ...def('actions'), render: note => <DropdownMenu label="Note actions" title={note.body.slice(0, 60)} items={[
+    { ...columnDef(noteColumnDefs, 'shot'), render: note => <Thumb note={note} /> },
+    { ...columnDef(noteColumnDefs, 'note'), render: note => <span className="op-cell" title={note.body}>{note.severity === 'high' && <span className="op-flags">High · </span>}{note.body}</span>, cardRender: note => `${note.severity === 'high' ? 'High · ' : ''}${note.body}` },
+    { ...columnDef(noteColumnDefs, 'status'), render: note => <Status status={note.status} /> },
+    { ...columnDef(noteColumnDefs, 'page'), render: note => <span className="op-cell op-muted-id" title={note.page.path}>{note.page.route}</span> },
+    { ...columnDef(noteColumnDefs, 'kind'), render: note => kindLabel(note.kind) },
+    { ...columnDef(noteColumnDefs, 'created'), render: note => <span className="op-cell" title={`${shortDateTime(note.createdAt)} UTC`}>{relativeTime(note.createdAt)}{note.author?.name ? ` · ${note.author.name.split(' ')[0]}` : ''}</span>, cardRender: note => relativeTime(note.createdAt) },
+    { ...columnDef(noteColumnDefs, 'actions'), render: note => <DropdownMenu label="Note actions" title={note.body.slice(0, 60)} items={[
       { label: 'Open on its page', onSelect: () => openOnPage(note) },
       ...canAct ? noteStatuses.filter(value => value !== note.status).map((value): MenuItem => ({ label: `Mark ${statusLabel[value].toLowerCase()}`, onSelect: () => void uiNotesApi.update(note.id, { status: value }).then(refresh, error => toast(errorText(error, 'Couldn’t update the note.'), 'error')) })) : [],
       ...canAct ? [{ label: 'Delete…', destructive: true, onSelect: () => setOpen(note.id) }] : [],

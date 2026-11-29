@@ -1,12 +1,12 @@
 import { useRef } from 'react'
-import { Alert, Button, ErrorText, StatusBadge, type SkeletonColumn, type Tone } from '../../components/ui'
+import { Alert, Button, ErrorText, StatusBadge, type Tone } from '../../components/ui'
 import { isoTime } from '../../data/operator'
 import type { StandingStep } from '../../data/types'
 import { shortDateTime } from '../../lib/format'
 
 // What every operator view shares: its columns by key, a time in UTC, a standing step's badge, a list's Load more, and
 // the audit reason its actions ask for.
-export const def = (defs: SkeletonColumn[], key: string) => defs.find(column => column.key === key)!
+export { columnDef as def } from '../../lib/columns'
 export const when = (value: string | null | undefined) => value ? `${shortDateTime(isoTime(value))} UTC` : '—'
 export const At = ({ value }: { value: string | null | undefined }) => <span className="nowrap">{when(value)}</span>
 const stepTone: Record<StandingStep, Tone> = { ok: 'success', notice: 'neutral', warn: 'warning', restrict: 'warning', pause: 'danger' }

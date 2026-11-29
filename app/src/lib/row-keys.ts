@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { isTyping } from './hotkeys'
 
 // J and K (or ↓ and ↑) move through a list's rows and Enter opens the one highlighted, in every DataTable whose rows open
 // something (rowHref or onRowClick; components/ui/primitives.tsx marks those data-row-keys). The highlight is focus
@@ -12,7 +13,6 @@ const kept = new Map<string, string>()
 const place = () => location.pathname + location.search
 let recent: HTMLElement | null = null, keyed = false
 
-const typing = (target: Element) => Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'))
 // Controls whose arrows (or letters) are their own.
 const owned = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="menubar"], [role="listbox"], [role="tablist"], [role="radiogroup"], [role="slider"], [role="grid"], [role="tree"], [role="combobox"]'
 const listOf = (node: Element | null) => node?.closest<HTMLElement>('[data-row-keys]') ?? null
@@ -27,7 +27,7 @@ function onKey(event: KeyboardEvent) {
   const step = event.key === 'j' || event.key === 'ArrowDown' ? 1 : event.key === 'k' || event.key === 'ArrowUp' ? -1 : 0
   if (!step) return
   const target = event.target instanceof Element ? event.target : document.body
-  if (typing(target) || target.closest(owned)) return
+  if (isTyping(target) || target.closest(owned)) return
   if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"], [role="menu"]')) return
   const open = lists()
   const list = open.find(item => item.contains(target)) ?? (recent && open.includes(recent) ? recent : open[0])

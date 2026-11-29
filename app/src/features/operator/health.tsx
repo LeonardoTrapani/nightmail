@@ -3,6 +3,7 @@ import { DataTable, EmptyState, ErrorState, StatusBadge, type Column } from '../
 import { operatorApi, type OperatorHealth } from '../../data/operator'
 import { ago, label, number, shortDateTime } from '../../lib/format'
 import { HealthFacts, healthColumnDefs } from './skeletons'
+import { columnDef } from '../../lib/columns'
 
 // Operator → Health (and a self-hosted installation's Health page): is anything falling behind right now? It reads the
 // rollup the minute tick wrote (api/src/operator/health/routes.ts) and asks again every half minute; nothing here measures anything.
@@ -52,13 +53,12 @@ function rows(health: OperatorHealth): Row[] {
     ...measured.map((row, index) => ({ row, index })).sort((a, b) => order[a.row.state] - order[b.row.state] || a.index - b.index).map(item => item.row),
   ]
 }
-const def = (key: string) => healthColumnDefs.find(column => column.key === key)!
 const columns: Column<Row>[] = [
-  { ...def('area'), render: row => <span className="muted">{row.area}</span> },
-  { ...def('what'), render: row => <span className={row.area === 'Alert' ? 'op-cell' : 'op-cell op-health-what'} title={row.what}>{row.what}</span> },
-  { ...def('state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={row.area === 'Alert' ? label(row.state) : 'Behind'} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
-  { ...def('now'), render: row => <span className="op-cell" title={row.now}>{row.now}</span> },
-  { ...def('detail'), render: row => row.detail ? <span className="op-cell muted" title={row.detail}>{row.detail}</span> : <span className="muted">—</span>, cardRender: row => row.detail || null },
+  { ...columnDef(healthColumnDefs, 'area'), render: row => <span className="muted">{row.area}</span> },
+  { ...columnDef(healthColumnDefs, 'what'), render: row => <span className={row.area === 'Alert' ? 'op-cell' : 'op-cell op-health-what'} title={row.what}>{row.what}</span> },
+  { ...columnDef(healthColumnDefs, 'state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={row.area === 'Alert' ? label(row.state) : 'Behind'} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
+  { ...columnDef(healthColumnDefs, 'now'), render: row => <span className="op-cell" title={row.now}>{row.now}</span> },
+  { ...columnDef(healthColumnDefs, 'detail'), render: row => row.detail ? <span className="op-cell muted" title={row.detail}>{row.detail}</span> : <span className="muted">—</span>, cardRender: row => row.detail || null },
 ]
 
 export function HealthView() {

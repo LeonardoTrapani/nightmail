@@ -5,11 +5,11 @@ import { operatorApi, type ListRiskBand, type OperatorListRow } from '../../data
 import { label, number } from '../../lib/format'
 import { listColumnDefs } from './skeletons'
 import { InfiniteMore, when } from './shared'
+import { columnDef } from '../../lib/columns'
 
 // Operator → Lists: each recent marketing campaign to a list, with the list-risk measure its launch recorded (shares and
 // counts of that workspace's own contacts), what the send review said then, and what happened. The measure decides
 // nothing yet; this is where it is judged against outcomes. The lines a band was judged by live on the server only.
-const def = (key: string) => listColumnDefs.find(column => column.key === key)!
 const percent = (part: number, whole: number) => whole > 0 ? `${(100 * part / whole).toFixed(part / whole < 0.1 ? 1 : 0)}%` : '—'
 const share = (value: number | undefined) => value === undefined ? '—' : `${(100 * value).toFixed(value < 0.1 ? 1 : 0)}%`
 const bandTone: Record<ListRiskBand, Tone> = { low: 'success', elevated: 'warning', high: 'danger' }
@@ -27,16 +27,16 @@ const Band = ({ row }: { row: OperatorListRow }) => !row.measure ? <span classNa
   : <span className="muted">No band</span>
 const bandCard = (row: OperatorListRow) => !row.measure ? 'Not measured' : row.measure.band ? `${bandText[row.measure.band]} risk${before(row) ? ` (first rule: ${bandText[before(row)!].toLowerCase()})` : ''}` : 'No band'
 const columns: Column<OperatorListRow>[] = [
-  { ...def('campaign'), render: row => <span className="op-ws" title={`${row.campaignName} · ${row.workspaceName}`}><span className="op-cell">{row.campaignName}</span><span className="op-muted-id">{row.workspaceName}</span></span>,
+  { ...columnDef(listColumnDefs, 'campaign'), render: row => <span className="op-ws" title={`${row.campaignName} · ${row.workspaceName}`}><span className="op-cell">{row.campaignName}</span><span className="op-muted-id">{row.workspaceName}</span></span>,
     cardRender: row => `${row.campaignName} · ${row.workspaceName}` },
-  { ...def('band'), render: row => <Band row={row} />, cardRender: bandCard },
-  { ...def('flagged'), render: row => share(row.measure?.values.FLAGGED_SOURCE), cardRender: row => `${share(row.measure?.values.FLAGGED_SOURCE)} flagged` },
-  { ...def('review'), render: row => row.review ? verdictText[row.review.verdict] ?? label(row.review.verdict) : <span className="muted">—</span>,
+  { ...columnDef(listColumnDefs, 'band'), render: row => <Band row={row} />, cardRender: bandCard },
+  { ...columnDef(listColumnDefs, 'flagged'), render: row => share(row.measure?.values.FLAGGED_SOURCE), cardRender: row => `${share(row.measure?.values.FLAGGED_SOURCE)} flagged` },
+  { ...columnDef(listColumnDefs, 'review'), render: row => row.review ? verdictText[row.review.verdict] ?? label(row.review.verdict) : <span className="muted">—</span>,
     cardRender: row => row.review ? verdictText[row.review.verdict] ?? label(row.review.verdict) : 'No review kept' },
-  { ...def('bounced'), render: row => percent(row.outcome.bounced, row.outcome.accepted), cardRender: row => `${percent(row.outcome.bounced, row.outcome.accepted)} bounced` },
-  { ...def('blocklist'), render: row => number(row.outcome.failures.blocklistReplies), cardRender: row => `${number(row.outcome.failures.blocklistReplies)} blocklist` },
-  { ...def('probe'), render: row => probeText[row.outcome.probe], cardRender: row => `probe ${probeText[row.outcome.probe].toLowerCase()}` },
-  { ...def('launched'), render: row => <span className="nowrap">{when(row.launchedAt)}</span>, cardRender: row => `launched ${when(row.launchedAt)}` },
+  { ...columnDef(listColumnDefs, 'bounced'), render: row => percent(row.outcome.bounced, row.outcome.accepted), cardRender: row => `${percent(row.outcome.bounced, row.outcome.accepted)} bounced` },
+  { ...columnDef(listColumnDefs, 'blocklist'), render: row => number(row.outcome.failures.blocklistReplies), cardRender: row => `${number(row.outcome.failures.blocklistReplies)} blocklist` },
+  { ...columnDef(listColumnDefs, 'probe'), render: row => probeText[row.outcome.probe], cardRender: row => `probe ${probeText[row.outcome.probe].toLowerCase()}` },
+  { ...columnDef(listColumnDefs, 'launched'), render: row => <span className="nowrap">{when(row.launchedAt)}</span>, cardRender: row => `launched ${when(row.launchedAt)}` },
 ]
 
 /** The Lists tab of /operator. A row opens what the measure, the review and the outcome each say. */

@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { flushSync } from 'react-dom'
+import { isTyping } from './hotkeys'
+import { readStorage, removeStorage, writeStorage } from './storage'
 
 // Privacy mode: whether the dashboard masks email addresses (components/PrivateAddress.tsx). It is off by default, so
 // addresses render in full, and turning it on (the sidebar switch, ⇧P) is remembered per browser. The root element carries
@@ -9,7 +11,7 @@ import { flushSync } from 'react-dom'
 // from one that never chose, so that key is dropped and every browser starts off once.
 const storageKey = 'nightmail.privacy.v2', legacyKey = 'nightmail.privacy'
 const listeners = new Set<() => void>()
-const saved = () => { try { return localStorage.getItem(storageKey) === 'on' } catch { return false } }
+const saved = () => readStorage(storageKey) === 'on'
 let preference = saved(), forced = 0
 
 const masking = () => preference || forced > 0
@@ -20,14 +22,14 @@ function publish() {
 }
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
 if (typeof window !== 'undefined') {
-  try { localStorage.removeItem(legacyKey) } catch { /* Nothing to drop. */ }
+  removeStorage(legacyKey)
   publish()
   window.addEventListener('storage', event => { if (event.key === storageKey || event.key === null) { preference = saved(); publish() } })
 }
 
 export function setPrivacy(on: boolean) {
   preference = on
-  try { if (on) localStorage.setItem(storageKey, 'on'); else localStorage.removeItem(storageKey) } catch { /* Kept for this page only. */ }
+  writeStorage(storageKey, on ? 'on' : null) // Kept for this page only when storage refuses it.
   publish()
 }
 export const togglePrivacy = () => setPrivacy(!preference)
@@ -44,12 +46,11 @@ function setPeek(on: boolean) {
   else delete document.documentElement.dataset.peek
   for (const listener of peekListeners) listener()
 }
-const typing = (target: EventTarget | null) => target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
 if (typeof window !== 'undefined') {
-  window.addEventListener('keydown', event => { if (event.key === 'Shift') setPeek(!typing(event.target)); else if (!event.shiftKey) setPeek(false) }, true)
+  window.addEventListener('keydown', event => { if (event.key === 'Shift') setPeek(!isTyping(event.target)); else if (!event.shiftKey) setPeek(false) }, true)
   window.addEventListener('keyup', event => { if (event.key === 'Shift') setPeek(false) }, true)
   // A pointer event says whether ⇧ is down, including one pressed while the window wasn't focused.
-  window.addEventListener('pointermove', event => setPeek(event.shiftKey && !typing(document.activeElement)), { capture: true, passive: true })
+  window.addEventListener('pointermove', event => setPeek(event.shiftKey && !isTyping(document.activeElement)), { capture: true, passive: true })
   window.addEventListener('blur', () => setPeek(false))
 }
 const subscribePeek = (listener: () => void) => { peekListeners.add(listener); return () => { peekListeners.delete(listener) } }

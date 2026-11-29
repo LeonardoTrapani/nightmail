@@ -11,6 +11,7 @@ import { usePhone } from '../../lib/media'
 import { StaffOnly } from '../operator/skeletons'
 import { ConfirmAction, flatten, memory, menuItems, ShortcutsDialog, titleOf, useInboxActions, useRole, useShortcuts, when, type Confirming } from './actions'
 import { channelOf, InboxTabs, InboxToolbar, inboxColumnDefs, SupportInboxSkeleton, triageOf, viewOf } from './skeletons'
+import { columnDef } from '../../lib/columns'
 
 export { SupportConversationPage } from './conversation'
 
@@ -24,7 +25,6 @@ export { SupportConversationPage } from './conversation'
 // read ahead on hover, on selection and next to the open one, so moving between them never waits. Changes show before
 // the API answers.
 
-const def = (key: string) => inboxColumnDefs.find(column => column.key === key)!
 const lastActivity = (c: SupportConversation) => c.lastMessageAt ?? c.createdAt
 
 // ---------------------------------------------------------------- cells
@@ -120,12 +120,12 @@ export function SupportInboxPage() {
   if (!role) return <StaffOnly />
   if (!list.data && !list.isError) return <SupportInboxSkeleton view={view} channel={channel} />
   const columns: Column<SupportConversation>[] = [
-    { ...def('customer'), render: c => <Who c={c} /> },
-    { ...def('subject'), render: c => <Subject c={c} />, cardRender: c => <Subject c={c} preview={false} /> },
-    { ...def('preview'), render: c => <Preview c={c} /> },
-    { ...def('status'), render: c => { const s = triageOf(c); return <StatusBadge status={s.text} tone={s.tone} /> } },
-    { ...def('activity'), render: c => <time className="nowrap" dateTime={lastActivity(c)} title={when(lastActivity(c))}>{ago(lastActivity(c))}</time> },
-    { ...def('actions'), render: c => <DropdownMenu label="Conversation actions" title={titleOf(c)} items={menuItems(c, { canAct, actions, onConfirm: setConfirming })} /> },
+    { ...columnDef(inboxColumnDefs, 'customer'), render: c => <Who c={c} /> },
+    { ...columnDef(inboxColumnDefs, 'subject'), render: c => <Subject c={c} />, cardRender: c => <Subject c={c} preview={false} /> },
+    { ...columnDef(inboxColumnDefs, 'preview'), render: c => <Preview c={c} /> },
+    { ...columnDef(inboxColumnDefs, 'status'), render: c => { const s = triageOf(c); return <StatusBadge status={s.text} tone={s.tone} /> } },
+    { ...columnDef(inboxColumnDefs, 'activity'), render: c => <time className="nowrap" dateTime={lastActivity(c)} title={when(lastActivity(c))}>{ago(lastActivity(c))}</time> },
+    { ...columnDef(inboxColumnDefs, 'actions'), render: c => <DropdownMenu label="Conversation actions" title={titleOf(c)} items={menuItems(c, { canAct, actions, onConfirm: setConfirming })} /> },
   ]
   const empty = q || channel ? <EmptyState title="No conversation matches" action={<Button onClick={() => { setSearch(''); setChannel('') }}>Clear filters</Button>} />
     : <EmptyState title={view === 'needs_you' ? 'Nothing needs you' : 'No support conversations yet'} />

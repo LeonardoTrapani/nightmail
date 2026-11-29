@@ -1,5 +1,6 @@
 import { useEffect, useReducer } from 'react'
 import { AUTH_STATE_SECONDS } from '../../../api/src/auth/state'
+import { readStorage, removeStorage, writeStorage } from './storage'
 
 // A wait ends on two clocks, and is over when either says so: performance.now()'s, which a change to the system clock
 // can't move, and the system clock's, which keeps running while the device sleeps (Chrome on macOS, Linux and Android
@@ -37,19 +38,16 @@ export function useSecondsLeft(deadline: Wait | null | undefined) {
 /** A wait kept for the tab, so a reload doesn't ask again: stored as the system clock's time it ends, or removed. */
 export function keepWait(key: string, deadline: Wait | null) {
   const left = waitLeft(deadline)
-  try { if (left) sessionStorage.setItem(key, String(Date.now() + left)); else sessionStorage.removeItem(key) }
-  catch { /* Held for this page only. */ }
+  writeStorage(key, left ? String(Date.now() + left) : null, 'session')
 }
 /** A kept wait, back on both clocks, only while what is left is a real time no longer than the API's
  *  maximum. Anything else (a value from elsewhere, or a system clock moved since) is dropped: the button is pressable,
  *  and the next press asks the API, whose answer is the only authority. */
 export function keptWait(key: string): Wait | null {
-  try {
-    const stored = sessionStorage.getItem(key)
-    if (stored === null) return null
-    const left = Number(stored) - Date.now()
-    if (left > 0 && left <= MAX_MS) return { mono: performance.now() + left, wall: Date.now() + left }
-    sessionStorage.removeItem(key)
-  } catch { /* Nothing kept. */ }
+  const stored = readStorage(key, 'session')
+  if (stored === null) return null
+  const left = Number(stored) - Date.now()
+  if (left > 0 && left <= MAX_MS) return { mono: performance.now() + left, wall: Date.now() + left }
+  removeStorage(key, 'session')
   return null
 }

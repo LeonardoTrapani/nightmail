@@ -198,7 +198,7 @@ const breakable = (text: string) => text.split('.').flatMap((part, index) => ind
 
 function CopyText({ label, display, value, copyLabel }: { label: string; display: string; value: string; copyLabel: string }) {
   return <div className="dns-cell">
-    <span className="dns-label">{label}</span>
+    <span className="sr-only">{label}</span>
     <span className="dns-text"><code title={value}>{breakable(display)}</code><CopyAction value={value} label={copyLabel} variant="ghost" size="sm" compact className="dns-copy" /></span>
   </div>
 }
@@ -215,10 +215,10 @@ function RecordRows({ title, optional = false, warning, notes = [], alert, verif
     {alert}
     <div className="dns-columns" aria-hidden="true"><span>Type</span><span>Name</span><span>Value</span><span /></div>
     <ul className="dns-rows">{records.map((record, index) => <li key={record.id} className="dns-row" style={{ '--i': index } as CSSProperties}>
-      <div className="dns-cell dns-type"><span className="dns-label">Type</span><code>{record.type}</code></div>
+      <div className="dns-cell dns-type"><span className="sr-only">Type</span><code>{record.type}</code></div>
       <CopyText label="Name" display={relativeHost(record.name, domain)} value={record.name} copyLabel={`Copy full ${record.type} name`} />
       <CopyText label="Value" display={record.value} value={record.value} copyLabel={`Copy ${record.type} value`} />
-      <div className="dns-cell dns-status"><span className="dns-label">Status</span><LiveStatus state={liveState(record.status === 'verified')} plain /></div>
+      <div className="dns-cell dns-status"><span className="sr-only">Status</span><LiveStatus state={liveState(record.status === 'verified')} plain /></div>
     </li>)}</ul>
   </div>
 }

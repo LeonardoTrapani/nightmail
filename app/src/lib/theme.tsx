@@ -1,13 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router'
+import { readStorage, writeStorage } from './storage'
 
 type Theme = 'light' | 'dark'
 const storageKey = 'nightmail.theme'
 const ThemeContext = createContext<{ theme: Theme; toggleTheme: () => void } | null>(null)
 const parseTheme = (value: string | null): Theme | null => value === 'light' || value === 'dark' ? value : null
-function savedTheme() {
-  try { return parseTheme(localStorage.getItem(storageKey)) } catch { return null }
-}
+const savedTheme = () => parseTheme(readStorage(storageKey))
 function systemTheme(): Theme { return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light' }
 
 // The homepage ("/") has no theme switch: it is always in the system's theme, whatever the dashboard's switch chose
@@ -42,7 +41,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const toggleTheme = useCallback(() => {
     const next: Theme = theme === 'dark' ? 'light' : 'dark'
     setPreference(next)
-    try { localStorage.setItem(storageKey, next) } catch { /* Theme remains usable without persistence. */ }
+    writeStorage(storageKey, next)
   }, [theme])
 
   // (The same value until the theme changes: a navigation re-renders this, never everything that reads the theme.)

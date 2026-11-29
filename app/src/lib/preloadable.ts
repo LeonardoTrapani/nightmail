@@ -1,4 +1,5 @@
 import { createContext, createElement, useContext, useEffect, useReducer, type ComponentType, type ReactNode } from 'react'
+import { readStorage, writeStorage } from './storage'
 
 // What a page shows while its chunk downloads: the route skeleton in the dashboard, a loader elsewhere.
 export const ChunkFallback = createContext<ReactNode>(null)
@@ -21,10 +22,8 @@ export function registerDirtyGuard(): () => void {
 function reloadForNewBuild() {
   if (reloading) return true
   if (dirtyGuards > 0 || !navigator.onLine) return false
-  try {
-    if (Date.now() - Number(sessionStorage.getItem(RELOADED)) < 60_000) return false
-    sessionStorage.setItem(RELOADED, String(Date.now()))
-  } catch { return false }
+  // Without storage to mark it, a reload could repeat forever: don't.
+  if (Date.now() - Number(readStorage(RELOADED, 'session')) < 60_000 || !writeStorage(RELOADED, String(Date.now()), 'session')) return false
   reloading = true
   window.dispatchEvent(new Event('nightmail:reloading'))
   window.location.reload()

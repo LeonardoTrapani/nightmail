@@ -9,6 +9,7 @@ import { supportAgentsApi, supportAgentsKey, type SupportAgentApproval, type Sup
 import { relativeTime } from '../../lib/format'
 import { agentColumnDefs, AgentsHeader, AgentsLead, StaffOnly } from './skeletons'
 import { when } from './shared'
+import { columnDef } from '../../lib/columns'
 
 // Your agents (/operator/agents, from the support inbox's menu): the agents you approved to work the support inbox as you
 // (api/src/support/agents.ts), and where an agent's link lands. An agent signed in over MCP asks first, with a code and
@@ -20,7 +21,6 @@ function readCode(value: string | null) {
   const code = (value ?? '').toUpperCase().replace(/[\s-]/g, '')
   return CODE.test(code) ? `${code.slice(0, 4)}-${code.slice(4)}` : null
 }
-const def = (key: string) => agentColumnDefs.find(column => column.key === key)!
 const agentName = (agent: SupportAgentConnection) => `${agent.client ?? 'Unnamed client'}${agent.profile ? ` · ${agent.profile}` : ''}`
 function minutesLeft(at: string) {
   const minutes = Math.max(1, Math.round((Date.parse(at) - Date.now()) / 60_000))
@@ -37,12 +37,12 @@ export function OperatorAgentsPage() {
   if (!role) return <StaffOnly />
   const columns: Column<SupportAgentApproval>[] = [
     // The client's name is the connection's own claim; the approval dialog says so.
-    { ...def('agent'), render: row => <span className="op-cell" title={`${agentName(row.agent)} (as the connection names itself)`}><bdi>{agentName(row.agent)}</bdi></span>, cardRender: row => agentName(row.agent) },
-    { ...def('approved'), render: row => <span className="nowrap" title={when(row.approvedAt)}>{relativeTime(row.approvedAt)}</span>, cardRender: row => `Approved ${relativeTime(row.approvedAt)}` },
-    { ...def('expires'), render: row => <span className="nowrap" title={when(row.expiresAt)}>{relativeTime(row.expiresAt)}</span>, cardRender: row => `Expires ${relativeTime(row.expiresAt)}` },
-    { ...def('used'), render: row => row.lastUsedAt ? <span className="nowrap" title={when(row.lastUsedAt)}>{relativeTime(row.lastUsedAt)}</span> : <span className="muted">Not yet</span>,
+    { ...columnDef(agentColumnDefs, 'agent'), render: row => <span className="op-cell" title={`${agentName(row.agent)} (as the connection names itself)`}><bdi>{agentName(row.agent)}</bdi></span>, cardRender: row => agentName(row.agent) },
+    { ...columnDef(agentColumnDefs, 'approved'), render: row => <span className="nowrap" title={when(row.approvedAt)}>{relativeTime(row.approvedAt)}</span>, cardRender: row => `Approved ${relativeTime(row.approvedAt)}` },
+    { ...columnDef(agentColumnDefs, 'expires'), render: row => <span className="nowrap" title={when(row.expiresAt)}>{relativeTime(row.expiresAt)}</span>, cardRender: row => `Expires ${relativeTime(row.expiresAt)}` },
+    { ...columnDef(agentColumnDefs, 'used'), render: row => row.lastUsedAt ? <span className="nowrap" title={when(row.lastUsedAt)}>{relativeTime(row.lastUsedAt)}</span> : <span className="muted">Not yet</span>,
       cardRender: row => row.lastUsedAt ? `Last used ${relativeTime(row.lastUsedAt)}` : 'Not used yet' },
-    { ...def('actions'), render: row => <DropdownMenu label="Agent actions" title={agentName(row.agent)} items={[{ label: 'Revoke…', destructive: true, onSelect: () => { menu.current = document.activeElement as HTMLElement | null; setRevoking(row) } }]} /> },
+    { ...columnDef(agentColumnDefs, 'actions'), render: row => <DropdownMenu label="Agent actions" title={agentName(row.agent)} items={[{ label: 'Revoke…', destructive: true, onSelect: () => { menu.current = document.activeElement as HTMLElement | null; setRevoking(row) } }]} /> },
   ]
   const closeRequest = () => setParams(previous => { const next = new URLSearchParams(previous); next.delete('code'); return next }, { replace: true })
   return <>

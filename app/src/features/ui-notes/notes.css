@@ -54,8 +54,7 @@ html[data-ui-notes-armed], html[data-ui-notes-armed] * { cursor: crosshair !impo
 .uin-chip:focus-visible:not([aria-pressed='true']) { background: var(--color-layer-3); color: var(--color-text); }
 .uin-chip[aria-pressed='true']:focus-visible { background: var(--color-contrast-hover); }
 .uin-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-6); min-height: 28px; margin-top: var(--space-4); }
-.uin-confirm { margin-right: auto; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
-.uin-confirm { color: var(--color-danger); font-family: var(--font-body); }
+.uin-confirm { margin-right: auto; color: var(--color-danger); font-family: var(--font-body); font-size: var(--text-xs); white-space: nowrap; }
 .ui-button.uin-delete { margin-right: auto; }
 .uin-number { display: inline-grid; flex: none; place-items: center; min-width: 18px; height: 18px; padding: 0 var(--space-4); border-radius: 999px; background: var(--color-contrast); color: var(--color-on-contrast); font-family: var(--font-mono); font-size: var(--text-label); font-weight: 700; line-height: 18px; font-variant-numeric: tabular-nums; }
 .uin-number[data-status='fixed'], .uin-number[data-status='wontfix'] { background: var(--color-layer-3); color: var(--color-muted); }

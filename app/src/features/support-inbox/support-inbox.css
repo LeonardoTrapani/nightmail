@@ -28,8 +28,7 @@
 .sinbox-who__by::before { content: '·'; margin-right: var(--space-6); color: var(--color-faint); }
 .sinbox-who__name .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .sinbox-subject { display: flex; align-items: baseline; gap: var(--space-8); min-width: 0; }
-.sinbox-subject__text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sinbox-subject__text { flex: 0 1 auto; max-width: 60%; }
+.sinbox-subject__text { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sinbox-subject__text:only-child { max-width: none; }
 .sinbox-subject__text[data-placeholder] { color: var(--color-muted); }
 /* The last message itself, after the subject on the same line: it takes what room is left, then fades out. */

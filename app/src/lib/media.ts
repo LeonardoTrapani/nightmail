@@ -26,8 +26,11 @@ export function useMediaQuery(query: string) {
     () => drawnFor[query] ?? false,
   )
 }
+/** An Apple device, whose shortcuts use ⌘ where others use Ctrl. False where a page is drawn at build time, so it is the
+ *  same whichever machine builds it. */
+export const isMac = typeof window !== 'undefined' && /mac|iphone|ipad/i.test((navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || navigator.userAgent)
 /** The modifier shortcut hints name: ⌘ on Apple devices, Ctrl elsewhere (with a space before the key it modifies). */
-export const modKey = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘' : 'Ctrl '
+export const modKey = isMac ? '⌘' : 'Ctrl '
 export const useCompactShell = () => useMediaQuery(SHELL_COMPACT)
 export const usePhone = () => useMediaQuery(PHONE)
 export const useTouch = () => useMediaQuery(TOUCH)

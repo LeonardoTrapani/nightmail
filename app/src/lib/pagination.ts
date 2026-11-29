@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { matches, SHELL_COMPACT } from './media'
+import { readStorage, writeStorage } from './storage'
 
 // The fitted page size of each list is remembered, so the next session can warm that exact first page. A phone or tablet
 // (the document scrolls, nothing to fit) uses a fixed page and remembers it apart from the desktop's.
 const sizeKey = (scope: string) => `nightmail.page-size.${scope}${matches(SHELL_COMPACT) ? '.compact' : ''}`
 const COMPACT_PAGE = 25
 export function rememberedPageSize(scope: string) {
-  try { const size = Number(localStorage.getItem(sizeKey(scope))); return Number.isInteger(size) && size > 0 ? size : null } catch { return null }
+  const size = Number(readStorage(sizeKey(scope)))
+  return Number.isInteger(size) && size > 0 ? size : null
 }
-function rememberPageSize(scope: string, size: number) {
-  try { localStorage.setItem(sizeKey(scope), String(size)) } catch { /* Warming then skips this list. */ }
-}
+// Unremembered, warming skips this list.
+const rememberPageSize = (scope: string, size: number) => writeStorage(sizeKey(scope), String(size))
 
 export function useAdaptivePageSize(minimum = 5, maximum = 20, scope?: string, onFirstFit?: (size: number) => void) {
   // The remembered size makes the first render ask for the page that was warmed (or cached) for it.

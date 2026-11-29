@@ -175,7 +175,6 @@
 @media (max-width: 640px) { .settings-secret > .ui-section-header > h2 { flex-basis: 100%; } }
 /* Name and Endpoint URL keep room for one error line (label, control, error and their gaps), so an error moves nothing. */
 .webhook-fields > .ui-field { min-height: calc(var(--control-height) + 48px); }
-.settings-row-actions { justify-content: flex-end; flex-wrap: nowrap; }
 
 .page-surface > .settings-page.stack { gap: var(--space-16); }
 .page-surface > .settings-page.stack > .ui-page-header { margin-bottom: calc(var(--page-gap) - var(--space-16)); }

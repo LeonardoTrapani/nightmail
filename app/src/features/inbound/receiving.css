@@ -26,18 +26,10 @@
 .rcv-add { color: var(--color-text); text-decoration: underline; text-decoration-color: var(--color-faint); text-underline-offset: 3px; white-space: nowrap; transition: text-decoration-color var(--motion-duration); }
 .rcv-add:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
 
-/* Kind filters: quiet text buttons with counts, not pills. */
 .rcv-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: var(--control-height); }
 .rcv-toolbar__end { display: flex; align-items: center; gap: var(--space-8); flex: none; }
 .rcv-domain { width: 200px; }
 .rcv-filters { display: flex; flex-wrap: wrap; gap: var(--space-4); margin-left: calc(-1 * var(--space-8)); }
-.rcv-filter { display: inline-flex; align-items: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-muted); font: inherit; font-size: var(--text-sm); cursor: pointer; transition: color var(--motion-duration), background var(--motion-duration), transform 160ms var(--ease-out-strong); }
-.rcv-filter > span { color: var(--color-faint); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.rcv-filter:hover { background: var(--color-hover); color: var(--color-text); }
-.rcv-filter:active { transform: scale(.97); }
-.rcv-filter[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
-.rcv-filter:focus-visible:not([aria-pressed='true']) { background: var(--color-hover); color: var(--color-text); }
-.rcv-filter[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 /* A tab's own actions, on the right above its table. */
 .rcv-kindline { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); }
 .rcv-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); font-family: var(--font-mono); font-size: var(--text-sm); transition: opacity 160ms ease-out; }
