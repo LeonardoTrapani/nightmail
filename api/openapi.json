@@ -19165,7 +19165,7 @@
             "properties": {
               "secret": {
                 "type": "string",
-                "description": "New signing secret, shown once when moving an inbound-format webhook to a new URL or switching to inbound format."
+                "description": "New signing secret, shown once when moving an inbound-format webhook to a new URL or switching to or from inbound format."
               },
               "verificationToken": {
                 "type": "string",
@@ -69048,7 +69048,7 @@
         "tags": [
           "Inbound webhooks"
         ],
-        "description": "Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An MCP approval changes a webhook that is a named endpoint only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
+        "description": "Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An MCP approval changes a webhook that is a named endpoint only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
         "parameters": [
           {
             "schema": {

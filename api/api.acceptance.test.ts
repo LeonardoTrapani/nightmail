@@ -46749,16 +46749,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(lastHeaders.get('x-webhook-verification-token'), switched.verificationToken);
         assert.equal(await verifyWebhook(lastBody, lastHeaders, switched.secret), true);
 
-        // Switching format away and back never returns the live token: away discloses nothing and keeps the secret,
-        // and the switch back replaces the secret, so the token it returns is a new one (and the old one stops working).
-        const away = ok(await local('PATCH', `/v1/inbound/webhooks/${created.id}`, { format: 'nightmail' }));
-        assert.equal(away.secret, undefined);
+        // Switching format away and back never returns the live token: leaving inbound format replaces the secret too
+        // (returned once, with no token), so the old token is dead from then on, and the switch back replaces it again.
+        const awayRes = await local('PATCH', `/v1/inbound/webhooks/${created.id}`, { format: 'nightmail' });
+        const away = ok(awayRes);
+        assert.equal(awayRes.headers.get('cache-control'), 'no-store');
+        assert.match(away.secret, /^whsec_/);
+        assert.notEqual(away.secret, epMoved.secret);
         assert.equal(away.verificationToken, undefined);
+        ok(await local('POST', `/v1/inbound/webhooks/${created.id}/test`, {}));
+        assert.equal(await verifyWebhook(lastBody, lastHeaders, away.secret), true);
+        // So a webhook that left inbound format and then moved (no rotation for that format) cannot be made to send the
+        // token its old receiver still accepts to the new URL, by a test in inbound format.
+        const relocated = ok(await local('PATCH', `/v1/inbound/webhooks/${created.id}`, { url: `https://${unique('inb4')}.example.org/hook` }));
+        assert.equal(relocated.secret, undefined);
+        ok(await local('POST', `/v1/inbound/webhooks/${created.id}/test`, { format: 'inbound' }));
+        assert.ok(lastHeaders.get('x-webhook-verification-token'));
+        assert.notEqual(lastHeaders.get('x-webhook-verification-token'), epMoved.verificationToken);
         const againRes = await local('PATCH', `/v1/inbound/webhooks/${created.id}`, { format: 'inbound' });
         const again = ok(againRes);
         assert.equal(againRes.headers.get('cache-control'), 'no-store');
         assert.match(again.secret, /^whsec_/);
-        assert.notEqual(again.secret, epMoved.secret);
+        assert.notEqual(again.secret, away.secret);
         assert.ok(again.verificationToken && again.verificationToken !== epMoved.verificationToken);
         ok(await local('POST', `/v1/inbound/webhooks/${created.id}/test`, {}));
         assert.equal(lastHeaders.get('x-webhook-verification-token'), again.verificationToken);
