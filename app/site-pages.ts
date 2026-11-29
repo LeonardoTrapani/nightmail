@@ -96,7 +96,7 @@ export function sitePages({ address }: { address: string | null }): Plugin {
       const index = bundle['index.html']
       if (index?.type !== 'asset') return this.error('The site\'s pages are made from index.html, and the bundle has none.')
       const source = String(index.source)
-      const origin = /<meta property="og:image" content="([^"]+)\/og\.png"/.exec(source)?.[1]
+      const origin = /<meta property="og:image" content="([^"]+)\/og(?:\/home-[a-f0-9]+)?\.png"/.exec(source)?.[1]
       if (!origin) return this.error('The site\'s pages need index.html\'s og:image, to name their cards\' address beside it.')
 
       const document = JSON.parse(readFileSync(openApi, 'utf8')) as { info: { description?: string }; paths: Record<string, Record<string, unknown>> }

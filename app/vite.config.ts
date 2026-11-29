@@ -43,6 +43,34 @@ const publicOrigin: Plugin = {
   },
 }
 
+// The homepage's link-preview card (public/og.png), served at a content-hashed path (og/home-<hash>.png) like the
+// generated cards (app/link-card.ts), so updating public/og.png gives X and other crawlers a new URL to fetch.
+const homeOgCard = (): Plugin => {
+  let bytes: Buffer, file = ''
+  return {
+    name: 'nightmail:home-og-card',
+    configResolved(config) {
+      bytes = readFileSync(resolve(config.publicDir, 'og.png'))
+      file = `og/home-${createHash('sha256').update(bytes).digest('hex').slice(0, 10)}.png`
+    },
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        if (request.url?.split('?')[0] !== `/${file}`) return next()
+        response.setHeader('Content-Type', 'image/png')
+        response.end(bytes)
+      })
+    },
+    transformIndexHtml(html) {
+      const pattern = /(<meta (?:property="og:image"|name="twitter:image") content="[^"]+)\/og\.png"/g
+      if ([...html.matchAll(pattern)].length !== 2) throw new Error('index.html has no og:image and twitter:image pointing at /og.png.')
+      return html.replace(pattern, `$1/${file}"`)
+    },
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: file, source: bytes })
+    },
+  }
+}
+
 // public/theme.js runs before the app's modules and is served as written, so what it shares with the app and the API is
 // filled in here, in the dev server and in the build: %HEADER_PREFIX% becomes brand.ts's X-Nightmail-, and '%PUBLIC_PAGE%'
 // site-index.ts's PUBLIC_PAGE (the public pages, where a visitor isn't asked for a session), so its list and the app's
@@ -122,7 +150,7 @@ export default defineConfig({
       { name: 'icons-lazy', test: /node_modules[\\/]lucide-react[\\/]/, minShareCount: 2, priority: 1 },
     ] } },
   } },
-  plugins: [slimReactEmail, legalMarkdown(), react(), publicOrigin, brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
+  plugins: [slimReactEmail, legalMarkdown(), react(), publicOrigin, homeOgCard(), brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,
     proxy: Object.fromEntries(['/v1', '/api/auth', '/mcp', '/.well-known', '/unsubscribe', '/health', '/openapi.json', '/internal'].map(path => [path, {target: 'http://127.0.0.1:8793', changeOrigin: false}])),

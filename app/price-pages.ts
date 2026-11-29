@@ -64,7 +64,7 @@ export function pricePages(): Plugin {
       const index = bundle['index.html']
       if (index?.type !== 'asset') return this.error('The price pages are made from index.html, and the bundle has none.')
       const source = String(index.source)
-      const origin = /<meta property="og:image" content="([^"]+)\/og\.png"/.exec(source)?.[1]
+      const origin = /<meta property="og:image" content="([^"]+)\/og(?:\/home-[a-f0-9]+)?\.png"/.exec(source)?.[1]
       if (!origin) return this.error('The price pages need index.html\'s og:image, to name their own address beside it.')
 
       // The app's files, out of the page (the boot script starts them), and the CSS the price pages load.
