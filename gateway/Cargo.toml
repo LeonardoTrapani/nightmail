@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "mailgw"]
+members = ["api", "core", "mailgw"]
 exclude = ["fuzz"]
 resolver = "3"
 

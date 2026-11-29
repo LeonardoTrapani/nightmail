@@ -188,6 +188,10 @@ A flaky check costs every PR a re-run and teaches everyone to ignore red. The po
 
 `acceptance.sh` modes: `ACCEPTANCE_QUARANTINE` unset skips quarantined tests, `only` runs just them, `all` runs everything; `ACCEPTANCE_JUNIT=<dir>` also writes `integration.xml` and `simulated.xml` there.
 
+### Acceptance through the Rust front (`acceptance-rust`)
+
+`acceptance-rust` runs the same four acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), whenever the gateway or the API changed. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
+
 ### CLS shards
 
 PR/queue CI hashes each shared measurement's page, viewport/theme and mode across eight Postgres/browser fixtures. A ninth runs the exclusive pages one at a time and the television build, and a tenth (`docs`) the painted docs pages' comparison, beside them. Each job keeps its original global page index, network timing, viewport, theme and 0.001 threshold. A failing shard uploads its own shift sources. Local and nightly runs default to the whole production list; to reproduce one CI shard use `CLS_SHARD_INDEX=0 CLS_SHARD_COUNT=9 bun run cls` from `app/` (indices 0–7 or `alone`).

@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { flushCounters } from './operator/health/counters.js';
-import { closeAfterRefusal, nodeLogFacetLane, nodeRuntime } from './adapters/node.js';
+import { clientAddress, closeAfterRefusal, nodeLogFacetLane, nodeRuntime, trustedFront } from './adapters/node.js';
 import { sql } from 'drizzle-orm';
 import { dispatchWakeKey } from './sending/dispatcher.js';
 import { clientIpHeader, clientNetworkHeader, legacyClientIpHeaders } from './brand.js';
@@ -63,6 +63,7 @@ async function encode(request: Request, path: string, response: Response, header
 
 setLogContext({ service: 'api', deploy: process.env.DEPLOY_SHA });
 try {
+  const front = trustedFront(process.env);
   const { runtime, close: closeApi } = nodeRuntime(process.env);
   const facets=nodeLogFacetLane(runtime,process.env.DATABASE_URL);
   runtime.startLogFacetFold=facets.nudge;
@@ -110,7 +111,8 @@ try {
   const server = serve({ fetch: async (request, connection) => {
     const current = Math.floor(Date.now() / 60000);
     if (current !== minute) { peers.clear(); protocol.clear(); minute = current; }
-    const address = admissionPeer(connection.incoming.socket.remoteAddress ?? 'unknown');
+    const client = clientAddress(front, connection.incoming.socket.remoteAddress, request.headers.get(clientIpHeader));
+    const address = admissionPeer(client ?? 'unknown');
     const lane = gatewayLane(request.method,getPath(request),request.headers,runtime.config.mailGatewayToken)
       ?? mxLane(request.method,getPath(request),request.headers,runtime.config.mxInbound?.token);
     const buckets = lane ? protocol : peers;
@@ -125,7 +127,7 @@ try {
     headers.set(clientIpHeader, address);
     headers.delete(clientNetworkHeader);
     const path = getPath(request);
-    let answer = await guardPublicRequest(path, headers, await digest(address), async () => app.fetch(new Request(request, { headers }), path === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: { ip: connection.incoming.socket.remoteAddress ?? '' } } : runtime));
+    let answer = await guardPublicRequest(path, headers, await digest(address), async () => app.fetch(new Request(request, { headers }), path === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: { ip: client ?? '' } } : runtime));
     if (path === '/llms.txt' && request.method === 'GET' && answer.ok && siteIndex) { const head = new Headers(answer.headers); head.delete('content-length'); answer = new Response(withSiteIndex(await answer.text(), siteIndex), { status: answer.status, headers: head }); }
     const response = await dashboardFile(request, path, answer);
     // A size rejection can leave upload bytes unread. Do not offer that HTTP/1 socket for reuse, and close it in stages.

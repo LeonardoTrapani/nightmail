@@ -265,6 +265,63 @@ jobs:
           rows=$(jq -ces 'select(length > 0)' "$RUNNER_TEMP/shard-report.jsonl")
           echo "slot$SLOT=$rows" | tee -a "$GITHUB_OUTPUT"
 
+  # The same four shards through the Rust front (docs/ci.md). Not required yet: no required check needs this job, it
+  # reports no shard, and continue-on-error keeps the run's conclusion, which is production's proof (dev-proof.sh).
+  # The steps' own limits keep a hang a step failure, and the run inside that proof's 25-minute wait.
+  acceptance-rust:
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true' || (needs.changes.outputs.api == 'true' && needs.changes.outputs.acceptance == 'true')
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [integration-contract, integration-rest, simulated-a-h, simulated-rest]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.0
+    timeout-minutes: 22
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_PASSWORD: fixture-admin
+        ports: ['5432:5432']
+        options: *pg-options
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24.16.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - *bun-cache
+      # Its own key: the release build must not become, or start from, the gateway check's target directory.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gateway/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('gateway/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+      - run: for pkg in api .github/s3-fixture; do (cd "$pkg" && bun install --frozen-lockfile); done
+        timeout-minutes: 3
+      - name: Build the Rust front
+        timeout-minutes: 5
+        working-directory: gateway
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal && cargo build --release --locked --bin nightmail-api
+      - name: Run all acceptance tests through the Rust front
+        timeout-minutes: 8
+        run: bash ../.github/scripts/acceptance.sh
+        working-directory: api
+        env:
+          API_TARGET: rust
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          ACCEPTANCE_SHARD: ${{ matrix.fixture }}
+
   # The real Worker before merge (docs/ci.md): dev's migrations then this change's, and this change's alone, must
   # apply and end with the same schema; then wrangler dev (workerd) serves wrangler.dev.jsonc's assets and routing on
   # the upgraded database with simulated SES, and every API route asked anonymously must be answered by the Worker.

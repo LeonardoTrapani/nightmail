@@ -2,7 +2,7 @@ import { Client, Pool } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import dns from 'node:dns';
 import { request } from 'node:https';
-import { isIPv4, type LookupFunction } from 'node:net';
+import { isIP, isIPv4, type LookupFunction } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { loadConfig } from '../config.js';
 import { ApiError } from '../core/errors.js';
@@ -28,6 +28,21 @@ export function isGlobalAddress(ip: string): boolean {
   const first = parseInt(lower.split(':')[0] || '0', 16);
   return !((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0 || (first & 0xff00) === 0xff00 || first === 0x2002 || first === 0x0100 || lower.startsWith('2001:db8:'));
 }
+// The acceptance suite's Rust front (.github/scripts/acceptance.sh, API_TARGET=rust) connects over loopback and names the
+// client in clientIpHeader. Trusting it is for that fixture only: server.ts refuses to start with the setting anywhere else.
+// An address with a zone (fe80::1%en0) is never one of these.
+const isLoopback = (address: string) => isIP(address) !== 0 && !address.includes('%') && /^(?:(?:::ffff:)?127\.|::1$)/i.test(address);
+const loopbackOrigin = (url: string | undefined) => { try { const { protocol, hostname } = new URL(url ?? ''); return /^https?:$/.test(protocol) && isLoopback(hostname.replace(/^\[|\]$/g, '')); } catch { return false; } };
+export function trustedFront(env: Record<string, string | undefined>): boolean {
+  if (env.NIGHTMAIL_TEST_TRUSTED_FRONT === undefined) return false;
+  // PUBLIC_URL too: an installation people reach by name behind a proxy on the same host listens on loopback as well.
+  if (env.NIGHTMAIL_TEST_TRUSTED_FRONT !== '1' || !isLoopback(env.HOST ?? '') || !loopbackOrigin(env.PUBLIC_URL) || env.ENABLE_LIVE_SES !== 'false')
+    throw new ApiError(503, 'TEST_TRUSTED_FRONT_REFUSED', 'NIGHTMAIL_TEST_TRUSTED_FRONT is for tests: it must be 1, with a loopback address in HOST and in PUBLIC_URL and ENABLE_LIVE_SES=false. Unset it.');
+  return true;
+}
+/** The client's address: the socket's peer, or the one a trusted front on loopback names. */
+export const clientAddress = (front: boolean, socket: string | undefined, header: string | null) =>
+  front && header !== null && isLoopback(socket ?? '') && isIP(header) !== 0 && !header.includes('%') ? header : socket;
 const guardedLookup: LookupFunction = (hostname, options, callback) => {
   dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
     if (error) return callback(error, '');

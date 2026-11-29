@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+# API_TARGET=rust puts the Rust front on each shard's port and the Node server behind it (docs/ci.md).
+case ${API_TARGET:-} in
+  '') ;;
+  rust)
+    rust_api=${NIGHTMAIL_API_BIN:-../gateway/target/release/nightmail-api}
+    [[ -f $rust_api && -x $rust_api ]] || { echo "API_TARGET=rust: no executable at $rust_api (cargo build --release --bin nightmail-api in gateway/, or set NIGHTMAIL_API_BIN)" >&2; exit 2; } ;;
+  *) echo "API_TARGET must be unset or rust" >&2; exit 2 ;;
+esac
 export HOME="$RUNNER_TEMP/fixture-home"
 mkdir -p "$HOME"
 export PGPORT=${PGPORT:-5432}
@@ -49,7 +57,12 @@ shard() (
   # it checks object operations here, not SigV4 calculations.
   # This release packages the CLI module but omits its bin entry point.
   node -e 'require("../.github/s3-fixture/node_modules/@20minutes/s3rver/lib/cli").parseAsync([process.argv[0], "s3rver", ...process.argv.slice(1)]).catch(error => { console.error(error.message); process.exitCode = 1; })' -- -a "$HOST" -p "$4" -d "$HOME/objects" --no-vhost-buckets --allow-mismatched-signatures --configure-bucket fixture > "$HOME/storage.log" 2>&1 & pids+=("$!")
-  node --import tsx src/server.ts > "$HOME/server.log" 2>&1 & pids+=("$!")
+  if [[ ${API_TARGET:-} == rust ]]; then
+    PORT=$((PORT+2000)) NIGHTMAIL_TEST_TRUSTED_FRONT=1 node --import tsx src/server.ts > "$HOME/server.log" 2>&1 & pids+=("$!")
+    HOST=127.0.0.1 PORT=$PORT NIGHTMAIL_TS_UPSTREAM="http://127.0.0.1:$((PORT+2000))" "$rust_api" > "$HOME/rust.log" 2>&1 & pids+=("$!")
+  else
+    node --import tsx src/server.ts > "$HOME/server.log" 2>&1 & pids+=("$!")
+  fi
   # The simulated shard runs its job handlers inside rollback-only transactions.
   # A second worker updating those tables can deadlock with queryBudget's DDL.
   if [[ $1 == integration ]]; then
