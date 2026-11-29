@@ -15,6 +15,13 @@ export type ReceivedNotification = {
     action?: { type?: string; bucketName?: string; objectKey?: string; topicArn?: string } };
 };
 export const sesIdPattern=/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
+/** The ID of a message our own mail server recorded (protocol/mx.ts). */
+export const mxIdPattern=/^mx-[0-9A-HJKMNP-TV-Z]{26}$/;
+/** How long after making an ID our own mail server may have stored its object. A later write to the key is another object
+ *  (the first expired), so nothing records or reads it. */
+export const MX_STORE_MS=60*60_000;
+/** When our own mail server made an ID: its first 10 characters are a ULID's milliseconds. Null for any other ID. */
+export const mxIdTime=(id:string)=>mxIdPattern.test(id)?[...id.slice(3,13)].reduce((ms,c)=>ms*32+'0123456789ABCDEFGHJKMNPQRSTVWXYZ'.indexOf(c),0):null;
 
 // Both live SNS and held envelopes pass through exactly the same ownership and receipt fences.
 // One statement can create receipts in several workspaces (and a replay, several messages). Its

@@ -73,16 +73,18 @@ function workspaceMime(bytes:Uint8Array,region:string,recipients:string[]) {
   });
 }
 
-export type RawObjectHead = { size: number; etag: string };
+/** notAfter: the object must not have been written later (our own mail server's, protocol/mx.ts). */
+export type RawObjectHead = { size: number; etag: string; notAfter?: Date };
 
 /** Inspect staging object size and ETag before reserving byte budget or reading bytes. */
-export async function headWorkspaceRaw(client: S3Client, bucket: string, source: string, etag?: string): Promise<RawObjectHead> {
+export async function headWorkspaceRaw(client: S3Client, bucket: string, source: string, etag?: string, notAfter?: Date): Promise<RawObjectHead> {
   const { HeadObjectCommand } = await loadS3Commands();
   const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: source }));
   if (head.ContentLength === undefined || !head.ETag) throw new Error('Raw message metadata unavailable');
   if (etag && head.ETag !== etag) throw new ApiError(409, 'MAILBOX_STAGING_CHANGED', 'The recovered message no longer matches the inspected object.');
   if (head.ContentLength > 40 * MiB) throw new ApiError(413, 'RAW_MESSAGE_TOO_LARGE', 'The raw message exceeds 40 MiB.');
-  return { size: head.ContentLength, etag: head.ETag };
+  if (notAfter && !(head.LastModified && head.LastModified <= notAfter)) throw new ApiError(404, 'RAW_MESSAGE_MISSING', 'The staging object is missing.');
+  return { size: head.ContentLength, etag: head.ETag, ...(notAfter && { notAfter }) };
 }
 
 /** Read, scrub blind headers, and store an already-inspected and byte-reserved staging object. */
@@ -90,10 +92,10 @@ export async function transferWorkspaceRaw(client: S3Client, region: string, buc
   const { GetObjectCommand, PutObjectCommand, CopyObjectCommand, CreateMultipartUploadCommand, UploadPartCommand, UploadPartCopyCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand } = await loadS3Commands();
   const location = { Bucket: bucket, Key: source };
   const size = head.size;
-  const pinnedEtag = head.etag;
+  const pinnedEtag = head.etag, since = head.notAfter && { IfUnmodifiedSince: head.notAfter }, sourceSince = head.notAfter && { CopySourceIfUnmodifiedSince: head.notAfter };
   // Pin the checked object and do not let fetch transparently expand BYO Content-Encoding metadata.
   const get=async(start:number,end:number,range:boolean)=>{
-    const object=await client.send(new GetObjectCommand({...location,IfMatch:pinnedEtag,ResponseContentEncoding:'identity',Range:range?`bytes=${start}-${end-1}`:undefined}));
+    const object=await client.send(new GetObjectCommand({...location,IfMatch:pinnedEtag,...since,ResponseContentEncoding:'identity',Range:range?`bytes=${start}-${end-1}`:undefined}));
     if(range && object.ContentRange!==`bytes ${start}-${end-1}/${size}`) throw new Error('Expected a bounded S3 range response');
     const bytes=await object.Body!.transformToByteArray();if(bytes.length!==end-start)throw new Error('Incomplete S3 response');return bytes;
   };
@@ -107,7 +109,7 @@ export async function transferWorkspaceRaw(client: S3Client, region: string, buc
     if(!large) await objects.put(key,bytes,'message/rfc822');
     else {
       const start=original.length;
-      const rest=await client.send(new GetObjectCommand({...location,IfMatch:pinnedEtag,Range:`bytes=${start}-${size-1}`,ResponseContentEncoding:'identity'}));
+      const rest=await client.send(new GetObjectCommand({...location,IfMatch:pinnedEtag,...since,Range:`bytes=${start}-${size-1}`,ResponseContentEncoding:'identity'}));
       if(!rest.Body || rest.ContentRange!==`bytes ${start}-${size-1}/${size}`)throw new Error('Incomplete S3 range');
       const reader=rest.Body.transformToWebStream().getReader();
       const stream=new ReadableStream<Uint8Array>({start:c=>c.enqueue(bytes),async pull(c){const part=await reader.read();if(part.done)c.close();else c.enqueue(part.value);},cancel:r=>reader.cancel(r)});
@@ -116,7 +118,7 @@ export async function transferWorkspaceRaw(client: S3Client, region: string, buc
     return {bytes,sizeBytes:size-removed,large};
   }
   const destination={Bucket:bucket,Key:key,Tagging:`${mailKindTag(bucket)}=${kind}`};
-  const copy={CopySource:`${bucket}/${source}`,CopySourceIfMatch:pinnedEtag};
+  const copy={CopySource:`${bucket}/${source}`,CopySourceIfMatch:pinnedEtag,...sourceSince};
   if(!removed) await client.send(new CopyObjectCommand({...destination,...copy,TaggingDirective:'REPLACE'}));
   else if(!large) await client.send(new PutObjectCommand({...destination,Body:bytes,ContentType:'message/rfc822'}));
   else {

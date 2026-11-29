@@ -10,7 +10,7 @@ import { poolReceives } from '../core/states.js';
 import type { App, Config, Runtime } from '../core/types.js';
 import { builtinApex } from '../domains/builtin-limits.js';
 import { log } from '../log.js';
-import { acceptInboundNotification, wakeReceivedMail } from '../mailbox/ingest/receipts.js';
+import { acceptInboundNotification, MX_STORE_MS, mxIdPattern, mxIdTime, wakeReceivedMail } from '../mailbox/ingest/receipts.js';
 import { storageBinding } from '../mailbox/ingest/input.js';
 import { mailboxS3, STAGING_PREFIX } from '../mailbox/setup.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
@@ -35,7 +35,7 @@ const text = (max: number) => z.string().max(max).regex(/^[^\x00-\x1f\x7f]*$/);
 const host = z.object({ op: z.literal('host'), host: z.string().max(255).regex(/^[!-~]+$/) });
 const commit = z.object({
   op: z.literal('commit'),
-  id: z.string().regex(/^mx-[0-9A-HJKMNP-TV-Z]{26}$/),
+  id: z.string().regex(mxIdPattern),
   size: z.number().int().positive().max(MAX_OBJECT),
   sha256: digest,
   bodySha256: digest,
@@ -63,6 +63,9 @@ async function claimed(runtime: Runtime, name: string) {
 
 async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, caller: AbortSignal) {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
+  // The ID was made at the start of the transaction: an old one is no commit of ours, nor an object written long after it.
+  const made = mxIdTime(p.id)!, now = Date.now();
+  if (made < now - MX_STORE_MS || made > now + CLOCK_SKEW_MS) throw mismatch();
   const { rows: [pool] } = await runtime.db.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
     ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
     FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`);
@@ -76,7 +79,8 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       log('warn', { code: 'MX_OBJECT_UNAVAILABLE', id: p.id, error: e.name, status });
       throw unavailable();
     }).finally(() => s3.destroy());
-  if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')) throw mismatch();
+  if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
+    || !head.LastModified || head.LastModified.getTime() > made + MX_STORE_MS) throw mismatch();
   // The object names the one request body that may record it, so no other envelope can be given to a stored message.
   if (head.Metadata?.['commit-sha256'] !== content) throw mismatch();
   if (signal.aborted) throw unavailable(); // The caller has gone, or is about to: write nothing.
