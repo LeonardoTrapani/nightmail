@@ -146,7 +146,7 @@ export class PriorityLane extends EventTarget {
       const yielding = () => this.stopped || this.waiting.has(key);
       while (!yielding() && this.pending.delete(key)) {
         const report = await runDispatcher(this.runtime, { ...partitionKey(key), gate, lanes: 1, priorityOnly: true, until: Date.now() + 5000, stop: yielding });
-        if (!report.idle) this.pending.add(key);
+        if (!report.idle || yielding()) this.pending.add(key);
       }
     })().catch(error => log('warn', { code: error instanceof ApiError ? error.code : 'DISPATCHER_RUN_FAILED', ...partitionKey(key), priorityOnly: true })) // The next wake or ordinary run retries.
       .finally(() => this.runs.delete(key));

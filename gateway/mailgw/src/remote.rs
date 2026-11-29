@@ -1103,9 +1103,13 @@ impl MailStore for Store {
         let folder = self.keys.get(p).ok_or(store::Error::Missing)?;
         // null: a message in the folder doesn't have the field kept, so SEARCH reads the headers. An API older than
         // this gateway refuses the op (422); the headers are read then too.
-        match self.api.json::<Option<Vec<u32>>>(json!({"op":"search","kid":self.principal.kid,"folder":folder,"field":field.name(),"term":term})) {
-            Err(store::Error::Denied) => Ok(None),
-            other => other,
+        match self.api.call_coded(
+            json!({"op":"search","kid":self.principal.kid,"folder":folder,"field":field.name(),"term":term}),
+            None,
+        ) {
+            Ok(body) => serde_json::from_slice(&body).map_err(|_| store::Error::Unavailable),
+            Err((422, _)) => Ok(None),
+            Err((status, code)) => Err(store_error(status, &code)),
         }
     }
     /// The snapshot op's expunges since a MODSEQ, paged by UID like `reload`. It is asked for no changed messages; an
@@ -2172,6 +2176,8 @@ mod tests {
             Some("body") if p["folder"] == "inbox" && p["uid"] == 1 && p.get("handle").is_none() => {
                 (200, "Hello".into())
             }
+            Some("search") if p["term"] == "revoked" => (403, "{\"error\":{\"code\":\"PROTOCOL_DENIED\"}}".into()),
+            Some("search") if p["term"] == "older-api" => (422, "{}".into()),
             Some("search") => (200, "null".into()),
             _ => (422, "{}".into()),
         }
@@ -2661,6 +2667,14 @@ mod tests {
         assert_eq!(&*store.materialize("INBOX", &e).unwrap().raw, b"Hello");
         assert_eq!(store.indexed("INBOX", Field::From, "x").unwrap(), None);
         assert_eq!(store.indexed("INBOX", Field::Subject, "x").unwrap(), None);
+        assert_eq!(
+            store.indexed("INBOX", Field::Subject, "older-api").unwrap(),
+            None
+        );
+        assert!(matches!(
+            store.indexed("INBOX", Field::Subject, "revoked"),
+            Err(store::Error::Denied)
+        ));
     }
 
     /// A locked-out name is refused without asking the API, and the refusal is marked as a lockout, so the shell can say
