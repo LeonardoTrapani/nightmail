@@ -195,14 +195,15 @@ export const SQLSTATES: Record<string, { label: string; count: number }> = {
   '25006': { label: 'read-only', count: 1 },
   '53100': { label: 'disk full', count: 1 },
   '53300': { label: 'too many connections', count: 3 },
+  '58000': { label: 'pool exhausted', count: 3 },
   '57014': { label: 'statement timeouts', count: 5 },
   '40P01': { label: 'deadlocks', count: 5 },
   '55P03': { label: 'lock timeouts', count: 10 },
 };
 export const DATABASE = {
   remindMinutes: 15,
-  /** Connections in use, of max_connections. Above this a burst gets "too many connections" (53300). */
-  connectionShare: 0.8, sustain: 2, // Pool occupancy alone is a warning; actual refusals (53300) page.
+  /** Connections in use, of max_connections. Below Hyperdrive's 35/50 origin cap (70%) so saturation warns before queries queue (58000) or Postgres refuses (53300). */
+  connectionShare: 0.65, sustain: 2, // Pool occupancy alone is a warning; actual refusals (53300, 58000) page.
   /** A transaction open this long holds back vacuum and may hold locks; migrations and retention finish well inside it. */
   transactionSeconds: 600,
   /** Queries running over 30 seconds, and sessions waiting on a lock: each for two ticks. One long report is not an alert; three at once is a pile-up. */

@@ -17517,6 +17517,169 @@ describe('Billing: metering, gate and settlement', () => {
     });
   });
 
+  test('concurrent batch sends and lockSendScope serialize billing_position against overdraft on real connections', async t => {
+    const [{ createApp }, { loadConfig }, { drizzle }, { ensureRegionSettings }, { lockSendScope }, { digest }, { sql }] = await Promise.all([
+      import('./src/app.js'), import('./src/config.js'), import('drizzle-orm/node-postgres'), import('./src/ses/region-state.js'),
+      import('./src/sending/scope.js'), import('./src/core/http.js'), import('drizzle-orm'),
+    ]);
+    const pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 8, connectionTimeoutMillis: 5_000 });
+    const wid = unique('billing-race'), acct = '222233334444', domain = `${wid}.example`, from = `hello@${domain}`;
+    const keyId = unique('key'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+    secrets.add(secret);
+    let insertedPoolRegion = false;
+    cleanup(t, async () => {
+      try {
+        await pool.query('DELETE FROM provider_connection_regions WHERE connection_id = $1', [wid]);
+        for (const table of ['sending_emails', 'sending_idempotency', 'sending_stream_depth', 'hosted_usage_hourly',
+          'billing_open', 'billing_usage_hourly', 'billing_months', 'billing_accounts', 'billing_mode_changes',
+          'api_request_budgets', 'api_keys', 'job_schedule', 'domain_claims',
+          'provider_connections', 'operation_settings', 'ses_installation_settings']) {
+          await pool.query(`DELETE FROM ${table} WHERE workspace_id = $1`, [wid]);
+        }
+        await pool.query('DELETE FROM workspaces WHERE id = $1', [wid]);
+        if (insertedPoolRegion) await pool.query('DELETE FROM provider_pool_regions WHERE region = $1 AND aws_account_id = $2', [REGION, acct]);
+      } finally { await pool.end(); }
+    });
+    const config = loadConfig({
+      DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN,
+      DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false',
+      S3_BUCKET: 'synthetic-simulator-fixture', S3_ACCESS_KEY_ID: 'synthetic-storage-id', S3_SECRET_ACCESS_KEY: 'synthetic-storage-secret',
+    });
+    Object.assign(config, { workspaceId: wid, multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
+    const db = drizzle(pool);
+    const runtime: import('./src/core/types.js').Runtime = {
+      config, db, snsCertificateState: new SnsCertificateState(),
+      storage: { async put() { throw Error('unused'); }, async delete() { throw Error('unused'); }, async get() { throw Error('unused'); } },
+    };
+    const app = createApp();
+    await pool.query('INSERT INTO workspaces (id, name, slug, exempt_hosted_quotas) VALUES ($1, $1, $1, true)', [wid]);
+    await ensureRegionSettings(db, config);
+    const pr = await pool.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket)
+      VALUES ($1,$2,$3,'ready','fixture') ON CONFLICT (region) DO NOTHING`, [REGION, acct, `arn:aws:sns:${REGION}:${acct}:bane-feedback`]);
+    insertedPoolRegion = (pr.rowCount ?? 0) > 0;
+    const poolAcct = (await pool.query('SELECT aws_account_id FROM provider_pool_regions WHERE region = $1', [REGION])).rows[0].aws_account_id as string;
+    await pool.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state,pool_tenant_name)
+      VALUES ($1,$1,$2,'ready','shared',$3,'ready','bane-billing-race')`, [wid, REGION, poolAcct]);
+    await pool.query(`UPDATE provider_connection_regions SET tenant_state='ready' WHERE connection_id=$1`, [wid]);
+    await pool.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ($1,$2,$2,'verified')`, [domain, wid]);
+    await pool.query(`INSERT INTO api_keys(id,workspace_id,name,prefix,hash,permissions,domains) VALUES ($1,$2,'Billing race',$3,$4,$5::jsonb,'[]'::jsonb)`,
+      [keyId, wid, secret.slice(0, 12), await digest(secret), JSON.stringify(['read', 'send'])]);
+    // Exhaust the 5,000 free sends and fund exactly 10 paid emails (2 batches of 5).
+    await pool.query(`INSERT INTO billing_months(workspace_id,month,sent,received,posted_uc)
+      VALUES ($1,(date_trunc('month',now() AT TIME ZONE 'UTC'))::date,5000,0,billing_month_cost((date_trunc('month',now() AT TIME ZONE 'UTC'))::date,5000,0,0))`, [wid]);
+    await pool.query(`SELECT billing_post($1,'topup',$2,$3,'0','{}','system')`, [wid, `attempt:${unique('race')}`, String(10n * 20000n)]);
+
+    // 6 concurrent 5-recipient batches (30 emails demanded) racing on real pool connections against 10 emails of balance: strictly 2 succeed, 4 return 402, zero overdraft.
+    const batch = (n: number) => http('POST', '/v1/emails/batch', secret, {
+      emails: Array.from({ length: 5 }, (_, i) => ({ from, to: `race-${n}-${i}@example.net`, subject: 'Billing race', text: 'Fixture.' })),
+    }, undefined, undefined, PUBLIC_ORIGIN, req => app.fetch(req, runtime));
+    const replies = await Promise.all(Array.from({ length: 6 }, (_, n) => batch(n)));
+    assert.deepEqual([
+      replies.filter(r => r.status === 202).length,
+      replies.filter(r => r.status === 402 && r.body.error.code === 'BALANCE_EXHAUSTED').length,
+    ], [2, 4]);
+    assert.equal((await pool.query('SELECT billing_position($1) AS p', [wid])).rows[0].p.availableUc, '0');
+    assert.equal(Number((await pool.query('SELECT count(*) FROM sending_emails WHERE workspace_id = $1', [wid])).rows[0].count), 10);
+
+    // Pin sending/scope.ts's lockSendScope directly: fund 5 more emails and race 4 concurrent transactions acquiring lockSendScope + checking billing_gate(wid, 5).
+    await pool.query(`SELECT billing_post($1,'topup',$2,$3,'0','{}','system')`, [wid, `attempt:${unique('scope')}`, String(5n * 20000n)]);
+    const scopeResults = await Promise.all(Array.from({ length: 4 }, (_, n) => db.transaction(async tx => {
+      await lockSendScope(tx, wid);
+      const gate = (await tx.execute<{ g: { ok: boolean } }>(sql`SELECT billing_gate(${wid}, 5, false) AS g`)).rows[0]!.g;
+      if (!gate.ok) return false;
+      await tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated)
+        SELECT ${unique('sc-' + n) + '-'} || i, ${wid}, ${REGION}, ${keyId}, ${from}, '["scope@example.net"]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Scope', '{}'::jsonb, false
+        FROM generate_series(1, 5) i`);
+      return true;
+    })));
+    assert.equal(scopeResults.filter(Boolean).length, 1, 'lockSendScope must serialize concurrent billing_position reads so only 1 of 4 contenders spends the 5-email balance.');
+    assert.equal((await pool.query('SELECT billing_position($1) AS p', [wid])).rows[0].p.availableUc, '0');
+    assert.equal(Number((await pool.query('SELECT count(*) FROM sending_emails WHERE workspace_id = $1', [wid])).rows[0].count), 15);
+  });
+
+  test('repeated API-key 429s in the same minute stop locking and churning api_request_budgets while keeping Retry-After and recovering on rollover', async t => {
+    const [{ createApp }, { loadConfig }, { drizzle }, { ensureRegionSettings }, { digest }] = await Promise.all([
+      import('./src/app.js'), import('./src/config.js'), import('drizzle-orm/node-postgres'), import('./src/ses/region-state.js'), import('./src/core/http.js'),
+    ]);
+    const pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 4, connectionTimeoutMillis: 5_000 });
+    const wid = unique('rate-429-nolock'), keyId = unique('key'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+    secrets.add(secret);
+    cleanup(t, async () => {
+      try {
+        for (const table of ['api_request_budgets', 'api_keys', 'operation_settings', 'ses_installation_settings']) {
+          await pool.query(`DELETE FROM ${table} WHERE workspace_id = $1`, [wid]);
+        }
+        await pool.query('DELETE FROM workspaces WHERE id = $1', [wid]);
+      } finally { await pool.end(); }
+    });
+    const config = loadConfig({
+      DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN,
+      DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false',
+      S3_BUCKET: 'synthetic-simulator-fixture', S3_ACCESS_KEY_ID: 'synthetic-storage-id', S3_SECRET_ACCESS_KEY: 'synthetic-storage-secret',
+    });
+    config.workspaceId = wid;
+    const runtime: import('./src/core/types.js').Runtime = {
+      config, db: drizzle(pool), snsCertificateState: new SnsCertificateState(),
+      storage: { async put() { throw Error('unused'); }, async delete() { throw Error('unused'); }, async get() { throw Error('unused'); } },
+    };
+    const app = createApp();
+    await pool.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [wid]);
+    await ensureRegionSettings(runtime.db, config);
+    await pool.query(`INSERT INTO api_keys(id,workspace_id,name,prefix,hash,permissions,domains) VALUES ($1,$2,'Rate 429 test',$3,$4,$5::jsonb,'[]'::jsonb)`,
+      [keyId, wid, secret.slice(0, 12), await digest(secret), JSON.stringify(['read'])]);
+    const me = () => http('GET', '/v1/me', secret, undefined, undefined, undefined, PUBLIC_ORIGIN, req => app.fetch(req, runtime));
+    const max = config.apiRateLimitPerMinute;
+    ok(await me());
+
+    // Seed the key at its limit and cross it once so used reaches max + 1 in the current minute (retry once on a real minute rollover).
+    const readRow = async () => (await pool.query('SELECT used, ctid::text AS ctid, window_start FROM api_request_budgets WHERE workspace_id = $1 AND key_id = $2', [wid, keyId])).rows[0] as { used: number; ctid: string; window_start: Date };
+    let first429: Reply | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const seeded = await pool.query(`INSERT INTO api_request_budgets (workspace_id, key_id, window_start, used)
+        VALUES ($1, $2, date_trunc('minute', now()), $3)
+        ON CONFLICT (workspace_id, key_id) DO UPDATE SET window_start = excluded.window_start, used = excluded.used
+        RETURNING window_start`, [wid, keyId, max]);
+      first429 = await me();
+      if (first429.status === 429) break;
+      const cur = await readRow();
+      if (cur.window_start.getTime() === new Date(seeded.rows[0].window_start).getTime()) break;
+    }
+    assert.ok(first429);
+    assert.equal(error(first429, 429, 'REQUEST_RATE_LIMITED').retryable, true);
+    assert.equal(first429.headers.get('retry-after'), '60');
+
+    const afterFirst = await readRow();
+    assert.equal(afterFirst.used, max + 1);
+
+    // Repeated 429s in the same minute must keep returning 429 + Retry-After: 60 without advancing used OR writing dead tuples (ctid stays fixed).
+    for (let i = 0; i < 5; i++) {
+      const reply = await me();
+      assert.equal(error(reply, 429, 'REQUEST_RATE_LIMITED').retryable, true);
+      assert.equal(reply.headers.get('retry-after'), '60');
+    }
+    const afterFlood = await readRow();
+    assert.equal(afterFlood.used, max + 1, 'used must not increment past max_requests + 1');
+    assert.equal(afterFlood.ctid, afterFirst.ctid, 'repeated 429s in the same minute must not write new tuple versions (dead tuples)');
+
+    // Holding a FOR UPDATE lock on the exhausted row must not block a rejected 429 request.
+    const holder = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM api_request_budgets WHERE workspace_id = $1 AND key_id = $2 FOR UPDATE', [wid, keyId]);
+      const locked429 = await me();
+      assert.equal(error(locked429, 429, 'REQUEST_RATE_LIMITED').retryable, true);
+      assert.equal(locked429.headers.get('retry-after'), '60');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+    }
+
+    // Once the minute rolls over, the key recovers cleanly and resets used to 1.
+    await pool.query(`UPDATE api_request_budgets SET window_start = window_start - interval '1 minute' WHERE workspace_id = $1 AND key_id = $2`, [wid, keyId]);
+    ok(await me());
+    assert.equal((await readRow()).used, 1);
+  });
+
   test('a scheduled send is limited and charged when it goes, not when it is scheduled: refused then, it is rejected and its sender told', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
       const f = await billingFixture(runtime, db, local, request), hour = (ms = 0) => new Date(Date.now() + 3_600_000 + ms).toISOString();
@@ -47718,6 +47881,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const always = ['database-transaction warning 660: open 11 min, 2 over a minute.', 'database-disk warning 0.8: 80% of 150 GB.'];
     assert.deepEqual([lines(crowded), lines(crowded)], [always, ['database-connections warning 85: 85 of 100.', always[0], 'database-slow-queries warning 4: 4 running over 30 s.', 'database-lock-waits warning 12: 12 sessions waiting on a lock.', always[1]]]);
     assert.ok(lines({ ...crowded, database: { ...crowded.database, sizeBytes: 135 * GB } }).includes('database-disk critical 0.9: 90% of 150 GB.'));
+    // Hyperdrive pool exhaustion (58000) pages critically at 3 in 5 min, and connectionShare (0.65) warns at 33/50 before Hyperdrive's 35/50 cap queues queries.
+    memory = emptyMemory();
+    assert.deepEqual(lines({ ...quiet(), counters: [counter('sqlstate', '58000', { n: 2, n5: 2 })] }), []);
+    assert.deepEqual(lines({ ...quiet(), counters: [counter('sqlstate', '58000', { n: 3, n5: 3 })] }), [`database-errors:58000 critical 3: pool exhausted (${c('58000')}): 3 in 5 min.`]);
+    memory = emptyMemory();
+    const belowCap = { ...quiet(), database: { ...quiet().database!, connections: 32, maxConnections: 50 } };
+    const nearCap = { ...quiet(), database: { ...quiet().database!, connections: 33, maxConnections: 50 } };
+    assert.deepEqual([lines(belowCap), lines(belowCap)], [[], []]);
+    assert.deepEqual([lines(nearCap), lines(nearCap)], [[], ['database-connections warning 33: 33 of 50.']]);
     // The support AI past its daily line (health-thresholds.ts SUPPORT_AI): a warning on Health, in dollars; under it, nothing.
     const { SUPPORT_AI } = await import('./src/operator/health/thresholds.js'), over = SUPPORT_AI.dailyLineUsd + 11.234;
     assert.deepEqual(lines({ ...quiet(), database: { ...quiet().database!, supportAiToday: SUPPORT_AI.dailyLineUsd - 0.01 } }), []);

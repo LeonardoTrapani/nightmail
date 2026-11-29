@@ -23,6 +23,8 @@ const scope = (workspaceId: string) => ({ workspaceId }) as SendScope;
 // A workspace row lock serializes admission without Hyperdrive-unsupported advisory locks. It reuses the scheduler
 // row without changing its rotation counter: ON CONFLICT locks the existing tuple even when its UPDATE predicate is
 // false, so no dead tuple per send.
+// Billing invariant: because billing_meter_fence only takes shared locks, this WHERE false tuple lock is the sole
+// exclusive lock serializing concurrent billing_position() snapshot reads against double-spend; never drop or weaken it.
 const admission = (workspaceId: string, from?: SQL) => sql`INSERT INTO job_schedule (workspace_id) SELECT ${workspaceId}::text ${from ?? sql``}
   ON CONFLICT (workspace_id) DO UPDATE SET turn = job_schedule.turn WHERE false`;
 

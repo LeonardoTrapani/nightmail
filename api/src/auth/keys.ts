@@ -41,13 +41,27 @@ export async function dispatchAsActor(app: Pick<App, 'fetch'>, request: Request,
 // `credential` returns at most one authorized row. Charge the originating principal
 // (the grant for agent tokens), but touch only the credential actually presented.
 // `charge` is evaluated before the budget row is locked: false leaves the request uncharged, with no budget row.
+// Already-exhausted keys in the current minute skip the upsert so a 429 flood neither locks nor churns dead tuples.
 export function credentialCtes(table: typeof agentTokens | typeof apiKeys | typeof mailboxKeys, credential: SQL, charge?: SQL) {
-  return sql`credential AS MATERIALIZED (${credential}), budget AS (
-      INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used)
-      SELECT workspace_id, key_id, date_trunc('minute', now()), 1 FROM credential ${charge ? sql`WHERE ${charge}` : sql``}
+  return sql`credential AS MATERIALIZED (${credential}), chargeable AS MATERIALIZED (
+      SELECT workspace_id, key_id, max_requests FROM credential ${charge ? sql`WHERE ${charge}` : sql``}
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
       ON CONFLICT (workspace_id, key_id) DO UPDATE SET
-        used = CASE WHEN api_request_budgets.window_start = excluded.window_start THEN least(api_request_budgets.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
-        window_start = excluded.window_start RETURNING used
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
     ), touched AS (
       UPDATE ${table} k SET last_used_at = ${new Date().toISOString()}::timestamptz FROM credential, budget WHERE k.id = credential.id
         AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
@@ -70,9 +84,15 @@ export function checkBudget(c: Ctx, used: number, maxRequests: number, workspace
 /** A long poll charges every read it may take against the key's minute budget before the first, like ordinary requests. */
 export async function reservePolls(c: Ctx, workspaceId: string, keyId: string, polls: number) {
   const max = c.env.config.apiRateLimitPerMinute;
-  const { rows: [debit] } = await c.env.db.execute<{ used: number }>(sql`INSERT INTO api_request_budgets AS b(workspace_id,key_id,window_start,used)
-    VALUES(${workspaceId},${keyId},date_trunc('minute',now()),${polls}) ON CONFLICT(workspace_id,key_id) DO UPDATE SET
-    used=least(${max + 1},excluded.used+CASE WHEN b.window_start=excluded.window_start THEN b.used ELSE 0 END),window_start=excluded.window_start RETURNING used`);
+  const { rows: [debit] } = await c.env.db.execute<{ used: number }>(sql`WITH charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id,key_id,window_start,used)
+      SELECT ${workspaceId},${keyId},date_trunc('minute',now()),${polls}
+      WHERE NOT EXISTS (SELECT 1 FROM api_request_budgets e WHERE e.workspace_id=${workspaceId} AND e.key_id=${keyId} AND e.window_start=date_trunc('minute',now()) AND e.used>${max})
+      ON CONFLICT(workspace_id,key_id) DO UPDATE SET
+        used=least(${max + 1},excluded.used+CASE WHEN b.window_start=excluded.window_start THEN b.used ELSE 0 END),window_start=excluded.window_start
+      WHERE b.window_start<>excluded.window_start OR b.used<=${max}
+      RETURNING used
+    ) SELECT coalesce((SELECT used FROM charge), ${max + 1}) AS used`);
   checkBudget(c, debit!.used, max);
 }
 /**
@@ -143,8 +163,15 @@ function keyUnchanged(c: Ctx) {
 
 export async function chargeGrantBudget(runtime:Runtime,w:string,id:string){
   const max=runtime.config.apiRateLimitPerMinute;
-  return (await runtime.db.execute<{used:number}>(sql`INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES(${w},${id},date_trunc('minute',now()),1)
-    ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=CASE WHEN api_request_budgets.window_start=excluded.window_start THEN least(api_request_budgets.used+1,${max+1}) ELSE 1 END,window_start=excluded.window_start RETURNING used`)).rows[0]!.used;
+  return (await runtime.db.execute<{used:number}>(sql`WITH charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id,key_id,window_start,used)
+      SELECT ${w},${id},date_trunc('minute',now()),1
+      WHERE NOT EXISTS (SELECT 1 FROM api_request_budgets e WHERE e.workspace_id=${w} AND e.key_id=${id} AND e.window_start=date_trunc('minute',now()) AND e.used>${max})
+      ON CONFLICT(workspace_id,key_id) DO UPDATE SET
+        used=CASE WHEN b.window_start=excluded.window_start THEN least(b.used+1,${max+1}) ELSE 1 END,window_start=excluded.window_start
+      WHERE b.window_start<>excluded.window_start OR b.used<=${max}
+      RETURNING used
+    ) SELECT coalesce((SELECT used FROM charge), ${max+1}) AS used`)).rows[0]!.used;
 }
 // Run after authentication and before idempotent replay or any configuration handler.
 export const requireReceivingConsent: MiddlewareHandler<AppEnv> = async (c,next) => {

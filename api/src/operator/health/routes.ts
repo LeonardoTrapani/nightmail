@@ -311,7 +311,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
       find('server-errors', null, errors5, `${count(errors5)} of ${count(total5)} requests in 5 min (${percent(errors5 / Math.max(1, total5))})${codes[0]?.n5 ? `, mostly ${id(codes[0].key)}` : ''}.`, REQUESTS.errorRemindMinutes);
     for (const row of of('sqlstate')) {
       const rule = SQLSTATES[row.key];
-      if (rule && row.n5 >= rule.count) find('database-errors', row.key, row.n5, `${rule.label} (${id(row.key)}): ${count(row.n5)} in 5 min.`, DATABASE.remindMinutes, ['25006', '53100', '53300'].includes(row.key) ? 'critical' : 'warning');
+      if (rule && row.n5 >= rule.count) find('database-errors', row.key, row.n5, `${rule.label} (${id(row.key)}): ${count(row.n5)} in 5 min.`, DATABASE.remindMinutes, ['25006', '53100', '53300', '58000'].includes(row.key) ? 'critical' : 'warning');
     }
     // Error-level log lines by code. A dispatcher's failed runs are counted over the whole fifteen minutes: each one
     // heals itself, so only a run of them is news.

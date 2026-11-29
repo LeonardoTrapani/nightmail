@@ -260,12 +260,12 @@ pacing state to Durable Object storage.)
 
 ### database-refusing
 The health tick's own first write was refused or the database could not be reached: read-only (`25006`, a
-managed cluster whose disk is nearly full), disk full (`53100`), too many connections (`53300`), or
-unreachable. This card needs no database, so it is the one that arrives when nothing else can. (23 Nov: 3.5
-minutes read-only.)
+managed cluster whose disk is nearly full), disk full (`53100`), too many connections (`53300`), pool
+exhausted (`58000`), or unreachable. This card needs no database, so it is the one that arrives when nothing
+else can. (23 Nov: 3.5 minutes read-only.)
 
 **An agent checks first**
-1. The card's SQLSTATE. `25006`/`53100`: the disk (PlanetScale's console; #586's disk card). `53300`: connections. Unreachable: the provider's status page and Hyperdrive.
+1. The card's SQLSTATE. `25006`/`53100`: the disk (PlanetScale's console; #586's disk card). `53300`/`58000`: connections and Hyperdrive pool. Unreachable: the provider's status page and Hyperdrive.
 2. `GET /health` (the Worker answers without the database) and `GET /v1/operator/health` (`stale`, last `generatedAt`).
 3. Workers Logs, `code = HEALTH_DATABASE_REFUSING`: `databaseCode`, `forSeconds`.
 
@@ -273,8 +273,8 @@ minutes read-only.)
 
 ### database-errors
 Database errors by SQLSTATE in five minutes, from requests and jobs: read-only or disk full at the first one;
-too many connections (`53300`) at 3; statement timeouts (`57014`) and deadlocks (`40P01`) at 5; lock timeouts
-(`55P03`) at 10.
+too many connections (`53300`) or Hyperdrive pool exhaustion (`58000`) at 3; statement timeouts (`57014`) and
+deadlocks (`40P01`) at 5; lock timeouts (`55P03`) at 10.
 
 **An agent checks first**
 1. Workers Logs, `databaseCode = <code>`: which `route` or `operation` (one statement or everything?).
@@ -282,7 +282,8 @@ too many connections (`53300`) at 3; statement timeouts (`57014`) and deadlocks 
 3. `40P01`: the server log names both statements; `docs/ci.md`, Deadlock guard, has the lock order rules.
 
 ### database-connections
-Connections at 80% of `max_connections` for two ticks: a Health warning. Actual refusals (`53300`) page.
+Connections at 65% of `max_connections` for two ticks (below Hyperdrive's 35/50 origin cap so saturation warns
+before queries queue): a Health warning. Actual refusals (`53300`, `58000`) page.
 
 **An agent checks first**
 1. `SELECT state,count(*) FROM pg_stat_activity WHERE datname=current_database() GROUP BY 1;` (`idle in transaction` is a leak).
