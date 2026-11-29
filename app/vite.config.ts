@@ -23,27 +23,39 @@ const slimReactEmail: Plugin = {
 }
 
 // dist/_headers for Cloudflare: public/_headers, then a cache rule for each built file under assets/ and each font
-// (asset-headers.ts explains why they are listed by name). The files every page loads come first, because past
-// Cloudflare's rule limit the rest only revalidate.
+// (asset-headers.ts explains why they are listed by name). Past Cloudflare's rule limit the rest only revalidate, so
+// the order is by need: the files every page loads, the fonts, then the rest of the code nearest a first screen first
+// (the homepage's and each route's chunk with what it imports, then what else loads lazily, level by level), and
+// media last.
 const fileHeaders = (): Plugin => {
   let publicDir = '', outDir = ''
   return {
     name: 'nightmail:file-headers', apply: 'build',
     configResolved(config) { publicDir = config.publicDir; outDir = resolve(config.root, config.build.outDir) },
     writeBundle(_options, bundle) {
-      const first = new Set<string>()
+      const listed = new Set<string>()
       const add = (name: string) => {
         const file = bundle[name]
-        if (first.has(name) || !file) return
-        first.add(name)
+        if (listed.has(name) || !file) return
+        listed.add(name)
         if (file.type === 'chunk') for (const dependency of [...file.imports, ...file.viteMetadata?.importedCss ?? []]) add(dependency)
       }
       // The dashboard's entry, then what the homepage's first screen loads (home-tv.ts), then the price pages' (price-pages.ts).
       for (const file of Object.values(bundle)) if (file.type === 'chunk' && file.isEntry && file.name === 'index') add(file.fileName)
-      for (const file of homeFirstFiles(Object.keys(bundle))) if (file.startsWith('fonts/')) first.add(file); else add(file)
+      for (const file of homeFirstFiles(Object.keys(bundle))) if (file.startsWith('fonts/')) listed.add(file); else add(file)
       for (const file of priceFirstFiles(Object.keys(bundle))) add(file)
       const fonts = readdirSync(resolve(publicDir, 'fonts')).sort().map(name => `fonts/${name}`)
-      const { headers, uncached } = withFileRules(readFileSync(resolve(publicDir, '_headers'), 'utf8'), [...first, ...fonts, ...Object.keys(bundle).sort()])
+      for (const font of fonts) if (font.endsWith('.woff2')) listed.add(font)
+      // A level's pages (a feature's index: the homepage, each dashboard route) go before what else it loads lazily.
+      const page = (name: string) => { const file = bundle[name]; return file?.type === 'chunk' && /[\\/]src[\\/]features[\\/][^\\/]+[\\/]index\.tsx?$/.test(file.facadeModuleId ?? '') }
+      for (let level = [...listed]; level.length;) {
+        const before = new Set(listed), lazy = level.flatMap(name => { const file = bundle[name]; return file?.type === 'chunk' ? file.dynamicImports : [] })
+        for (const name of [...lazy.filter(page), ...lazy]) add(name)
+        level = [...listed].filter(name => !before.has(name))
+      }
+      const code = (name: string) => /\.(?:js|css)$/.test(name)
+      const rest = Object.keys(bundle).sort()
+      const { headers, uncached } = withFileRules(readFileSync(resolve(publicDir, '_headers'), 'utf8'), [...listed, ...rest.filter(code), ...rest, ...fonts])
       writeFileSync(resolve(outDir, '_headers'), headers)
       if (uncached.length) this.warn(`${uncached.length} files have no cache rule and revalidate on every load (Cloudflare reads ${MAX_RULES} rules, and a rule needs a plain file name): ${uncached.join(', ')}`)
     },
@@ -139,7 +151,18 @@ export default defineConfig({
   // VITE_DESIGN_SHEET is always a literal, set or not, so a build without it folds the design sheet's gate to false and
   // drops its chunk (src/lib/design-sheet.ts).
   define: { __NIGHTMAIL_BUILD__: JSON.stringify(buildSha), 'import.meta.env.VITE_DESIGN_SHEET': JSON.stringify(process.env.VITE_DESIGN_SHEET ?? '') },
-  build: { rolldownOptions: { input: { index: fileURLToPath(new URL('./index.html', import.meta.url)) } } },
+  build: { rolldownOptions: {
+    input: { index: fileURLToPath(new URL('./index.html', import.meta.url)) },
+    // Left alone, Rolldown gives each lucide-react icon that two lazy chunks share a chunk of its own (200-400 bytes),
+    // each one a request, a modulepreload and one of Cloudflare's 100 cache rules (fileHeaders). So the icons the first
+    // screen draws are one chunk, and those lazy chunks share another; an icon only one chunk draws stays in it. React
+    // is its own group first, so the icons' groups (which take what their modules import) leave it where it was.
+    output: { codeSplitting: { groups: [
+      { name: 'react', test: /node_modules[\\/]react[\\/]/, priority: 3 },
+      { name: 'icons', test: /node_modules[\\/]lucide-react[\\/]/, tags: ['$initial'], priority: 2 },
+      { name: 'icons-lazy', test: /node_modules[\\/]lucide-react[\\/]/, minShareCount: 2, priority: 1 },
+    ] } },
+  } },
   plugins: [slimReactEmail, legalMarkdown(), react(), fileHeaders(), publicOrigin, brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,

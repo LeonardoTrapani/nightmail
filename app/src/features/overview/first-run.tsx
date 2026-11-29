@@ -10,7 +10,7 @@ import { errorText, type SenderScore } from '../../data/types'
 import { openConnectAgent, useConnectAgentOpen } from '../../lib/connect-agent'
 import { number } from '../../lib/format'
 import { matches, usePhone } from '../../lib/media'
-import { useTestSend } from '../docs/first-send'
+import { useTestSend } from '../docs/test-send'
 import type { SetupRead } from './setup'
 import './first-run.css'
 

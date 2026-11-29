@@ -1,10 +1,28 @@
-export const number = (value: number | undefined | null) => value == null || !Number.isFinite(value) ? '—' : new Intl.NumberFormat('en-US').format(value)
-export const percent = (value: number, digits = 2) => new Intl.NumberFormat('en-US', { style: 'percent', minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value)
+// One formatter per set of options, kept: building an Intl formatter costs far more than formatting with it, and a
+// table formats every cell on each render. The options come from this module and its callers' literals, so the maps
+// stay as small as the code's distinct formats.
+const numberFormats = new Map<string, Intl.NumberFormat>(), dateFormats = new Map<string, Intl.DateTimeFormat>()
+const numberFormat = (options?: Intl.NumberFormatOptions) => {
+  const key = JSON.stringify(options ?? {})
+  let format = numberFormats.get(key)
+  if (!format) numberFormats.set(key, format = new Intl.NumberFormat('en-US', options))
+  return format
+}
+const dateFormat = (options: Intl.DateTimeFormatOptions) => {
+  const key = JSON.stringify(options)
+  let format = dateFormats.get(key)
+  if (!format) dateFormats.set(key, format = new Intl.DateTimeFormat('en-US', options))
+  return format
+}
+const relativeFormat = new Intl.RelativeTimeFormat('en-US', { numeric: 'auto' })
+
+export const number = (value: number | undefined | null) => value == null || !Number.isFinite(value) ? '—' : numberFormat().format(value)
+export const percent = (value: number, digits = 2) => numberFormat({ style: 'percent', minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value)
 export function date(value: string | null | undefined, options?: Intl.DateTimeFormatOptions) {
   if (!value) return '—'
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return '—'
-  return new Intl.DateTimeFormat('en-US', options ?? { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(parsed)
+  return dateFormat(options ?? { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(parsed)
 }
 /** A file or mailbox size in binary units: 512 B, 1.5 KB, 12.0 MB. */
 export const fileSize = (bytes: number) => bytes < 1024 ? `${number(bytes)} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -27,10 +45,9 @@ export function relativeTime(value: string | null | undefined, now = Date.now())
   const ms = at - now
   const abs = Math.abs(ms)
   if (abs < 60_000) return ms >= 0 ? 'in under a minute' : 'just now'
-  const format = new Intl.RelativeTimeFormat('en-US', { numeric: 'auto' })
-  if (abs < 3_600_000) return format.format(Math.round(ms / 60_000), 'minute')
-  if (abs < 172_800_000) return format.format(Math.round(ms / 3_600_000), 'hour')
-  return format.format(Math.round(ms / 86_400_000), 'day')
+  if (abs < 3_600_000) return relativeFormat.format(Math.round(ms / 60_000), 'minute')
+  if (abs < 172_800_000) return relativeFormat.format(Math.round(ms / 3_600_000), 'hour')
+  return relativeFormat.format(Math.round(ms / 86_400_000), 'day')
 }
 /** Approximate relative time with natural grammar ("in about 9 minutes", never "about in 9 minutes"). */
 export function approxRelativeTime(value: string | null | undefined, now = Date.now()) {
@@ -44,5 +61,5 @@ export function localTime(value: string | null | undefined) {
   if (!value) return '—'
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return '—'
-  return new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(parsed).toLowerCase()
+  return dateFormat({ hour: 'numeric', minute: '2-digit' }).format(parsed).toLowerCase()
 }

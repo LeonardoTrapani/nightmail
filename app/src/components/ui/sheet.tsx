@@ -50,11 +50,14 @@ export function useKeyboardInset() {
     const viewport = window.visualViewport
     if (!viewport) return
     const root = document.documentElement
-    const update = () => { const inset = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop); root.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`) }
+    const update = () => { frame = 0; const inset = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop); root.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`) }
+    // iOS fires resize and scroll many times a frame while the keyboard moves: one write per frame, read when it's drawn.
+    let frame = 0
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(update) }
     update()
-    viewport.addEventListener('resize', update)
-    viewport.addEventListener('scroll', update)
-    return () => { viewport.removeEventListener('resize', update); viewport.removeEventListener('scroll', update); root.style.removeProperty('--keyboard-inset') }
+    viewport.addEventListener('resize', schedule, { passive: true })
+    viewport.addEventListener('scroll', schedule, { passive: true })
+    return () => { cancelAnimationFrame(frame); viewport.removeEventListener('resize', schedule); viewport.removeEventListener('scroll', schedule); root.style.removeProperty('--keyboard-inset') }
   }, [])
 }
 

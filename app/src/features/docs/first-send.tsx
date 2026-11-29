@@ -1,14 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
-import { useGuardedMutation } from '../../lib/single-flight'
 import { Send } from 'lucide-react'
 import { Alert, Button, CopyButton, ErrorText, SectionHeader, Tabs } from '../../components/ui'
 import { useApiDef, usePublicOrigin, useSession } from '../../data/context'
-import { request } from '../../data/live'
 import { queries } from '../../data/queries'
 import { pendingEmailStatuses, type Domain } from '../../data/types'
 import { preferredSendingDomain } from '../../lib/domain'
 import { label } from '../../lib/format'
+import { useTestSend } from './test-send'
 import './developer.css'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { MaskedText } from './agent-setup'
@@ -30,17 +29,6 @@ export function sendSnippets({ origin, apiKey, from, to }: { origin: string; api
 
 export const sendLanguages = [{ value: 'curl', label: 'cURL' }, { value: 'sdk', label: 'TypeScript' }]
 
-// Sends a first email from hello@<domain> to the signed-in user's own address. The server picks the
-// recipient and content (POST /v1/domains/{id}/test-send); the dashboard only names the domain.
-/** The test send itself, for TestSend and Overview's first-send card. `domain` may still be loading. `ms` is the send's
- *  round trip through the API, measured in this browser. */
-export function useTestSend(domain: Pick<Domain, 'id'> | null | undefined, onSent?: (id: string, ms: number) => void) {
-  return useGuardedMutation({ target: domain?.id ?? '', mutationFn: async () => {
-    const started = performance.now()
-    const sent = await request<{ id: string; status: string; simulated?: boolean }>(`/v1/domains/${encodeURIComponent(domain!.id)}/test-send`, { method: 'POST', idempotencyKey: crypto.randomUUID() })
-    return { ...sent, ms: performance.now() - started }
-  }, onSuccess: data => onSent?.(data.id, data.ms) })
-}
 /** A just-sent email's status, read alone every 1.5 s while it is on its way and less than two minutes old (a deferral
  *  past that is Logs' to show). `onSettled` runs once it has a final status (delivered, bounced…). */
 export function useSettlingEmail(id: string | undefined, onSettled?: () => void) {
