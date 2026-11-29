@@ -61,6 +61,7 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `listTopics` | `lists` · `topics` · sending |
 | `createTopic` | `lists` · `createTopic` · sending |
 | `updateTopic` | `lists` · `updateTopic` · sending |
+| `identifyContact` | `flows` · `identify` · sending |
 | `queryAudience` | `audience` · `query` · sending |
 | `planAudienceMutation` | `audience` · `plan` · sending |
 | `applyAudiencePlan` | `audience` · `apply` · sending |

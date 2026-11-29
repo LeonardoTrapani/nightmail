@@ -769,7 +769,7 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   assert.deepEqual(resourceInventory().map(x=>x.operation).sort(), [...catalog.keys()].sort());
   // The listing's byte budget is measured as sent, for the largest credential (Hosted MCP members and invitations).
   const plain = resourceTools(catalog);
-  assert.equal(plain.length, 32);
+  assert.equal(plain.length, 33);
   // tools/list leaves out the hints that equal the MCP spec's defaults: every tool it can list (each operation's Code Mode
   // tool, each plain resource tool and describe_tool, the workspace tools) keeps the same effective hints, and keeps
   // destructiveHint wherever it was set.
@@ -4077,22 +4077,33 @@ describe('Public contract and authentication', () => {
     assert.equal(admissionPeer(clientAddress(true, '127.0.0.1', '::ffff:203.0.113.7')!), '203.0.113.7');
     for (const header of [null, '', 'unknown', '203.0.113', '203.0.113.7:443', '[2001:db8::1]', 'fe80::1%en0', '203.0.113.7, 203.0.113.8']) assert.equal(clientAddress(true, '127.0.0.1', header), '127.0.0.1', String(header));
   });
-  test('public reference: only dashboard-session operations leave discovery; their old pages never serve the shell', async () => {
+  test('public reference: only dashboard-session and unreleased operations leave discovery; their old pages never serve the shell', async () => {
     const { registeredDocument } = await import('./scripts/registered-document.js');
     const { dashboardReference } = await import('./src/docs/dashboard-reference.js');
+    const { unreleasedOperations } = await import('./src/flows/gate.js');
     const published = ok(await http('GET', '/openapi.json'));
     assert.deepEqual(published, JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8')));
     const sentence = 'This operation is only used by the dashboard from a signed-in session, so it is not in the public API reference.';
-    const ids = new Set<string>();
+    const ids = new Set<string>(), unreleased = new Set<string>();
     for (const [path, item] of Object.entries<Json>(registeredDocument.paths)) for (const [method, operation] of Object.entries<Json>(item)) {
       if (!operation.operationId) continue;
       const retained = published.paths[path]?.[method];
       if (operation['x-nightmail-permission'].credential === 'dashboard') {
         assert.equal(retained, undefined, operation.operationId);
         ids.add(operation.operationId);
+      } else if (unreleasedOperations.has(operation.operationId)) {
+        assert.equal(retained, undefined, operation.operationId);
+        unreleased.add(operation.operationId);
       } else assert.equal(JSON.stringify(retained), JSON.stringify(operation), operation.operationId);
     }
     assert.deepEqual(ids, new Set(dashboardReference.keys()));
+    // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
+    assert.deepEqual(unreleased, new Set(unreleasedOperations));
+    for (const schema of ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId']) {
+      assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
+    }
+    assert.ok(registeredDocument.tags.some((tag: Json) => tag.name === 'Flows')); assert.ok(!published.tags.some((tag: Json) => tag.name === 'Flows'));
+    assert.deepEqual(Object.keys(published.components.schemas), Object.keys(registeredDocument.components.schemas).filter(name => !['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId'].includes(name)));
     for (const [id, destination] of dashboardReference) {
       for (const path of [`/docs/api/${id}`, `/docs/api/${id}/`, `/docs/api/${id}.html`, `/docs/operations/${id}.md`]) {
         let representationBytes: number | undefined;
@@ -6588,8 +6599,9 @@ describe('Hosted MCP OAuth and tools', () => {
       const [{ createApp, createOpenApiApp }, { createRegisteredDocument }, { dispatchAsActor }, { getMcpGrantActor }, { OPERATION_PERMISSIONS, permissionExtension, permissionOf }] = await Promise.all([
         import('./src/app.js'), import('./src/docs/openapi-docs.js'), import('./src/auth/keys.js'), import('./src/mcp/auth.js'), import('./src/core/operation-permissions.js')]);
       type Row = import('./src/core/operation-permissions.js').OperationPermission;
-      runtime.config.multiTenant = true;
-      cleanup(t, async () => { runtime.config.multiTenant = false; });
+      // Flows on too: switched off, their routes answer 404 to every credential (flows/gate.ts), which says nothing of their guards.
+      runtime.config.multiTenant = true; runtime.config.flows = true;
+      cleanup(t, async () => { runtime.config.multiTenant = false; runtime.config.flows = false; });
       runtime.config.apiRateLimitPerMinute = 1_000_000;
       // Agent inboxes keep their mail in object storage: a map stands in for the bucket.
       const objects = new Map<string, Uint8Array>();
@@ -15063,6 +15075,549 @@ describe('Contacts and explicit consent', () => {
   });
 });
 
+// ---- Flows inputs (src/flows/inputs.ts): NIGHTMAIL_FLOWS and identifyContact ----
+// Every shard's own server runs with flows off (NIGHTMAIL_FLOWS unset, and self-hosted): tests through it prove the off
+// answer. The rest switch flows on in an in-process hosted runtime only, inside the simulated fixture's transaction that
+// always rolls back, or in their own committed workspaces that they delete afterwards.
+describe('Flows inputs', () => {
+  const rpcHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
+  type On = Parameters<Parameters<typeof simulatedSesFixture>[1]>[0] & { identify: (body: Json, headers?: Record<string, string>) => Promise<Reply> };
+  async function flowsOn(t: TestContext, scenario: (fixture: On) => Promise<void>) {
+    await simulatedSesFixture(t, async fixture => {
+      fixture.runtime.config.multiTenant = true; fixture.runtime.config.flows = true;
+      cleanup(t, async () => { fixture.runtime.config.multiTenant = false; fixture.runtime.config.flows = false; });
+      await scenario({ ...fixture, identify: (body, headers = {}) => fixture.local('POST', '/v1/contacts/identify', body, undefined, headers) });
+    });
+  }
+  const contactRow = async (db: pg.Client, workspaceId: string, email: string) => (await db.query('SELECT * FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [workspaceId, email])).rows[0];
+  const flowRows = async (db: pg.Client, workspaceId: string, contactId: string) => Object.fromEntries(await Promise.all(['audience_contact_identities', 'audience_contact_tags', 'flow_input_receipts'].map(async table =>
+    [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1 AND contact_id=$2`, [workspaceId, contactId])).rows[0].count)])));
+  const subscribe = { status: 'subscribed', source: 'acceptance', policyVersion: 'v1', evidence: 'Synthetic fixture' };
+  // An answer as a caller sees it, without the request ID each answer has its own of.
+  const seen = (reply: Reply) => ({ status: reply.status, allow: reply.headers.get('allow'), body: reply.body?.error ? { ...reply.body, error: { ...reply.body.error, requestId: undefined } } : reply.body });
+
+  test('switched off, flows paths answer exactly as paths no route answers, advice never names them, and MCP offers no flows tool', async t => {
+    const key = await keyFixture(t), db = await fixtureDatabase(t), email = address(), body = { email, externalId: 'usr_off', addTags: ['trial'] };
+    // Each flows path beside a sibling no route answers, as a key and anonymously, and near misses whose advice would
+    // name identify if it were offered (a trailing slash, another method).
+    const pairs: [string, string, string][] = [['POST', '/v1/contacts/identify', '/v1/contacts/identifyx'], ['POST', '/v1/contacts/identify/', '/v1/contacts/identifyx/'],
+      ['PUT', '/v1/contacts/identify', '/v1/contacts/identifyx'], ['GET', '/v1/flows', '/v1/flowsx'], ['GET', '/v1/flows/flw_1/stats', '/v1/flowsx/flw_1/stats'], ['POST', '/v1/app-events', '/v1/app-eventsx']];
+    for (const [method, path, sibling] of pairs) for (const credential of [key.secret, undefined]) {
+      const [flows, other] = [await http(method, path, credential, method === 'GET' ? undefined : body), await http(method, sibling, credential, method === 'GET' ? undefined : body)];
+      assert.equal(flows.status, credential ? 404 : 401, `${method} ${path}`);
+      assert.deepEqual(seen(flows), seen(other), `${method} ${path}`);
+      assert.doesNotMatch(JSON.stringify(flows.body), /identify|\/v1\/flows|app-events/, `${method} ${path}`);
+    }
+    assert.equal(await contactRow(db, 'default', email), undefined, 'Nothing was written.');
+    // MCP: no flows tool in either listing, and calling one is calling a tool that does not exist.
+    const rpc = async (path: string, method: string, params: Json) => ok(await http('POST', path, key.secret, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders)).result;
+    for (const path of ['/mcp', '/mcp?codemode=false']) {
+      const names = (await rpc(path, 'tools/list', {})).tools.map((tool: Json) => tool.name as string);
+      assert.ok(names.includes(path === '/mcp' ? 'contacts' : 'createContact'), path);
+      assert.ok(!names.includes('flows') && !names.includes('identifyContact'), path);
+    }
+    const missing = await rpc('/mcp?codemode=false', 'tools/call', { name: 'noSuchTool', arguments: {} });
+    for (const [path, name, args] of [['/mcp?codemode=false', 'identifyContact', { body, confirm: true }], ['/mcp', 'flows', { body, confirm: true }], ['/mcp', 'describe_tool', { resource: 'flows', action: 'identify' }]] as const) {
+      const result = await rpc(path, 'tools/call', { name, arguments: args });
+      assert.deepEqual([result.isError, result.structuredContent?.error?.code, result.structuredContent?.error?.message], [true, 'TOOL_UNAVAILABLE', missing.structuredContent.error.message], name);
+    }
+    assert.equal(await contactRow(db, 'default', email), undefined, 'Nothing was written over MCP either.');
+  });
+
+  test('switched on, identify creates by email with consent unknown, changes nothing on a repeat, merges properties key by key, binds an external ID and resolves by it', async t => {
+    await flowsOn(t, async ({ identify, local, db, runtime }) => {
+      const w = runtime.config.workspaceId, email = address();
+      const first = ok(await identify({ email, properties: { plan: 'free', seats: 1, keep: true }, addTags: ['trial'] }));
+      assert.match(first.contactId, /^con_/);
+      assert.deepEqual(first, { contactId: first.contactId, created: true, changed: true, externalId: null, tags: ['trial'] });
+      const made = ok(await local('GET', `/v1/contacts/${first.contactId}`));
+      assert.deepEqual([made.email, made.marketingConsent, made.suppressed, made.properties], [email, 'unknown', false, { plan: 'free', seats: 1, keep: true }]);
+      assert.equal(Number((await db.query('SELECT count(*) FROM audience_consent_audit WHERE workspace_id=$1 AND contact_id=$2', [w, first.contactId])).rows[0].count), 0, 'No consent record.');
+      // The same again, the address in another case: nothing changes, and the contact is not written.
+      const updatedAt = (await contactRow(db, w, email)).updated_at.toISOString();
+      assert.deepEqual(ok(await identify({ email: email.toUpperCase(), properties: { plan: 'free' }, addTags: ['trial'] })), { ...first, created: false, changed: false });
+      assert.equal((await contactRow(db, w, email)).updated_at.toISOString(), updatedAt);
+      // Properties merge key by key: a key not sent stays, null is stored as null.
+      assert.equal(ok(await identify({ email, properties: { plan: 'pro', seats: null } })).changed, true);
+      assert.deepEqual(ok(await local('GET', `/v1/contacts/${first.contactId}`)).properties, { plan: 'pro', seats: null, keep: true });
+      // An unused external ID is given to the address's contact; the pair again is a confirmation.
+      assert.deepEqual(ok(await identify({ email, externalId: 'usr_42' })), { ...first, created: false, changed: true, externalId: 'usr_42' });
+      assert.equal(ok(await identify({ email, externalId: 'usr_42' })).changed, false);
+      // The external ID alone finds the contact; tags are a set, removed before they are added.
+      assert.deepEqual(ok(await identify({ externalId: 'usr_42', removeTags: ['trial', 'never-had'], addTags: ['paid', 'beta', 'paid'] })), { ...first, created: false, changed: true, externalId: 'usr_42', tags: ['beta', 'paid'] });
+      error(await identify({ externalId: 'usr_unknown' }), 422, 'CONTACT_NOT_IDENTIFIED');
+      // A new contact's hygiene risk is checked as createContact checks it.
+      const role = ok(await identify({ email: `noreply+${randomUUID().slice(0, 8)}@example.com` }));
+      assert.equal(ok(await local('GET', `/v1/contacts/${role.contactId}`)).risk?.reason, 'role');
+      // The request: an address or an external ID, tags as slugs, never one tag both added and removed, nothing else.
+      for (const [input, field] of [[{}, 'email'], [{ email, addTags: ['x'], removeTags: ['x'] }, 'removeTags'], [{ email, addTags: ['Not a tag'] }, 'addTags.0'], [{ email, externalId: 'has space' }, 'externalId'], [{ email, name: 'Lee' }, 'name']] as const)
+        assert.equal(error(await identify(input), 422, 'VALIDATION_FAILED').field, field, JSON.stringify(input));
+      assert.equal(ok(await local('GET', `/v1/contacts/${first.contactId}`)).email, email);
+      // Switched on, a near miss may name identify: advice leaves flows routes out only while flows are off.
+      assert.match(error(await local('POST', '/v1/contacts/identify/', { email }), 404, 'NOT_FOUND').message, /POST \/v1\/contacts\/identify exists/);
+    });
+  });
+
+  test('switched on, identify refuses an external ID that names another contact, a contact that has another, and a deleted contact, and rolls back what it would have made', async t => {
+    await flowsOn(t, async ({ identify, local, db, runtime }) => {
+      const w = runtime.config.workspaceId, [a, b, c, gone] = [address(), address(), address(), address()];
+      const first = ok(await identify({ email: a, externalId: 'usr_a' }));
+      ok(await identify({ email: b }));
+      const conflict = (input: Json) => identify(input).then(reply => error(reply, 409, 'CONTACT_IDENTITY_CONFLICT'));
+      await conflict({ email: b, externalId: 'usr_a' });
+      await conflict({ email: a, externalId: 'usr_b' });
+      // A refused request makes nothing: no contact for the new address, no tag.
+      await conflict({ email: c, externalId: 'usr_a', addTags: ['trial'] });
+      assert.equal(await contactRow(db, w, c), undefined);
+      assert.deepEqual(ok(await identify({ externalId: 'usr_a' })), { ...first, changed: false, created: false });
+      // A deleted contact's address is refused, and the contact stays deleted.
+      const deleted = ok(await identify({ email: gone }));
+      ok(await local('DELETE', `/v1/contacts/${deleted.contactId}`));
+      error(await identify({ email: gone, properties: { plan: 'free' }, addTags: ['back'] }), 409, 'CONTACT_DELETED');
+      const row = await contactRow(db, w, gone);
+      assert.ok(row.deleted_at); assert.deepEqual(row.properties, {});
+      assert.deepEqual(await flowRows(db, w, deleted.contactId), { audience_contact_identities: 0, audience_contact_tags: 0, flow_input_receipts: 0 });
+    });
+  });
+
+  test('switched on, identify never changes the consent, suppression or risk of an existing contact', async t => {
+    await flowsOn(t, async ({ identify, local, db, runtime }) => {
+      const w = runtime.config.workspaceId, email = address();
+      const contact = ok(await local('POST', '/v1/contacts', { email }), 201);
+      ok(await local('POST', `/v1/contacts/${contact.id}/consent`, subscribe));
+      await db.query("UPDATE audience_contacts SET suppressed=true, suppression_reason='complaint', suppressed_at=now(), risk='role', risk_allowed=true WHERE id=$1", [contact.id]);
+      const state = async () => {
+        const { marketing_consent, suppressed, suppression_reason, suppressed_at, risk, risk_allowed } = await contactRow(db, w, email);
+        const audit = Number((await db.query('SELECT count(*) FROM audience_consent_audit WHERE workspace_id=$1 AND contact_id=$2', [w, contact.id])).rows[0].count);
+        return { marketing_consent, suppressed, suppression_reason, suppressed_at: suppressed_at.toISOString(), risk, risk_allowed, audit };
+      };
+      const before = await state();
+      const result = ok(await identify({ email, externalId: 'usr_kept', properties: { plan: 'pro' }, addTags: ['vip'] }));
+      assert.deepEqual([result.contactId, result.created, result.changed], [contact.id, false, true]);
+      assert.deepEqual(await state(), before);
+      assert.equal(before.marketing_consent, 'subscribed');
+    });
+  });
+
+  test('switched on, a change that breaks the property or tag limits is refused whole', async t => {
+    await flowsOn(t, async ({ identify, local, db, runtime }) => {
+      const w = runtime.config.workspaceId, email = address(), keys = Object.fromEntries(Array.from({ length: 49 }, (_, i) => [`k${i}`, i]));
+      const tags = Array.from({ length: 30 }, (_, i) => `t${String(i).padStart(2, '0')}`);
+      const { contactId } = ok(await identify({ email, properties: keys, addTags: tags }));
+      const unchanged = async () => {
+        assert.deepEqual(ok(await local('GET', `/v1/contacts/${contactId}`)).properties, keys);
+        assert.deepEqual(ok(await identify({ email })), { contactId, created: false, changed: false, externalId: null, tags });
+      };
+      // 51 properties once merged: nothing of the request is kept, its tag and external ID included.
+      assert.equal(error(await identify({ email, externalId: 'usr_limits', properties: { n1: 1, n2: 2 }, addTags: ['new'] }), 422, 'VALIDATION_FAILED').field, 'properties');
+      await unchanged();
+      // More than 16 KiB of JSON once merged, though the request's own properties fit.
+      const full = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`a${i}`, 'x'.repeat(2000)])), other = address();
+      ok(await identify({ email: other, properties: full }));
+      assert.equal(error(await identify({ email: other, properties: { more: 'x'.repeat(400) }, addTags: ['new'] }), 422, 'VALIDATION_FAILED').field, 'properties');
+      assert.deepEqual([(await contactRow(db, w, other)).properties, ok(await identify({ email: other })).tags], [full, []]);
+      // 33 tags after the change: refused whole. 32 is the limit; removing comes first, so a full set can swap one.
+      assert.equal(error(await identify({ email, externalId: 'usr_limits', properties: { k0: 'changed' }, addTags: ['t30', 't31', 't32'] }), 422, 'CONTACT_TAGS_LIMIT').field, 'addTags');
+      await unchanged();
+      assert.equal(Number((await db.query('SELECT count(*) FROM audience_contact_identities WHERE workspace_id=$1', [w])).rows[0].count), 0);
+      assert.equal(ok(await identify({ email, addTags: ['t30', 't31'] })).tags.length, 32);
+      assert.deepEqual(ok(await identify({ email, removeTags: ['t00'], addTags: ['t32'] })).tags, [...tags.slice(1), 't30', 't31', 't32']);
+    });
+  });
+
+  test('switched on, an Idempotency-Key replays the first answer and changes nothing, another body with it is refused, and a refused request keeps no key', async t => {
+    await flowsOn(t, async ({ identify, local }) => {
+      const email = address(), key = { 'Idempotency-Key': unique('flows-identify') };
+      const first = await identify({ email, properties: { plan: 'free' } }, key);
+      assert.equal(ok(first).created, true); assert.equal(first.headers.get('idempotent-replayed'), null);
+      // The contact changes after; the retry answers what the first request did, and merges nothing again.
+      ok(await local('PATCH', `/v1/contacts/${first.body.contactId}`, { properties: { plan: 'pro' } }));
+      const again = await identify({ email, properties: { plan: 'free' } }, key);
+      assert.deepEqual(ok(again), first.body); assert.equal(again.headers.get('idempotent-replayed'), 'true');
+      assert.deepEqual(ok(await local('GET', `/v1/contacts/${first.body.contactId}`)).properties, { plan: 'pro' });
+      error(await identify({ email, properties: { plan: 'team' } }, key), 409, 'IDEMPOTENCY_CONFLICT');
+      // A refusal rolls back its claim: the key is new again.
+      const refused = { 'Idempotency-Key': unique('flows-identify-refused') };
+      error(await identify({ externalId: 'usr_nobody' }, refused), 422, 'CONTACT_NOT_IDENTIFIED');
+      assert.equal(ok(await identify({ email: address() }, refused)).created, true);
+      error(await identify({ email }, { 'Idempotency-Key': 'has space' }), 422, 'INVALID_IDEMPOTENCY_KEY');
+    });
+  });
+
+  test('switched on, deleting a contact erases its external ID, tags and receipts and keeps its consent and suppression, whether flows are on or off', async t => {
+    await flowsOn(t, async ({ identify, local, db, runtime }) => {
+      const w = runtime.config.workspaceId, email = address(), key = { 'Idempotency-Key': unique('flows-erase') };
+      const { contactId } = ok(await identify({ email, externalId: 'usr_erased', addTags: ['trial', 'beta'] }, key));
+      ok(await local('POST', `/v1/contacts/${contactId}/consent`, subscribe));
+      await db.query("UPDATE audience_contacts SET suppressed=true, suppression_reason='hard_bounce', suppressed_at=now() WHERE id=$1", [contactId]);
+      assert.deepEqual(await flowRows(db, w, contactId), { audience_contact_identities: 1, audience_contact_tags: 2, flow_input_receipts: 1 });
+      runtime.config.flows = false;
+      ok(await local('DELETE', `/v1/contacts/${contactId}`));
+      runtime.config.flows = true;
+      assert.deepEqual(await flowRows(db, w, contactId), { audience_contact_identities: 0, audience_contact_tags: 0, flow_input_receipts: 0 });
+      const row = await contactRow(db, w, email);
+      assert.deepEqual([!!row.deleted_at, row.marketing_consent, row.suppressed, row.suppression_reason], [true, 'subscribed', true, 'hard_bounce']);
+      error(await identify({ externalId: 'usr_erased' }), 422, 'CONTACT_NOT_IDENTIFIED');
+      error(await identify({ email }), 409, 'CONTACT_DELETED');
+      // Its receipt went with it: the same key and body are a new request now, refused for the deleted address.
+      error(await identify({ email, externalId: 'usr_erased', addTags: ['trial', 'beta'] }, key), 409, 'CONTACT_DELETED');
+    });
+  });
+
+  // A workspace of its own, committed, with a manage key and an in-process Hosted app with flows on: for tests that need
+  // several connections at once. Every row with its workspace_id goes afterwards (three passes, as the race test above).
+  async function committedFlows(t: TestContext) {
+    const db = await fixtureDatabase(t);
+    const [{ createApp }, { nodeRuntime }, { digest }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./src/core/http.js')]);
+    const instance = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'on', ENABLE_LIVE_SES: 'false' }), app = createApp();
+    const w = unique('ws-flows-held'), secret = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+    cleanup(t, async () => {
+      await instance.close();
+      const tables = (await db.query(`SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables x USING (table_schema, table_name)
+        WHERE c.table_schema='public' AND c.column_name='workspace_id' AND x.table_type='BASE TABLE'`)).rows.map(r => r.table_name as string);
+      for (let pass = 0; pass < 3; pass++) for (const table of tables) await db.query(`DELETE FROM "${table}" WHERE workspace_id = $1`, [w]).catch(() => {});
+      await db.query('DELETE FROM workspaces WHERE id = $1', [w]);
+    });
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$1,'fixture',$2,'fixture','["read","send","manage"]','[]')`, [w, await digest(secret)]);
+    const call = (method: string, path: string, body?: Json, headers: Record<string, string> = {}) => http(method, path, secret, body, headers, 20_000, PUBLIC_ORIGIN, request => app.fetch(request, instance.runtime));
+    // Many calls in a minute: the identify budget starts again before each batch (its own test is above).
+    const fresh = () => db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id='flows:identify'", [w]);
+    const identify = async (body: Json, headers: Record<string, string> = {}) => call('POST', '/v1/contacts/identify', body, headers);
+    // Another connection, its transaction rolled back at the end whatever happened; pid is its backend.
+    const holder = async () => {
+      const client = await fixtureDatabase(t), pid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+      cleanup(t, async () => { await client.query('ROLLBACK').catch(() => {}); });
+      await client.query('BEGIN');
+      return { client, pid };
+    };
+    // Waits until some backend is waiting for a lock that pid holds.
+    const blockedBy = async (pid: number) => {
+      for (let i = 0; i < 400; i++) { if ((await db.query('SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid])).rowCount) return; await new Promise(resolve => setTimeout(resolve, 25)); }
+      assert.fail(`nothing waited for backend ${pid}`);
+    };
+    const deadlocks = async () => { await new Promise(resolve => setTimeout(resolve, 1_100)); await db.query('SELECT pg_stat_clear_snapshot()'); return Number((await db.query('SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()')).rows[0].deadlocks); };
+    return { db, w, call, identify, fresh, holder, blockedBy, deadlocks };
+  }
+
+  test('a deletion that meets a receipt another request holds is refused as retryable and deletes nothing; once that request lets go it erases everything', async t => {
+    const { db, w, call, identify, holder } = await committedFlows(t);
+    const { contactId } = ok(await identify({ email: address(), externalId: 'usr_held', addTags: ['trial', 'beta'] }, { 'Idempotency-Key': unique('flows-held') }));
+    await db.query("UPDATE flow_input_receipts SET expires_at=now()-interval '1 minute' WHERE workspace_id=$1", [w]);
+    // What an identify reclaiming that expired key holds while it waits for the contact: the receipt, deleted, not yet committed.
+    const held = await holder();
+    assert.equal((await held.client.query('DELETE FROM flow_input_receipts WHERE workspace_id=$1 AND contact_id=$2', [w, contactId])).rowCount, 1);
+    const busy = await call('DELETE', `/v1/contacts/${contactId}`);
+    const refused = error(busy, 503, 'DATABASE_CONFLICT');
+    assert.deepEqual([refused.retryable, refused.message, busy.headers.get('retry-after')], [true, 'This contact is being updated. Retry the deletion.', '1']);
+    assert.equal((await db.query('SELECT deleted_at FROM audience_contacts WHERE workspace_id=$1 AND id=$2', [w, contactId])).rows[0].deleted_at, null);
+    assert.deepEqual(await flowRows(db, w, contactId), { audience_contact_identities: 1, audience_contact_tags: 2, flow_input_receipts: 1 });
+    // That request fails and rolls back: its receipt is back, and the deletion now takes it with everything else.
+    await held.client.query('ROLLBACK');
+    assert.deepEqual(ok(await call('DELETE', `/v1/contacts/${contactId}`)), { id: contactId, deleted: true });
+    assert.deepEqual(await flowRows(db, w, contactId), { audience_contact_identities: 0, audience_contact_tags: 0, flow_input_receipts: 0 });
+  });
+
+  test('identify by an external ID that moves while it waits ends with a retryable conflict and never holds two contacts at once', async t => {
+    const { db, w, identify, holder, blockedBy, deadlocks } = await committedFlows(t);
+    const before = await deadlocks();
+    const first = ok(await identify({ email: address(), externalId: 'usr_moving' })).contactId, second = ok(await identify({ email: address() })).contactId;
+    // The request reads the ID's owner (the first contact) and waits for that contact, which another transaction holds.
+    const one = await holder();
+    await one.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [w, first]);
+    const pending = identify({ externalId: 'usr_moving', addTags: ['moved'] });
+    await blockedBy(one.pid);
+    // Meanwhile the ID moves to the second contact, and a writer of the second contact (as deleteContact) holds it.
+    await db.query('DELETE FROM audience_contact_identities WHERE workspace_id=$1 AND external_id=$2', [w, 'usr_moving']);
+    await db.query('INSERT INTO audience_contact_identities(workspace_id,external_id,contact_id) VALUES($1,$2,$3)', [w, 'usr_moving', second]);
+    const two = await holder();
+    await two.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [w, second]);
+    await one.client.query('COMMIT');
+    // It answers while the second contact is still held: it never waits for it holding the first.
+    const late = Symbol('waited'), reply = await Promise.race([pending, new Promise<typeof late>(resolve => setTimeout(() => resolve(late), 3_000))]);
+    assert.notEqual(reply, late, 'the request went on to lock the ID’s new owner while it held the first contact');
+    const conflict = error(reply as Reply, 409, 'CONTACT_IDENTITY_CONFLICT');
+    assert.deepEqual([conflict.retryable, conflict.message, (reply as Reply).headers.get('retry-after')], [true, 'This external ID changed contacts while the request ran. Retry it.', '1']);
+    // Its transaction ended, so neither contact nor the moved ID's row is held by it.
+    const probe = await two.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR UPDATE NOWAIT', [w, first]).then(() => 'free', (e: any) => e.code);
+    assert.equal(probe, 'free');
+    assert.equal((await two.client.query('SELECT 1 FROM audience_contact_identities WHERE workspace_id=$1 AND external_id=$2 FOR UPDATE NOWAIT', [w, 'usr_moving'])).rowCount, 1);
+    await two.client.query('COMMIT');
+    // The caller's retry starts clean and finds the ID's new owner.
+    const answer = ok(await identify({ externalId: 'usr_moving', addTags: ['moved'] }));
+    assert.deepEqual([answer.contactId, answer.externalId, answer.tags], [second, 'usr_moving', ['moved']]);
+    assert.equal(await deadlocks(), before);
+  });
+
+  test('identify locks only its own contact’s ID row: a contested ID is a 409 without waiting for the contact that owns it, crossed requests never deadlock, and one fresh ID goes to one of two', async t => {
+    const { db, w, identify, fresh, holder, deadlocks } = await committedFlows(t);
+    const before = await deadlocks();
+    const [a, b, c] = [address(), address(), address()];
+    ok(await identify({ email: a, externalId: 'ext_a' })); ok(await identify({ email: b, externalId: 'ext_b' })); ok(await identify({ email: c }));
+    // B's ID row held by a writer of B: requests about A and C that name B's ID answer at once.
+    const held = await holder();
+    await held.client.query('SELECT 1 FROM audience_contact_identities WHERE workspace_id=$1 AND external_id=$2 FOR UPDATE', [w, 'ext_b']);
+    const late = Symbol('waited');
+    const soon = (reply: Promise<Reply>) => Promise.race([reply, new Promise<typeof late>(resolve => setTimeout(() => resolve(late), 3_000))]);
+    for (const [email, message] of [[a, 'This contact already has another external ID.'], [c, 'This external ID belongs to another contact.']] as const) {
+      const reply = await soon(identify({ email, externalId: 'ext_b' }));
+      assert.notEqual(reply, late, `${email} waited for another contact’s ID row`);
+      assert.equal(error(reply as Reply, 409, 'CONTACT_IDENTITY_CONFLICT').message, message);
+    }
+    await held.client.query('ROLLBACK');
+    // Crossed requests: each asks for the other's ID, many times at once.
+    for (let round = 0; round < 50; round++) {
+      await fresh();
+      const replies = await Promise.all([identify({ email: a, externalId: 'ext_b' }), identify({ email: b, externalId: 'ext_a' })]);
+      for (const reply of replies) error(reply, 409, 'CONTACT_IDENTITY_CONFLICT');
+    }
+    // One unused ID asked for by two new contacts at once: one gets it, the other is told it belongs to another contact.
+    for (let round = 0; round < 25; round++) {
+      await fresh();
+      const replies = await Promise.all([address(), address()].map(email => identify({ email, externalId: `ext_fresh_${round}` })));
+      assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409], `round ${round}`);
+      assert.equal(replies.find(reply => reply.status === 409)!.body.error.message, 'This external ID belongs to another contact.');
+    }
+    assert.equal(Number((await db.query('SELECT count(*) FROM audience_contact_identities WHERE workspace_id=$1', [w])).rows[0].count), 27);
+    assert.equal(await deadlocks(), before);
+  });
+
+  test('identify racing deleteContact: each ends cleanly, nothing of a deleted contact is left, and the 32-tag limit and a refused first key hold under concurrency', async t => {
+    const { db, w, call, identify, fresh, holder, blockedBy, deadlocks } = await committedFlows(t);
+    const before = await deadlocks();
+    for (let round = 0; round < 150; round++) {
+      await fresh();
+      const email = address(), { contactId } = ok(await identify({ email, externalId: `usr_race_${round}`, addTags: ['a'] }, { 'Idempotency-Key': unique('race') }));
+      const [identified, deleted] = await Promise.all([identify({ email, addTags: ['b'] }), call('DELETE', `/v1/contacts/${contactId}`)]);
+      if (identified.status !== 200) error(identified, 409, 'CONTACT_DELETED');
+      let gone = deleted;
+      if (gone.status === 503) { assert.equal(error(gone, 503, 'DATABASE_CONFLICT').retryable, true); gone = await call('DELETE', `/v1/contacts/${contactId}`); }
+      ok(gone);
+      assert.deepEqual(await flowRows(db, w, contactId), { audience_contact_identities: 0, audience_contact_tags: 0, flow_input_receipts: 0 }, `round ${round}`);
+    }
+    // Twenty requests at once, each adding a different tag to a contact with 30: two fit, the rest are refused whole.
+    await fresh();
+    const crowded = address(), tags = Array.from({ length: 30 }, (_, i) => `t${i}`), { contactId } = ok(await identify({ email: crowded, addTags: tags }));
+    const added = await Promise.all(Array.from({ length: 20 }, (_, i) => identify({ email: crowded, addTags: [`new${i}`] })));
+    for (const reply of added) if (reply.status !== 200) error(reply, 422, 'CONTACT_TAGS_LIMIT');
+    assert.equal(added.filter(reply => reply.status === 200).length, 2);
+    assert.equal(Number((await db.query('SELECT count(*) FROM audience_contact_tags WHERE workspace_id=$1 AND contact_id=$2', [w, contactId])).rows[0].count), 32);
+    // A key whose first request is refused (rolled back) while a second with the same key waits on it: the second runs as new.
+    await fresh();
+    const lost = address(), { contactId: removed } = ok(await identify({ email: lost }));
+    ok(await call('DELETE', `/v1/contacts/${removed}`));
+    const held = await holder(), key = { 'Idempotency-Key': unique('flows-refused-first') };
+    await held.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [w, removed]);
+    const firstTry = identify({ email: lost }, key);
+    await blockedBy(held.pid);
+    const secondTry = identify({ email: address() }, key);
+    for (let i = 0; i < 400 && Number((await db.query('SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0 AND datname=current_database()')).rows[0].count) < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    await held.client.query('ROLLBACK');
+    error(await firstTry, 409, 'CONTACT_DELETED');
+    assert.equal(ok(await secondTry).created, true);
+    assert.equal(await deadlocks(), before);
+  });
+
+  test('switched off, the other ways to reach identify answer as a sibling path no route answers, and its docs pages do not exist', async t => {
+    const key = await keyFixture(t), scoped = await keyFixture(t, { permissions: ['read', 'send'], domains: ['example.com'] }), email = address();
+    const pairs: [string, string, string, string | undefined, Json | undefined][] = [
+      ['POST', '/v1/contacts/%69dentify', '/v1/contacts/%69dentifyx', key.secret, { email }],
+      ['OPTIONS', '/v1/contacts/identify', '/v1/contacts/identifyx', key.secret, undefined],
+      ['HEAD', '/v1/contacts/identify', '/v1/contacts/identifyx', key.secret, undefined],
+      ['POST', '/v1/contacts/identify', '/v1/contacts/identifyx', key.secret, { email, pad: 'x'.repeat(65 * 1024) }],
+      ['POST', '/v1/contacts/identify', '/v1/contacts/identifyx', scoped.secret, { email }],
+    ];
+    for (const [method, path, sibling, credential, body] of pairs) {
+      const [flows, other] = [await http(method, path, credential, body), await http(method, sibling, credential, body)];
+      assert.deepEqual(seen(flows), seen(other), `${method} ${path}`);
+      assert.doesNotMatch(JSON.stringify(flows.body ?? ''), /identify/, `${method} ${path}`);
+    }
+    assert.equal((await http('POST', '/v1/contacts/identify', scoped.secret, { email })).status, 403);
+    for (const [page, unknown, name, missing] of [['/docs/operations/identifyContact.md', '/docs/operations/noSuchOperation.md', 'identifyContact', 'noSuchOperation'], ['/docs/tags/flows.md', '/docs/tags/nosuchtag.md', 'flows', 'nosuchtag']]) {
+      const [flows, other] = [await http('GET', page), await http('GET', unknown)];
+      assert.deepEqual([flows.status, flows.headers.get('content-type')], [404, other.headers.get('content-type')], page);
+      assert.equal(other.status, 404, unknown);
+      assert.equal(JSON.stringify(seen(flows)).replaceAll(name, '_'), JSON.stringify(seen(other)).replaceAll(missing, '_'), page);
+    }
+    assert.equal(await contactRow(await fixtureDatabase(t), 'default', email), undefined);
+  });
+
+  test('the flows switch is on only for Hosted with NIGHTMAIL_FLOWS=on, and a bad value turns it off without failing', async () => {
+    const { loadConfig } = await import('./src/config.js');
+    const base = { PUBLIC_URL: 'https://app.example.org', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google' };
+    assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'on' }).flows, true);
+    assert.equal(loadConfig({ ...base, NIGHTMAIL_FLOWS: 'on' }).flows, false, 'self-hosted: off');
+    assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true' }).flows, false, 'default: off');
+    assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'yes' }).flows, false, 'a bad value: off');
+  });
+
+  test('switched on, MCP refuses identify without confirm and describes it with its schema and permission', async t => {
+    await flowsOn(t, async ({ request, db, runtime }) => {
+      const made = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('flows-mcp-confirm'), permissions: ['read', 'send', 'manage'] }), 201), secret = made.secret as string;
+      const rpc = async (path: string, method: string, params: Json) => ok(await request('POST', path, secret, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders)).result;
+      const email = address(), listed = (await rpc('/mcp?codemode=false', 'tools/list', {})).tools.find((tool: Json) => tool.name === 'identifyContact');
+      for (const [path, name, args] of [['/mcp?codemode=false', 'identifyContact', { body: { email } }], ['/mcp', 'flows', { body: { email } }]] as const) {
+        const refused = await rpc(path, 'tools/call', { name, arguments: args });
+        assert.deepEqual([refused.isError, refused.structuredContent.error.code], [true, 'CONFIRMATION_REQUIRED'], name);
+      }
+      assert.equal(await contactRow(db, runtime.config.workspaceId, email), undefined, 'Nothing was written without confirm.');
+      const described = (await rpc('/mcp', 'tools/call', { name: 'describe_tool', arguments: { resource: 'flows', action: 'identify' } })).structuredContent;
+      assert.deepEqual(described.inputSchema.properties.body, listed.inputSchema.properties.body);
+      assert.deepEqual([described.permission.permission, described.permission.level, described.permission.scope], ['audience', 'write', 'workspace']);
+    });
+  });
+
+  test('the published reference: an unreleased operation leaves no schema a dashboard-only operation shares, and its fallback tag only when nothing else uses it', async () => {
+    const [{ createOpenApiApp }, { createRegisteredDocument, publicDocument }, { dashboardReference }] = await Promise.all([import('./src/app.js'), import('./src/docs/openapi-docs.js'), import('./src/docs/dashboard-reference.js')]);
+    const registered = createRegisteredDocument(await createOpenApiApp()) as Json;
+    const operations = (doc: Json) => Object.values<Json>(doc.paths).flatMap(item => ['get', 'post', 'put', 'patch', 'delete'].map(method => item[method]).filter(Boolean));
+    const shared = structuredClone(registered), [identify, dashboard] = [operations(shared).find(o => o.operationId === 'identifyContact'), operations(shared).find(o => dashboardReference.has(o.operationId))];
+    Object.assign(shared.components.schemas, { SharedFixture: { type: 'object' }, OnlyUnreleased: { type: 'object' } });
+    identify['x-fixture'] = [{ $ref: '#/components/schemas/SharedFixture' }, { $ref: '#/components/schemas/OnlyUnreleased' }];
+    dashboard['x-fixture'] = { $ref: '#/components/schemas/SharedFixture' };
+    const published = publicDocument(shared);
+    assert.ok(published.components.schemas.SharedFixture, 'a schema a dashboard-only operation uses stays');
+    assert.equal(published.components.schemas.OnlyUnreleased, undefined, 'a schema only the unreleased operation uses leaves');
+    // Untagged, the unreleased operation is filed under API: that tag leaves with it unless a published operation is under it too.
+    const untagged = structuredClone(registered), hidden = operations(untagged).find(o => o.operationId === 'identifyContact');
+    delete hidden.tags; if (!untagged.tags.some((tag: Json) => tag.name === 'API')) untagged.tags.push({ name: 'API' });
+    assert.ok(!publicDocument(untagged).tags.some((tag: Json) => tag.name === 'API'));
+    delete operations(untagged).find(o => o.operationId === 'getContact').tags;
+    assert.ok(publicDocument(untagged).tags.some((tag: Json) => tag.name === 'API'));
+  });
+
+  test('switched off, a refused identify is logged and counted as a path no route answers, whatever refused it; switched on, it names its route', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local, request, db }) => {
+      const counters = await import('./src/operator/health/counters.js');
+      await db.query('CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP');
+      counters.resetCounters(); t.after(counters.resetCounters);
+      const counted = async () => { await counters.flushCounters(runtime.db); return Object.fromEntries((await db.query("SELECT key, sum(n)::int AS n FROM health_minutes WHERE kind='route' AND key LIKE 'POST %' GROUP BY key")).rows.map(row => [row.key, row.n])); };
+      const lines: string[] = [];
+      for (const level of ['error', 'info', 'warn'] as const) t.mock.method(console, level, (line: string) => lines.push(String(line)));
+      t.mock.method(Math, 'random', () => 0); // Keep every sampled success.
+      const manage = ok(await local('POST', '/v1/api-keys', { name: 'Flows off', permissions: ['manage'] }), 201); secrets.add(manage.secret);
+      const scoped = ok(await local('POST', '/v1/api-keys', { name: 'Flows off, one domain', permissions: ['read', 'send'], domains: ['example.com'] }), 201); secrets.add(scoped.secret);
+      const line = (reply: Reply) => {
+        const entries = lines.map(text => { try { return JSON.parse(text) as Json; } catch { return {}; } }).filter(entry => entry.event === 'request' && entry.requestId === reply.headers.get('x-request-id'));
+        assert.equal(entries.length, 1); return entries[0]!;
+      };
+      await counted();
+      const email = address(), small = { email }, large = { email, pad: 'x'.repeat(70 * 1024) };
+      // The request line and the health counters take the route from one place (app.ts routeOf).
+      const cases: [string, string | undefined, Json, number][] = [['no credential', undefined, small, 401], ['an invalid bearer', `nm_${'5e'.repeat(32)}`, small, 401], ['a manage key', manage.secret, small, 404],
+        ['a body over the limit', manage.secret, large, 413], ['a sender-domain key', scoped.secret, small, 403]];
+      const baseline = await counted();
+      for (const [label, credential, body, status] of cases) {
+        const [flows, other] = [await request('POST', '/v1/contacts/identify', credential, body), await request('POST', '/v1/contacts/identifyx', credential, body)];
+        assert.deepEqual([flows.status, other.status], [status, status], label);
+        const [a, b] = [line(flows), line(other)];
+        assert.equal(a.route, b.route, label); assert.equal(a.route, 'unmatched', label);
+        assert.doesNotMatch(String(a.route) + String(b.route), /identify/, label);
+      }
+      const off = await counted();
+      assert.equal(off['POST unmatched'] - (baseline['POST unmatched'] ?? 0), cases.length * 2);
+      assert.deepEqual(Object.keys(off).filter(key => key.includes('identify')), []);
+      runtime.config.multiTenant = true; runtime.config.flows = true;
+      cleanup(t, async () => { runtime.config.multiTenant = false; runtime.config.flows = false; });
+      const on = await local('POST', '/v1/contacts/identify', { email });
+      ok(on); assert.equal(line(on).route, '/v1/contacts/identify');
+      assert.equal((await counted())['POST /v1/contacts/identify'], 1);
+    });
+  });
+
+  test('switched on, the 301st identify in a minute is refused and writes nothing', async t => {
+    await flowsOn(t, async ({ identify, db, runtime }) => {
+      const w = runtime.config.workspaceId, [allowed, refused] = [address(), address()];
+      // 299 calls this minute already, held in the next minute so the clock turning over cannot reset it.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,'flows:identify',date_trunc('minute',now())+interval '1 minute',299)", [w]);
+      ok(await identify({ email: allowed }));
+      const reply = await identify({ email: refused, addTags: ['trial'] });
+      assert.equal(error(reply, 429, 'FLOW_INPUT_RATE_LIMITED').retryable, true);
+      assert.equal(reply.headers.get('retry-after'), '60');
+      assert.equal(await contactRow(db, w, refused), undefined);
+    });
+  });
+
+  test('switched on, retention removes expired receipts and an expired key is a new request', async t => {
+    await flowsOn(t, async ({ identify, db, runtime }) => {
+      const w = runtime.config.workspaceId, [pruned, kept, lapsed] = [unique('flows-pruned'), unique('flows-kept'), unique('flows-lapsed')];
+      const digestOf = (key: string) => createHash('sha256').update(key).digest('hex');
+      for (const key of [pruned, kept, lapsed]) ok(await identify({ email: address() }, { 'Idempotency-Key': key }));
+      const receipts = async () => Number((await db.query('SELECT count(*) FROM flow_input_receipts WHERE workspace_id=$1', [w])).rows[0].count);
+      const expire = (key: string) => db.query("UPDATE flow_input_receipts SET expires_at=now()-interval '1 minute' WHERE workspace_id=$1 AND key_digest=$2", [w, digestOf(key)]);
+      await expire(pruned); await expire(lapsed);
+      // Expired but not yet removed: a new request all the same.
+      assert.equal(ok(await identify({ email: address() }, { 'Idempotency-Key': lapsed })).created, true);
+      await expire(lapsed);
+      assert.equal(await receipts(), 3);
+      await (await import('./src/core/maintenance.js')).cleanup(runtime);
+      assert.equal(await receipts(), 1, 'Only the receipt that has not expired is kept.');
+      assert.equal(ok(await identify({ email: address() }, { 'Idempotency-Key': pruned })).created, true);
+      error(await identify({ email: address() }, { 'Idempotency-Key': kept }), 409, 'IDEMPOTENCY_CONFLICT');
+    });
+  });
+
+  test('switched on, MCP lists and calls identify in both forms', async t => {
+    await flowsOn(t, async ({ request }) => {
+      const made = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('flows-mcp'), permissions: ['read', 'send', 'manage'] }), 201), secret = made.secret as string;
+      const rpc = async (path: string, method: string, params: Json) => ok(await request('POST', path, secret, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders)).result;
+      assert.ok((await rpc('/mcp', 'tools/list', {})).tools.some((tool: Json) => tool.name === 'flows'));
+      assert.ok((await rpc('/mcp?codemode=false', 'tools/list', {})).tools.some((tool: Json) => tool.name === 'identifyContact'));
+      const email = address(), viaTool = await rpc('/mcp?codemode=false', 'tools/call', { name: 'identifyContact', arguments: { body: { email, addTags: ['mcp'] }, confirm: true } });
+      assert.equal(viaTool.isError, false, redact(viaTool)); assert.deepEqual([viaTool.structuredContent.created, viaTool.structuredContent.tags], [true, ['mcp']]);
+      const grouped = await rpc('/mcp', 'tools/call', { name: 'flows', arguments: { body: { email }, confirm: true } });
+      assert.equal(grouped.isError, false, redact(grouped)); assert.equal(grouped.structuredContent.contactId, viaTool.structuredContent.contactId);
+    });
+  });
+
+  test('concurrent identical identifies make one contact and one binding, a contested external ID goes to one contact, and two workspaces keep their own IDs', async t => {
+    const db = await fixtureDatabase(t);
+    const [{ createApp }, { nodeRuntime }, { digest }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./src/core/http.js')]);
+    const instance = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'on', ENABLE_LIVE_SES: 'false' }), app = createApp();
+    const workspaces = [unique('ws-flows-a'), unique('ws-flows-b')], secrets: string[] = [];
+    cleanup(t, async () => {
+      await instance.close();
+      const tables = (await db.query(`SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables x USING (table_schema, table_name)
+        WHERE c.table_schema='public' AND c.column_name='workspace_id' AND x.table_type='BASE TABLE'`)).rows.map(r => r.table_name as string);
+      for (let pass = 0; pass < 3; pass++) for (const table of tables) await db.query(`DELETE FROM "${table}" WHERE workspace_id = ANY($1)`, [workspaces]).catch(() => {});
+      await db.query('DELETE FROM workspaces WHERE id = ANY($1)', [workspaces]);
+    });
+    assert.equal(instance.runtime.config.flows, true);
+    for (const w of workspaces) {
+      const secret = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+      await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$1,'fixture',$2,'fixture','["read","send","manage"]','[]')`, [w, await digest(secret)]);
+      secrets.push(secret);
+    }
+    const [a, b] = secrets as [string, string], [first, second] = workspaces as [string, string];
+    const identify = (secret: string, body: Json, headers: Record<string, string> = {}) => http('POST', '/v1/contacts/identify', secret, body, headers, 10_000, PUBLIC_ORIGIN, request => app.fetch(request, instance.runtime));
+    const count = async (table: string, w: string) => Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [w])).rows[0].count);
+    // The same key twice at once: one runs, the other waits for its receipt and replays it.
+    const keyed = { 'Idempotency-Key': unique('flows-race') }, email = address();
+    const pair = await Promise.all([0, 1].map(() => identify(a, { email, externalId: 'usr_race' }, keyed)));
+    assert.deepEqual(pair.map(reply => ok(reply)), [pair[0]!.body, pair[0]!.body]);
+    assert.deepEqual(pair.map(reply => String(reply.headers.get('idempotent-replayed'))).sort(), ['null', 'true']);
+    // The same request twice at once without a key: both answer, with one contact and one binding.
+    const other = address(), twice = await Promise.all([0, 1].map(() => identify(a, { email: other, externalId: 'usr_race_2', addTags: ['trial'] })));
+    assert.deepEqual(twice.map(reply => ok(reply).created).sort(), [false, true]);
+    assert.deepEqual([await count('audience_contacts', first), await count('audience_contact_identities', first), await count('audience_contact_tags', first)], [2, 2, 1]);
+    // Two addresses claiming one new ID at once: one gets it, the other is refused and makes nothing.
+    const contested = await Promise.all([address(), address()].map(to => identify(a, { email: to, externalId: 'usr_contested' })));
+    assert.deepEqual(contested.map(reply => reply.status).sort(), [200, 409]);
+    assert.equal(contested.find(reply => reply.status === 409)!.body.error.code, 'CONTACT_IDENTITY_CONFLICT');
+    assert.equal(await count('audience_contacts', first), 3);
+    // Another workspace can't resolve the first's external ID, and may give the same one to its own contact.
+    error(await identify(b, { externalId: 'usr_race' }), 422, 'CONTACT_NOT_IDENTIFIED');
+    const theirs = ok(await identify(b, { email, externalId: 'usr_race' }));
+    assert.equal(theirs.created, true); assert.notEqual(theirs.contactId, pair[0]!.body.contactId); assert.deepEqual(theirs.tags, []);
+    assert.equal(ok(await identify(a, { externalId: 'usr_race' })).contactId, pair[0]!.body.contactId);
+    assert.equal(ok(await identify(b, { externalId: 'usr_race' })).contactId, theirs.contactId);
+    // The first workspace's key, sent in the second: a receipt of its own there, not the first's.
+    assert.equal(ok(await identify(b, { email: address() }, keyed)).created, true);
+    assert.equal(await count('audience_contacts', second), 2);
+  });
+});
+
 describe('Lists, compound segments, imports and exports', () => {
   test('memberships are idempotent, pagination is stable, compound rules and unknown-history exclusions affect counts', async t => {
     const key = await keyFixture(t);
@@ -17032,7 +17587,9 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       const kept = ['createAgentToken', 'createApiKey', 'updateApiKey', 'createContact', 'createContactList', 'createNewsletter', 'createSegment', 'createTopic', 'previewContactImport', 'planAudienceMutation', 'createCampaignTemplate',
         'uploadTemplateAsset', 'importTemplateImage', 'uploadAttachment', 'uploadAttachmentBytes', 'createCampaign', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'createWebhook',
         'createRoute', 'createRuleFromRecipe', 'createEndpoint', 'createInboxConnection', 'createInbox', 'createInboxFolder', 'createInboxAppPassword', 'createInboundSubdomain', 'createInboundAddress', 'createInboundWebhook',
-        'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink'];
+        'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink',
+        // Keeps its receipts in flow_input_receipts for 30 days (src/flows/inputs.ts), never here.
+        'identifyContact'];
       assert.deepEqual([...routes.keys()].sort(), [...expires, ...kept].sort(), 'every route that takes an Idempotency-Key is classified');
       // Paths one step off a send route.
       const near = ['/v1/campaigns/id1/id2/test', '/v1/campaigns/test', '/v1/domains/id1/id2/test-send', '/v1/inbound/threads/id1', '/v1/inbound/threads/id1/id2/reply',
@@ -33110,6 +33667,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         unused_template_assets: ["INSERT INTO template_assets(id,workspace_id,filename,content_type,size,disposition,storage_key,checksum,created_at) SELECT 'tas_'||p.tag||p.day||'x'||i,p.wid,'old.png','image/png',1,'inline',p.wid||'/templates/assets/tas_'||p.tag||p.day||'x'||i,'x',now()-interval '31 days'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM template_assets,p WHERE starts_with(id,'tas_'||p.tag)"],
         deprecated_call_days: ["INSERT INTO deprecated_call_days(day,operation,workspace_id,calls) SELECT (now() AT TIME ZONE 'UTC')::date-31-p.day,'op'||i,p.wid,1 FROM p,g", "SELECT count(*) FROM deprecated_call_days,p WHERE workspace_id=p.wid AND operation LIKE 'op%'"],
         jobs_attachment_deletes: ["INSERT INTO jobs(id,workspace_id,type,payload,status,created_at) SELECT 'jobd_'||p.tag||p.day||'x'||i,p.wid,'maintenance.deleteAttachment',jsonb_build_object('key','fixture'),'completed',now()-interval '31 days'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM jobs,p WHERE starts_with(id,'jobd_'||p.tag)"],
+        flow_input_receipts: ["INSERT INTO flow_input_receipts(workspace_id,op,key_digest,request_hash,expires_at) SELECT p.wid,'identify',md5(p.tag||p.day||'x'||i)||md5('k'||p.tag||p.day||'x'||i),repeat('0',64),now()-interval '1 minute'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM flow_input_receipts,p WHERE workspace_id=p.wid AND op='identify'"],
       };
       const seed = async (day: number, names = Object.keys(steps)) => { for (const name of names) { const [make] = steps[name]!; if (make) await db.query(prefix + make, p(day)); } };
       const left = async () => { const counts: Record<string, number> = {}; for (const [name, [, count]] of Object.entries(steps)) counts[name] = Number((await db.query(prefix + count, p(0))).rows[0].count); return counts; };

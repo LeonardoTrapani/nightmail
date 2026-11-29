@@ -78,6 +78,9 @@
     "DOMAIN_SETUP_REMINDER": "on",
     // The email to a new workspace with no domain an hour after sign-up (src/domains/setup.ts). On since 2026-11-24 (A89).
     "NO_DOMAIN_REMINDER": "on",
+    // Flows (src/flows/): automated mail an app's events start. Off: every flows route answers 404 and MCP lists none of
+    // its tools. Turning it on is a pull request that changes this line.
+    "NIGHTMAIL_FLOWS": "off",
     // Built-in <name>-xx.nightmail.email domain for every workspace (src/domains/builtin-domain.ts). On since 2026-11-25 (Ryan approved, Statusglass A112).
     // Unset it to stop built-in sending and receiving at once (kill switch).
     "NIGHTMAIL_BUILTIN_DOMAIN": "nightmail.email",

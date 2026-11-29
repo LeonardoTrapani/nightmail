@@ -68,6 +68,9 @@ const values = z.object({
   // Hosted: the one email to a new workspace's owners when it still has no domain an hour after sign-up (src/domains/setup.ts).
   // Off by default; the Overview card runs either way.
   NO_DOMAIN_REMINDER: z.enum(['on', 'off']).default('off'),
+  // Hosted: flows, automated mail an app's events start (src/flows/). Off by default; off, every flows route answers the
+  // 404 an unknown route gives, MCP lists none of its tools and no flow work runs.
+  NIGHTMAIL_FLOWS: z.enum(['on', 'off']).default('off'),
   ANALYTICS_PUSH_URL: optional(z.url().refine(value => {
     const u = new URL(value); return !u.username && !u.password && !u.hash && (u.protocol === 'https:' || u.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname));
   })),
@@ -300,7 +303,7 @@ const featureSettings = {
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
   secondaryClassifier: ['JEVF_API_KEY', 'JEVF_ENDPOINT', 'JEVF_MODEL', 'JEVF_DEADLINE_MS', 'JEVF_MAX_CONCURRENCY', 'JEVF_SCREEN_THRESHOLD'],
-  dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'],
+  dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'],
   placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
@@ -462,7 +465,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
     hostedSendCaps: { firstWeek: EVALUATION.limit },
     domainConnect,
     allowedSubjects, staffGoogleDomains, defaultWorkspaceOwners, accountRequiredAcr: requiredAcr, uiNotesSubjects, dashboardAnalytics: v.DASHBOARD_ANALYTICS === 'on',
-    supportAgentAccess: v.MULTI_TENANT === 'true' && v.SUPPORT_AGENT_ACCESS === 'on',
+    supportAgentAccess: v.MULTI_TENANT === 'true' && v.SUPPORT_AGENT_ACCESS === 'on', flows: v.MULTI_TENANT === 'true' && v.NIGHTMAIL_FLOWS === 'on',
     domainSetupReminder: v.MULTI_TENANT === 'true' && v.DOMAIN_SETUP_REMINDER === 'on', domainNsCheck: v.MULTI_TENANT === 'true', noDomainReminder: v.MULTI_TENANT === 'true' && v.NO_DOMAIN_REMINDER === 'on',
     analyticsPush: v.ANALYTICS_PUSH_URL && v.ANALYTICS_PUSH_SECRET ? { url: v.ANALYTICS_PUSH_URL, secret: v.ANALYTICS_PUSH_SECRET } : undefined,
     accountIssuer: v.ACCOUNT_ISSUER ?? 'https://account.anoma.ly', oauthScopePrefix: v.OAUTH_SCOPE_PREFIX, previousOrigins, byoStackPrefix: v.BYO_STACK_PREFIX,

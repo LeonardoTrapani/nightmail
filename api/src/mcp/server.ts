@@ -249,8 +249,9 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
   const key = 'key' in principal ? principal : null;
   const credential = request.headers.get('authorization')?.match(/^(?:Bearer|DPoP)\s+(.+)$/i)?.[1];
   const redact = (text: string) => credential ? text.split(credential).join('[REDACTED]') : text;
-  // Members, invitations and Activity are Hosted-only; SES region writes are self-hosted-only (Hosted answers 409).
-  const allowed = ([, op]: [string, McpOperation]) => inbox ? !!op.inbox && inbox.permissions.includes(op.inbox) : (!op.memberAdmin || runtime.config.multiTenant) && (!op.selfHostedOnly || !runtime.config.multiTenant) && authorized(op, connection ? connection.listing : key!.key);
+  // Members, invitations and Activity are Hosted-only; SES region writes are self-hosted-only (Hosted answers 409). Flows'
+  // operations exist only while NIGHTMAIL_FLOWS is on: off, they are not listed, described or callable, like no tool at all.
+  const allowed = ([, op]: [string, McpOperation]) => (op.feature !== 'flows' || runtime.config.flows === true) && (inbox ? !!op.inbox && inbox.permissions.includes(op.inbox) : (!op.memberAdmin || runtime.config.multiTenant) && (!op.selfHostedOnly || !runtime.config.multiTenant) && authorized(op, connection ? connection.listing : key!.key));
   const operations = new Map([...catalog].filter(allowed));
   const params = new URL(request.url).searchParams;
   // rituals is the rules toolset's name from before the rename, kept for URLs configured with it.

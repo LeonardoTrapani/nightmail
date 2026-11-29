@@ -375,6 +375,8 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     { name: 'support_subjects', statement: () => sql`WITH gone AS (UPDATE support_conversations SET subject = NULL
         WHERE id IN (${closedLongAgo} AND subject IS NOT NULL LIMIT ${RETENTION_BATCH}) RETURNING 1) SELECT count(*)::int AS n FROM gone` },
     expired('audience_operation_plans', 'audience_operation_plans', at('expires_at'), sql`expires_at < now() - interval '1 day'`),
+    // Flows' idempotency receipts (src/flows/inputs.ts) answer retries for 30 days; an expired one already counts as gone.
+    expired('flow_input_receipts', 'flow_input_receipts', at('expires_at'), sql`expires_at < now()`),
     { name: 'audience_list_counts', size: Infinity, statement: foldListCounts },
     expired('deprecated_call_days', 'deprecated_call_days', at('day'), sql`day < (now() AT TIME ZONE 'UTC')::date - 31`, { size: 256 }),
     // Uncommitted previews hold their parsed CSV (up to 5 MiB) and expire after IMPORT_PREVIEW_RETENTION_DAYS (7 days).

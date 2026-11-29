@@ -26,6 +26,7 @@ import { authenticatedCreates } from './core/idempotency.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { addresses, clientIpHeader, headerPrefix, healthService, productName, requestHeaderNames } from './brand.js';
 import { FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN } from './core/capabilities.js';
+import { flowsRoute } from './flows/gate.js';
 
 type RouteGroup = 'linked-images' | 'analytics' | 'disk-alert' | 'auth-ui' | 'mcp' | 'auth' | 'agent-setup' | 'feedback' | 'operator' | 'support' | 'audience' | 'audience-query' | 'newsletters' | 'templates' | 'sending-emails' | 'sending-other' | 'ops-domains' | 'ops-events' | 'ops-other' | 'ses-regions' | 'mailbox' | 'workspaces' | 'provider-connections' | 'public-stats' | 'overview' | 'billing';
 // Internal areas: /v1/operator/* answers only Nightmail operators and /v1/support/* only support grants (src/support/routes.ts).
@@ -93,8 +94,8 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
         return (target: App) => { registerMcpAuth(target); registerDashboardAuth(target); };
       }
       case 'audience': {
-        const [{ registerAudience }, { registerTopics }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js')]);
-        return (target: App) => { registerAudience(target); registerTopics(target); };
+        const [{ registerAudience }, { registerTopics }, { registerFlowInputs }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js'), import('./flows/inputs.js')]);
+        return (target: App) => { registerAudience(target); registerTopics(target); registerFlowInputs(target); };
       }
       case 'audience-query': return (await import('./audience/query.js')).registerAudienceQuery;
       case 'newsletters': return (await import('./campaigns/newsletters.js')).registerNewsletters;
@@ -129,7 +130,8 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
 // method-specific route, or an `app.all` handler such as /mcp (a handler takes the context alone; middleware also
 // takes `next`). Wildcard prefixes (`/api/auth/*`) are the last resort, and a request that reached notFound is unmatched.
 function routeOf(c: Ctx) {
-  if (c.get('failure')?.unmatched) return 'unmatched';
+  // A flows route while flows are off is a path no route answers, in the log and the counters too, however it was refused.
+  if (c.get('failure')?.unmatched || flowsOff(c)) return 'unmatched';
   const routes = c.req.matchedRoutes, exact = routes.filter(route => !route.path.endsWith('*'));
   return (exact.findLast(route => route.method !== 'ALL') ?? exact.findLast(route => route.handler.length < 2)
     ?? routes.findLast(route => route.method !== 'ALL'))?.path ?? 'unmatched';
@@ -147,6 +149,8 @@ const ROUTE_HINTS: [RegExp, RegExp, string][] = [
   [/./, /^\/v1\/(?:inbound\/rules|automations|inbound\/automations)(?:\/|$)/, 'Receiving rules: GET /v1/rules; routes: GET /v1/routing/routes.'],
   [/./, /^\/v1\/webhook-endpoints(?:\/|$)/, 'Sending event webhooks: GET /v1/webhooks; received mail webhooks: GET /v1/inbound/webhooks; forward destinations: GET /v1/endpoints.'],
 ];
+/** A flows route while flows are off (flows/gate.ts): it answers as a path no route answers. */
+const flowsOff = (c: Ctx) => !c.env?.config?.flows && flowsRoute(c.req.method, c.req.path);
 const routeHint = (method: string, path: string) => { const hint = ROUTE_HINTS.find(([m, p]) => m.test(method) && p.test(path)); return hint ? ` ${hint[2]}` : ''; };
 export function unmatchedTemplate(path: string) {
   // Empty segments stay (a trailing or doubled slash is often the whole mistake: POST /v1/domains/ matches nothing).
@@ -379,7 +383,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     // MCP has its own streaming reader after OAuth; inbound authenticates its
     // own scoped keys. Unknown routes and public forms are not upload routes.
     if (c.req.path!=='/internal/v1/mail' && c.req.path!=='/internal/v1/mx' && c.req.path!=='/mcp' && !/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) && !c.req.path.startsWith('/v1/inbound/')) {
-      const matched=c.req.matchedRoutes.some(r=>r.method===c.req.method && !r.path.endsWith('*'));
+      const matched=c.req.matchedRoutes.some(r=>r.method===c.req.method && !r.path.endsWith('*')) && !flowsOff(c);
       // The raw-byte attachment upload reads and bounds its own body (a whole file, up to 25 MiB) once it holds the
       // isolate memory for it (sending/mime.ts), so it is not buffered here first.
       if (!(c.req.method==='POST' && c.req.path==='/v1/attachments/upload' && c.get('actor')))
@@ -428,6 +432,9 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   app.use('/v1/*', (c, next) => { const refusal = agentSetupRefusal(c.get('actor'), c.req.path, c.req.method); if (refusal) throw refusal; return next(); });
   // Path guards are shared with the MCP listing (core/access.ts). Mailbox paths check receiving consent after mailboxAuth.
   app.use('/v1/*', (c, next) => receivingConsentRoute(c.req.path) && !mailboxRoute(c.req.path) && !filteredInboxPasswords(c) ? requireReceivingConsent(c, next) : next());
+  // While flows are off their routes are paths no route answers: after authentication and the refusals every path gets
+  // (a sender-domain key's 403 on /v1/contacts/*), before anything that reads or writes for a route (idempotency claims).
+  app.use('/v1/*', async (c, next) => flowsOff(c) ? unmatched(c) : next());
   // Idempotency-Key on every create that does not handle it itself (inbound paths register their own after inbox auth).
   app.use('/v1/*', (c, next) => mailboxRoute(c.req.path) ? next() : authenticatedCreates(c, next));
   // These areas have read or send routes as well as manage routes. An MX member's
@@ -477,12 +484,15 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   });
   // An agent's guess gets what it needs to try again once, not again and again: that no route answers this, the closest
   // one or the methods this path takes (from this app's route table), and where every operation is listed. Not retryable.
-  app.notFound(c => {
+  // Flows routes are not offered while flows are off, so no advice names one (flows/gate.ts).
+  function unmatched(c: Ctx) {
     c.set('failure', { code: 'NOT_FOUND', unmatched: true });
-    const advice = /^\/v1\//.test(c.req.path) ? unmatchedAdvice(routeTable(app), c.req.method, c.req.path) : null;
+    const routes = c.env?.config?.flows ? routeTable(app) : routeTable(app).filter(r => !flowsRoute(r.method, r.template));
+    const advice = /^\/v1\//.test(c.req.path) ? unmatchedAdvice(routes, c.req.method, c.req.path) : null;
     if (advice?.details.allowedMethods) c.header('Allow', (advice.details.allowedMethods as string[]).join(', '));
     return c.json({ error: { code: 'NOT_FOUND', message: `Route not found: no endpoint answers ${c.req.method} on this path.${routeHint(c.req.method, c.req.path)}${advice ? ` ${advice.message}` : ''} Public operations are listed in /openapi.json, /llms.txt and /docs.md.`, requestId: c.get('requestId'), retryable: false, ...(advice ? { details: [advice.details] } : {}) } }, 404);
-  });
+  }
+  app.notFound(unmatched);
   // origin is PUBLIC_URL's, never the request's Host: the dashboard and Docs build every example and connection URL from it.
   // analytics: whether a signed-out dashboard page records its use (DASHBOARD_ANALYTICS); signed in, /v1/me says so.
   // security.txt (RFC 9116) for the hosted service; a self-hosted installation has its own contact, so it has none.
@@ -535,8 +545,8 @@ export async function createOpenApiApp(): Promise<App> {
     import('./mailbox/routes.js'), import('./auth/workspaces.js'), import('./ses/byo/connections.js'), import('./mcp/server.js'), import('./analytics/public-stats.js'), import('./domains/overview-setup.js'), import('./operator/routes.js'),
     import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js'),
   ]));
-  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js')]));
-  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerAudienceQuery(full); registerNewsletters(full);
+  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js')]));
+  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAudienceQuery(full); registerNewsletters(full);
   registerTemplates(full); registerSending(full); registerOperations(full); registerSesRegions(full); registerMailbox(full);
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);

@@ -108,6 +108,8 @@ export interface Config {
   dashboardAnalytics?: boolean;
   /** Hosted: staff members' approved agents may use the support inbox over MCP (src/support/agents.ts, SUPPORT_AGENT_ACCESS=on). Off unless set. */
   supportAgentAccess?: boolean;
+  /** Hosted: flows, automated mail an app's events start (src/flows/, NIGHTMAIL_FLOWS=on). Off unless set: their routes answer 404 (flows/gate.ts). */
+  flows?: boolean;
   /** Hosted: email a domain's owners once when it is still pending an hour after it was added (src/domains/setup.ts, DOMAIN_SETUP_REMINDER=on). Off unless set. */
   /** Hosted: one NS lookup when a domain is added (createDomain, record-check.ts dnsZone). Always on for Hosted. */
   domainNsCheck?: boolean;

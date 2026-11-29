@@ -1,4 +1,5 @@
 import { dashboardReference } from './dashboard-reference.js';
+import { unreleasedOperations } from '../flows/gate.js';
 import { webhookSignatureGuide } from '../webhook-signature-guide.js';
 import { builtinDomainGuide } from '../domains/builtin-limits.js';
 import { agentSetupGuide } from '../agent/setup-guide.js';
@@ -186,25 +187,58 @@ export function createRegisteredDocument(app: App) {
   return document;
 }
 
+// The component schemas a part of the document names, and the ones those name, by name.
+function schemaRefs(roots: unknown[], schemas: Json): Set<string> {
+  const found = new Set<string>(), pending = [...roots];
+  while (pending.length) {
+    const value = pending.pop();
+    if (Array.isArray(value)) { pending.push(...value); continue; }
+    if (!value || typeof value !== 'object') continue;
+    const ref = (value as Json).$ref, name = typeof ref === 'string' && ref.startsWith('#/components/schemas/') ? ref.slice('#/components/schemas/'.length) : undefined;
+    if (name !== undefined && !found.has(name)) { found.add(name); pending.push(schemas[name]); }
+    pending.push(...Object.values(value));
+  }
+  return found;
+}
+
 // Project from the enriched contract so a retained operation (including its examples) is identical
 // in both documents. Leave the original path items intact for SDK generation and route coverage.
+// Dashboard-session operations leave the reference alone. Unreleased ones (flows/gate.ts) leave it whole, with the
+// schemas and tags nothing published uses, so it reads as it did before they were registered.
 export function publicDocument(registered: Json): Json {
   const paths: Json = {};
-  const omitted = new Set<string>();
+  const omitted = new Set<string>(), unreleased: Json[] = [], dashboardOnly: Json[] = [];
   for (const [path, item] of Object.entries<Json>(registered.paths)) {
     const published = { ...item };
     for (const method of METHODS) {
       const operation = item[method];
+      if (operation && unreleasedOperations.has(operation.operationId)) {
+        if (unreleased.some(other => other.operationId === operation.operationId)) throw new Error(`Duplicate unreleased operation: ${operation.operationId}`);
+        unreleased.push(operation);
+        delete published[method];
+        continue;
+      }
       if (!operation || !dashboardReference.has(operation.operationId)) continue;
       if (operation[permissionExtension]?.credential !== 'dashboard' || omitted.has(operation.operationId))
         throw new Error(`Review the dashboard guard for ${operation.operationId}.`);
-      omitted.add(operation.operationId);
+      omitted.add(operation.operationId); dashboardOnly.push(operation);
       delete published[method];
     }
     if (METHODS.some(method => published[method])) paths[path] = published;
   }
   for (const id of dashboardReference.keys()) if (!omitted.has(id)) throw new Error(`Unknown dashboard operation: ${id}`);
-  return { ...registered, paths };
+  for (const id of unreleasedOperations) if (!unreleased.some(operation => operation.operationId === id)) throw new Error(`Unknown unreleased operation: ${id}`);
+  if (!unreleased.length) return { ...registered, paths };
+  // What an unreleased operation takes with it is only what nothing else names: published paths, webhooks, the other
+  // schemas, and the dashboard-only operations, which leave the reference but whose schemas stay in it as they do today.
+  const schemas: Json = registered.components?.schemas ?? {}, theirs = schemaRefs(unreleased, schemas);
+  const kept = schemaRefs([paths, registered.webhooks, dashboardOnly, ...Object.entries(schemas).filter(([name]) => !theirs.has(name)).map(([, schema]) => schema)], schemas);
+  // An operation without tags is under 'API', as createRegisteredDocument files it.
+  const tagsOf = (operation: Json | undefined): string[] => !operation ? [] : operation.tags?.length ? operation.tags : ['API'];
+  const tagged = new Set(Object.values<Json>(paths).flatMap(item => METHODS.flatMap(method => tagsOf(item[method]))).concat(Object.values<Json>(registered.webhooks ?? {}).flatMap(item => Object.values<Json>(item).flatMap(operation => operation?.tags ?? []))));
+  const theirTags = new Set(unreleased.flatMap(tagsOf));
+  return { ...registered, paths, components: { ...registered.components, schemas: Object.fromEntries(Object.entries(schemas).filter(([name]) => !theirs.has(name) || kept.has(name))) },
+    tags: (registered.tags ?? []).filter((tag: Json) => !theirTags.has(tag.name) || tagged.has(tag.name)) };
 }
 
 export function createOpenApiDocument(app: App) {

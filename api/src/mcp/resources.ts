@@ -59,6 +59,7 @@ const resources: Record<string, { label: string; actions: Record<string, string>
   newsletters: { label: 'Newsletters: lists with a sender; an issue is a campaign to the list (audience.listId)', actions: {
     list: 'listNewsletters', get: 'getNewsletter', create: 'createNewsletter', update: 'updateNewsletter', delete: 'deleteNewsletter',
   } },
+  flows: { label: 'Automations', actions: { identify: 'identifyContact' } },
   segments: { label: 'Dynamic contact segments', actions: {
     list: 'listSegments', get: 'getSegment', create: 'createSegment', update: 'updateSegment', delete: 'deleteSegment', preview: 'previewSegment',
   } },

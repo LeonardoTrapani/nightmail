@@ -2,7 +2,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import { and, eq, isNull, notInArray, sql, gt, asc } from 'drizzle-orm';
 import type { App, DbExecutor } from '../core/types.js';
 import { actor } from '../core/access.js';
-import { errors, ApiError, notFound } from '../core/errors.js';
+import { errors, ApiError, databaseCodeOf, notFound } from '../core/errors.js';
 import { security, readLimitNote, response, page, budgetedRead, readLimit, json, rowId, IdParams, PageQuery, id } from '../core/http.js';
 import { productName } from '../brand.js';
 import { contacts, listMembers, lists, consentAudit, segments } from '../db/audience.js';
@@ -13,6 +13,7 @@ import { AUDIENCE_READ_SECONDS, ContactQuery, ContactRead, withAudienceReadMemor
 import { boundedContactPage, readContacts, recordConsent, searchText, readLists, lockContacts } from './consent.js';
 import { PREVIEW_READ_SECONDS, previewSegmentCounts } from './segments.js';
 import { registerAudienceImports } from './imports.js';
+import { eraseContactFlowData } from '../flows/erase.js';
 
 export function registerAudience(app: App) {
   app.openapi(createRoute({ method: 'get', path: '/v1/contacts', operationId: 'listContacts', tags: ['Audience'], security, description: `Active contacts with current list IDs. A search that is one complete email address returns that contact (exact, any case). Any other search is a case-insensitive literal substring of the email or name. Consent and suppression filters are independent. Pages are also bounded by response size and may return fewer than limit contacts; follow nextCursor while non-null. ${readLimitNote(AUDIENCE_READ_SECONDS)}`, request: { query: ContactQuery }, responses: { 200: response(page(ContactRead)), ...errors } }), async c => {
@@ -108,6 +109,13 @@ export function registerAudience(app: App) {
       await findContact(tx, identity, contactId);
       await tx.update(contacts).set({ deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), name: null, properties: {} }).where(and(scope(contacts, identity), eq(contacts.id, contactId)));
       await tx.delete(listMembers).where(and(scope(listMembers, identity), eq(listMembers.contactId, contactId)));
+      await eraseContactFlowData(tx, identity.workspaceId, contactId);
+    }).catch(error => {
+      // A row another request holds (flows/erase.ts): nothing was deleted, and the same deletion succeeds once it lets go.
+      if (databaseCodeOf(error) !== '55P03') throw error;
+      const busy = new ApiError(503, 'DATABASE_CONFLICT', 'This contact is being updated. Retry the deletion.', undefined, true);
+      busy.retryAfterSeconds = 1;
+      throw busy;
     });
     return c.json({ id: contactId, deleted: true as const }, 200);
   });

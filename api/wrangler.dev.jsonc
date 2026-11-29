@@ -52,6 +52,9 @@
     "DOMAIN_SETUP_REMINDER": "off",
     // The email to a new workspace with no domain an hour after sign-up (src/domains/setup.ts). Off for the same reason.
     "NO_DOMAIN_REMINDER": "off",
+    // Flows (src/flows/): automated mail an app's events start. Off: every flows route answers 404 and MCP lists none of
+    // its tools. Turning it on is a pull request that changes this line.
+    "NIGHTMAIL_FLOWS": "off",
     // Abuse monitoring (src/operator/abuse/monitor.ts) records from this instant on, never earlier (dev holds synthetic data only). Remove
     // to turn it off; expiry still runs. To turn it on again, set a new instant: one in the past starts from the next run.
     "NIGHTMAIL_ABUSE_MONITORING": "2026-11-23T00:00:00Z",

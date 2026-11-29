@@ -5,6 +5,7 @@ import type { App } from '../core/types.js';
 import { resourceInventory } from './resources.js';
 import { productName } from '../brand.js';
 import { permissionOf } from '../core/operation-permissions.js';
+import { flowsRoute } from '../flows/gate.js';
 
 type ObjectValue = Record<string, any>;
 /** Toolsets group tools for advertising only; authority comes from the grant and the API. */
@@ -52,6 +53,8 @@ export interface McpOperation {
   readonly view?: (response: ObjectValue) => ObjectValue;
   /** What the operation needs, as its OpenAPI document states it (operation-permissions.ts): describe_tool returns it. */
   readonly requires?: ReturnType<typeof permissionOf>;
+  /** A flows operation (flows/gate.ts): not listed, described or callable while NIGHTMAIL_FLOWS is off. */
+  readonly feature?: 'flows';
 }
 // Over MCP an invitation is named by its address. Its ID is the secret in its link, which createWorkspaceInvitation
 // returns once, to a caller allowed to make it: listing shows the rest, and revoking takes the address (a workspace has
@@ -230,7 +233,7 @@ function freeze(value: unknown): void {
 const TAG_TOOLSET: Record<string, Toolset> = {
   'Agent inboxes': 'inboxes', 'Inbound addresses': 'inboxes', 'Inbound threads': 'inboxes', 'Inbound events': 'inboxes',
   Routing: 'routing', Rules: 'rules', Endpoints: 'endpoints', 'Inbound webhooks': 'endpoints',
-  Emails: 'sending', Campaigns: 'sending', Newsletters: 'sending', Templates: 'sending', Audience: 'sending', Consent: 'sending', Attachments: 'admin', Metrics: 'sending',
+  Emails: 'sending', Campaigns: 'sending', Newsletters: 'sending', Templates: 'sending', Audience: 'sending', Consent: 'sending', Flows: 'sending', Attachments: 'admin', Metrics: 'sending',
   Auth: 'admin', ApiKeys: 'admin', Settings: 'admin', Feedback: 'admin', Workspaces: 'admin', Billing: 'admin', Domains: 'admin', Regions: 'admin', Webhooks: 'admin', 'Inbound domains': 'admin',
 };
 // listEmailEvents and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
@@ -329,6 +332,11 @@ function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boo
     validateOutput: (status: number, value: unknown) => validators.get(status)?.(value) === true };
 }
 
+// What bounds the per-operation catalog is the legacy session ID (session.ts), which carries 4 characters per listed tool
+// within MAX_LEGACY_SESSION_CHARS (2,000): 320 of them, with the 6 tools listed outside them (waitForMessage, the
+// workspace and support tools), make an ID of 55 + 4 × 326 = 1,359 characters, inside the 10% headroom the acceptance
+// suite keeps (1,800). Raised from 256 for flows' operations, about 265 with them.
+const MAX_OPERATION_TOOLS = 320;
 export function buildMcpCatalog(app: App): ReadonlyMap<string, McpOperation> {
   const spec = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } });
   if (bytes(spec) > 2 * 1024 * 1024 || !object(spec.paths)) invalid('OpenAPI document exceeds its byte limit or has no paths.');
@@ -344,7 +352,7 @@ export function buildMcpCatalog(app: App): ReadonlyMap<string, McpOperation> {
       if (typeof name !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) invalid('Invalid OpenAPI operationId.');
       if (EXCLUDED.has(name)) continue;
       if (!operation.security?.some((entry: unknown) => object(entry) && Array.isArray(entry.bearerAuth)) && !memberAdminRoute(method, path)) continue;
-      if (operations.has(name) || operations.size >= 256) invalid('Duplicate operationId or too many tools.');
+      if (operations.has(name) || operations.size >= MAX_OPERATION_TOOLS) invalid('Duplicate operationId or too many tools.');
       const write = method !== 'get' && !READ_ONLY_POSTS.has(name);
       const confirm = write && !NO_CONFIRM.has(name);
       const input = inputSchema(spec, item as ObjectValue, operation, confirm);
@@ -389,7 +397,8 @@ export function buildMcpCatalog(app: App): ReadonlyMap<string, McpOperation> {
       const ownerOnly = receiving || ownerRoute(method, path);
       operations.set(name, Object.freeze({ tool, method, path, queryParameters, write, confirm, apiArgs, pollPage, toolset, receiving, inbound: receiving || toolset === 'inboxes', inbox: INBOX_PERMISSIONS[name], untrustedContent: UNTRUSTED_READS.has(name), permission, ownerOnly, mailbox,
         receivingConsent: receivingConsentRoute(path), unrestricted: unrestrictedRoute(path), keyAdmin: keyAdminRoute(method, path), agentTokenMint: agentTokenMintRoute(method, path),
-        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), validateOutput }));
+        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), validateOutput,
+        ...(flowsRoute(method, path) ? { feature: 'flows' as const } : {}) }));
     }
   }
   // The sole non-REST primitive is a constrained long poll of the inbox message operation.

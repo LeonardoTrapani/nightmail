@@ -1127,6 +1127,58 @@ export type Topic = {
     } | null;
 };
 
+export type IdentifyContactResult = {
+    contactId: string;
+    /**
+     * This request created the contact.
+     */
+    created: boolean;
+    /**
+     * This request changed the contact: created it, gave it its external ID, or changed its properties or tags.
+     */
+    changed: boolean;
+    /**
+     * The contact’s external ID, or null when it has none.
+     */
+    externalId: string | null;
+    /**
+     * The contact’s tags after this request, sorted.
+     */
+    tags: Array<string>;
+};
+
+export type IdentifyContactInput = {
+    /**
+     * The contact’s address. Finds the contact, or creates one with marketing consent unknown.
+     */
+    email?: string;
+    externalId?: ContactExternalId;
+    /**
+     * Merged into the contact’s properties key by key (null is stored as null); the result must stay within 50 keys and 16 KiB of JSON.
+     */
+    properties?: {
+        [key: string]: string | number | boolean | null;
+    };
+    /**
+     * Tags to add. A contact has at most 32.
+     */
+    addTags?: Array<ContactTag>;
+    /**
+     * Tags to remove, before addTags is applied.
+     */
+    removeTags?: Array<ContactTag>;
+};
+
+/**
+ * Alone, it must already belong to a contact. With email, it is given to that contact if neither has one yet.
+ */
+export type ContactExternalId = string;
+
+/**
+ * A contact tag: 1-48 lower-case letters, digits, _ and -, starting with a letter or digit.
+ */
+export type ContactTag = string;
+
 export type AudienceQueryResult = {
     columns: Array<string>;
     rows: Array<{
@@ -11037,6 +11089,77 @@ export type UpdateTopicResponses = {
 };
 
 export type UpdateTopicResponse = UpdateTopicResponses[keyof UpdateTopicResponses];
+
+export type IdentifyContactData = {
+    body: IdentifyContactInput;
+    headers?: {
+        /**
+         * Optional. Makes retries safe: a repeat with the same key and the same body returns the first answer, with Idempotent-Replayed: true, and changes nothing. A duplicate sent while the first is still running waits for it and gets the same answer. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys belong to the workspace and are kept 30 days; a refused request keeps none.
+         */
+        'Idempotency-Key'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/contacts/identify';
+};
+
+export type IdentifyContactErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type IdentifyContactError = IdentifyContactErrors[keyof IdentifyContactErrors];
+
+export type IdentifyContactResponses = {
+    /**
+     * Success
+     */
+    200: IdentifyContactResult;
+};
+
+export type IdentifyContactResponse = IdentifyContactResponses[keyof IdentifyContactResponses];
 
 export type QueryAudienceData = {
     body: {
