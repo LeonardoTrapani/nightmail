@@ -92,7 +92,7 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   updateSegment: needs('audience', 'write', 'workspace', admin), deleteSegment: needs('audience', 'write', 'workspace', admin), previewSegment: needs('audience', 'read', 'workspace'),
   previewContactImport: needs('audience', 'write', 'workspace'), listContactImports: needs('audience', 'read', 'workspace'), getContactImport: needs('audience', 'read', 'workspace'),
   commitContactImport: needs('audience', 'write', 'workspace'),
-  identifyContact: needs('audience', 'write', 'workspace'),
+  identifyContact: needs('audience', 'write', 'workspace'), trackAppEvent: needs('audience', 'write', 'workspace'),
   queryAudience: needs('audience', 'read', 'workspace'), planAudienceMutation: needs('audience', 'write', 'workspace', admin), applyAudiencePlan: needs('audience', 'write', 'workspace', admin),
   // Templates and their assets. Any key reads them, one limited to sender domains included; changing them takes the whole workspace.
   listCampaignTemplates: needs('audience', 'read'), createCampaignTemplate: needs('audience', 'write', 'workspace'), getCampaignTemplate: needs('audience', 'read'),

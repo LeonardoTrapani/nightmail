@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { index, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import { date, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
 
 // Flows' inputs (src/flows/inputs.ts, migration 599): a contact's external ID and tags, and the answers kept for retries.
 const scope = () => ({ workspaceId: text('workspace_id').notNull() });
@@ -11,3 +11,9 @@ export const contactTags = pgTable('audience_contact_tags', { ...scope(), contac
 export const flowInputReceipts = pgTable('flow_input_receipts', { ...scope(), op: text('op').notNull(), keyDigest: text('key_digest').notNull(), requestHash: text('request_hash').notNull(),
   contactId: text('contact_id'), result: jsonb('result').$type<Record<string, unknown>>(), createdAt: at('created_at').notNull().defaultNow(), expiresAt: at('expires_at').notNull() },
   t => [primaryKey({ columns: [t.workspaceId, t.op, t.keyDigest] }), index('flow_input_receipts_expiry').on(t.expiresAt), index('flow_input_receipts_contact').on(t.workspaceId, t.contactId).where(sql`${t.contactId} IS NOT NULL`)]);
+// App events (src/flows/events.ts, migration 600), and how many a workspace recorded each UTC day.
+export const flowEvents = pgTable('flow_events', { ...scope(), id: text('id').notNull(), contactId: text('contact_id').notNull(), name: text('name').notNull(), occurredAt: at('occurred_at').notNull(),
+  receivedAt: at('received_at').notNull().defaultNow(), properties: jsonb('properties').$type<Record<string, string | number | boolean | null>>().notNull().default({}) },
+  t => [primaryKey({ columns: [t.workspaceId, t.id] }), index('flow_events_contact').on(t.workspaceId, t.contactId, t.name, t.occurredAt.desc()), index('flow_events_received').on(t.receivedAt)]);
+export const flowInputUsage = pgTable('flow_input_usage', { ...scope(), day: date('day', { mode: 'string' }).notNull(), events: integer('events').notNull().default(0) },
+  t => [primaryKey({ columns: [t.workspaceId, t.day] })]);

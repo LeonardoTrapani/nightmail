@@ -1179,6 +1179,52 @@ export type ContactExternalId = string;
  */
 export type ContactTag = string;
 
+export type AppEventReceipt = {
+    eventId: string;
+    receivedAt: string;
+    /**
+     * The flows this event started for the contact.
+     */
+    enrollments: Array<{
+        flowId: string;
+        enrollmentId: string;
+    }>;
+    /**
+     * The flows this event could have started, and why it did not.
+     */
+    skipped: Array<{
+        flowId: string;
+        reason: string;
+    }>;
+};
+
+export type TrackAppEventInput = {
+    name: AppEventName;
+    /**
+     * Who it happened to: an existing contact, by its address or by your app’s ID for them (identifyContact sets one). 422 CONTACT_NOT_IDENTIFIED for anyone else.
+     */
+    contact: {
+        email: string;
+    } | {
+        externalId: ContactExternalId & unknown;
+    };
+    /**
+     * When it happened: at most 7 days ago and 5 minutes ahead. Defaults to when it was received.
+     */
+    occurredAt?: string;
+    /**
+     * Up to 32 keys with a string, number, boolean or null each. Kept with the event; they never change the contact.
+     */
+    properties?: {
+        [key: string]: string | number | boolean | null;
+    };
+};
+
+/**
+ * What happened, as dotted lower-case words (letters, digits and _), at most 80 characters: user.signed_up, order.paid. Names starting nightmail., email., contact., account., mailbox. or system. are ours (422 EVENT_NAME_RESERVED).
+ */
+export type AppEventName = string;
+
 export type AudienceQueryResult = {
     columns: Array<string>;
     rows: Array<{
@@ -11160,6 +11206,77 @@ export type IdentifyContactResponses = {
 };
 
 export type IdentifyContactResponse = IdentifyContactResponses[keyof IdentifyContactResponses];
+
+export type TrackAppEventData = {
+    body: TrackAppEventInput;
+    headers: {
+        /**
+         * Required: one key per event, such as your own event ID. A repeat with the same key and the same body returns the first receipt, with Idempotent-Replayed: true, and records nothing. A duplicate sent while the first is still running waits for it and gets the same receipt. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys belong to the workspace and are kept 30 days; a refused event keeps none.
+         */
+        'Idempotency-Key': string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/app-events';
+};
+
+export type TrackAppEventErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type TrackAppEventError = TrackAppEventErrors[keyof TrackAppEventErrors];
+
+export type TrackAppEventResponses = {
+    /**
+     * Recorded
+     */
+    202: AppEventReceipt;
+};
+
+export type TrackAppEventResponse = TrackAppEventResponses[keyof TrackAppEventResponses];
 
 export type QueryAudienceData = {
     body: {

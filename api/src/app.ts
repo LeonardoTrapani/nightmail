@@ -28,7 +28,7 @@ import { addresses, clientIpHeader, headerPrefix, healthService, productName, re
 import { FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN } from './core/capabilities.js';
 import { flowsRoute } from './flows/gate.js';
 
-type RouteGroup = 'linked-images' | 'analytics' | 'disk-alert' | 'auth-ui' | 'mcp' | 'auth' | 'agent-setup' | 'feedback' | 'operator' | 'support' | 'audience' | 'audience-query' | 'newsletters' | 'templates' | 'sending-emails' | 'sending-other' | 'ops-domains' | 'ops-events' | 'ops-other' | 'ses-regions' | 'mailbox' | 'workspaces' | 'provider-connections' | 'public-stats' | 'overview' | 'billing';
+type RouteGroup = 'linked-images' | 'analytics' | 'disk-alert' | 'auth-ui' | 'mcp' | 'auth' | 'agent-setup' | 'feedback' | 'operator' | 'support' | 'audience' | 'flows' | 'audience-query' | 'newsletters' | 'templates' | 'sending-emails' | 'sending-other' | 'ops-domains' | 'ops-events' | 'ops-other' | 'ses-regions' | 'mailbox' | 'workspaces' | 'provider-connections' | 'public-stats' | 'overview' | 'billing';
 // Internal areas: /v1/operator/* answers only Nightmail operators and /v1/support/* only support grants (src/support/routes.ts).
 const operatorPath = (pathname: string) => pathname === '/v1/operator' || pathname.startsWith('/v1/operator/');
 const supportPath = (pathname: string) => pathname === '/v1/support' || pathname.startsWith('/v1/support/');
@@ -54,6 +54,8 @@ function routeGroupFor(pathname: string): RouteGroup | null {
   if (pathname === '/v1/emails' || pathname.startsWith('/v1/emails/')) return 'sending-emails';
   if (/^\/v1\/(?:attachments|campaigns|campaign-content-guide|preview-images)(?:\/|$)/.test(pathname)) return 'sending-other';
   if (/^\/v1\/(?:contacts|lists|segments|contact-imports|topics)(?:\/|$)/.test(pathname)) return 'audience';
+  // Flows (src/flows/): their own routes, and while NIGHTMAIL_FLOWS is off the 404 of a path no route answers (flows/gate.ts).
+  if (/^\/v1\/(?:flows|app-events)(?:\/|$)/.test(pathname)) return 'flows';
   if (pathname === '/v1/audience-query' || pathname.startsWith('/v1/audience-query/')) return 'audience-query';
   if (pathname === '/v1/newsletters' || pathname.startsWith('/v1/newsletters/')) return 'newsletters';
   if (/^\/v1\/(?:templates|template-assets)(?:\/|$)/.test(pathname)) return 'templates';
@@ -97,6 +99,7 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
         const [{ registerAudience }, { registerTopics }, { registerFlowInputs }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js'), import('./flows/inputs.js')]);
         return (target: App) => { registerAudience(target); registerTopics(target); registerFlowInputs(target); };
       }
+      case 'flows': return (await import('./flows/events.js')).registerAppEvents;
       case 'audience-query': return (await import('./audience/query.js')).registerAudienceQuery;
       case 'newsletters': return (await import('./campaigns/newsletters.js')).registerNewsletters;
       case 'templates': return (await import('./sending/templates.js')).registerTemplates;
@@ -387,7 +390,8 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
       // The raw-byte attachment upload reads and bounds its own body (a whole file, up to 25 MiB) once it holds the
       // isolate memory for it (sending/mime.ts), so it is not buffered here first.
       if (!(c.req.method==='POST' && c.req.path==='/v1/attachments/upload' && c.get('actor')))
-        await boundRequestBody(c,snsIngress(c.req.path)||c.req.path==='/v1/billing/stripe'?512*1024:matched && c.get('actor')?undefined:64*1024);
+        // An app event is at most 8 KiB of JSON (flows/events.ts): its raw body is bounded as an unknown route's is.
+        await boundRequestBody(c,snsIngress(c.req.path)||c.req.path==='/v1/billing/stripe'?512*1024:matched && c.get('actor') && !(c.req.method==='POST' && c.req.path==='/v1/app-events')?undefined:64*1024);
     }
     // Reserve isolate memory for contact-import previews before Hono parses the 5 MiB JSON body (after boundRequestBody
     // finished reading the wire bytes, so stalled slow uploads never hold a lease). Check domain scope, editContent
@@ -426,7 +430,8 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   // A sender-domain grant can edit untargeted drafts, not operate on a workspace audience. Check before idempotency:
   // recorded launch responses also contain audience counts. The MCP listing uses the same predicate (core/access.ts).
   app.use('/v1/*', (c, next) => {
-    if (unrestrictedRoute(c.req.path) && c.get('actor')?.domains.length) throw unrestrictedRequired(c.get('actor'), restrictedArea(c.req.path), requiredOf(c));
+    const flows = c.env.config.flows === true;
+    if (unrestrictedRoute(c.req.path, flows) && c.get('actor')?.domains.length) throw unrestrictedRequired(c.get('actor'), restrictedArea(c.req.path, flows), requiredOf(c));
     return next();
   });
   app.use('/v1/*', (c, next) => { const refusal = agentSetupRefusal(c.get('actor'), c.req.path, c.req.method); if (refusal) throw refusal; return next(); });
@@ -545,8 +550,8 @@ export async function createOpenApiApp(): Promise<App> {
     import('./mailbox/routes.js'), import('./auth/workspaces.js'), import('./ses/byo/connections.js'), import('./mcp/server.js'), import('./analytics/public-stats.js'), import('./domains/overview-setup.js'), import('./operator/routes.js'),
     import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js'),
   ]));
-  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js')]));
-  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAudienceQuery(full); registerNewsletters(full);
+  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }, { registerAppEvents }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js'), import('./flows/events.js')]));
+  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAppEvents(full); registerAudienceQuery(full); registerNewsletters(full);
   registerTemplates(full); registerSending(full); registerOperations(full); registerSesRegions(full); registerMailbox(full);
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);
@@ -589,7 +594,8 @@ export function createApp(options: { fallback?: MiddlewareHandler<AppEnv> } = {}
     fetch: (async (request: Request, env?: Runtime, executionCtx?: import('hono').ExecutionContext) => {
       const pathname = getPath(request);
       const group = routeGroupFor(pathname);
-      if (!group) return getBase().fetch(request, env, executionCtx);
+      // While flows are off their group is not even loaded: the base shell answers, as for a path no route answers.
+      if (!group || (group === 'flows' && env?.config?.flows !== true)) return getBase().fetch(request, env, executionCtx);
       let target: App;
       try { target = await getGroupApp(group); }
       catch (error) {

@@ -2,8 +2,8 @@ import { sql } from 'drizzle-orm';
 import type { DbExecutor } from '../core/types.js';
 
 /**
- * Deleting a contact erases what flows hold about them: their external ID, their tags and the stored answers to requests
- * about them. Called in deleteContact's transaction, with the contact locked, whether flows are on or not (the tables may
+ * Deleting a contact erases what flows hold about them: their external ID, their tags, the stored answers to requests
+ * about them and their app events. Called in deleteContact's transaction, with the contact locked, whether flows are on or not (the tables may
  * hold rows from a time they were on). The contact's consent and suppression stay on its row.
  */
 export async function eraseContactFlowData(tx: DbExecutor, workspaceId: string, contactId: string) {
@@ -14,4 +14,6 @@ export async function eraseContactFlowData(tx: DbExecutor, workspaceId: string, 
   // rollback brings the receipt back with its stored answer after this deletion said it was done. NOWAIT fails the whole
   // deletion instead (55P03), and deleteContact answers it as a retryable conflict.
   await tx.execute(sql`DELETE FROM flow_input_receipts WHERE ctid IN (SELECT ctid FROM flow_input_receipts WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId} FOR UPDATE NOWAIT)`);
+  // An event being recorded holds this contact FOR SHARE (events.ts), so it is stored before this runs, and goes too.
+  await tx.execute(sql`DELETE FROM flow_events WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}`);
 }

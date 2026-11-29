@@ -4,6 +4,7 @@ import { z } from '@hono/zod-openapi';
 import { schemaIssues as describeSchemaIssues, errorCodeOf, errorTypeOf, stackFrames, logFallback, log } from '../log.js';
 import { API_FIELD_NAMES } from '../api-field-names.js';
 import { productName } from '../brand.js';
+import { flowsPrefix } from '../flows/gate.js';
 import type { AttachmentTypes, Permission, Ctx, Actor } from './types.js';
 
 export class ApiError extends Error {
@@ -97,7 +98,7 @@ const PERMISSION_ROUTES: [PermissionName, RegExp][] = [
   ['sentMail', /^\w+ \/v1\/(?:emails|events|logs|metrics|sender-score|usage|overview|attachments)(?:\/|$)|^\w+ \/v1\/campaigns\/[^/]+\/stats$/],
   ['receivedMail', /^\w+ \/v1\/(?:inbound\/(?:messages|threads|events)|inboxes\/[^/]+\/(?:messages|folders|changes|simulate))(?:\/|$)/],
   ['inboxes', /^\w+ \/v1\/(?:inboxes|inbound\/(?:addresses|retired))(?:\/|$)/],
-  ['audience', /^\w+ \/v1\/(?:contacts|lists|newsletters|segments|topics|contact-imports|audience-query|templates|template-assets|campaign-content-guide|campaigns)(?:\/|$)/],
+  ['audience', /^\w+ \/v1\/(?:contacts|lists|newsletters|segments|topics|contact-imports|audience-query|templates|template-assets|campaign-content-guide|campaigns|app-events|flows)(?:\/|$)/],
   ['receivingRules', /^\w+ \/v1\/(?:routing|rules|endpoints|inbox-connections|inbound\/(?:endpoints|policy|domains|overview))(?:\/|$)|^\w+ \/v1\/domains\/[^/]+\/receiving-host$/],
 ];
 /**
@@ -106,12 +107,14 @@ const PERMISSION_ROUTES: [PermissionName, RegExp][] = [
  * Everything not listed above is Configuration. The workspace, its members, invitations and billing are an owner's or
  * admin's (person), creating a workspace and accepting an invitation any person's, and staff areas take none.
  */
-export function requiredFor(method: string, path: string, need?: Permission | 'editContent' | import('../db/mailbox.js').MailboxPermission): Required {
+export function requiredFor(method: string, path: string, need?: Permission | 'editContent' | import('../db/mailbox.js').MailboxPermission, flows = true): Required {
   if (need === 'create') return { permission: 'inboxes', level: 'write' };
   if (/^\/v1\/(?:operator|support)(?:\/|$)/.test(path)) return {};
   if (/^\/v1\/(?:workspaces\/current|billing|activity)(?:\/|$)/.test(path)) return { person: 'admin' };
   if (/^\/v1\/workspaces(?:\/|$)/.test(path)) return {};
-  const verb = method.toUpperCase(), route = `${verb} ${path}`, permission = PERMISSION_ROUTES.find(([, pattern]) => pattern.test(route))?.[0] ?? 'configuration';
+  // Flows' prefixes while flows are off (flows/gate.ts) are unknown paths, so Configuration like any other.
+  const verb = method.toUpperCase(), route = `${verb} ${path}`, known = flows || !flowsPrefix(path);
+  const permission = (known ? PERMISSION_ROUTES.find(([, pattern]) => pattern.test(route))?.[0] : undefined) ?? 'configuration';
   // send is Send email on sending and sent mail's routes; on another route (a campaign draft, a template preview) it is that
   // route's permission at write.
   if (need === 'send' && (permission === 'sendEmail' || permission === 'sentMail')) return { permission: 'sendEmail', level: 'on' };
@@ -119,7 +122,7 @@ export function requiredFor(method: string, path: string, need?: Permission | 'e
   if (permission === 'sendEmail') return read ? { permission: 'sentMail', level: 'read' } : { permission, level: 'on' };
   return { permission, level: read ? 'read' : 'write' };
 }
-export const requiredOf = (c: Ctx, need?: Parameters<typeof requiredFor>[2]) => requiredFor(c.req.method, c.req.path, need);
+export const requiredOf = (c: Ctx, need?: Parameters<typeof requiredFor>[2]) => requiredFor(c.req.method, c.req.path, need, c.env?.config?.flows === true);
 /**
  * What a limited credential may do, as one sentence that names its limits: "This key can only send from acme.com." A
  * refusal starts with it, so whoever reads it (often an integration that made a key in onboarding's Send only tab) knows
@@ -142,11 +145,11 @@ const RESTRICTED_AREAS: [RegExp, string][] = [
   [/^\/v1\/inbound\/addresses(?:\/|$)/, 'Inbound addresses need'], [/^\/v1\/inbound\/domains(?:\/|$)/, 'Inbound domains need'],
   [/^\/v1\/(?:inboxes\/[^/]+\/)?app-passwords(?:\/|$)/, 'Mail client passwords need'], [/^\/v1\/(?:inbound|inboxes)(?:\/|$)/, 'Received mail and inboxes need'],
   [/^\/v1\/billing(?:\/|$)/, 'Billing needs'], [/^\/v1\/campaigns(?:\/|$)/, 'A campaign’s audience and delivery need'],
-  [/^\/v1\/(?:contacts|lists|segments|topics|contact-imports|audience-query)(?:\/|$)/, 'The workspace audience needs'], [/^\/v1\/newsletters(?:\/|$)/, 'Newsletters need'],
+  [/^\/v1\/(?:contacts|lists|segments|topics|contact-imports|audience-query|app-events|flows)(?:\/|$)/, 'The workspace audience needs'], [/^\/v1\/newsletters(?:\/|$)/, 'Newsletters need'],
   [/^\/v1\/(?:templates|template-assets)(?:\/|$)/, 'Templates need'], [/^\/v1\/webhooks(?:\/|$)/, 'Webhooks need'], [/^\/v1\/regions(?:\/|$)/, 'Region settings need'],
   [/^\/v1\/settings(?:\/|$)/, 'Workspace settings need'], [/^\/v1\/(?:metrics|sender-score|usage)(?:\/|$)/, 'Workspace-wide numbers need'],
 ];
-export const restrictedArea = (path: string) => RESTRICTED_AREAS.find(([pattern]) => pattern.test(path))?.[1] ?? 'This needs';
+export const restrictedArea = (path: string, flows = true) => (flows || !flowsPrefix(path) ? RESTRICTED_AREAS.find(([pattern]) => pattern.test(path))?.[1] : undefined) ?? 'This needs';
 /** Reading received mail: messages, threads, their attachments and events, which a key limited to addresses also reads. */
 export const receivedMailRead = (method: string, path: string) => method.toUpperCase() === 'GET' && /^\/v1\/(?:inbound\/(?:messages|threads|events)|inboxes\/[^/]+\/messages)(?:\/|$)/.test(path);
 const ADDRESS_KEY_EXAMPLE = '{"name":"Replies","access":{"type":"addresses","addressIds":["mbx_…"],"mail":["read","send"]}}';

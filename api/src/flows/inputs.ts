@@ -44,24 +44,29 @@ export async function withReceipt<T extends Record<string, unknown>>(tx: DbExecu
   return { result, replayed: false };
 }
 
-type Contact = typeof contacts.$inferSelect;
-const identityConflict = (message: string, retryable = false) => {
-  const error = new ApiError(409, 'CONTACT_IDENTITY_CONFLICT', message, 'externalId', retryable);
+export type Contact = typeof contacts.$inferSelect;
+const identityConflict = (message: string, retryable = false, field = 'externalId') => {
+  const error = new ApiError(409, 'CONTACT_IDENTITY_CONFLICT', message, field, retryable);
   if (retryable) error.retryAfterSeconds = 1;
   return error;
 };
 const notIdentified = () => new ApiError(422, 'CONTACT_NOT_IDENTIFIED', 'No contact has this external ID. Send it with the contact\u2019s email to give it to them.', 'externalId');
-/** The contact an external ID belongs to, locked. The ID is looked up first, then the contact is locked and the ID read
- *  again, in that order: every writer locks the contact before its ID. */
-async function byExternalId(tx: DbExecutor, workspaceId: string, externalId: string): Promise<Contact> {
+/**
+ * The contact an external ID belongs to, locked (FOR UPDATE to change it, FOR SHARE to record an event about it). The ID
+ * is looked up first, then the contact is locked and the ID read again, in that order: every writer locks the contact
+ * before its ID. `missing` is the caller's answer for an ID no contact has.
+ */
+export async function byExternalId(tx: DbExecutor, workspaceId: string, externalId: string, strength: 'update' | 'share' = 'update', missing = notIdentified, field = 'externalId'): Promise<Contact> {
   const named = and(eq(contactIdentities.workspaceId, workspaceId), eq(contactIdentities.externalId, externalId));
   const [bound] = await tx.select({ contactId: contactIdentities.contactId }).from(contactIdentities).where(named);
-  if (!bound) throw notIdentified();
-  const [contact] = await tx.select().from(contacts).where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.id, bound.contactId))).for('update');
+  if (!bound) throw missing();
+  const [contact] = await tx.select().from(contacts).where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.id, bound.contactId))).for(strength);
+  // Deleted while this request waited for it (its ID went with it): the caller's answer for a deleted contact.
+  if (contact?.deletedAt) return contact;
   // The ID's row is locked only while it is still this contact's. One that moved (or went) ends the request at once:
   // following it would lock a second contact while holding this one, out of the email order writers of several take.
-  if (contact && (await tx.select({ contactId: contactIdentities.contactId }).from(contactIdentities).where(and(named, eq(contactIdentities.contactId, contact.id))).for('update')).length) return contact;
-  throw identityConflict('This external ID changed contacts while the request ran. Retry it.', true);
+  if (contact && (await tx.select({ contactId: contactIdentities.contactId }).from(contactIdentities).where(and(named, eq(contactIdentities.contactId, contact.id))).for(strength)).length) return contact;
+  throw identityConflict('This external ID changed contacts while the request ran. Retry it.', true, field);
 }
 
 /**
