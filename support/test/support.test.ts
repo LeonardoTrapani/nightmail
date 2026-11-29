@@ -174,7 +174,7 @@ export class SupportConversation extends Conversation {
     if (unavailable.delete(input.messageId)) throw new Error('fixture: unavailable');
     return super.enqueueInbound(input);
   }
-  async fixture({ expire, tick, age, unavailable: id, route, fail, ageActions, actionsDue, spend, claimWait, adopt, fill, overflow }) {
+  async fixture({ expire, tick, age, unavailable: id, route, fail, ageActions, actionsDue, spend, claimWait, adopt, fill, overflow, close }) {
     const sql = this.ctx.storage.sql, has = name => sql.exec('SELECT 1 FROM sqlite_master WHERE name=?', name).toArray().length > 0;
     // A transcript at its bound: fill customer messages written straight into it (mirrored as nothing new: the cursor moves past them).
     if (fill) {
@@ -195,6 +195,9 @@ export class SupportConversation extends Conversation {
     if (age) { const meta = this.meta(); meta.lastActivity -= age; if (meta.closedAt) meta.closedAt -= age; this.save(meta); }
     if (spend) { const meta = this.meta(); meta.turns = spend; this.save(meta); }
     if (route) this.env = { ...this.env, SUPPORT_ADDRESS_ID: route };
+    // The close the alarm makes at the idle deadline, taken now, while a turn is in flight: the alarm's own drain would
+    // run that answer a second time before it closed.
+    if (close) await this.s.close(close);
     const before = Date.now();
     if (tick) await super.alarm();
     return { before, alarm: await this.ctx.storage.getAlarm(), meta: has('_support_meta') ? this.meta() : null,
@@ -2301,7 +2304,7 @@ describe('support Worker', () => {
     afterAll(() => instance?.dispose());
     type Row = { id: string; kind: string; state: string; attempts: number; due_at: number; last_error: string | null };
     type Run = { rows: Row[]; legacy: { message_id: string; state: string }[]; grant: boolean; alarm: number | null; before: number; meta: { closedAt: number | null } | null; actions: { id: string; state: string; attempts: number; next_check_at: number }[] };
-    async function drive(id: string, options: { tick?: boolean; expire?: string; age?: number; unavailable?: string; route?: string; fail?: 'throw' | 'reply' | 'ticket' | 'none'; ageActions?: number; actionsDue?: boolean; spend?: number; claimWait?: string; adopt?: string; fill?: number; overflow?: number } = {}) {
+    async function drive(id: string, options: { tick?: boolean; expire?: string; age?: number; unavailable?: string; route?: string; fail?: 'throw' | 'reply' | 'ticket' | 'none'; ageActions?: number; actionsDue?: boolean; spend?: number; claimWait?: string; adopt?: string; fill?: number; overflow?: number; close?: 'idle' } = {}) {
       const res = await instance.dispatchFetch(`${SUPPORT}/__conversation`, { method: 'POST', body: JSON.stringify({ id, ...options }) });
       assert.equal(res.status, 200);
       return await res.json() as Run;
@@ -2364,6 +2367,23 @@ describe('support Worker', () => {
       run = await drive(id, { expire: answer.id, tick: true });
       assert.deepEqual([run.meta, run.rows, run.alarm], [null, [], null]);
       assert.match((await replies(thread, instance))[0]?.[3].text ?? '', /can’t answer automatically/);
+    });
+
+    test('closing during an email turn sends nothing and files no ticket', async () => {
+      // A general email (no account binds it): its answer would be the model's own. The conversation is closed while that
+      // turn is held in the model, so the turn stops without a reply: not an email the agent failed to answer.
+      const thread = 'thr_closed', message = 'msg_closed_1', before = recorded.length;
+      await fakeHook('/__message', { id: message, fields: [thread, 'nora@else.test', 'PASS', 'support@dev.bane.mx', 'Webhook', 'Please retry my webhook delivery whd_1_acme.'] }, instance);
+      await hook(message, thread, 'nora@else.test');
+      const id = await conversationOf(thread);
+      // The model holds its first step (a proposal, a tool an email turn is never offered) while the conversation closes.
+      control.beforeTool = async () => { control.beforeTool = null; await drive(id, { close: 'idle' }); };
+      try { await drive(id, { tick: true }); } finally { control.beforeTool = null; }
+      assert.equal(recorded.slice(before).filter(r => about(r, 'retry my webhook delivery whd_1_acme')).length, 1, 'The turn was in the model when the close landed.');
+      await sleep(1000);
+      assert.deepEqual(await replies(thread, instance), [], 'Neither the busy reply nor a general answer.');
+      assert.equal((await (await db()).prepare('SELECT count(*) AS n FROM tickets WHERE conversation_id = ?').bind(id).first<{ n: number }>())!.n, 0, 'No ticket for a turn the close cut short.');
+      assert.equal((await (await db()).prepare('SELECT status FROM conversations WHERE id = ?').bind(id).first<{ status: string }>())!.status, 'closed');
     });
 
     test('a chat ticket’s follow-up is retried until sent, once, as first built; the team hears through Nightmail’s staff mail', async () => {

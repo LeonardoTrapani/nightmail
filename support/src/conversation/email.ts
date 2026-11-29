@@ -251,6 +251,8 @@ export class Email {
       // First looked at again when the claim wait ends, or (no general answer due) at the first sign-in check.
       return { state: 'parked', result: progress, dueAt: progress.challengedAt ? progress.challengedAt + CLAIM_WAIT_MS : Date.now() + SIGNIN_CHECKS[0]! * 60_000 };
     }
+    // A conversation that ended before this answer was written gets none: no turn, no ticket and no reply (withhold).
+    if (!progress.withheld && progress.text === undefined && this.ended()) { progress.withheld = 'closed'; save(); }
     if (!progress.withheld && progress.text === undefined) await this.compose(item.id, answer, message, progress, save);
     if (progress.withheld) return this.withhold(answer, progress, save);
     // The answering limits refused the general answer at the claim wait's end: nothing is sent or filed (it is no reply,
@@ -342,8 +344,7 @@ export class Email {
    */
   async releasable(answer: Answer, progress: AnswerRow, save: () => void): Promise<'ok' | 'reduced' | 'closed'> {
     const meta = this.s.meta()!;
-    const closing = this.s.sql.exec("SELECT 1 FROM _support_work WHERE id = 'close' AND state IN ('pending', 'blocked')").toArray().length > 0;
-    if (meta.status === 'closed' || meta.modelRetired || closing) return 'closed';
+    if (this.ended() || meta.modelRetired) return 'closed';
     const scope = await external(this.a.stamped<Scope>('GET', '/v1/support/scope'));
     if (scope.status >= 500 || scope.status === 429) throw platformError(scope, 'SCOPE_READ_FAILED');
     if (scope.status !== 200) return 'closed';
@@ -351,6 +352,10 @@ export class Email {
     const recipient = scope.body.user.email!;
     if (progress.recipient === undefined) { progress.recipient = recipient; save(); }
     return progress.recipient === recipient ? 'ok' : 'reduced';
+  }
+  /** Closed here, or closing: its `close` item still waits to tell Nightmail. */
+  ended() {
+    return this.s.meta()!.status === 'closed' || this.s.sql.exec("SELECT 1 FROM _support_work WHERE id = 'close' AND state IN ('pending', 'blocked')").toArray().length > 0;
   }
   /**
    * An answer written from the account that may not go: a held draft for the team, never sent (on this try or any other).
@@ -529,6 +534,9 @@ export class Email {
       } finally { if (this.s.turn === turn) this.s.turn = null; }
       // Less access than the turn started with (a narrowed scope that gave less, or a refused read): nothing it wrote goes.
       if (turn.stopReason === 'access_lost') { progress.withheld = 'reduced'; progress.noticed = false; save(); return; }
+      // Closed while the turn ran (close stops it): whatever it wrote is a held draft, and a turn cut short is not an
+      // email the agent failed to answer, so no ticket is filed and no busy reply sent.
+      if (turn.stopReason === 'closed' || this.s.meta()!.status === 'closed') { progress.withheld = 'closed'; save(); await external(this.s.saveUsage(this.s.meta()!)); return; }
       if (turn.unticketed && progress.model === undefined) { progress.unticketed = true; save(); }
       if (progress.model === undefined) {
         // A reply already frozen stands, whatever happened after it. Without one, a refusal gets the fixed decline.
