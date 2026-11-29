@@ -10,6 +10,7 @@ import { fitPageByBytes, ROUTING_CONFIG_MAX_BYTES } from './inbound/bounds.js';
 import { auditContext, auditInsert } from '../auth/audit.js';
 import { receivingPolicy } from './ingest/input.js';
 import { PARSE_LIMIT } from './mime.js';
+import { withMemory } from '../core/isolate-memory.js';
 import { ADDRESS, lockMailboxLane } from './store.js';
 import { matchRouting, ROUTE_TIERS, type RoutingInput } from './routing-match.js';
 
@@ -776,7 +777,9 @@ export function registerRouting(app: App) {
       }
       if (input.raw) {
         const { parseInboundMime } = await import('./ingest/pipeline.js');
-        const email = await parseInboundMime(Uint8Array.from(Buffer.from(input.raw, 'base64')));
+        // The decoded message (3/4 of the base64), the parser's own copy and what it parses out, held against the isolate's budget.
+        const raw = input.raw;
+        const email = await withMemory(raw.length * 3 + 1024 * 1024, () => parseInboundMime(Buffer.from(raw, 'base64')), { route: 'routing.test', workspaceId: w, signal: c.req.raw.signal });
         if (!email)
           throw fail(422, 'INVALID_MIME', 'raw is not a parseable message within the ingest limits. Send the whole message, headers included, base64-encoded.', 'raw');
         to ??= [...new Set(addressesOf([...(email.to ?? []), ...(email.cc ?? [])]).filter((a) => ADDRESS.test(a)))].slice(0, 100);

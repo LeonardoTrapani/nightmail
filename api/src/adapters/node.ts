@@ -81,7 +81,9 @@ export function postgresConnection(connectionString: string | undefined) {
   // libpq accepts "system" as a CA-store selector; node-postgres treats it as a filename.
   // Use Node's trusted CA store instead, retaining verify-full certificate/hostname checks.
   if (url.searchParams.get('sslrootcert') === 'system') { url.searchParams.delete('sslrootcert'); connectionString = url.toString(); }
-  return { connectionString, connectionTimeoutMillis: 10000 };
+  // A transaction left open and idle (a request that died between statements) is ended by the server after a minute,
+  // releasing its locks and connection; no transaction here waits that long between statements.
+  return { connectionString, connectionTimeoutMillis: 10000, idle_in_transaction_session_timeout: 60_000 };
 }
 /** Dedicated, lazy Node connections for a Logs nudge or runner tick. Neither a browser request
  * nor mail orchestration holds its own connection while the background source is read. */

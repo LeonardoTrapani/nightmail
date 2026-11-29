@@ -76,7 +76,11 @@ export const fromDomainIs = (domain: string) => sql`(reverse(lower(split_part(e.
 // (o'brien), a comment without spaces (bob(work)), or a quoted string ("mary smith"). The domain: plain characters, or an
 // address literal in brackets (bob@[192.0.2.1]). Each addition only widens what the plain form already matched.
 const ATOM = String.raw`[^\s<>"'@,;()[\]]`;
-const ADDRESS = new RegExp(`(?:"[^"]{1,64}"|(?:${ATOM}|(?<=[A-Za-z])'(?=[A-Za-z])|\\([^()\\s]*\\))+)@(?:${ATOM}+|\\[[^\\]\\s]{1,64}\\])`, 'g');
+// A run of local-part pieces that holds no address (atoms, apostrophes, comments without an @ or a quote) is taken whole
+// and kept, atomically (a lookahead and its backreference): searching from every character of a run, or backtracking
+// through it, took seconds on 100 KB. A run is tried as an address only when an @ or such a comment follows it.
+const PIECE = String.raw`${ATOM}|(?<=[A-Za-z])'(?=[A-Za-z])`, PLAIN = String.raw`(?:${PIECE}|\([^()\s@"]*\))+`;
+const ADDRESS = new RegExp(String.raw`(?=(${PLAIN}))\1(?!@|\([^()\s]*\))|((?:"[^"]{1,64}"|(?:${PIECE}|\([^()\s]*\))+)@(?:${ATOM}+|\[[^\]\s]{1,64}\]))|(?=(${PLAIN}))\3`, 'g');
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g, IPV6 = /\b(?:[0-9a-f]{1,4}:){2,7}(?::|[0-9a-f]{1,4})\b/gi;
 // A shortened IPv6 address (one with "::"), whole, with the IPv4 tail IPV4 has already replaced; IPV6 above took only
 // its head. It starts a word, or follows the "IPv6:" of an address literal.
@@ -85,7 +89,12 @@ const IPV6_SHORT = /(?<![0-9a-z.])(?<!(?<!ipv6):)(?=[0-9a-f:]*[0-9a-f])(?:[0-9a-
  *  characters. The SQL below groups bounce reasons by the plain forms only; what it returns comes through here. */
 export function redactDiagnostic(text: string | null | undefined): string | null {
   if (!text) return null;
-  return text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(ADDRESS, '<address>').replace(IPV4, '<ip>').replace(IPV6_SHORT, '<ip>').replace(IPV6, '<ip>').replace(/\s+/g, ' ').trim().slice(0, LIMITS.diagnostic) || null;
+  const flat = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ');
+  const redact = (part: string) => part.replace(ADDRESS, (run, _plain, address) => address ? '<address>' : run).replace(IPV4, '<ip>').replace(IPV6_SHORT, '<ip>').replace(IPV6, '<ip>').trim();
+  // Only a prefix cut at a space is redacted: only a quoted local part (at most 66 characters) spans one, so what the
+  // cut leaves of it falls past the 160 kept once the redacted prefix is longer than 226. Otherwise the whole is.
+  const cut = flat.length > 1024 ? flat.lastIndexOf(' ', 1024) : -1, head = cut > 0 ? redact(flat.slice(0, cut)) : '';
+  return (head.length > LIMITS.diagnostic + 66 ? head : redact(flat)).slice(0, LIMITS.diagnostic) || null;
 }
 /** An email event's data with the receiving server's reply (diagnosticCode) redacted that way, for the readers that
  *  get it with its addresses and IP addresses replaced: webhooks (sending/events.ts webhookData) and support's reads of one

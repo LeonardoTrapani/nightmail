@@ -250,8 +250,9 @@ export function registerSending(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/attachments', operationId: 'uploadAttachment', tags: ['Attachments'], security,
     description: `Uploads one file as base64 in JSON; list the returned id in an email's attachments. For files over ${mib(MAX_JSON_ATTACHMENT_BYTES)}, POST /v1/attachments/upload takes the raw bytes as the body, with the fields in headers: ${UPLOAD_HEADERS.filename} (URI-encoded), Content-Type, ${UPLOAD_HEADERS.disposition} and ${UPLOAD_HEADERS.contentId}; 422 ATTACHMENT_METADATA_INVALID names every header that is wrong, what it held and what it must be. ${ATTACHMENT_NOTE}`, request: { headers: IdempotencyHeaders, body: json(AttachmentUpload) }, responses: { 201: response(AttachmentInfo), ...errors } }), async c => {
     const a = actor(c, 'send'); const { content, ...metadata } = c.req.valid('json');
-    const bytes = decodeBase64(content);
-    const result = await saveAttachment(c, a, metadata, bytes, MAX_JSON_ATTACHMENT_BYTES);
+    // Held against the isolate's budget like a raw upload: the decoded file (3/4 of the base64) and the base64 compacted
+    // while it decodes, so a full budget answers 429/503 instead of the isolate running out of memory.
+    const result = await withMemory(content.length * 1.75 + 1024 * 1024, async () => saveAttachment(c, a, metadata, decodeBase64(content), MAX_JSON_ATTACHMENT_BYTES), { route: 'attachment.json', workspaceId: a.workspaceId, signal: c.req.raw.signal });
     return c.json(AttachmentInfo.parse(result), 201);
   });
   app.post('/v1/attachments/upload', async c => {

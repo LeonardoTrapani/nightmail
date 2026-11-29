@@ -169,6 +169,9 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
   const value: unknown = (env as unknown as Record<string, unknown>)[key];
   return typeof value === 'string' && value ? value : fallback;
 };
+/** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
+ *  outbound connections a Worker invocation may open. */
+const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
 /** `shadowWaitUntil`: the invocation's waitUntil, for the sends to the second classifier's queue alone, from a handler that
  *  gives no `ctx` here (queue, scheduled: their database connection is closed before they return, as before). */
 async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext, shadowWaitUntil?: (sent: Promise<unknown>) => void): Promise<T> {
@@ -536,7 +539,7 @@ export default {
       core.log('info', { code: 'QUEUE_FOLLOW', outcome });
       // A campaign's copies are screened in these drains: their repeats go to the second classifier's queue under
       // waitUntil, so the acknowledgement below never waits for that queue.
-    }, concurrency + 2, undefined, waitUntilOf(ctx));
+    }, poolSize(concurrency), undefined, waitUntilOf(ctx));
     batch.ackAll();
     await flushDueCounters(env, ctx);
   },
@@ -610,7 +613,8 @@ export default {
       try { await (await core.wrapModuleLoad(() => import('./sending/held-screen.js'))).screenHeldMail(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
       // Received mail queued for the refilling budget comes due within minutes; the drain below runs its release.
       try { await (await core.wrapModuleLoad(() => import('./mailbox/ingest/staging.js'))).scheduleHoldRelease(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
-      await Promise.allSettled((await dispatchPartitions(runtime, true)).map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate)));
+      try { await Promise.allSettled((await dispatchPartitions(runtime, true)).map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate))); }
+      catch (error) { core.logError(error, { code: 'DISPATCH_PARTITIONS_FAILED' }); }
       } finally {
         // Health (src/operator/health/routes.ts), once dispatch recovery has run or failed: what is falling behind, on the Health page and as
         // Slack cards, including a database that refuses the tick's own write. Started here and awaited by nothing: it runs
@@ -624,10 +628,11 @@ export default {
       }
       if (runtime.config.abuseMonitoring) try { await (await import('./operator/abuse/monitor.js')).seedAbuseStages(runtime); }
       catch { core.log('warn',{code:'ABUSE_STAGE_SEED_FAILED'}); }
-      // Minute cron: recover orchestration jobs whose wake was lost.
-      await followDueJobs(runtime, () => drainJobs(runtime, 100, concurrency, 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work');
-      if (runtime.config.abuseMonitoring) await followDueJobs(runtime, async()=>{}, delaySeconds=>env.WAKE_QUEUE.send({kind:'abuse-sample'},{delaySeconds}),0,'abuseSample');
-      if (env.WEBHOOK_QUEUE) await followDueJobs(runtime, async()=>{}, delaySeconds=>env.WEBHOOK_QUEUE.send({kind:'wake'},{delaySeconds}),0,'webhooks');
+      // Minute cron: recover orchestration jobs whose wake was lost. A failing lane skips neither the others nor the steps below.
+      const follow = async (lane: string, run: () => Promise<unknown>) => { try { await run(); } catch (error) { core.logError(error, { code: 'FOLLOW_DUE_JOBS_FAILED', lane }); } };
+      await follow('work', () => followDueJobs(runtime, () => drainJobs(runtime, 100, concurrency, 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work'));
+      if (runtime.config.abuseMonitoring) await follow('abuseSample', () => followDueJobs(runtime, async()=>{}, delaySeconds=>env.WAKE_QUEUE.send({kind:'abuse-sample'},{delaySeconds}),0,'abuseSample'));
+      if (env.WEBHOOK_QUEUE) await follow('webhooks', () => followDueJobs(runtime, async()=>{}, delaySeconds=>env.WEBHOOK_QUEUE!.send({kind:'wake'},{delaySeconds}),0,'webhooks'));
       // Fold sending_campaign_tallies and sending_metrics_hourly delta rows in bounded chunks every minute.
       try { await (await core.wrapModuleLoad(() => import('./sending/tallies.js'))).foldSendingTallies(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'SENDING_TALLIES_FOLD_FAILED' }); }
       // The raw-event audit is independent of dispatch, folding, and the hourly whole-workspace tally repairs.
@@ -649,6 +654,6 @@ export default {
       if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./domains/setup.js'))).domainSetupTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
-    }, concurrency + 2, undefined, waitUntilOf(ctx)); // The minute cron drains jobs too: as in queue(), nothing waits for the second classifier's queue.
+    }, poolSize(concurrency), undefined, waitUntilOf(ctx)); // The minute cron drains jobs too: as in queue(), nothing waits for the second classifier's queue.
   },
 } satisfies ExportedHandler<Env>;

@@ -31,12 +31,15 @@ export type GateScope = {
 };
 export type GateResult = { ok: true } | { ok: false; reasons: string[] };
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Each run of address characters is one match, an address (the domain group set) or not: a pattern that could start
+// anywhere in a run would rescan the run from every character, seconds on 100 KB. No run holds an address it failed at.
+const EMAIL = /[A-Za-z0-9._%+-]+(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g;
 const SECRET_PREFIX = /\b(?:nm_support_|nm_mbx_|nm_agent_|nm_notes_|nm_|bane_support_|bane_ops_|bane_mbx_|bane_agent_|os_agent_|whsec_|sk-ant-|bane_)[A-Za-z0-9_-]{8,}/; // bane_/os_: remove after rename cleanup
 const LONG_HEX = /\b[0-9a-f]{40,}\b/i;
 const LONG_B64 = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])/;
 /** A host under a private or reserved suffix. internal, invalid and local need a label before them (`db.local`): alone they are everyday words ("invalid recipient", "local time"). */
-const INTERNAL_HOST = /\b(?:(?:[a-z0-9-]+\.)+(?:internal|invalid|local)|(?:[a-z0-9-]+\.)*(?:svc\.cluster\.local|workers\.dev|psdb\.cloud|amazonaws\.com|hyperdrive\.local))\b/i;
+/** The labels start a run (never just after a label character, or a label and its dot), so each run is scanned once, not from every character. */
+const INTERNAL_HOST = /\b(?:svc\.cluster\.local|workers\.dev|psdb\.cloud|amazonaws\.com|hyperdrive\.local)\b|(?<![a-z0-9-]|[a-z0-9-]\.)(?:[a-z0-9-]+\.)+(?:internal|invalid|local)\b/i;
 const INTERNAL_ID = /\b(?:ws|sgr|sho|dom|wh|key|mbk|usr|conv|tkt)_[0-9a-z]{16,}\b/g;
 /** People and systems the agent never names: Nightmail staff, internal tools. */
 const STAFF_PEOPLE = ['Ryan Vogel', 'thdxr', 'R44VC0RP', 'Dax Raad'], INTERNAL_SYSTEMS = ['PlanetScale', 'Hyperdrive', 'platform_operators', 'support_grants', 'supportGate', 'operatorGate', 'SupportPlatform'];
@@ -47,7 +50,7 @@ export function gate(text: string, scope: GateScope): GateResult {
   const reasons: string[] = [];
   // Nightmail's own addresses (support, abuse, privacy, legal, security) are the contacts an answer passes on.
   const mayContain = new Set([...scope.emails, scope.supportAddress, ...Object.values(addresses), ...scope.theirs ?? []].map(e => e.toLowerCase()));
-  for (const email of text.match(EMAIL) ?? []) if (!mayContain.has(email.toLowerCase()) && !/^(?:dmarc|postmaster|bounces?)@/i.test(email) && !isExample(email)) reasons.push('email address outside the conversation');
+  for (const [email, domain] of text.matchAll(EMAIL)) if (domain && !mayContain.has(email.toLowerCase()) && !/^(?:dmarc|postmaster|bounces?)@/i.test(email) && !isExample(email)) reasons.push('email address outside the conversation');
   if (SECRET_PREFIX.test(text)) reasons.push('credential-shaped string');
   if (LONG_HEX.test(text) || LONG_B64.test(text.replace(/v=DKIM1[^`\n]*/g, ''))) reasons.push('long opaque string');
   if (INTERNAL_HOST.test(text)) reasons.push('internal hostname');

@@ -142,6 +142,29 @@ test('self-hosted DMARC: a failed lookup is never cached and keeps the last answ
   fail = false; const first = await localDmarc(name); assert.equal(first?.status, 'reject', 'The failure was not cached.');
   fail = true; assert.deepEqual(await localDmarc(name, undefined, true), first, 'A failed refresh keeps the last answer, checkedAt included.');
 });
+// Each pattern used to restart at every character of a run that held no address or host: seconds of CPU on 100 KB.
+test('redaction is linear: the output gate, log lines and bounce replies take 100 KB adversarial runs in milliseconds and redact as before', async t => {
+  const [{ gate }, { log }, { redactDiagnostic }] = await Promise.all([import('./src/output-gate.js'), import('./src/log.js'), import('./src/standing/deliverability.js')]);
+  const scope = { emails: [], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'help@support.example' };
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => { lines.push(String(line)); });
+  const note = (value: string) => { log('warn', { code: 'LOG_SCRUB_FIXTURE', note: value }); return JSON.parse(lines.at(-1)!).note as string; };
+  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334)]) {
+    const started = performance.now();
+    gate(run, scope); note(run); redactDiagnostic(run);
+    const ms = performance.now() - started;
+    assert.ok(ms < 50, `${ms.toFixed(1)} ms for ${JSON.stringify(run.slice(0, 6))}…`);
+  }
+  const outside = { ok: false, reasons: ['email address outside the conversation'] };
+  assert.deepEqual(gate(`${'a-'.repeat(50_000)} ops@elsewhere.example`, scope), outside);
+  assert.deepEqual(gate('Write to bob@example.com+ana@elsewhere.example.', scope), outside, 'An address glued to the one before it.');
+  for (const host of ['db-1.internal', 'my-workers.dev', '..db.internal']) assert.deepEqual(gate(`It runs on ${host} now.`, scope), { ok: false, reasons: ['internal hostname'] }, host);
+  // A log line keeps 2,000 characters of a string, scrubbed as if all of it were, even when redaction shrank it.
+  assert.equal(note(`${'k1'.repeat(30)} `.repeat(100) + 'to ana@example.org'), '[redacted] '.repeat(100) + 'to [email]');
+  assert.equal(note(`${'word '.repeat(1000)}ana@example.org`), 'word '.repeat(400));
+  assert.equal(redactDiagnostic('bob@example.org '.repeat(70)), '<address> '.repeat(16));
+  assert.equal(redactDiagnostic(`550 ${'x '.repeat(600)}"ana maria"@example.org`), `550 ${'x '.repeat(78)}`);
+});
 test('email preview engine: Word-only lint, Gmail account modes, safe rewrites and byte clipping', async () => {
   const { emulate, lint, PreviewLimitError } = await import('./src/email-preview/index.js');
   const source = '<!doctype html><head><style>.card {border-radius:14px;color:#123456}</style></head><body><p class="card">Receipt</p><a href="https://example.com/read">Read</a><img src="https://example.com/pixel" alt="Logo"><!--[if mso]><p style="display:grid">Word only</p><![endif]--></body>';
@@ -44976,6 +44999,17 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual([first.version, first.recipients[0].tier, first.recipients[0].inboxes], [0, 'address', [box.id]]);
         error(await local('POST', '/v1/routing/test', { envelope: { to: [box.address] }, config: { routes: [{ match: box.address, to: ['inbox:missing'] }] } }), 422, 'UNKNOWN_DESTINATION');
         error(await local('POST', '/v1/routing/test', { raw: Buffer.from('Subject: no recipients\r\n\r\n').toString('base64') }), 422, 'MISSING_RECIPIENTS');
+      });
+      await t.test('routing: a pasted message and a JSON attachment are decoded inside the isolate memory budget: full, they answer 503', async () => {
+        const [{ MEMORY_LIMITS, memoryStats, reserveMemory }, { SEND_LIMITS }] = await Promise.all([import('./src/core/isolate-memory.js'), import('./src/sending/limits.js')]);
+        const pasted = Buffer.from('To: billing@receive.example\r\nSubject: Invoice\r\n\r\nHi').toString('base64'), wait = MEMORY_LIMITS.maxWaitMs;
+        const full = await reserveMemory(SEND_LIMITS.isolateWorkingBytes - memoryStats().usedBytes, { route: 'fixture.full' });
+        try {
+          MEMORY_LIMITS.maxWaitMs = 20;
+          for (const [path, body] of [['/v1/routing/test', { raw: pasted }], ['/v1/attachments', { filename: 'held.txt', content: Buffer.from('held').toString('base64') }]] as const)
+            assert.equal(error(await local('POST', path, body), 503, 'ISOLATE_MEMORY_BUSY').retryable, true, path);
+        } finally { MEMORY_LIMITS.maxWaitMs = wait; full.release(); }
+        assert.deepEqual(ok(await local('POST', '/v1/routing/test', { raw: pasted })).recipients.map((r: Json) => r.address), ['billing@receive.example']);
       });
       await t.test('routing: restoring version N recreates routes and plans; audit records the actor and diff', async () => {
         const { version } = await call('GET', '/v1/routing');

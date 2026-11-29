@@ -31,9 +31,20 @@ function sampleRate(level: 'info' | 'warn' | 'error', fields: Record<string, unk
 // Defense in depth: callers log operations, IDs and codes, never bodies, headers, addresses or tokens. A string that
 // slips through anyway loses addresses and long credential-like runs: secrets are a prefix and 64 hex digits, while
 // IDs carry 32 and error codes are upper case (some are 40 characters long).
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+// Each run of address characters is one match, replaced only when it is an address (the domain group set): a pattern
+// that could start anywhere in a run rescans it from every character, seconds on 100 KB.
+const EMAIL = /[A-Za-z0-9._%+-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})?/g;
 const CREDENTIAL = /[A-Za-z0-9_]{40,}/g;
 const credentialLike = (run: string) => /[a-z]/.test(run) && /[0-9]/.test(run) ? '[redacted]' : run;
+const LINE_STRING = 2000;
+const scrubText = (text: string) => text.replace(EMAIL, (run, domain) => domain ? '[email]' : run).replace(CREDENTIAL, credentialLike);
+// Only the first 2000 characters are written. Neither pattern spans a space, so a prefix cut at one scrubs as the whole
+// string does; the whole string is scrubbed only when redaction shrank that prefix below what is written.
+function scrubString(value: string) {
+  const cut = value.length > 2 * LINE_STRING ? value.lastIndexOf(' ', 2 * LINE_STRING) : -1;
+  const head = cut > 0 ? scrubText(value.slice(0, cut)) : '';
+  return (head.length >= LINE_STRING ? head : scrubText(value)).slice(0, LINE_STRING);
+}
 // Only strings, numbers, booleans, plain objects and arrays are written, and every object or array in a line is one
 // scrub built itself: no method of the input is called (not slice, map or entries, which an array or proxy can
 // override) and no getter runs. An array is read by index up to 50 elements, an object by its own enumerable data
@@ -41,7 +52,7 @@ const credentialLike = (run: string) => /[a-z]/.test(run) && /[0-9]/.test(run) ?
 // throws, anything nested deeper than three levels) becomes '[object]', so no toString or toJSON is ever reached.
 const SCRUB_ITEMS = 50;
 function scrub(value: unknown, depth = 0): unknown {
-  if (typeof value === 'string') return value.replace(EMAIL, '[email]').replace(CREDENTIAL, credentialLike).slice(0, 2000);
+  if (typeof value === 'string') return scrubString(value);
   if (typeof value === 'number' || typeof value === 'boolean' || value === null || value === undefined) return value;
   if (typeof value !== 'object') return typeof value === 'bigint' ? String(value) : undefined; // Functions and symbols.
   try {
