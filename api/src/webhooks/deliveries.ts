@@ -48,9 +48,12 @@ export async function testSendingWebhook(runtime: Runtime, tx: DbExecutor, a: Ac
   return { id: deliveryId, status: 'pending' as const };
 }
 /** Retrying a sending-webhook delivery (POST /v1/webhooks/{id}/deliveries/{deliveryId}/retry, and a confirmed support action), in the caller's transaction. */
-export async function retrySendingDelivery(runtime: Runtime, tx: DbExecutor, a: Actor, webhookId: string, deliveryId: string) {
-  await getWebhook(runtime, a, webhookId, tx);
+export async function retrySendingDelivery(_runtime: Runtime, tx: DbExecutor, a: Actor, webhookId: string, deliveryId: string) {
+  const [endpoint] = await tx.select().from(webhooks).where(and(scoped(webhooks, a), eq(webhooks.id, webhookId))).for('share');
+  if (!endpoint) return notFound('Webhook');
+  if (endpoint.reconfirm) throw webhookNeedsUrl();
   const [row] = await tx.select().from(deliveries).where(and(scoped(deliveries, a), eq(deliveries.webhookId, webhookId), eq(deliveries.id, deliveryId))).for('update'); if (!row) return notFound('Delivery');
+  if (endpoint.paused && !row.synthetic) throw new ApiError(409, 'ENDPOINT_PAUSED', 'Resume the webhook before retrying.');
   if (row.status === 'pending') throw new ApiError(409, 'DELIVERY_PENDING', 'This delivery already has a pending attempt.');
   const generation = row.generation + 1; await tx.update(deliveries).set({ status: 'pending', generation, updatedAt: now() }).where(eq(deliveries.id, row.id)); await enqueue(tx, { type: 'operation.webhook', workspaceId: a.workspaceId, payload: { deliveryId: row.id, generation } });
   await chargeManualDelivery(tx, a.workspaceId, 1);

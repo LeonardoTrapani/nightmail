@@ -9401,6 +9401,10 @@ describe('Hosted MCP OAuth and tools', () => {
       await run('operation.webhook');
       assert.deepEqual(posted, []);
       assert.deepEqual(await delivery(queued), { status: 'paused', last_error: 'ENDPOINT_PAUSED' });
+      const reconfirmBudget = (await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0]?.used ?? 0;
+      assert.equal(error(await local('POST', `/v1/webhooks/${made.id}/deliveries/${queued}/retry`), 409, 'WEBHOOK_URL_REQUIRED').field, 'url');
+      assert.deepEqual(await delivery(queued), { status: 'paused', last_error: 'ENDPOINT_PAUSED' });
+      assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0]?.used ?? 0, reconfirmBudget);
       // Other changes to a held webhook still work. The URL takes it over, with the resume or before it, and brings a new secret.
       assert.equal(ok(await local('PATCH', `/v1/webhooks/${made.id}`, { description: 'still held' })).paused, true);
       assert.equal(ok(await local('PATCH', `/v1/webhooks/${made.id}`, { url: hook('restated').url, paused: false })).paused, false);
@@ -26219,6 +26223,14 @@ describe('Operational configuration and public event boundaries', () => {
         const parked = ['spent', 'partial'].map(label => `whd_${unique(label).replaceAll('-', '')}`);
         for (const [i, deliveryId] of parked.entries()) await db.query(`INSERT INTO operation_deliveries(id,workspace_id,webhook_id,event_id,payload,status,attempt_count,generation,last_error,last_status_code)
           VALUES ($1,$2,$3,$4,$5,'paused',$6,2,'ENDPOINT_PAUSED',503)`, [deliveryId, runtime.config.workspaceId, endpoint.id, `evt_parked_${i}_${deliveryId}`, JSON.stringify({ id: `evt_parked_${i}_${deliveryId}`, type: 'email.delivered', createdAt: new Date().toISOString(), workspaceId: runtime.config.workspaceId, region: null, data: {} }), i === 0 ? 10 : 4]);
+        // Retrying a non-synthetic delivery on a paused endpoint refuses with 409 ENDPOINT_PAUSED without
+        // touching the delivery, enqueueing a job, or charging the manual delivery budget.
+        const manualLimit = (await import('./src/core/jobs.js')).MANUAL_DELIVERY_BUDGET;
+        await db.query('UPDATE mailbox_manual_delivery_budget SET used=$2 WHERE workspace_id=$1', [runtime.config.workspaceId, manualLimit - 1]);
+        error(await local('POST', `${path}/deliveries/${parked[0]}/retry`), 409, 'ENDPOINT_PAUSED');
+        assert.deepEqual((await db.query('SELECT status, last_error, generation FROM operation_deliveries WHERE id=$1', [parked[0]])).rows, [{ status: 'paused', last_error: 'ENDPOINT_PAUSED', generation: 2 }]);
+        assert.equal((await db.query("SELECT count(*)::int AS n FROM jobs WHERE workspace_id=$1 AND type='operation.webhook' AND status='pending'", [runtime.config.workspaceId])).rows[0].n, 0);
+        assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0].used, manualLimit - 1);
         ok(await local('PATCH', path, { paused: false }));
         assert.deepEqual((await db.query('SELECT status, last_error, generation FROM operation_deliveries WHERE id=$1', [parked[0]])).rows, [{ status: 'failed', last_error: 'WEBHOOK_RETRIES_EXHAUSTED', generation: 2 }]);
         assert.deepEqual((await db.query('SELECT status, last_error, last_status_code, generation FROM operation_deliveries WHERE id=$1', [parked[1]])).rows, [{ status: 'pending', last_error: null, last_status_code: null, generation: 3 }]);
@@ -26226,7 +26238,7 @@ describe('Operational configuration and public event boundaries', () => {
         assert.equal(resumedDetail.lastError, null);
         assert.equal(resumedDetail.lastStatusCode, null);
         assert.deepEqual((await db.query("SELECT attempts, payload->>'generation' AS generation FROM jobs WHERE workspace_id=$1 AND type='operation.webhook' AND status='pending' AND payload->>'deliveryId' = ANY($2)", [runtime.config.workspaceId, parked])).rows, [{ attempts: 4, generation: '3' }]);
-        assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0].used, (await import('./src/core/jobs.js')).MANUAL_DELIVERY_BUDGET);
+        assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0].used, manualLimit - 1);
         throw rollback;
       });
     } catch (cause) { if (cause !== rollback) throw cause; }
@@ -27476,6 +27488,69 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const priority = await run('transactional behind heads', reserve, 1);
       assert.equal(priority.report.sent, sesDailyReserve(max, percent) + 1);
       assert.deepEqual(await state(reserve), { free: 24, queued: 37, accepted: 11, oversized: 0 });
+    });
+  });
+  test('per-lane stall detection ignores concurrent progress on another lane', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local, db }) => {
+      const { runDispatcher } = await import('./src/sending/dispatcher.js');
+      const w = runtime.config.workspaceId, stallRegion = 'te-lane-stall', owner = `${w}-stall`;
+      const template = ok(await local('POST', '/v1/emails/send', mail()), 202).id, recipient = address();
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [owner]);
+      await db.query(`INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions)
+        VALUES ($1,'install_'||$1,$2,jsonb_build_array($2::text))`, [owner, stallRegion]);
+      await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains)
+        VALUES ($1||'-key',$1,'owner',$1||'-key','bane_owner','["send"]','[]')`, [owner]);
+      await db.query(`INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent)
+        VALUES ($1||'-c1',$1,$2,'subscribed')`, [owner, recipient]);
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
+        SELECT 'email_'||md5($1||n),$1,$1||'-key',$2,e.from_address,$4::jsonb,'[]','[]',e.subject,
+          jsonb_set(jsonb_set(jsonb_set(e.snapshot,'{kind}','"marketing"'::jsonb),'{region}',to_jsonb($2::text)),'{to}',$4::jsonb),e.simulated,clock_timestamp()-interval '1 hour'+n*interval '1 second'
+        FROM sending_emails e,generate_series(1,4) n WHERE e.id=$3`,
+        [owner, stallRegion, template, JSON.stringify([recipient])]);
+      const sqlText = (query: unknown): string => {
+        if (!query || typeof query !== 'object') return String(query ?? '');
+        const chunks = (query as { queryChunks?: unknown[] }).queryChunks;
+        return Array.isArray(chunks) ? chunks.map(c => typeof c === 'object' && c && 'value' in c ? String((c as { value: unknown }).value) : sqlText(c)).join('') : String(query);
+      };
+      let claimCalls = 0, leases = 0;
+      let releaseLane0Claim!: () => void; const lane1AtClaim = new Promise<void>(resolve => { releaseLane0Claim = resolve; });
+      let markLane0Claimed!: () => void; const lane0Claimed = new Promise<void>(resolve => { markLane0Claimed = resolve; });
+      const wrappedDb = new Proxy(runtime.db, {
+        get(target, prop, receiver) {
+          if (prop === 'execute') return async (query: Parameters<typeof target.execute>[0]) => {
+            const text = sqlText(query);
+            if (text.includes('FOR UPDATE SKIP LOCKED')) leases++;
+            if (text.includes('lock_timeout')) {
+              const call = ++claimCalls;
+              if (call === 1) {
+                await lane1AtClaim;
+                const result = await target.execute(query);
+                markLane0Claimed();
+                return result;
+              }
+              if (call === 2) {
+                releaseLane0Claim();
+                await lane0Claimed;
+                await new Promise(resolve => setTimeout(resolve, 0));
+                throw Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' });
+              }
+            }
+            return target.execute(query);
+          };
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const gate = { nextAllowedAt: 0, sentSinceRefresh: 0, refreshAt: Date.now() + 60_000, quota: { maxSendRate: 1000, max24HourSend: 10_000, sentLast24Hours: 0, checkedAt: Date.now() } };
+      const report = await runDispatcher({ ...runtime, db: wrappedDb }, { region: stallRegion, lanes: 2, batchSize: 2, gate, until: Date.now() + 5000 });
+      assert.equal(claimCalls, 2);
+      assert.equal(report.sent, 2, 'Lane 0 sends its two emails.');
+      assert.equal(report.deferred, 2, 'Lane 1 defers its two busy emails.');
+      assert.equal(report.batches, 3, 'Stalled lane 1 stops after its zero-advance batch instead of leasing again.');
+      assert.equal(leases, 3, 'No extra lease after stalled lane 1 stops.');
+      const rows = (await db.query(`SELECT count(*) FILTER (WHERE status='accepted')::int AS accepted,
+        count(*) FILTER (WHERE status='queued' AND lease_until IS NOT NULL)::int AS busy FROM sending_emails WHERE region=$1`, [stallRegion])).rows[0];
+      assert.deepEqual(rows, { accepted: 2, busy: 2 });
     });
   });
   test('request logs identify a rejected field without disclosing an address in its error message', async t => {

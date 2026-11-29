@@ -299,16 +299,16 @@ async function releaseLeases(runtime: Runtime, mails: Mail[], until?: number) {
 // One batch: lease up to batchSize rows and prepare them (CPU), then for each group of sendConcurrency
 // rows: one claim statement, paced provider calls, one record statement. Recording overlaps the next
 // group's claim and sends; failures surface at the end of the batch.
-async function dispatchBatch(base: Runtime, lane: Lane, leased: Leased[]): Promise<{ processed: number; blocked: boolean }> {
+async function dispatchBatch(base: Runtime, lane: Lane, leased: Leased[]): Promise<{ processed: number; blocked: boolean; advanced: number }> {
   const { gate, options, counters, phase } = lane;
-  if (!leased.length) return { processed: 0, blocked: false };
+  if (!leased.length) return { processed: 0, blocked: false, advanced: 0 };
 
   const ready = leased.filter((item): item is Leased & { owner: Owner } => item.owner !== null);
   for (const item of leased) { item.trace.shard = options.shard?.index ?? 0; if (!item.owner) logEmail(lane, item.mail, item.trace, 'deferred', 'SES_SETUP_REQUIRED'); }
   counters.claimed += leased.length;
   counters.deferred += leased.length - ready.length;
   // Only unready owner/stream pairs keep their leases as backoff. The gate still paces the region.
-  if (!ready.length) return { processed: leased.length, blocked: false };
+  if (!ready.length) return { processed: leased.length, blocked: false, advanced: 0 };
   const first = ready[0]!.owner;
   // An absolute rate override is an operator setting for their account, not a BYO customer's quota.
   if (options.accountId && !first.tenantName) lane.pacing.targetRate = undefined;
@@ -337,14 +337,14 @@ async function dispatchBatch(base: Runtime, lane: Lane, leased: Leased[]): Promi
           await releaseLeases(base, ready.map(item => item.mail));
           if (failure) throw failure.error;
           counters.quotaRetryAt = Math.min(counters.quotaRetryAt ?? Infinity, Date.now() + QUOTA_RETRY_MS);
-          return { processed: 0, blocked: true };
+          return { processed: 0, blocked: true, advanced: 0 };
         }
       }
       await options.onGate?.(gate);
     }
   }
   const result = await dispatchReady(base,lane,ready);
-  return { processed: result.blocked ? 0 : leased.length, blocked: result.blocked };
+  return { processed: result.blocked ? 0 : leased.length, blocked: result.blocked, advanced: result.advanced };
 }
 
 async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner: Owner })[]) {
@@ -356,10 +356,12 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
     counters.claimed -= ready.length;
     counters.deferred += ready.length;
     log('warn', { code: 'SES_DAILY_QUOTA_EXHAUSTED', region: options.region });
-    return { processed: 0, blocked: true };
+    return { processed: 0, blocked: true, advanced: 0 };
   }
   const loadAttachments = batchAttachments(base, ready), readsBefore = attachmentReads();
   const unscreened: Mail[] = [], linkWaiting: Mail[] = [], storageWaiting: Mail[] = [];
+  let advanced = 0;
+  const advance = (count = 1) => { advanced += count; lane.advanced += count; };
   const prepare = async (item: typeof ready[number]) => {
     try {
       // While storage is down, attachment mail waits without asking it again.
@@ -379,13 +381,13 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
     }
     catch (error) {
       if (error instanceof ModuleLoadError) { await releaseLeases(base, [item.mail]); throw error; }
-      if (error instanceof HeldForScreen) { unscreened.push(item.mail); counters.deferred++; lane.advanced++; logEmail(lane, item.mail, item.trace, 'deferred', 'SCREEN_REQUIRED'); return; }
+      if (error instanceof HeldForScreen) { unscreened.push(item.mail); counters.deferred++; advance(); logEmail(lane, item.mail, item.trace, 'deferred', 'SCREEN_REQUIRED'); return; }
       // A campaign launched before link hosts whose sending domain has none active yet (src/domains/link-domains.ts): the email
       // stays queued, as its campaign waits, and is tried again in 15 minutes instead of failing.
-      if (error instanceof ApiError && error.code === 'LINK_RECORD_REQUIRED') { linkWaiting.push(item.mail); counters.deferred++; lane.advanced++; logEmail(lane, item.mail, item.trace, 'deferred', 'LINK_RECORD_REQUIRED'); return; }
+      if (error instanceof ApiError && error.code === 'LINK_RECORD_REQUIRED') { linkWaiting.push(item.mail); counters.deferred++; advance(); logEmail(lane, item.mail, item.trace, 'deferred', 'LINK_RECORD_REQUIRED'); return; }
       // Object storage is down (src/adapters/storage.ts): the email waits out the shard's storage backoff below.
-      if (error instanceof ApiError && error.code === 'STORAGE_TEMPORARILY_UNAVAILABLE') { storageWaiting.push(item.mail); counters.deferred++; lane.advanced++; logEmail(lane, item.mail, item.trace, 'deferred', error.code); return; }
-      counters.skipped++; lane.advanced++;
+      if (error instanceof ApiError && error.code === 'STORAGE_TEMPORARILY_UNAVAILABLE') { storageWaiting.push(item.mail); counters.deferred++; advance(); logEmail(lane, item.mail, item.trace, 'deferred', error.code); return; }
+      counters.skipped++; advance();
       logEmail(lane, item.mail, item.trace, await rejectPreflight(item.owner.runtime, item.mail, error), error instanceof ApiError ? error.code : 'DISPATCH_PREFLIGHT_FAILED');
     }
   };
@@ -401,7 +403,7 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
           // object never holds the page, and ordinary campaign pages share the
           // claim and result writer instead of issuing one claim per object.
           if(coalesce && !finished) await Promise.race([workers,new Promise(resolve=>setTimeout(resolve,10))]);
-          await dispatchPrepared(base,lane,available.splice(0));
+          advanced += await dispatchPrepared(base,lane,available.splice(0));
         }
         else await new Promise<void>(resolve=>{notify=resolve;});
       }
@@ -427,7 +429,7 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
           for (const group of chunk(page,options.sendConcurrency)) {
             for(const p of await Promise.all(group.map(prepare))) if(p) prepared.push(p);
           }
-          await dispatchPrepared(base,lane,prepared);
+          advanced += await dispatchPrepared(base,lane,prepared);
         } else await streamPage(page,true);
       });}finally{lane.attachmentBytes-=bytes;lane.bytesReleased=undefined;lane.notifyBytes?.();lane.notifyBytes=undefined;}
       page=[];bytes=0;files=0;content=0;
@@ -440,7 +442,7 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
     if(page.length)await flush();
   } else {
     const prepared = await phase('prepare', () => Promise.all(ready.map(prepare)));
-    await dispatchPrepared(base, lane, prepared.filter((item): item is Prepared => item !== undefined));
+    advanced += await dispatchPrepared(base, lane, prepared.filter((item): item is Prepared => item !== undefined));
   }
   if (unscreened.length) await base.db.execute(sql`UPDATE sending_emails e SET screened = false, lease_until = NULL
     FROM jsonb_to_recordset(${JSON.stringify(unscreened.map(m => ({ workspace_id: m.workspaceId, id: m.id, version: m.dispatchVersion, status: 'queued' })))}::jsonb) x(workspace_id text, id text, version int, status text)
@@ -459,7 +461,7 @@ async function dispatchReady(base: Runtime, lane: Lane, ready: (Leased & { owner
     counters.paceRetryAt = Math.min(counters.paceRetryAt ?? Infinity, until);
     await releaseLeases(base, storageWaiting, until);
   } else if (attachmentReads() > readsBefore) { delete gate.storageUntil; delete gate.storageStreak; }
-  return { processed: ready.length, blocked: false };
+  return { processed: ready.length, blocked: false, advanced };
 }
 const logLost = (count:number) => log('warn', { code:'DISPATCH_CLAIM_LOST', count, message:'Rows changed between lease and claim; they will be reconsidered on the next pass.' });
 async function recordBatch(base: Runtime,lane: Lane,outcomes: Outcome[]) {
@@ -493,8 +495,9 @@ function schedulePartialFlush(flush: () => void) {
   return () => clearTimeout(timer);
 }
 async function dispatchPrepared(base: Runtime, lane: Lane, prepared: Prepared[]) {
-  if (!prepared.length) return;
+  if (!prepared.length) return 0;
   const {gate, options, counters, phase} = lane;
+  let advanced = 0;
   const pendingRecords: Promise<void>[] = [];
   const delayed: Mail[] = [], unpaced: Mail[] = [], busy: Mail[] = [];
   // When mail a busy claim gave back is due again, and the run's wake with it: the run ends idle, not polling for it.
@@ -556,6 +559,7 @@ async function dispatchPrepared(base: Runtime, lane: Lane, prepared: Prepared[])
       busyWake();
       continue;
     }
+    advanced += group.length;
     lane.advanced += group.length;
     if (webhooks) pendingRecords.push(wakeWebhooks(base,webhooks));
     for(const item of group) if(statuses.get(item.mail.id)==='queued') {
@@ -603,6 +607,7 @@ async function dispatchPrepared(base: Runtime, lane: Lane, prepared: Prepared[])
   if (direct.length) await releaseLeases(base, direct, counters.quotaRetryAt);
   if (busy.length) await releaseLeases(base, busy, busyUntil);
   await Promise.all(pendingRecords);
+  return advanced;
 }
 async function flushFinishing(runtime: Runtime, lane: Lane) {
   if (!lane.finishing.size) return;
@@ -684,15 +689,15 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   let blocked = false;
   const drainLane = async (batch: Leased[]) => {
     for (;;) {
-      const advanced = lane.advanced, caps = leaseAllowance.get(batch);
-      const { processed, blocked: exhausted } = await dispatchBatch(runtime, lane, batch);
+      const caps = leaseAllowance.get(batch);
+      const { processed, blocked: exhausted, advanced } = await dispatchBatch(runtime, lane, batch);
       counters.batches++;
       if (exhausted) blocked = true;
       if (processed || gate.ownerCursor) await options.onGate?.(gate);
       // A batch that advanced nothing (every row released unchanged) would come back from the
       // next lease as it was, unless the owner cursor moves on to other owners or the allowance
       // now skips what it could not afford. Whatever the batch size or owner count, end there.
-      const stalled = batch.length > 0 && lane.advanced === advanced && !gate.ownerCursor && !tighter(allowance(), caps);
+      const stalled = batch.length > 0 && advanced === 0 && !gate.ownerCursor && !tighter(allowance(), caps);
       // A short batch means the queue is draining: settle completed campaigns before this lane stops.
       if (blocked || stalled || batch.length < lane.options.batchSize && (!gate.ownerCursor || gate.nextAllowedAt>=Date.now()+MAX_PRE_SEND_MS || dailyRemaining(gate)<=0)) { await flushFinishing(runtime, lane); return; }
       if (options.until !== undefined && Date.now() >= options.until || options.stop?.()) { counters.idle = false; await flushFinishing(runtime, lane); return; }
