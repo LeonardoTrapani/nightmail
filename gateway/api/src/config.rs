@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use axum::http::uri::{Authority, Uri};
+use serde_json::Value;
 use tokio_postgres::config::{Host, SslMode, SslNegotiation};
 use tokio_rustls::rustls::pki_types::ServerName;
 
@@ -27,6 +28,8 @@ pub struct Owned {
     pub account_issuer: String,
     pub multi_tenant: bool,
     pub allowed_subjects: Vec<String>,
+    /// NIGHTMAIL_RS_SENDS=self-hosted-simulated: this server answers the sends it owns (routes.rs).
+    pub sends: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,13 +153,68 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
             allowed_subjects.push(subject.to_owned());
         }
     }
-    Ok(Connection::load(&env)?.map(|connection| Owned {
+    let connection = Connection::load(&env)?;
+    let sends = sends(&env, connection.is_some())?;
+    Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
         account_issuer,
         multi_tenant,
         allowed_subjects,
+        sends,
     }))
+}
+
+const SENDS: &str = "NIGHTMAIL_RS_SENDS";
+
+/// NIGHTMAIL_RS_SENDS: unset, every send passes through and nothing below is read. "self-hosted-simulated" needs the
+/// database, and refuses to start where TypeScript would give its admission a policy other than the generated one
+/// (fixtures/send/policy.json startup): a mode setting outside its defaults (MULTI_TENANT and ENABLE_LIVE_SES unset or
+/// "false"), or a refused setting present with any value, empty included. Any other value refuses to start.
+fn sends(env: &impl Fn(&str) -> Option<OsString>, database: bool) -> Result<bool, Invalid> {
+    let Some(value) = env(SENDS) else {
+        return Ok(false);
+    };
+    // Every key of the generated policy must be one this server says how it keeps (admit.rs POLICY_KEYS).
+    let handled = crate::admit::POLICY.as_ref().is_some_and(|policy| {
+        policy.keys().all(|key| {
+            crate::admit::POLICY_KEYS
+                .iter()
+                .any(|(known, _)| known == key)
+        })
+    });
+    if value != "self-hosted-simulated" || !database || !handled {
+        return Err(Invalid(SENDS));
+    }
+    let file: Value =
+        serde_json::from_str(crate::admit::POLICY_FILE).map_err(|_| Invalid(SENDS))?;
+    let startup = &file["startup"];
+    let (Some(modes), Some(refused)) = (startup["mode"].as_object(), startup["refuse"].as_object())
+    else {
+        return Err(Invalid(SENDS));
+    };
+    for (name, mode) in modes {
+        let defaults = mode["default"].as_array().ok_or(Invalid(SENDS))?;
+        let default = |text: &str| defaults.iter().any(|value| value == text);
+        let kept = match env(name) {
+            None => default("(absent)"),
+            Some(value) => value
+                .to_str()
+                .is_some_and(|value| value != "(absent)" && default(value)),
+        };
+        if !kept {
+            return Err(named(name));
+        }
+    }
+    match refused.keys().find(|name| env(name).is_some()) {
+        Some(name) => Err(named(name)),
+        None => Ok(true),
+    }
+}
+
+/// The variable a start-up rule of the fixture names. Once per process, on the way out.
+fn named(name: &str) -> Invalid {
+    Invalid(Box::leak(name.to_owned().into_boxed_str()))
 }
 
 fn https(text: &str) -> bool {
@@ -551,6 +609,125 @@ mod tests {
             }
         }
         assert_eq!(load(&[]), Err(Invalid("NIGHTMAIL_TS_UPSTREAM")));
+    }
+
+    const SENDS_ON: (&str, &str) = ("NIGHTMAIL_RS_SENDS", "self-hosted-simulated");
+
+    fn startup() -> Value {
+        let file: Value = serde_json::from_str(crate::admit::POLICY_FILE).unwrap();
+        file["startup"].clone()
+    }
+
+    fn sends(vars: &[(&str, &str)]) -> Result<bool, Invalid> {
+        let mut all = vec![UPSTREAM, LOCAL];
+        all.extend_from_slice(vars);
+        load(&all).map(|config| config.owned.unwrap().sends)
+    }
+
+    #[test]
+    fn sends_are_off_unless_asked_for_and_then_need_the_database() {
+        assert_eq!(sends(&[]), Ok(false));
+        assert_eq!(sends(&[SENDS_ON]), Ok(true));
+        assert_eq!(
+            load(&[UPSTREAM, SENDS_ON]),
+            Err(Invalid("NIGHTMAIL_RS_SENDS"))
+        );
+        for value in [
+            "",
+            "on",
+            "true",
+            "Self-hosted-simulated",
+            "self-hosted-simulated ",
+            "self-hosted",
+            "hosted",
+        ] {
+            assert_eq!(
+                sends(&[("NIGHTMAIL_RS_SENDS", value)]),
+                Err(Invalid("NIGHTMAIL_RS_SENDS")),
+                "{value:?}"
+            );
+        }
+        // Off, none of the start-up rules is read: today's behaviour.
+        let mut every = vec![("MULTI_TENANT", "true"), ("ENABLE_LIVE_SES", "true")];
+        for name in startup()["refuse"].as_object().unwrap().keys() {
+            every.push((String::leak(name.clone()), "1"));
+        }
+        assert_eq!(sends(&every), Ok(false));
+    }
+
+    /// Generated from policy.json: every value outside a mode's defaults refuses, every default starts.
+    #[test]
+    fn each_mode_setting_starts_only_at_its_defaults() {
+        let modes = startup()["mode"].as_object().unwrap().clone();
+        for name in ["MULTI_TENANT", "ENABLE_LIVE_SES"] {
+            assert!(modes.contains_key(name), "{name}");
+        }
+        for (name, mode) in &modes {
+            let name: &'static str = String::leak(name.clone());
+            for value in mode["other"].as_object().unwrap().keys() {
+                assert_eq!(
+                    sends(&[SENDS_ON, (name, value)]),
+                    Err(Invalid(name)),
+                    "{name}={value:?}"
+                );
+            }
+            for value in mode["default"].as_array().unwrap() {
+                let value = value.as_str().unwrap();
+                let vars: &[(&str, &str)] = if value == "(absent)" {
+                    &[SENDS_ON]
+                } else {
+                    &[SENDS_ON, (name, value)]
+                };
+                assert_eq!(sends(vars), Ok(true), "{name}={value:?}");
+            }
+        }
+    }
+
+    /// Generated from policy.json: a refused setting stops the start with its example and with an empty value; an ignored
+    /// one does not.
+    #[test]
+    fn refused_settings_stop_the_start_and_ignored_ones_do_not() {
+        let startup = startup();
+        let refused = startup["refuse"].as_object().unwrap();
+        assert!(!refused.is_empty());
+        for (name, rule) in refused {
+            let name: &'static str = String::leak(name.clone());
+            for value in [rule["example"].as_str().unwrap(), ""] {
+                assert_eq!(
+                    sends(&[SENDS_ON, (name, value)]),
+                    Err(Invalid(name)),
+                    "{name}={value:?}"
+                );
+            }
+        }
+        let ignored = startup["ignored"].as_object().unwrap();
+        assert!(!ignored.is_empty());
+        for name in ignored.keys() {
+            for value in ["", "true", "https://mail.example.org"] {
+                assert_eq!(
+                    sends(&[SENDS_ON, (name, value)]),
+                    Ok(true),
+                    "{name}={value:?}"
+                );
+            }
+        }
+        // Every setting that feeds the policy is a mode, refused or ignored: none is left undecided.
+        let file: Value = serde_json::from_str(crate::admit::POLICY_FILE).unwrap();
+        for (key, names) in file["settings"].as_object().unwrap() {
+            let Some(names) = names.as_array() else {
+                continue;
+            };
+            for name in names {
+                let name = name.as_str().unwrap();
+                let decided = ["mode", "refuse", "ignored"]
+                    .iter()
+                    .any(|kind| startup[kind].get(name).is_some());
+                assert!(
+                    decided,
+                    "policy.{key} is fed by {name}, which no start-up rule names"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

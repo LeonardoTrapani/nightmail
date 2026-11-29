@@ -29,8 +29,6 @@ const FLUSH: Duration = Duration::from_secs(20);
 const RESTING_TICKS: u64 = 3;
 /// The whole write, the connection included. Postgres itself gives up after a second for a lock and three for the statement.
 const DEADLINE: Duration = Duration::from_secs(5);
-/// The key of the one route this server answers: method and route template.
-const ROUTE: &str = "GET /v1/emails/:id";
 
 /// One row of the batch, with the keys in the order flushCounters writes them.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -92,10 +90,12 @@ impl Pending {
         }
     }
 
-    /// countRequest for an answer this server made. Every 5xx this route gives is an unexpected failure, for which app.ts
-    /// onError writes an error line first; the counters count that line by its code (log.ts onErrorLine) before the request.
+    /// countRequest for an answer this server made, `route` its method and route template. A 5xx that is not one of
+    /// TypeScript's own ApiErrors is an unexpected failure, for which app.ts onError writes an error line first; the
+    /// counters count that line by its code (log.ts onErrorLine) before the request.
     fn count(
         &mut self,
+        route: &str,
         status: u16,
         took: Duration,
         workspace: Option<&str>,
@@ -104,13 +104,14 @@ impl Pending {
         let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         let failed = status >= 500;
         let code = failure.map_or("UNKNOWN_ERROR", |failure| failure.code);
-        if failed {
+        if failed && !failure.is_some_and(|failure| failure.known) {
             self.add("error", code, 0, None);
         }
-        self.add("route", ROUTE, u64::from(failed), Some(ms));
+        self.add("route", route, u64::from(failed), Some(ms));
         let class = (status / 100).clamp(1, 5);
         self.add("status", &format!("{class}xx"), u64::from(failed), Some(ms));
-        if let Some(workspace) = workspace.filter(|workspace| !workspace.is_empty()) {
+        let read = route.starts_with("GET ") || route.starts_with("HEAD ");
+        if let Some(workspace) = workspace.filter(|workspace| read && !workspace.is_empty()) {
             self.add("read", workspace, 0, None);
         }
         if failed {
@@ -158,12 +159,14 @@ impl Counters {
     /// One request this server answered, as its request line describes it.
     pub fn count(
         &self,
+        route: &str,
         status: u16,
         took: Duration,
         workspace: Option<&str>,
         failure: Option<&Failure>,
     ) {
-        self.lock().pending.count(status, took, workspace, failure);
+        let mut state = self.lock();
+        state.pending.count(route, status, took, workspace, failure);
     }
 
     /// The batch of tick `tick`, if one is due: taken out at once, so no request waits for the write.
@@ -224,6 +227,38 @@ mod tests {
     use axum::http::StatusCode;
     use tokio::sync::{mpsc, oneshot};
 
+    const ROUTE: &str = "GET /v1/emails/:id";
+
+    #[test]
+    fn a_send_counts_no_read_and_no_error_line_for_typescripts_own_refusals() {
+        let mut pending = Pending::default();
+        let refused = Failure::known(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REGION_SETTINGS_NOT_INITIALIZED",
+            "x",
+        );
+        let route = "POST /v1/emails/send";
+        pending.count(route, 202, Duration::ZERO, Some("ws_1"), None);
+        pending.count(route, 503, Duration::ZERO, Some("ws_1"), Some(&refused));
+        pending.count(route, 500, Duration::ZERO, None, Some(&Failure::internal()));
+        let rows: Vec<_> = pending
+            .rows
+            .iter()
+            .map(|row| (row.kind.as_str(), row.key.as_str(), row.n))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("route", route, 3),
+                ("status", "2xx", 1),
+                ("status", "5xx", 2),
+                ("code", "REGION_SETTINGS_NOT_INITIALIZED", 1),
+                ("error", "INTERNAL_ERROR", 1),
+                ("code", "INTERNAL_ERROR", 1),
+            ]
+        );
+    }
+
     fn failure(status: u16, code: &'static str, sqlstate: Option<&str>) -> Failure {
         let status = StatusCode::from_u16(status).unwrap();
         let mut failure = Failure::new(status, code, "never counted");
@@ -243,6 +278,7 @@ mod tests {
     fn count(pending: &mut Pending, (status, ms, workspace, code, sqlstate): Request) {
         let failure = code.map(|code| failure(status, code, sqlstate));
         pending.count(
+            ROUTE,
             status,
             Duration::from_millis(ms),
             workspace,
@@ -347,7 +383,7 @@ mod tests {
         }
         let mut pending = Pending::default();
         // Whole milliseconds, cut as the request line cuts them.
-        pending.count(200, Duration::from_micros(5_999), None, None);
+        pending.count(ROUTE, 200, Duration::from_micros(5_999), None, None);
         let route = &pending.rows[0];
         assert_eq!((route.ms, route.slowest), (5, 5));
         assert_eq!(route.hist.as_ref().unwrap()[0], 1);
@@ -357,7 +393,7 @@ mod tests {
     fn past_500_keys_a_kind_shares_one_row() {
         let mut pending = Pending::default();
         for n in 0..600 {
-            pending.count(200, Duration::ZERO, Some(&format!("ws_{n}")), None);
+            pending.count(ROUTE, 200, Duration::ZERO, Some(&format!("ws_{n}")), None);
         }
         assert_eq!(pending.rows.len(), 501);
         assert_eq!(pending.rows[499].key, "ws_497");
@@ -365,7 +401,7 @@ mod tests {
         let other = (other.kind.as_str(), other.key.as_str(), other.n);
         assert_eq!(other, ("read", "other", 102));
         // A key counted before the cap keeps its row.
-        pending.count(200, Duration::ZERO, Some("ws_0"), None);
+        pending.count(ROUTE, 200, Duration::ZERO, Some("ws_0"), None);
         assert_eq!((pending.rows[2].n, pending.rows.len()), (2, 501));
     }
 
@@ -373,11 +409,11 @@ mod tests {
     fn a_workspace_that_read_less_than_once_a_second_is_not_written() {
         let mut pending = Pending::default();
         for _ in 0..19 {
-            pending.count(200, Duration::ZERO, Some("ws_1"), None);
+            pending.count(ROUTE, 200, Duration::ZERO, Some("ws_1"), None);
         }
         let missing = failure(404, "NOT_FOUND", None);
         for _ in 0..20 {
-            pending.count(404, Duration::ZERO, Some("ws_2"), Some(&missing));
+            pending.count(ROUTE, 404, Duration::ZERO, Some("ws_2"), Some(&missing));
         }
         let rows = pending.into_rows().into_iter();
         let kept: Vec<_> = rows.map(|row| (row.kind, row.key)).collect();
@@ -427,7 +463,7 @@ mod tests {
         let mut pending = Pending::default();
         let names: Vec<_> = (0..600).map(|n| format!("ws_{n}")).collect();
         for name in &names {
-            pending.count(200, Duration::from_millis(1), Some(name), None);
+            pending.count(ROUTE, 200, Duration::from_millis(1), Some(name), None);
         }
         let last = (500, 2, Some("ws_x"), Some("INTERNAL_ERROR"), Some("42P01"));
         count(&mut pending, last);
@@ -437,7 +473,7 @@ mod tests {
     fn reads(requests: usize) -> Counters {
         let counters = Counters::default();
         for _ in 0..requests {
-            counters.count(200, Duration::ZERO, Some("ws_1"), None);
+            counters.count(ROUTE, 200, Duration::ZERO, Some("ws_1"), None);
         }
         counters
     }
@@ -495,7 +531,7 @@ mod tests {
         assert!(counters.counted().is_empty(), "dropped");
         // Its connection is closed: a request must never queue behind the refused transaction's rollback.
         assert_eq!(db.connections(), 0);
-        counters.count(200, Duration::ZERO, None, None);
+        counters.count(ROUTE, 200, Duration::ZERO, None, None);
         for tick in [1, 2] {
             assert_eq!(
                 counters.flush(&db, tick, SECOND).await,

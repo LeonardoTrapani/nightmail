@@ -2,6 +2,7 @@
 
 use std::error::Error as _;
 use std::io;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -186,17 +187,191 @@ pub static HEALTH_MINUTES: Statement = Statement {
         hist=CASE WHEN m.hist IS NULL THEN excluded.hist WHEN excluded.hist IS NULL THEN m.hist ELSE ARRAY(SELECT a+b FROM unnest(m.hist,excluded.hist) WITH ORDINALITY u(a,b,i) ORDER BY i) END",
 };
 
-/// Everything this server sends, for `--check-statements`.
-pub static STATEMENTS: [&Statement; 4] = [
-    &KEY_GET_EMAIL,
-    &GRANT_GET_EMAIL,
-    &HEALTH_LIMITS,
-    &HEALTH_MINUTES,
+/// The send's path: its Idempotency-Key claims are scoped to it.
+pub const SEND_PATH: &str = "/v1/emails/send";
+
+/// TypeScript's one-statement send admission from submitted_rows up to its final SELECT, as api/scripts/rust-send-fixtures.ts
+/// generates it (never edited here; an acceptance test fails when it is stale). The first line is the generator's comment.
+const SEND_KEY_FIXTURE: &str = include_str!("../fixtures/send/statement-key.sql");
+const SEND_NOKEY_FIXTURE: &str = include_str!("../fixtures/send/statement-nokey.sql");
+
+/// A fixture's SQL: everything after its header comment line.
+fn fixture_sql(file: &'static str) -> &'static str {
+    file.split_once('\n').map_or("", |(_, sql)| sql)
+}
+
+/// S1's head: the lock deadline, the key and its charge (credentialCtes and apiKeyRow of api/src/auth/keys.ts, as getEmail
+/// has them, so the row says why a key did not work), then principal as TypeScript's one-statement path names it.
+///
+/// No admission without a working key no approval stands behind: chargeable holds a row only for a key that has not
+/// ended and has no grant (the CASE decides that before the idempotency gate is asked). budget_charge and budget read
+/// chargeable alone, and touched joins budget, so for an ended or grant-backed key nothing is charged or touched, and
+/// principal's used is NULL. The fixture's state CTE answers a NULL used with {busy} before it would call
+/// send_admission, raw_submitted keeps only a decision that says allowed, and every write after it (the email row, links,
+/// tokens) reads raw_submitted: so nothing is claimed, decided or written. The 5 s lock deadline is the first CTE, which
+/// the key lookup selects from, transaction-local to the statement's own implicit transaction.
+macro_rules! send_head {
+    ($gate:literal, $clock:literal) => {
+        concat!(
+            r#"/* send admission: idempotency claim, send_admission, the send's rows (named first: pg_stat_activity keeps a statement's first 1 KB) */
+  WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+  credential AS MATERIALIZED (
+  SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
+    k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+  AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
+      (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
+  FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  WHERE k.hash = $2), chargeable AS MATERIALIZED (
+      SELECT workspace_id, key_id, max_requests FROM credential WHERE "#,
+            $gate,
+            r#"
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
+    ), touched AS (
+      UPDATE "api_keys" k SET last_used_at = "#,
+            $clock,
+            r#"::timestamptz FROM credential, budget WHERE k.id = credential.id
+        AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+    ), principal AS MATERIALIZED (SELECT k.*,b.used FROM credential k LEFT JOIN budget b ON true),
+  "#
+        )
+    };
+}
+
+/// S1's final SELECT: the key's facts, its charge, the decision and the recipients refused. It never names touched.
+const SEND_FINAL: &str = "  SELECT k.workspace_id, k.permissions, k.domains, k.grant_id, k.agent_setup, k.expires_at, k.revoked_at, k.revoked_via, k.ended,
+    k.max_requests, k.used, k.s, (SELECT jsonb_agg(to_jsonb(i)) FROM ineligible i) AS ineligible
+  FROM state k";
+
+fn send_statement(
+    name: &'static str,
+    head: &str,
+    fixture: &'static str,
+    params: &'static [Type],
+) -> Statement {
+    let sql = format!("{head}{}{SEND_FINAL}", fixture_sql(fixture));
+    Statement {
+        name,
+        // Made once per process.
+        sql: Box::leak(sql.into_boxed_str()),
+        params,
+    }
+}
+
+/// S1 with an Idempotency-Key, placeholders as TypeScript numbers them: $1 the minute budget, $2 the key's hash, $3 the
+/// path and $4 the key (the gate), $5 the clock, $6 rows, $7-$10 the path and key again, $11 the request hash, $12 the
+/// policy, $13 the claim, $14 simulated, $15 the status, $16 scheduled_at (NULL).
+pub static SEND_KEY: LazyLock<Statement> = LazyLock::new(|| {
+    let head = send_head!(
+        "CASE WHEN credential.ended OR credential.grant_id IS NOT NULL THEN false
+        WHEN NOT (credential.permissions ?| ARRAY['manage','send']) THEN true
+        ELSE idempotency_admits(credential.workspace_id, credential.id, $3, $4) END",
+        "$5"
+    );
+    send_statement("send_key", head, SEND_KEY_FIXTURE, SEND_KEY_PARAMS)
+});
+const SEND_KEY_PARAMS: &[Type] = &[
+    Type::INT4,
+    Type::TEXT,
+    Type::TEXT,
+    Type::TEXT,
+    Type::TEXT,
+    Type::JSONB,
+    Type::TEXT,
+    Type::TEXT,
+    Type::TEXT,
+    Type::TEXT,
+    Type::TEXT,
+    Type::JSONB,
+    Type::JSONB,
+    Type::BOOL,
+    Type::TEXT,
+    Type::TEXT,
 ];
+
+/// S1 without one: $1 the minute budget, $2 the key's hash, $3 the clock, $4 rows, $5 the policy, $6 simulated, $7 the
+/// status, $8 scheduled_at (NULL).
+pub static SEND_NOKEY: LazyLock<Statement> = LazyLock::new(|| {
+    let head = send_head!("NOT credential.ended AND credential.grant_id IS NULL", "$3");
+    send_statement("send_nokey", head, SEND_NOKEY_FIXTURE, SEND_NOKEY_PARAMS)
+});
+const SEND_NOKEY_PARAMS: &[Type] = &[
+    Type::INT4,
+    Type::TEXT,
+    Type::TEXT,
+    Type::JSONB,
+    Type::JSONB,
+    Type::BOOL,
+    Type::TEXT,
+    Type::TEXT,
+];
+
+/// S2, api/src/server.ts runtime.dispatch: the dispatcher's wake for a newly queued transactional send. Parameter:
+/// dispatchWakeKey (api/src/sending/dispatcher.ts), the account or nothing, a colon and the region.
+pub static SEND_WAKE: Statement = Statement {
+    name: "send_wake",
+    params: &[Type::TEXT],
+    sql: "SELECT pg_notify('bane_priority', $1)",
+};
+
+/// Postgres's jit setting, read once at start when sends are on (admit.rs check_jit). A JIT-compiled S1 costs about 50 ms
+/// a send: it is sent unnamed, so planned (and compiled) every time.
+pub static JIT_SETTING: Statement = Statement {
+    name: "jit_setting",
+    params: &[],
+    sql: "SELECT current_setting('jit') AS jit",
+};
+
+/// Everything this server sends, for `--check-statements`.
+pub fn statements() -> [&'static Statement; 8] {
+    [
+        &KEY_GET_EMAIL,
+        &GRANT_GET_EMAIL,
+        LazyLock::force(&SEND_KEY),
+        LazyLock::force(&SEND_NOKEY),
+        &SEND_WAKE,
+        &HEALTH_LIMITS,
+        &HEALTH_MINUTES,
+        &JIT_SETTING,
+    ]
+}
+
+/// What S1's one row says: the key, the decision (state.s) and the recipients the send can't go to.
+#[derive(Debug)]
+pub struct SendRow {
+    pub key: KeyRow,
+    pub decision: Option<Value>,
+    pub ineligible: Option<Value>,
+}
+
+/// What S1 is given beyond the key: the rows, the policy and, with an Idempotency-Key, the key, the request hash and
+/// the claim.
+pub struct Admission<'a> {
+    pub rows: &'a Value,
+    pub policy: &'a Value,
+    pub claim: Option<(&'a str, &'a str, &'a Value)>,
+}
 
 pub struct Database {
     pool: Pool,
     statements: Statements,
+    /// How long a request waits for a connection.
+    checkout: Duration,
 }
 
 impl Database {
@@ -223,11 +398,18 @@ impl Database {
         Some(Self {
             pool: pool.build().ok()?,
             statements: connection.statements,
+            checkout: CHECKOUT_TIMEOUT,
         })
     }
 
+    /// The same with a shorter wait for a connection: a test's.
+    #[cfg(test)]
+    pub fn with_checkout(self, checkout: Duration) -> Self {
+        Self { checkout, ..self }
+    }
+
     async fn connection(&self) -> Result<Object, Failure> {
-        match timeout(CHECKOUT_TIMEOUT, self.pool.get()).await {
+        match timeout(self.checkout, self.pool.get()).await {
             Ok(Ok(connection)) => Ok(connection),
             Ok(Err(deadpool_postgres::PoolError::Backend(error))) => Err(failure(&error)),
             Ok(Err(_)) => Err(Failure::internal()),
@@ -281,6 +463,65 @@ impl Database {
         let values: [&(dyn ToSql + Sync); 4] = [&rate_limit, &key_hash, &clock::now_iso(), &id];
         let rows = self.query(&KEY_GET_EMAIL, &values).await?;
         rows.first().map(key_row).transpose()
+    }
+
+    /// S1: sent once, never retried. Nothing without a row (an unknown key).
+    pub async fn send_admission(
+        &self,
+        rate_limit: i32,
+        key_hash: &str,
+        admission: &Admission<'_>,
+    ) -> Result<Option<SendRow>, Failure> {
+        let clock = clock::now_iso();
+        let (simulated, status, scheduled_at) = (true, "queued", None::<&str>);
+        let rows = match admission.claim {
+            Some((key, hash, claim)) => {
+                let values: [&(dyn ToSql + Sync); 16] = [
+                    &rate_limit,
+                    &key_hash,
+                    &SEND_PATH,
+                    &key,
+                    &clock,
+                    admission.rows,
+                    &SEND_PATH,
+                    &key,
+                    &SEND_PATH,
+                    &key,
+                    &hash,
+                    admission.policy,
+                    claim,
+                    &simulated,
+                    &status,
+                    &scheduled_at,
+                ];
+                self.query(&SEND_KEY, &values).await?
+            }
+            None => {
+                let values: [&(dyn ToSql + Sync); 8] = [
+                    &rate_limit,
+                    &key_hash,
+                    &clock,
+                    admission.rows,
+                    admission.policy,
+                    &simulated,
+                    &status,
+                    &scheduled_at,
+                ];
+                self.query(&SEND_NOKEY, &values).await?
+            }
+        };
+        rows.first().map(send_row).transpose()
+    }
+
+    /// The jit setting, as current_setting gives it.
+    pub async fn jit(&self) -> Result<Option<String>, Failure> {
+        let rows = self.query(&JIT_SETTING, &[]).await?;
+        rows.first().map(|row| column(row, "jit")).transpose()
+    }
+
+    /// S2.
+    pub async fn send_wake(&self, key: &str) -> Result<(), Failure> {
+        self.query(&SEND_WAKE, &[&key]).await.map(drop)
     }
 
     /// Nothing when the approval is not active.
@@ -340,7 +581,7 @@ impl Database {
         let code = |failure: Failure| failure.database_code.unwrap_or_else(|| "-----".into());
         let connection = self.connection().await;
         let connection = connection.map_err(|failed| format!("connect {}", code(failed)))?;
-        for statement in STATEMENTS {
+        for statement in statements() {
             let prepared = connection.prepare_typed(statement.sql, statement.params);
             prepared
                 .await
@@ -373,6 +614,18 @@ fn list(row: &Row, name: &str) -> Result<Vec<String>, Failure> {
 }
 
 fn key_row(row: &Row) -> Result<KeyRow, Failure> {
+    key_columns(row, mail_row(row))
+}
+
+fn send_row(row: &Row) -> Result<SendRow, Failure> {
+    Ok(SendRow {
+        key: key_columns(row, Ok(None))?,
+        decision: column(row, "s")?,
+        ineligible: column(row, "ineligible")?,
+    })
+}
+
+fn key_columns(row: &Row, mail: Found) -> Result<KeyRow, Failure> {
     Ok(KeyRow {
         workspace_id: column(row, "workspace_id")?,
         permissions: list(row, "permissions")?,
@@ -385,7 +638,7 @@ fn key_row(row: &Row) -> Result<KeyRow, Failure> {
         ended: column(row, "ended")?,
         max_requests: column(row, "max_requests")?,
         used: column(row, "used")?,
-        mail: mail_row(row),
+        mail,
     })
 }
 
@@ -837,7 +1090,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_parameter_a_statement_names_is_declared() {
-        for statement in STATEMENTS {
+        for statement in statements() {
             let last = statement.params.len();
             for n in 1..=last {
                 assert!(
@@ -848,9 +1101,121 @@ pub(crate) mod tests {
             }
             assert!(!statement.sql.contains(&format!("${}", last + 1)));
         }
-        let mut names: Vec<_> = STATEMENTS.iter().map(|statement| statement.name).collect();
+        let mut names: Vec<_> = statements()
+            .iter()
+            .map(|statement| statement.name)
+            .collect();
+        names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), STATEMENTS.len());
+        assert_eq!(names.len(), statements().len());
+    }
+
+    /// The text between `start` and the first `end` after it.
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+        let from = text.find(start).unwrap() + start.len();
+        let to = text[from..].find(end).unwrap();
+        &text[from..from + to]
+    }
+
+    /// S1 is TypeScript's generated text between this server's head and final SELECT, and no branch of it reaches the
+    /// charge, the touch or the decision for a key that has ended or an approval made (db.rs send_head says why; the
+    /// real-database proof is the acceptance test).
+    #[test]
+    fn s1_is_the_generated_admission_behind_a_head_that_admits_only_working_keys() {
+        let key_gate = "CASE WHEN credential.ended OR credential.grant_id IS NOT NULL THEN false\n        WHEN NOT (credential.permissions ?| ARRAY['manage','send']) THEN true\n        ELSE idempotency_admits(credential.workspace_id, credential.id, $3, $4) END";
+        let nokey_gate = "NOT credential.ended AND credential.grant_id IS NULL";
+        for (statement, file, gate, clock, admission) in [
+            (&*SEND_KEY, SEND_KEY_FIXTURE, key_gate, "$5", "$12::jsonb"),
+            (
+                &*SEND_NOKEY,
+                SEND_NOKEY_FIXTURE,
+                nokey_gate,
+                "$3",
+                "$5::jsonb",
+            ),
+        ] {
+            let (comment, sql) = file.split_once('\n').unwrap();
+            assert!(
+                comment.starts_with(
+                    "-- Generated by 'node --import tsx scripts/rust-send-fixtures.ts'"
+                )
+            );
+            assert!(sql.starts_with("submitted_rows AS MATERIALIZED"));
+            assert_eq!(
+                statement.sql.matches(sql).count(),
+                1,
+                "{} holds the fixture verbatim",
+                statement.name
+            );
+            assert!(!statement.sql.contains("-- Generated"));
+            let (head, rest) = statement.sql.split_once(sql).unwrap();
+            assert_eq!(rest, SEND_FINAL);
+            assert!(!rest.contains("touched") && !sql.contains("touched"));
+            assert!(head.starts_with("/* send admission: "));
+            // The lock deadline first, and the key read from it.
+            let first = between(head, "WITH ", ",\n");
+            assert_eq!(
+                first,
+                "deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout)"
+            );
+            assert!(
+                between(head, "credential AS MATERIALIZED (", "), chargeable")
+                    .contains("FROM deadline, api_keys k ")
+            );
+            // Charged only past the gate; nothing else reads the key's rows to write.
+            assert_eq!(
+                between(
+                    head,
+                    "SELECT workspace_id, key_id, max_requests FROM credential WHERE ",
+                    "\n    ), budget_charge"
+                ),
+                gate
+            );
+            let charge = between(head, "budget_charge AS (", "), budget AS");
+            // Its rows are chargeable's; credential is read only for the limit.
+            assert!(charge.contains("SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c\n"));
+            assert_eq!(charge.matches("FROM credential").count(), 2);
+            assert_eq!(charge.matches("(SELECT max_requests").count(), 2);
+            let budget = between(head, "budget AS (", "), touched");
+            assert!(
+                budget.contains("FROM budget_charge") && budget.contains("FROM chargeable c WHERE")
+            );
+            let touched = between(head, "touched AS (", "), principal");
+            assert!(touched.contains(&format!(
+                "{clock}::timestamptz FROM credential, budget WHERE"
+            )));
+            assert!(head.ends_with("principal AS MATERIALIZED (SELECT k.*,b.used FROM credential k LEFT JOIN budget b ON true),\n  "));
+            // The decision is asked only of a charged key: a NULL used is answered first.
+            let state = between(sql, "state AS MATERIALIZED (", "), raw_submitted");
+            assert!(state.trim_start().starts_with("SELECT k.*, CASE WHEN k.used IS NULL THEN jsonb_build_object('previous',NULL,'busy',true) WHEN k.used<=k.max_requests AND k.permissions ?| ARRAY['manage','send'] THEN "));
+            assert_eq!(statement.sql.matches("send_admission(").count(), 1);
+            assert!(state.contains(&format!("send_admission(k.workspace_id, jsonb_build_object('id',k.id,'domains',k.domains), {admission}")));
+            // Every write reads only a decision that allowed.
+            assert!(
+                between(sql, "raw_submitted AS MATERIALIZED (", "\n  ),")
+                    .contains("WHERE k.s->>'allowed'='true'")
+            );
+            assert!(
+                between(sql, " submitted AS MATERIALIZED (", "),")
+                    .contains("FROM raw_submitted WHERE NOT EXISTS (SELECT 1 FROM ineligible)")
+            );
+            for (write, end) in [
+                ("inserted AS (", "),\n"),
+                ("links AS (", "),\n"),
+                ("tokens AS (", ")\n"),
+            ] {
+                assert!(
+                    between(sql, write, end).contains(" FROM submitted"),
+                    "{write}"
+                );
+            }
+            assert_eq!(statement.sql.matches("INSERT INTO").count(), 4);
+            assert_eq!(
+                statement.sql.matches("UPDATE ").count(),
+                2,
+                "the budget's upsert and touched"
+            );
+        }
     }
 
     #[test]
@@ -871,7 +1236,7 @@ pub(crate) mod tests {
     async fn the_check_names_the_statement_that_failed() {
         let empty = || Reply::Rows(vec![], None);
         for (replies, expected) in [
-            (vec![empty(), empty(), empty(), empty()], Ok(())),
+            ((0..8).map(|_| empty()).collect(), Ok(())),
             (
                 vec![Reply::Error("42P01", "x")],
                 Err("key_get_email 42P01".to_owned()),
@@ -881,7 +1246,19 @@ pub(crate) mod tests {
                 Err("grant_get_email 42703".to_owned()),
             ),
             (
-                vec![empty(), empty(), empty(), Reply::Error("42P01", "x")],
+                vec![empty(), empty(), Reply::Error("42P01", "x")],
+                Err("send_key 42P01".to_owned()),
+            ),
+            (
+                vec![
+                    empty(),
+                    empty(),
+                    empty(),
+                    empty(),
+                    empty(),
+                    empty(),
+                    Reply::Error("42P01", "x"),
+                ],
                 Err("health_minutes 42P01".to_owned()),
             ),
         ] {
@@ -972,7 +1349,7 @@ pub(crate) mod tests {
         let empty = || Reply::Rows(vec![], None);
         let (issuer, roots) = authority("test CA");
         let (chain, key) = server("localhost", &issuer);
-        let replies = vec![empty(), empty(), empty(), empty()];
+        let replies = (0..8).map(|_| empty()).collect();
         let (address, mut seen) = stand_in_tls(replies, chain, key).await;
         let trusted = |address| {
             let connection = connection(&tls_url(address, ""), "unnamed");

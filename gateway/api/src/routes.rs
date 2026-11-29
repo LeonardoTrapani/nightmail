@@ -3,22 +3,31 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING, UPGRADE};
+use axum::http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, TRANSFER_ENCODING,
+    UPGRADE,
+};
+use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Version};
 use axum::response::Response;
 use serde_json::Value;
 use tokio::time::Instant;
 
+use crate::admit::{self, Sent};
 use crate::auth::{bearer_key, digest};
 use crate::db::Database;
 use crate::emails::{self, Outcome};
 use crate::guard::{Admission, Failures, Verdict, counts_failures};
 use crate::health::Counters;
 use crate::log::{self, RequestLine};
-use crate::proxy::{Proxy, admission_peer, forward};
+use crate::proxy::{Proxy, admission_peer, forward, read_whole};
 use crate::respond::{Failure, RequestId, add_timing, respond};
+use crate::send::{self, Send};
 use crate::server::Peer;
 use crate::{clock, config};
 
@@ -34,9 +43,49 @@ const GET_EMAIL: Route = Route {
     operation_id: "getEmail",
     method: "GET",
     path: "/v1/emails/{id}",
-    shape: "bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, headers of at most 15,000 bytes (not HEAD)",
+    shape: "bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
 };
-pub const OWNED: [Route; 1] = [GET_EMAIL];
+const SEND_EMAIL: Route = Route {
+    operation_id: "sendEmail",
+    method: "POST",
+    path: "/v1/emails/send",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+};
+pub const OWNED: [Route; 2] = [GET_EMAIL, SEND_EMAIL];
+
+/// How long an owned send's body may take to arrive (it is at most 64 KiB) before the request passes through with what
+/// was read in front of the rest, for TypeScript to wait on. This route's own bound: the general upload lifetime is not
+/// this server's yet.
+const BODY_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How an owned route's answers are written, counted and timed.
+struct Answering {
+    /// The request line's route template, and the method.
+    route: &'static str,
+    method: &'static str,
+    /// The health counters' route key.
+    health: &'static str,
+    success: StatusCode,
+    /// The Server-Timing entry the statement is timed under.
+    timing: &'static str,
+}
+
+const GET_EMAIL_ANSWERS: Answering = Answering {
+    route: "/v1/emails/:id",
+    method: "GET",
+    health: "GET /v1/emails/:id",
+    success: StatusCode::OK,
+    timing: "budget-db",
+};
+
+/// TypeScript's general path times the key and the admission apart (budget-db, admit-db); here one statement does both.
+const SEND_ANSWERS: Answering = Answering {
+    route: "/v1/emails/send",
+    method: "POST",
+    health: "POST /v1/emails/send",
+    success: StatusCode::ACCEPTED,
+    timing: "admit-db",
+};
 
 /// api/src/brand.ts requestHeaderNames('environment').
 const ENVIRONMENT: [&str; 3] = [
@@ -57,6 +106,8 @@ pub struct Owned {
     pub health: Counters,
     /// The minute now.
     pub clock: fn() -> u64,
+    /// How long an owned send's body may take to arrive.
+    pub body_deadline: Duration,
 }
 
 impl Owned {
@@ -68,7 +119,19 @@ impl Owned {
             failures: Failures::default(),
             health: Counters::default(),
             clock: clock::minute,
+            body_deadline: BODY_DEADLINE,
         })
+    }
+}
+
+impl Owned {
+    /// What runs once at start, in the background: with sends on, the jit check (admit.rs check_jit). Never awaited by
+    /// start-up.
+    pub fn start(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<Option<&'static str>>> {
+        let owned = self.clone();
+        self.settings
+            .sends
+            .then(|| tokio::spawn(async move { admit::check_jit(&owned.db).await }))
     }
 }
 
@@ -112,30 +175,23 @@ async fn guarded(
         );
     let admitted = sns || owned.admission.admit(minute, &address);
     let peer_hash = digest(&address);
-    let Some(target) = get_email_target(&request) else {
-        let counted = counts_failures(request.uri().path(), request.headers())
-            && owned.failures.check(minute, &peer_hash) != Verdict::Uncounted;
-        let response = forward(proxy, peer, request).await;
-        if counted && response.status() == StatusCode::UNAUTHORIZED {
-            owned.failures.failed(minute, &peer_hash);
-        }
-        return response;
+    let guard = Guard {
+        admitted,
+        peer_hash,
     };
-    if !admitted {
-        return refuse(
-            "admission",
-            "ADMISSION_RATE_LIMITED",
-            "Too many requests from this connection. Retry after one minute.",
-        );
+    if owned.settings.sends
+        && let Some(head) = send_head(&request)
+    {
+        return send_email(proxy, owned, peer, started, guard, head, request).await;
     }
-    let verdict = owned.failures.check(minute, &peer_hash);
-    if verdict == Verdict::Refused {
-        return refuse(
-            "public-failure",
-            "PUBLIC_RATE_LIMITED",
-            "Too many failed public requests from this connection. Retry after one minute.",
-        );
-    }
+    let Some(target) = get_email_target(&request) else {
+        return pass_through(proxy, owned, peer, &guard, request).await;
+    };
+    let verdict = match guard.verdict(owned) {
+        Ok(verdict) => verdict,
+        Err(refused) => return *refused,
+    };
+    let Guard { peer_hash, .. } = guard;
     let request_id = RequestId::new();
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
     let answer = {
@@ -145,17 +201,188 @@ async fn guarded(
             let outcome = emails::get_email(&owned.db, &owned.settings, &key_hash, &id).await;
             let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
             if unauthorized && verdict == Verdict::Counted {
-                owned.failures.failed(minute, &peer_hash);
+                owned.failures.failed((owned.clock)(), &peer_hash);
             }
-            finish(&request_id, started, Some(outcome), &owned.health)
+            finish(
+                &GET_EMAIL_ANSWERS,
+                &request_id,
+                started,
+                Some(outcome),
+                &owned.health,
+            )
         }
     };
     let answered = tokio::spawn(answer).await;
-    answered.unwrap_or_else(|_| finish(&request_id, started, None, &owned.health))
+    answered.unwrap_or_else(|_| {
+        finish(
+            &GET_EMAIL_ANSWERS,
+            &request_id,
+            started,
+            None,
+            &owned.health,
+        )
+    })
+}
+
+/// The per-address guards of a request: whether admission let it in (counted at its start), and the hash of the address
+/// the failed-request budget counts. That budget is always checked and charged in the minute read then, never one read
+/// before an await (api/src/core/http.ts guardPublicRequest reads it right before its check).
+#[derive(Clone)]
+struct Guard {
+    admitted: bool,
+    peer_hash: String,
+}
+
+impl Guard {
+    /// For a request this server answers: its 429 when a guard refuses it, else how its failures count.
+    fn verdict(&self, owned: &Owned) -> Result<Verdict, Box<Response>> {
+        if !self.admitted {
+            return Err(Box::new(refuse(
+                "admission",
+                "ADMISSION_RATE_LIMITED",
+                "Too many requests from this connection. Retry after one minute.",
+            )));
+        }
+        let verdict = owned.failures.check((owned.clock)(), &self.peer_hash);
+        if verdict == Verdict::Refused {
+            return Err(Box::new(refuse(
+                "public-failure",
+                "PUBLIC_RATE_LIMITED",
+                "Too many failed public requests from this connection. Retry after one minute.",
+            )));
+        }
+        Ok(verdict)
+    }
+}
+
+/// A request this server does not answer: to TypeScript as it came, its 401 counted as a failed request.
+async fn pass_through(
+    proxy: &Proxy,
+    owned: &Owned,
+    peer: SocketAddr,
+    guard: &Guard,
+    request: Request,
+) -> Response {
+    let counted = counts_failures(request.uri().path(), request.headers())
+        && owned.failures.check((owned.clock)(), &guard.peer_hash) != Verdict::Uncounted;
+    let response = forward(proxy, peer, request).await;
+    if counted && response.status() == StatusCode::UNAUTHORIZED {
+        owned.failures.failed((owned.clock)(), &guard.peer_hash);
+    }
+    response
+}
+
+/// POST /v1/emails/send with an owned head: the body is read whole, then either this server admits it with one
+/// statement or the request passes through with the bytes already read, unchanged. Once S1 is sent nothing passes
+/// through, except a key an approval made, for which S1 wrote nothing.
+async fn send_email(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    started: Instant,
+    guard: Guard,
+    head: SendHead,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match read_whole(body, head.length, owned.body_deadline).await {
+        Ok(bytes) => bytes,
+        Err(rest) => {
+            return pass_through(proxy, owned, peer, &guard, Request::from_parts(parts, rest))
+                .await;
+        }
+    };
+    let Some(send) = send::owned(&bytes, head.idempotency_key.as_deref()) else {
+        return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
+    };
+    let verdict = match guard.verdict(owned) {
+        Ok(verdict) => verdict,
+        Err(refused) => return *refused,
+    };
+    let request_id = RequestId::new();
+    // A task of its own: a client that goes away stops neither S1 nor its answer's line, count and wake.
+    let answer = {
+        let (owned, guard, key_hash) = (owned.clone(), guard.clone(), head.key_hash);
+        async move {
+            admitted(
+                &owned,
+                &send,
+                &key_hash,
+                &request_id,
+                started,
+                (verdict, &guard),
+            )
+            .await
+        }
+    };
+    match tokio::spawn(answer).await {
+        Ok(Some(response)) => response,
+        Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
+        Err(_) => finish(&SEND_ANSWERS, &request_id, started, None, &owned.health),
+    }
+}
+
+/// The request again, with the body that was read.
+fn buffered(parts: Parts, bytes: Bytes) -> Request {
+    Request::from_parts(parts, Body::from(bytes))
+}
+
+/// S1 and its answer; nothing for a key an approval made (TypeScript answers it). After a new admission, S2.
+async fn admitted(
+    owned: &Arc<Owned>,
+    send: &Send,
+    key_hash: &str,
+    request_id: &RequestId,
+    started: Instant,
+    (verdict, guard): (Verdict, &Guard),
+) -> Option<Response> {
+    let sent = admit::send(
+        &owned.db,
+        owned.settings.rate_limit,
+        key_hash,
+        send,
+        request_id,
+    )
+    .await;
+    let Sent::Answered { outcome, wake } = sent else {
+        return None;
+    };
+    let unauthorized =
+        matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
+    if unauthorized && verdict == Verdict::Counted {
+        owned.failures.failed((owned.clock)(), &guard.peer_hash);
+    }
+    let response = finish(
+        &SEND_ANSWERS,
+        request_id,
+        started,
+        Some(*outcome),
+        &owned.health,
+    );
+    if let Some(key) = wake.filter(|_| response.status() == StatusCode::ACCEPTED) {
+        tokio::spawn(wake_dispatcher(owned.clone(), key, *request_id));
+    }
+    Some(response)
+}
+
+/// S2, best effort: the mail is durable, and the dispatcher's poll finds it if the wake is lost.
+async fn wake_dispatcher(owned: Arc<Owned>, key: String, request_id: RequestId) {
+    if owned.db.send_wake(&key).await.is_err() {
+        let fields = vec![
+            ("requestId", request_id.to_string().into()),
+            ("code", "DISPATCH_WAKE_FAILED".into()),
+            (
+                "message",
+                "Queued mail is durable; the dispatcher polls and the scheduler pings it.".into(),
+            ),
+        ];
+        log::write("warn", fields);
+    }
 }
 
 /// The response, its line and its count; without an outcome the request's task died.
 fn finish(
+    answering: &Answering,
     request_id: &RequestId,
     started: Instant,
     outcome: Option<Outcome>,
@@ -171,23 +398,30 @@ fn finish(
         None => (&died, None, None),
     };
     let mut response = match result {
-        Ok(body) => respond(StatusCode::OK, request_id, body.clone()),
+        Ok(body) => respond(answering.success, request_id, body.clone()),
         Err(failure) => failure.response(request_id),
     };
     if let (Some(_), Some(took)) = (workspace, timing) {
-        add_timing(&mut response, took);
+        add_timing(&mut response, answering.timing, took);
     }
     let line = RequestLine {
         request_id,
-        route: "/v1/emails/:id",
+        route: answering.route,
+        method: answering.method,
         status: response.status().as_u16(),
         took: started.elapsed(),
         failure: result.as_ref().err(),
         workspace,
-        timing,
+        timing: timing.map(|took| (answering.timing, took)),
     };
     line.write();
-    health.count(line.status, line.took, workspace, line.failure);
+    health.count(
+        answering.health,
+        line.status,
+        line.took,
+        workspace,
+        line.failure,
+    );
     response
 }
 
@@ -214,36 +448,62 @@ struct Target {
 /// The request, if it is one this server answers: decided without the database, and nothing when in doubt. The TypeScript
 /// server keeps every odd spelling of path, host and credential.
 fn get_email_target(request: &Request) -> Option<Target> {
-    let (uri, headers) = (request.uri(), request.headers());
-    if request.method() != Method::GET
-        || request.version() != Version::HTTP_11
-        || uri.scheme().is_some()
-        || uri.authority().is_some()
-    {
+    if request.method() != Method::GET {
         return None;
     }
-    let id = uri.path().strip_prefix("/v1/emails/")?;
+    let id = request.uri().path().strip_prefix("/v1/emails/")?;
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
     if !(1..=120).contains(&id.len()) || !id.bytes().all(plain) {
         return None;
     }
-    let only = |name| {
-        let mut values = headers.get_all(name).iter();
-        let first = values.next()?;
-        values.next().is_none().then(|| first.as_bytes())
-    };
-    if !plain_host(str::from_utf8(only(HOST)?).ok()?) {
+    let bodiless = request
+        .headers()
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .all(|length| length == "0");
+    if !bodiless {
         return None;
     }
-    let bodiless = [TRANSFER_ENCODING, EXPECT, UPGRADE]
+    Some(Target {
+        id: id.to_owned(),
+        key_hash: credential(request)?,
+    })
+}
+
+/// The one value of a header sent once.
+fn only(request: &Request, name: axum::http::HeaderName) -> Option<&[u8]> {
+    let mut values = request.headers().get_all(name).iter();
+    let first = values.next()?;
+    values.next().is_none().then(|| first.as_bytes())
+}
+
+/// The hash of the bearer key of a request whose head this server may answer: HTTP/1.1, an origin-form target, one
+/// Host Node takes as it is, no environment header, a head of at most 15,000 bytes, no Transfer-Encoding, Expect or
+/// Upgrade, Connection naming nothing but close or keep-alive, and one well-formed key.
+fn credential(request: &Request) -> Option<String> {
+    let (uri, headers) = (request.uri(), request.headers());
+    if request.version() != Version::HTTP_11 || uri.scheme().is_some() || uri.authority().is_some()
+    {
+        return None;
+    }
+    if !plain_host(str::from_utf8(only(request, HOST)?).ok()?) {
+        return None;
+    }
+    let framed = [TRANSFER_ENCODING, EXPECT, UPGRADE]
         .iter()
-        .all(|name| !headers.contains_key(name))
-        && headers
-            .get_all(CONTENT_LENGTH)
-            .iter()
-            .all(|length| length == "0");
+        .any(|name| headers.contains_key(name));
+    // The pass-through drops every header Connection names (proxy.rs end_to_end), so a request that names one is
+    // never owned: it would be read here with headers TypeScript does not get if it passed through later.
+    let hop_named = headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .any(|token| {
+            !token.eq_ignore_ascii_case(b"close") && !token.eq_ignore_ascii_case(b"keep-alive")
+        });
     let environment = ENVIRONMENT.iter().any(|name| headers.contains_key(*name));
-    // As Node counts it: "GET ", the target with its query, " HTTP/1.1" and each line's ": " and line ending.
+    // As Node counts it: the method, the target with its query, " HTTP/1.1" and each line's ": " and line ending.
     let target = uri
         .path_and_query()
         .map_or(0, |target| target.as_str().len());
@@ -252,14 +512,57 @@ fn get_email_target(request: &Request) -> Option<Target> {
         .map(|(name, value)| name.as_str().len() + value.len() + 4)
         .sum::<usize>()
         + target
-        + 17;
-    if !bodiless || environment || head > HEAD_BYTES {
+        + request.method().as_str().len()
+        + 14;
+    if framed || hop_named || environment || head > HEAD_BYTES {
         return None;
     }
-    let key = bearer_key(only(AUTHORIZATION)?)?;
-    Some(Target {
-        id: id.to_owned(),
-        key_hash: digest(key),
+    Some(digest(bearer_key(only(request, AUTHORIZATION)?)?))
+}
+
+/// An owned send's head: the key, its Idempotency-Key and the length of the body to read.
+#[derive(Debug, PartialEq)]
+struct SendHead {
+    key_hash: String,
+    idempotency_key: Option<String>,
+    length: usize,
+}
+
+/// POST /v1/emails/send exactly, no query, one Content-Type of application/json (or with charset=utf-8), one
+/// Content-Length of at most 65,536 in plain digits, at most one Idempotency-Key, and the head every owned request has.
+/// Whether the body is owned is send::owned's to say once it is read.
+fn send_head(request: &Request) -> Option<SendHead> {
+    if request.method() != Method::POST
+        || request.uri().path_and_query().map(|target| target.as_str()) != Some(SEND_EMAIL.path)
+    {
+        return None;
+    }
+    let content_type = only(request, CONTENT_TYPE)?;
+    if !content_type.eq_ignore_ascii_case(b"application/json")
+        && !content_type.eq_ignore_ascii_case(b"application/json; charset=utf-8")
+    {
+        return None;
+    }
+    let length = only(request, CONTENT_LENGTH)?;
+    let digits = length.iter().all(u8::is_ascii_digit) && !length.starts_with(b"0");
+    let length: usize = str::from_utf8(length)
+        .ok()
+        .filter(|_| digits)?
+        .parse()
+        .ok()?;
+    if length > send::MAX_BODY {
+        return None;
+    }
+    let mut keys = request.headers().get_all("idempotency-key").iter();
+    let idempotency_key = match (keys.next(), keys.next()) {
+        (None, _) => None,
+        (Some(key), None) => Some(key.to_str().ok()?.to_owned()),
+        (Some(_), Some(_)) => return None,
+    };
+    Some(SendHead {
+        key_hash: credential(request)?,
+        idempotency_key,
+        length,
     })
 }
 
@@ -345,12 +648,26 @@ A Rust answer is counted in `health_minutes` as the TypeScript server counts it.
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
 direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
 
+sendEmail, where this server owns it, differs from TypeScript's general path in four stated ways, accepted for the
+self-hosted simulated mode only:
+- The one pass-through after a database call: a key an approval (an MCP grant) made. The one statement charges, claims
+  and writes nothing for it, and the request then passes through with the body already read. Never on an error, a
+  timeout or a lost connection, which are answered here.
+- `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
+- `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
+  process answers before it has loaded the large hygiene lists.
+- The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
+  the lock is held.
+
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
 ";
 
 #[cfg(test)]
-mod tests {
+mod send_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use crate::db::tests::{Reply, Seen, database, stand_in};
     use crate::db::{GRANT_GET_EMAIL, KEY_GET_EMAIL};
@@ -359,7 +676,7 @@ mod tests {
     use crate::respond::SECURITY_HEADERS;
     use axum::body::Body;
     use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::{sleep, timeout};
@@ -588,6 +905,10 @@ mod tests {
             ("range", "bytes=0-1"),
             ("accept-encoding", "gzip"),
             ("connection", "close"),
+            ("connection", "keep-alive"),
+            ("connection", "Keep-Alive, close"),
+            ("connection", " close ,keep-alive"),
+            ("keep-alive", "timeout=5"),
         ] {
             assert!(owns("GET", "/v1/emails/abc", &[header]), "{header:?}");
         }
@@ -598,6 +919,11 @@ mod tests {
             ("transfer-encoding", "chunked"),
             ("expect", "100-continue"),
             ("upgrade", "h2c"),
+            // A header the pass-through would drop is never read here.
+            ("connection", "authorization"),
+            ("connection", "close, Authorization"),
+            ("connection", "x-anything"),
+            ("connection", "close,"),
             ("x-nightmail-environment", "live"),
             ("x-bane-environment", ""),
             ("x-opensend-environment", "test"),
@@ -658,27 +984,74 @@ mod tests {
     }
 
     /// A server whose database is the stand-in and whose upstream answers 401 to everything.
-    struct Server {
-        address: SocketAddr,
-        owned: Arc<Owned>,
-        statements: mpsc::UnboundedReceiver<Seen>,
-        upstream: mpsc::UnboundedReceiver<String>,
+    pub(crate) struct Server {
+        pub(crate) address: SocketAddr,
+        pub(crate) owned: Arc<Owned>,
+        pub(crate) statements: mpsc::UnboundedReceiver<Seen>,
+        /// Each request the upstream got: its head and the body its Content-Length frames.
+        pub(crate) upstream: mpsc::UnboundedReceiver<String>,
     }
 
-    async fn server(replies: Vec<Reply>) -> Server {
+    /// How a test's server differs from the default one (sends on, one connection, the real waits).
+    pub(crate) struct Options {
+        pub(crate) sends: bool,
+        pub(crate) checkout: Duration,
+        pub(crate) body_deadline: Duration,
+        /// The minute now, as the guards read it.
+        pub(crate) clock: fn() -> u64,
+    }
+
+    impl Default for Options {
+        fn default() -> Self {
+            Self {
+                sends: true,
+                checkout: Duration::from_secs(10),
+                body_deadline: BODY_DEADLINE,
+                clock: || 7,
+            }
+        }
+    }
+
+    pub(crate) async fn server(replies: Vec<Reply>) -> Server {
+        serving_with(replies, Options::default()).await
+    }
+
+    pub(crate) async fn serving_with(replies: Vec<Reply>, options: Options) -> Server {
         let (postgres, statements) = stand_in(replies).await;
-        serving(postgres, statements).await
+        serve_on(postgres, statements, options).await
     }
 
     async fn serving(postgres: SocketAddr, statements: mpsc::UnboundedReceiver<Seen>) -> Server {
+        serve_on(postgres, statements, Options::default()).await
+    }
+
+    pub(crate) async fn serve_on(
+        postgres: SocketAddr,
+        statements: mpsc::UnboundedReceiver<Seen>,
+        options: Options,
+    ) -> Server {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = upstream.local_addr().unwrap();
         let (sender, seen) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = upstream.accept().await {
-                sender.send(head(&mut stream).await).unwrap_or_default();
-                let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream";
-                stream.write_all(answer.as_bytes()).await.unwrap();
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let mut request = head(&mut stream).await;
+                    let length = values(&request, "content-length")
+                        .first()
+                        .map(|n| n.parse::<usize>().unwrap());
+                    let mut body = vec![0; length.unwrap_or(0)];
+                    if timeout(WAIT, stream.read_exact(&mut body)).await.is_ok() {
+                        request.push_str(&String::from_utf8_lossy(&body));
+                    }
+                    sender.send(request).unwrap_or_default();
+                    let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream";
+                    stream
+                        .write_all(answer.as_bytes())
+                        .await
+                        .unwrap_or_default();
+                });
             }
         });
         let settings = config::Owned {
@@ -691,6 +1064,7 @@ mod tests {
             account_issuer: "https://account.example".into(),
             multi_tenant: false,
             allowed_subjects: vec!["s".into()],
+            sends: options.sends,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -699,12 +1073,13 @@ mod tests {
             owned: None,
         };
         let owned = Arc::new(Owned {
-            db: database(postgres),
+            db: database(postgres).with_checkout(options.checkout),
             settings,
             admission: Admission::default(),
             failures: Failures::default(),
             health: Counters::default(),
-            clock: || 7,
+            clock: options.clock,
+            body_deadline: options.body_deadline,
         });
         let app = App {
             proxy: Proxy::new(&config),
@@ -736,13 +1111,13 @@ mod tests {
     }
 
     /// The columns and values of the key statement, then those of the email, as Postgres sends them.
-    fn text(value: &str) -> Option<Vec<u8>> {
+    pub(crate) fn text(value: &str) -> Option<Vec<u8>> {
         Some(value.as_bytes().to_vec())
     }
-    fn jsonb(value: &str) -> Option<Vec<u8>> {
+    pub(crate) fn jsonb(value: &str) -> Option<Vec<u8>> {
         Some([b"\x01", value.as_bytes()].concat())
     }
-    type Cells = Vec<(&'static str, Type, Option<Vec<u8>>)>;
+    pub(crate) type Cells = Vec<(&'static str, Type, Option<Vec<u8>>)>;
 
     fn key_cells(permissions: &str, grant: Option<&str>) -> Cells {
         vec![
@@ -807,7 +1182,7 @@ mod tests {
         mail_cells().into_iter().map(empty).collect()
     }
 
-    fn row(cells: Vec<Cells>) -> Reply {
+    pub(crate) fn row(cells: Vec<Cells>) -> Reply {
         let cells: Cells = cells.into_iter().flatten().collect();
         let columns = cells.iter().map(|(name, kind, _)| (*name, kind.clone()));
         let columns = columns.collect();
@@ -815,11 +1190,11 @@ mod tests {
         Reply::Rows(columns, Some(values))
     }
 
-    fn nothing() -> Reply {
+    pub(crate) fn nothing() -> Reply {
         Reply::Rows(vec![], None)
     }
 
-    fn sent_as(statement: &crate::db::Statement, seen: &Seen) {
+    pub(crate) fn sent_as(statement: &crate::db::Statement, seen: &Seen) {
         assert_eq!(seen.tags, "PBDES", "one round trip");
         let unnamed = format!("\0{}\0", statement.sql);
         assert!(
@@ -838,7 +1213,7 @@ mod tests {
     }
 
     /// The answer's status and body, after checking what every answer carries.
-    fn read(answer: &str) -> (u16, &str, &str) {
+    pub(crate) fn read(answer: &str) -> (u16, &str, &str) {
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
         let status = head[9..12].parse().unwrap();
         for (name, value) in SECURITY_HEADERS {
@@ -849,7 +1224,7 @@ mod tests {
         assert_eq!(values(head, "content-length"), [body.len().to_string()]);
         let id = values(head, "x-request-id")[0];
         assert!(id.starts_with("req_") && id.len() == 36);
-        if status != 200 {
+        if status >= 400 {
             assert!(body.contains(&format!("\"requestId\":\"{id}\"")));
         }
         (status, head, body)

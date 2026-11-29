@@ -18,7 +18,7 @@ use hyper::body::{Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::config::Config;
 use crate::respond::{Failure, RequestId};
@@ -233,6 +233,83 @@ const STANDARD_METHODS: [Method; 8] = [
     Method::OPTIONS,
     Method::TRACE,
 ];
+
+/// A body of `length` bytes, read whole within `deadline`. Otherwise (it is slower, shorter, or broken off) the body again
+/// as the client is sending it, what was read in front of the rest, so the request can pass through unchanged and
+/// TypeScript decides as it would have. A body longer than its Content-Length cannot be: the connection frames it.
+pub async fn read_whole(mut body: Body, length: usize, deadline: Duration) -> Result<Bytes, Body> {
+    let end = Instant::now() + deadline;
+    let mut read = Vec::with_capacity(length);
+    let resumed = |read: Vec<u8>, rest, failed| {
+        Body::new(Resumed {
+            read: Some(Bytes::from(read)).filter(|read| !read.is_empty()),
+            failed,
+            rest,
+        })
+    };
+    loop {
+        let next = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        let polled = timeout_at(end, next).await;
+        match polled {
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => read.extend_from_slice(&data),
+                // Trailers: not a body this server reads.
+                Err(frame) => {
+                    let trailers = Body::new(Resumed {
+                        read: Some(Bytes::from(read)),
+                        failed: None,
+                        rest: Body::new(Trailers(Some(frame))),
+                    });
+                    return Err(trailers);
+                }
+            },
+            Ok(Some(Err(error))) => return Err(resumed(read, Body::empty(), Some(error))),
+            Ok(None) if read.len() == length => return Ok(Bytes::from(read)),
+            Ok(None) => return Err(resumed(read, Body::empty(), None)),
+            Err(_) => return Err(resumed(read, body, None)),
+        }
+    }
+}
+
+/// What was read of a body, then its failure or the rest of it.
+struct Resumed {
+    read: Option<Bytes>,
+    failed: Option<Error>,
+    rest: Body,
+}
+
+impl HttpBody for Resumed {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        if let Some(read) = self.read.take() {
+            return Poll::Ready(Some(Ok(Frame::data(read))));
+        }
+        if let Some(failed) = self.failed.take() {
+            return Poll::Ready(Some(Err(failed)));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+}
+
+/// A trailers frame already taken from a body.
+struct Trailers(Option<Frame<Bytes>>);
+
+impl HttpBody for Trailers {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        Poll::Ready(self.0.take().map(Ok))
+    }
+}
 
 /// How the client's upload is going.
 struct Progress {

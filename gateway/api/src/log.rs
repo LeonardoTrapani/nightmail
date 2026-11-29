@@ -62,13 +62,14 @@ fn line(level: &str, deploy: Option<&str>, fields: Fields) -> Result<String, fmt
 pub struct RequestLine<'a> {
     pub request_id: &'a RequestId,
     pub route: &'static str,
+    pub method: &'static str,
     pub status: u16,
     pub took: Duration,
     pub failure: Option<&'a Failure>,
     /// Once the key was accepted.
     pub workspace: Option<&'a str>,
-    /// What the key statement took.
-    pub timing: Option<Duration>,
+    /// What the request's statement took, by the name TypeScript times it under.
+    pub timing: Option<(&'static str, Duration)>,
 }
 
 const SLOW_MS: u128 = 2000;
@@ -97,7 +98,7 @@ impl RequestLine<'_> {
             ("event", "request".into()),
             ("requestId", self.request_id.to_string().into()),
             ("route", self.route.into()),
-            ("method", "GET".into()),
+            ("method", self.method.into()),
             ("status", self.status.into()),
             ("durationMs", duration.into()),
         ];
@@ -106,6 +107,10 @@ impl RequestLine<'_> {
         }
         if let Some(failure) = self.failure {
             fields.push(("code", failure.code.into()));
+            // Only a schema's own field name (app.ts schemaFields): this server's refusals name nothing else.
+            if let Some(field) = failure.field {
+                fields.push(("field", field.into()));
+            }
             if let Some(code) = &failure.database_code {
                 fields.push(("databaseCode", code.as_str().into()));
             }
@@ -115,8 +120,10 @@ impl RequestLine<'_> {
         }
         let principal = self.workspace.map_or("anonymous", |_| "apiKey");
         fields.push(("principal", principal.into()));
-        if let Some(took) = self.timing {
-            fields.push(("timings", json!({ "budget-db": millis(took) })));
+        if let Some((name, took)) = self.timing {
+            let mut timings = serde_json::Map::new();
+            timings.insert(name.to_owned(), millis(took));
+            fields.push(("timings", timings.into()));
         }
         if sampled {
             fields.push(("sampleRate", 0.1.into()));
@@ -233,11 +240,12 @@ mod tests {
         let request = RequestLine {
             request_id: id,
             route: "/v1/emails/:id",
+            method: "GET",
             status,
             took: Duration::from_millis(ms),
             failure,
             workspace,
-            timing: Some(Duration::from_micros(timing_us)),
+            timing: Some(("budget-db", Duration::from_micros(timing_us))),
         };
         let (level, fields) = request.fields()?;
         let text = line(level, Some("0123456789ab"), fields).unwrap();
@@ -261,6 +269,40 @@ mod tests {
             request(&id, 500, 2000, Some(&failure), Some("ws_1"), 1250).unwrap(),
             "{\"level\":\"error\",\"service\":\"api-rs\",\"deploy\":\"0123456789ab\",\"event\":\"request\",\"requestId\":\"req_00000000000000000000000000000001\",\"route\":\"/v1/emails/:id\",\"method\":\"GET\",\"status\":500,\"durationMs\":2000,\"slow\":true,\"code\":\"INTERNAL_ERROR\",\"databaseCode\":\"42P01\",\"workspace\":\"ws_1\",\"principal\":\"apiKey\",\"timings\":{\"budget-db\":1.3}}\n"
         );
+    }
+
+    #[test]
+    fn a_send_line_names_its_method_field_and_admission_timing() {
+        let id = RequestId::from_u128(1);
+        let mut failure = Failure::known(
+            axum::http::StatusCode::FORBIDDEN,
+            "SENDER_DOMAIN_FORBIDDEN",
+            "never logged",
+        );
+        failure.field = Some("from");
+        let line = RequestLine {
+            request_id: &id,
+            route: "/v1/emails/send",
+            method: "POST",
+            status: 403,
+            took: Duration::from_millis(3),
+            failure: Some(&failure),
+            workspace: Some("ws_1"),
+            timing: Some(("admit-db", Duration::from_micros(2_340))),
+        };
+        let (level, fields) = line.fields().unwrap();
+        let text = line_text(level, fields);
+        assert_eq!(
+            text,
+            "{\"level\":\"warn\",\"service\":\"api-rs\",\"deploy\":\"0123456789ab\",\"event\":\"request\",\"requestId\":\"req_00000000000000000000000000000001\",\"route\":\"/v1/emails/send\",\"method\":\"POST\",\"status\":403,\"durationMs\":3,\"code\":\"SENDER_DOMAIN_FORBIDDEN\",\"field\":\"from\",\"workspace\":\"ws_1\",\"principal\":\"apiKey\",\"timings\":{\"admit-db\":2.3}}\n"
+        );
+    }
+
+    fn line_text(level: &str, fields: Fields) -> String {
+        let text = line(level, Some("0123456789ab"), fields).unwrap();
+        let (start, rest) = text.split_once("\"timestamp\":\"").unwrap();
+        let (_, rest) = rest.split_once("\",").unwrap();
+        format!("{start}{rest}")
     }
 
     #[test]

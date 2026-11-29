@@ -7,6 +7,7 @@ use axum::http::header::{HeaderName, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 /// api/src/core/security-headers.ts SECURITY_HEADERS.
@@ -55,6 +56,28 @@ impl fmt::Display for RequestId {
     }
 }
 
+/// What a permission refusal needs (api/src/core/errors.ts Required): error.required and the
+/// Nightmail-Required-Permission header (requiredHeaderValue).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Required {
+    pub permission: &'static str,
+    pub level: &'static str,
+    pub header: &'static str,
+}
+
+/// Reading sent mail (getEmail).
+pub const SENT_MAIL_READ: Required = Required {
+    permission: "sentMail",
+    level: "read",
+    header: "sent_mail=read",
+};
+/// Sending (sendEmail).
+pub const SEND_EMAIL_ON: Required = Required {
+    permission: "sendEmail",
+    level: "on",
+    header: "send_email=on",
+};
+
 /// One refusal or failure (api/src/core/errors.ts ApiError).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
@@ -63,9 +86,12 @@ pub struct Failure {
     pub message: String,
     pub retryable: bool,
     pub retry_after: Option<&'static str>,
-    pub revoked_at: Option<String>,
-    /// The caller lacks the read permission on sent mail.
-    pub needs_read: bool,
+    pub field: Option<&'static str>,
+    pub details: Option<Box<Value>>,
+    pub required: Option<&'static Required>,
+    /// An ApiError TypeScript throws on purpose: its onError writes no error line for it (describeApiFailure known), so
+    /// the health counters count no error for it.
+    pub known: bool,
     /// The SQLSTATE behind it, for the request line only.
     pub database_code: Option<String>,
 }
@@ -78,9 +104,18 @@ impl Failure {
             message: message.into(),
             retryable: false,
             retry_after: None,
-            revoked_at: None,
-            needs_read: false,
+            field: None,
+            details: None,
+            required: None,
+            known: false,
             database_code: None,
+        }
+    }
+    /// An ApiError of TypeScript's own (known to its onError).
+    pub fn known(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            known: true,
+            ..Self::new(status, code, message)
         }
     }
     pub fn unauthorized(message: impl Into<String>) -> Self {
@@ -107,13 +142,11 @@ impl Failure {
                 message: &self.message,
                 request_id: request_id.to_string(),
                 retryable: self.retryable,
-                details: self
-                    .revoked_at
-                    .as_deref()
-                    .map(|at| [Detail { revoked_at: at }]),
-                required: self.needs_read.then_some(Required {
-                    permission: "sentMail",
-                    level: "read",
+                field: self.field,
+                details: self.details.as_deref(),
+                required: self.required.map(|required| Needs {
+                    permission: required.permission,
+                    level: required.level,
                 }),
             },
         };
@@ -126,8 +159,8 @@ impl Failure {
         if let Some(after) = self.retry_after {
             headers.insert(RETRY_AFTER, HeaderValue::from_static(after));
         }
-        if self.needs_read {
-            let needed = HeaderValue::from_static("sent_mail=read");
+        if let Some(required) = self.required {
+            let needed = HeaderValue::from_static(required.header);
             headers.insert(REQUIRED_PERMISSION, needed);
         }
         response
@@ -147,19 +180,15 @@ struct ErrorBody<'a> {
     request_id: String,
     retryable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<[Detail<'a>; 1]>,
+    field: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    required: Option<Required>,
+    details: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<Needs>,
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Detail<'a> {
-    revoked_at: &'a str,
-}
-
-#[derive(Serialize)]
-struct Required {
+struct Needs {
     permission: &'static str,
     level: &'static str,
 }
@@ -174,9 +203,9 @@ pub fn respond(status: StatusCode, request_id: &RequestId, body: String) -> Resp
     (status, SECURITY_HEADERS, headers, body).into_response()
 }
 
-/// What the key statement took, for an authenticated caller.
-pub fn add_timing(response: &mut Response, took: Duration) {
-    if let Ok(value) = HeaderValue::from_str(&format!("budget-db;dur={}", tenths(took))) {
+/// What the request's statement took, for an authenticated caller: one Server-Timing entry named as TypeScript names it.
+pub fn add_timing(response: &mut Response, name: &str, took: Duration) {
+    if let Ok(value) = HeaderValue::from_str(&format!("{name};dur={}", tenths(took))) {
         response.headers_mut().insert(SERVER_TIMING, value);
     }
 }
@@ -202,11 +231,14 @@ mod tests {
             r#"{"error":{"code":"AUTH_INVALID","message":"a \"quoted\" → message","requestId":"req_6f1c0d7e8a9b4c2d8e3f405162738495","retryable":false}}"#
         );
         failure = failure.retry("60");
-        failure.revoked_at = Some("2026-11-29T14:30:00.000Z".into());
-        failure.needs_read = true;
+        failure.field = Some("to");
+        failure.details = Some(Box::new(
+            serde_json::json!([{"revokedAt": "2026-11-29T14:30:00.000Z"}]),
+        ));
+        failure.required = Some(&SENT_MAIL_READ);
         assert_eq!(
             failure.body(&id),
-            r#"{"error":{"code":"AUTH_INVALID","message":"a \"quoted\" → message","requestId":"req_6f1c0d7e8a9b4c2d8e3f405162738495","retryable":true,"details":[{"revokedAt":"2026-11-29T14:30:00.000Z"}],"required":{"permission":"sentMail","level":"read"}}}"#
+            r#"{"error":{"code":"AUTH_INVALID","message":"a \"quoted\" → message","requestId":"req_6f1c0d7e8a9b4c2d8e3f405162738495","retryable":true,"field":"to","details":[{"revokedAt":"2026-11-29T14:30:00.000Z"}],"required":{"permission":"sentMail","level":"read"}}}"#
         );
     }
 
@@ -234,9 +266,9 @@ mod tests {
         }
         assert_eq!(plain.headers().len(), 9);
         let mut failure = Failure::internal().retry("1");
-        failure.needs_read = true;
+        failure.required = Some(&SENT_MAIL_READ);
         let mut response = failure.response(&id);
-        add_timing(&mut response, Duration::from_micros(1950));
+        add_timing(&mut response, "budget-db", Duration::from_micros(1950));
         assert_eq!(header(&response, "retry-after").as_deref(), Some("1"));
         assert_eq!(
             header(&response, "nightmail-required-permission").as_deref(),

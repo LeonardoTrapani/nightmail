@@ -10,6 +10,17 @@ A Rust answer is counted in `health_minutes` as the TypeScript server counts it.
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
 direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
 
+sendEmail, where this server owns it, differs from TypeScript's general path in four stated ways, accepted for the
+self-hosted simulated mode only:
+- The one pass-through after a database call: a key an approval (an MCP grant) made. The one statement charges, claims
+  and writes nothing for it, and the request then passes through with the body already read. Never on an error, a
+  timeout or a lost connection, which are answered here.
+- `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
+- `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
+  process answers before it has loaded the large hygiene lists.
+- The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
+  the lock is held.
+
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
 | unsubscribeByLink | GET | /unsubscribe/{token} | typescript |
@@ -85,8 +96,8 @@ direct connections, never behind a pooler). Still to come for the Rust rows: ben
 | sendEmailBatch | POST | /v1/emails/batch | typescript |
 | checkEmail | POST | /v1/emails/check | typescript |
 | previewEmail | POST | /v1/emails/preview | typescript |
-| sendEmail | POST | /v1/emails/send | typescript |
-| getEmail | GET | /v1/emails/{id} | rust: bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, headers of at most 15,000 bytes (not HEAD) |
+| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes |
+| getEmail | GET | /v1/emails/{id} | rust: bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | cancelEmail | POST | /v1/emails/{id}/cancel | typescript |
 | getEmailContent | GET | /v1/emails/{id}/content | typescript |
 | getEmailDetail | GET | /v1/emails/{id}/detail | typescript |

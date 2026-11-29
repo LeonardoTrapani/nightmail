@@ -14,7 +14,8 @@ pub fn minute() -> u64 {
     u64::try_from(unix_ms() / 60_000).unwrap_or_default()
 }
 
-fn unix_ms() -> i64 {
+/// `Date.now()`.
+pub fn unix_ms() -> i64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.map_or(0, |since| {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
@@ -23,7 +24,20 @@ fn unix_ms() -> i64 {
 
 /// `new Date(text).toISOString()` of a timestamptz Postgres wrote as text: milliseconds cut, not rounded, and UTC.
 pub fn iso_from_postgres(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
+    iso(ms_from_postgres(text.as_bytes())?)
+}
+
+/// `Date.parse` of a timestamptz as jsonb writes it (2026-11-29T14:30:00.123456+00:00): milliseconds since the epoch.
+pub fn ms_from_json(text: &str) -> Option<i64> {
+    let mut bytes = text.as_bytes().to_vec();
+    match bytes.get_mut(10) {
+        Some(separator) if *separator == b'T' => *separator = b' ',
+        _ => return None,
+    }
+    ms_from_postgres(&bytes)
+}
+
+fn ms_from_postgres(bytes: &[u8]) -> Option<i64> {
     let number = |at: usize, length: usize| -> Option<i64> {
         let digits = bytes.get(at..at + length)?;
         digits.iter().all(u8::is_ascii_digit).then(|| {
@@ -81,7 +95,7 @@ pub fn iso_from_postgres(text: &str) -> Option<String> {
     };
     let offset = sign * (hours * 60 + minutes) * 60_000;
     let time = ((hour * 60 + minute) * 60 + second) * 1000 + millis;
-    iso(days_from_civil(year, month, day) * DAY_MS + time - offset)
+    Some(days_from_civil(year, month, day) * DAY_MS + time - offset)
 }
 
 /// Nothing for a year that does not fit in four digits.
@@ -169,6 +183,18 @@ mod tests {
             "2026-11-29 14:30:00é00",
         ] {
             assert_eq!(iso_from_postgres(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn jsonb_timestamps_read_as_date_parse_reads_them() {
+        assert_eq!(ms_from_json("1970-01-01T00:00:01.5+00:00"), Some(1500));
+        assert_eq!(
+            ms_from_json("2026-11-29T20:00:00.123456+05:30"),
+            ms_from_postgres(b"2026-11-29 14:30:00.123+00")
+        );
+        for text in ["", "1970-01-01 00:00:01+00:00", "1970-01-01T00:00:01", "x"] {
+            assert_eq!(ms_from_json(text), None, "{text}");
         }
     }
 

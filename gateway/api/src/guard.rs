@@ -51,11 +51,12 @@ impl Failures {
             _ => Verdict::Counted,
         }
     }
-    /// After a 401 to a request checked in `minute`.
+    /// After a 401, `minute` read when it was answered: counted in the current window.
     pub fn failed(&self, minute: u64, peer: &str) {
         let mut counts = lock(&self.0);
+        counts.roll_over(minute);
         let room = counts.map.contains_key(peer) || counts.map.len() < FAILED_PEERS;
-        if counts.minute == minute && room {
+        if room {
             let count = counts.map.entry(peer.to_owned()).or_default();
             *count = FAILURES_A_MINUTE.min(*count + 1);
         }
@@ -73,8 +74,10 @@ struct Counts {
 }
 
 impl Counts {
+    /// A later minute starts a new window; an earlier one (a request that read the clock before it waited) is counted
+    /// in the current window, which never moves back.
     fn roll_over(&mut self, minute: u64) {
-        if self.minute != minute {
+        if minute > self.minute {
             self.map.clear();
             self.minute = minute;
         }
@@ -169,14 +172,45 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_that_finishes_in_another_minute_is_not_counted() {
+    fn an_older_minute_neither_clears_the_window_nor_moves_it_back() {
+        let failures = Failures::default();
+        for _ in 0..40 {
+            failures.failed(8, "a");
+        }
+        assert_eq!(
+            failures.check(7, "a"),
+            Verdict::Refused,
+            "minute 8's failures still count"
+        );
+        failures.failed(7, "b");
+        assert_eq!(
+            (failures.count("a"), failures.count("b")),
+            (40, 1),
+            "counted in minute 8's window"
+        );
+        assert_eq!(lock(&failures.0).minute, 8);
+        // A later minute still starts afresh.
+        assert_eq!(failures.check(9, "a"), Verdict::Counted);
+        assert_eq!(failures.count("a"), 0);
+        let admission = Admission::default();
+        for _ in 0..6000 {
+            assert!(admission.admit(8, "a"));
+        }
+        assert!(
+            !admission.admit(7, "a"),
+            "the older minute is counted in minute 8's window"
+        );
+        assert_eq!(lock(&admission.0).minute, 8);
+        assert!(admission.admit(9, "a"));
+    }
+
+    #[test]
+    fn a_failure_answered_in_a_later_minute_counts_there() {
         let failures = Failures::default();
         failures.check(7, "a");
-        failures.check(8, "b");
-        failures.failed(7, "a");
-        assert_eq!(failures.count("a"), 0);
         failures.failed(8, "a");
         assert_eq!(failures.count("a"), 1);
+        assert_eq!(lock(&failures.0).minute, 8);
     }
 
     #[test]

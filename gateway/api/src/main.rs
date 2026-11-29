@@ -1,6 +1,7 @@
 //! Nightmail's Rust API server. It answers the requests its route table owns; every other one passes through to the
 //! TypeScript API (api/src/server.ts).
 
+mod admit;
 mod auth;
 mod clock;
 mod config;
@@ -12,6 +13,7 @@ mod log;
 mod proxy;
 mod respond;
 mod routes;
+mod send;
 mod server;
 
 use std::env;
@@ -116,6 +118,7 @@ async fn run(config: config::Config) -> Result<(), Stopped> {
     // Ends with the runtime: nothing is written on the way out, as with the Node server.
     if let Some(owned) = &owned {
         tokio::spawn(health::flush_every(owned.clone()));
+        drop(owned.start());
     }
     tracing::info!(code = "API_READY", port);
     let stop = async {

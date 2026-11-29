@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::clock;
 use crate::emails::Found;
-use crate::respond::Failure;
+use crate::respond::{Failure, SEND_EMAIL_ON, SENT_MAIL_READ};
 
 /// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
 /// is not this server's to answer.
@@ -60,7 +60,7 @@ impl KeyRow {
     pub fn manages(&self) -> bool {
         self.may("manage")
     }
-    fn may(&self, permission: &str) -> bool {
+    pub fn may(&self, permission: &str) -> bool {
         self.permissions.iter().any(|held| held == permission)
     }
 }
@@ -72,20 +72,30 @@ pub fn working_key(row: Option<KeyRow>) -> Result<KeyRow, Failure> {
         return Err(Failure::unauthorized(message));
     };
     if key.used.is_some_and(|used| used > key.max_requests) {
-        let message = format!(
-            "This key exceeded its {}-request minute budget. Retry after the window resets.",
-            key.max_requests
-        );
-        let status = StatusCode::TOO_MANY_REQUESTS;
-        return Err(Failure::new(status, "REQUEST_RATE_LIMITED", message).retry("60"));
+        return Err(over_budget(key.max_requests));
     }
+    ended(&key)?;
+    Ok(key)
+}
+
+/// The minute budget used up.
+pub fn over_budget(max_requests: i32) -> Failure {
+    let message = format!(
+        "This key exceeded its {max_requests}-request minute budget. Retry after the window resets."
+    );
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    Failure::new(status, "REQUEST_RATE_LIMITED", message).retry("60")
+}
+
+/// A key that was revoked or has expired.
+pub fn ended(key: &KeyRow) -> Result<(), Failure> {
     if let Some(at) = &key.revoked_at {
         return Err(revoked(at, key.revoked_via.as_deref(), key.agent_setup));
     }
     if key.ended {
         return Err(expired(key.expires_at.as_deref()));
     }
-    Ok(key)
+    Ok(())
 }
 
 fn revoked(at: &str, via: Option<&str>, agent: bool) -> Failure {
@@ -109,7 +119,7 @@ fn revoked(at: &str, via: Option<&str>, agent: bool) -> Failure {
         &at[11..19]
     );
     let mut failure = Failure::new(StatusCode::UNAUTHORIZED, "KEY_REVOKED", message);
-    failure.revoked_at = Some(at);
+    failure.details = Some(Box::new(serde_json::json!([{ "revokedAt": at }])));
     failure
 }
 
@@ -137,11 +147,26 @@ pub fn may_read(key: &KeyRow) -> Result<(), Failure> {
         limits(key)
     );
     let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
-    failure.needs_read = true;
+    failure.required = Some(&SENT_MAIL_READ);
     Err(failure)
 }
 
-/// api/src/core/errors.ts credentialLimits, for a key with neither manage nor read.
+/// Refuses a key that may not send (api/src/core/access.ts actor(c, 'send') and missingPermission): an ApiError of
+/// TypeScript's own.
+pub fn may_send(key: &KeyRow) -> Result<(), Failure> {
+    if key.manages() || key.may("send") {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.",
+        limits(key)
+    );
+    let mut failure = Failure::known(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+    failure.required = Some(&SEND_EMAIL_ON);
+    Err(failure)
+}
+
+/// api/src/core/errors.ts credentialLimits, for a key without manage that lacks read or send (so never both).
 fn limits(key: &KeyRow) -> String {
     let domains = match key.domains.as_slice() {
         [] => String::new(),
@@ -350,6 +375,46 @@ pub(crate) mod tests {
             body(&approval_ended()),
             r#"{"error":{"code":"AUTH_INVALID","message":"The originating management approval is no longer active.","retryable":false}}"#
         );
+    }
+
+    #[test]
+    fn sending_needs_send_or_manage() {
+        for permissions in [&["send"][..], &["manage"], &["send", "read"]] {
+            assert_eq!(may_send(&key(permissions, &["acme.com"])), Ok(()));
+        }
+        for (permissions, domains, sentence) in [
+            (&["read"][..], &[][..], "This key can only read."),
+            (&[], &[], "This key can only read."),
+            (&["other"], &[], "This key can only read."),
+            (
+                &["read"],
+                &["acme.com"],
+                "This key can only read mail sent from acme.com.",
+            ),
+            (
+                &["read"],
+                &["acme.com", "b.example"],
+                "This key can only read mail sent from acme.com and b.example.",
+            ),
+            (
+                &[],
+                &["a.co", "b.co", "c.co"],
+                "This key can only read mail sent from a.co, b.co and 1 more.",
+            ),
+        ] {
+            let failure = may_send(&key(permissions, domains)).unwrap_err();
+            assert_eq!(
+                (failure.status.as_u16(), failure.retry_after, failure.known),
+                (403, None, true)
+            );
+            assert_eq!(failure.required.unwrap().header, "send_email=on");
+            assert_eq!(
+                body(&failure),
+                format!(
+                    r#"{{"error":{{"code":"PERMISSION_DENIED","message":"{sentence} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.","retryable":false,"required":{{"permission":"sendEmail","level":"on"}}}}}}"#
+                )
+            );
+        }
     }
 
     #[test]

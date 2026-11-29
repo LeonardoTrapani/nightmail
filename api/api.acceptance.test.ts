@@ -752,6 +752,13 @@ test('ritual regex tests run on a bounded matcher: its state is charged as steps
     assert.ok(r.steps<=Math.ceil((text.length+1)/32)+2500,`${p} on ${text.length} characters: ${r.steps} steps`);
   }
 });
+// The fixtures the Rust send path is built against (gateway/api/fixtures/send) are TypeScript's own output: its admission
+// statement, its policy and the settings that feed it, and what it does with each body. A TypeScript change shows here first.
+test('Rust send fixtures: gateway/api/fixtures/send is what TypeScript generates now',async()=>{
+  const {rustSendFixtures,staleRustSendFixture,RUST_SEND_FIXTURES_COMMAND}=await import('./scripts/rust-send-fixtures.js');
+  const stale=staleRustSendFixture(await rustSendFixtures());
+  assert.equal(stale,null,`${stale} is stale: run ${RUST_SEND_FIXTURES_COMMAND} in api/ and commit the result; the Rust send path's tests then say what Rust must follow.`);
+});
 test('MCP: every API operation is a tool or a documented human step, and docs/mcp-coverage.md is generated',async()=>{
   const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,READ_ONLY_POSTS,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
   assert.ok((spec.paths as Json)['/v1/emails/send']?.post?.responses?.['402'], 'OpenAPI documents 402 BALANCE_EXHAUSTED');
@@ -19095,6 +19102,348 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     // 30 days without a new sign-in token end it. A spent budget is refused before the approval is looked at.
     await grant("issued_at=floor(extract(epoch FROM now()-interval '30 days'))::bigint-1,expires_at=now()-interval '30 days'"); await ended();
     await inOneMinute(async () => { await seed(reader, 1200); await limited(reader, id); });
+  });
+
+  // POST /v1/emails/send with an API key, over HTTP only. These pass against TypeScript alone and run unchanged through the
+  // Rust front (API_TARGET=rust): with its send mode off every send passes through, and with NIGHTMAIL_RS_SENDS=self-hosted-simulated
+  // (in the test process's environment too) Rust answers the shape it owns itself (gateway/api, plans/rust-api/pr3-send-contract.md).
+  // Status, body bytes, headers and database state are the same in every mode; only what each mode-dependent line says differs.
+  const RUST_FRONT = process.env.API_TARGET === 'rust', RUST_SENDS = RUST_FRONT && process.env.NIGHTMAIL_RS_SENDS === 'self-hosted-simulated';
+  // Under API_TARGET=rust the TypeScript server listens on the shard's port + 2000 (.github/scripts/acceptance.sh); a request
+  // straight to it is a loopback client's (its trusted-front setting only reads a client address header, and none is sent).
+  const TS_BASE = RUST_FRONT ? `http://127.0.0.1:${Number(new URL(BASE).port) + 2000}` : BASE;
+  async function emailSends(t: TestContext) {
+    const { db, budget, keyed, seed, inOneMinute } = await emailReads(t), { SECURITY_HEADERS } = await import('./src/core/security-headers.js');
+    const [{ requestHash }, { SingleSendInput, normalizeSender }] = await Promise.all([import('./src/core/idempotency.js'), import('./src/sending/schemas.js')]);
+    // rust: whether the Rust front answers it itself (an owned body sent through BASE under RUST_SENDS); a caller passing a
+    // shape Rust passes through says so with passThrough.
+    const post = async (key: string | undefined, body: Json | string, headers: Record<string, string> = {}, base = BASE, timeout = 10_000, passThrough = false): Promise<RawReply & { rust: boolean }> => {
+      const response = await fetch(base + '/v1/emails/send', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(timeout),
+        headers: { ...(key ? { authorization: 'Bearer ' + key } : {}), 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+      const raw = await response.text();
+      let parsed: unknown = raw;
+      try { parsed = JSON.parse(raw); } catch { /* compared as text */ }
+      return { status: response.status, body: parsed, headers: response.headers, raw, rust: RUST_SENDS && base === BASE && !passThrough };
+    };
+    const idem = (value: string) => ({ 'Idempotency-Key': value });
+    // Every answer: its status, the headers every API answer has, server-timing and the two headers a refusal may add.
+    // timed: the entries TypeScript's general path writes (null: none). Mode-dependent: a send Rust answers itself (reply.rust:
+    // an owned body sent through BASE under RUST_SENDS) runs one statement, so it reports admit-db alone where TypeScript reports budget-db and admit-db
+    // (contract 9.3), and where TypeScript reports budget-db alone (a key that may not send).
+    const answered = (reply: RawReply & { rust?: boolean }, status: number, timed: string[] | null, more: { retryAfter?: string; permission?: string } = {}) => {
+      assert.equal(reply.status, status, diagnostic(reply));
+      const header = (name: string) => reply.headers.get(name);
+      assert.match(header('x-request-id') ?? '', /^req_[0-9a-f]{32}$/);
+      assert.deepEqual([header('content-type'), header('cache-control'), header('content-length')], ['application/json', 'no-store', String(Buffer.byteLength(reply.raw))]);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) assert.equal(header(name), value, name);
+      const timing = timed && (reply.rust ? ['admit-db'] : timed);
+      if (!timing) assert.equal(header('server-timing'), null);
+      else assert.match(header('server-timing') ?? '', new RegExp('^' + timing.map(name => name + ';dur=\\d+\\.\\d').join(', ') + '$'));
+      assert.deepEqual([header('retry-after'), header('nightmail-required-permission')], [more.retryAfter ?? null, more.permission ?? null]);
+      for (const name of ['www-authenticate', 'vary', 'etag', 'content-encoding', 'set-cookie', 'idempotent-replayed']) assert.equal(header(name), null, name);
+      return reply;
+    };
+    const BOTH = ['budget-db', 'admit-db'];
+    const accepted = (reply: RawReply & { rust?: boolean }, warnings?: Json[]) => {
+      answered(reply, 202, BOTH);
+      assert.match(reply.body.id, /^email_[0-9a-f]{32}$/);
+      assert.equal(reply.raw, JSON.stringify({ id: reply.body.id, status: 'queued', simulated: true, ...(warnings ? { warnings } : {}) }));
+      return reply.body.id as string;
+    };
+    const refused = (reply: RawReply & { rust?: boolean }, status: number, code: string, message: string, rest: Json = {}, timed: string[] | null = BOTH, more: Parameters<typeof answered>[3] = {}) => {
+      answered(reply, status, timed, more);
+      assert.equal(reply.raw, JSON.stringify({ error: { code, message, requestId: reply.headers.get('x-request-id'), retryable: [429, 503].includes(status) || code === 'IDEMPOTENCY_IN_PROGRESS', ...rest } }));
+    };
+    // Database state: a key's emails, its claims, its minute budget and when it was last used.
+    const rows = async (key: Key) => (await db.query(`SELECT id,status,simulated,screened,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot
+      FROM sending_emails WHERE workspace_id=$1 AND actor_key_id=$2 ORDER BY created_at,id`, [EMAIL_WORKSPACE, key.id])).rows as Json[];
+    const claims = async (key: Key, request?: string) => (await db.query(`SELECT request_key,request_hash,result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND path='/v1/emails/send'
+      AND ($3::text IS NULL OR request_key=$3) ORDER BY request_key`, [EMAIL_WORKSPACE, key.id, request ?? null])).rows as Json[];
+    const used = async (key: Key) => (await budget(key))?.used ?? 0;
+    const lastUsed = async (key: Key) => (await db.query('SELECT last_used_at::text AS at FROM api_keys WHERE id=$1', [key.id])).rows[0].at as string | null;
+    const hashOf = (body: Json) => requestHash(normalizeSender(SingleSendInput.parse(body)));
+    // The dispatcher (the shard's runner, woken by the send) may already be sending it: queued, or a later state of a sent email.
+    const SENDING = ['queued', 'attempting', 'accepted', 'sent', 'delivered', 'simulated'];
+    // The row TypeScript stores for a self-hosted send, and the snapshot it builds (spec 3.1): the region resolved to REGION.
+    const stored = async (id: string, key: Key, body: Json, snapshot: Json) => {
+      const { rows: [row] } = await db.query('SELECT status,simulated,screened,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot FROM sending_emails WHERE workspace_id=$1 AND id=$2', [EMAIL_WORKSPACE, id]);
+      assert.ok(row, id);
+      assert.ok(SENDING.includes(row.status), row.status);
+      const to = Array.isArray(body.to) ? body.to : [body.to];
+      assert.deepEqual({ ...row, status: undefined }, { status: undefined, simulated: true, screened: true, region: REGION, actor_key_id: key.id, from_address: snapshot.from,
+        to_addresses: to, cc_addresses: body.cc ?? [], bcc_addresses: body.bcc ?? [], subject: body.subject, snapshot });
+      return row;
+    };
+    const snapshotOf = (body: Json, extra: Json = {}): Json => ({ testCampaignId: null, untrustedContent: false, from: body.from, to: Array.isArray(body.to) ? body.to : [body.to],
+      cc: body.cc ?? [], bcc: body.bcc ?? [], replyTo: body.replyTo ?? [], region: REGION, kind: 'transactional', subject: body.subject, text: body.text, attachments: [],
+      tracking: body.tracking ?? false, headers: [], ...extra });
+    const contacts: string[] = [];
+    cleanup(t, async () => { await db.query('DELETE FROM audience_contacts WHERE workspace_id=$1 AND id=ANY($2)', [EMAIL_WORKSPACE, contacts]); });
+    const contact = async (email: string, columns: Json) => {
+      const id = unique('con'), names = Object.keys(columns);
+      await db.query(`INSERT INTO audience_contacts(id,workspace_id,email,${names.join(',')}) VALUES($1,$2,$3,${names.map((_, i) => '$' + (i + 4)).join(',')})`, [id, EMAIL_WORKSPACE, email, ...Object.values(columns)]);
+      contacts.push(id);
+    };
+    const suppressed = (email: string, reason: string) => contact(email, { suppressed: true, suppression_reason: reason, suppressed_at: new Date().toISOString() });
+    return { db, post, idem, answered, accepted, refused, rows, claims, used, lastUsed, hashOf, stored, snapshotOf, contact, suppressed, keyed, seed, inOneMinute, BOTH };
+  }
+  const lower = (prefix: string, domain = 'example.com') => `${unique(prefix).toLowerCase()}@${domain}`;
+
+  test('send with an API key over HTTP: the exact 202 and its headers, and the row and snapshot stored for each shape a front may own', async t => {
+    const { post, idem, accepted, refused, rows, claims, used, stored, snapshotOf, suppressed, keyed } = await emailSends(t);
+    // The dispatch wake: a NOTIFY reaches every session listening on the channel, the runner's and this one. Only the HTTP
+    // server notifies on bane_priority (its runtime.dispatch, src/server.ts; the runner only listens), only after a send it
+    // queued, and these tests run one at a time, so the notifications counted from a request's start are that request's.
+    const listener = await fixtureDatabase(t), heard: { payload: string; at: number }[] = [];
+    listener.on('notification', note => { if (note.channel === 'bane_priority') heard.push({ payload: note.payload ?? '', at: Date.now() }); });
+    await listener.query('LISTEN bane_priority');
+    const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const wakes = async <T>(work: () => Promise<T>, expected: string[]) => {
+      const from = Date.now(), done = await work(), since = () => heard.filter(note => note.at >= from);
+      for (const until = from + 2_000; since().length < expected.length && Date.now() < until;) await pause(20);
+      await pause(400); // and nothing more in the next 400 ms
+      assert.deepEqual(since().map(note => note.payload), expected);
+      for (const note of since()) assert.ok(note.at - from <= 2_000, String(note.at - from));
+      return done;
+    };
+    const key = await keyed();
+    const minimal = mail(), first = unique('minimal');
+    // dispatchWakeKey(region, account) with no connection account (self-hosted): ':' + region.
+    const id = await wakes(async () => accepted(await post(key.secret, minimal, idem(first))), [':' + REGION]);
+    await stored(id, key, minimal, snapshotOf(minimal));
+    // A replay queues nothing, and neither does a refusal: no wake.
+    assert.equal(await wakes(async () => accepted(await post(key.secret, minimal, idem(first))), []), id);
+    const bounced = lower('wake-bounced', 'example.net');
+    await suppressed(bounced, 'hard_bounce');
+    await wakes(async () => refused(await post(key.secret, mail({ to: bounced })), 422, 'RECIPIENT_INELIGIBLE', `Recipient ${bounced} is not eligible for delivery (hard_bounce).`,
+      { field: 'to', details: [{ email: bounced, reason: 'hard_bounce' }] }), []);
+    // Addresses as sent: case kept, arrays as given, Reply-To stored only in the snapshot.
+    const listed = mail({ to: [lower('a'), `${unique('Mixed')}@Example.NET`], cc: [lower('c', 'example.org')], bcc: [`${unique('Blind')}@EXAMPLE.ORG`], replyTo: ['Replies@Example.com'] });
+    await stored(accepted(await post(key.secret, listed)), key, listed, snapshotOf(listed));
+    const named = mail({ fromName: 'Acme Billing' });
+    await stored(accepted(await post(key.secret, named)), key, named, snapshotOf(named, { fromName: 'Acme Billing' }));
+    const tracked = mail({ tracking: true });
+    await stored(accepted(await post(key.secret, tracked)), key, tracked, snapshotOf(tracked));
+    // The caller's headers in their order, values kept as sent (spaces too), then the two List-Unsubscribe headers.
+    const headed = mail({ headers: [{ name: 'X-Order-Id', value: ' 42 ' }, { name: 'x-Mixed-Case', value: 'v' }], unsubscribe: { url: 'https://example.com/unsubscribe?u=1' } });
+    await stored(accepted(await post(key.secret, headed)), key, headed, snapshotOf(headed, { headers: [{ Name: 'X-Order-Id', Value: ' 42 ' }, { Name: 'x-Mixed-Case', Value: 'v' },
+      { Name: 'List-Unsubscribe', Value: '<https://example.com/unsubscribe?u=1>' }, { Name: 'List-Unsubscribe-Post', Value: 'List-Unsubscribe=One-Click' }] }));
+    // Ten real recipients make it bulk mail (hosted-sending.ts bulkFlags); the row's kind stays transactional.
+    const many = mail({ to: Array.from({ length: 6 }, () => lower('bulk')), cc: Array.from({ length: 4 }, () => lower('bulk')) });
+    await stored(accepted(await post(key.secret, many)), key, many, snapshotOf(many, { bulk: true }));
+    // Warnings in to, cc, bcc order, by the rules that need no lists: a provider's typo, a role mailbox, the disposable floor.
+    const typo = `${unique('typo')}@gmial.com`, role = `noreply+${randomUUID().slice(0, 8)}@example.org`, disposable = lower('gone', 'mailinator.com');
+    const risky = mail({ to: typo, cc: [role], bcc: [disposable] });
+    await stored(accepted(await post(key.secret, risky), [{ email: typo, risk: 'typo_domain', suggestion: typo.replace('@gmial.com', '@gmail.com') }, { email: role, risk: 'role', suggestion: null },
+      { email: disposable, risk: 'disposable', suggestion: null }]), key, risky, snapshotOf(risky));
+    assert.equal((await rows(key)).length, 7);
+    assert.equal(await used(key), 9, 'Seven admissions, the replay and the refusal.');
+    assert.equal((await claims(key)).length, 1, 'Only the request with an Idempotency-Key claims one.');
+  });
+
+  test('send with an API key over HTTP: one Idempotency-Key admits once (replay, conflict, in flight, twenty at once), on either server', async t => {
+    const { db, post, idem, accepted, refused, rows, claims, used, hashOf, stored, snapshotOf, keyed, BOTH } = await emailSends(t);
+    const conflict = (reply: RawReply & { rust: boolean }) => refused(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was already used with a different request. Use a new key for a new request.');
+    const busy = (reply: RawReply & { rust: boolean }) => refused(reply, 409, 'IDEMPOTENCY_IN_PROGRESS', 'Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.', {}, BOTH, { retryAfter: '1' });
+    // Admitted once through first, replayed through second; a different body conflicts through either.
+    const once = async (first: string, second: string) => {
+      const key = await keyed(), request = unique('once'), typo = `${unique('typo')}@gmial.com`, body = mail({ to: [typo] });
+      const warnings = [{ email: typo, risk: 'typo_domain', suggestion: typo.replace('@gmial.com', '@gmail.com') }];
+      const id = accepted(await post(key.secret, body, idem(request), first), warnings);
+      // The receipt replays with the warnings for the body it is sent with now; the claim stores the receipt alone.
+      assert.equal(accepted(await post(key.secret, body, idem(request), second), warnings), id);
+      assert.equal(accepted(await post(key.secret, { ...body }, idem(request), first), warnings), id);
+      conflict(await post(key.secret, { ...body, subject: body.subject + ' changed' }, idem(request), second));
+      conflict(await post(key.secret, { ...body, to: typo }, idem(request), first));
+      assert.deepEqual((await rows(key)).map(row => row.id), [id]);
+      await stored(id, key, body, snapshotOf(body));
+      assert.deepEqual(await claims(key), [{ request_key: request, request_hash: await hashOf(body), result: { id, status: 'queued', simulated: true } }]);
+      assert.equal(await used(key), 5, 'Every answer here is charged: the admission, two replays and two conflicts.');
+    };
+    await once(BASE, BASE);
+    await once(BASE, TS_BASE);
+    await once(TS_BASE, BASE);
+    // The canonical text it hashes (idempotency.ts canonical): keys sorted, the schema's defaults added, "to" kept as a string.
+    const known = { from: 'hello@acme.com', to: 'reader@example.net', subject: 'Hi', text: 'x' };
+    assert.equal(await hashOf(known), createHash('sha256').update('{"attachments":[],"bcc":[],"cc":[],"from":"hello@acme.com","kind":"transactional","replyTo":[],"subject":"Hi","text":"x","to":"reader@example.net"}').digest('hex'));
+    assert.equal(await hashOf(known), '288945779e932f905412c68dc7142f005ffbd637b58a1a8ea0e69948a78da883');
+
+    // In flight: the first send holds its claim while it waits on the workspace's send lock, held here; a duplicate is
+    // refused at once, uncharged, through either server.
+    const key = await keyed(), request = unique('in-flight'), body = mail();
+    await db.query('INSERT INTO job_schedule(workspace_id) VALUES($1) ON CONFLICT DO NOTHING', [EMAIL_WORKSPACE]);
+    const lock = await fixtureDatabase(t), holder = (await lock.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    await lock.query('BEGIN'); await lock.query('SELECT 1 FROM job_schedule WHERE workspace_id=$1 FOR UPDATE', [EMAIL_WORKSPACE]);
+    let first: ReturnType<typeof post> | undefined;
+    try {
+      first = post(key.secret, body, idem(request));
+      for (let i = 0; !(await db.query(`SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query ~* 'idempotency|send_admission|api_request_budgets'`, [holder])).rowCount; i++) {
+        assert.ok(i < 250, 'The first send never reached the send lock.'); await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const charged = await used(key);
+      for (const base of [BASE, TS_BASE]) busy(await post(key.secret, body, idem(request), base, 2_000));
+      assert.equal(await used(key), charged, 'A duplicate refused while the key is held is not charged.');
+    } finally { await lock.query('COMMIT'); }
+    const id = accepted(await first!);
+    assert.equal(accepted(await post(key.secret, body, idem(request), TS_BASE)), id);
+    assert.deepEqual((await rows(key)).map(row => row.id), [id]);
+
+    // Twenty at once with one key, then alternating the servers: each is the admission, its replay or refused as in flight.
+    for (const bases of [[BASE], [BASE, TS_BASE]]) {
+      const many = await keyed(), key20 = unique('twenty'), same = mail();
+      const replies = await Promise.all(Array.from({ length: 20 }, (_, i) => post(many.secret, same, idem(key20), bases[i % bases.length], 15_000)));
+      const ids = new Set<string>();
+      for (const reply of replies) if (reply.status === 202) ids.add(accepted(reply)); else busy(reply);
+      assert.equal(ids.size, 1, 'One id for every accepted answer.');
+      assert.deepEqual((await rows(many)).map(row => row.id), [...ids]);
+      assert.deepEqual((await claims(many)).map(claim => [claim.request_key, claim.result]), [[key20, { id: [...ids][0], status: 'queued', simulated: true }]]);
+    }
+  });
+
+  test('send with an API key over HTTP: refusals write no email and leave no claim, and are charged as TypeScript charges them', async t => {
+    const { db, post, idem, refused, rows, claims, used, lastUsed, suppressed, keyed, seed, inOneMinute, BOTH } = await emailSends(t);
+    const nothing = async (key: Key, request?: string) => { assert.deepEqual(await rows(key), []); assert.deepEqual(await claims(key, request), []); };
+    const key = await keyed();
+    // Suppressed recipients, matched by their lower-cased address, reported in (message, position) order; charged, nothing written.
+    const bounced = lower('bounced', 'example.net'), complained = lower('complained', 'example.net');
+    await suppressed(bounced, 'hard_bounce'); await suppressed(complained, 'complaint');
+    const request = unique('ineligible');
+    refused(await post(key.secret, mail({ to: [bounced.toUpperCase(), lower('fine', 'example.net')], cc: [complained] }), idem(request)), 422, 'RECIPIENT_INELIGIBLE',
+      `Recipient ${bounced} is not eligible for delivery (hard_bounce).`, { field: 'to', details: [{ email: bounced, reason: 'hard_bounce' }, { email: complained, reason: 'complaint' }] });
+    await nothing(key, request);
+    assert.equal(await used(key), 1);
+    // The admission's refusals: the key's sender domains, a region not enabled. Charged, and the claim is taken back.
+    const elsewhere = await keyed({ permissions: ['send'], domains: ['other.example'] });
+    refused(await post(elsewhere.secret, mail(), idem(unique('domain'))), 403, 'SENDER_DOMAIN_FORBIDDEN', 'This API key cannot send from this domain or its parent domain. Needs Send email.',
+      { field: 'from', required: { permission: 'sendEmail', level: 'on' } }, BOTH, { permission: 'send_email=on' });
+    await nothing(elsewhere);
+    assert.equal(await used(elsewhere), 1);
+    refused(await post(key.secret, mail({ region: 'xx-fixture-1' }), idem(unique('region'))), 422, 'REGION_NOT_CONFIGURED', 'The requested SES region is not enabled.', { field: 'region' });
+    await nothing(key);
+    assert.equal(await used(key), 2);
+    // A key that may only read: charged, never admitted.
+    const reader = await keyed({ permissions: ['read'] });
+    refused(await post(reader.secret, mail(), idem(unique('reader'))), 403, 'PERMISSION_DENIED',
+      'This key can only read. Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.',
+      { required: { permission: 'sendEmail', level: 'on' } }, ['budget-db'], { permission: 'send_email=on' });
+    await nothing(reader);
+    assert.equal(await used(reader), 1);
+    // The minute budget: refused past it, before anything else, and never counted past limit + 1.
+    const spent = await keyed();
+    await inOneMinute(async () => {
+      await seed(spent, 1200);
+      for (let i = 0; i < 2; i++) refused(await post(spent.secret, mail(), idem(unique('spent'))), 429, 'REQUEST_RATE_LIMITED', 'This key exceeded its 1200-request minute budget. Retry after the window resets.', {}, null, { retryAfter: '60' });
+      assert.equal(await used(spent), 1201);
+    });
+    await nothing(spent);
+    // Revoked, expired, unknown: 401, nothing charged, the key not marked used.
+    const revoked = await keyed(), expired = await keyed();
+    ok(await http('POST', `/v1/api-keys/${revoked.id}/revoke`, MANAGER));
+    const { rows: [{ at: revokedAt }] } = await db.query(`SELECT to_char(date_trunc('milliseconds',revoked_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM api_keys WHERE id=$1`, [revoked.id]);
+    refused(await post(revoked.secret, mail(), idem(unique('revoked'))), 401, 'KEY_REVOKED',
+      `This key was revoked on ${revokedAt.slice(0, 10)} at ${revokedAt.slice(11, 19)} UTC from the dashboard; use another key, or create one in the dashboard under API keys → Create key.`, { details: [{ revokedAt }] }, null);
+    await db.query("UPDATE api_keys SET expires_at=date_trunc('second',now())-interval '1 hour' WHERE id=$1", [expired.id]);
+    const { rows: [{ at: expiredAt }] } = await db.query(`SELECT to_char(date_trunc('milliseconds',expires_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM api_keys WHERE id=$1`, [expired.id]);
+    refused(await post(expired.secret, mail(), idem(unique('expired'))), 401, 'AUTH_INVALID',
+      `This API key expired at ${expiredAt}. A later expiry or none (API keys → Edit, or updateApiKey with expiresAt) brings it back with the same secret.`, {}, null);
+    refused(await post(`nm_${Buffer.from(randomBytes(32)).toString('hex')}`, mail(), idem(unique('unknown'))), 401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.', {}, null);
+    for (const refusedKey of [revoked, expired]) {
+      await nothing(refusedKey);
+      assert.deepEqual([await used(refusedKey), await lastUsed(refusedKey)], [0, null]);
+    }
+  });
+
+  test('send with an API key over HTTP: shapes a front passes through still answer as TypeScript does', async t => {
+    const { db, post, idem, rows, keyed } = await emailSends(t), key = await keyed();
+    const status = async (body: Json | string, expected: number, code?: string, headers: Record<string, string> = {}) => {
+      const reply = await post(key.secret, body, headers);
+      if (code) error(reply, expected, code); else assert.equal(reply.status, expected, diagnostic(reply));
+      return reply.body as Json;
+    };
+    const snapshot = async (id: string) => (await db.query('SELECT from_address,status,snapshot FROM sending_emails WHERE workspace_id=$1 AND id=$2', [EMAIL_WORKSPACE, id])).rows[0] as Json;
+    const sent = async (body: Json, headers?: Record<string, string>) => snapshot((await status(body, 202, undefined, headers)).id);
+    // Accepted, with the snapshot facts that tell them apart.
+    const htmlOnly = await sent(mail({ text: undefined, html: '<p>Hello</p>' }));
+    assert.deepEqual([htmlOnly.snapshot.html, 'text' in htmlOnly.snapshot], ['<p>Hello</p>', false]);
+    assert.deepEqual([(await sent(mail({ html: '<p>Hello</p>' }))).snapshot.html], ['<p>Hello</p>']);
+    const subscriber = lower('subscriber', 'example.net');
+    await db.query("INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent) VALUES($1,$2,$3,'subscribed')", [unique('con'), EMAIL_WORKSPACE, subscriber]);
+    cleanup(t, async () => { await db.query('DELETE FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [EMAIL_WORKSPACE, subscriber]); });
+    const marketing = (await sent(mail({ to: subscriber, kind: 'marketing' }))).snapshot;
+    assert.deepEqual([marketing.kind, marketing.tracking, marketing.headers.map((h: Json) => h.Name)], ['marketing', true, ['List-Unsubscribe', 'List-Unsubscribe-Post']]);
+    const named = await sent(mail({ from: 'Acme <sender@example.com>' }));
+    assert.deepEqual([named.from_address, named.snapshot.from, named.snapshot.fromName], ['sender@example.com', 'sender@example.com', 'Acme']);
+    assert.equal((await sent(mail({ fromName: 'Élodie 日本語' }))).snapshot.fromName, 'Élodie 日本語');
+    assert.equal((await sent(mail({ screen: true }))).snapshot.screen, true, 'Simulated mail is not screened; the request is kept.');
+    assert.equal((await sent(mail({ text: 'x'.repeat(70_000) }))).snapshot.text.length, 70_000, 'A body over 64 KiB.');
+    assert.equal((await sent(mail(), { 'content-type': 'application/json; charset=utf-8' })).snapshot.kind, 'transactional');
+    const at = new Date(Date.now() + 7 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, '.000Z');
+    const later = await status(mail({ scheduledAt: at }), 202);
+    cleanup(t, async () => { await http('POST', `/v1/emails/${later.id}/cancel`, key.secret); });
+    // The receipt says queued (front-door.ts admitSends builds every receipt so); the row says scheduled.
+    assert.deepEqual([later.status, later.scheduledAt, (await snapshot(later.id)).status], ['queued', at, 'scheduled']);
+    const before = (await rows(key)).length;
+    // Refused, writing nothing.
+    await status(mail({ attachments: [unique('att')] }), 404, 'ATTACHMENT_NOT_FOUND');
+    assert.equal((await status(mail(), 422, 'INVALID_IDEMPOTENCY_KEY', idem('has space'))).error.message, 'Idempotency-Key must contain 1–200 printable ASCII characters.');
+    assert.equal((await status('{"from":', 400, 'INVALID_JSON')).error.message, 'Request body is not valid JSON.');
+    await status(mail({ extra: 'x' }), 422, 'VALIDATION_FAILED');
+    assert.equal((await rows(key)).length, before);
+  });
+
+  test('send with an API key over HTTP: a key an MCP approval made changes the budget, claims and rows exactly as TypeScript does', async t => {
+    const { db, post, idem, accepted, refused, rows, claims, used, lastUsed, hashOf, suppressed, BOTH } = await emailSends(t), { mintResourceToken } = await import('./scripts/fixture-issuer.js');
+    const { token, consentId } = mintResourceToken(`${PUBLIC_ORIGIN}/mcp`, manager!.userId, 'bane:read bane:manage offline_access');
+    cleanup(t, async () => { await db.query('DELETE FROM nightmail_resource_grants WHERE grant_key=$1', [consentId]); });
+    const reply = await http('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'createApiKey', arguments: { confirm: true, body: { name: unique('approval'), permissions: ['send'] } } } },
+      { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' });
+    const { result } = ok(reply);
+    assert.equal(result.isError, false, redact(result));
+    const key = result.structuredContent as Key;
+    secrets.add(key.secret);
+    cleanup(t, async () => { await http('POST', `/v1/api-keys/${key.id}/revoke`, MANAGER); await db.query('DELETE FROM api_request_budgets WHERE key_id=$1', [key.id]); });
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM mail_grant_objects WHERE grant_id=$1 AND kind='api_key' AND resource=$2", [consentId, key.id])).rows[0].n, 1);
+    // Accepted: one charge, one claim, one email by this key, and the key marked used.
+    assert.deepEqual([await used(key), await lastUsed(key), await rows(key), await claims(key)], [0, null, [], []]);
+    const request = unique('grant'), body = mail();
+    // A grant-backed key's send passes through the Rust front (its statement writes nothing for it): TypeScript answers.
+    const id = accepted(await post(key.secret, body, idem(request), BASE, 10_000, true));
+    assert.deepEqual([await used(key), (await rows(key)).map(row => [row.id, row.actor_key_id]), await claims(key)],
+      [1, [[id, key.id]], [{ request_key: request, request_hash: await hashOf(body), result: { id, status: 'queued', simulated: true } }]]);
+    assert.ok(await lastUsed(key), 'The key is marked used.');
+    // Refused for a suppressed recipient: one more charge, no claim for its key, no email.
+    const bounced = lower('grant-bounced', 'example.net'), refusal = unique('grant-refused');
+    await suppressed(bounced, 'hard_bounce');
+    refused(await post(key.secret, mail({ to: bounced }), idem(refusal), BASE, 10_000, true), 422, 'RECIPIENT_INELIGIBLE', `Recipient ${bounced} is not eligible for delivery (hard_bounce).`,
+      { field: 'to', details: [{ email: bounced, reason: 'hard_bounce' }] }, BOTH);
+    assert.deepEqual([await used(key), (await rows(key)).map(row => row.id), await claims(key, refusal)], [2, [id], []]);
+  });
+
+  test('send with an API key over HTTP: a send waiting on its workspace send lock', async t => {
+    const { db, post, idem, accepted, refused, rows, claims, used, keyed } = await emailSends(t);
+    const key = await keyed(), request = unique('lock'), body = mail();
+    await db.query('INSERT INTO job_schedule(workspace_id) VALUES($1) ON CONFLICT DO NOTHING', [EMAIL_WORKSPACE]);
+    // The lock send_admission takes for the workspace (migration 501), held from another connection for 6.5 s.
+    const holder = await fixtureDatabase(t);
+    await holder.query('BEGIN');
+    await holder.query('INSERT INTO job_schedule(workspace_id) VALUES($1) ON CONFLICT(workspace_id) DO UPDATE SET turn=job_schedule.turn WHERE false', [EMAIL_WORKSPACE]);
+    const released = new Promise<void>((resolve, reject) => setTimeout(() => { holder.query('COMMIT').then(() => resolve(), reject); }, 6_500));
+    const started = Date.now(), reply = await post(key.secret, body, idem(request), BASE, 9_000), elapsed = Date.now() - started;
+    await released;
+    if (!RUST_SENDS) {
+      // TypeScript sets no deadline of its own on the statement (the fixture role's lock_timeout is 15 s): it waits.
+      accepted(reply);
+      assert.ok(elapsed >= 6_000, String(elapsed));
+      assert.equal((await rows(key)).length, 1);
+    } else {
+      // Mode-dependent (contract 9.6): Rust bounds its statement's lock wait at 5 s; the whole statement rolls back, charge
+      // and claim included, and the answer is TypeScript's mapping of 55P03.
+      refused(reply, 503, 'DATABASE_UNAVAILABLE', 'The database is briefly unavailable. Retry the request.', {}, null, { retryAfter: '1' });
+      assert.ok(elapsed >= 4_500 && elapsed <= 6_200, String(elapsed));
+      assert.deepEqual([await rows(key), await claims(key, request), await used(key)], [[], [], 0]);
+      accepted(await post(key.secret, body, idem(request)));
+      assert.equal((await rows(key)).length, 1);
+    }
   });
 
   test('SES wire limits are enforced at admission including generated headers and stored attachment metadata', async t => {
