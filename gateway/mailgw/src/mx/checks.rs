@@ -1,72 +1,176 @@
-//! What decides whether a message may be recorded: sender authentication and scanning. This is the one seam they are
-//! built behind. Until they exist nothing outside the tests can make a [`Checks`], so the MX mode can't start and nothing
-//! unscanned can be recorded.
+//! What decides whether a message may be recorded: sender authentication and scanning, both at once.
 use super::{
     api::{Verdict, Verdicts},
+    auth::{self, Auth, Envelope},
+    config::Config,
+    ready::Ready,
+    scan::{Meta, Scan, Scanner, Unavailable, Virus},
     spool::Stored,
 };
-use anyhow::{Result, bail};
-use std::{net::IpAddr, time::Duration};
+use anyhow::Result;
+use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 /// All checks of one message together.
 const BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the real checks make these"))]
 pub enum Checked {
     Verdicts(Verdicts),
     /// The run took too long. These are recorded, but say nothing about whether the checks work.
     CutOff(Verdicts),
     /// An official signature matched: the one refusal for good that is based on content.
     Virus,
-    /// The checks aren't working, which is not the same as slow: the sender keeps the message.
+    /// The scanners aren't working, which is not the same as slow: the sender keeps the message.
     Unavailable,
 }
 
+/// A whole message and how it came.
+pub struct Mail<'a> {
+    pub id: &'a str,
+    pub stored: &'a Stored,
+    /// The length of the gateway's own `Received:` field, which the object starts with.
+    pub received: usize,
+    /// How many From values the session took from the header: all of them, or none when the header can't be relied on.
+    pub froms: usize,
+    pub peer: IpAddr,
+    pub helo: &'a str,
+    /// Empty for the null sender.
+    pub mail_from: &'a str,
+    pub recipients: &'a [String],
+    /// The receiving host.
+    pub hostname: &'a str,
+}
+impl Mail<'_> {
+    fn envelope(&self) -> Envelope<'_> {
+        Envelope {
+            peer: self.peer,
+            helo: self.helo,
+            mail_from: self.mail_from,
+            hostname: self.hostname,
+        }
+    }
+    fn meta(&self) -> Meta<'_> {
+        Meta {
+            peer: self.peer,
+            helo: self.helo,
+            mail_from: self.mail_from,
+            recipients: self.recipients,
+            id: self.id,
+        }
+    }
+}
+
 pub enum Checks {
+    Real(Auth, Scanner),
+    #[cfg(test)]
+    Faked(tests::Faked),
     #[cfg(test)]
     Scripted(tests::Scripted),
 }
 impl Checks {
-    pub fn from_config() -> Result<Self> {
-        bail!("scanning is not built yet, so the MX mode can't start")
+    pub fn new(config: &Config, ready: Arc<Ready>) -> Result<Self> {
+        Ok(Self::Real(
+            Auth::system(config.auth_bytes)?,
+            Scanner::new(&config.clamd_addr, &config.rspamd_url, ready)?,
+        ))
     }
-    /// A run that takes too long is cut off and reported as not processed, which is recorded and quarantined.
-    pub async fn run(&self, message: &Stored, peer: IpAddr, helo: &str, from: &str) -> Checked {
-        timeout(BUDGET, self.scan(message, peer, helo, from))
-            .await
-            .unwrap_or(Checked::CutOff(Verdicts {
-                spf: Verdict::ProcessingFailed,
-                dkim: Verdict::ProcessingFailed,
-                dmarc: Verdict::ProcessingFailed,
-                spam: Verdict::ProcessingFailed,
-                virus: Verdict::ProcessingFailed,
-            }))
-    }
-    #[cfg_attr(not(test), expect(unused_variables))]
-    async fn scan(&self, message: &Stored, peer: IpAddr, helo: &str, from: &str) -> Checked {
-        match *self {
+    pub async fn run(&self, mail: &Mail<'_>) -> Checked {
+        match self {
+            Self::Real(auth, scanner) => {
+                let envelope = mail.envelope();
+                let meta = mail.meta();
+                let auth = auth.verify(mail.stored, mail.received, &envelope);
+                both(mail, auth, scanner.scan(mail.stored, &meta)).await
+            }
             #[cfg(test)]
-            Self::Scripted(ref scripted) => scripted.scan(message, peer, helo, from).await,
+            Self::Faked(faked) => both(mail, faked.verify(mail), faked.scan(mail)).await,
+            #[cfg(test)]
+            Self::Scripted(scripted) => both(mail, scripted.verify(), scripted.scan(mail)).await,
         }
     }
     /// Whether the scanners answer again.
     pub async fn probe(&self) -> bool {
-        match *self {
+        match self {
+            Self::Real(_, scanner) => scanner.probe().await,
             #[cfg(test)]
-            Self::Scripted(ref scripted) => scripted.probe(),
+            Self::Faked(faked) => faked.scanner.probe().await,
+            #[cfg(test)]
+            Self::Scripted(scripted) => scripted.probe(),
         }
+    }
+}
+
+/// Runs both halves of the checks. One that takes too long is cut off and reported as not processed, which is recorded
+/// (and, for the scan, quarantined). A scan that decides the message ends both.
+async fn both(
+    mail: &Mail<'_>,
+    auth: impl Future<Output = auth::Verdicts>,
+    scan: impl Future<Output = Result<Scan, Unavailable>>,
+) -> Checked {
+    let auth = async { Ok(timeout(BUDGET, auth).await) };
+    let scan = async {
+        match timeout(BUDGET, scan).await {
+            Ok(Ok(scan)) => match scan.virus {
+                Virus::Found { official: true } => Err(Checked::Virus),
+                Virus::Found { official: false } => Ok(Some((scan.spam, Verdict::Fail))),
+                Virus::Unfinished => Ok(Some((scan.spam, Verdict::ProcessingFailed))),
+                Virus::Clean => Ok(Some((scan.spam, Verdict::Pass))),
+            },
+            Ok(Err(Unavailable)) => Err(Checked::Unavailable),
+            Err(_) => Ok(None),
+        }
+    };
+    let (auth, scan) = match tokio::try_join!(auth, scan) {
+        Ok(checked) => checked,
+        Err(decided) => return decided,
+    };
+    let mut auth = auth.unwrap_or(auth::Verdicts {
+        spf: Verdict::ProcessingFailed,
+        dkim: Verdict::ProcessingFailed,
+        dmarc: Verdict::ProcessingFailed,
+    });
+    // The session's own reading of the From fields is what the commit has, and it is all of them or none.
+    if mail.froms != 1 {
+        (auth.dkim, auth.dmarc) = (Verdict::Fail, Verdict::Fail);
+    }
+    let (spam, virus) = scan.unwrap_or((Verdict::ProcessingFailed, Verdict::ProcessingFailed));
+    let verdicts = Verdicts {
+        spf: auth.spf,
+        dkim: auth.dkim,
+        dmarc: auth.dmarc,
+        spam,
+        virus,
+    };
+    // A scan that was cut off says nothing about whether the scanners work; an authentication that was doesn't either,
+    // but the scanners' answer does.
+    match scan {
+        Some(_) => Checked::Verdicts(verdicts),
+        None => Checked::CutOff(verdicts),
     }
 }
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::{fake::fast, spool::Spool};
+    use super::super::{
+        auth::tests::{KEY, Key, SMALL, Zone, auth},
+        fake::fast,
+        ready::Dependency,
+        scan::{
+            self,
+            tests::{Act, Fakes, action, clamd_says, rspamd_says},
+        },
+        session::tests::{
+            BODY, LATER, Lab, REFUSED, Random, Settings, TO, accepted, pass, soak_on, soak_settings,
+        },
+        spool::Spool,
+    };
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{
-        collections::VecDeque,
-        sync::{Arc, Mutex},
+        collections::{BTreeMap, HashMap, VecDeque},
+        net::UdpSocket,
+        sync::Mutex,
     };
     use tokio::time::{Instant, sleep};
 
@@ -82,9 +186,12 @@ pub mod tests {
         /// Passes after this long.
         Delay(Duration),
     }
-    /// What the next runs find, and then every later one.
-    #[derive(Clone, Default)]
-    pub struct Scripted(Arc<Mutex<Runs>>);
+    /// What the next runs find, and then every later one. Nothing is authenticated.
+    #[derive(Clone)]
+    pub struct Scripted {
+        runs: Arc<Mutex<Runs>>,
+        ready: Arc<Ready>,
+    }
     #[derive(Default)]
     struct Runs {
         next: VecDeque<Scan>,
@@ -92,65 +199,546 @@ pub mod tests {
         last: Option<(IpAddr, String, String)>,
     }
     impl Scripted {
+        pub fn new(ready: Arc<Ready>) -> Self {
+            Self {
+                runs: Arc::default(),
+                ready,
+            }
+        }
         pub fn script(&self, scans: impl IntoIterator<Item = Scan>) {
-            self.0.lock().unwrap().next.extend(scans);
+            self.runs.lock().unwrap().next.extend(scans);
         }
         pub fn always(&self, scan: Scan) {
-            self.0.lock().unwrap().then = scan;
+            self.runs.lock().unwrap().then = scan;
         }
         /// What the last run was given besides the message.
         pub fn last(&self) -> Option<(IpAddr, String, String)> {
-            self.0.lock().unwrap().last.clone()
+            self.runs.lock().unwrap().last.clone()
         }
-        pub async fn scan(&self, m: &Stored, peer: IpAddr, helo: &str, from: &str) -> Checked {
-            // The message has at least its Received line.
-            assert!(m.size > 0);
-            let scan = {
-                let mut runs = self.0.lock().unwrap();
-                runs.last = Some((peer, helo.to_owned(), from.to_owned()));
-                let then = runs.then;
-                runs.next.pop_front().unwrap_or(then)
-            };
-            let (spam, virus) = match scan {
-                Scan::Pass => (Verdict::Pass, Verdict::Pass),
-                Scan::Found(spam, virus) => (spam, virus),
-                Scan::Virus => return Checked::Virus,
-                Scan::Unavailable => return Checked::Unavailable,
-                Scan::Delay(time) => {
-                    sleep(time).await;
-                    (Verdict::Pass, Verdict::Pass)
-                }
-            };
-            Checked::Verdicts(Verdicts {
+        pub async fn verify(&self) -> auth::Verdicts {
+            auth::Verdicts {
                 spf: Verdict::ProcessingFailed,
                 dkim: Verdict::ProcessingFailed,
                 dmarc: Verdict::ProcessingFailed,
-                spam,
-                virus,
-            })
+            }
+        }
+        /// Reports as the real scanner does: not a scan that is given up on.
+        pub async fn scan(&self, mail: &Mail<'_>) -> Result<scan::Scan, Unavailable> {
+            // The message has at least its Received line.
+            assert!(mail.stored.size > 0);
+            let scan = {
+                let mut runs = self.runs.lock().unwrap();
+                let (helo, from) = (mail.helo.to_owned(), mail.mail_from.to_owned());
+                runs.last = Some((mail.peer, helo, from));
+                let then = runs.then;
+                runs.next.pop_front().unwrap_or(then)
+            };
+            if let Scan::Delay(time) = scan {
+                sleep(time).await;
+            }
+            let works = !matches!(scan, Scan::Unavailable);
+            self.ready.report(Dependency::Scanner, works);
+            let (spam, virus) = match scan {
+                Scan::Unavailable => return Err(Unavailable),
+                Scan::Pass | Scan::Delay(_) => (Verdict::Pass, Virus::Clean),
+                Scan::Virus => (Verdict::Pass, Virus::Found { official: true }),
+                Scan::Found(spam, virus) => {
+                    let virus = match virus {
+                        Verdict::Pass => Virus::Clean,
+                        Verdict::ProcessingFailed => Virus::Unfinished,
+                        Verdict::Fail | Verdict::Gray => Virus::Found { official: false },
+                    };
+                    (spam, virus)
+                }
+            };
+            Ok(scan::Scan { spam, virus })
         }
         pub fn probe(&self) -> bool {
-            !matches!(self.0.lock().unwrap().then, Scan::Unavailable)
+            !matches!(self.runs.lock().unwrap().then, Scan::Unavailable)
         }
     }
 
-    #[test]
-    fn nothing_is_checked_for_real_yet() {
-        let error = Checks::from_config().err().unwrap();
-        assert!(error.to_string().contains("scanning is not built yet"));
+    /// The real checks, but that DNS is in memory, and either half may start late.
+    pub struct Faked {
+        auth: Auth<Zone>,
+        late: Duration,
+        pub scanner: Scanner,
+        slow: Duration,
+    }
+    impl Faked {
+        pub async fn verify(&self, mail: &Mail<'_>) -> auth::Verdicts {
+            sleep(self.late).await;
+            let envelope = mail.envelope();
+            self.auth
+                .verify(mail.stored, mail.received, &envelope)
+                .await
+        }
+        pub async fn scan(&self, mail: &Mail<'_>) -> Result<scan::Scan, Unavailable> {
+            sleep(self.slow).await;
+            self.scanner.scan(mail.stored, &mail.meta()).await
+        }
+    }
+
+    /// A whole server with these checks, on fake scanners.
+    struct Checking {
+        lab: Lab,
+        scanners: Fakes,
+        _dns: UdpSocket,
+    }
+    impl Checking {
+        async fn start(records: &[(&str, &str)]) -> Self {
+            Self::late(records, Duration::ZERO, Duration::ZERO).await
+        }
+        /// With the authentication or the scan starting this late.
+        async fn late(records: &[(&str, &str)], late: Duration, slow: Duration) -> Self {
+            let scanners = Fakes::start().await;
+            let (lab, _dns) =
+                checked(Settings::default(), records, SMALL, &scanners, late, slow).await;
+            Self {
+                lab,
+                scanners,
+                _dns,
+            }
+        }
+        /// SPF, DKIM, DMARC, spam and virus of a message that is answered `250`, as they were committed.
+        async fn verdicts(&self, message: &[u8]) -> [String; 5] {
+            let reply = self.lab.deliver(message).await;
+            let commit = self.lab.arrived(&reply, message);
+            ["spf", "dkim", "dmarc", "spam", "virus"]
+                .map(|name| commit["verdicts"][name].as_str().unwrap().to_owned())
+        }
+        fn nothing_kept(&self) {
+            let (puts, commits) = (self.lab.store.put.calls(), self.lab.api.commit.calls());
+            assert_eq!((puts, commits), (0, 0));
+        }
+    }
+    /// A server whose checks use these scanners and this zone.
+    async fn checked(
+        settings: Settings,
+        records: &[(&str, &str)],
+        budget: u32,
+        scanners: &Fakes,
+        late: Duration,
+        slow: Duration,
+    ) -> (Lab, UdpSocket) {
+        let ready = Arc::default();
+        let (dns, auth) = auth(Zone::new(records), budget);
+        let checks = Checks::Faked(Faked {
+            auth,
+            late,
+            scanner: scanners.scanner_on(&ready),
+            slow,
+        });
+        (Lab::checked(settings, ready, checks).await, dns)
+    }
+    const SPF: (&str, &str) = ("example.org", "v=spf1 ip4:127.0.0.1 -all");
+    const REJECT: (&str, &str) = ("_dmarc.example.org", "v=DMARC1; p=reject");
+    const FAILED: &str = "PROCESSING_FAILED";
+
+    #[tokio::test]
+    async fn an_unsigned_message_is_checked_and_recorded() {
+        let checking = Checking::start(&[SPF]).await;
+        let expected = ["PASS", "GRAY", "GRAY", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(BODY).await, expected);
+        // Both scanners were given the stored object, and rspamd how it came.
+        let commits = checking.lab.api.commits();
+        let id = commits.keys().next().unwrap();
+        let object = checking.lab.store.object(id).unwrap().bytes;
+        let (clamd, rspamd) = (
+            checking.scanners.clamd.calls(),
+            checking.scanners.rspamd.calls(),
+        );
+        assert!(clamd[0].body == object && rspamd[0].body == object);
+        for (header, value) in [
+            ("ip", "127.0.0.1"),
+            ("helo", "c.example.org"),
+            ("from", "s@example.org"),
+            ("rcpt", TO),
+            ("queue-id", id),
+        ] {
+            assert_eq!(rspamd[0].header(header), [value]);
+        }
+        checking.lab.holds(&[]);
+        // Another zone, other verdicts.
+        let checking = Checking::start(&[("example.org", "v=spf1 -all"), REJECT]).await;
+        let expected = ["FAIL", "GRAY", "FAIL", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(BODY).await, expected);
+    }
+    #[tokio::test]
+    async fn an_aligned_signature_is_recorded() {
+        let key = Key::new();
+        let checking = Checking::start(&[SPF, REJECT, (KEY, &key.record)]).await;
+        let body = str::from_utf8(BODY).unwrap();
+        // The signature covers the sender's own hop, which the gateway's line must not be taken for.
+        let hop = format!("Received: from x by y; Mon, 09 Nov 2026 08:04:05 +0000\r\n{body}");
+        let fields = ["From", "Subject", "Received", "Received"];
+        let signed = key.sign("example.org", &fields, &hop);
+        let expected = ["PASS", "PASS", "PASS", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(signed.as_bytes()).await, expected);
+        let changed = signed.replace("Subject: Hello", "Subject: Other");
+        let expected = ["PASS", "FAIL", "PASS", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(changed.as_bytes()).await, expected);
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_message_without_exactly_one_from_field_fails() {
+        let key = Key::new();
+        let records = [SPF, REJECT, (KEY, &*key.record)];
+        let checking = Checking::start(&records).await;
+        let expected = ["PASS", "FAIL", "FAIL", "PASS", "PASS"];
+        let body = str::from_utf8(BODY).unwrap();
+        let signed = key.sign("example.org", &["From"], body);
+        let twice = format!("From: Eve <eve@example.net>\r\n{signed}");
+        assert_eq!(checking.verdicts(twice.as_bytes()).await, expected);
+        assert_eq!(checking.verdicts(b"\r\nhi\r\n").await, expected);
+        checking.lab.holds(&[]);
+        // Nor does it depend on the authentication ending in time.
+        let checking = Checking::late(&records, Duration::from_secs(60), Duration::ZERO).await;
+        let expected = [FAILED, "FAIL", "FAIL", "PASS", "PASS"];
+        let verdicts = fast(checking.verdicts(twice.as_bytes())).await;
+        assert_eq!(verdicts, expected);
+    }
+    #[tokio::test]
+    async fn a_header_that_can_be_read_two_ways_fails() {
+        let key = Key::new();
+        let checking = Checking::start(&[SPF, REJECT, (KEY, &key.record)]).await;
+        let body = str::from_utf8(BODY).unwrap();
+        let signed = key.sign("example.org", &["From"], body);
+        let expected = ["PASS", "PASS", "PASS", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(signed.as_bytes()).await, expected);
+        let expected = ["PASS", "FAIL", "FAIL", "PASS", "PASS"];
+        // The verifier and the commit's own reading both find these unreliable: the commit has no From value.
+        let spaced = format!(" x\r\n{signed}");
+        let bare = signed.replacen("\r\n", "\n", 1);
+        // Only the commit's reading does here: its header doesn't end within what the session keeps of it, so the From
+        // value the verifier checked isn't the one the commit would carry.
+        let pad = format!("X-Pad: {}\r\n", "x".repeat(4_000)).repeat(20);
+        let padded = format!("{pad}{signed}");
+        for message in [spaced, bare, padded] {
+            let reply = checking.lab.deliver(message.as_bytes()).await;
+            let commit = checking.lab.arrived(&reply, message.as_bytes());
+            let verdicts = ["spf", "dkim", "dmarc", "spam", "virus"]
+                .map(|name| commit["verdicts"][name].as_str().unwrap().to_owned());
+            assert_eq!(verdicts, expected, "{:?}", &message[..20]);
+            assert_eq!(commit["headers"]["from"], serde_json::json!([]));
+        }
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn an_official_virus_is_refused_and_every_other_answer_is_recorded() {
+        let checking = Checking::start(&[SPF]).await;
+        let official = clamd_says("stream: Eicar-Signature FOUND");
+        checking.scanners.clamd.script([official]);
+        let refusal = "550 5.7.1 Message refused: it contains a virus";
+        assert_eq!(checking.lab.deliver(BODY).await, refusal);
+        checking.nothing_kept();
+        for (answer, virus) in [
+            ("stream: Sanesecurity.Phishing.1.UNOFFICIAL FOUND", "FAIL"),
+            ("stream: Heuristics.Phishing.Email FOUND", "FAIL"),
+            ("INSTREAM size limit exceeded. ERROR", FAILED),
+            ("stream: OK", "PASS"),
+        ] {
+            checking.scanners.clamd.script([clamd_says(answer)]);
+            let expected = ["PASS", "GRAY", "GRAY", "PASS", virus];
+            assert_eq!(checking.verdicts(BODY).await, expected, "{answer}");
+        }
+        assert_eq!(checking.lab.api.commits().len(), 4);
+        checking.lab.holds(&[refusal]);
+    }
+    #[tokio::test]
+    async fn every_action_reaches_the_commit() {
+        let checking = Checking::start(&[SPF]).await;
+        for (act, spam) in [
+            (action("no action"), "PASS"),
+            (action("greylist"), "GRAY"),
+            (action("soft reject"), "GRAY"),
+            (action("add header"), "FAIL"),
+            (action("rewrite subject"), "FAIL"),
+            (action("reject"), "FAIL"),
+            (action("quarantine"), FAILED),
+            (rspamd_says("200 OK", "?"), FAILED),
+        ] {
+            checking.scanners.rspamd.script([act]);
+            let expected = ["PASS", "GRAY", "GRAY", spam, "PASS"];
+            assert_eq!(checking.verdicts(BODY).await, expected);
+        }
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_clamd_that_errs_or_says_something_else_is_answered_451() {
+        let checking = Checking::start(&[SPF]).await;
+        for answer in [
+            "stream: Can't allocate memory ERROR",
+            "stream: Can't open file ERROR",
+            "ERROR",
+            "UNKNOWN COMMAND",
+            // Nothing that only resembles a match refuses mail.
+            "stream: FOUND",
+            "stream:  Eicar-Signature FOUND",
+            "stream: Eicar-Signature  FOUND",
+            "stream: Eicar-Signature FOUND\n",
+            "stream: Eicar\tSignature FOUND",
+            "Eicar-Signature FOUND",
+            "stream: Eicar-Signature found",
+        ] {
+            checking.scanners.clamd.script([clamd_says(answer)]);
+            assert_eq!(checking.lab.deliver(BODY).await, LATER, "{answer:?}");
+            checking.nothing_kept();
+        }
+        let expected = ["PASS", "GRAY", "GRAY", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(BODY).await, expected);
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_scanner_that_takes_the_message_and_hangs_is_a_failure() {
+        for clamd in [true, false] {
+            let checking = Checking::start(&[SPF]).await;
+            let Fakes {
+                clamd: c,
+                rspamd: r,
+                ..
+            } = &checking.scanners;
+            let hung = if clamd { c } else { r };
+            hung.script([Act::Hang]);
+            let start = Instant::now();
+            assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
+            // The scanner's own limit, within the cut.
+            let took = start.elapsed();
+            assert!(took >= Duration::from_secs(10) && took < BUDGET, "{took:?}");
+            checking.nothing_kept();
+            assert!(checking.lab.server.ready.ready());
+            pass(Duration::from_secs(30)).await;
+            hung.script([Act::Hang]);
+            assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
+            // Both were reported: half a minute of only failures.
+            assert!(!checking.lab.server.ready.ready());
+            checking.nothing_kept();
+            checking.lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn a_clamd_that_is_gone_is_answered_451_then_421_until_it_is_back() {
+        let mut checking = Checking::start(&[SPF]).await;
+        checking.scanners.stop_clamd().await;
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        assert!(checking.lab.server.ready.ready());
+        pass(Duration::from_secs(30)).await;
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        fast(checking.lab.healthy("503")).await;
+        assert_eq!(checking.lab.connect().await.reply().await, REFUSED);
+        checking.nothing_kept();
+        // Listening isn't enough: both have to answer the probe.
+        let Fakes { clamd, rspamd, .. } = &checking.scanners;
+        rspamd.always(rspamd_says("200 OK", "pong\r\n"));
+        clamd.always(clamd_says("UNKNOWN COMMAND"));
+        checking.scanners.start_clamd().await;
+        fast(sleep(Duration::from_secs(11))).await;
+        assert_eq!(checking.lab.connect().await.reply().await, REFUSED);
+        let Fakes { clamd, rspamd, .. } = &checking.scanners;
+        clamd.always(clamd_says("PONG"));
+        fast(checking.lab.healthy("200")).await;
+        clamd.always(clamd_says("stream: OK"));
+        rspamd.always(action("no action"));
+        let expected = ["PASS", "GRAY", "GRAY", "PASS", "PASS"];
+        assert_eq!(checking.verdicts(BODY).await, expected);
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn the_half_that_is_too_slow_is_cut_off_and_the_other_kept() {
+        // A scan that is slow without stalling: one that doesn't answer in time at all is a failure.
+        let expected = ["PASS", "GRAY", "GRAY", FAILED, FAILED];
+        let checking = Checking::late(&[SPF], Duration::ZERO, Duration::from_secs(60)).await;
+        let start = Instant::now();
+        assert_eq!(fast(checking.verdicts(BODY)).await, expected);
+        let took = start.elapsed();
+        assert!(took >= BUDGET && took < BUDGET + Duration::from_secs(2));
+        checking.lab.holds(&[]);
+
+        let checking = Checking::late(&[SPF], Duration::from_secs(60), Duration::ZERO).await;
+        checking.scanners.rspamd.script([action("greylist")]);
+        let unofficial = clamd_says("stream: X.UNOFFICIAL FOUND");
+        checking.scanners.clamd.script([unofficial]);
+        let expected = [FAILED, FAILED, FAILED, "GRAY", "FAIL"];
+        let start = Instant::now();
+        assert_eq!(fast(checking.verdicts(BODY)).await, expected);
+        let took = start.elapsed();
+        assert!(took >= BUDGET && took < BUDGET + Duration::from_secs(2));
+        // A scan that decides the message doesn't wait for the rest.
+        let start = Instant::now();
+        let official = clamd_says("stream: Eicar-Signature FOUND");
+        checking.scanners.clamd.script([official]);
+        let refusal = "550 5.7.1 Message refused: it contains a virus";
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, refusal);
+        assert!(start.elapsed() < BUDGET);
+        checking.lab.holds(&[refusal]);
+
+        // A resolver that never answers is given up on by the verification itself.
+        let key = Key::new();
+        let body = str::from_utf8(BODY).unwrap();
+        let signed = key.sign("example.org", &["From"], body);
+        let silent = [("example.org", "silent"), (KEY, "silent"), REJECT];
+        let checking = Checking::start(&silent).await;
+        let expected = [FAILED, FAILED, FAILED, "PASS", "PASS"];
+        let verdicts = fast(checking.verdicts(signed.as_bytes())).await;
+        assert_eq!(verdicts, expected);
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_real_scan_still_making_progress_is_cut_off_and_reports_nothing() {
+        let checking = Checking::start(&[SPF]).await;
+        let down = || checking.scanners.clamd.script([Act::Say(vec![])]);
+        down();
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        pass(Duration::from_secs(30)).await;
+        // rspamd's answer comes a byte every half second: never a stall, never in time.
+        let Act::Say(answer) = action("no action") else {
+            panic!()
+        };
+        let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!((answer.len() - head) / 2 > BUDGET.as_secs() as usize);
+        let trickle = Act::Trickle(answer, head, Duration::from_millis(500));
+        checking.scanners.rspamd.script([trickle]);
+        let start = Instant::now();
+        let verdicts = fast(checking.verdicts(BODY)).await;
+        let took = start.elapsed();
+        assert!(
+            took >= BUDGET && took < BUDGET + Duration::from_secs(2),
+            "{took:?}"
+        );
+        assert_eq!(verdicts, ["PASS", "GRAY", "GRAY", FAILED, FAILED]);
+        assert!(checking.lab.server.ready.ready());
+        // Had it reported a success, the half minute would start again; a failure, and the server would be down.
+        down();
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        assert!(!checking.lab.server.ready.ready());
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_scan_that_is_cut_off_says_nothing_about_the_scanners() {
+        // The scripted scan reports as the scanner does, so this is the session's part: it reports nothing itself.
+        let lab = Lab::start().await;
+        lab.checks.always(Scan::Unavailable);
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        pass(Duration::from_secs(30)).await;
+        lab.checks.script([Scan::Delay(Duration::from_secs(60))]);
+        let reply = fast(lab.deliver(BODY)).await;
+        assert!(accepted(&reply).is_some());
+        assert!(lab.server.ready.ready());
+        // The half minute still counts from the first failure.
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        assert!(!lab.server.ready.ready());
+        lab.holds(&[]);
+    }
+    /// The soak with the real checks: the scanners and the authentication run on every message, and the scanners fail
+    /// now and then, at random. Run it in release.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "minutes; run by hand in release"]
+    async fn soak_with_real_checks() {
+        let scanners = Fakes::start().await;
+        let key = Arc::new(Key::new());
+        let records = [SPF, REJECT, (KEY, &*key.record)];
+        let (lab, _dns) = checked(
+            soak_settings(),
+            &records,
+            auth::BUDGET,
+            &scanners,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await;
+        // A third are signed by the sender's domain, with a body of any size; the others are any bytes at all. A signature
+        // has the time it was made, so a signed message is kept from when it is sent until it is checked.
+        let kept = Arc::new(Mutex::new(HashMap::<usize, Vec<u8>>::new()));
+        let message = move |n: usize| {
+            let bytes = Random(n as u64).body();
+            if !n.is_multiple_of(3) {
+                return bytes;
+            }
+            if let Some(sent) = kept.lock().unwrap().remove(&n) {
+                return sent;
+            }
+            let text = STANDARD.encode(&bytes);
+            let lines: Vec<_> = text.as_bytes().chunks(76).map(str::from_utf8).collect();
+            let lines = lines.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+            let body = format!(
+                "From: Ann <ann@example.org>\r\nSubject: {n}\r\n\r\n{}\r\n",
+                lines.join("\r\n")
+            );
+            let signed = key
+                .sign("example.org", &["From", "Subject"], &body)
+                .into_bytes();
+            kept.lock().unwrap().insert(n, signed.clone());
+            signed
+        };
+        let lab = soak_on(lab, 20_000, message, |_, random, calls| {
+            let clamd = (0..calls).map(|_| match random.below(1_000) {
+                0..5 => Act::Say(vec![]),
+                5..10 => clamd_says("stream: Local.1.UNOFFICIAL FOUND"),
+                10..15 => clamd_says("INSTREAM size limit exceeded. ERROR"),
+                _ => clamd_says("stream: OK"),
+            });
+            scanners.clamd.script(clamd.collect::<Vec<_>>());
+            let rspamd = (0..calls).map(|_| match random.below(1_000) {
+                0..5 => rspamd_says("503 Service Unavailable", ""),
+                5..20 => action("greylist"),
+                20..40 => action("add header"),
+                _ => action("no action"),
+            });
+            scanners.rspamd.script(rspamd.collect::<Vec<_>>());
+        })
+        .await;
+        let commits = lab.api.commits();
+        let mut verdicts = BTreeMap::<String, usize>::new();
+        let mut signed = 0;
+        for commit in commits.values() {
+            let verdict = |name: &str| commit["verdicts"][name].as_str().unwrap().to_owned();
+            for name in ["spf", "dkim", "dmarc", "spam", "virus"] {
+                *verdicts
+                    .entry(format!("{name} {}", verdict(name)))
+                    .or_default() += 1;
+            }
+            // The signed ones are the ones with a From field; each passes, and only those do.
+            let from = commit["headers"]["from"].as_array().unwrap();
+            if from.is_empty() {
+                assert_eq!([verdict("dkim"), verdict("dmarc")], ["FAIL"; 2]);
+            } else {
+                assert_eq!(from[0], "Ann <ann@example.org>");
+                assert_eq!([verdict("dkim"), verdict("dmarc")], ["PASS"; 2]);
+                signed += 1;
+            }
+        }
+        println!("verdicts: {verdicts:?}; {signed} signed");
+        assert!(signed * 4 > commits.len() && signed * 2 < commits.len());
+        // Every one was checked for real.
+        let checked = scanners
+            .clamd
+            .calls()
+            .len()
+            .min(scanners.rspamd.calls().len());
+        assert!(checked >= commits.len());
+        assert!(verdicts.contains_key("virus FAIL") && verdicts.contains_key("spam GRAY"));
     }
     #[tokio::test]
     async fn a_run_is_cut_off_at_its_budget() {
-        let scripted = Scripted::default();
+        let scripted = Scripted::new(Arc::default());
         let checks = Checks::Scripted(scripted.clone());
         let stored = Spool::new("Received: x\r\n".into()).await.unwrap();
         let stored = stored.finish().unwrap();
-        let ip = "192.0.2.1".parse().unwrap();
-        let run = || checks.run(&stored, ip, "c.example.org", "");
+        let mail = Mail {
+            id: "mx-0",
+            stored: &stored,
+            received: 0,
+            froms: 1,
+            peer: "192.0.2.1".parse().unwrap(),
+            helo: "c.example.org",
+            mail_from: "",
+            recipients: &[],
+            hostname: "mx.example.net",
+        };
         for (delay, passed) in [(14, true), (16, false)] {
             scripted.script([Scan::Delay(Duration::from_secs(delay))]);
             let start = Instant::now();
-            let verdicts = match fast(run()).await {
+            let verdicts = match fast(checks.run(&mail)).await {
                 Checked::Verdicts(verdicts) if passed => verdicts,
                 Checked::CutOff(verdicts) if !passed => verdicts,
                 checked => panic!("{checked:?}"),

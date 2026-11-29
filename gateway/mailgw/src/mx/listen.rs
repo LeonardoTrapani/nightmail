@@ -4,7 +4,7 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
-    session::{self, HANDSHAKES, Networks, Server, UPLOADS, Uploads},
+    session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
     store::Store,
 };
 use crate::admission::{Caps, Slot};
@@ -48,8 +48,46 @@ pub async fn run() -> Result<()> {
         .install_default()
         .ok();
     let config = Config::read(|name| env::var(name))?;
-    let checks = Checks::from_config()?;
+    let mut term = signal(SignalKind::terminate())?;
+    let (server, listener, health) = open(config).await?;
+    println!("MX {}", listener.local_addr()?.port());
+    first_probes(&server).await;
+    let (stop, stopping) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! { _ = tokio::signal::ctrl_c() => (), _ = term.recv() => () }
+        stop.send_replace(true);
+    });
+    println!("READY");
+    serve(Arc::new(server), listener, health, stopping).await
+}
+
+/// Asks each dependency once before the server takes mail. One that doesn't answer (clamd still loading its
+/// databases, say) is not working at once, so senders are greeted 421 rather than given 451 after a whole message, until
+/// the probes see it answer. The server starts either way.
+async fn first_probes(server: &Server) {
+    let (lookup, store, scanner) = tokio::join!(
+        server.api.probe(&server.hostname),
+        server.store.probe(),
+        server.checks.probe(),
+    );
+    let answered = [
+        (Dependency::Lookup, lookup),
+        (Dependency::Store, store),
+        (Dependency::Scanner, scanner),
+    ];
+    for (dependency, answered) in answered {
+        if !answered {
+            server.ready.fail(dependency);
+        }
+    }
+}
+
+/// The server, its port and its health endpoint's.
+async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
     let ready = Arc::new(Ready::default());
+    let checks = Checks::new(&config, ready.clone())?;
+    let listener = TcpListener::bind((config.bind, config.port)).await?;
+    let health = TcpListener::bind((config.health_bind, config.health_port)).await?;
     let server = Server {
         hostname: config.hostname,
         limits: LIMITS,
@@ -59,6 +97,7 @@ pub async fn run() -> Result<()> {
         checks,
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
+        slots: Shares::new(SLOTS_PER_ADDRESS, (config.scan_slots / 4).max(1)),
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),
@@ -70,17 +109,7 @@ pub async fn run() -> Result<()> {
             paced: false,
         }))),
     };
-    let mut term = signal(SignalKind::terminate())?;
-    let listener = TcpListener::bind((config.bind, config.port)).await?;
-    let health = TcpListener::bind((config.bind, config.health_port)).await?;
-    println!("MX {}", listener.local_addr()?.port());
-    let (stop, stopping) = watch::channel(false);
-    tokio::spawn(async move {
-        tokio::select! { _ = tokio::signal::ctrl_c() => (), _ = term.recv() => () }
-        stop.send_replace(true);
-    });
-    println!("READY");
-    serve(Arc::new(server), listener, health, stopping).await
+    Ok((server, listener, health))
 }
 
 /// Until `stop` turns true, and then until the transactions in progress have ended or had their time.
@@ -193,10 +222,17 @@ fn report(ended: Result<(), tokio::task::JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        fake::{Fault, fast},
-        session::tests::{Lab, REFUSED, Settings, pass},
+        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast},
+        ready,
+        scan::tests::{Fakes, action, clamd_says, rspamd_says},
+        session::tests::{
+            Client, HOST, LATER, Lab, REFUSED, Settings, TO, accepted, health, healthy, pass, sent,
+        },
+        store,
     };
     use super::*;
+    use std::{collections::HashMap, env::VarError};
+    use tokio::task::JoinHandle;
 
     async fn capped(total: u32, per_subnet: u32, per_ip: u32) -> Lab {
         Lab::with(Settings {
@@ -211,6 +247,187 @@ mod tests {
         .await
     }
 
+    /// A server built from a complete configuration as `run` builds it, on fakes of everything it uses.
+    struct Started {
+        addr: SocketAddr,
+        health: SocketAddr,
+        objects: FakeStore,
+        api: FakeApi,
+        scanners: Fakes,
+        stop: watch::Sender<bool>,
+        task: JoinHandle<Result<()>>,
+    }
+    impl Started {
+        /// With these scanners as they are now; it is in service once it has had its first probes.
+        async fn start(scanners: Fakes) -> Self {
+            tokio_rustls::rustls::crypto::ring::default_provider()
+                .install_default()
+                .ok();
+            let objects = FakeStore::start().await;
+            let api = FakeApi::start(Some(&objects)).await;
+            api.claim(HOST);
+            let config = complete(&api, &objects, &scanners, "").unwrap();
+            let (mut server, listener, health) = open(config).await.unwrap();
+            // Credentials come from the process's environment, which a test can't set.
+            server.store = store::tests::client(&objects, &server.ready).await;
+            first_probes(&server).await;
+            let (addr, health_addr) =
+                (listener.local_addr().unwrap(), health.local_addr().unwrap());
+            let (stop, stopping) = watch::channel(false);
+            let task = tokio::spawn(serve(Arc::new(server), listener, health, stopping));
+            Self {
+                addr,
+                health: health_addr,
+                objects,
+                api,
+                scanners,
+                stop,
+                task,
+            }
+        }
+        async fn greeting(&self) -> String {
+            Client::connect(self.addr, Arc::default())
+                .await
+                .reply()
+                .await
+        }
+        /// One message, from the null sender of an address literal, so nothing of it needs the host's resolver.
+        async fn deliver(&self) -> String {
+            let mut client = Client::connect(self.addr, Arc::default()).await;
+            assert!(client.reply().await.starts_with("220 mx.example.net"));
+            assert!(client.say("EHLO [127.0.0.1]").await.starts_with("250"));
+            assert!(client.say("MAIL FROM:<>").await.starts_with("250"));
+            assert!(
+                client
+                    .say(&format!("RCPT TO:<{TO}>"))
+                    .await
+                    .starts_with("250")
+            );
+            client.data(MESSAGE).await
+        }
+        /// The message answered with `reply` is stored and recorded, scanned by both scanners.
+        fn arrived(&self, reply: &str) {
+            let id = accepted(reply).unwrap_or_else(|| panic!("{reply}"));
+            let object = self.objects.object(id).unwrap().bytes;
+            assert_eq!(sent(&object), MESSAGE);
+            assert_eq!(
+                self.api.commits()[id]["verdicts"],
+                serde_json::json!({"spf":"GRAY","dkim":"FAIL","dmarc":"FAIL","spam":"PASS","virus":"PASS"})
+            );
+            assert!(self.scanners.clamd.calls().last().unwrap().body == object);
+            assert!(self.scanners.rspamd.calls().last().unwrap().body == object);
+        }
+        async fn stop(self) {
+            self.stop.send_replace(true);
+            self.task.await.unwrap().unwrap();
+        }
+    }
+    const MESSAGE: &[u8] = b"Subject: x\r\n\r\nhi\r\n";
+    /// The scanners answering their probes, and then messages.
+    fn answering(scanners: &Fakes) {
+        scanners.clamd.always(clamd_says("PONG"));
+        scanners.rspamd.always(rspamd_says("200 OK", "pong\r\n"));
+    }
+    fn scanning(scanners: &Fakes) {
+        scanners.clamd.always(clamd_says("stream: OK"));
+        scanners.rspamd.always(action("no action"));
+    }
+    /// The whole configuration on these fakes, without one variable.
+    fn complete(
+        api: &FakeApi,
+        objects: &FakeStore,
+        scanners: &Fakes,
+        without: &str,
+    ) -> Result<Config> {
+        let env = HashMap::from([
+            ("MAILGW_MX_HOSTNAME", "mx.example.net"),
+            ("MAILGW_MX_PORT", "0"),
+            ("MAILGW_HEALTH_PORT", "0"),
+            ("MAILGW_MX_API_URL", &*api.url),
+            ("MAILGW_MX_API_TOKEN", KEY),
+            ("MAILGW_MX_BUCKET", BUCKET),
+            ("MAILGW_MX_REGION", "us-east-2"),
+            ("MAILGW_MX_S3_ENDPOINT", &*objects.url),
+            ("MAILGW_MX_CLAMD_ADDR", &*scanners.clamd_addr),
+            ("MAILGW_MX_RSPAMD_URL", &*scanners.rspamd_url),
+        ]);
+        Config::read(|name| {
+            let value = env.get(name).filter(|_| name != without);
+            value.map(|v| v.to_string()).ok_or(VarError::NotPresent)
+        })
+    }
+
+    #[tokio::test]
+    async fn the_health_endpoint_may_listen_on_its_own_address() {
+        let (objects, scanners) = (FakeStore::start().await, Fakes::start().await);
+        let api = FakeApi::start(Some(&objects)).await;
+        let mut config = complete(&api, &objects, &scanners, "").unwrap();
+        config.bind = std::net::Ipv4Addr::UNSPECIFIED;
+        config.health_bind = std::net::Ipv4Addr::LOCALHOST;
+        let (_server, listener, health) = open(config).await.unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_unspecified());
+        assert!(health.local_addr().unwrap().ip().is_loopback());
+    }
+    #[tokio::test]
+    async fn without_either_scanner_the_server_does_not_start() {
+        let (objects, scanners) = (FakeStore::start().await, Fakes::start().await);
+        let api = FakeApi::start(Some(&objects)).await;
+        for name in ["MAILGW_MX_CLAMD_ADDR", "MAILGW_MX_RSPAMD_URL"] {
+            let error = complete(&api, &objects, &scanners, name).err().unwrap();
+            assert_eq!(error.to_string(), format!("{name} is required"));
+        }
+    }
+    #[tokio::test]
+    async fn the_server_as_run_builds_it_goes_out_of_service_and_back() {
+        let scanners = Fakes::start().await;
+        answering(&scanners);
+        let mut started = Started::start(scanners).await;
+        // Everything answered its first probe: in service at once.
+        assert!(started.greeting().await.starts_with("220 "));
+        assert_eq!(health(started.health).await, "200");
+        scanning(&started.scanners);
+        let reply = started.deliver().await;
+        started.arrived(&reply);
+        // clamd goes away: each message is 451, and after half a minute of that the server is out of service.
+        started.scanners.stop_clamd().await;
+        assert_eq!(started.deliver().await, LATER);
+        assert!(started.greeting().await.starts_with("220 "));
+        pass(Duration::from_secs(30)).await;
+        assert_eq!(started.deliver().await, LATER);
+        fast(healthy(started.health, "503")).await;
+        assert_eq!(started.greeting().await, REFUSED);
+        assert_eq!(started.api.commits().len(), 1);
+        // It comes back and answers the probe.
+        answering(&started.scanners);
+        started.scanners.start_clamd().await;
+        fast(healthy(started.health, "200")).await;
+        assert!(started.greeting().await.starts_with("220 "));
+        scanning(&started.scanners);
+        let reply = started.deliver().await;
+        started.arrived(&reply);
+        assert_eq!(started.api.commits().len(), 2);
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_server_whose_scanner_is_not_up_yet_starts_out_of_service() {
+        let mut scanners = Fakes::start().await;
+        answering(&scanners);
+        scanners.stop_clamd().await;
+        let mut started = Started::start(scanners).await;
+        assert_eq!(started.greeting().await, REFUSED);
+        healthy(started.health, "503").await;
+        // clamd has its databases: within one probe interval the server takes mail.
+        started.scanners.start_clamd().await;
+        let start = Instant::now();
+        fast(healthy(started.health, "200")).await;
+        let took = start.elapsed();
+        assert!(took <= ready::PROBE + Duration::from_secs(1), "{took:?}");
+        assert!(started.greeting().await.starts_with("220 "));
+        scanning(&started.scanners);
+        let reply = started.deliver().await;
+        started.arrived(&reply);
+        started.stop().await;
+    }
     #[tokio::test]
     async fn connections_past_a_limit_are_told_to_come_back() {
         for (total, per_subnet, per_ip) in [(2, 9, 9), (9, 2, 9), (9, 9, 2)] {

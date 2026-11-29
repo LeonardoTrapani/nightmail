@@ -61,7 +61,6 @@ pub struct NotRecorded;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[cfg_attr(not(test), expect(dead_code, reason = "the real checks make these"))]
 pub enum Verdict {
     Pass,
     Fail,
@@ -239,8 +238,9 @@ impl Api {
         }
         answered
     }
-    /// Records a stored message: the number of receipts and holds that now exist for it, at least one. The API repeats
-    /// its answer for a repeated ID, so a try whose answer was lost is sent again as it was.
+    /// Records a stored message: the number of receipts and holds that now exist for it, which is zero when the API
+    /// answered that it recorded nothing. The API repeats its answer for a repeated ID, so a try whose answer was lost is
+    /// sent again as it was.
     pub async fn commit(&self, request: &Request) -> Result<u64, NotRecorded> {
         #[derive(Deserialize)]
         struct Counted {
@@ -258,8 +258,8 @@ impl Api {
                     let counted = serde_json::from_slice(&answer).ok();
                     self.ready.report(Dependency::Commit, counted.is_some());
                     return match counted {
-                        Some(Counted { recorded: n @ 1.. }) => Ok(n),
-                        _ => Err(NotRecorded),
+                        Some(Counted { recorded }) => Ok(recorded),
+                        None => Err(NotRecorded),
                     };
                 }
                 // A throttle of this host's lane, not an outage: tried again, and reported as nothing.
@@ -363,7 +363,7 @@ impl Api {
     }
 }
 /// The places of one address or network, while any of them is held or waited for.
-fn place(
+pub fn place(
     places: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     key: IpAddr,
     most: usize,
@@ -677,9 +677,11 @@ mod tests {
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
             fake.commit.always(Fault::Answer(200, answer.to_vec()));
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            // A readable answer of nothing recorded is a count, not a failure.
+            let answered = if works { Ok(0) } else { Err(NotRecorded) };
+            assert_eq!(api.commit(&request()).await, answered);
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert_eq!(api.commit(&request()).await, answered);
             assert_eq!(ready.ready(), works, "{answer:?}");
         }
     }
@@ -742,19 +744,28 @@ mod tests {
         let mut commit = message();
         (commit.size, commit.sha256) = (stored.size, stored.sha256);
         let request = commit.request().unwrap();
-        let put = || async {
-            let put = store.put(&commit.id, &stored, request.sha256).await;
-            put.unwrap()
-        };
-        // Not stored at all, under another checksum, and naming another commit.
+        // Not stored at all, under another checksum, and naming another commit. An object is written once, so each of
+        // these is in a store of its own.
         assert_eq!(api.commit(&request).await, Err(NotRecorded));
         for fault in [Fault::WrongChecksum, Fault::WrongCommit] {
+            let objects = FakeStore::start().await;
+            let store = store::tests::client(&objects, &Arc::default()).await;
+            let fake = FakeApi::start(Some(&objects)).await;
+            fake.claim("t1.example.net");
             objects.put.script([fault]);
-            put().await;
+            store
+                .put(&commit.id, &stored, request.sha256)
+                .await
+                .unwrap();
+            let api = client(&fake, &Arc::default());
             assert_eq!(api.commit(&request).await, Err(NotRecorded));
+            assert!(fake.commits().is_empty());
         }
         assert!(fake.commits().is_empty());
-        put().await;
+        store
+            .put(&commit.id, &stored, request.sha256)
+            .await
+            .unwrap();
         // The right object, for a body one byte away: another recipient.
         let mut other = message();
         (other.size, other.sha256) = (stored.size, stored.sha256);
@@ -806,7 +817,7 @@ mod tests {
     async fn an_answer_that_records_nothing_ends_at_once() {
         let unclaimed = FakeApi::start(None).await;
         let api = client(&unclaimed, &Arc::default());
-        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+        assert_eq!(api.commit(&request()).await, Ok(0));
         assert_eq!(unclaimed.commit.calls(), 1);
         for fault in [
             Fault::Status(302),

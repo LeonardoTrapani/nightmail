@@ -1,7 +1,13 @@
 //! The MX mode's configuration: everything from the environment, checked before anything starts.
-use super::store;
+use super::{auth, store};
 use anyhow::{Context, Result, anyhow, ensure};
-use std::{env::VarError, fs, net::Ipv4Addr, num::NonZero, str::FromStr};
+use std::{
+    env::VarError,
+    fs,
+    net::{Ipv4Addr, Ipv6Addr},
+    num::NonZero,
+    str::FromStr,
+};
 use tokio::sync::Semaphore;
 use tokio_rustls::rustls::ServerConfig;
 
@@ -9,12 +15,20 @@ pub struct Config {
     pub hostname: String,
     pub bind: Ipv4Addr,
     pub port: u16,
+    /// The health endpoint's own address, so port 25 can be on every interface and health on one; `bind` unless set.
+    pub health_bind: Ipv4Addr,
     pub health_port: u16,
     /// Without a certificate STARTTLS isn't offered.
     pub tls: Option<ServerConfig>,
     pub api_url: String,
     pub api_token: String,
     pub store: store::Config,
+    /// ClamAV's daemon, as `host:port`.
+    pub clamd_addr: String,
+    /// rspamd's normal worker.
+    pub rspamd_url: String,
+    /// Bytes of messages whose authentication is verified at once.
+    pub auth_bytes: u32,
     /// Messages being checked, stored or recorded at once.
     pub scan_slots: usize,
     /// Bytes of messages on disk at once.
@@ -70,15 +84,29 @@ impl Config {
             endpoint.as_deref().is_none_or(private),
             invalid("MAILGW_MX_S3_ENDPOINT")
         );
+        // Mail goes to the scanners in the clear, so both are on this host until there is an encrypted channel.
+        let clamd_addr = required("MAILGW_MX_CLAMD_ADDR")?;
+        ensure!(local_address(&clamd_addr), invalid("MAILGW_MX_CLAMD_ADDR"));
+        let rspamd_url = required("MAILGW_MX_RSPAMD_URL")?;
+        ensure!(
+            private(&rspamd_url) && plain(&rspamd_url),
+            invalid("MAILGW_MX_RSPAMD_URL")
+        );
+        let auth_bytes = optional("MAILGW_MX_AUTH_BYTES")?;
+        let auth_bytes = number("MAILGW_MX_AUTH_BYTES", auth_bytes, auth::BUDGET)?;
+        ensure!(auth_bytes > 0, invalid("MAILGW_MX_AUTH_BYTES"));
         let spool_bytes = optional("MAILGW_MX_SPOOL_BYTES")?;
         let spool_bytes = number("MAILGW_MX_SPOOL_BYTES", spool_bytes, 2 << 30)?;
         ensure!(
             (1..=Semaphore::MAX_PERMITS).contains(&spool_bytes),
             invalid("MAILGW_MX_SPOOL_BYTES")
         );
+        let bind = number("MAILGW_BIND", optional("MAILGW_BIND")?, Ipv4Addr::LOCALHOST)?;
+        let health_bind = optional("MAILGW_HEALTH_BIND")?;
         Ok(Self {
             hostname,
-            bind: number("MAILGW_BIND", optional("MAILGW_BIND")?, Ipv4Addr::LOCALHOST)?,
+            bind,
+            health_bind: number("MAILGW_HEALTH_BIND", health_bind, bind)?,
             port: number("MAILGW_MX_PORT", optional("MAILGW_MX_PORT")?, 25)?,
             health_port: number("MAILGW_HEALTH_PORT", optional("MAILGW_HEALTH_PORT")?, 8080)?,
             tls,
@@ -90,6 +118,9 @@ impl Config {
                 path_style: endpoint.is_some(),
                 endpoint,
             },
+            clamd_addr,
+            rspamd_url,
+            auth_bytes,
             scan_slots: number(
                 "MAILGW_MX_SCAN_SLOTS",
                 optional("MAILGW_MX_SCAN_SLOTS")?,
@@ -124,6 +155,36 @@ fn private(url: &str) -> bool {
                     && matches!(url.host_str(), Some("127.0.0.1" | "localhost")))
     })
 }
+/// A URL that paths can be added to: no user name or password, query or fragment.
+fn plain(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+/// `host:port` or `[v6]:port` on this machine, and nothing else.
+fn local_address(address: &str) -> bool {
+    let (host, port) = match address.strip_prefix('[') {
+        Some(rest) => match rest.split_once("]:") {
+            Some((v6, port)) => (
+                v6.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()),
+                port,
+            ),
+            None => return false,
+        },
+        None => match address.rsplit_once(':') {
+            Some((host, port)) => {
+                let v4 = host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+                (host == "localhost" || v4, port)
+            }
+            None => return false,
+        },
+    };
+    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    host && digits && port.parse::<NonZero<u16>>().is_ok()
+}
 fn tls(cert: &[u8], key: &[u8]) -> Result<ServerConfig> {
     let (cert, key) = crate::tls_materials(cert, key)?;
     let mut config = ServerConfig::builder()
@@ -138,12 +199,14 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const REQUIRED: [(&str, &str); 5] = [
+    const REQUIRED: [(&str, &str); 7] = [
         ("MAILGW_MX_HOSTNAME", "mx1.example.net"),
         ("MAILGW_MX_API_URL", "https://api.example.net"),
         ("MAILGW_MX_API_TOKEN", "test-key-test-key-test-key-test-key"),
         ("MAILGW_MX_BUCKET", "inbound"),
         ("MAILGW_MX_REGION", "us-east-2"),
+        ("MAILGW_MX_CLAMD_ADDR", "127.0.0.1:3310"),
+        ("MAILGW_MX_RSPAMD_URL", "http://127.0.0.1:11333"),
     ];
     fn read(more: &[(&str, &str)]) -> Result<Config> {
         let env: HashMap<_, _> = REQUIRED.into_iter().chain(more.iter().copied()).collect();
@@ -160,11 +223,13 @@ mod tests {
     fn the_defaults() {
         let config = read(&[]).unwrap();
         assert_eq!(config.bind, Ipv4Addr::LOCALHOST);
+        assert_eq!(config.health_bind, Ipv4Addr::LOCALHOST);
         assert_eq!((config.port, config.health_port), (25, 8080));
         assert!(config.tls.is_none());
         assert!(config.store.endpoint.is_none() && !config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (32, 4096));
         assert_eq!(config.spool_bytes, 2 << 30);
+        assert_eq!(config.auth_bytes, 256 << 20);
     }
     #[test]
     fn what_is_set_is_used() {
@@ -175,14 +240,31 @@ mod tests {
             ("MAILGW_MX_S3_ENDPOINT", "http://127.0.0.1:9000"),
             ("MAILGW_MX_SCAN_SLOTS", "1"),
             ("MAILGW_MX_SPOOL_BYTES", "1000"),
+            ("MAILGW_MX_CLAMD_ADDR", "localhost:3311"),
+            ("MAILGW_MX_RSPAMD_URL", "https://rspamd.example.net"),
+            ("MAILGW_MX_AUTH_BYTES", "2000"),
             ("MAILGW_MX_CONNECTIONS", "10"),
         ])
         .unwrap();
         assert_eq!(config.bind, Ipv4Addr::UNSPECIFIED);
+        // Unset, health follows MAILGW_BIND as before.
+        assert_eq!(config.health_bind, Ipv4Addr::UNSPECIFIED);
         assert_eq!((config.port, config.health_port), (2525, 8081));
+        let apart = read(&[
+            ("MAILGW_BIND", "0.0.0.0"),
+            ("MAILGW_HEALTH_BIND", "127.0.0.1"),
+        ]);
+        let apart = apart.unwrap();
+        assert_eq!(
+            (apart.bind, apart.health_bind),
+            (Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST)
+        );
         assert!(config.store.endpoint.is_some() && config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (1, 10));
         assert_eq!(config.spool_bytes, 1000);
+        assert_eq!(config.clamd_addr, "localhost:3311");
+        assert_eq!(config.rspamd_url, "https://rspamd.example.net");
+        assert_eq!(config.auth_bytes, 2000);
     }
     #[test]
     fn what_is_missing_or_wrong_is_named() {
@@ -193,6 +275,8 @@ mod tests {
             ("MAILGW_MX_HOSTNAME", "mx1 example"),
             ("MAILGW_MX_HOSTNAME", "mx1\r\n"),
             ("MAILGW_BIND", "everywhere"),
+            ("MAILGW_HEALTH_BIND", "localhost"),
+            ("MAILGW_HEALTH_BIND", "::1"),
             ("MAILGW_MX_PORT", "70000"),
             ("MAILGW_HEALTH_PORT", "x"),
             ("MAILGW_MX_API_URL", "http://api.example.net"),
@@ -204,8 +288,59 @@ mod tests {
             ("MAILGW_MX_SPOOL_BYTES", "0"),
             ("MAILGW_MX_SPOOL_BYTES", "18446744073709551615"),
             ("MAILGW_MX_CONNECTIONS", "0"),
+            ("MAILGW_MX_CLAMD_ADDR", "clamd"),
+            ("MAILGW_MX_CLAMD_ADDR", ":3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "127.0.0.1:0"),
+            ("MAILGW_MX_CLAMD_ADDR", "127.0.0.1:+3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "127.0.0.1:70000"),
+            ("MAILGW_MX_CLAMD_ADDR", "/run/clamd.sock"),
+            ("MAILGW_MX_CLAMD_ADDR", "http://127.0.0.1:3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "tcp://clamd:3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "bad host:3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "::1:3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "127.0.0.1:3310/x"),
+            ("MAILGW_MX_CLAMD_ADDR", " 127.0.0.1:3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "[::1]3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "[2001:db8::1]:3310"),
+            // Mail would leave this machine unencrypted.
+            ("MAILGW_MX_CLAMD_ADDR", "clamd:3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "192.0.2.1:3310"),
+            ("MAILGW_MX_RSPAMD_URL", "rspamd:11333"),
+            ("MAILGW_MX_RSPAMD_URL", "ftp://rspamd"),
+            ("MAILGW_MX_RSPAMD_URL", "http://rspamd.example.net:11333"),
+            ("MAILGW_MX_RSPAMD_URL", "http://192.0.2.1:11333"),
+            ("MAILGW_MX_RSPAMD_URL", "http://127.0.0.1:11333/?x=1"),
+            ("MAILGW_MX_RSPAMD_URL", "http://127.0.0.1:11333/#a"),
+            (
+                "MAILGW_MX_RSPAMD_URL",
+                "https://user:password@rspamd.example.net",
+            ),
+            ("MAILGW_MX_RSPAMD_URL", "https://user@rspamd.example.net"),
+            ("MAILGW_MX_AUTH_BYTES", "0"),
+            ("MAILGW_MX_AUTH_BYTES", "4294967296"),
         ] {
             assert_eq!(error(&[(name, value)]), format!("Invalid {name}"));
+        }
+    }
+    #[test]
+    fn the_scanners_may_be_on_this_host_or_behind_https() {
+        for clamd in [
+            "127.0.0.1:3310",
+            "127.1.2.3:3310",
+            "[::1]:3310",
+            "localhost:3310",
+        ] {
+            let config = read(&[("MAILGW_MX_CLAMD_ADDR", clamd)]).unwrap();
+            assert_eq!(config.clamd_addr, clamd);
+        }
+        for rspamd in [
+            "http://127.0.0.1:11333",
+            "http://localhost:11333/",
+            "https://rspamd.example.net",
+            "https://rspamd.example.net:11333/rspamd",
+        ] {
+            let config = read(&[("MAILGW_MX_RSPAMD_URL", rspamd)]).unwrap();
+            assert_eq!(config.rspamd_url, rspamd);
         }
     }
     #[test]

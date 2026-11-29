@@ -10,7 +10,7 @@ use tokio::{
 /// How long a dependency may have only failed.
 const FAILING: Duration = Duration::from_secs(30);
 /// Between probes of a failed dependency, and the most one probe may take.
-const PROBE: Duration = Duration::from_secs(5);
+pub const PROBE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Dependency {
@@ -64,6 +64,18 @@ impl Ready {
                 tracing::warn!(?dependency, working = !state.down, "MX_DEPENDENCY");
             }
             state.down != was
+        });
+    }
+    /// Not working from now until a success: for a dependency that hasn't answered yet when the server starts.
+    pub fn fail(&self, dependency: Dependency) {
+        self.state(dependency).send_if_modified(|state| {
+            let was = state.down;
+            state.since.get_or_insert_with(Instant::now);
+            state.down = true;
+            if !was {
+                tracing::warn!(?dependency, working = false, "MX_DEPENDENCY");
+            }
+            !was
         });
     }
     /// Probes one dependency while it is failed; never returns.
@@ -184,6 +196,16 @@ mod tests {
         sleep(secs(60)).await;
         assert_eq!(probes.load(SeqCst), 6);
         task.abort();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_dependency_that_has_not_answered_is_down_at_once_until_a_success() {
+        let ready = Ready::default();
+        ready.fail(Dependency::Scanner);
+        assert!(!ready.ready());
+        ready.report(Dependency::Scanner, false);
+        assert!(!ready.ready());
+        ready.report(Dependency::Scanner, true);
+        assert!(ready.ready());
     }
     #[tokio::test(start_paused = true)]
     async fn a_probe_that_hangs_does_not_stop_the_next() {

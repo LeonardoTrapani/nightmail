@@ -42,6 +42,8 @@ pub enum Fault {
     Close,
     /// Apply, then close the connection without answering.
     ApplyThenClose,
+    /// Apply, answer `200` and close the connection before the end of the answer.
+    ApplyThenCut,
     /// Store: keep the object under another object's checksum, and answer success.
     WrongChecksum,
     /// Store: keep the object as naming another commit, and answer success.
@@ -126,6 +128,7 @@ pub struct FakeStore {
     pub put: Script,
     objects: Objects,
     forget: Arc<AtomicBool>,
+    only_new: Arc<AtomicBool>,
     named: Log,
     refused: Log,
     _server: Server,
@@ -135,8 +138,10 @@ impl FakeStore {
         let put = Script::default();
         let (objects, refused) = (Objects::default(), Log::default());
         let (forget, named) = (Arc::<AtomicBool>::default(), Log::default());
+        let only_new = Arc::<AtomicBool>::default();
         let handler = {
             let (put, forget, named) = (put.clone(), forget.clone(), named.clone());
+            let only_new = only_new.clone();
             let (objects, refused) = (objects.clone(), refused.clone());
             move |request: &Request| {
                 let objects = objects.clone();
@@ -145,7 +150,7 @@ impl FakeStore {
                 let reply = match request.method.as_str() {
                     _ if key.is_empty() => Err("a bucket or a key that isn't ours"),
                     "HEAD" => Ok(head_object(&objects, key)),
-                    "PUT" => check_put(request).map(|()| {
+                    "PUT" => check_put(request, only_new.load(Relaxed)).map(|()| {
                         let keep = match forget.load(Relaxed) {
                             true => 1 << 10,
                             false => usize::MAX,
@@ -168,10 +173,16 @@ impl FakeStore {
             put,
             objects,
             forget,
+            only_new,
             named,
             refused,
             _server: server,
         }
+    }
+    /// Refuses from now on, as the deployed credential does, a write that could replace an object: one without
+    /// `If-None-Match: *`. It answers one that has it `412` when the object is there already.
+    pub fn only_new(&self) {
+        self.only_new.store(true, Relaxed);
     }
     /// Keeps only the start of every object from now on (and its checksum), for a run with more of them than fit in
     /// memory.
@@ -195,7 +206,7 @@ impl FakeStore {
         self.refused.lock().unwrap().clone()
     }
 }
-fn check_put(request: &Request) -> Result<(), &'static str> {
+fn check_put(request: &Request, only_new: bool) -> Result<(), &'static str> {
     let header = |name: &str| request.headers.get(name).map(String::as_str);
     if header("content-length") != Some(&request.body.len().to_string()) {
         return Err("no content length");
@@ -208,8 +219,11 @@ fn check_put(request: &Request) -> Result<(), &'static str> {
     if !(named.len() == 64 && named.bytes().all(hex)) && !request.path.contains("/mx-probe") {
         return Err("no commit named");
     }
-    if header("if-match").or(header("if-none-match")).is_some() {
-        return Err("a conditional write");
+    if header("if-match").is_some() || header("if-none-match").is_some_and(|value| value != "*") {
+        return Err("a write on another condition than If-None-Match: *");
+    }
+    if only_new && header("if-none-match").is_none() {
+        return Err("a write that could replace an object");
     }
     if !header("authorization").is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")) {
         return Err("no signature");
@@ -223,7 +237,11 @@ fn commit_named(request: &Request) -> String {
 fn put_object(objects: Objects, key: &str, request: &Request, keep: usize) -> Apply {
     let (key, mut bytes) = (key.to_owned(), request.body.clone());
     let named = commit_named(request);
+    let new = request.headers.contains_key("if-none-match");
     Box::new(move |fault| {
+        if new && objects.lock().unwrap().contains_key(&key) {
+            return Reply::new(412, vec![]);
+        }
         let commit = match fault {
             Fault::WrongCommit => hex::encode(Sha256::digest(b"another commit")),
             _ => named,
@@ -542,6 +560,12 @@ async fn answer(
         Fault::Close => return None,
         Fault::ApplyThenClose => {
             apply(&fault);
+            return None;
+        }
+        Fault::ApplyThenCut => {
+            apply(&fault);
+            let head = b"HTTP/1.1 200 Scripted\r\ncontent-length: 64\r\n\r\n{";
+            stream.write_all(head).await.ok()?;
             return None;
         }
     };

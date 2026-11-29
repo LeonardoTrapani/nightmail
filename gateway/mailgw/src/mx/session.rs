@@ -1,9 +1,9 @@
 //! One inbound connection: carries out the steps of [`mailgw_core::mx`].
 use super::{
-    api::{Api, Commit, Headers, Host},
-    checks::{Checked, Checks},
+    api::{Api, Commit, Headers, Host, NotRecorded, place},
+    checks::{Checked, Checks, Mail},
     listen::UNAVAILABLE,
-    ready::{Dependency, Ready},
+    ready::Ready,
     spool::{self, Spool, Stored},
     store::Store,
 };
@@ -15,13 +15,14 @@ use std::{
     collections::{BTreeSet, HashMap},
     mem::take,
     net::IpAddr,
+    ops::RangeInclusive,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
     io::AsyncReadExt,
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{AcquireError, OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -42,6 +43,8 @@ const CONNECTION: Duration = Duration::from_secs(1800);
 const MESSAGES: u32 = 100;
 /// Messages one address may have in progress at once, from DATA to the reply.
 pub const UPLOADS: u32 = 8;
+/// The check slots one address may hold at once; one network may hold a quarter of them.
+pub const SLOTS_PER_ADDRESS: usize = 4;
 /// How long a whole message waits for a scan slot.
 const SLOT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 8 << 10;
@@ -66,6 +69,8 @@ pub struct Server {
     /// One permit for each whole message being checked, stored or recorded. A message still arriving holds none, so slow
     /// senders can't use them up.
     pub scans: Arc<Semaphore>,
+    /// Each address's and network's share of them.
+    pub slots: Shares,
     pub uploads: Arc<Uploads>,
     pub handshakes: Semaphore,
     /// One permit for each byte of a message on disk.
@@ -130,15 +135,34 @@ impl Networks {
         }
     }
     fn of(&self, ip: IpAddr) -> Arc<Semaphore> {
-        let network = admission::network_block(ip);
-        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(share) = shares.get(&network).and_then(Weak::upgrade) {
-            return share;
+        place(&self.shares, admission::network_block(ip), self.most)
+    }
+}
+
+/// The check slots one address and one network (IPv4 /24, IPv6 /48) may hold at once, so a few senders whose messages
+/// are slow to check can't hold all of them.
+pub struct Shares {
+    per_address: usize,
+    per_network: usize,
+    addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+    networks: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+}
+impl Shares {
+    pub fn new(per_address: usize, per_network: usize) -> Self {
+        Self {
+            per_address,
+            per_network,
+            addresses: Mutex::default(),
+            networks: Mutex::default(),
         }
-        shares.retain(|_, share| share.strong_count() > 0);
-        let share = Arc::new(Semaphore::new(self.most));
-        shares.insert(network, Arc::downgrade(&share));
-        share
+    }
+    /// The share of this address, and of its network.
+    fn of(&self, ip: IpAddr) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        let network = admission::network_block(ip);
+        (
+            place(&self.addresses, ip, self.per_address),
+            place(&self.networks, network, self.per_network),
+        )
     }
 }
 
@@ -153,6 +177,8 @@ struct Message {
     id: String,
     /// The recipients' hosts, for the log.
     hosts: String,
+    /// The length of the `Received:` line its file starts with.
+    line: usize,
     /// Its file and its share of the disk budget and of its network's. Gone once a write failed.
     kept: Option<(Spool, OwnedSemaphorePermit, OwnedSemaphorePermit)>,
     network: Arc<Semaphore>,
@@ -305,6 +331,9 @@ pub async fn serve(
 impl Server {
     async fn recipient(&self, address: &str, from: IpAddr) -> RcptDecision {
         let host = address.rsplit_once('@').map_or("", |(_, host)| host);
+        if !recordable(address) {
+            return RcptDecision::Unclaimed;
+        }
         match self.api.host(host, from).await {
             Host::Claimed => RcptDecision::Accept,
             Host::Unclaimed => RcptDecision::Unclaimed,
@@ -318,7 +347,8 @@ impl Server {
         let id = spool::new_id(now).ok()?;
         let received = spool::received(mx.helo(), peer.ip, &self.hostname, peer.tls, &id, now);
         let network = self.networks.of(peer.ip);
-        let (all, ours) = share(&self.spool, &network, received.len())?;
+        let line = received.len();
+        let (all, ours) = share(&self.spool, &network, line)?;
         let spool = match Spool::new(received).await {
             Ok(spool) => spool,
             Err(error) => {
@@ -335,6 +365,7 @@ impl Server {
         Some(Message {
             id,
             hosts: hosts.into_iter().collect::<Vec<_>>().join(","),
+            line,
             kept: Some((spool, all, ours)),
             network,
             head: vec![],
@@ -376,33 +407,40 @@ impl Server {
         took: &mut Took,
     ) -> (&'static str, Outcome) {
         let start = Instant::now();
-        let slot = timeout(SLOT, self.scans.acquire()).await;
+        // The address's share, its network's and then one of all: first come, first served, all in the one wait.
+        let slot = timeout(SLOT, async {
+            let (address, network) = self.slots.of(peer.ip);
+            let address = address.acquire_owned().await?;
+            let network = network.acquire_owned().await?;
+            Ok::<_, AcquireError>((address, network, self.scans.acquire().await?))
+        })
+        .await;
         took.slot = ms(start);
         let Ok(Ok(_slot)) = slot else {
             return ("no free slot", Outcome::Temporary);
         };
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
         let received_at = Utc::now();
+        let headers = headers(&message.head);
         let start = Instant::now();
-        let checked = self
-            .checks
-            .run(stored, peer.ip, mx.helo(), mx.mail_from())
-            .await;
+        let mail = Mail {
+            id: &message.id,
+            stored,
+            received: message.line,
+            froms: headers.from.len(),
+            peer: peer.ip,
+            helo: mx.helo(),
+            mail_from: mx.mail_from(),
+            recipients: mx.recipients(),
+            hostname: &self.hostname,
+        };
+        let checked = self.checks.run(&mail).await;
         took.checks = ms(start);
+        // The scanner client reports whether the scanners work, and a run that was cut off says nothing about it.
         let verdicts = match checked {
-            Checked::Verdicts(verdicts) => {
-                self.ready.report(Dependency::Scanner, true);
-                verdicts
-            }
-            Checked::CutOff(verdicts) => verdicts,
-            Checked::Virus => {
-                self.ready.report(Dependency::Scanner, true);
-                return ("virus", Outcome::Virus);
-            }
-            Checked::Unavailable => {
-                self.ready.report(Dependency::Scanner, false);
-                return ("checks unavailable", Outcome::Temporary);
-            }
+            Checked::Verdicts(verdicts) | Checked::CutOff(verdicts) => verdicts,
+            Checked::Virus => return ("virus", Outcome::Virus),
+            Checked::Unavailable => return ("checks unavailable", Outcome::Temporary),
         };
 
         let commit = Commit {
@@ -414,7 +452,7 @@ impl Server {
             recipients: mx.recipients().to_vec(),
             received_at,
             verdicts,
-            headers: headers(&message.head),
+            headers,
             peer: peer.ip,
             helo: clean(mx.helo(), HELO),
             tls: peer.tls,
@@ -434,9 +472,26 @@ impl Server {
         took.commit = ms(start);
         match recorded {
             Ok(1..) => ("accepted", Outcome::Accepted(commit.id)),
-            _ => ("not recorded", Outcome::Temporary),
+            Ok(0) => ("not_recorded", Outcome::Temporary),
+            Err(NotRecorded) => ("commit failed", Outcome::Temporary),
         }
     }
+}
+/// The bytes the API's commit takes in a recipient, on both sides of its one `@`: printable ASCII but the space and the
+/// `@` (`api/src/protocol/mx.ts`, the `recipients` pattern `^[!-?A-~]+@[!-?A-~]+$`).
+const RECIPIENT: [RangeInclusive<u8>; 2] = [b'!'..=b'?', b'A'..=b'~'];
+/// The longest recipient the API's commit takes, in bytes (the same schema's `max(320)`).
+const RECIPIENT_LENGTH: usize = 320;
+/// Whether the API can record mail for this address. It refuses the whole commit for one it can't, on every retry, so
+/// such an address is refused here for good, like a host nobody claims.
+fn recordable(address: &str) -> bool {
+    let part = |part: &str| {
+        let taken = |b: u8| RECIPIENT.iter().any(|range| range.contains(&b));
+        !part.is_empty() && part.bytes().all(taken)
+    };
+    let parts = address.split_once('@');
+    address.len() <= RECIPIENT_LENGTH
+        && parts.is_some_and(|(local, host)| part(local) && part(host))
 }
 /// Bytes of the disk budget and of a network's share of it, when there are that many.
 fn share(
@@ -639,7 +694,7 @@ pub mod tests {
         b"From: Sender <s@example.org>\r\nSubject: Hello\r\nMessage-ID: <x@example.org>\r\n\r\nHi\r\n.\r\n..two\r\n";
     const GREETING: &str = "220 mx.example.net ESMTP";
     pub const REFUSED: &str = "421 4.3.2 Service not available";
-    const LATER: &str = "451 4.3.0 Try again later";
+    pub const LATER: &str = "451 4.3.0 Try again later";
     const LOOKUP_LATER: &str = "451 4.4.3 Try again later";
 
     pub struct Settings {
@@ -649,6 +704,8 @@ pub mod tests {
         pub spool: usize,
         /// A network's share of it; a quarter of it unless set.
         pub network: Option<usize>,
+        /// An address's and a network's share of the check slots; 4 and a quarter of them unless set.
+        pub slot_shares: Option<(usize, usize)>,
         pub limits: Limits,
         pub caps: Caps,
         pub tls: bool,
@@ -661,6 +718,7 @@ pub mod tests {
                 handshakes: HANDSHAKES,
                 spool: 1 << 30,
                 network: None,
+                slot_shares: None,
                 limits: listen::LIMITS,
                 caps: Caps {
                     total: 1000,
@@ -691,6 +749,16 @@ pub mod tests {
             Self::with(Settings::default()).await
         }
         pub async fn with(settings: Settings) -> Self {
+            let ready = Arc::<Ready>::default();
+            let scripted = Scripted::new(ready.clone());
+            let checks = Checks::Scripted(scripted.clone());
+            let mut lab = Self::checked(settings, ready, checks).await;
+            lab.checks = scripted;
+            lab
+        }
+        /// With other checks than the scripted ones.
+        pub async fn checked(settings: Settings, ready: Arc<Ready>, checks: Checks) -> Self {
+            let scripted = Scripted::new(ready.clone());
             tokio_rustls::rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
@@ -705,17 +773,21 @@ pub mod tests {
             let store = FakeStore::start().await;
             let api = FakeApi::start(Some(&store)).await;
             api.claim(HOST);
-            let checks = Scripted::default();
-            let ready = Arc::<Ready>::default();
             let server = Arc::new(Server {
                 hostname: "mx.example.net".into(),
                 limits: settings.limits,
                 tls: settings.tls.then(|| TlsAcceptor::from(Arc::new(tls))),
                 api: Api::new(&api.url, KEY.into(), ready.clone()).unwrap(),
                 store: store::tests::client(&store, &ready).await,
-                checks: Checks::Scripted(checks.clone()),
+                checks,
                 ready,
                 scans: Arc::new(Semaphore::new(settings.scans)),
+                slots: {
+                    let quarter = (settings.scans / 4).max(1);
+                    let (address, network) =
+                        settings.slot_shares.unwrap_or((SLOTS_PER_ADDRESS, quarter));
+                    Shares::new(address, network)
+                },
                 uploads: Arc::new(Uploads::new(settings.uploads)),
                 handshakes: Semaphore::new(settings.handshakes),
                 spool: Arc::new(Semaphore::new(settings.spool)),
@@ -728,7 +800,7 @@ pub mod tests {
             Self {
                 store,
                 api,
-                checks,
+                checks: scripted,
                 addr: listener.local_addr().unwrap(),
                 health: health.local_addr().unwrap(),
                 task: tokio::spawn(listen::serve(server.clone(), listener, health, stopping)),
@@ -739,13 +811,7 @@ pub mod tests {
             }
         }
         pub async fn connect(&self) -> Client {
-            let tcp = TcpStream::connect(self.addr).await.unwrap();
-            tcp.set_nodelay(true).unwrap();
-            let stream: Stream = Box::new(tcp);
-            Client {
-                stream: BufReader::new(stream),
-                replies: self.replies.clone(),
-            }
+            Client::connect(self.addr, self.replies.clone()).await
         }
         /// A session past the listener, as if from this address.
         async fn connect_from(&self, ip: &str) -> Client {
@@ -820,18 +886,9 @@ pub mod tests {
             let shares = self.server.networks.shares.lock().unwrap();
             shares.values().all(|share| share.strong_count() == 0)
         }
-        pub async fn health(&self) -> String {
-            let mut tcp = TcpStream::connect(self.health).await.unwrap();
-            tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
-            let mut answer = String::new();
-            tcp.read_to_string(&mut answer).await.unwrap();
-            answer[9..12].to_owned()
-        }
         /// Waits for the health endpoint to say so.
         pub async fn healthy(&self, status: &str) {
-            while self.health().await != status {
-                sleep(Duration::from_millis(50)).await;
-            }
+            healthy(self.health, status).await
         }
     }
 
@@ -840,6 +897,15 @@ pub mod tests {
         replies: Arc<Mutex<Vec<String>>>,
     }
     impl Client {
+        pub async fn connect(addr: SocketAddr, replies: Arc<Mutex<Vec<String>>>) -> Self {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.set_nodelay(true).unwrap();
+            let stream: Stream = Box::new(tcp);
+            Self {
+                stream: BufReader::new(stream),
+                replies,
+            }
+        }
         /// The next whole reply, its lines joined; empty once the server has closed.
         pub async fn reply(&mut self) -> String {
             let mut reply = String::new();
@@ -917,6 +983,20 @@ pub mod tests {
             }
         }
     }
+    /// The status of a health endpoint's answer.
+    pub async fn health(addr: SocketAddr) -> String {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        let mut answer = String::new();
+        tcp.read_to_string(&mut answer).await.unwrap();
+        answer[9..12].to_owned()
+    }
+    /// Waits for a health endpoint to say so.
+    pub async fn healthy(addr: SocketAddr, status: &str) {
+        while health(addr).await != status {
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
     pub fn accepted(reply: &str) -> Option<&str> {
         reply.strip_prefix("250 2.0.0 Ok: ")
     }
@@ -936,7 +1016,7 @@ pub mod tests {
         wire
     }
     /// A stored object without its Received field, which is three lines.
-    fn sent(object: &[u8]) -> &[u8] {
+    pub fn sent(object: &[u8]) -> &[u8] {
         let mut rest = object;
         assert!(rest.starts_with(b"Received: from "));
         for _ in 0..3 {
@@ -1077,6 +1157,28 @@ pub mod tests {
         assert_eq!(lab.deliver(BODY).await, LATER);
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 1));
         lab.delivers().await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_message_is_written_once() {
+        let lab = Lab::start().await;
+        // The first write landed but its answer was lost; the second finds it there.
+        lab.store.put.script([Fault::ApplyThenClose]);
+        lab.delivers().await;
+        assert_eq!((lab.store.put.calls(), lab.store.objects()), (2, 1));
+        assert_eq!(lab.api.commits().len(), 1);
+        // A key that is taken on the first write, or after a write the store refused, isn't ours.
+        for faults in [
+            vec![Fault::Status(412)],
+            vec![Fault::Status(500), Fault::Status(412)],
+        ] {
+            let commits = lab.api.commit.calls();
+            lab.store.put.script(faults);
+            assert_eq!(lab.deliver(BODY).await, LATER);
+            assert_eq!(lab.api.commit.calls(), commits);
+        }
+        lab.delivers().await;
+        assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 2));
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -1244,11 +1346,24 @@ pub mod tests {
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (4, 4));
         lab.holds(&[]);
     }
+    /// No check slot is held, nor any share of them.
+    fn slots_free(lab: &Lab) -> bool {
+        let shares = &lab.server.slots;
+        let free = |held: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>| {
+            held.lock()
+                .unwrap()
+                .values()
+                .all(|share| share.strong_count() == 0)
+        };
+        lab.server.scans.available_permits() == 32
+            && free(&shares.addresses)
+            && free(&shares.networks)
+    }
     #[tokio::test]
-    async fn one_address_with_slow_checks_leaves_room_for_another() {
+    async fn one_address_holds_at_most_four_check_slots() {
         let lab = Lab::start().await;
-        let check = Scan::Delay(Duration::from_secs(10));
-        lab.checks.script([check; UPLOADS as usize]);
+        lab.checks
+            .script([Scan::Delay(Duration::from_secs(5)); SLOTS_PER_ADDRESS]);
         let mut checking = vec![];
         for _ in 0..UPLOADS {
             let mut client = lab.open().await;
@@ -1257,17 +1372,26 @@ pub mod tests {
             client.send(&stuffed(BODY)).await;
             checking.push(client);
         }
-        until(|| lab.server.scans.available_permits() == 32 - UPLOADS as usize).await;
+        until(|| lab.server.scans.available_permits() == 32 - SLOTS_PER_ADDRESS).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 32 - SLOTS_PER_ADDRESS);
+        // Its messages in progress are still eight, so a ninth isn't begun.
         let mut ninth = lab.open().await;
         ninth.envelope(&[TO]).await.unwrap();
         assert_eq!(ninth.say("DATA").await, "452 4.3.1 Busy, try again later");
-        let start = Instant::now();
-        let mut other = lab.connect_from("192.0.2.2").await;
-        other.hello().await;
-        other.envelope(&[TO]).await.unwrap();
-        let reply = other.data(BODY).await;
-        lab.arrived(&reply, BODY);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // Another address is checked at once, also one of the same network: the address's queued messages wait on its
+        // own share before they take any of the network's.
+        for other in ["192.0.2.2", "127.0.0.9"] {
+            let start = Instant::now();
+            let mut other = lab.connect_from(other).await;
+            other.hello().await;
+            other.envelope(&[TO]).await.unwrap();
+            let reply = other.data(BODY).await;
+            lab.arrived(&reply, BODY);
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+        // The rest of the first address's messages wait their turn, within the ten seconds.
         for mut client in checking {
             let reply = fast(client.reply()).await;
             lab.arrived(&reply, BODY);
@@ -1275,6 +1399,68 @@ pub mod tests {
         let reply = ninth.data(BODY).await;
         lab.arrived(&reply, BODY);
         assert!(lab.server.uploads.open.lock().unwrap().is_empty());
+        until(|| slots_free(&lab)).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn one_network_holds_at_most_a_quarter_of_the_check_slots() {
+        let lab = Lab::start().await;
+        // Longer than the wait for a slot: the messages that don't get one in time are answered 451.
+        lab.checks.script([Scan::Delay(Duration::from_secs(12)); 8]);
+        let mut checking = vec![];
+        for i in 1..=8 {
+            for _ in 0..2 {
+                let mut client = lab.connect_from(&format!("203.0.113.{i}")).await;
+                client.hello().await;
+                client.envelope(&[TO]).await.unwrap();
+                client.begin().await;
+                client.send(&stuffed(BODY)).await;
+                checking.push(client);
+            }
+        }
+        until(|| lab.server.scans.available_permits() == 24).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 24);
+        // A sender in another network is checked at once.
+        let start = Instant::now();
+        let mut other = lab.connect_from("198.51.100.1").await;
+        other.hello().await;
+        other.envelope(&[TO]).await.unwrap();
+        let reply = other.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let replies = fast(futures_util::future::join_all(
+            checking.iter_mut().map(|client| client.reply()),
+        ))
+        .await;
+        let (done, waited): (Vec<_>, Vec<_>) = replies.iter().partition(|r| accepted(r).is_some());
+        assert_eq!((done.len(), waited.len()), (8, 8));
+        assert!(waited.iter().all(|reply| *reply == LATER), "{waited:?}");
+        for reply in done {
+            lab.arrived(reply, BODY);
+        }
+        until(|| slots_free(&lab)).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn check_slot_shares_are_given_back_when_sessions_end() {
+        let lab = Lab::start().await;
+        lab.checks.always(Scan::Delay(Duration::from_secs(60)));
+        let mut clients = vec![];
+        for _ in 0..6 {
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(&stuffed(BODY)).await;
+            clients.push(client);
+        }
+        // Four hold a slot and two wait for the address's share.
+        until(|| lab.server.scans.available_permits() == 32 - SLOTS_PER_ADDRESS).await;
+        assert!(!slots_free(&lab));
+        lab.task.abort();
+        drop(clients);
+        until(|| slots_free(&lab)).await;
+        assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -1841,31 +2027,145 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
-    async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
-        #[derive(Clone, Default)]
-        struct Log(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+    async fn a_recipient_the_api_cannot_take_is_refused_without_a_lookup() {
         let lab = Lab::start().await;
-        // The line's first use may be another test's, whose thread has no subscriber and turns it off.
-        lab.delivers().await;
-        tracing::callsite::rebuild_interest_cache();
-        log.0.lock().unwrap().clear();
+        let refusal = "550 5.7.1 No mail is received here for that domain";
+        let mut client = lab.open().await;
+        assert_eq!(
+            client.say("MAIL FROM:<s@example.org>").await,
+            "250 2.1.0 Sender ok"
+        );
+        for quoted in ["\"a b\"", "\"a@b\""] {
+            let reply = client.say(&format!("RCPT TO:<{quoted}@{HOST}>")).await;
+            assert_eq!(reply, refusal, "{quoted}");
+        }
+        assert_eq!(lab.api.host.calls(), 0);
+        assert!(
+            client
+                .say(&format!("RCPT TO:<{TO}>"))
+                .await
+                .starts_with("250")
+        );
+        let reply = client.data(BODY).await;
+        // Only the ordinary recipient is in the commit.
+        lab.arrived(&reply, BODY);
+        assert_eq!(lab.api.host.calls(), 1);
+        // They count toward the unknown recipients a connection may have.
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        for _ in 0..2 {
+            let reply = client.say(&format!("RCPT TO:<\"a b\"@{HOST}>")).await;
+            assert_eq!(reply, refusal);
+        }
+        let last = client.say(&format!("RCPT TO:<\"a@b\"@{HOST}>")).await;
+        assert_eq!(last, "421 4.7.0 Too many unknown recipients");
+        assert_eq!(client.reply().await, "");
+        assert_eq!(lab.api.host.calls(), 1);
+        lab.holds(&[refusal]);
+    }
+    #[test]
+    fn a_recordable_recipient_has_the_shape_the_api_takes() {
+        for address in [
+            "a@b",
+            "a.b+c@t1.example.net",
+            "!#$%&'*+-/=?^_`{|}~@x",
+            "[a]@[127.0.0.1]",
+        ] {
+            assert!(recordable(address), "{address}");
+        }
+        let longest = format!("{}@x", "a".repeat(RECIPIENT_LENGTH - 2));
+        assert!(recordable(&longest));
+        assert!(!recordable(&format!("a{longest}")));
+        for address in [
+            "\"a b\"@x",
+            "\"a@b\"@x",
+            "a@b@c",
+            "@x",
+            "a@",
+            "a",
+            "a\u{e9}@x",
+            "a@x y",
+            "a\0@x",
+        ] {
+            assert!(!recordable(address), "{address:?}");
+        }
+    }
+    /// What this thread logs while its guard lives.
+    #[derive(Clone, Default)]
+    pub struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Log {
+        /// What this thread logs from now on, while the guard lives.
+        pub fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            // A line's first use may be another test's, whose thread has no subscriber and turns it off.
+            tracing::callsite::rebuild_interest_cache();
+            (log, guard)
+        }
+        /// The lines with this message.
+        pub fn lines(&self, message: &str) -> Vec<Value> {
+            let text = self.text();
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            lines
+                .filter(|line: &Value| line["message"] == message)
+                .collect()
+        }
+        /// A server whose log lines are kept, from after its first message.
+        async fn lab() -> (Self, tracing::subscriber::DefaultGuard, Lab) {
+            let (log, guard) = Self::capture();
+            let lab = Lab::start().await;
+            // The line's first use may be another test's, whose thread has no subscriber and turns it off.
+            lab.delivers().await;
+            tracing::callsite::rebuild_interest_cache();
+            log.0.lock().unwrap().clear();
+            (log, guard, lab)
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+        /// The lines about finished messages.
+        fn messages(&self) -> Vec<Value> {
+            self.lines("MX_MESSAGE")
+        }
+    }
+    #[tokio::test]
+    async fn the_log_line_tells_a_message_recorded_nowhere_from_a_failed_commit() {
+        let (log, _guard, lab) = Log::lab().await;
+        // The API answers that it recorded nothing.
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        lab.api.unclaim(HOST);
+        assert_eq!(client.data(BODY).await, LATER);
+        // It doesn't answer.
+        lab.api.claim(HOST);
+        lab.api.commit.always(Fault::Status(500));
+        assert_eq!(fast(lab.deliver(BODY)).await, LATER);
+        let outcomes: Vec<_> = log
+            .messages()
+            .iter()
+            .map(|l| l["outcome"].clone())
+            .collect();
+        assert_eq!(outcomes, ["not_recorded", "commit failed"]);
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
+        let (log, _guard, lab) = Log::lab().await;
         lab.api.claim("t2.example.net");
         let mut client = lab.open().await;
         let to = [
@@ -1876,12 +2176,7 @@ pub mod tests {
         client.envelope(&to).await.unwrap();
         let reply = client.data(BODY).await;
         let id = accepted(&reply).unwrap();
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<Value> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|line: &Value| line["message"] == "MX_MESSAGE")
-            .collect();
+        let (text, lines) = (log.text(), log.messages());
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["id"], id);
         assert_eq!(lines[0]["outcome"], "accepted");
@@ -2057,7 +2352,7 @@ pub mod tests {
     }
 
     /// SplitMix64: the soak's random numbers, the same every time.
-    struct Random(u64);
+    pub struct Random(pub u64);
     impl Random {
         fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -2066,11 +2361,11 @@ pub mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         }
-        fn below(&mut self, n: u64) -> u64 {
+        pub fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
         /// Any size up to 256 KiB, mostly small, of any bytes; a quarter are nothing but line ends and dots.
-        fn body(&mut self) -> Vec<u8> {
+        pub fn body(&mut self) -> Vec<u8> {
             let most = 1 << (1 + self.below(18));
             let size = self.below(most);
             let hostile = self.below(4) == 0;
@@ -2111,14 +2406,31 @@ pub mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "minutes; run by hand in release"]
     async fn soak() {
-        let lab = Arc::new(
-            Lab::with(Settings {
-                scans: 32,
-                uploads: 40,
-                ..Settings::default()
-            })
-            .await,
-        );
+        let lab = Lab::with(soak_settings()).await;
+        let body = |n: usize| Random(n as u64).body();
+        soak_on(lab, TRANSACTIONS, body, |lab, random, calls| {
+            lab.checks.script((0..calls).map(|_| random.scan()));
+        })
+        .await;
+    }
+    pub fn soak_settings() -> Settings {
+        // Every client of the soak is on one address.
+        Settings {
+            scans: 32,
+            uploads: 40,
+            slot_shares: Some((32, 32)),
+            ..Settings::default()
+        }
+    }
+    /// The soak on this server. message(n) is the n-th message, the same each time it is asked for; checks scripts the
+    /// server's checks, given how many calls each backend may get. Returns the server.
+    pub async fn soak_on(
+        lab: Lab,
+        transactions: usize,
+        message: impl Fn(usize) -> Vec<u8> + Clone + Send + 'static,
+        checks: impl FnOnce(&Lab, &mut Random, usize),
+    ) -> Arc<Lab> {
+        let lab = Arc::new(lab);
         lab.store.forget();
         lab.api.commit.forget();
         lab.api.host.forget();
@@ -2126,11 +2438,11 @@ pub mod tests {
             lab.api.claim(&format!("h{host}.example.net"));
         }
         let mut random = Random(1);
-        let calls = 3 * TRANSACTIONS;
+        let calls = 3 * transactions;
         lab.store.put.script((0..calls).map(|_| random.fault()));
         lab.api.commit.script((0..calls).map(|_| random.fault()));
         lab.api.host.script((0..calls).map(|_| random.fault()));
-        lab.checks.script((0..calls).map(|_| random.scan()));
+        checks(&lab, &mut random, calls);
 
         let next = Arc::new(AtomicUsize::new(0));
         let acknowledged = Arc::new(Mutex::new(vec![]));
@@ -2139,15 +2451,16 @@ pub mod tests {
         for _ in 0..CLIENTS {
             let (lab, next) = (lab.clone(), next.clone());
             let acknowledged = acknowledged.clone();
+            let message = message.clone();
             clients.spawn(async move {
                 let mut client = lab.open().await;
                 loop {
                     let n = next.fetch_add(1, Relaxed);
-                    if n >= TRANSACTIONS {
+                    if n >= transactions {
                         break;
                     }
                     let to = format!("a@h{}.example.net", n % HOSTS);
-                    let body = Random(n as u64).body();
+                    let body = message(n);
                     let reply = match client.envelope(&[&to]).await {
                         Ok(()) => loop {
                             let reply = client.data(&body).await;
@@ -2194,7 +2507,7 @@ pub mod tests {
         let acknowledged = acknowledged.lock().unwrap();
         let mut bytes = 0;
         for (n, id) in acknowledged.iter() {
-            let body = Random(*n as u64).body();
+            let body = message(*n);
             bytes += body.len();
             let (object, commit) = (lab.store.object(id).unwrap(), &commits[id]);
             let line = object.bytes.len() - sent(&object.bytes).len();
@@ -2218,8 +2531,8 @@ pub mod tests {
         }
         println!("replies: {codes:?}");
         println!(
-            "{TRANSACTIONS} transactions in {took:.1?}: {:.0}/s; {} acknowledged, {} MiB; {} commits, {} objects; calls: {} put, {} commit, {} host",
-            TRANSACTIONS as f64 / took.as_secs_f64(),
+            "{transactions} transactions in {took:.1?}: {:.0}/s; {} acknowledged, {} MiB; {} commits, {} objects; calls: {} put, {} commit, {} host",
+            transactions as f64 / took.as_secs_f64(),
             acknowledged.len(),
             bytes >> 20,
             commits.len(),
@@ -2235,5 +2548,6 @@ pub mod tests {
         assert_eq!(lab.server.scans.available_permits(), 32);
         assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         assert_eq!(lab.server.spool.available_permits(), 1 << 30);
+        lab
     }
 }
