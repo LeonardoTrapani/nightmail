@@ -8,7 +8,8 @@ import { TvHome } from './tv/tv'
 export type HomeStart = { signedIn: true } | { signedIn: false; onSignIn: () => void; onSignInIntent: (event: { button: number; pointerType: string }) => void; busy: boolean; waitUntil: Wait | null }
 export type HomeProps = { start: HomeStart; notice?: ReactNode }
 
-// The homepage, signed in or out: one screen, a television playing what email costs (tv/tv.tsx).
+// The homepage, signed in or out: a television playing what email costs, then what else the
+// product is along the same table (tv/tv.tsx).
 export function HomePage(props: HomeProps) {
   const signedIn = props.start.signedIn
   useEffect(() => { document.title = `${productName.toLowerCase()} · ${TITLE}` }, [])

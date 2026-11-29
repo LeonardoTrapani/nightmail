@@ -1,5 +1,5 @@
 // (With extensions: the build's config imports this file, through readable.ts and home-tv.ts.)
-import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
+import { productName, publicOrigin, repositoryUrl } from '../../../../../api/src/brand.ts'
 import { formatCount, listOf, nightmail } from '../../pricing/prices.ts'
 import { CHECKED, MONTHS, OPENING, nightmailDollars, usd } from './data.ts'
 
@@ -20,6 +20,9 @@ export const HEADING = `${productName}: a transactional email API at ${each}`
 export const LEAD = `${productName} is an email API on Amazon SES for transactional and marketing email. Sending costs ${each} after the first ${formatCount(nightmail.freeSent)} free every month: ${cost(10_000)} for ${formatCount(10_000)} emails a month, ${cost(100_000)} for ${formatCount(100_000)} and ${cost(1_000_000)} for ${formatCount(1_000_000)}.`
 /** The same for a search result's snippet and a link preview, in their length. */
 export const DESCRIPTION = `Email API on Amazon SES for transactional and marketing email. ${each} sent, first ${formatCount(nightmail.freeSent)} free a month: ${cost(100_000)} for ${formatCount(100_000)}, ${cost(1_000_000)} for ${formatCount(1_000_000)}.`
+
+/** That it is open source: the last object on the table (along/along.tsx) and the Markdown twin. LICENSE, api/README.md. */
+export const OPEN = { name: 'Open source', line: 'MIT. Run it yourself on Amazon SES, with Docker or Cloudflare.', href: repositoryUrl }
 
 /** What people ask about the price, each answered from the billing code and the comparison. */
 export const QUESTIONS: { question: string; answer: string }[] = [

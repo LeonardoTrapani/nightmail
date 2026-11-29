@@ -1,0 +1,54 @@
+/* Along the table (along.tsx). --h is the set's height: an object's photograph is shown at the set's own scale, 736 of its
+   pixels to --h, so 1440 of them are 1.9565 of it and the table's edges meet. --top: from the window's top to the set's. */
+.chy-along { --w: calc(var(--h) * 1.9565); position: relative; margin-inline: -24px; color: var(--room-soft); }
+.chy-stage { display: grid; grid-template-columns: minmax(0, 1fr); }
+.chy-strip, .chy-said { display: contents; }
+.chy-said { list-style: none; }
+.chy-thing img { position: absolute; left: 0; width: 100%; height: auto; max-width: none; user-select: none; -webkit-user-drag: none; }
+.chy-said h2 { margin: 0; color: var(--ink); font-size: 17px; font-weight: 500; line-height: 24px; text-wrap: balance; }
+.chy-said p { margin: 0; line-height: 22px; text-wrap: balance; }
+.chy-said a { color: inherit; text-decoration: underline; text-decoration-thickness: 1px; text-decoration-color: color-mix(in srgb, currentColor 34%, transparent); text-underline-offset: .22em; transition: text-decoration-color .15s; }
+.chy-said a:focus-visible, .chy-said a:active { text-decoration-color: currentColor; }
+@media (hover: hover) { .chy-said a:hover { text-decoration-color: currentColor; } }
+/* What the machine has printed: on its paper, which is .192 of the photograph across. */
+.chy-thing .chy-paper { position: absolute; left: 40.4%; top: 8.4%; width: 18.9%; margin: 0; box-sizing: border-box; padding: 2% 1%; color: #10141C; font: 400 max(12px, calc(var(--w) * .0165)) / 1.4 var(--font-mono); text-align: center; }
+.chy-paper b { display: block; margin-top: .35em; font-size: 2.1em; line-height: 1; }
+
+/* One under another: a phone, a narrow or short window, reduced motion. */
+.chy-thing { position: relative; order: calc(var(--n) * 2); justify-self: center; width: var(--w); height: calc(var(--w) * var(--tall) / 1440); translate: calc((.5 - var(--c)) * 100%); margin-inline: -100vw; overflow: clip; mask-image: linear-gradient(90deg, transparent, #000 22%, #000 78%, transparent); }
+.chy-thing img { bottom: 0; }
+.chy-thing .chy-paper { top: calc(var(--w) * .036); }
+.chy-said li { order: calc(var(--n) * 2 + 1); justify-self: center; max-width: 34rem; padding: 2px 24px 64px; text-align: center; }
+.chy-again { order: 99; justify-self: center; width: min(440px, 100% - 48px); padding-top: 8px; }
+.chy-again > img { display: none; }
+.chyp-end.chyp-end { display: grid; width: 100%; }
+
+/* The pan. The section is as long as the room is wide (--far), behind a first screen that holds still; both move left by
+   what has been scrolled. --first: the first object stands so its near edge shows at the side of the first screen, clear
+   of the set. A pixel scrolled is a pixel moved. */
+@media (min-width: 900px) and (min-height: 520px) and (prefers-reduced-motion: no-preference) {
+  .chy-home { --first: max(50vw + var(--h) * .36, var(--h) * 1.32); --far: calc(var(--first) + var(--h) * 7); }
+  .chy-home .chy-col { position: sticky; top: 0; z-index: 1; }
+  .chy-along { height: calc(100dvh + var(--far)); margin-top: -100dvh; pointer-events: none; }
+  .chy-stage { position: sticky; top: 0; display: block; height: 100dvh; overflow: clip; }
+  .chy-thing, .chy-said li, .chy-again { --x: calc(var(--first) + var(--k, var(--end)) * var(--h)); }
+  .chy-strip { position: absolute; inset: 0; display: block; }
+  .chy-thing { --in: calc((var(--c) - (var(--half) + .03) / 1.9565) * 100%); --on: calc((var(--c) + (var(--half) + .03) / 1.9565) * 100%); position: absolute; top: calc(var(--top) + var(--h) * 30 / 736); left: calc(50% + var(--x) - var(--w) * var(--c)); translate: none; height: calc(var(--w) * 860 / 1440); margin: 0; mask-image: linear-gradient(90deg, transparent calc(var(--in) - 11.5%), #000 var(--in), #000 var(--on), transparent calc(var(--on) + 11.5%)); }
+  .chy-thing .chy-paper { top: 8.4%; }
+  /* The words stand still under the table, those of the object in the middle (nearer it than .46 of the set's height,
+     closer than any two stand); the others are not shown. */
+  .chy-said li { position: absolute; top: calc(var(--top) + var(--h) * 1.155 + 14px); left: 50%; width: min(600px, 100vw - 64px); max-width: none; padding: 0; translate: -50%; opacity: 0; }
+  .chy-again { position: absolute; top: var(--top); left: calc(50% + var(--x)); width: 0; padding: 0; pointer-events: auto; }
+  .chy-again > img { position: absolute; display: block; top: calc(var(--h) * 30 / 736); left: calc(var(--w) / -2); width: var(--w); height: auto; max-width: none; mask-image: linear-gradient(90deg, transparent 8%, #000 34%, #000 72%, transparent 96%); pointer-events: none; }
+  .chyp-end.chyp-end { --stripe: calc(var(--h) * .0125); position: absolute; top: calc(var(--h) * 1.032); left: calc(var(--h) * -.258); width: calc(var(--h) * .5163); }
+  .chyp-end.chyp-end .chyp-go { height: calc(var(--h) * .086); font-size: calc(var(--h) * .041); }
+  .chyp-end.chyp-end :is(.chyp-go .srt-cta-wait, a.chyp-go) { font-size: calc(var(--h) * .032); }
+  .chy-said li[data-on] { opacity: 1; pointer-events: auto; transition: opacity .2s ease-out; }
+  @supports (animation-timeline: scroll()) and (animation-range: 0px 1px) {
+    .chy-home .chy-col, .chy-strip, .chy-again { animation: chy-along linear both; animation-timeline: scroll(root block); animation-range: 0px var(--far); }
+    .chy-said li { animation: chy-said linear both; animation-timeline: scroll(root block); animation-range: calc(var(--x) - var(--h) * .46) calc(var(--x) + var(--h) * .46); }
+  }
+}
+@keyframes chy-along { to { transform: translateX(calc(var(--far) * -1)); } }
+@keyframes chy-said { 0%, 100% { opacity: 0; pointer-events: none; } 18%, 82% { opacity: 1; pointer-events: auto; } }
+@media (max-width: 640px) { .chy-along { margin-inline: -20px; } .chy-said li { padding-bottom: 48px; } .chy-again { width: min(440px, 100% - 40px); } }

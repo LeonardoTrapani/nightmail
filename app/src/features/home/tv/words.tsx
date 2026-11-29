@@ -1,14 +1,14 @@
 import { COMPARISONS } from '../../pricing/compare'
 import { PANEL_IDS, PANELS } from '../../pricing/panels'
-import { nightmail } from '../../pricing/prices'
+import { nightmail, type PanelId } from '../../pricing/prices'
 import { ASSUME, MONTHS, NOTICE, OPENING, PER_THOUSAND, SOURCES, VOLUMES, count, usd } from './data'
 import { HEADING, LEAD, QUESTIONS } from './said'
 
 // The homepage in words. The page is a picture: its facts are drawn on the television's screen, a channel each, where a
 // search engine, an agent or a screen reader can't read them. These say the same things as text, out of sight
-// (.chy-sr): the heading and what it is before the set, and after the way in everything the channels show (the month's
+// (.chy-sr): the heading and what it is before the set, and after what stands along the table (along/along.tsx) everything the channels show (the month's
 // comparison at every volume the tape plays, what is free, what is charged, the price per 1,000 and a year beside the
-// others, what keeping mail costs), what it does, the questions people ask (said.ts) and where the rest is. Every
+// others, what keeping mail costs), what else it does, the questions people ask (said.ts) and where the rest is. Every
 // figure is the one the picture draws (data.ts, pricing/prices.ts). Its links are out of the Tab order, since nobody
 // tabbing can see them; a screen reader's own keys still reach them.
 
@@ -22,8 +22,10 @@ const order = MONTHS[OPENING]
 const at = (volume: (typeof VOLUMES)[number], slug: string) => MONTHS[volume].find(line => line.slug === slug)!.dollars
 const cents = (dollars: number) => usd(Math.round(dollars * 100) / 100)
 const out = { tabIndex: -1 }
+/** What the page says in sight already, along the table (along/along.tsx), or above in this list (free). */
+const SHOWN: PanelId[] = ['send', 'receive', 'agent', 'campaign', 'free']
 
-/** After the way in: everything else. */
+/** After what stands along the table: everything else. */
 export const Words = () => <section className="chy-sr chy-words" aria-label="Prices, in words">
   <h2>What sending email costs a month</h2>
   <table>
@@ -56,8 +58,8 @@ export const Words = () => <section className="chy-sr chy-words" aria-label="Pri
   <h2>A year at {count(OPENING)} emails a month</h2>
   <ul>{order.map(line => <li key={line.slug}>{line.name}: {cents(line.dollars * 12)}</li>)}</ul>
 
-  <h2>What Nightmail does</h2>
-  <ul>{PANEL_IDS.map(id => <li key={id}>{PANELS[id].title} {PANELS[id].line}</li>)}</ul>
+  <h2>What else Nightmail does</h2>
+  <ul>{PANEL_IDS.filter(id => !SHOWN.includes(id)).map(id => <li key={id}>{PANELS[id].title} {PANELS[id].line}</li>)}</ul>
 
   <h2>Questions</h2>
   {QUESTIONS.map(item => <div key={item.question}><h3>{item.question}</h3><p>{item.answer}</p></div>)}

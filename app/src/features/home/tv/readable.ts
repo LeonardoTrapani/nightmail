@@ -3,7 +3,7 @@ import { apiKeyEnv, productName, publicOrigin, sdkPackage } from '../../../../..
 import * as pricing from '../../pricing/readable.ts'
 import { formatCount, listOf, nightmail } from '../../pricing/prices.ts'
 import { ASSUME, MONTHS, OPENING, RIVALS, usd, VOLUMES } from './data.ts'
-import { DESCRIPTION, LEAD, QUESTIONS, TITLE } from './said.ts'
+import { DESCRIPTION, LEAD, OPEN, QUESTIONS, TITLE } from './said.ts'
 
 // What the homepage says for readers that aren't browsers, with what the price pages say (pricing/readable.ts):
 // price-pages.ts writes the files, home-tv.ts home.html's structured data. Its Markdown twin leads with the price of
@@ -51,8 +51,11 @@ function homeComparison() {
 /** The questions the homepage answers (said.ts), each with its answer. */
 const questions = () => [`## Questions`, ...QUESTIONS.map(item => `### ${item.question}\n\n${item.answer}`)].join('\n\n')
 
+/** What the last object on the table says (along/along.tsx); the rest of them are the panels, which "What it does" lists. */
+const openSource = () => `## ${OPEN.name}\n\n${OPEN.line} [${OPEN.href.replace('https://', '')}](${OPEN.href})`
+
 /** The homepage's twin, /index.md. */
-export const homeMarkdown = () => pricing.homeMarkdown(`${LEAD} Below, what a month of sending costs on it and on ${listOf(RIVALS.map(rival => rival.name))}.`, [agentSteps(), homeComparison(), questions()])
+export const homeMarkdown = () => pricing.homeMarkdown(`${LEAD} Below, what a month of sending costs on it and on ${listOf(RIVALS.map(rival => rival.name))}.`, [agentSteps(), homeComparison(), openSource(), questions()])
 
 /** Each public page's Markdown twin, the homepage's first, and llms-full.txt made of them. */
 export const markdownFiles = () => [{ file: 'index.md', source: homeMarkdown() }, ...pricing.markdownFiles()]

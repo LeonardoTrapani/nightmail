@@ -22,10 +22,15 @@
 :root:has(.chy) body { background: #050607; }
 /* Nothing on this page shows a focus ring (Ryan's call: a ring round a photographed object breaks the picture). */
 .chy :focus, .chy :focus-visible { outline: none; }
-/* The room is the set alone: nothing across its top (Ryan's call). The page keeps its one screen: the set is as tall as
-   leaves room for the table's front edge, the way in's line and, under it, the terms and the page's last line (--h's
-   128 px, with the page's own edges, 20 above and below), as wide as the window, or 860 px. */
-.chy-col { --table: .155; --h: min((100dvh - 128px) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; max-width: 48rem; margin: 0 auto; padding: 20px 0; text-align: center; }
+/* The first screen is the set alone: nothing across its top (Ryan's call). The set is as tall as leaves room for the
+   table's front edge, the way in's line and, under it, the terms (--h's 96 px, with the page's own edges, 20 above and
+   below), as wide as the window, or 860 px, and what is left over is shared above and below it (--top). It gives up --peek
+   of its height, where what is below shows; beside the set there is something to see already (along/along.css, the pan),
+   so there it gives up none. */
+.chy-col { --table: .155; position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; max-width: 48rem; margin: 0 auto; text-align: center; }
+.chy-home { --table: .155; --peek: 48px; --h: min((100dvh - 96px - var(--peek)) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); --top: max(20px, (100dvh - var(--peek) - (1 + var(--table)) * var(--h) - 56px) / 2); }
+@media (min-width: 900px) and (min-height: 520px) and (prefers-reduced-motion: no-preference) { .chy-home { --peek: 0px; } }
+.chy-home .chy-col { min-height: calc(100dvh - var(--peek)); padding: var(--top) 0 20px; }
 
 
 /* The scene is one photograph: the television on its table in a dark room, lit by its own screen, the glass open so
@@ -106,8 +111,8 @@
 .chy-flat [data-ours] { color: #9DAEFF; }
 .chy-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Under the table: the way in, a line for what there is to say about it, then the terms and the last line, clear of the
-   table's front edge (which the photograph carries .155 of the set's height below the set). */
+/* Under the table: the way in, a line for what there is to say about it, then the terms (a visitor's, their line kept for
+   everyone), clear of the table's front edge (which the photograph carries .155 of the set's height below the set). */
 .chy-under { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; align-self: stretch; gap: 8px; margin-top: calc(var(--table) * var(--h) + 12px); }
 .chy-way { display: grid; justify-items: center; max-width: 100%; }
 /* That no place is open, or what a sign-in has to say: one quiet line under the way in, in the terms' type, with
@@ -122,6 +127,7 @@
 .chy-notice .ui-alert__title { margin: 0; color: var(--ink); }
 .chy-notice .ui-alert__title::after { content: '. '; }
 .chy-notice .ui-tone--danger { color: #F2A79E; }
+.chy-terms { min-height: 18px; }
 .chy-consent { margin: 0; color: var(--faint); font-size: 13px; line-height: 18px; }
 .chy-consent a { color: inherit; }
 .chy .chy-consent a:focus-visible { color: var(--ink); }
@@ -130,7 +136,8 @@
    wordmark's foot and the script's own baseline, 72% of its height down: AnomalyLogo.tsx; the script's swash hangs below).
    Then, apart from it, the repository's mark, centred on the wordmark's height. The two links take a press beyond
    themselves, 44 px high, without making the line taller. */
-.chy-foot { display: grid; justify-items: center; gap: 12px; }
+.chy-foot { display: grid; justify-items: center; padding: 72px 0 calc(32px + env(safe-area-inset-bottom, 0px)); }
+@media (min-width: 900px) and (min-height: 520px) and (prefers-reduced-motion: no-preference) { .chy-foot { padding-block: 16px 28px; } }
 .chy-line { display: flex; align-items: baseline; gap: 9px; height: 20px; margin: 0; color: var(--room-soft); font-size: 13px; line-height: 20px; white-space: nowrap; }
 .chy-line .nightmail-wordmark { --logo-cap: 10px; flex: none; color: currentColor; }
 .chy-line svg { display: block; flex: none; }
@@ -146,13 +153,12 @@
 /* A phone: the set is at the top of the screen and the whole of it fits the width, with the same narrow margin
    either side, so nothing of it is cut and it is centred as a whole; the way in and the terms sit under it on the same centre line. */
 @media (max-width: 640px) {
-  .chy { padding: 0 20px 24px; }
-  /* the page's foot padding is part of the first screen, so the page does not scroll by it */
+  .chy { padding: 0 20px; }
   /* the set stands clear of the top edge (a notch's too), a little more of it on a taller screen */
-  .chy-col { --h: calc((100vw - 20px) / 1.3587); min-height: calc(100dvh - 24px); justify-content: flex-start; padding-top: calc(max(20px, 5dvh) + env(safe-area-inset-top, 0px)); }
+  .chy-home { --peek: 40px; --h: calc((100vw - 20px) / 1.3587); --top: calc(max(20px, 5dvh) + env(safe-area-inset-top, 0px)); }
   .chy-set { left: 0; }
   /* The rest of the screen is shared out, so none of it is left empty at the foot: the way in stands in the middle of
-     what is under the table (the empty first item balances the terms), and the terms and the last line are at the foot. The
+     what is under the table (the empty first item balances the terms), and the terms are at the foot. The
      notice hangs under the way in, out of the flow, in the room the gap always leaves for its two lines. */
   .chy-under { flex: 1 1 auto; justify-content: space-between; gap: 56px; }
   .chy-way { position: relative; align-self: stretch; }

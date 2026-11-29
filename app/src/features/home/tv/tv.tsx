@@ -9,6 +9,7 @@ import { useSignupsFull } from '../signups-open'
 import { StartButton } from '../start'
 import { MONTHS, OPENING, PER_THOUSAND, count, usd, type Volume } from './data'
 import { Heading, Words } from './words'
+import { Along } from './along/along'
 import { Remote, type RoomLight } from './crt/remote'
 import type { Broadcast } from './crt/commercial/play'
 import scene from './crt/scene.webp'
@@ -607,10 +608,8 @@ function Dial({ y, label, stops, index, onIndex, onAngle }: { y: number; label: 
 // The way in: an airmail label, cream paper with the red and blue striped border of an airmail envelope and the page's
 // button typed on it. On the table, in the screen's light under the middle of the picture; on a phone, where the table
 // is too shallow for it, the same label under the table. It is not dimmed with the room: it is the brightest thing
-// outside the screen.
-const Label = ({ start, under }: { start: HomeStart; under?: boolean }) => <div className={`chyp${under ? ' chyp-under' : ''}`}><StartButton start={start} className="chyp-go" /></div>
-
-/** What "Copy for your agent" copies: the homepage's Markdown twin, whose steps an agent follows (pricing/readable.ts). */
+// outside the screen. (end: the same again past the last object, along/along.tsx.)
+const Label = ({ start, under, end }: { start: HomeStart; under?: boolean; end?: boolean }) => <div className={`chyp${under ? ' chyp-under' : ''}${end ? ' chyp-end' : ''}`}><StartButton start={start} className="chyp-go" /></div>
 
 /** home.html's first screen (app/home-tv.ts: this page as first rendered, with a still of the tape behind the glass),
  *  over this one until now: it goes, handing its focus on to the same control here (the label, the glass, or a link). */
@@ -618,9 +617,9 @@ function takeOver(set: HTMLElement | null) {
   const shell = document.getElementById('home-shell')
   if (!shell) return
   const active = shell.contains(document.activeElement) ? document.activeElement : null
-  const href = active?.closest('.chy-foot a')?.getAttribute('href')
-  const focused = href ? `.chy-foot a[href="${CSS.escape(href)}"]`
-    : ['.chyp-go', '.chy-screen'].find(control => active?.closest(control))
+  const link = active?.closest('a[href]:not(.chyp-go)')?.getAttribute('href')
+  const focused = link ? `${['.chy-col', '.chy-along', '.chy-foot'].find(part => active?.closest(part)) ?? ''} a[href="${CSS.escape(link)}"]`
+    : ['.chyp-end .chyp-go', '.chyp-go', '.chy-screen'].find(control => active?.closest(control))
   // Get started pressed there is on its way here too: its play mark goes on blinking in step (tv.css, chyp-play).
   const blink = shell.querySelector('.chyp-go[data-busy]')?.getAnimations({ subtree: true })[0]?.startTime
   if (blink != null) for (const label of set?.closest('.chy')?.querySelectorAll('.chyp-go[data-busy]') ?? []) for (const step of label.getAnimations({ subtree: true })) step.startTime = blink
@@ -628,7 +627,8 @@ function takeOver(set: HTMLElement | null) {
   if (focused) [...set?.closest('.chy')?.querySelectorAll<HTMLElement>(focused) ?? []].find(el => el.getClientRects().length)?.focus()
 }
 
-/** The homepage: the television, the price list it plays, and the way in. */
+/** The homepage: the television, the price list it plays, and the way in; then, along the same table, what else the
+ *  product is (along/along.tsx), and the page's last line. */
 export function TvHome({ start, notice }: HomeProps) {
   const visitor = !start.signedIn
   // No place open (signups-open.ts): the button says Join the waitlist, and a line under it says why, unless a sign-in
@@ -736,45 +736,48 @@ export function TvHome({ start, notice }: HomeProps) {
     {TAPE.rows.map(row => <li key={row.name} data-ours={row.ours || undefined}><span>{row.name}</span><span>{row.value}</span></li>)}
   </>
   return <div className="chy chy-home">
-    <main className="chy-col">
-      {/* In words, for whoever can't watch the picture (words.tsx): what it is here, the rest after the way in. */}
-      <Heading />
-      <div className="chy-set" ref={box} onPointerDown={grab} onClick={press} onClickCapture={event => { if ((event.target as Element).closest('[data-cta]')) return; fresh.current = !sound.current?.started; sound.current?.start() }}>
-        {/* The glass is the set's press for the keyboard: reached by Tab, it shows the channel on, as a set does. */}
-        <button type="button" className="chy-screen" aria-label="Television screen: next channel" onFocus={event => { if (event.currentTarget.matches(':focus-visible')) say(`CH ${String(deck.number).padStart(2, '0')}`) }}>
-          {flat ? <ul className="chy-flat" aria-hidden="true">{list}</ul> : <Tube deck={deck} onLight={light} onFlat={fall} />}
-        </button>
-        <span className="chy-glow" />
-        <img className="chy-scene" src={scene} alt="" width={SCENE.width} height={SCENE.height} draggable={false} style={sceneStyle} />
-        <canvas className="chy-reflect chy-reflect-shade" aria-hidden="true" />
-        <canvas className="chy-reflect chy-reflect-tint" aria-hidden="true" />
-        {!on && <span className="chy-unlit" style={at(.9485, .5053, .017, .023)} />}
-        <Link to="/" aria-label="nightmail home" className="chy-badge"><NightmailWordmark /></Link>
-        {BUTTON_Y.map((y, i) => {
-          // channel 8's key has a lamp behind it while there is something on it to see
-          const air = i === AIR && gpu === true && !flat
-          return <button key={y} type="button" className="chy-key" style={at(BUTTON_X, y, HIT.w, HIT.h)} aria-label={air ? 'Channel 8: the Nightmail commercial, a minute long, with sound' : `Channel ${i + 1}`} aria-pressed={channel === i} data-air={air || undefined} data-lit={(air && on && channel !== AIR) || undefined} onClick={() => { noise('channel'); tune(i) }}>
-            <span className="chy-well" style={capStyle(BUTTON_X, y)} />{air && <span className="chy-lamp" />}<span className="chy-cap" style={capStyle(BUTTON_X, y)} />
+    <main>
+      <div className="chy-col">
+        {/* In words, for whoever can't watch the picture (words.tsx): what it is here, the rest after the table. */}
+        <Heading />
+        <div className="chy-set" ref={box} onPointerDown={grab} onClick={press} onClickCapture={event => { if ((event.target as Element).closest('[data-cta]')) return; fresh.current = !sound.current?.started; sound.current?.start() }}>
+          {/* The glass is the set's press for the keyboard: reached by Tab, it shows the channel on, as a set does. */}
+          <button type="button" className="chy-screen" aria-label="Television screen: next channel" onFocus={event => { if (event.currentTarget.matches(':focus-visible')) say(`CH ${String(deck.number).padStart(2, '0')}`) }}>
+            {flat ? <ul className="chy-flat" aria-hidden="true">{list}</ul> : <Tube deck={deck} onLight={light} onFlat={fall} />}
           </button>
-        })}
-        <button type="button" className="chy-grille" style={at(.882, .713, .1, .3)} aria-label="Sound" aria-pressed={!muted} onClick={() => { const to = fresh.current ? false : !muted; setMuted(to); sound.current?.mute(to); say(to ? 'MUTE' : 'SOUND ON') }} />
-        <Dial y={KNOB_Y[0]!} label="Tracking" stops={[-55, 0, 55]} index={bad} onIndex={i => { noise('knob'); setBad(i); deck.bad = i; deck.wake() }} onAngle={angle => { deck.bad = (angle + 55) / 55; deck.wake() }} />
-        <Dial y={KNOB_Y[1]!} label="Power" stops={[-50, 40]} index={Number(on)} onIndex={i => { noise('knob', .7); noise(i === 1 ? 'on' : 'off', .6, .05); if (i === 1) noise('tape', .3, .9); setOn(i === 1); deck.power = i === 1; deck.wake() }} />
-        <Remote light={deck} onZap={() => { noise('remote'); next() }} onDigit={digit} onHold={to => { held.current = to }} />
-        <Label start={way} />
+          <span className="chy-glow" />
+          <img className="chy-scene" src={scene} alt="" width={SCENE.width} height={SCENE.height} draggable={false} style={sceneStyle} />
+          <canvas className="chy-reflect chy-reflect-shade" aria-hidden="true" />
+          <canvas className="chy-reflect chy-reflect-tint" aria-hidden="true" />
+          {!on && <span className="chy-unlit" style={at(.9485, .5053, .017, .023)} />}
+          <Link to="/" aria-label="nightmail home" className="chy-badge"><NightmailWordmark /></Link>
+          {BUTTON_Y.map((y, i) => {
+            // channel 8's key has a lamp behind it while there is something on it to see
+            const air = i === AIR && gpu === true && !flat
+            return <button key={y} type="button" className="chy-key" style={at(BUTTON_X, y, HIT.w, HIT.h)} aria-label={air ? 'Channel 8: the Nightmail commercial, a minute long, with sound' : `Channel ${i + 1}`} aria-pressed={channel === i} data-air={air || undefined} data-lit={(air && on && channel !== AIR) || undefined} onClick={() => { noise('channel'); tune(i) }}>
+              <span className="chy-well" style={capStyle(BUTTON_X, y)} />{air && <span className="chy-lamp" />}<span className="chy-cap" style={capStyle(BUTTON_X, y)} />
+            </button>
+          })}
+          <button type="button" className="chy-grille" style={at(.882, .713, .1, .3)} aria-label="Sound" aria-pressed={!muted} onClick={() => { const to = fresh.current ? false : !muted; setMuted(to); sound.current?.mute(to); say(to ? 'MUTE' : 'SOUND ON') }} />
+          <Dial y={KNOB_Y[0]!} label="Tracking" stops={[-55, 0, 55]} index={bad} onIndex={i => { noise('knob'); setBad(i); deck.bad = i; deck.wake() }} onAngle={angle => { deck.bad = (angle + 55) / 55; deck.wake() }} />
+          <Dial y={KNOB_Y[1]!} label="Power" stops={[-50, 40]} index={Number(on)} onIndex={i => { noise('knob', .7); noise(i === 1 ? 'on' : 'off', .6, .05); if (i === 1) noise('tape', .3, .9); setOn(i === 1); deck.power = i === 1; deck.wake() }} />
+          <Remote light={deck} onZap={() => { noise('remote'); next() }} onDigit={digit} onHold={to => { held.current = to }} />
+          <Label start={way} />
+        </div>
+        <div className="chy-under">
+          <div className="chy-way"><Label start={way} under /><div className="chy-notice">{said}</div></div>
+          <div className="chy-terms">{visitor && <p className="sign-in-consent chy-consent">By continuing you agree to the <Link to="/legal/terms">Terms of Service</Link> and <Link to="/legal/privacy">Privacy Policy</Link>.</p>}</div>
+        </div>
       </div>
-      <div className="chy-under">
-        <div className="chy-way"><Label start={way} under /><div className="chy-notice">{said}</div></div>
-        <footer className="chy-foot">
-          {visitor && <p className="sign-in-consent chy-consent">By continuing you agree to the <Link to="/legal/terms">Terms of Service</Link> and <Link to="/legal/privacy">Privacy Policy</Link>.</p>}
-          <p className="chy-line">
-            <NightmailWordmark title={productName} />
-            <a className="chy-by" href="https://anoma.ly" target="_blank" rel="noopener" title="Anomaly (opens in a new tab)">by <AnomalyLogo height={22} /></a>
-            <a className="chy-github" href={repositoryUrl} target="_blank" rel="noopener" aria-label={`${productName} on GitHub`} title={`${productName} on GitHub`}><GitHubMark size={14} /></a>
-          </p>
-        </footer>
-      </div>
+      <Along way={<Label start={way} under end />} />
       <Words />
     </main>
+    <footer className="chy-foot">
+      <p className="chy-line">
+        <NightmailWordmark title={productName} />
+        <a className="chy-by" href="https://anoma.ly" target="_blank" rel="noopener" title="Anomaly (opens in a new tab)">by <AnomalyLogo height={22} /></a>
+        <a className="chy-github" href={repositoryUrl} target="_blank" rel="noopener" aria-label={`${productName} on GitHub`} title={`${productName} on GitHub`}><GitHubMark size={14} /></a>
+      </p>
+    </footer>
   </div>
 }

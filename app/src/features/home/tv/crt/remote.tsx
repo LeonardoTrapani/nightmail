@@ -202,7 +202,9 @@ export function Remote({ light, onZap, onDigit, onHold }: { light: RoomLight; on
     let pos = { x: 0, y: 0 }, cursor = { x: 0, y: 0 }, lift = 0, hover = 0, raf = 0, drawn = '', last = 0
     const layout = () => {
       // beside the set on whichever side has more room (the left, the set standing right of centre), its nose toward it
-      const box = room.getBoundingClientRect(), onLeft = box.left > innerWidth - box.right, free = onLeft ? box.left : innerWidth - box.right, beside = free > box.width * .27
+      // (by where the set is laid out: scrolling along the table moves it out of the window, along/along.css)
+      const box = room.getBoundingClientRect(), left = room.offsetLeft + ((room.offsetParent as HTMLElement | null)?.offsetLeft ?? 0), right = innerWidth - left - box.width
+      const onLeft = left > right, free = Math.max(left, right), beside = free > box.width * .27
       const away = Math.min(free / 2, box.width * .2, free - LEN * box.width / 460 * .86 * .54)
       turn = beside && onLeft ? 1 : -1
       W = box.width; mm = W / 460 * (beside ? .86 : .72); side = SPAN * 2 * mm
