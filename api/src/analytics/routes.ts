@@ -106,8 +106,9 @@ let countMinute = 0;
 async function allowBatch(runtime: Runtime, peer: string) {
   const minute = Math.floor(Date.now() / 60_000);
   if (minute !== countMinute) { counts.clear(); countMinute = minute; }
-  const count = (counts.get(peer) ?? 0) + 1;
-  if (counts.size < 4096 || counts.has(peer)) counts.set(peer, count);
+  const key = counts.size < 4096 || counts.has(peer) ? peer : 'overflow';
+  const count = (counts.get(key) ?? 0) + 1;
+  counts.set(key, count);
   if (count > ANALYTICS_BATCHES_PER_MINUTE) return false;
   return runtime.allowAnalytics ? runtime.allowAnalytics(peer) : true;
 }

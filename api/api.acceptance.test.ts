@@ -1103,7 +1103,7 @@ test('event webhooks: only 408, 429 and 5xx answers are retried, each retry wait
     return operationJobs['operation.webhook']!(runtime, {}, { id: unique('job'), attempts: 1, workspaceId: wid, webhook, recordWithSettlement: () => {} });
   };
   const refused = (status: number) => assert.rejects(deliver(unique('hook'), { status }), (e: any) => !(e instanceof ActionRetry) && e.code === 'WEBHOOK_HTTP_ERROR' && e.retryable === false, `${status} is final`);
-  for (const status of [400, 401, 403, 404, 410, 422]) await refused(status);
+  for (const status of [301, 302, 307, 308, 400, 401, 403, 404, 410, 422]) await refused(status);
   const retried = (status: number, retryAfter: string | undefined, afterMs: number) => assert.rejects(deliver(unique('hook'), { status, retryAfter }),
     (e: any) => e instanceof ActionRetry && e.code === 'WEBHOOK_HTTP_ERROR' && e.afterMs === afterMs, `${status} retries after ${afterMs} ms`);
   await retried(408, undefined, 0); await retried(429, '120', 120_000); await retried(500, undefined, 0); await retried(503, '30', 30_000);
@@ -15100,6 +15100,24 @@ describe('Lists, compound segments, imports and exports', () => {
     const report = ok(await http('GET', `/v1/contact-imports/${preview.id}`, key.secret));
     assert.equal(report.status, 'committed');
     assert.deepEqual(report.errors.map((row: Json) => ({ row: row.row, field: row.field })), preview.errors.map((row: Json) => ({ row: row.row, field: row.field })), 'The committed import must retain a downloadable per-row error report.');
+    // Re-importing a row with blank name and blank mapped properties must preserve existing values (not wipe to ""),
+    // and leave new contacts with null name and without empty-string properties.
+    const blankNew = address();
+    const blankCsv = `Email,Name,Plan,Country\n${existing.email},   ,,US\n${blankNew},,,CA\n`;
+    const blankPreview = ok(await http('POST', '/v1/contact-imports', key.secret, { csv: blankCsv, listId: list.id, mapping: { email: 'Email', name: 'Name', plan: 'Plan', country: 'Country' } }), 201);
+    assert.deepEqual(blankPreview.rows.map((r: Json) => ({ email: r.email, name: r.name, properties: r.properties })), [
+      { email: existing.email, name: undefined, properties: { country: 'US' } },
+      { email: blankNew, name: undefined, properties: { country: 'CA' } },
+    ]);
+    assert.equal(ok(await http('POST', `/v1/contact-imports/${blankPreview.id}/commit`, key.secret)).imported, 2);
+    const preserved = ok(await http('GET', `/v1/contacts/${existing.id}`, key.secret));
+    assert.equal(preserved.name, 'Renamed, Person', 'Blank CSV name must preserve existing contact name.');
+    assert.deepEqual(preserved.properties, { plan: 'pro', country: 'US' }, 'Blank CSV property cell must preserve existing key while merging non-empty keys.');
+    const [createdBlank] = page(await http('GET', `/v1/contacts?email=${encodeURIComponent(blankNew)}`, key.secret));
+    assert.ok(createdBlank);
+    cleanup(t, async () => { ok(await http('DELETE', `/v1/contacts/${createdBlank.id}`, key.secret), [200, 404]); });
+    assert.equal(createdBlank.name, null, 'New contact imported with blank name must have null name.');
+    assert.deepEqual(createdBlank.properties, { country: 'CA' }, 'New contact must not get empty-string properties from blank CSV cells.');
   });
 
   test('an attested import or bulk change records consent only for contacts without a decision', async t => {
@@ -16578,6 +16596,30 @@ describe('Import property boundaries', () => {
       assert.equal(openPlans, 25, 'Workspace keeps at most 25 unapplied AudienceQL plans.');
       const evicted = error(await local('POST', '/v1/audience-query/apply', { planId: planIds[0], evidence: 'Too old' }), 404, 'NOT_FOUND');
       assert.match(evicted.message, /25 newer ones/);
+
+      // 5. AudienceQL rejects scalar/timestamp type & operator mismatches with 422 (never PG 42883 500) and scans OR/()/WHERE outside quotes.
+      for (const bad of [
+        "SELECT id FROM contacts WHERE email > 5",
+        "SELECT id FROM contacts WHERE email = TRUE",
+        "SELECT id FROM contacts WHERE lastOpenAt CONTAINS '2026'",
+        "SELECT id FROM contacts WHERE lastOpenAt > '2026'",
+        "SELECT id FROM contacts WHERE lastOpenAt > '2026-02-30'",
+        "SELECT id FROM contacts WHERE suppressed > TRUE",
+        "SELECT id FROM contacts WHERE name IS NULL 'extra'",
+        "SELECT id FROM contacts WHERE name = 'Acme' OR email = 'a@example.com'",
+        "SELECT id FROM contacts WHERE (name = 'Acme')",
+      ]) {
+        error(await local('POST', '/v1/audience-query/query', { statement: bad }), 422, 'AUDIENCEQL_INVALID');
+      }
+      const acme = ok(await local('POST', '/v1/contacts', { email: 'acme-us@example.com', name: 'Acme (US)' }), 201);
+      const qParen = ok(await local('POST', '/v1/audience-query/query', { statement: "SELECT id, name FROM contacts WHERE name = 'Acme (US)'" }));
+      assert.deepEqual(qParen.rows, [{ id: acme.id, name: 'Acme (US)' }]);
+      const qTs = ok(await local('POST', '/v1/audience-query/query', { statement: "SELECT id FROM contacts WHERE lastOpenAt >= '2026-01-01T00:00:00Z' LIMIT 1" }));
+      assert.equal(qTs.truncated, false);
+      const whereInSetPlan = ok(await local('POST', '/v1/audience-query/plan', { statement: "UPDATE contacts SET name = 'a WHERE b' WHERE name = 'Acme (US)'" }), 201);
+      assert.equal(whereInSetPlan.matched, 1);
+      assert.equal(ok(await local('POST', '/v1/audience-query/apply', { planId: whereInSetPlan.id })).affected, 1);
+      assert.equal(ok(await local('GET', `/v1/contacts/${acme.id}`)).name, 'a WHERE b');
     });
   });
 });
@@ -26105,7 +26147,7 @@ describe('Operational configuration and public event boundaries', () => {
     assert.equal(calls,96); now++; await lookup(); assert.equal(calls,97);
   });
 
-  test('MOCK REDIRECT TRANSPORT: SNS certificates and webhook delivery refuse redirects and retain retryable failures', async t => {
+  test('MOCK REDIRECT TRANSPORT: SNS certificates and webhook delivery refuse redirects without retrying 3xx webhooks', async t => {
     const [{ createServer }, { once }, { createApp }, { nodeRuntime }, { drizzle }, { drainJobs }, regional, { setupResources }, { sesRegions }] = await Promise.all([
       import('node:http'), import('node:events'), import('./src/app.js'), import('./src/adapters/node.js'), import('drizzle-orm/node-postgres'),
       import('./src/dispatch.js'), import('./src/ses/region-state.js'), import('./src/ses/setup.js'), import('./src/db/ses-regions.js'),
@@ -26119,7 +26161,8 @@ describe('Operational configuration and public event boundaries', () => {
       if (request.url === '/webhook') {
         let body = ''; for await (const chunk of request) body += chunk;
         callbacks.push({ headers: request.headers, body });
-        if (callbacks.length > 1) { response.writeHead(204); response.end(); return; }
+        if (callbacks.length === 2) { response.writeHead(503); response.end('Transient'); return; }
+        if (callbacks.length > 2) { response.writeHead(204); response.end(); return; }
       }
       if (request.url === '/certificate' || request.url === '/webhook') {
         response.writeHead(302, { Location: '/redirect-target' }); response.end('Redirect refused by Nightmail.');
@@ -26203,7 +26246,7 @@ describe('Operational configuration and public event boundaries', () => {
         assert.equal(wire.mock.callCount(),2,'Claim plus atomic attempt/delivery/job settlement, including a retry.');
         wire.mock.restore();
         const delivery = ok(await local('GET', `/v1/webhooks/${endpoint.id}/deliveries/${queued.id}`));
-        assert.equal(delivery.status, 'pending');
+        assert.equal(delivery.status, 'failed', 'A 302 redirect fails immediately without scheduling retries.');
         assert.equal(delivery.lastStatusCode, 302);
         assert.equal(delivery.lastError, 'WEBHOOK_HTTP_ERROR');
         assert.equal(delivery.attemptCount, 1);
@@ -26211,32 +26254,36 @@ describe('Operational configuration and public event boundaries', () => {
         assert.equal(delivery.attempts[0].statusCode, 302);
         assert.equal(delivery.attempts[0].error, 'WEBHOOK_HTTP_ERROR');
         checkCallback(0, auth, true);
-        const jobs = await db.query("SELECT status, attempts, last_error, available_at > now() AS delayed FROM jobs WHERE workspace_id = $1 AND type = 'operation.webhook' AND payload->>'deliveryId' = $2", [runtime.config.workspaceId, queued.id]);
-        assert.deepEqual(jobs.rows, [{ status: 'pending', attempts: 1, last_error: 'WEBHOOK_HTTP_ERROR', delayed: true }]);
-        // A normal delivery (unlike the synthetic test POST above) parks under the endpoint
-        // lock. Resuming discovers it and queues exactly one new generation.
+        const jobs = await db.query("SELECT status, attempts, last_error FROM jobs WHERE workspace_id = $1 AND type = 'operation.webhook' AND payload->>'deliveryId' = $2", [runtime.config.workspaceId, queued.id]);
+        assert.deepEqual(jobs.rows, [{ status: 'failed', attempts: 1, last_error: 'WEBHOOK_HTTP_ERROR' }]);
+        assert.deepEqual(requests, [{ path: '/certificate', method: 'GET' }, { path: '/webhook', method: 'POST' }], 'Neither 302 may contact the redirect target.');
+        // Manual retry hits 503 (retryable), queuing a delayed retry; a normal delivery (unlike the synthetic test POST
+        // above) parks under the endpoint lock, and resuming discovers it and queues one new generation.
+        ok(await local('POST', `${path}/deliveries/${queued.id}/retry`), 202);
+        await drainJobs(runtime,1,1);
+        const retrying = await db.query("SELECT status, attempts, last_error, available_at > now() AS delayed FROM jobs WHERE workspace_id = $1 AND type = 'operation.webhook' AND payload->>'deliveryId' = $2 AND payload->>'generation' = '1'", [runtime.config.workspaceId, queued.id]);
+        assert.deepEqual(retrying.rows, [{ status: 'pending', attempts: 1, last_error: 'WEBHOOK_HTTP_ERROR', delayed: true }]);
         await db.query('UPDATE operation_deliveries SET synthetic=false WHERE id=$1',[queued.id]);
-        await db.query("UPDATE jobs SET available_at=now() WHERE workspace_id=$1 AND payload->>'deliveryId'=$2",[runtime.config.workspaceId,queued.id]);
+        await db.query("UPDATE jobs SET available_at=now() WHERE workspace_id=$1 AND payload->>'deliveryId'=$2 AND status='pending'",[runtime.config.workspaceId,queued.id]);
         await drainJobs(runtime,1,1);
         assert.equal((await db.query('SELECT status FROM operation_deliveries WHERE id=$1',[queued.id])).rows[0].status,'paused');
         ok(await local('PATCH', path, { paused:false, headers: [{ name: 'Authorization', value: replaced }] }));
         // The resumed job continues the delivery's attempt count; a pause never refills the retry ceiling.
-        assert.deepEqual((await db.query("SELECT attempts FROM jobs WHERE payload->>'deliveryId'=$1 AND payload->>'generation'='1' AND status='pending'",[queued.id])).rows,[{attempts:1}]);
-        assert.deepEqual(requests, [{ path: '/certificate', method: 'GET' }, { path: '/webhook', method: 'POST' }], 'Neither 302 may contact the redirect target.');
+        assert.deepEqual((await db.query("SELECT attempts FROM jobs WHERE payload->>'deliveryId'=$1 AND payload->>'generation'='2' AND status='pending'",[queued.id])).rows,[{attempts:2}]);
         await drainJobs(runtime,1,1);
-        checkCallback(1, replaced, false);
+        checkCallback(2, replaced, false);
         ok(await local('PATCH', path, { headers: [] }));
         ok(await local('POST', `${path}/deliveries/${queued.id}/retry`), 202);
         await drainJobs(runtime,1,1);
-        checkCallback(2, undefined, false);
+        checkCallback(3, undefined, false);
         const detail = ok(await local('GET', `${path}/deliveries/${queued.id}`));
-        assert.equal(detail.attempts.length, 3); assert.equal(detail.status, 'delivered');
+        assert.equal(detail.attempts.length, 4); assert.equal(detail.status, 'delivered');
         const serialized = JSON.stringify([ok(await local('GET', `${path}/deliveries`)), detail, logs.flatMap(log => log.mock.calls.map(call => call.arguments))]);
         assert.ok(!serialized.includes(auth) && !serialized.includes(replaced));
         // Endpoint tests and manual retries draw on the same hourly manual-post budget as inbound
         // redeliveries; a refused charge leaves no delivery or job behind.
         const budget = await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId]);
-        assert.equal(budget.rows[0].used, 2, 'One endpoint test and one manual retry were charged.');
+        assert.equal(budget.rows[0].used, 3, 'One endpoint test and two manual retries were charged.');
         await db.query('UPDATE mailbox_manual_delivery_budget SET used=$2 WHERE workspace_id=$1', [runtime.config.workspaceId, (await import('./src/core/jobs.js')).MANUAL_DELIVERY_BUDGET]);
         error(await local('POST', `${path}/test`), 429, 'WEBHOOK_REDELIVERY_LIMIT');
         error(await local('POST', `${path}/deliveries/${queued.id}/retry`), 429, 'WEBHOOK_REDELIVERY_LIMIT');
@@ -53812,6 +53859,17 @@ describe('dashboard analytics', () => {
     t.mock.timers.setTime(Date.parse('2026-11-20T10:01:10Z'));
     delete runtime.allowAnalytics;
     assert.equal((await post(batch, {}, '203.0.113.50')).status, 204);
+    // Past 4,096 distinct peers in one minute, unknown IPs share the 'overflow' bucket instead of failing open.
+    t.mock.timers.setTime(Date.parse('2026-11-20T10:02:10Z'));
+    const quietWarn = t.mock.method(console, 'warn', () => {});
+    try {
+      for (let base = 0; base < 4096; base += 64) {
+        const replies = await Promise.all(Array.from({ length: 64 }, (_, off) => post('x', {}, `198.18.${(base + off) >> 8}.${(base + off) & 255}`)));
+        assert.ok(replies.every(r => r.status === 400));
+      }
+      for (let i = 0; i < 60; i++) assert.equal((await post('x', {}, `198.19.0.${i}`)).status, 400);
+      assert.equal((await post('x', {}, '198.19.0.60')).status, 429);
+    } finally { quietWarn.mock.restore(); }
   });
 
   test('dashboard analytics: no-referrer beacons require positive same-origin evidence on an approved host', async t => {

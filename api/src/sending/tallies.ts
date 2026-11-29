@@ -30,69 +30,40 @@ export async function talliesEnabled(db: DbExecutor): Promise<boolean> {
  * batch limit or time budget is reached. Logs SENDING_TALLIES_UNFOLDED_HIGH at error level if unfolded deltas stay
  * above UNFOLDED_ALERT_THRESHOLD (e.g. if the minute fold stopped running during a large send).
  */
+const FOLD_PROCS = ['fold_sending_campaign_tallies', 'fold_sending_metrics_hourly', 'fold_sending_metrics_ten_minute', 'fold_deliverability_hourly'] as const;
+
 export async function foldSendingTallies(runtime: Runtime, budgetMs = 10_000, clock = Date.now) {
   const until = clock() + budgetMs;
-  let campaignRemoved = 0, campaignKept = 0, campaignUnfolded = 0;
-  let metricsRemoved = 0, metricsKept = 0, metricsUnfolded = 0;
-  let tenMinuteRemoved = 0, tenMinuteKept = 0, tenMinuteUnfolded = 0;
-  let deliverabilityRemoved = 0, deliverabilityKept = 0, deliverabilityUnfolded = 0;
-
+  const states = FOLD_PROCS.map(proc => ({ proc, removed: 0, kept: 0, unfolded: 0, more: true }));
   // Alternate bounded slices between campaign tallies, hourly metrics, 10-minute metrics and the platform's
   // deliverability rollup (migration 525) so a large backlog in one table never starves the others within the budget.
-  let campaignMore = true, metricsMore = true, tenMinuteMore = true, deliverabilityMore = true;
-  for (let pass = 0; pass < FOLD_MAX_PASSES && (campaignMore || metricsMore || tenMinuteMore || deliverabilityMore) && clock() < until; pass++) {
-    if (campaignMore && clock() < until) {
-      const { rows: [c] } = await runtime.db.execute<{ removed_rows: number; kept_rows: number; unfolded_rows: string }>(
-        sql`SELECT removed_rows, kept_rows, unfolded_rows FROM fold_sending_campaign_tallies(${FOLD_BATCH_LIMIT})`
+  for (let pass = 0; pass < FOLD_MAX_PASSES && states.some(s => s.more) && clock() < until; pass++) {
+    for (const s of states) {
+      if (!s.more || clock() >= until) continue;
+      const { rows: [row] } = await runtime.db.execute<{ removed_rows: number; kept_rows: number; unfolded_rows: string }>(
+        sql`SELECT removed_rows, kept_rows, unfolded_rows FROM ${sql.raw(s.proc)}(${FOLD_BATCH_LIMIT})`
       );
-      const removed = Number(c?.removed_rows ?? 0), kept = Number(c?.kept_rows ?? 0);
-      campaignRemoved += removed; campaignKept += kept; campaignUnfolded = Number(c?.unfolded_rows ?? 0);
-      if (removed < FOLD_BATCH_LIMIT || campaignUnfolded === 0) campaignMore = false;
-    }
-    if (metricsMore && clock() < until) {
-      const { rows: [m] } = await runtime.db.execute<{ removed_rows: number; kept_rows: number; unfolded_rows: string }>(
-        sql`SELECT removed_rows, kept_rows, unfolded_rows FROM fold_sending_metrics_hourly(${FOLD_BATCH_LIMIT})`
-      );
-      const removed = Number(m?.removed_rows ?? 0), kept = Number(m?.kept_rows ?? 0);
-      metricsRemoved += removed; metricsKept += kept; metricsUnfolded = Number(m?.unfolded_rows ?? 0);
-      if (removed < FOLD_BATCH_LIMIT || metricsUnfolded === 0) metricsMore = false;
-    }
-    if (tenMinuteMore && clock() < until) {
-      const { rows: [tm] } = await runtime.db.execute<{ removed_rows: number; kept_rows: number; unfolded_rows: string }>(
-        sql`SELECT removed_rows, kept_rows, unfolded_rows FROM fold_sending_metrics_ten_minute(${FOLD_BATCH_LIMIT})`
-      );
-      const removed = Number(tm?.removed_rows ?? 0), kept = Number(tm?.kept_rows ?? 0);
-      tenMinuteRemoved += removed; tenMinuteKept += kept; tenMinuteUnfolded = Number(tm?.unfolded_rows ?? 0);
-      if (removed < FOLD_BATCH_LIMIT || tenMinuteUnfolded === 0) tenMinuteMore = false;
-    }
-    if (deliverabilityMore && clock() < until) {
-      const { rows: [d] } = await runtime.db.execute<{ removed_rows: number; kept_rows: number; unfolded_rows: string }>(
-        sql`SELECT removed_rows, kept_rows, unfolded_rows FROM fold_deliverability_hourly(${FOLD_BATCH_LIMIT})`
-      );
-      const removed = Number(d?.removed_rows ?? 0), kept = Number(d?.kept_rows ?? 0);
-      deliverabilityRemoved += removed; deliverabilityKept += kept; deliverabilityUnfolded = Number(d?.unfolded_rows ?? 0);
-      if (removed < FOLD_BATCH_LIMIT || deliverabilityUnfolded === 0) deliverabilityMore = false;
+      const removed = Number(row?.removed_rows ?? 0), kept = Number(row?.kept_rows ?? 0);
+      s.removed += removed; s.kept += kept; s.unfolded = Number(row?.unfolded_rows ?? 0);
+      if (removed < FOLD_BATCH_LIMIT || s.unfolded === 0) s.more = false;
     }
   }
-
-  if (campaignUnfolded > UNFOLDED_ALERT_THRESHOLD || metricsUnfolded > UNFOLDED_ALERT_THRESHOLD || tenMinuteUnfolded > UNFOLDED_ALERT_THRESHOLD || deliverabilityUnfolded > UNFOLDED_ALERT_THRESHOLD) {
+  const [campaign, metrics, tenMinute, deliverability] = states as [typeof states[0], typeof states[0], typeof states[0], typeof states[0]];
+  if (states.some(s => s.unfolded > UNFOLDED_ALERT_THRESHOLD)) {
     log('error', {
       code: 'SENDING_TALLIES_UNFOLDED_HIGH',
       threshold: UNFOLDED_ALERT_THRESHOLD,
-      campaignUnfolded,
-      metricsUnfolded,
-      tenMinuteUnfolded,
-      deliverabilityUnfolded,
-      campaignFolded: campaignRemoved - campaignKept,
-      metricsFolded: metricsRemoved - metricsKept,
-      tenMinuteFolded: tenMinuteRemoved - tenMinuteKept,
+      campaignUnfolded: campaign.unfolded, metricsUnfolded: metrics.unfolded,
+      tenMinuteUnfolded: tenMinute.unfolded, deliverabilityUnfolded: deliverability.unfolded,
+      campaignFolded: campaign.removed - campaign.kept, metricsFolded: metrics.removed - metrics.kept,
+      tenMinuteFolded: tenMinute.removed - tenMinute.kept, deliverabilityFolded: deliverability.removed - deliverability.kept,
     });
   }
   return {
-    campaignRemoved, campaignKept, campaignUnfolded,
-    metricsRemoved, metricsKept, metricsUnfolded,
-    tenMinuteRemoved, tenMinuteKept, tenMinuteUnfolded,
-    deliverabilityRemoved, deliverabilityKept, deliverabilityUnfolded,
+    campaignRemoved: campaign.removed, campaignKept: campaign.kept, campaignUnfolded: campaign.unfolded,
+    metricsRemoved: metrics.removed, metricsKept: metrics.kept, metricsUnfolded: metrics.unfolded,
+    tenMinuteRemoved: tenMinute.removed, tenMinuteKept: tenMinute.kept, tenMinuteUnfolded: tenMinute.unfolded,
+    deliverabilityRemoved: deliverability.removed, deliverabilityKept: deliverability.kept, deliverabilityUnfolded: deliverability.unfolded,
   };
 }
 

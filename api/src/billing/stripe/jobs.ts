@@ -7,11 +7,12 @@ import { chargeSavedCard, insertAttempt, lockAccount, reconcileAttempt, reconcil
 /** Hosted and configured: the minute sweep and the recharge job do nothing on an installation without Stripe keys. */
 const configured = (runtime: Runtime) => runtime.config.multiTenant && !!runtime.config.billing?.stripe;
 
+const rechargeAccountReady = sql`a.recharge_enabled AND a.recharge_pending_attempt IS NULL AND a.recharge_disabled_at IS NULL AND a.mode='prepaid'
+  AND a.stripe_payment_method IS NOT NULL AND a.stripe_customer IS NOT NULL
+  AND NOT EXISTS (SELECT FROM billing_blocked_cards b WHERE b.fingerprint=a.card_fingerprint)`;
 // The billing_accounts_recharge predicate (240) plus what the job re-checks, so a capped or blocked account is not
 // re-queued every minute.
-const rechargeDue = sql`a.recharge_enabled AND a.recharge_pending_attempt IS NULL AND a.recharge_disabled_at IS NULL AND a.mode='prepaid'
-  AND a.stripe_payment_method IS NOT NULL AND a.stripe_customer IS NOT NULL
-  AND NOT EXISTS (SELECT FROM billing_blocked_cards b WHERE b.fingerprint=a.card_fingerprint)
+const rechargeDue = sql`${rechargeAccountReady}
   AND CASE WHEN a.recharge_month=(date_trunc('month',now() AT TIME ZONE 'UTC'))::date THEN a.recharge_month_total_uc ELSE 0 END + a.recharge_amount_uc <= a.recharge_month_cap_uc`;
 
 /**
@@ -28,9 +29,7 @@ export const rechargeJob: JobHandler = async (runtime, _payload, job) => {
     if (!await lockAccount(tx, job.workspaceId, false)) return null;
     const [a] = (await tx.execute<{ enforce: boolean; eligible: boolean; below: boolean; capped: boolean; amount_uc: string }>(sql`SELECT
         (SELECT mode='enforce' FROM billing_config WHERE singleton) AS enforce,
-        a.recharge_enabled AND a.recharge_pending_attempt IS NULL AND a.recharge_disabled_at IS NULL AND a.mode='prepaid'
-          AND a.stripe_payment_method IS NOT NULL AND a.stripe_customer IS NOT NULL
-          AND NOT EXISTS (SELECT FROM billing_blocked_cards b WHERE b.fingerprint=a.card_fingerprint)
+        ${rechargeAccountReady}
           AND NOT EXISTS (SELECT FROM billing_payment_attempts p WHERE p.workspace_id=a.workspace_id AND p.kind='recharge' AND p.status IN ('created','pending','requires_action')) AS eligible,
         (billing_position(a.workspace_id)->>'availableUc')::bigint < a.recharge_threshold_uc AS below,
         CASE WHEN a.recharge_month=(date_trunc('month',now() AT TIME ZONE 'UTC'))::date THEN a.recharge_month_total_uc ELSE 0 END + a.recharge_amount_uc > a.recharge_month_cap_uc AS capped,

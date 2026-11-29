@@ -6,7 +6,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, and, desc, eq, lt } from 'drizzle-orm';
 import { ApiError, errors, wrapModuleLoad } from '../core/errors.js';
-import { digest, id, isoTime, json, nextCursor, randomSecret, readCursor, response, security } from '../core/http.js';
+import { digest, id, IdParams, isoTime, json, nextCursor, page as pageSchema, randomSecret, readCursor, response, security } from '../core/http.js';
 import { lasting, receivingAdmin, WEBHOOK_CHANGE, webhookUrlHint, WebhookUrlHint } from '../core/access.js';
 import type { App, Ctx, ClaimedWebhook, DbExecutor, MailboxAccess, Runtime } from '../core/types.js';
 import { claimSends, hostTakesAddresses } from '../core/states.js';
@@ -642,9 +642,7 @@ const hookOptions={key:RoutingKey.nullable().describe('Its endpoint name: rules 
   retryAttempts:z.number().int().min(0).max(10).describe(`Retries after a failed attempt, backing off from 15 seconds to 12 hours. Default 9 for ${webhookFormat}, 3 for inbound.`)};
 const InboundWebhookSchema = z.object({ id: z.string(), url: WebhookUrlHint, description: z.string(), eventTypes: z.array(z.enum(inboundEventTypes)), paused: z.boolean(), headers: WebhookHeaderViews, createdAt: z.string(), updatedAt: z.string(), addressIds: z.array(z.string()).nullable(), approval: approvalField }).extend(hookOptions).openapi('InboundWebhook');
 const DeliverySchema = z.object({ id: z.string(), webhookId: z.string(), eventId: z.string(), status: z.enum(['pending', 'delivered', 'failed','paused']), attemptCount: z.number().int(), lastStatusCode: z.number().nullable(), lastError: z.string().nullable(), createdAt: z.string(), updatedAt: z.string() }).openapi('InboundWebhookDelivery');
-const pageOf = <T extends z.ZodType>(item: T, name: string) => z.object({ data: z.array(item), nextCursor: z.string().nullable() }).openapi(name);
 const Limit = z.coerce.number().int().min(1).max(100).default(25);
-const IdParam = z.object({ id: z.string().min(1).max(120) });
 export const Ok = z.object({ ok: z.literal(true) }).openapi('InboundOk');
 type Access = { access: (c: Ctx) => MailboxAccess; admin: (c: Ctx) => MailboxAccess };
 
@@ -730,7 +728,7 @@ export function registerInboundWebhooks(app: App, deps: Access) {
       addressId: InboundAddressId.optional().describe('Only webhooks that get events for this address: subscribed to it, or to every address.'),
       eventType: z.enum(inboundEventTypes).optional().describe('Only webhooks subscribed to this event type.'),
     }) },
-    responses: { 200: response(pageOf(InboundWebhookSchema, 'InboundWebhookList')), ...errors } }), async c => {
+    responses: { 200: response(pageSchema(InboundWebhookSchema).openapi('InboundWebhookList')), ...errors } }), async c => {
     const value = readAccess(c), q = c.req.valid('query');
     const rows = await c.env.db.select().from(endpoints).where(and(eq(endpoints.workspaceId, value.workspaceId), eq(endpoints.type, 'webhook'),
       q.addressId ? sql`(${endpoints.mailboxIds} IS NULL OR ${endpoints.mailboxIds} ? ${q.addressId})` : undefined,
@@ -740,8 +738,8 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     const approvals = await approvalTies(c.env, value.workspaceId, ['endpoint'], page.map(row => row.id));
     return c.json({ data: await Promise.all(page.map(row => webhookView(c, row, approvals.get(row.id) ?? null))), nextCursor: rows.length > q.limit ? page.at(-1)!.id : null }, 200);
   });
-  app.openapi(createRoute({ method: 'get', path: `${path}/{id}`, operationId: 'getInboundWebhook', security, tags, request: { params: IdParam }, responses: { 200: response(InboundWebhookSchema), ...errors } }), async c => c.json(await webhookView(c, await getWebhook(c.env.db, readAccess(c).workspaceId, c.req.valid('param').id)), 200));
-  app.openapi(createRoute({ method: 'patch', path: `${path}/{id}`, operationId: 'updateInboundWebhook', security, tags, description: 'Only supplied fields change. Changing format resets junk to that format\'s default unless junk is supplied too. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret (and verificationToken while inbound) once; switching to inbound format returns its verificationToken once.', request: { params: IdParam, body: json(patch.openapi('UpdateInboundWebhook')) }, responses: { 200: response(InboundWebhookSchema.extend({
+  app.openapi(createRoute({ method: 'get', path: `${path}/{id}`, operationId: 'getInboundWebhook', security, tags, request: { params: IdParams }, responses: { 200: response(InboundWebhookSchema), ...errors } }), async c => c.json(await webhookView(c, await getWebhook(c.env.db, readAccess(c).workspaceId, c.req.valid('param').id)), 200));
+  app.openapi(createRoute({ method: 'patch', path: `${path}/{id}`, operationId: 'updateInboundWebhook', security, tags, description: 'Only supplied fields change. Changing format resets junk to that format\'s default unless junk is supplied too. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret (and verificationToken while inbound) once; switching to inbound format returns its verificationToken once.', request: { params: IdParams, body: json(patch.openapi('UpdateInboundWebhook')) }, responses: { 200: response(InboundWebhookSchema.extend({
     secret: z.string().optional().describe('New signing secret, shown once when moving an inbound-format webhook to a new URL.'),
     verificationToken: z.string().optional().describe('inbound format: the X-Webhook-Verification-Token value, shown once when switching to inbound format or moving its URL.'),
   }).openapi('UpdatedInboundWebhook')), ...errors } }), async c => {
@@ -762,7 +760,7 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     return c.json({ ...await webhookView(c, updated), ...secrets }, 200);
   });
   const detach = z.object({ detach: z.enum(['true', 'false']).optional().describe('Also remove it from every route that delivers to it, as one routing version. Without it, a referenced webhook is not deleted.') });
-  app.openapi(createRoute({ method: 'delete', path: `${path}/{id}`, operationId: 'deleteInboundWebhook', security, tags, request: { params: IdParam, query: detach }, responses: { 200: response(Ok), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'delete', path: `${path}/{id}`, operationId: 'deleteInboundWebhook', security, tags, request: { params: IdParams, query: detach }, responses: { 200: response(Ok), ...errors } }), async c => {
     const w = manageHook(c).workspaceId, webhookId = c.req.valid('param').id;
     await c.env.db.transaction(async tx => {
       const row = await lockWebhook(tx, c, w, webhookId, false);
@@ -773,7 +771,7 @@ export function registerInboundWebhooks(app: App, deps: Access) {
   });
   app.openapi(createRoute({ method: 'post', path: `${path}/{id}/test`, operationId: 'testInboundWebhook', security, tags, summary: 'Send a test delivery',
     description: 'Posts a synthetic message.received for an example message, in the webhook\'s format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook\'s custom headers.',
-    request: { params: IdParam, body: json(z.object({ format: FormatInput.optional(), overrideUrl: z.string().max(2048).optional() }).strict().openapi('TestInboundWebhook')) }, responses: { 200: response(z.object({ statusCode: z.number().int() }).openapi('InboundWebhookTestResult')), ...errors } }), async c => {
+    request: { params: IdParams, body: json(z.object({ format: FormatInput.optional(), overrideUrl: z.string().max(2048).optional() }).strict().openapi('TestInboundWebhook')) }, responses: { 200: response(z.object({ statusCode: z.number().int() }).openapi('InboundWebhookTestResult')), ...errors } }), async c => {
     const w = deps.admin(c).workspaceId;
     return c.json(await testInboundWebhook(c.env, w, c.req.valid('param').id, c.req.valid('json')), 200);
   });
@@ -785,7 +783,7 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     c.get('actor').wakeJobs = queued;
     return c.json({ queued }, 202);
   });
-  app.openapi(createRoute({ method: 'post', path: `${path}/{id}/rotate-secret`, operationId: 'rotateInboundWebhookSecret', security, tags, request: { params: IdParam }, responses: { 200: response(z.object({ secret: z.string(), verificationToken: z.string().optional().describe('inbound format: the new X-Webhook-Verification-Token, which changes with the secret.') }).openapi('InboundWebhookRotatedSecret')), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: `${path}/{id}/rotate-secret`, operationId: 'rotateInboundWebhookSecret', security, tags, request: { params: IdParams }, responses: { 200: response(z.object({ secret: z.string(), verificationToken: z.string().optional().describe('inbound format: the new X-Webhook-Verification-Token, which changes with the secret.') }).openapi('InboundWebhookRotatedSecret')), ...errors } }), async c => {
     const w = manageHook(c).workspaceId, secret = webhookSecret();
     const row = await c.env.db.transaction(async tx => {
       const row = await lockWebhook(tx, c, w, c.req.valid('param').id);
@@ -796,13 +794,13 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     c.header('Cache-Control', 'no-store');
     return c.json({ secret, ...await inboundToken(row.format, secret) }, 200);
   });
-  app.openapi(createRoute({ method: 'post', path: `${path}/{id}/deliveries/{deliveryId}/retry`, operationId: 'retryInboundWebhookDelivery', security, tags, description: 'Retry a failed delivery to its original active endpoint. Receivers must deduplicate by Webhook-Id.', request: { params: IdParam.extend({ deliveryId: z.string().max(200) }) }, responses: { 202: response(Ok), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: `${path}/{id}/deliveries/{deliveryId}/retry`, operationId: 'retryInboundWebhookDelivery', security, tags, description: 'Retry a failed delivery to its original active endpoint. Receivers must deduplicate by Webhook-Id.', request: { params: IdParams.extend({ deliveryId: z.string().max(200) }) }, responses: { 202: response(Ok), ...errors } }), async c => {
     const p = c.req.valid('param'), w = deps.admin(c).workspaceId;
     await c.env.db.transaction(tx => retryInboundDelivery(tx, w, p.id, p.deliveryId));
     c.get('actor').wakeJobs = 1;
     return c.json({ ok: true as const }, 202);
   });
-  app.openapi(createRoute({ method: 'get', path: `${path}/{id}/deliveries`, operationId: 'listInboundWebhookDeliveries', security, tags, request: { params: IdParam, query: z.object({ cursor: z.string().max(200).optional(), limit: Limit }) }, responses: { 200: response(pageOf(DeliverySchema, 'InboundWebhookDeliveryPage')), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'get', path: `${path}/{id}/deliveries`, operationId: 'listInboundWebhookDeliveries', security, tags, request: { params: IdParams, query: z.object({ cursor: z.string().max(200).optional(), limit: Limit }) }, responses: { 200: response(pageSchema(DeliverySchema).openapi('InboundWebhookDeliveryPage')), ...errors } }), async c => {
     // Newest first by creation time: delivery IDs are random, so ordering by ID showed an arbitrary sample, not the latest.
     const w = deps.admin(c).workspaceId, row = await getWebhook(c.env.db, w, c.req.valid('param').id), q = c.req.valid('query'), binding = `inbound-webhook-deliveries:${row.id}`, cursor = readCursor(q.cursor, binding);
     const rows = await c.env.db.select().from(mailboxWebhookDeliveries).where(and(eq(mailboxWebhookDeliveries.workspaceId, w), eq(mailboxWebhookDeliveries.webhookId, row.id), cursor ? sql`(${mailboxWebhookDeliveries.createdAt},${mailboxWebhookDeliveries.id})<(${cursor.at}::timestamptz,${cursor.id})` : undefined)).orderBy(desc(mailboxWebhookDeliveries.createdAt), desc(mailboxWebhookDeliveries.id)).limit(q.limit + 1);

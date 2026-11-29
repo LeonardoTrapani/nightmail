@@ -5,7 +5,7 @@ import { and, eq, lt, desc, sql, asc } from 'drizzle-orm';
 import { WebhookUrlHint, webhookUrlHint } from '../core/access.js';
 import { ApiError, redactCapabilityData, notFound, errors, denied } from '../core/errors.js';
 import { region } from '../core/ses.js';
-import { id, rowId, security, PageQuery, response, json, IdParams, chargeBudget, readCursor, nextCursor } from '../core/http.js';
+import { id, rowId, security, PageQuery, page, response, json, IdParams, chargeBudget, readCursor, nextCursor } from '../core/http.js';
 import type { Database, Actor, Runtime, DbExecutor, App, JobHandler } from '../core/types.js';
 import { chargeManualDelivery, enqueue, WEBHOOK_ATTEMPTS, JobDeferred, webhookClaimCtes, claimedWithWebhooks } from '../core/jobs.js';
 import { refusedForGood, retryAfterMs, ActionRetry } from '../rituals/retry.js';
@@ -23,7 +23,6 @@ const deliverySchema = z.object({ id: z.string(), webhookId: z.string(), eventId
 const attemptSchema = z.object({ id: z.string(), deliveryId: z.string(), statusCode: z.number().nullable(), error: z.string().nullable(), durationMs: z.number(), createdAt: z.string() }).openapi('WebhookAttempt');
 const queuedSchema = z.object({ id: z.string(), status: z.literal('pending') }).openapi('QueuedWebhookDelivery');
 const deletedSchema = z.object({ deleted: z.boolean() }).openapi('WebhookDeleted');
-const listSchema = <T extends z.ZodType>(item: T, name: string) => z.object({ data: z.array(item), nextCursor: z.string().nullable() }).openapi(name);
 // A held webhook is marked (reconfirm). Its URL is write-only, so nothing is posted to it, a test included, until
 // the URL is sent again. Sending the URL takes the webhook over: the mark goes, and so does the signing secret the
 // approval was given (on create or rotate).
@@ -61,7 +60,7 @@ export async function retrySendingDelivery(_runtime: Runtime, tx: DbExecutor, a:
 }
 
 export function registerWebhooks(app: App) {
-  app.openapi(createRoute({ method: 'get', path: '/v1/webhooks', operationId: 'listWebhooks', tags: ['Webhooks'], security, request: { query: PageQuery }, responses: { 200: response(listSchema(webhookSchema, 'WebhookPage')), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'get', path: '/v1/webhooks', operationId: 'listWebhooks', tags: ['Webhooks'], security, request: { query: PageQuery }, responses: { 200: response(page(webhookSchema).openapi('WebhookPage')), ...errors } }), async c => {
     const a = workspaceActor(c), q = c.req.valid('query'); const rows = await c.env.db.select().from(webhooks).where(and(scoped(webhooks, a), q.cursor ? lt(webhooks.id, q.cursor) : undefined)).orderBy(desc(webhooks.id)).limit(q.limit + 1);
     return c.json({ data: await Promise.all(rows.slice(0, q.limit).map(row => metadata(c.env, row, a))), nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.id : null }, 200);
   });
@@ -151,7 +150,7 @@ export function registerWebhooks(app: App) {
     const a = workspaceActor(c, 'manage'), webhookId = c.req.valid('param').id;
     return c.json(await c.env.db.transaction(tx => testSendingWebhook(c.env, tx, a, webhookId)), 202);
   });
-  app.openapi(createRoute({ method: 'get', path: '/v1/webhooks/{id}/deliveries', operationId: 'listWebhookDeliveries', tags: ['Webhooks'], security, request: { params: IdParams, query: PageQuery }, responses: { 200: response(listSchema(deliverySchema, 'WebhookDeliveryPage')), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'get', path: '/v1/webhooks/{id}/deliveries', operationId: 'listWebhookDeliveries', tags: ['Webhooks'], security, request: { params: IdParams, query: PageQuery }, responses: { 200: response(page(deliverySchema).openapi('WebhookDeliveryPage')), ...errors } }), async c => {
     // Newest first by creation time: delivery IDs are random, so ordering by ID showed an arbitrary sample, not the latest.
     const a = workspaceActor(c), endpoint = await getWebhook(c.env, a, c.req.valid('param').id), q = c.req.valid('query'), binding = `webhook-deliveries:${endpoint.id}`, cursor = readCursor(q.cursor, binding);
     const rows = await c.env.db.select().from(deliveries).where(and(scoped(deliveries, a), eq(deliveries.webhookId, endpoint.id), cursor ? sql`(${deliveries.createdAt},${deliveries.id})<(${cursor.at}::timestamptz,${cursor.id})` : undefined)).orderBy(desc(deliveries.createdAt), desc(deliveries.id)).limit(q.limit + 1);

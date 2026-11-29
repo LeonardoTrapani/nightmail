@@ -127,15 +127,16 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
     }
     if (values.length !== headerLen) { failures.push(JSON.stringify({ row: rowNum, field: 'row', message: 'The row has a different number of columns than the header.' })); return; }
     const rawEmail = values[emailIdx]!.trim();
-    const rawName = nameIdx !== undefined ? values[nameIdx]!.trim() : undefined;
+    const rawName = nameIdx !== undefined ? values[nameIdx]!.trim() || undefined : undefined;
     let fastOk = validAddress(rawEmail) && (rawName === undefined || rawName.length <= 200);
     let propJson = '';
     if (fastOk) {
       for (let j = 0; j < propCols.length; j++) {
         const [key, idx] = propCols[j]!;
         const val = values[idx]!.trim();
+        if (!val) continue;
         if (val.length > 2000) { fastOk = false; break; }
-        propJson += (j ? ',' : '') + `"${key}":${JSON.stringify(val)}`;
+        propJson += (propJson ? ',' : '') + `"${key}":${JSON.stringify(val)}`;
       }
     }
     let email: string, rowJson: string;
@@ -146,7 +147,7 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
         : `{"row":${rowNum},"email":${JSON.stringify(email)},"properties":{${propJson}}}`;
     } else {
       const properties: Record<string, string> = {};
-      for (let j = 0; j < propCols.length; j++) { const [key, idx] = propCols[j]!; properties[key] = values[idx]!.trim(); }
+      for (let j = 0; j < propCols.length; j++) { const [key, idx] = propCols[j]!; const val = values[idx]!.trim(); if (val) properties[key] = val; }
       const parsed = ContactInput.safeParse({ email: rawEmail, name: rawName, properties });
       if (!parsed.success) {
         for (const issue of parsed.error.issues) failures.push(JSON.stringify({ row: rowNum, field: issue.path.join('.'), message: issue.message }));
@@ -170,8 +171,8 @@ export const importStream = { idleMs: MEMORY_LIMITS.streamIdleMs, maxMs: MEMORY_
 const importStreamBytes = (chars: number) => Math.min(12 * 1024 * 1024, Math.max(256 * 1024, Math.ceil(chars)));
 
 // Stream large import JSON responses one 64 KiB chunk at a time on pull(), holding a shrunk self-reclaiming memory lease.
-function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errorsJson: string, status: 200 | 201, subscribed?: number, lease?: MemoryLease): Response {
-  lease?.shrink(importStreamBytes(rowsJson.length + errorsJson.length));
+function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errorsJson: string, status: 200 | 201, subscribed: number | undefined, lease: MemoryLease): Response {
+  lease.shrink(importStreamBytes(rowsJson.length + errorsJson.length));
   const parts = [
     `{"id":${JSON.stringify(meta.id)},"workspaceId":${JSON.stringify(meta.workspaceId)},"listId":${JSON.stringify(meta.listId)},"status":${JSON.stringify(meta.status)},"rows":`,
     rowsJson,
@@ -179,7 +180,7 @@ function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errors
     errorsJson,
     `,"imported":${meta.imported},"rowsRetained":${meta.rowsScrubbedAt === null},"errorsRetained":${meta.errorsScrubbedAt === null},"risky":${JSON.stringify(receiptRisk(meta.riskSummary))},"createdAt":${JSON.stringify(meta.createdAt)},"updatedAt":${JSON.stringify(meta.updatedAt)}${subscribed !== undefined ? `,"subscribed":${subscribed}` : ''}}`,
   ];
-  return streamTextPartsResponse(c, parts, status, { lease, idleMs: importStream.idleMs, maxMs: importStream.maxMs });
+  return streamTextPartsResponse(c, lease, parts, status, { idleMs: importStream.idleMs, maxMs: importStream.maxMs });
 }
 
 export function registerAudienceImports(app: App) {
@@ -304,7 +305,7 @@ export function registerAudienceImports(app: App) {
             const tsHex = Date.now().toString(16).padStart(12, '0');
             const { rows: [step1] } = await tx.execute<{ bad_row: number | null; inserted_subscribed: number; jobs_enqueued: number; existing_unknown_ids: string[] | null; contact_ids: string[] | null; sample_ids: string[] | null; risky: Record<string, number> | null }>(sql`
               WITH incoming AS (
-                SELECT (r->>'row')::int AS row_num, r->>'email' AS email, r->>'name' AS name, coalesce(r->'properties', '{}'::jsonb) AS properties, r->>'risk' AS risk,
+                SELECT (r->>'row')::int AS row_num, r->>'email' AS email, nullif(r->>'name', '') AS name, coalesce(r->'properties', '{}'::jsonb) AS properties, r->>'risk' AS risk,
                   m.verdict AS domain_verdict
                 FROM audience_imports i CROSS JOIN LATERAL jsonb_array_elements(i.rows) r
                   LEFT JOIN hygiene_mail_domains m ON m.domain = split_part(r->>'email', '@', 2)

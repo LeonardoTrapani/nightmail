@@ -3,6 +3,7 @@ import { log } from '../log.js';
 import { logError } from '../core/errors.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
 import { EMAIL_OUTCOME_BITS as OUTCOME } from '../sending/outcomes.js';
+import { domainOf } from '../domains/link-domains.js';
 
 // First-party delivery history: what each workspace's own mail did, kept past the 30 days the sent-mail log keeps it
 // (migration 542). Read by the workspace's own audience review; never by another workspace.
@@ -91,7 +92,6 @@ const transaction = <T>(db: Runtime['db'], work: (tx: DbExecutor) => Promise<T>)
   return work(tx);
 });
 const arr = (values: unknown[], type: string) => sql`${sql.param(values)}::${sql.raw(type)}[]`;
-const domainOf = (address: string) => address.slice(address.lastIndexOf('@') + 1);
 
 /** Folds one page of finished mail after the cursor; returns how many messages it read (the page is full while more wait). */
 async function foldPage(tx: DbExecutor, cursor: { at: string; id: string }, lease: string) {

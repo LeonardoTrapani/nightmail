@@ -473,7 +473,9 @@ function leasedBody(c: Ctx, lease: MemoryLease, chunks: Iterator<Uint8Array>, op
   const signal = c.req.raw.signal;
   const finish = (timedOut: boolean) => {
     if (!source) return;
+    const closing = source;
     source = null;
+    try { closing.return?.(); } catch { /* ignore */ }
     if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; }
     if (hardTimer !== undefined) { clearTimeout(hardTimer); hardTimer = undefined; }
     signal?.removeEventListener('abort', onAbort);
@@ -536,91 +538,22 @@ export function streamBytesResponse(c: Ctx, lease: MemoryLease, bytes: Uint8Arra
 }
 
 /**
- * Streams pre-serialized JSON text segments in 64 KiB chunks while holding a self-reclaiming MemoryLease (and optional
- * PoolHold). Releases on completion, cancel, abort signal, idle progress timeout, or hard absolute deadline.
+ * Streams pre-serialized JSON text segments in 64 KiB chunks while holding a self-reclaiming MemoryLease (leasedBody).
+ * Zeroes each part as it streams and clears `parts` on completion, cancel, abort, or timeout.
  */
-export function streamTextPartsResponse(
-  c: Ctx,
-  parts: string[],
-  status: 200 | 201,
-  opts: { lease?: MemoryLease; hold?: PoolHold; idleMs?: number; maxMs?: number } = {},
-): Response {
-  const maxMs = opts.maxMs ?? MEMORY_LIMITS.streamMaxMs;
-  const idleMs = Math.min(opts.idleMs ?? MEMORY_LIMITS.streamIdleMs, maxMs);
-  opts.lease?.setDeadlines(idleMs, maxMs);
-  opts.hold?.setDeadlines(idleMs, maxMs);
+export function streamTextPartsResponse(c: Ctx, lease: MemoryLease, parts: string[], status: 200 | 201, opts: LeasedStreamOptions = {}): Response {
   const encoder = new TextEncoder();
-  let partIndex = 0, offset = 0, closed = false;
-  let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let hardTimer: ReturnType<typeof setTimeout> | undefined;
-  let resolveDone!: () => void;
-  const donePromise = new Promise<void>(r => { resolveDone = r; });
-  keepAlive(c, donePromise);
-
-  const signal = c.req.raw.signal;
-  const clearTimers = () => {
-    if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; }
-    if (hardTimer !== undefined) { clearTimeout(hardTimer); hardTimer = undefined; }
-  };
-  const finish = (timedOut: boolean) => {
-    if (closed) return;
-    closed = true;
-    clearTimers();
-    parts.length = 0;
-    signal?.removeEventListener('abort', onAbort);
-    if (timedOut) {
-      try { controllerRef?.error(new Error('Stream response read timed out.')); } catch { /* already closed */ }
-    }
-    opts.lease?.release();
-    opts.hold?.release();
-    resolveDone();
-  };
-  const onAbort = () => finish(false);
-  const armIdle = () => {
-    if (idleTimer !== undefined) clearTimeout(idleTimer);
-    if (closed || idleMs >= maxMs) return;
-    idleTimer = setTimeout(() => finish(true), idleMs);
-    (idleTimer as unknown as { unref?: () => void }).unref?.();
-  };
-
-  opts.lease?.onReclaim(() => finish(true));
-  opts.hold?.onReclaim(() => finish(true));
-  if (signal?.aborted) {
-    finish(false);
-    return new Response(null, { status: 499 });
-  }
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  hardTimer = setTimeout(() => finish(true), maxMs);
-  (hardTimer as unknown as { unref?: () => void }).unref?.();
-
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controllerRef = controller;
-      armIdle();
-    },
-    pull(controller) {
-      if (closed) return;
-      while (partIndex < parts.length) {
-        const part = parts[partIndex]!;
-        if (offset < part.length) {
-          const next = Math.min(part.length, offset + 65536);
-          controller.enqueue(encoder.encode(part.slice(offset, next)));
-          offset = next;
-          opts.lease?.touch();
-          opts.hold?.touch();
-          armIdle();
-          return;
-        }
-        parts[partIndex] = '';
-        partIndex++;
-        offset = 0;
+  const body = leasedBody(c, lease, (function* () {
+    try {
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        parts[i] = '';
+        for (let at = 0; at < part.length; at += 65536) yield encoder.encode(part.slice(at, at + 65536));
       }
-      finish(false);
-      controller.close();
-    },
-    cancel() { finish(false); },
-  });
-  return new Response(stream, { status, headers: { 'content-type': 'application/json; charset=UTF-8' } });
+    } finally {
+      parts.length = 0;
+    }
+  })(), { timeoutError: () => new Error('Stream response read timed out.'), ...opts });
+  if (!body) { parts.length = 0; return new Response(null, { status: 499 }); }
+  return new Response(body, { status, headers: { 'content-type': 'application/json; charset=UTF-8' } });
 }

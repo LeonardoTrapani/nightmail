@@ -43,6 +43,34 @@ function splitOutside(value: string, separator: ',' | 'AND'): string[] {
   if (quoted) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'AudienceQL contains an unterminated string.', 'statement');
   result.push(value.slice(start).trim()); return result.filter(Boolean);
 }
+function unquoted(value: string): string {
+  let out = '', quoted = false;
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === "'") { if (quoted && value[i + 1] === "'") i++; else { quoted = !quoted; out += "'"; } continue; }
+    if (!quoted) out += value[i];
+  }
+  if (quoted) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'AudienceQL contains an unterminated string.', 'statement');
+  return out;
+}
+function splitFirstOutside(value: string, separator: RegExp): [string, string] | null {
+  let quoted = false;
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === "'") { if (quoted && value[i + 1] === "'") i++; else quoted = !quoted; continue; }
+    if (quoted) continue;
+    const match = separator.exec(value.slice(i));
+    if (match) return [value.slice(0, i).trim(), value.slice(i + match[0].length).trim()];
+  }
+  if (quoted) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'AudienceQL contains an unterminated string.', 'statement');
+  return null;
+}
+function validTimestamp(value: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2})(?::?(\d{2}))?)?)?$/i.exec(value);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), h = Number(m[4] ?? 0), mi = Number(m[5] ?? 0), s = Number(m[6] ?? 0), tzH = Number(m[7] ?? 0), tzM = Number(m[8] ?? 0);
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || s > 59 || tzH > 23 || tzM > 59) return false;
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  return probe.getUTCFullYear() === y && probe.getUTCMonth() === mo - 1 && probe.getUTCDate() === d;
+}
 function literal(raw: string): Literal {
   const value = raw.trim();
   if (/^NULL$/i.test(value)) return null;
@@ -74,12 +102,15 @@ function compare(field: SQL | AnyPgColumn, operator: string, value: Literal): SQ
 }
 async function whereSql(db: DbExecutor, identity: Actor, source: string | undefined): Promise<SQL[]> {
   if (!source) return [];
-  if (/\s+OR\s+/i.test(source) || /[()]/.test(source)) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'AudienceQL v1 supports AND conditions without parentheses.', 'statement');
+  const bare = unquoted(source);
+  if (/\s+OR\s+/i.test(bare) || /[()]/.test(bare)) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'AudienceQL v1 supports AND conditions without parentheses.', 'statement');
   const result: SQL[] = [];
   for (const clause of splitOutside(source, 'AND')) {
     const match = /^([A-Za-z][A-Za-z0-9_.]*)\s+(IS NOT NULL|IS NULL|CONTAINS|!=|>=|<=|=|>|<)(?:\s+(.+))?$/i.exec(clause);
     if (!match) throw new ApiError(422, 'AUDIENCEQL_INVALID', `Invalid WHERE condition: ${clause.slice(0, 80)}.`, 'statement');
-    const name = match[1]!, operator = match[2]!.toUpperCase(), value = operator.startsWith('IS ') ? null : literal(match[3] ?? '');
+    const name = match[1]!, operator = match[2]!.toUpperCase();
+    if (operator.startsWith('IS ') && match[3]) throw new ApiError(422, 'AUDIENCEQL_INVALID', `${operator} does not take a value.`, 'statement');
+    const value = operator.startsWith('IS ') ? null : literal(match[3] ?? '');
     if (/^properties\.[A-Za-z][A-Za-z0-9_]{0,79}$/.test(name)) { if (!['=', '!=', 'CONTAINS', 'IS NULL', 'IS NOT NULL'].includes(operator)) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'Property filters support =, !=, CONTAINS and NULL checks.', 'statement'); result.push(compare(sql`${contacts.properties} ->> ${name.slice(11)}`, operator, value === null ? null : String(value))); continue; }
     if (name === 'list' || name === 'segment') {
       if (!['=', '!='].includes(operator) || typeof value !== 'string') throw new ApiError(422, 'AUDIENCEQL_INVALID', `${name} supports = or != with a quoted name or ID.`, 'statement');
@@ -89,8 +120,16 @@ async function whereSql(db: DbExecutor, identity: Actor, source: string | undefi
     }
     const fields: Record<string, AnyPgColumn> = { id: contacts.id, email: contacts.email, name: contacts.name, consent: contacts.marketingConsent, suppressed: contacts.suppressed, lastOpenAt: contacts.lastOpenAt, lastClickAt: contacts.lastClickAt };
     const field = fields[name]; if (!field) throw new ApiError(422, 'AUDIENCEQL_INVALID', `Unknown AudienceQL field ${name}.`, 'statement');
-    if (name === 'suppressed' && typeof value !== 'boolean' && !operator.startsWith('IS ')) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'suppressed requires TRUE or FALSE.', 'statement');
-    if ((name === 'lastOpenAt' || name === 'lastClickAt') && value !== null && (typeof value !== 'string' || !Number.isFinite(Date.parse(value)))) throw new ApiError(422, 'AUDIENCEQL_INVALID', `${name} requires an ISO date string.`, 'statement');
+    if (!operator.startsWith('IS ') && value === null) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'Use IS NULL or IS NOT NULL for NULL.', 'statement');
+    if (name === 'suppressed') {
+      if (!['=', '!=', 'IS NULL', 'IS NOT NULL'].includes(operator)) throw new ApiError(422, 'AUDIENCEQL_INVALID', 'suppressed supports =, != and NULL checks.', 'statement');
+      if (!operator.startsWith('IS ') && typeof value !== 'boolean') throw new ApiError(422, 'AUDIENCEQL_INVALID', 'suppressed requires TRUE or FALSE.', 'statement');
+    } else if (name === 'lastOpenAt' || name === 'lastClickAt') {
+      if (operator === 'CONTAINS') throw new ApiError(422, 'AUDIENCEQL_INVALID', `${name} does not support CONTAINS.`, 'statement');
+      if (!operator.startsWith('IS ') && (typeof value !== 'string' || !validTimestamp(value))) throw new ApiError(422, 'AUDIENCEQL_INVALID', `${name} requires an ISO date string.`, 'statement');
+    } else if (!operator.startsWith('IS ') && typeof value !== 'string') {
+      throw new ApiError(422, 'AUDIENCEQL_INVALID', `${name} requires a quoted string.`, 'statement');
+    }
     result.push(compare(field, operator, value));
   }
   return result;
@@ -129,10 +168,11 @@ async function assertMergedPropertiesWithinLimit(db: DbExecutor, identity: Actor
   }
 }
 function parseMutation(statement: string): { kind: 'update'; set: UpdateSet; where: string; limit?: number } | { kind: 'add' | 'remove'; list: string; where: string } {
-  const update = /^UPDATE\s+contacts\s+SET\s+(.+?)\s+WHERE\s+(.+?)(?:\s+LIMIT\s+(\d+))?$/is.exec(statement);
-  if (update) {
+  const updateHead = /^UPDATE\s+contacts\s+SET\s+([\s\S]+)$/i.exec(statement);
+  const updateParts = updateHead ? splitFirstOutside(updateHead[1]!, /^\s+WHERE\s+/i) : null;
+  if (updateParts && updateParts[0] && updateParts[1]) {
     const set: UpdateSet = {};
-    for (const assignment of splitOutside(update[1]!, ',')) {
+    for (const assignment of splitOutside(updateParts[0], ',')) {
       const match = /^([A-Za-z][A-Za-z0-9_.]*)\s*=\s*(.+)$/s.exec(assignment); if (!match) throw new ApiError(422, 'AUDIENCEQL_INVALID', `Invalid SET assignment: ${assignment}.`, 'statement');
       const name = match[1]!, value = literal(match[2]!);
       if (name === 'name' && (typeof value === 'string' || value === null)) {
@@ -150,12 +190,19 @@ function parseMutation(statement: string): { kind: 'update'; set: UpdateSet; whe
     if (set.properties && (Object.keys(set.properties).length > CONTACT_PROPERTIES_MAX_KEYS || propertiesByteLength(set.properties) > CONTACT_PROPERTIES_MAX_BYTES)) {
       throw new ApiError(422, 'AUDIENCEQL_PROPERTIES_INVALID', 'Contact properties must total at most 50 keys and 16 KiB of JSON.', 'statement');
     }
-    const limit = update[3] ? Number(update[3]) : undefined;
+    const withLimit = /^([\s\S]+?)\s+LIMIT\s+(\d+)$/i.exec(updateParts[1]);
+    const where = (withLimit ? withLimit[1]! : updateParts[1]).trim();
+    const limit = withLimit ? Number(withLimit[2]) : undefined;
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > AUDIENCEQL_MAX_TARGETS)) throw new ApiError(422, 'AUDIENCEQL_INVALID', `UPDATE LIMIT must be between 1 and ${AUDIENCEQL_MAX_TARGETS}.`, 'statement');
-    return { kind: 'update', set, where: update[2]!.trim(), limit };
+    return { kind: 'update', set, where, limit };
   }
-  const membership = /^(ADD\s+contacts\s+TO|REMOVE\s+contacts\s+FROM)\s+LIST\s+(.+?)\s+WHERE\s+(.+)$/is.exec(statement);
-  if (membership) { const list = literal(membership[2]!); if (typeof list !== 'string') throw new ApiError(422, 'AUDIENCEQL_INVALID', 'LIST requires a quoted name or ID.', 'statement'); return { kind: membership[1]!.toUpperCase().startsWith('ADD') ? 'add' : 'remove', list, where: membership[3]!.trim() }; }
+  const membershipHead = /^(ADD\s+contacts\s+TO|REMOVE\s+contacts\s+FROM)\s+LIST\s+([\s\S]+)$/i.exec(statement);
+  const membershipParts = membershipHead ? splitFirstOutside(membershipHead[2]!, /^\s+WHERE\s+/i) : null;
+  if (membershipHead && membershipParts && membershipParts[0] && membershipParts[1]) {
+    const list = literal(membershipParts[0]);
+    if (typeof list !== 'string') throw new ApiError(422, 'AUDIENCEQL_INVALID', 'LIST requires a quoted name or ID.', 'statement');
+    return { kind: membershipHead[1]!.toUpperCase().startsWith('ADD') ? 'add' : 'remove', list, where: membershipParts[1] };
+  }
   throw new ApiError(422, 'AUDIENCEQL_INVALID', 'Expected UPDATE contacts, ADD contacts TO LIST, or REMOVE contacts FROM LIST.', 'statement');
 }
 
