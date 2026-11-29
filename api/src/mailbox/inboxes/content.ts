@@ -2,8 +2,44 @@ import { boundedHtmlFragment } from '../../sending/bounded-html.js';
 import { htmlToPlain } from '../store.js';
 import type { DefaultTreeAdapterMap } from 'parse5';
 
-// Normalise the text shown to an agent, not the canonical MIME or stored headers.
-export const displayText=(s:string)=>s.replace(/[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFFA0\uFE00-\uFE0F\uFEFF\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,'');
+// Normalise the text shown to an agent, not the canonical MIME or stored headers. Characters no reader sees are
+// stripped. A joiner survives inside a word or emoji sequence, and a variation selector after the emoji it belongs to;
+// a bidi mark does not, since it can reorder how the text after it displays.
+const STRIPPED = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFFA0\uFE00-\uFE0F\uFEFF\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u;
+const INVISIBLE = new RegExp(STRIPPED.source, 'gu');
+// What may sit before and after a joiner for it to belong to a word or emoji, and before a variation selector.
+const BEFORE_JOINER = /[\p{L}\p{M}\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F]/u;
+const AFTER_JOINER = /[\p{L}\p{M}\p{Extended_Pictographic}]/u;
+const PICTOGRAPH = /\p{Extended_Pictographic}/u;
+const KEYCAP_BASE = /^[0-9#*]$/;
+const ASCII_LETTER = /^[A-Za-z]$/;
+/** The code point before index i as text ('' at the start), a surrogate pair read as a whole. */
+function codePointBefore(s: string, i: number) {
+  if (i <= 0) return '';
+  const low = s.charCodeAt(i - 1), high = i > 1 && low >= 0xdc00 && low <= 0xdfff ? s.charCodeAt(i - 2) : 0;
+  return high >= 0xd800 && high <= 0xdbff ? s.slice(i - 2, i) : s[i - 1]!;
+}
+/** The code point starting at index i as text ('' at the end). */
+function codePointAfter(s: string, i: number) {
+  const cp = i < s.length ? s.codePointAt(i) : undefined;
+  return cp === undefined ? '' : String.fromCodePoint(cp);
+}
+export const displayText = (s: string) => s.replace(INVISIBLE, (ch, i, whole: string) => {
+  const cp = ch.codePointAt(0)!;
+  // A joiner belongs to the word or emoji sequence it joins, unless it sits inside an ASCII word, where it hides one.
+  if (cp === 0x200c || cp === 0x200d) {
+    const before = codePointBefore(whole, i), after = codePointAfter(whole, i + ch.length);
+    // A neighbour that is stripped itself does not count; the variation selector of an emoji still counts before a ZWJ.
+    const countedBefore = !STRIPPED.test(before) || cp === 0x200d && before === '\uFE0F' && PICTOGRAPH.test(codePointBefore(whole, i - 1));
+    return countedBefore && !STRIPPED.test(after) && BEFORE_JOINER.test(before) && AFTER_JOINER.test(after) && !(ASCII_LETTER.test(before) && ASCII_LETTER.test(after)) ? ch : '';
+  }
+  // A variation selector belongs to the emoji whose presentation it chooses, or to the base of a keycap.
+  if (cp === 0xfe0e || cp === 0xfe0f) {
+    const before = codePointBefore(whole, i);
+    return PICTOGRAPH.test(before) || KEYCAP_BASE.test(before) && codePointAfter(whole, i + ch.length) === '\u20E3' ? ch : '';
+  }
+  return '';
+});
 function normalizedCss(value:string){
   return value.replace(/\/\*[\s\S]*?(?:\*\/|$)/g,'').replace(/\\([0-9a-f]{1,6})\s?|\\([^\r\n])/gi,(_,h,c)=>h?String.fromCodePoint(Math.min(0x10ffff,parseInt(h,16))):c).toLowerCase();
 }

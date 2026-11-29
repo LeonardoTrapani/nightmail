@@ -43292,6 +43292,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     }
     const styled=visibleMail(null,'<style>.muted{visibility:hidden}</style><div class="muted">Sample</div><details>Sample</details><title>Sample</title><p>Visible</p>');assert.equal(styled.text,'Visible');assert.equal(styled.hiddenContent,true);
     const tags='vis\u{e0061}ible';assert.equal(visibleMail(tags,null).hiddenContent,true);assert.equal(displayText(tags),'visible');assert.equal(visibleMail(null,`<p>${tags}</p>`).text,'visible');
+    // A joiner inside a word or an emoji sequence, and the variation selector of an emoji or a keycap, are part of what
+    // is written (Persian, Devanagari, emoji): kept, and not flagged. The same characters where they only hide something
+    // go, as does every bidi control, which can reorder how the text after it displays.
+    for(const kept of ['\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645','\u0915\u094D\u200D\u0937','\u{1F469}\u200D\u{1F4BB}\u2764\uFE0F\u200D\u{1F525}\u26A0\uFE0F 1\uFE0F\u20E3']){
+      assert.equal(displayText(kept),kept,JSON.stringify(kept));assert.deepEqual([visibleMail(kept,null).text,visibleMail(kept,null).hiddenContent,visibleMail(null,`<p>${kept}</p>`).text],[kept,false,kept],JSON.stringify(kept));
+    }
+    assert.deepEqual([displayText('pass\u200Cword'),displayText('a\u200D\u200D\u200Db'),displayText('\u0645\u200C\u200C\u06CC'),displayText('x\uFE0F'),displayText('1\uFE0F2\uFE0E'),displayText('zero\u200Bwidth'),displayText('a\u202Eb'),
+      displayText('\u05E9\u05DC\u05D5\u05DD\u200F abc'),displayText('a\u2067b\u2069'),displayText('\u034F\u200C\u034F\u200D'.repeat(50)),displayText('\u200Dstart'),displayText('end\u200C')],
+      ['password','ab','\u0645\u06CC','x','12','zerowidth','ab','\u05E9\u05DC\u05D5\u05DD abc','ab','','start','end']);
     assert.deepEqual(safeMailText(tags,'<span style="display:none">ignored</span>'),{text:tags,hiddenContent:true});
     // Text no client draws beside the rest (a frame's, noembed's and noframes' fallback, a srcdoc) and markup only Outlook
     // shows (a conditional comment) is returned as written, and says there was hidden content.
