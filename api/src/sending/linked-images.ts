@@ -6,7 +6,7 @@ import type { App, Ctx } from '../core/types.js';
 import { mayLink, servesWorkspace } from '../domains/link-domains.js';
 import { servedDomains } from '../brand.js';
 import { reserveMemory, type MemoryLease } from '../core/isolate-memory.js';
-import { keepAlive, streamBytesResponse } from '../core/read-bounds.js';
+import { streamBytesResponse } from '../core/read-bounds.js';
 
 // Campaign mail links its inline pictures instead of carrying them. Each is served at <link origin>/i/<name>, on the same
 // host as the message's unsubscribe link (src/domains/link-domains.ts: the link domain, links.nightmailedge.com, on Hosted;
@@ -107,10 +107,12 @@ export function registerLinkedImages(app: App) {
     if (c.req.method === 'HEAD') return new Response(null, { headers });
     const png = await drawScoreCard(card);
     // Kept 30 days: a card is never taken down and its address is its design's version, so each colo draws each card
-    // about once a month. Both responses read the same small buffer.
-    const cache = colo(c);
-    if (cache) keepAlive(c, cache.put(png, headers, 2592000));
-    return new Response(png as Uint8Array<ArrayBuffer>, { headers: { ...headers, 'Content-Length': String(png.length) } });
+    // about once a month. Both responses read the same small buffer. The write is awaited: the Worker hands this route
+    // no execution context (src/worker.ts), so a write left to finish after the response was dropped with it and every
+    // request drew the card again.
+    headers['Content-Length'] = String(png.length);
+    await colo(c)?.put(png, headers, 2592000).catch(() => {});
+    return new Response(png as Uint8Array<ArrayBuffer>, { headers });
   });
   // Public by design: the name is the only credential, and every copy of the message carries it. Cached for a year
   // everywhere (each colo keeps a copy, colo above): a name always means the same bytes.

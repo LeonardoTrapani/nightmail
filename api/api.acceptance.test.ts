@@ -38426,6 +38426,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const head = await publicFetch(new Request(first!, { method: 'HEAD' }));
       assert.deepEqual([head.status, head.headers.get('content-type'), (await head.arrayBuffer()).byteLength], [200, 'image/png', 0], 'HEAD answers without drawing.');
       for (const path of ['/i/score-card/v1/0-f-100-dark.png', '/i/score-card/v1/100-a-plus-none-light.png', '/i/score-card/v1/72-c-500-light.png']) assert.equal((await get(path)).status, 200, path);
+      // On Cloudflare the colo's copy is written before the card is answered, with its length: the Worker gives the route
+      // nothing that keeps a later write alive, so a write left for after the response never finished and every request drew.
+      const edge = globalThis as { caches?: unknown }; let kept: Response | undefined;
+      edge.caches = { default: { async put(_key: Request, value: Response) { await new Promise(resolve => setTimeout(resolve, 25)); kept = value; }, async match() { return undefined; } } };
+      try {
+        const drawn = await get('/i/score-card/v1/72-c-500-light.png');
+        assert.ok(kept, 'The copy is written by the time the card is answered.');
+        assert.deepEqual([drawn.status, kept.headers.get('cache-control'), kept.headers.get('content-length')], [200, 'public, max-age=2592000', drawn.headers.get('content-length')]);
+        assert.ok(Number(kept.headers.get('content-length')) > 1000);
+      } finally { delete edge.caches; }
       for (const wrong of ['/i/score-card/v1/86-a-none-light.png', '/i/score-card/v1/101-a-plus-none-light.png', '/i/score-card/v1/086-b-none-light.png', '/i/score-card/v1/86-b-300-light.png',
         '/i/score-card/v1/86-b-none-sepia.png', '/i/score-card/v2/86-b-none-light.png', '/i/score-card/v1/86-b-none-light.png/x', `/i/score-card/v1/86-b-none-light.png?w=${wid}`.replace('?', '%3F'), '/i/score-card/v1/']) {
         const refused = await get(wrong);
