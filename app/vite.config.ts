@@ -129,13 +129,18 @@ const inlineScriptsKept = (): Plugin => ({
   } },
 })
 
+// NIGHTMAIL_SPA_ONLY=1 (bun run build:app) builds the dashboard alone, for working on it: none of the pages painted from
+// index.html (home.html, the price, docs and legal pages, their cards, Markdown twins and sitemap). Every deploy, image
+// and check builds them all (bun run build, or vite build).
+const pages = !process.env.NIGHTMAIL_SPA_ONLY
+
 // (VITE_HOME, which once chose between two homepages, is read by nothing: the workflows that still set it change no build.)
 export default defineConfig({
   // VITE_DESIGN_SHEET is always a literal, set or not, so a build without it folds the design sheet's gate to false and
   // drops its chunk (src/lib/design-sheet.ts).
   define: { __NIGHTMAIL_BUILD__: JSON.stringify(buildSha), 'import.meta.env.VITE_DESIGN_SHEET': JSON.stringify(process.env.VITE_DESIGN_SHEET ?? '') },
   build: { rolldownOptions: { input: { index: fileURLToPath(new URL('./index.html', import.meta.url)) } } },
-  plugins: [slimReactEmail, legalMarkdown(), react(), fileHeaders(), publicOrigin, brandedBootScript(), publicBeacon, ...homePage(), pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null }), inlineScriptsKept()],
+  plugins: [slimReactEmail, legalMarkdown(), react(), fileHeaders(), publicOrigin, brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,
     proxy: Object.fromEntries(['/v1', '/api/auth', '/mcp', '/.well-known', '/unsubscribe', '/health', '/openapi.json', '/internal'].map(path => [path, {target: 'http://127.0.0.1:8793', changeOrigin: false}])),

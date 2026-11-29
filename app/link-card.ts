@@ -8,11 +8,13 @@
 // template is a new address that link previews fetch again. The same words give the same pixels, so the same name, on
 // any machine and engine (only arithmetic every engine rounds alike), and under Node the same bytes on macOS and Linux
 // (a fixed zlib level, no timestamp); Bun's zlib packs the same pixels differently. No dependency and no browser: the
-// font's outlines, an exact-coverage rasterizer and the PNG are below. Build-side only (node:zlib): a page's build calls linkCard, emits card.source at card.file and sets its tags
+// font's outlines, an exact-coverage rasterizer and the PNG are below. Build-side only (node:zlib): a page's build calls linkCard, emits card.source (compressed on libuv's threads while the
+// next card is drawn) at card.file and sets its tags
 // with withCard.
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { brotliDecompressSync, deflateSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { brotliDecompressSync, deflate } from 'node:zlib'
 import { WORDMARK } from './src/lib/marks.ts'
 
 const W = 1200, H = 630
@@ -221,7 +223,8 @@ function svgPath(d: string, place: (x: number, y: number) => Xy): Xy[][] {
 const CRC = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0 })
 const crc32 = (bytes: Uint8Array) => { let c = 0xffffffff; for (const byte of bytes) c = CRC[(c ^ byte) & 0xff]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0 }
 /** An 8-bit RGB PNG, each row filtered as Sub (the card is flat colour, so most rows are runs of zero). */
-function png(rgb: Uint8Array): Buffer {
+const deflated = promisify(deflate)
+async function png(rgb: Uint8Array): Promise<Buffer> {
   const stride = W * 3, raw = Buffer.alloc((stride + 1) * H)
   for (let y = 0; y < H; y++) {
     raw[y * (stride + 1)] = 1
@@ -229,7 +232,7 @@ function png(rgb: Uint8Array): Buffer {
   }
   const chunk = (type: string, data: Buffer) => { const head = Buffer.alloc(8); head.writeUInt32BE(data.length); head.write(type, 4, 'latin1'); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data]))); return Buffer.concat([head, data, crc]) }
   const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(W); ihdr.writeUInt32BE(H, 4); ihdr.set([8, 2, 0, 0, 0], 8)
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw, { level: 9 })), chunk('IEND', Buffer.alloc(0))])
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', await deflated(raw, { level: 9 })), chunk('IEND', Buffer.alloc(0))])
 }
 
 // ---------------------------------------------------------------- the card
@@ -271,13 +274,14 @@ export function shareTitle(...forms: (string | null | undefined)[]): string {
 }
 
 export type CardWords = { name: string; lines: [string] | [string, string]; caption: string }
-export type Card = { file: string; alt: string; type: 'image/png'; width: number; height: number; source: Buffer }
+export type Card = { file: string; alt: string; type: 'image/png'; width: number; height: number; source: Promise<Buffer> }
 
 const made = new Map<string, Card>()
 /** The alt reads as sentences: a title's lines are one, and its caption another ("Terms of Service. Updated …"). */
 const sentence = (text: string) => /[.!?:]$/.test(text) ? text : `${text}.`
 /** The card for these words, drawn once a build: its file (under the build's root), its alt text (the words), its type
- *  and size, and its bytes. Throws when the words can't make one. */
+ *  and size, and its bytes, still compressing (a build draws every card before it waits for them). Throws when the
+ *  words can't make one. */
 export function linkCard(words: CardWords): Card {
   const key = JSON.stringify(words), known = made.get(key)
   if (known) return known

@@ -23,7 +23,8 @@ Run commands from the directory shown; install that package's dependencies first
 | Directory | Command | Purpose |
 | --- | --- | --- |
 | `app/` | `bun run dev` | Dashboard development server |
-| `app/` | `bun run build` | Type-check and build the dashboard |
+| `app/` | `bun run build` | Type-check and build the dashboard and the public pages |
+| `app/` | `bun run build:app` | Build the dashboard alone (no painted public pages), in under a second |
 | `api/` | `bun run dev` / `bun run worker` | Node API / background job worker |
 | `api/` | `bun run check` / `bun run sdk` | Type-check API / regenerate OpenAPI and SDK |
 

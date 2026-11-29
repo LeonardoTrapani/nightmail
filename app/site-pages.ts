@@ -7,7 +7,7 @@ import { productName, publicOrigin } from '../api/src/brand.ts'
 import { describeBody, NO_FIELD_BODIES, responseRows } from '../api/src/docs/schema-fields.ts'
 import { isPublicPage, RENAMED_OPERATIONS } from '../api/src/docs/site-index.ts'
 import { legalMarkdown, renderLegal } from './legal-markdown.ts'
-import { linkCard, maxLine, shareTitle, withCard, type CardWords } from './link-card.ts'
+import { linkCard, maxLine, shareTitle, withCard, type Card, type CardWords } from './link-card.ts'
 import { appFiles, bootScript, noCss, pageCss, paint, paintedCss } from './painted-page.ts'
 import { GUIDE_NAMES } from './src/features/docs/guide-names.ts'
 import { THEME_SWITCH_CSS } from './src/lib/painted-theme.ts'
@@ -150,9 +150,10 @@ export function sitePages({ address }: { address: string | null }): Plugin {
       // The servers' 410 notice uses the same reference styles, including on builds without painted pages.
       this.emitFile({ type: 'asset', fileName: dashboardNoticeStyles, source: pruneCss(docsPaint.css, usedNames(dashboardNoticeHtml)) })
       const sheet = reference.size ? `/${this.getFileName(this.emitFile({ type: 'asset', name: 'docs-painted.css', source: paintedCss(docsPaint, files.template + [...reference.values()].map(drawn => drawn.html).join('')) }))}` : undefined
+      const cards = new Map<string, Card>()
       for (const page of pages) {
         const card = linkCard(page.card)
-        if (!bundle[card.file]) this.emitFile({ type: 'asset', fileName: card.file, source: card.source })
+        cards.set(card.file, card)
         let html = withCard(page.painted || reference.has(page.path) ? files.template : source, card, origin)
         const set = (pattern: RegExp, value: string) => {
           if (!pattern.test(html)) this.error(`index.html has no ${pattern.source} for ${page.path}.`)
@@ -196,6 +197,7 @@ export function sitePages({ address }: { address: string | null }): Plugin {
         this.emitFile({ type: 'asset', fileName: `${page.path.slice(1)}.html`, source: html })
         if (page.twin) this.emitFile({ type: 'asset', fileName: page.markdown.slice(1), source: page.twin })
       }
+      for (const card of cards.values()) if (!bundle[card.file]) this.emitFile({ type: 'asset', fileName: card.file, source: await card.source })
       // Every page here joins the sitemap the price pages wrote (price-pages.ts, earlier in vite.config.ts's plugins): each
       // is public, answers 200 and names itself as canonical (the support agent's operations are in no API definition, so
       // they have no page here and stay not found). A legal document's lastmod is its own updated date, the index's the

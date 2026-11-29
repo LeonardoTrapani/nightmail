@@ -202,5 +202,5 @@ const broadcast = (): Plugin => {
   }
 }
 
-/** The homepage's plugins (vite.config.ts). */
-export const homePage = (): Plugin[] => [words, broadcast(), homeShell()]
+/** The homepage's plugins (vite.config.ts); without `shell`, no home.html. */
+export const homePage = ({ shell }: { shell: boolean }): Plugin[] => [words, broadcast(), ...shell ? [homeShell()] : []]

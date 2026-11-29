@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { runnerImport, type Plugin } from 'vite'
 import { productName, publicOrigin as canonicalOrigin } from '../api/src/brand.ts'
 import { CRAWL_DISALLOW, isPublicPage, SITE_ROOT_PAGES } from '../api/src/docs/site-index.ts'
-import { linkCard, shareTitle, withCard } from './link-card.ts'
+import { linkCard, shareTitle, withCard, type Card } from './link-card.ts'
 import { appFiles, bootScript, FIRST_FONTS, noCss, pageCss, paint } from './painted-page.ts'
 import { ENTRIES } from './src/features/pricing/compare/index.ts'
 import { docProblems } from './src/features/pricing/docs/index.ts'
@@ -90,10 +90,11 @@ export function pricePages(): Plugin {
         { page: hubPage, file: hubPage.file, doc: hub }, { page: hubPage, file: 'compare/with-set.html', doc: hub, set: true, robots: true },
       ]
 
+      const cards = new Map<string, Card>()
       for (const { page, file, doc, set: withSet, robots } of written) {
         // Search results get the page's search title; link previews a short one (link-card.ts, shareTitle).
         const title = page.searchTitle, share = shareTitle(page.shareTitle, page.title, page.searchTitle), canonical = canonicalOrigin + page.path, card = linkCard(page.card)
-        if (!bundle[card.file]) this.emitFile({ type: 'asset', fileName: card.file, source: card.source })
+        cards.set(card.file, card)
         let html = withCard(template, card, origin)
         const set = (pattern: RegExp, value: string) => {
           if (!pattern.test(html)) this.error(`index.html has no ${pattern.source} for ${file}.`)
@@ -120,6 +121,7 @@ export function pricePages(): Plugin {
         html = paint(html, { shell: 'price-shell', body, css, preloads: withSet ? [`<link rel="preload" href="/${scene.fileName}" as="image" fetchpriority="high" />`] : [], keep: '.boot-loader, .pp', boot, files })
         this.emitFile({ type: 'asset', fileName: file, source: html })
       }
+      for (const card of cards.values()) if (!bundle[card.file]) this.emitFile({ type: 'asset', fileName: card.file, source: await card.source })
       for (const { file, source } of words.markdownFiles()) this.emitFile({ type: 'asset', fileName: file, source })
       this.emitFile({ type: 'asset', fileName: 'compare.md', source: hubMarkdown(hub) })
       this.emitFile({ type: 'asset', fileName: 'llms-site.txt', source: llmsSiteIndex([`- [Compare](${canonicalOrigin}/compare.md): ${hub.llms}`]) })

@@ -390,10 +390,20 @@ export function reachable(c: Comparison): number[] {
   for (let size = Math.ceil(first / unit) * unit; size <= last; size += unit) grid.add(size)
   return [...grid].sort((a, b) => a - b)
 }
-/** The page's headline: the gap as it holds at every size the control can reach, up to 20 times. */
+/** The page's headline: the gap as it holds at every size the control can reach, up to 20 times. Every page's Markdown
+ *  twin quotes every comparison's (readable.ts, comparisonLinks), and each one prices thousands of sizes, so it is worked
+ *  out once a comparison. */
+const claims = new WeakMap<Comparison, string>()
 export function claim(c: Comparison): string {
+  let said = claims.get(c)
+  if (said === undefined) claims.set(c, said = headline(c))
+  return said
+}
+/** One line of nightmailBill, unprinted (a headline prices thousands of sizes and prints none of them). */
+const billedUc = (used: number, free: number) => BigInt(Math.max(0, used - free)) * RATES.emailUc
+function headline(c: Comparison): string {
   const least = Math.min(...reachable(c).map(size => {
-    const u = c.use(size), ours = nightmailBill(u.sent, u.received).uc, theirs = ucOf(theirPrice(c.offer, u)!.cents)
+    const u = c.use(size), ours = billedUc(u.sent, RATES.freeSentEmails) + billedUc(u.received, RATES.freeReceivedEmails), theirs = ucOf(theirPrice(c.offer, u)!.cents)
     return ours === 0n ? Infinity : Number(theirs) / Number(ours)
   }))
   if (!Number.isFinite(least)) return `Nightmail costs less than ${c.offer.vendor}`
