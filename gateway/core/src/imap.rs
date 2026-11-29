@@ -582,7 +582,9 @@ impl Imap {
                         source: crate::store::Origin::Client { now },
                     },
                 )?;
-                code = format!("[APPENDUID {} {}]", a.validity, a.pairs[0].1);
+                // A store that reports no new UID can't say the message landed: NO, not a panic.
+                let &(_, uid) = a.pairs.first().ok_or(Error::Unavailable)?;
+                code = format!("[APPENDUID {} {uid}]", a.validity);
                 self.merge(s, r)
             }
             _ => {
@@ -1779,6 +1781,44 @@ mod tests {
                 other => self.0.change(path, other),
             }
         }
+    }
+
+    /// A store whose APPEND reports no new UID.
+    struct Unnumbered(Memory);
+    impl MailStore for Unnumbered {
+        fn folders(&self) -> Vec<String> {
+            self.0.folders()
+        }
+        fn folder(&self, path: &str) -> Result<&Folder, Error> {
+            self.0.folder(path)
+        }
+        fn edit_folder(&mut self, path: &str, op: FolderOp<'_>) -> Result<(), Error> {
+            self.0.edit_folder(path, op)
+        }
+        fn change(&mut self, path: &str, change: Change<'_>) -> Result<Applied, Error> {
+            let mut a = self.0.change(path, change)?;
+            a.pairs.clear();
+            Ok(a)
+        }
+    }
+
+    #[test]
+    fn an_append_without_a_new_uid_answers_no() {
+        let account = Account::new("mbx_test".into(), vec![], "x".into(), true);
+        let mut store = Unnumbered(Memory::default());
+        let mut imap = Imap::new(true);
+        imap.authenticated = true;
+        let r = imap.step(
+            b"a APPEND INBOX {4+}\r\nbody\r\n",
+            &account,
+            &mut store,
+            Date::default(),
+        );
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert!(
+            text.ends_with("a NO [UNAVAILABLE] Backend unavailable\r\n"),
+            "{text}"
+        );
     }
 
     /// A store that sends long responses on as they are built (MailStore::flush).

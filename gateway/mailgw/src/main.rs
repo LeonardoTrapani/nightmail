@@ -40,6 +40,9 @@ const IO: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(1800);
 /// SMTP DATA may pause this long between reads (RFC 5321 4.5.3.2.6 suggests minutes for slow links).
 const DATA_IDLE: Duration = Duration::from_secs(180);
+/// The most an SMTP DATA transfer or an IMAP APPEND literal may take in total, however steady its trickle:
+/// a 36 MiB message at about 60 KB/s. Without it, a line every DATA_IDLE holds a DATA permit forever.
+const DATA_MAX: Duration = Duration::from_secs(600);
 /// Between commands before sign-in: long enough for a mobile client on a slow link.
 const PREAUTH_IDLE: Duration = Duration::from_secs(15);
 struct State {
@@ -175,6 +178,7 @@ impl Gateway {
         let mut data_permit = None;
         let mut spool: Option<upload::Upload> = None;
         let mut discard = 0usize;
+        let mut literal_until = Instant::now();
         let mut terminator = 0usize;
         let mut buf = [0u8; 4096];
         let mut deadline = auth_deadline.min(Instant::now() + Duration::from_secs(5));
@@ -182,16 +186,17 @@ impl Gateway {
         let mut heartbeat = Instant::now() + KEEPALIVE;
         loop {
             let idling = matches!(&core,Core::Imap(i) if i.idling());
-            let read_deadline = if spool.is_some() {
-                deadline.min(Instant::now() + IO)
+            // A literal, kept or discarded, gets IO per read and DATA_MAX in all.
+            let read_deadline = if spool.is_some() || discard > 0 {
+                transfer_deadline(literal_until, IO, Instant::now())
             } else {
                 deadline
             };
             let read = tokio::select! {
                 biased;
                 _=tokio::time::sleep_until(read_deadline)=>{if smtp{refuse(&mut stream,TIMED_OUT).await}break},
-                _=stop.changed()=>{write(&mut stream,match port.protocol{Protocol::Imap=>b"* BYE [UNAVAILABLE] Restarting\r\n",Protocol::Smtp=>b"421 4.3.2 Restarting\r\n"}).await?;break},
-                _=async {match expiry{Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}}=>{write(&mut stream,match port.protocol{Protocol::Imap=>b"* BYE Credential expired\r\n",Protocol::Smtp=>b"421 4.7.0 Credential expired\r\n"}).await?;break},
+                _=stop.changed()=>{write(&mut stream,restarting(port.protocol)).await?;break},
+                _=until(expiry)=>{write(&mut stream,expired(port.protocol)).await?;break},
                 event=async {match &mut feed{Some((_,rx))=>next_hint(rx).await,None=>std::future::pending().await}}=>{
                     let generation=event?;
                     if generation.auth!=login_generation{write(&mut stream,match port.protocol{Protocol::Imap=>b"* BYE Credential changed\r\n",Protocol::Smtp=>b"421 4.7.0 Credential changed\r\n"}).await?;break}
@@ -281,11 +286,34 @@ impl Gateway {
                     }
                 };
                 if login.is_some() && !was_partial && frame.partial() {
-                    deadline = Instant::now() + if data_permit.is_some() { DATA_IDLE } else { IO }
+                    deadline = match &data_permit {
+                        Some((_, total)) => transfer_deadline(*total, DATA_IDLE, Instant::now()),
+                        None => Instant::now() + IO,
+                    }
                 }
                 let bytes = match event {
                     Event::AppendBody { len, sync } => {
                         let store = backend.as_mut().context("missing upload owner")?;
+                        // The byte rate delays an upload rather than refusing it: an import tool
+                        // (imapsync) keeps going at the credential's pace. The wait holds no upload
+                        // permit, and shutdown or the credential's expiry still end the session.
+                        let wait = store
+                            .upload_rate
+                            .lock()
+                            .map_err(|_| anyhow!("limits unavailable"))?
+                            .reserve(Instant::now(), len.div_ceil(1024).max(1) as u64);
+                        tokio::select! {
+                            biased;
+                            _ = stop.changed() => {
+                                write(&mut stream, restarting(port.protocol)).await?;
+                                return Ok(());
+                            }
+                            _ = until(expiry) => {
+                                write(&mut stream, expired(port.protocol)).await?;
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep_until(wait) => {}
+                        }
                         let permit = admission::Reservation::take_within(
                             self.uploads.clone(),
                             Some(store.lanes.pools(|s| &s.uploads)),
@@ -300,25 +328,16 @@ impl Gateway {
                             frame = Frame::default();
                             if !sync {
                                 discard = len + 2;
-                                deadline = Instant::now() + IO
-                            } else {
-                                deadline = Instant::now() + IDLE
+                                literal_until = Instant::now() + DATA_MAX;
                             }
+                            deadline = Instant::now() + IDLE;
                             continue;
                         }
-                        // The byte rate delays an upload rather than refusing it: an import tool
-                        // (imapsync) keeps going at the credential's pace.
-                        let wait = store
-                            .upload_rate
-                            .lock()
-                            .map_err(|_| anyhow!("limits unavailable"))?
-                            .reserve(Instant::now(), len.div_ceil(1024).max(1) as u64);
-                        tokio::time::sleep_until(wait).await;
                         spool = Some(upload::Upload::new(
                             len,
                             permit.context("reservation missing")?,
                         )?);
-                        // No total for the upload: the read loop's 30 s without progress (IO) bounds it.
+                        literal_until = Instant::now() + DATA_MAX;
                         deadline = Instant::now() + IDLE;
                         if sync {
                             write(&mut stream, b"+ Ready for literal\r\n").await?;
@@ -421,7 +440,7 @@ impl Gateway {
                             write(&mut stream, b"452 4.3.1 Submission capacity busy\r\n").await?;
                             continue;
                         };
-                        data_permit = Some(permit);
+                        data_permit = Some((permit, Instant::now() + DATA_MAX));
                     }
                 } else {
                     drop(data_permit.take())
@@ -563,8 +582,8 @@ impl Gateway {
                         .await?;
                     core = Core::new(port.protocol, true);
                 }
-                deadline = if data_permit.is_some() {
-                    Instant::now() + DATA_IDLE
+                deadline = if let Some((_, total)) = &data_permit {
+                    transfer_deadline(*total, DATA_IDLE, Instant::now())
                 } else if login.is_some() {
                     Instant::now() + IDLE
                 } else {
@@ -573,6 +592,28 @@ impl Gateway {
             }
         }
         Ok(())
+    }
+}
+/// The next read's deadline in a transfer: `idle` from now, but never past the transfer's total.
+fn transfer_deadline(until: Instant, idle: Duration, now: Instant) -> Instant {
+    until.min(now + idle)
+}
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+fn restarting(p: Protocol) -> &'static [u8] {
+    match p {
+        Protocol::Imap => b"* BYE [UNAVAILABLE] Restarting\r\n",
+        Protocol::Smtp => b"421 4.3.2 Restarting\r\n",
+    }
+}
+fn expired(p: Protocol) -> &'static [u8] {
+    match p {
+        Protocol::Imap => b"* BYE Credential expired\r\n",
+        Protocol::Smtp => b"421 4.7.0 Credential expired\r\n",
     }
 }
 fn snapshot_bye(e: mailgw_core::store::Error) -> Reply {
@@ -896,6 +937,25 @@ mod tests {
                 .is_some()
         );
         assert!(api_backend(None, None).unwrap().is_none());
+    }
+
+    /// A line every 179 s keeps SMTP DATA open only until DATA_MAX, not forever.
+    #[test]
+    fn a_trickled_transfer_ends_at_its_total() {
+        let start = Instant::now();
+        let until = start + DATA_MAX;
+        assert_eq!(
+            transfer_deadline(until, DATA_IDLE, start),
+            start + DATA_IDLE
+        );
+        let mut now = start;
+        let mut last = start;
+        while now < until {
+            last = transfer_deadline(until, DATA_IDLE, now);
+            assert!(last <= until);
+            now += DATA_IDLE - Duration::from_secs(1);
+        }
+        assert_eq!(last, until);
     }
 
     #[tokio::test]
