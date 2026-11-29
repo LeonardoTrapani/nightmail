@@ -2,7 +2,7 @@ import { z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { log } from '../log.js';
 import { SECURITY_HEADERS } from './security-headers.js';
-import type { Runtime, DbExecutor, Ctx } from './types.js';
+import type { Runtime, DbExecutor, Ctx, ServerTimings } from './types.js';
 import { ApiError } from './errors.js';
 
 /**
@@ -185,6 +185,19 @@ export async function timed<T>(c: Ctx, name: string, work: () => Promise<T>): Pr
   const start = performance.now();
   try { return await work(); }
   finally { c.get('serverTimings').push({ name, durationMs: performance.now() - start }); }
+}
+/**
+ * timed() for code without the Hono context: times the step only when its caller passed the request's timings. A step
+ * that runs again adds to its one entry, as the log line keeps one value per name.
+ */
+export function timedStep<T>(timings: ServerTimings | undefined, name: string, work: () => Promise<T>): Promise<T> {
+  if (!timings) return work();
+  const start = performance.now();
+  const record = () => {
+    const durationMs = performance.now() - start, entry = timings.find(item => item.name === name);
+    if (entry) entry.durationMs += durationMs; else timings.push({ name, durationMs });
+  };
+  return (async () => { try { return await work(); } finally { record(); } })();
 }
 export async function digest(value: string) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))), n => n.toString(16).padStart(2, '0')).join('');

@@ -16958,7 +16958,8 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       error(await promptly(post('/v1/emails/send', body, key)), 409, 'IDEMPOTENCY_IN_PROGRESS');
       assert.equal(gate.renders, 1, 'The duplicate rendered nothing.');
     } finally { gate.release(); }
-    const queued = ok(await first, 202);
+    const sent = await first, queued = ok(sent, 202);
+    assert.match(sent.headers.get('server-timing') ?? '', /\bclaim-db;dur=.*\badmit-db;dur=/);
     assert.equal(ok(await post('/v1/emails/send', body, key), 202).id, queued.id); assert.equal(gate.renders, 1);
     error(await post('/v1/emails/send', { ...body, template: { name: 'fixture', data: { other: true } } }, key), 409, 'IDEMPOTENCY_CONFLICT');
   });

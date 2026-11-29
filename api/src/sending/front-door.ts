@@ -2,8 +2,8 @@ import { boundRequestBody } from '../core/request-body.js';
 import { checkBudget } from '../auth/keys.js';
 import { sql, type SQL, and, inArray, asc } from 'drizzle-orm';
 import { Buffer } from 'node:buffer';
-import { rowId } from '../core/http.js';
-import type { Runtime, DbExecutor, Actor, Ctx } from '../core/types.js';
+import { rowId, timedStep } from '../core/http.js';
+import type { Runtime, DbExecutor, Actor, Ctx, ServerTimings } from '../core/types.js';
 import { actorMailAccess, actor } from '../core/access.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
 import { isSimulatedSes, getSes } from '../core/ses.js';
@@ -194,9 +194,9 @@ async function directMessages(runtime: Runtime, mails: SendRequest[], batch: boo
   }
   return out;
 }
-/** A send request without the Hono context: internal senders (sendSystemEmail) build one directly. */
-type SendCall = IdempotentRequest & { runtime: Runtime; db?: DbExecutor };
-export const sendCall = (c: Ctx): SendCall => ({ runtime: c.env, ...idempotentRequest(c) });
+/** A send request without the Hono context: internal senders (sendSystemEmail) build one directly, without timings. */
+type SendCall = IdempotentRequest & { runtime: Runtime; db?: DbExecutor; timings?: ServerTimings };
+export const sendCall = (c: Ctx): SendCall => ({ runtime: c.env, ...idempotentRequest(c), timings: c.get('serverTimings') });
 // used is null for an uncharged duplicate of a request that still holds its key.
 export type Principal = { id:string;workspace_id:string;permissions:Actor['permissions'];domains:string[];used:number|null;max_requests:number };
 type Identity = { credential: SQL; authorize: (key: Principal) => Actor } | { actor: Actor };
@@ -413,19 +413,19 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
   await flushScreenObservability(runtime).catch(() => {});
 }
 /** Pre-checks admission (balance, limits, domain, attachments, oversize), suppression, and content screening outside DB write locks. */
-export async function prepareFrontDoor(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean, scheduledAt?: string, skipSuppression = false) {
+export async function prepareFrontDoor(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean, scheduledAt?: string, skipSuppression = false, timings?: ServerTimings) {
   const cfg = runtime.config, sim = isSimulatedSes(runtime);
   for (const [i, m] of out.entries()) {
     if (cfg.screen && !sim && cfg.hostedScreen) m.oversize = await screenRefusal(runtime, m.snapshot, batch ? i : undefined);
   }
   const check = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'send', locks: 'none', mails: admissionMails(runtime, out),
     ...(scheduledAt ? scheduledCharges(runtime, out, scheduledAt) : charges(runtime, out)) }, undefined, actorAssets(a, out.flatMap(m => m.snapshot.attachments)));
-  const { rows: [pre] } = await runtime.db.execute<{ s: Admitted | Refused; probation: ProbationReason | null }>(sql`
-    SELECT ${check} AS s, ${cfg.multiTenant ? probationReason(sql`${a.workspaceId}`) : sql`NULL`} AS probation`);
+  const { rows: [pre] } = await timedStep(timings, 'precheck-db', () => runtime.db.execute<{ s: Admitted | Refused; probation: ProbationReason | null }>(sql`
+    SELECT ${check} AS s, ${cfg.multiTenant ? probationReason(sql`${a.workspaceId}`) : sql`NULL`} AS probation`));
   await refusedAttachments(runtime, a, pre!.s, out, batch);
   const decided = admitted(runtime, pre!.s, a.workspaceId, { batch, invalid: i => out[i]!.invalid, oversize: i => out[i]!.oversize });
-  await checkRecipientsEligible(runtime.db, a.workspaceId, out, batch, skipSuppression || isSystemNoticeKey(a.keyId));
-  await screenOutgoingAtAccept(runtime, a, out, decided, pre!.probation !== null, batch, runtime.db);
+  await timedStep(timings, 'eligible-db', () => checkRecipientsEligible(runtime.db, a.workspaceId, out, batch, skipSuppression || isSystemNoticeKey(a.keyId)));
+  await timedStep(timings, 'screen', () => screenOutgoingAtAccept(runtime, a, out, decided, pre!.probation !== null, batch, runtime.db));
 }
 // A built-in domain's mail also names its recipients: send_admission checks them against its send scope and caps.
 const admissionMails = (runtime: Runtime, out: Outgoing[]): AdmissionMail[] => out.map(({ snapshot: s, duplicate, invalid, oversize }) => ({ host: s.from.split('@')[1]!.toLowerCase(), region: s.region || undefined,
@@ -442,7 +442,7 @@ const admissionMails = (runtime: Runtime, out: Outgoing[]): AdmissionMail[] => o
 async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identity: Identity, options: { batch: boolean; campaign?: { id: string; revision: number }; scheduledAt?: string }): Promise<SendReceipt | { data: SendReceipt[] }> {
   const runtime = call.runtime, cfg = runtime.config, sim = isSimulatedSes(runtime), key = call.key, batch = options.batch, at = options.scheduledAt;
   const guarded = !at && (cfg.linkHost || cfg.linkHosts) && out.some(m => m.snapshot.kind === 'marketing' && m.snapshot.linkOrigin);
-  if (guarded && !call.db) return runtime.db.transaction(db => admitSends({ ...call, db }, body, out, identity, options));
+  if (guarded && !call.db) return timedStep(call.timings, 'admit-db', () => runtime.db.transaction(db => admitSends({ ...call, db, timings: undefined }, body, out, identity, options)));
   // A scheduled send keeps the region it asked for, if any: its release resolves the sender's region again.
   if (at) for (const m of out) if (m.snapshot.region) m.snapshot.requestedRegion = m.snapshot.region;
   let expanded = 0;
@@ -474,7 +474,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
       (SELECT jsonb_build_object('previous',i.result,'hash',i.request_hash,'createdAt',i.created_at) FROM sending_idempotency i
         WHERE i.workspace_id=k.workspace_id AND i.actor_key_id=k.id AND i.path=${claim.path} AND i.request_key=${claim.key}),
       CASE WHEN NOT idempotency_lock(k.workspace_id,k.id,${claim.path},${claim.key}) THEN jsonb_build_object('previous',NULL,'hash',${claim.hash}::text,'busy',true) END) END` : sql`NULL::jsonb`;
-  const { rows: [result] } = await (call.db ?? runtime.db).execute<Principal & { s: Admitted | Refused | ClaimState | null; ineligible: { ord: number; email: string; reason: string }[] | null; max_send_rate: number | null }>(sql`/* send admission: idempotency claim, send_admission, the send's rows (named first: pg_stat_activity keeps a statement's first 1 KB) */
+  const { rows: [result] } = await timedStep(call.timings, 'admit-db', () => (call.db ?? runtime.db).execute<Principal & { s: Admitted | Refused | ClaimState | null; ineligible: { ord: number; email: string; reason: string }[] | null; max_send_rate: number | null }>(sql`/* send admission: idempotency claim, send_admission, the send's rows (named first: pg_stat_activity keeps a statement's first 1 KB) */
   WITH ${'credential' in identity ? sql`${identity.credential},` : sql``} principal AS MATERIALIZED (${principal}),
   submitted_rows AS MATERIALIZED (SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) m(ord int,id text,hash text,email text,screened boolean,count_screened boolean,marketing boolean,destinations jsonb,reply_authors jsonb,snapshot jsonb)),
   -- Recipients the send can't go to, read before the decision so that it claims the key only for a send it can write.
@@ -505,7 +505,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   SELECT k.id,k.workspace_id,k.permissions,k.domains,k.used,k.max_requests,k.s,
     (SELECT jsonb_agg(to_jsonb(i)) FROM ineligible i) AS ineligible,
     (SELECT l.max_send_rate FROM provider_account_limits l WHERE l.aws_account_id = (k.s->'mails'->0->'connection'->>'aws_account_id') AND l.region = (k.s->'mails'->0->>'region') AND l.max_send_rate > 0) AS max_send_rate
-  FROM state k`);
+  FROM state k`));
   if (!result) throw new ApiError(401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.');
   const a = 'actor' in identity ? identity.actor : identity.authorize(result);
   const state = result.s!;
@@ -549,10 +549,10 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
  */
 export async function claimedSend(call: SendCall, a: Actor, body: unknown, work: () => Promise<{ out: Outgoing[]; campaign?: { id: string; revision: number } }>, options: { batch: boolean; scheduledAt?: string; replayed?: (db: DbExecutor, receipt: SendReceipt) => Promise<void> }) {
   let prepared: Awaited<ReturnType<typeof work>> | undefined;
-  const admit = (db?: DbExecutor) => admitSends({ ...call, key: undefined, db }, body, prepared!.out, { actor: a }, { batch: options.batch, campaign: prepared!.campaign, scheduledAt: options.scheduledAt });
+  const admit = (db?: DbExecutor) => admitSends({ ...call, key: undefined, db, timings: db ? undefined : call.timings }, body, prepared!.out, { actor: a }, { batch: options.batch, campaign: prepared!.campaign, scheduledAt: options.scheduledAt });
   if (call.key === undefined) { prepared = await work(); return admit(); }
   return idempotent<SendReceipt | { data: SendReceipt[] }>(call.runtime.db, { path: call.path, key: call.key, workspaceId: a.workspaceId, actorKeyId: a.keyId }, body, admit,
-    { prepare: async () => { prepared = await work(); }, replayed: options.replayed && ((db, receipt) => 'id' in receipt ? options.replayed!(db, receipt) : Promise.resolve()) });
+    { prepare: async () => { prepared = await work(); }, replayed: options.replayed && ((db, receipt) => 'id' in receipt ? options.replayed!(db, receipt) : Promise.resolve()), timings: call.timings });
 }
 /** Renders each stored template through SES in the region a check-only decision resolves (no lock is held). */
 async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean) {
@@ -597,7 +597,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   if (!needsPrep) return admitSends(call, input, out, { actor: a }, { batch, scheduledAt });
   return claimedSend(call, a, input, async () => {
     if (out.some(m => m.template)) await renderTemplates(call.runtime, a, out, batch);
-    if (screened) await prepareFrontDoor(call.runtime, a, out, batch, scheduledAt);
+    if (screened) await prepareFrontDoor(call.runtime, a, out, batch, scheduledAt, undefined, call.timings);
     return { out };
   }, { batch, scheduledAt });
 }
@@ -667,7 +667,7 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   // request still holding its Idempotency-Key is refused before it waits on the key's budget row, uncharged.
   const credential=credentialCtes(key===undefined?undefined:idempotencyGate(c.req.path,key));
   const authorize=(k:Principal):Actor=>{if(k.used!==null)checkBudget(c,k.used,k.max_requests);const a:Actor={keyId:k.id,workspaceId:k.workspace_id,permissions:k.permissions,domains:k.domains,credential:'apiKey'};c.set('actor',a);return actor(c,'send');};
-  const call={runtime:c.env,path:c.req.path,key};
+  const call={runtime:c.env,path:c.req.path,key,timings:c.get('serverTimings')};
   return c.json(await batchMemory(mails,async()=>admitSends(call,input,await directMessages(c.env,mails,batch),{credential,authorize},{batch})),202);
 }
 /** A mail app's signed or encrypted submission goes out as its own bytes (protocol-submit.ts sealedPassthrough). Nothing

@@ -1,9 +1,9 @@
 import { z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { ApiError } from './errors.js';
-import { digest } from './http.js';
+import { digest, timedStep } from './http.js';
 import { mailboxRoute, webhookUrlHint } from './access.js';
-import type { Ctx, Database, DbExecutor } from './types.js';
+import type { Ctx, Database, DbExecutor, ServerTimings } from './types.js';
 import { utf8Bytes } from './read-bounds.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 
@@ -113,21 +113,22 @@ export function replay<T>(state: ClaimState, hash: string): T {
  *   it: the claim commits first, pending, and the transaction stores the result with the write. A failure leaves no
  *   result, so it frees the key; a commit whose acknowledgement was lost keeps its result and replays.
  * - replayed: rechecks that the caller may still read a replayed result.
+ * - timings: a send's request timings (claimedSend, always with prepare): the claim, the transaction and the release.
  */
 export async function idempotent<T extends Record<string, unknown>>(db: Database, request: IdempotentRequest & { workspaceId: string; actorKeyId: string }, body: unknown, work: (tx: DbExecutor) => Promise<T>,
-  options: { prepare?: () => Promise<void>; replayed?: (db: DbExecutor, result: T) => Promise<void> } = {}): Promise<T> {
-  const { prepare, replayed } = options;
+  options: { prepare?: () => Promise<void>; replayed?: (db: DbExecutor, result: T) => Promise<void>; timings?: ServerTimings } = {}): Promise<T> {
+  const { prepare, replayed, timings } = options;
   if (request.key === undefined) { await prepare?.(); return db.transaction(work); }
   const scope = { workspaceId: request.workspaceId, actorKeyId: request.actorKeyId, path: request.path, key: request.key };
   const hash = await requestHash(body);
   const answer = async (tx: DbExecutor, state: ClaimState) => { const result = replay<T>(state, hash); await replayed?.(tx, result); return result; };
   if (prepare) {
-    const state = await claim(db, scope, hash);
+    const state = await timedStep(timings, 'claim-db', () => claim(db, scope, hash));
     if (state) return answer(db, state);
     try {
       await prepare();
-      return await db.transaction(async tx => { const result = await work(tx); await complete(tx, scope, result); return result; });
-    } catch (error) { await release(db, scope).catch(() => {}); throw error; }
+      return await timedStep(timings, 'admit-db', () => db.transaction(async tx => { const result = await work(tx); await complete(tx, scope, result); return result; }));
+    } catch (error) { await timedStep(timings, 'release-db', () => release(db, scope)).catch(() => {}); throw error; }
   }
   return db.transaction(async tx => {
     const state = await claim(tx, scope, hash);
