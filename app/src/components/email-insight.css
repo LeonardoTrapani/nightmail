@@ -74,8 +74,8 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev[data-fill] { flex: 1 1 0; min-height: 0; }
 .ev-toolbar { display: flex; flex: none; align-items: center; gap: var(--space-12); min-height: var(--control-height); }
 .ev-views { --fade-pad-x: var(--focus-reach); --fade-pad-y: var(--focus-reach); position: relative; display: flex; flex: 0 1 auto; align-items: center; gap: var(--space-2); min-width: 0; margin: calc(-1 * var(--focus-reach)); padding: var(--focus-reach); overflow-x: auto; }
-.ev-views__pill { position: absolute; top: var(--focus-reach); left: 0; height: var(--control-height); border-radius: var(--radius-sm); background: var(--color-layer-2); opacity: 0; pointer-events: none; }
-.ev-views__pill[data-animate] { transition: transform 200ms var(--ease-swap), width 200ms var(--ease-swap); }
+.ev-views__pill { position: absolute; top: var(--focus-reach); left: 0; width: 0; height: var(--control-height); border-radius: var(--radius-sm); background: var(--color-layer-2); opacity: 0; pointer-events: none; }
+.ev-views__pill[data-animate] { transition: left 200ms var(--ease-swap), width 200ms var(--ease-swap); }
 .ev-view { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-muted); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: color 100ms ease-out, transform 160ms var(--ease-out-strong); }
 .ev-view[aria-checked='true'] { color: var(--color-text); }
 @media (hover: hover) and (pointer: fine) { .ev-view:hover { color: var(--color-text); transition-duration: 0ms, 160ms; } }

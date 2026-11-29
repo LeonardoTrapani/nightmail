@@ -182,7 +182,7 @@ const PreviewClient = z.enum(clients).openapi('EmailPreviewClient');
 const previewOptions = {
   clients: z.array(PreviewClient).min(1).max(clients.length).refine(list => new Set<Client>(list).size === list.length, 'Select each client only once.').openapi({ uniqueItems: true }),
   theme: z.enum(['light', 'dark']),
-  device: z.enum(['desktop', 'mobile']).optional().describe('Viewport width in CSS pixels: mobile 390, desktop 800. Defaults to mobile for iOS, Android and Samsung Email; otherwise desktop.'),
+  device: z.enum(['desktop', 'mobile']).optional().describe('Viewport width in CSS pixels: mobile 375, desktop 800. Defaults to mobile for iOS, Android and Samsung Email; otherwise desktop.'),
 };
 export const EmailPreviewInput = z.union([
   z.object({ html: z.string().min(1).describe('HTML to preview, up to 256 KiB in UTF-8.'), ...previewOptions }).strict(),

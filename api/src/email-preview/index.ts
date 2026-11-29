@@ -150,7 +150,7 @@ function render(doc: Document, options: PreviewOptions, clipped: boolean): strin
   const metas = head.childNodes.filter((n): n is Element => 'tagName' in n && isMetaScheme(n));
   const schemes = metas.map(n => attrValue(n, 'content').toLowerCase().trim());
   const device = options.device ?? (/ios|android|samsung/.test(client) ? 'mobile' : 'desktop');
-  const ctx: CssContext = { client, theme: options.theme, width: device === 'mobile' ? 390 : 800,
+  const ctx: CssContext = { client, theme: options.theme, width: device === 'mobile' ? 375 : 800,
     lightOnly: schemes.some(s => /^(?:light only|only light)$/.test(s)), appleColorScheme: schemes.some(s => s.split(/\s+/).includes('dark')) };
   const viewport = ctx.width;
   if (client === 'samsung-email' && device === 'mobile' && body) {

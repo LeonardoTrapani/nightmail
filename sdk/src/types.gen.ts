@@ -1668,7 +1668,7 @@ export type EmailPreviewInput = {
     clients: Array<EmailPreviewClient>;
     theme: 'light' | 'dark';
     /**
-     * Viewport width in CSS pixels: mobile 390, desktop 800. Defaults to mobile for iOS, Android and Samsung Email; otherwise desktop.
+     * Viewport width in CSS pixels: mobile 375, desktop 800. Defaults to mobile for iOS, Android and Samsung Email; otherwise desktop.
      */
     device?: 'desktop' | 'mobile';
 } | {
@@ -1679,7 +1679,7 @@ export type EmailPreviewInput = {
     clients: Array<EmailPreviewClient>;
     theme: 'light' | 'dark';
     /**
-     * Viewport width in CSS pixels: mobile 390, desktop 800. Defaults to mobile for iOS, Android and Samsung Email; otherwise desktop.
+     * Viewport width in CSS pixels: mobile 375, desktop 800. Defaults to mobile for iOS, Android and Samsung Email; otherwise desktop.
      */
     device?: 'desktop' | 'mobile';
 };

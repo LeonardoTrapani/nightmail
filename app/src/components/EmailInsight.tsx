@@ -228,21 +228,29 @@ function IssuesButton({ caption, issues, classic }: { caption: string; issues: P
 
 type ViewOption = { value: string; label: string; count?: number; tone?: 'warning' | 'danger'; hint?: string }
 // The view switcher: one row of options with a pill that slides to the chosen one (200 ms; it lands without moving on
-// first paint). A phone scrolls the row sideways. Arrow keys move the choice, as in a radio group.
+// first paint and when an option's width changes: a count, the web font). A phone scrolls the row sideways. Arrow keys
+// move the choice, as in a radio group. The pill is placed by layout (left, top, width), which the browser snaps to
+// whole device pixels, as Tabs' marker is: placed by a transform it wasn't, and its edges smeared across a pixel.
 function ViewSwitcher({ value, options, onChange, loading }: { value: string; options: ViewOption[]; onChange: (value: string) => void; loading: boolean }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([])
-  const pill = useRef<HTMLSpanElement>(null), placed = useRef(false)
-  const index = options.findIndex(option => option.value === value)
+  const pill = useRef<HTMLSpanElement>(null), placed = useRef<{ left: number; top: number; width: number } | null>(null)
+  const index = options.findIndex(option => option.value === value), order = options.map(option => option.value).join('\n')
   useLayoutEffect(() => {
-    const marker = pill.current, button = refs.current[index]
-    if (!marker) return
-    if (!button) { marker.style.opacity = '0'; placed.current = false; return }
-    marker.toggleAttribute('data-animate', placed.current)
-    marker.style.opacity = '1'
-    marker.style.width = `${button.offsetWidth}px`
-    marker.style.transform = `translateX(${button.offsetLeft}px)`
-    placed.current = true
-  })
+    const place = (animate: boolean) => {
+      const marker = pill.current, button = refs.current[index]
+      if (!marker) return
+      const at = button ? { left: button.offsetLeft, top: button.offsetTop, width: button.offsetWidth } : null, was = placed.current
+      if (at && was && at.left === was.left && at.top === was.top && at.width === was.width) return
+      marker.toggleAttribute('data-animate', animate && Boolean(was && at))
+      placed.current = at
+      marker.style.opacity = at ? '1' : '0'
+      if (at) Object.assign(marker.style, { left: `${at.left}px`, top: `${at.top}px`, width: `${at.width}px` })
+    }
+    place(true)
+    const observer = new ResizeObserver(() => place(false))
+    for (const button of refs.current) if (button) observer.observe(button)
+    return () => observer.disconnect()
+  }, [index, order])
   const key = (event: KeyboardEvent, at: number) => {
     const next = ['ArrowRight', 'ArrowDown'].includes(event.key) ? (at + 1) % options.length : ['ArrowLeft', 'ArrowUp'].includes(event.key) ? (at + options.length - 1) % options.length : event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : null
     if (next === null) return
@@ -304,7 +312,7 @@ type Slot = { key: string; view: string; device: FrameDevice }
 type Column = Slot & { doc: string; scheme: FrameScheme }
 
 const GAP = 16
-// The phone width joins the desktop one only where both fit at FIT of their size or more (800 + 390 px at FIT).
+// The phone width joins the desktop one only where both fit at FIT of their size or more (800 + 375 px at FIT).
 const FIT = .9
 const BOTH_ROOM = Math.round((FRAME_WIDTH.desktop + GAP + FRAME_WIDTH.mobile) * FIT)
 
@@ -399,6 +407,12 @@ export function EmailViews({ source, previewSource, check, original, fill = fals
   const signature = ready ? wanted.map(column => `${column.key}:${frameKey(column.doc!, FRAME_WIDTH[column.device], column.scheme)}`).join(' ') : null
   const [shown, setShown] = useState<{ signature: string; columns: Column[] } | null>(null)
   if (signature && signature !== shown?.signature) setShown({ signature, columns: wanted as Column[] })
+  // Once the view on screen has its size, every other client's emulation is measured off screen, two at a time (the
+  // shown width first), so the first switch to any client swaps at once. A new source, width or theme drops what is
+  // still queued; the two in flight finish on their own.
+  const ahead = !ready ? [] : [...new Set<FrameDevice>([...slots.map(slot => slot.device), 'desktop', 'mobile'])].flatMap(on => !queries[on].data || queries[on].isPlaceholderData ? []
+    : CLIENTS.flatMap(item => { const doc = docs[on].get(item.clients[on]); return doc && !frameSize(doc, FRAME_WIDTH[on], 'light') ? [{ doc, width: FRAME_WIDTH[on], scheme: 'light' as const }] : [] })).slice(0, 2)
+  useFrameSizes(ahead)
 
   // Client options join the switcher once their counts are known, so no option moves after it appears. Where both
   // widths show, a client's count covers both.
