@@ -1,0 +1,39 @@
+[package]
+name = "nightmail-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone like ../fuzz: benchmark tooling, not part of the gateway workspace or its images.
+[workspace]
+
+[dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server"] }
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+# Copied from ../Cargo.toml [workspace.lints]: this crate is outside the workspace.
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+panic = "deny"
+todo = "deny"
+unwrap_used = "deny"
