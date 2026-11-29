@@ -38,6 +38,9 @@ export interface DispatcherOptions {
   gate?: GateState;
   /** Best-effort admission hints. Leases remain the durable source of truth. */
   priorityWake?: EventTarget;
+  /** Lease transactional mail only and end once none is due: a short run that serves an admission no run was going to see
+   *  (src/dispatch.ts PriorityLane). Marketing stays queued for the next ordinary run. */
+  priorityOnly?: boolean;
   onGate?: (state: GateState) => void | Promise<void>;
   /** Stop claiming new batches after this epoch millisecond; in-flight batches always finish. */
   until?: number;
@@ -644,7 +647,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   // The allowance became known or smaller: rows a lease returned unaffordable are now skipped.
   const tighter = (now: Allowance | undefined, before: Allowance | undefined) => !!now && (!before || now.marketing < before.marketing || now.transactional < before.transactional || now.customer < before.customer);
   const leaseAllowance = new WeakMap<Leased[], Allowance | undefined>();
-  const lease = async (priorityOnly = false, first = false) => {
+  const lease = async (priorityOnly = !!options.priorityOnly, first = false) => {
     if (options.stop?.()) return [];
     const now = Date.now();
     const txAt = txReadyAt(gate, now);
@@ -713,7 +716,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
     }
   };
   let first: Leased[];
-  try { first = await lease(false,true); } catch(error) { options.priorityWake?.removeEventListener(key,wake); throw error; }
+  try { first = await lease(undefined,true); } catch(error) { options.priorityWake?.removeEventListener(key,wake); throw error; }
   const normal = async () => {
     try {
       const lanes = first.length === lane.options.batchSize ? Math.max(1, options.lanes ?? 2) : 1;

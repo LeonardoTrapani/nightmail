@@ -1,7 +1,7 @@
 import { setTimeout } from 'node:timers/promises';
 import { Client } from 'pg';
 import { nodeLogFacetLane, nodeRuntime, postgresConnection } from './adapters/node.js';
-import { drain,drainJobs } from './dispatch.js';
+import { drain,drainJobs,PriorityLane } from './dispatch.js';
 import { refreshPoolQuotas, type GateState } from './sending/quota.js';
 import { refreshDeliverabilitySources } from './operator/glass-deliverability.js';
 import { jobConcurrency } from './core/jobs.js';
@@ -36,8 +36,10 @@ try {
   // the quota explicitly): separate processes do not share this gate.
   const gates = new Map<string, GateState>();
   // LISTEN requires a session connection, not a checked-out query/transaction connection. Losing
-  // this best-effort nudge only costs latency: ordinary leases still discover every due row.
-  const priorityWake = new EventTarget();
+  // this best-effort nudge only costs latency: ordinary leases still discover every due row. A wake for a partition with
+  // no run in progress starts a priority-only run at once, so a sign-in code never waits out a job drain, the idle sleep
+  // or another partition's run.
+  const priorityWake = new PriorityLane(runtime, gates);
   let listener: Client | undefined, lastListen = 0;
   for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => { stopped = true; });
   log('info', { code: 'RUNNER_READY', liveSesEnabled: runtime.config.liveEnabled });
@@ -89,7 +91,7 @@ try {
         if (!listener && Date.now() - lastListen >= 15000) {
           lastListen = Date.now();
           const client = new Client(postgresConnection(process.env.DATABASE_URL));
-          client.on('notification', msg => { if (msg.payload) priorityWake.dispatchEvent(new Event(msg.payload)); });
+          client.on('notification', msg => { if (msg.payload && !stopped) priorityWake.wake(msg.payload); });
           client.on('error', () => log('warn', { code: 'DISPATCH_LISTENER_FAILED', message: 'Priority wakes disconnected; ordinary leases continue.' }));
           client.on('end', () => { if (listener === client) listener = undefined; });
           try { await client.connect(); await client.query('LISTEN bane_priority'); listener = client; }
@@ -150,7 +152,7 @@ try {
         await setTimeout(5000);
       }
     }
-  } finally { stopped=true;await facets;await hooks;await general;await sampler;await sharedSetup;await publicStats;await display;await health;await sesCounts;await hourly;await sentRetention; await listener?.end(); await close(); }
+  } finally { stopped=true;await facets;await hooks;await general;await sampler;await sharedSetup;await publicStats;await display;await health;await sesCounts;await hourly;await sentRetention; await listener?.end(); await priorityWake.close(); await close(); }
 } catch (error) {
   logError(error, { code: error instanceof ApiError ? error.code : 'STARTUP_FAILED' });
   process.exitCode = 1;

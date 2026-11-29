@@ -46476,6 +46476,93 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
+  // A large campaign is queued and a sign-in code arrives: it goes next, ahead of the backlog, whether the account has room
+  // (normal contention) or only a few sends a second, and the whole campaign still goes out after it at no more than the
+  // quota. Through drain() and the runner's PriorityLane, as the Node runner dispatches.
+  for (const [label, rate, size] of [['normal contention', 40, BENCH ? 400 : 80], ['a tight quota', 4, BENCH ? 40 : 14]] as const) {
+    test(`a transactional email jumps a queued campaign backlog under ${label}`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
+        const { dispatchWakeKey } = await import('./src/sending/dispatcher.js'), { drain, PriorityLane } = await import('./src/dispatch.js');
+        const { SESv2Client, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
+        const list = ok(await local('POST', '/v1/lists', { name: unique('backlog') }), 201);
+        await db.query(`WITH contacts AS (INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent)
+          SELECT gen_random_uuid()::text,$1,'backlog-'||n||'@example.net','subscribed' FROM generate_series(1,$3::int)n RETURNING *)
+          INSERT INTO audience_list_members(workspace_id,list_id,contact_id) SELECT workspace_id,$2,id FROM contacts`, [runtime.config.workspaceId, list.id, size]);
+        const campaign = ok(await local('POST', '/v1/campaigns', { name: unique('backlog'), from: 'sender@example.com', subject: 'Campaign', html: '<p>Fixture</p>', audience: { listId: list.id } }), 201);
+        ok(await local('POST', `/v1/campaigns/${campaign.id}/send`, { revision: campaign.revision }), 202);
+        runtime.config.simulatedSes.maxSendRate = rate;
+        await run('campaign.run');
+        assert.equal((await db.query("SELECT count(*)::int AS n FROM sending_emails WHERE campaign_id=$1 AND status='queued'", [campaign.id])).rows[0].n, size);
+        const gates = new Map(), lane = new PriorityLane(runtime, gates);
+        let admitted = 0;
+        runtime.dispatch = async (region, account, _count, _kind, priority) => { if (priority) { admitted = Date.now(); lane.wake(dispatchWakeKey(region, account)); } };
+        const calls: { id: string; kind: string; at: number }[] = [];
+        let started!: () => void;
+        const first = new Promise<void>(resolve => { started = resolve; });
+        const send = SESv2Client.prototype.send;
+        t.mock.method(SESv2Client.prototype, 'send', function(this: InstanceType<typeof SESv2Client>, cmd: any) {
+          if (cmd instanceof SendEmailCommand) {
+            const tag = (name: string) => cmd.input.EmailTags!.find((t: { Name?: string }) => t.Name === name)!.Value!;
+            calls.push({ id: tag('bane_email_id'), kind: tag('bane_priority'), at: Date.now() }); started();
+          }
+          return Reflect.apply(send, this, [cmd]);
+        });
+        // The 'abuseSample' job pool: this scenario dispatches mail only, never other scenarios' leftover jobs.
+        const draining = drain(runtime, 20, 2, 60_000, gates, false, lane, 'abuseSample');
+        let receipt: Json;
+        try { await first; receipt = ok(await local('POST', '/v1/emails/send', mail()), 202); }
+        finally { await draining; await lane.close(); }
+        const tx = calls.findIndex(c => c.id === receipt.id);
+        assert.ok(tx > 0 && admitted > 0, 'The transactional email was sent.');
+        assert.ok(calls[tx]!.at - admitted < 500, `It went next, ${calls[tx]!.at - admitted} ms after admission, not after the campaign.`);
+        assert.ok(calls.length - 1 - tx >= size / 2, `Most of the campaign was still waiting behind it (${calls.length - 1 - tx} of ${size} sends after).`);
+        assert.equal(calls.filter(c => c.kind === 'marketing').length, size, 'The campaign drained in full afterward.');
+        assert.deepEqual((await db.query('SELECT status, count(*)::int AS n FROM sending_emails WHERE campaign_id=$1 GROUP BY 1', [campaign.id])).rows, [{ status: 'accepted', n: size }]);
+        // The borrowed slot is repaid: all size + 1 sends together still fit the quota (the gate's own target rate).
+        const target = rate * runtime.config.dispatch.rateFactor;
+        assert.ok(calls.at(-1)!.at - calls[0]!.at >= 1000 * (size - 1) / target - 60, `${size + 1} sends took ${calls.at(-1)!.at - calls[0]!.at} ms at ${target}/s.`);
+      });
+    });
+  }
+
+  test('a transactional admission with no dispatcher run in progress is sent at once, and marketing waits for the next drain', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
+      const { dispatchWakeKey } = await import('./src/sending/dispatcher.js'), { drain, PriorityLane } = await import('./src/dispatch.js');
+      const { SESv2Client, SendEmailCommand } = await import('@aws-sdk/client-sesv2');
+      const size = 30, list = ok(await local('POST', '/v1/lists', { name: unique('idle-lane') }), 201);
+      await db.query(`WITH contacts AS (INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent)
+        SELECT gen_random_uuid()::text,$1,'idle-lane-'||n||'@example.net','subscribed' FROM generate_series(1,$3::int)n RETURNING *)
+        INSERT INTO audience_list_members(workspace_id,list_id,contact_id) SELECT workspace_id,$2,id FROM contacts`, [runtime.config.workspaceId, list.id, size]);
+      const campaign = ok(await local('POST', '/v1/campaigns', { name: unique('idle-lane'), from: 'sender@example.com', subject: 'Campaign', html: '<p>Fixture</p>', audience: { listId: list.id } }), 201);
+      ok(await local('POST', `/v1/campaigns/${campaign.id}/send`, { revision: campaign.revision }), 202);
+      runtime.config.simulatedSes.maxSendRate = 50;
+      await run('campaign.run');
+      const gates = new Map(), lane = new PriorityLane(runtime, gates);
+      let admitted = 0;
+      runtime.dispatch = async (region, account, _count, _kind, priority) => { if (priority) { admitted = Date.now(); lane.wake(dispatchWakeKey(region, account)); } };
+      const calls: { id: string; at: number }[] = [];
+      const send = SESv2Client.prototype.send;
+      t.mock.method(SESv2Client.prototype, 'send', function(this: InstanceType<typeof SESv2Client>, cmd: any) {
+        if (cmd instanceof SendEmailCommand) calls.push({ id: cmd.input.EmailTags!.find((t: { Name?: string }) => t.Name === 'bane_email_id')!.Value!, at: Date.now() });
+        return Reflect.apply(send, this, [cmd]);
+      });
+      // The runner is between drains (draining jobs, idle, or running other partitions): nothing is listening for the wake.
+      const receipt = ok(await local('POST', '/v1/emails/send', mail()), 202);
+      await lane.close();
+      assert.deepEqual(calls.map(c => c.id), [receipt.id], 'A priority-only run sent the transactional email, and only it.');
+      assert.ok(calls[0]!.at - admitted < 1000, `Sent ${calls[0]!.at - admitted} ms after admission, without waiting for a drain cycle.`);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM sending_emails WHERE campaign_id=$1 AND status='queued'", [campaign.id])).rows[0].n, size, 'The campaign waits for an ordinary run.');
+      // The next drain starts while the lane's run holds the gate: it waits for that run, so the two never pace one gate at once.
+      const second = ok(await local('POST', '/v1/emails/send', mail()), 202);
+      const draining = drain(runtime, 20, 2, 60_000, gates, false, lane, 'abuseSample');
+      await lane.close(); await draining;
+      assert.equal(calls[1]?.id, second.id, 'The second transactional email went before the campaign.');
+      assert.deepEqual((await db.query('SELECT status, count(*)::int AS n FROM sending_emails WHERE campaign_id=$1 GROUP BY 1', [campaign.id])).rows, [{ status: 'accepted', n: size }]);
+      assert.equal(calls.length, size + 2);
+      assert.equal(gates.size, 1, 'One gate per partition, shared by the lane and drain.');
+    });
+  });
+
   test('a low-rate shard returns queued work instead of holding attempts behind a 50-recipient envelope', async t => {
     await simulatedSesFixture(t, async ({runtime,local,db}) => {
       const {dispatchDue} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js');

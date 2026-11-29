@@ -154,7 +154,11 @@ Commits `be8076e` → `7f82248` on `main`.
   evenly per recipient. The shared gate assigns each slot only when it opens: ready transactional
   mail goes before waiting marketing, without reserving rate for either stream. A transactional API
   admission nudges the active shard (Node: `LISTEN/NOTIFY`; Cloudflare: the existing DO wake) to
-  lease fresh transactional work without polling between sends. Existing provider calls finish;
+  lease fresh transactional work without polling between sends. On Node, a wake for a partition with no
+  run in progress (the runner draining jobs, idle, or running other partitions) starts a priority-only run
+  on that partition's gate at once (`PriorityLane` in `api/src/dispatch.ts`); `drain()` never runs a partition
+  beside it. On Cloudflare, a shard that hands off to a new shard count forwards a pending priority wake as
+  one. Existing provider calls finish;
   missed wakes and scheduled rows are still picked up by the ordinary fair per-owner batch lease.
   Grouped claims have a five-second pre-provider deadline. Longer waits stay queued; if preemption
   moves a slot beyond the deadline after claim, the uncalled message is requeued for another shard.

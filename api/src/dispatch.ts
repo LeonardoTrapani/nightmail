@@ -111,16 +111,61 @@ export async function dispatchPartitions(runtime: Runtime, recoverInterrupted = 
   if (result!.interrupted) log('error', { code: 'INTERRUPTED_PROVIDER_ATTEMPT', count: result!.interrupted });
   await wakeWebhooks(runtime,result!.n); return result!.partitions;
 }
+const partitionKey = (key: string) => { const at = key.indexOf(':'); return { accountId: key.slice(0, at) || undefined, region: key.slice(at + 1) }; };
+/**
+ * Node's transactional lane (src/runner.ts). A wake (a bane_priority notification: dispatchWakeKey of the admission's
+ * partition) reaches that partition's dispatcher run when one is going. When none is (the runner is draining jobs, idle,
+ * or running other partitions, each for up to its budget), the lane starts a priority-only run at once on the partition's
+ * gate instead of leaving the email for the next drain cycle. Pass it to drain() as its priorityWake: the drain's run and a
+ * priority run never share a gate at once, so the in-process pacing holds, and a wake that lands between the two is
+ * served when the drain's run ends rather than lost.
+ */
+export class PriorityLane extends EventTarget {
+  private readonly runs = new Map<string, Promise<unknown>>();
+  private readonly pending = new Set<string>();
+  constructor(private readonly runtime: Runtime, private readonly gates: Map<string, GateState>) { super(); }
+  wake(key: string) {
+    this.pending.add(key);
+    if (this.runs.has(key)) this.dispatchEvent(new Event(key));
+    else this.serve(key);
+  }
+  async gate(key: string) {
+    const { initialGate } = (await loadDispatcher())[0];
+    let gate = this.gates.get(key);
+    if (!gate) this.gates.set(key, gate = initialGate());
+    return gate;
+  }
+  private serve(key: string) {
+    const run = (async () => {
+      const [, { runDispatcher }] = await loadDispatcher();
+      const gate = await this.gate(key);
+      while (this.pending.delete(key)) await runDispatcher(this.runtime, { ...partitionKey(key), gate, lanes: 1, priorityOnly: true });
+    })().catch(error => log('warn', { code: error instanceof ApiError ? error.code : 'DISPATCHER_RUN_FAILED', ...partitionKey(key), priorityOnly: true })) // The next wake or ordinary run retries.
+      .finally(() => this.runs.delete(key));
+    this.runs.set(key, run);
+  }
+  /** One ordinary run for a partition: after any priority run on its gate, and a wake that arrived too late for it is served next. */
+  async exclusive<T>(key: string, work: () => Promise<T>): Promise<T> {
+    for (let busy = this.runs.get(key); busy; busy = this.runs.get(key)) await busy;
+    const run = work();
+    this.runs.set(key, run.catch(() => undefined));
+    try { return await run; }
+    finally { this.runs.delete(key); if (this.pending.has(key)) this.serve(key); }
+  }
+  async close() { while (this.runs.size) await Promise.allSettled(this.runs.values()); }
+}
 /** Jobs plus due mail for every account/region, in this process. Node runners and tests use this. */
 export async function drain(runtime: Runtime, limit = 20, concurrency = 2, maxDurationMs = 20000, gates = new Map<string, GateState>(), recoverInterrupted = true, priorityWake?: EventTarget, pool: import('./core/jobs.js').JobPool='all') {
   let processed = await drainJobs(runtime, limit, concurrency, maxDurationMs,pool);
   const partitions = await dispatchPartitions(runtime, recoverInterrupted);
   if (!partitions.length) return processed;
-  const [{ initialGate }, { runDispatcher }] = await loadDispatcher();
+  const [{ initialGate }, { runDispatcher, dispatchWakeKey }] = await loadDispatcher();
+  const lane = priorityWake instanceof PriorityLane ? priorityWake : undefined;
   const dispatch = async ({ accountId, region }: Partition) => {
-    const key = `${accountId ? `${accountId}:` : ''}${region}`;
-    const gate = gates.get(key) ?? initialGate(); gates.set(key, gate);
-    try { return (await runDispatcher(runtime, { accountId, region, gate, priorityWake, lanes: 1, until: Date.now() + Math.max(1, maxDurationMs) })).claimed; }
+    const key = dispatchWakeKey(region, accountId);
+    const gate = lane ? await lane.gate(key) : gates.get(key) ?? initialGate(); gates.set(key, gate);
+    const run = () => runDispatcher(runtime, { accountId, region, gate, priorityWake, lanes: 1, until: Date.now() + Math.max(1, maxDurationMs) });
+    try { return (await (lane ? lane.exclusive(key, run) : run())).claimed; }
     catch (error) {
       log('warn', { code: error instanceof ApiError ? error.code : 'DISPATCHER_RUN_FAILED', accountId, region }); // Retried on the next cycle.
       return 0;

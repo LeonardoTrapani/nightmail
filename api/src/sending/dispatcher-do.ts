@@ -43,6 +43,8 @@ export class DispatcherShard extends DurableObject<Env> {
   private pool?: Pool;
   private running = false;
   private priorityWake = new EventTarget();
+  // A priority wake arrived since the last run started: a resize hands it on as one, so the new shard's run serves it at once.
+  private priorityPending = false;
   private gate?: GateState;
   private identity?: Identity;
   private placementLogged = false;
@@ -89,7 +91,9 @@ export class DispatcherShard extends DurableObject<Env> {
       this.identity = identity;
     }
     // A priority wake reaches a run in progress at once, as before; the run keeps serving them until it ends.
-    if (this.running && url.searchParams.get('priority') === '1') {
+    const priority = url.searchParams.get('priority') === '1';
+    if (priority) this.priorityPending = true;
+    if (this.running && priority) {
       const { dispatchWakeKey } = await loadDeps();
       this.priorityWake.dispatchEvent(new Event(dispatchWakeKey(identity.region, identity.accountId)));
     }
@@ -137,6 +141,8 @@ export class DispatcherShard extends DurableObject<Env> {
     this.running = true;
     const started = Date.now(), wakeMs = this.wokenAt === undefined ? undefined : started - this.wokenAt;
     this.wokenAt = undefined;
+    const priority = this.priorityPending;
+    this.priorityPending = false;
     let deps: Awaited<ReturnType<typeof loadDeps>> | undefined, next: number | undefined;
     try {
       deps = await loadDeps();
@@ -186,7 +192,7 @@ export class DispatcherShard extends DurableObject<Env> {
           this.ctx.waitUntil(Promise.allSettled(targets.map(i => {
             const target: Identity = { accountId: identity.accountId, region: identity.region, shard: { index: i, count }, autoScale: true };
             const stub = this.env.DISPATCHER.get(this.env.DISPATCHER.idFromName(dispatcherName(target)), { locationHint: 'enam' });
-            return stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(identity.region)}&shard=${i}&count=${count}${identity.accountId ? `&account=${encodeURIComponent(identity.accountId)}` : ''}&auto=1`);
+            return stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(identity.region)}&shard=${i}&count=${count}${identity.accountId ? `&account=${encodeURIComponent(identity.accountId)}` : ''}${priority || this.priorityPending ? '&priority=1' : ''}&auto=1`);
           })));
         }
         next = undefined;
@@ -210,6 +216,7 @@ export class DispatcherShard extends DurableObject<Env> {
       }
       await this.closePool();
       next = Date.now() + RETRY_MS;
+      if (priority) this.priorityPending = true; // The retry still owes that wake.
     } finally {
       this.running = false;
     }
