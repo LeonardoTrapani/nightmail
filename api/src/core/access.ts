@@ -124,8 +124,8 @@ export function lastingRoute(method: string, path: string) {
   return (verb === 'POST' && /^\/v1\/(?:inbound\/)?webhooks$/.test(path)) || ((verb === 'PATCH' || verb === 'DELETE') && /^\/v1\/(?:inbound\/)?webhooks\/[^/]+$/.test(path))
     || /^\/v1\/(?:inbound\/)?webhooks\/[^/]+\/(?:rotate-secret|secret)$/.test(path) || (verb !== 'GET' && /^\/v1\/inboxes\/[^/]+\/app-passwords(?:\/[^/]+)?$/.test(path))
     || (verb !== 'GET' && /^\/v1\/inbound\/domains\/[^/]+(?:\/(?:enable|disable|hosts(?:\/[^/]+)?|subdomains(?:\/[^/]+)?))?$/.test(path)) || (verb === 'POST' && /^\/v1\/domains\/[^/]+\/receiving-host$/.test(path))
-    // Flows: saving one (createFlow, updateFlowDraft, flows/routes.ts).
-    || (verb === 'POST' && path === '/v1/flows') || (verb === 'PUT' && /^\/v1\/flows\/[^/]+\/draft$/.test(path));
+    // Flows: saving one or asking for its activation (createFlow, updateFlowDraft, requestFlowActivation; flows/routes.ts, activation.ts).
+    || (verb === 'POST' && path === '/v1/flows') || (verb === 'PUT' && /^\/v1\/flows\/[^/]+\/draft$/.test(path)) || (verb === 'POST' && /^\/v1\/flows\/[^/]+\/activate$/.test(path));
 }
 /**
  * Members and invitations (listing members, and listing, creating and revoking invitations) and the workspace's

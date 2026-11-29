@@ -4329,13 +4329,15 @@ describe('Public contract and authentication', () => {
     // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
     assert.deepEqual(unreleased, new Set(unreleasedOperations));
     const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt',
-      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation'];
+      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion'];
     for (const schema of theirs) {
       assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
     }
     assert.ok(registeredDocument.tags.some((tag: Json) => tag.name === 'Flows')); assert.ok(!published.tags.some((tag: Json) => tag.name === 'Flows'));
     assert.deepEqual(Object.keys(published.components.schemas), Object.keys(registeredDocument.components.schemas).filter(name => !theirs.includes(name)));
     for (const [id, destination] of dashboardReference) {
+      // Never published (false): its page answers as an unknown operation's does ('Flows activation' checks it).
+      if (destination === false) continue;
       for (const path of [`/docs/api/${id}`, `/docs/api/${id}/`, `/docs/api/${id}.html`, `/docs/operations/${id}.md`]) {
         let representationBytes: number | undefined;
         for (const agent of ['Mozilla/5.0', 'Googlebot', 'GPTBot']) for (const method of ['GET', 'HEAD']) {
@@ -15314,6 +15316,35 @@ describe('Contacts and explicit consent', () => {
 // Every shard's own server runs with flows off (NIGHTMAIL_FLOWS unset, and self-hosted): tests through it prove the off
 // answer. The rest switch flows on in an in-process hosted runtime only, inside the simulated fixture's transaction that
 // always rolls back, or in their own committed workspaces that they delete afterwards.
+// ---- Flows: committed workspaces, for requests that must really run at the same time (Flows inputs and Flows activation) ----
+// Two committed hosted workspaces with flows on and a full-access key each, for requests that must really run at the same
+// time (the simulated fixture's one transaction would serialize them). Every row they make is deleted afterwards.
+async function committedFlows(t: TestContext) {
+  const db = await fixtureDatabase(t);
+  const [{ createApp }, { nodeRuntime }, { digest }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./src/core/http.js')]);
+  const instance = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'on', ENABLE_LIVE_SES: 'false' }), app = createApp();
+  const workspaces = [unique('ws-flows-a'), unique('ws-flows-b')] as [string, string], keys: string[] = [];
+  cleanup(t, async () => {
+    await instance.close();
+    // Flows and their versions go only through the workspace eraser (migration 602 refuses any other deletion of a version).
+    const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
+    await db.query('BEGIN');
+    try { for (const w of workspaces) await eraseWorkspaceFlows(drizzle(db), w); await db.query('COMMIT'); } catch (cause) { await db.query('ROLLBACK'); throw cause; }
+    const tables = (await db.query(`SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables x USING (table_schema, table_name)
+      WHERE c.table_schema='public' AND c.column_name='workspace_id' AND x.table_type='BASE TABLE'`)).rows.map(r => r.table_name as string);
+    for (let pass = 0; pass < 3; pass++) for (const table of tables) await db.query(`DELETE FROM "${table}" WHERE workspace_id = ANY($1)`, [workspaces]).catch(() => {});
+    await db.query('DELETE FROM workspaces WHERE id = ANY($1)', [workspaces]);
+  });
+  assert.equal(instance.runtime.config.flows, true);
+  for (const w of workspaces) {
+    const secret = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$1,'fixture',$2,'fixture','["read","send","manage"]','[]')`, [w, await digest(secret)]);
+    keys.push(secret);
+  }
+  const call = (secret: string, method: string, path: string, body?: Json, headers: Record<string, string> = {}) => http(method, path, secret, body, headers, 10_000, PUBLIC_ORIGIN, request => app.fetch(request, instance.runtime));
+  return { db, runtime: instance.runtime, app, workspaces, keys: keys as [string, string], call };
+}
 describe('Flows inputs', () => {
   const rpcHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
   type On = Parameters<Parameters<typeof simulatedSesFixture>[1]>[0] & { identify: (body: Json, headers?: Record<string, string>) => Promise<Reply> };
@@ -15330,30 +15361,6 @@ describe('Flows inputs', () => {
   const subscribe = { status: 'subscribed', source: 'acceptance', policyVersion: 'v1', evidence: 'Synthetic fixture' };
   // An answer as a caller sees it, without the request ID each answer has its own of.
   const seen = (reply: Reply) => ({ status: reply.status, allow: reply.headers.get('allow'), body: reply.body?.error ? { ...reply.body, error: { ...reply.body.error, requestId: undefined } } : reply.body });
-  // Two committed hosted workspaces with flows on and a full-access key each, for requests that must really run at the same
-  // time (the simulated fixture's one transaction would serialize them). Every row they make is deleted afterwards.
-  async function committedFlows(t: TestContext) {
-    const db = await fixtureDatabase(t);
-    const [{ createApp }, { nodeRuntime }, { digest }] = await Promise.all([import('./src/app.js'), import('./src/adapters/node.js'), import('./src/core/http.js')]);
-    const instance = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'on', ENABLE_LIVE_SES: 'false' }), app = createApp();
-    const workspaces = [unique('ws-flows-a'), unique('ws-flows-b')] as [string, string], keys: string[] = [];
-    cleanup(t, async () => {
-      await instance.close();
-      const tables = (await db.query(`SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables x USING (table_schema, table_name)
-        WHERE c.table_schema='public' AND c.column_name='workspace_id' AND x.table_type='BASE TABLE'`)).rows.map(r => r.table_name as string);
-      for (let pass = 0; pass < 3; pass++) for (const table of tables) await db.query(`DELETE FROM "${table}" WHERE workspace_id = ANY($1)`, [workspaces]).catch(() => {});
-      await db.query('DELETE FROM workspaces WHERE id = ANY($1)', [workspaces]);
-    });
-    assert.equal(instance.runtime.config.flows, true);
-    for (const w of workspaces) {
-      const secret = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
-      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
-      await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$1,'fixture',$2,'fixture','["read","send","manage"]','[]')`, [w, await digest(secret)]);
-      keys.push(secret);
-    }
-    const call = (secret: string, method: string, path: string, body?: Json, headers: Record<string, string> = {}) => http(method, path, secret, body, headers, 10_000, PUBLIC_ORIGIN, request => app.fetch(request, instance.runtime));
-    return { db, runtime: instance.runtime, workspaces, keys: keys as [string, string], call };
-  }
   const track = (body: Json, key: string = unique('flows-event')) => ({ body, headers: { 'Idempotency-Key': key } });
   const eventCounts = async (db: pg.Client, w: string) => (await db.query(`SELECT (SELECT count(*) FROM flow_events WHERE workspace_id=$1)::int AS events, (SELECT count(*) FROM flow_input_receipts WHERE workspace_id=$1)::int AS receipts,
     (SELECT coalesce(sum(events), 0) FROM flow_input_usage WHERE workspace_id=$1)::int AS counted`, [w])).rows[0] as { events: number; receipts: number; counted: number };
@@ -16298,23 +16305,23 @@ describe('Flows validation', () => {
       const before = await counts();
       const first = (await check(definition())).result, again = (await check(definition())).result;
       assert.deepEqual(await counts(), before);
-      const base = await flowDigest(first.definition, first.templates, first.postalAddress);
+      const base = await flowDigest(first.definition, first.templates, first.postalAddress, {});
       assert.match(base, /^[0-9a-f]{64}$/);
-      assert.equal(await flowDigest(again.definition, again.templates, again.postalAddress), base);
-      assert.notEqual(await flowDigest({ ...first.definition, name: 'Welcome to Acme, again' }, first.templates, first.postalAddress), base);
-      assert.notEqual(await flowDigest(first.definition, first.templates, first.postalAddress + '\nSuite 2'), base);
+      assert.equal(await flowDigest(again.definition, again.templates, again.postalAddress, {}), base);
+      assert.notEqual(await flowDigest({ ...first.definition, name: 'Welcome to Acme, again' }, first.templates, first.postalAddress, {}), base);
+      assert.notEqual(await flowDigest(first.definition, first.templates, first.postalAddress + '\nSuite 2', {}), base);
       // Republishing the same words is still a new published revision, so the pinned copy changed.
       const revision = await publish(ids.upgrade, 'Ready to upgrade?', '<p>Upgrade when you are ready.</p>');
       const republished = definition(); republished.steps.upgrade.template.revision = revision;
       const after = (await check(republished)).result;
       assert.deepEqual(after.issues, []);
-      assert.notEqual(await flowDigest(after.definition, after.templates, after.postalAddress), base);
+      assert.notEqual(await flowDigest(after.definition, after.templates, after.postalAddress, {}), base);
       // A republished copy with new words, under an unchanged definition: only the template moved the digest.
       const pinned = after.templates;
       await publish(ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>');
       const moved = (await check(republished)).result;
       assert.equal(moved.templates.tip.published.subject, 'Two useful shortcuts');
-      assert.notEqual(await flowDigest(after.definition, moved.templates, after.postalAddress), await flowDigest(after.definition, pinned, after.postalAddress));
+      assert.notEqual(await flowDigest(after.definition, moved.templates, after.postalAddress, {}), await flowDigest(after.definition, pinned, after.postalAddress, {}));
     });
   });
 });
@@ -16459,7 +16466,7 @@ describe('Flows definitions', () => {
       assert.deepEqual([ok(await simulate({ until: at(1) })).truncated, ok(await simulate({ until: at(1) })).timeline.length], [true, 2]);
       // The digest is what an approval binds: the same read gives the same one, a republished template another.
       const checked = await validateDefinition(runtime, runtime.db, wid, definition());
-      assert.equal(free.digest, await flowDigest(checked.definition!, checked.templates, checked.postalAddress)); assert.equal(tagged.digest, free.digest);
+      assert.equal(free.digest, await flowDigest(checked.definition!, checked.templates, checked.postalAddress, checked.topics)); assert.equal(tagged.digest, free.digest);
       assert.deepEqual(await rows(), before, 'simulating writes nothing');
       // A stale revision, and a draft that does not validate, are refused.
       error(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 2, clock: at(0) }), 409, 'VERSION_CONFLICT');
@@ -16600,6 +16607,821 @@ describe('Flows definitions', () => {
       const [flows, other] = [await http(method, path, key.secret, big, { 'if-match': '1' }), await http(method, path.replace('/v1/flows', '/v1/flowsx'), key.secret, big, { 'if-match': '1' })];
       assert.deepEqual([flows.status, flows.body.error.code, flows.body.error.message], [other.status, other.body.error.code, other.body.error.message], path);
     }
+  });
+});
+
+// ---- Flows activation (src/flows/activation.ts): the human gate in front of a flow's mail ----
+describe('Flows activation', () => {
+  const rpcHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
+  type Fixture = Parameters<Parameters<typeof flowsFixture>[1]>[0];
+  type On = Fixture & { flow: Json; ask: (body?: Json, flowId?: string, headers?: Record<string, string>) => Promise<Reply>; confirm: (flowId: string, reviewId: string, digest: string, headers?: Record<string, string>) => Promise<Reply>;
+    review: (flowId: string, reviewId: string, headers?: Record<string, string>) => Promise<Reply>; facts: (flowId?: string) => Promise<Json> };
+  // The validation fixture's workspace (Hosted, a verified sender, three published templates) with the switch on and one
+  // draft flow of the welcome definition. The fixture's own session is the workspace's owner, in the dashboard. All rolls back.
+  async function activationOn(t: TestContext, scenario: (fixture: On) => Promise<void>) {
+    await flowsFixture(t, async fixture => {
+      const { local, db, wid, runtime, definition } = fixture;
+      runtime.config.flows = true;
+      cleanup(t, async () => { runtime.config.flows = false; });
+      const flow = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      const facts = async (flowId = flow.id) => ({ ...(await db.query('SELECT state, live_version, revision, trigger_key FROM flows WHERE workspace_id=$1 AND id=$2', [wid, flowId])).rows[0],
+        versions: Number((await db.query('SELECT count(*) FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [wid, flowId])).rows[0].count),
+        open: (await db.query('SELECT id FROM flow_reviews WHERE workspace_id=$1 AND flow_id=$2 AND consumed_at IS NULL', [wid, flowId])).rows.map(r => r.id) });
+      await scenario({ ...fixture, flow, facts,
+        ask: (body = { revision: 1 }, flowId = flow.id, headers = {}) => local('POST', `/v1/flows/${flowId}/activate`, body, undefined, headers),
+        confirm: (flowId, reviewId, digest, headers = {}) => local('POST', `/v1/flows/${flowId}/approvals/${reviewId}/confirm`, { digest }, undefined, headers),
+        review: (flowId, reviewId, headers = {}) => local('GET', `/v1/flows/${flowId}/approvals/${reviewId}`, undefined, undefined, headers) });
+    });
+  }
+  // The owner's MCP sign-in (read, send and manage), and an agent token it delegates, as the fixture's request sends them.
+  async function signedIn(request: typeof http) {
+    const { mintResourceToken } = await import('./scripts/fixture-issuer.js');
+    const issued = mintResourceToken(`${PUBLIC_ORIGIN}/mcp`, manager!.userId, 'bane:read bane:send bane:manage offline_access');
+    ok(await request('POST', '/mcp', issued.token, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders));
+    const minted = ok(await request('POST', '/mcp?codemode=false', issued.token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'createAgentToken', arguments: { confirm: true, body: { permissions: ['read', 'send', 'manage'], expiresInSeconds: 3600, domains: [], purpose: unique('flows') } } } }, rpcHeaders)).result;
+    assert.equal(minted.isError, false, redact(minted)); secrets.add(minted.structuredContent.token);
+    return { issued, agentToken: minted.structuredContent.token as string };
+  }
+  // A signed-in person of the fixture workspace with this role, as a cookie.
+  async function person(db: pg.Client, workspaceId: string, role: 'owner' | 'admin' | 'member') {
+    const issuer = process.env.ACCOUNT_ISSUER ?? 'https://account.anoma.ly', userId = unique('flows-person'), token = createHash('sha256').update(randomUUID()).digest('base64url'), email = `${userId}@${AUTH_DOMAIN}`;
+    secrets.add(token);
+    await db.query('INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,$1,$2,true)', [userId, email]);
+    await db.query('INSERT INTO nightmail_oidc_identities VALUES($1,$2,$3)', [issuer, userId, userId]);
+    await db.query("INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,expires_at) VALUES($1,$2,$3,$2,$4,now()+interval '1 hour')", [createHash('sha256').update(token).digest('hex'), userId, issuer, email]);
+    await db.query('INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,$4)', [randomUUID(), userId, workspaceId, role]);
+    return { userId, cookie: `${COOKIE_NAME}=${token}` };
+  }
+
+  test('switched off, every activation route answers as a path no route answers', async t => {
+    const key = await keyFixture(t);
+    for (const [method, path, body] of [['POST', '/v1/flows/flw_1/activate', { revision: 1 }], ['POST', '/v1/flows/flw_1/pause'], ['GET', '/v1/flows/flw_1/versions/1'], ['GET', '/v1/flows/flw_1/versions/1/emails/welcome'],
+      ['GET', '/v1/flows/flw_1/approvals/frv_1'], ['GET', '/v1/flows/flw_1/approvals/frv_1/emails/welcome'], ['POST', '/v1/flows/flw_1/approvals/frv_1/confirm', { digest: '0'.repeat(64) }]] as [string, string, Json?][]) {
+      for (const credential of [key.secret, undefined]) {
+        const [flows, other] = [await http(method, path, credential, body), await http(method, path.replace('/v1/flows', '/v1/flowsx'), credential, body)];
+        assert.equal(flows.status, credential ? 404 : 401, path);
+        assert.deepEqual([flows.body.error.code, flows.body.error.message], [other.body.error.code, other.body.error.message], path);
+      }
+      // A signed-in owner in the dashboard, from its own origin and from none, gets what the sibling path gives.
+      if (path.includes('/approvals/')) for (const headers of [{ cookie: manager!.cookie, origin: PUBLIC_ORIGIN }, { cookie: manager!.cookie }] as Record<string, string>[]) {
+        const [flows, other] = [await http(method, path, undefined, body, headers), await http(method, path.replace('/v1/flows', '/v1/flowsx'), undefined, body, headers)];
+        assert.deepEqual([flows.status, flows.body.error?.code, flows.body.error?.message], [other.status, other.body.error?.code, other.body.error?.message], `${path} ${headers.origin ? 'with' : 'without'} Origin`);
+      }
+    }
+  });
+
+  test('switched on, a request makes a review and activates nothing; it carries the digest, the subjects with their fallbacks, the pilot limits and a link that confers nothing', async t => {
+    await activationOn(t, async ({ ask, local, flow, facts, request }) => {
+      const simulated = ok(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: '2026-11-29T09:00:00Z' }));
+      error(await ask({ revision: 1, digest: '0'.repeat(64) }), 409, 'FLOW_DIGEST_MISMATCH');
+      error(await ask({ revision: 2 }), 409, 'VERSION_CONFLICT');
+      const asked = ok(await ask({ revision: 1, digest: simulated.digest }), 202);
+      assert.deepEqual({ ...asked, reviewId: undefined, expiresAt: undefined }, { reviewId: undefined, expiresAt: undefined, reviewUrl: `${PUBLIC_ORIGIN}/flows/${flow.id}/review/${asked.reviewId}`, digest: simulated.digest,
+        firstSubjects: [{ node: 'welcome', subject: 'Welcome, there' }, { node: 'upgrade', subject: 'Ready to upgrade?' }, { node: 'tip', subject: 'One useful shortcut' }],
+        limits: { enrollments: { cap: 30, used: 0 }, sendsPerEnrollment: 3, maxSends: 90, maxSpend: '0.018' }, caps: { perContact24h: 1, perFlow24h: 30 }, estimatedReach: null });
+      assert.ok(Math.abs(Date.parse(asked.expiresAt) - Date.now() - 86_400_000) < 60_000);
+      assert.deepEqual(await facts(), { state: 'draft', live_version: null, revision: 1, trigger_key: null, versions: 0, open: [asked.reviewId] });
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}`)).pendingReview, { id: asked.reviewId, kind: 'activate', expiresAt: asked.expiresAt, reviewUrl: asked.reviewUrl });
+      // The link is a dashboard page: without a session it is nothing.
+      assert.equal((await request('GET', `/v1/flows/${flow.id}/approvals/${asked.reviewId}`)).status, 401);
+      // A repeat with one key is the same review; a new request replaces the open one.
+      const key = { 'Idempotency-Key': unique('flows-activate') }, keyed = ok(await ask({ revision: 1 }, undefined, key), 202);
+      assert.equal(ok(await ask({ revision: 1 }, undefined, key), 202).reviewId, keyed.reviewId);
+      assert.deepEqual((await facts()).open, [keyed.reviewId]);
+      assert.equal(ok(await local('GET', `/v1/flows/${flow.id}/approvals/${asked.reviewId}`)).state, 'consumed');
+    });
+  });
+
+  test('switched on, only a signed-in owner or admin in the dashboard, from its own origin, reads a review or confirms one', async t => {
+    await activationOn(t, async ({ ask, confirm, local, request, flow, facts, db, wid, runtime }) => {
+      const asked = ok(await ask(), 202), confirmPath = `/v1/flows/${flow.id}/approvals/${asked.reviewId}/confirm`, readPath = `/v1/flows/${flow.id}/approvals/${asked.reviewId}`, body = { digest: asked.digest };
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('flows-manage'), permissions: ['read', 'send', 'manage'] }), 201); secrets.add(key.secret);
+      const { getMcpGrantActor } = await import('./src/mcp/auth.js'), { dispatchAsActor } = await import('./src/auth/keys.js'), { createApp } = await import('./src/app.js');
+      const { issued, agentToken } = await signedIn(request), minted = { structuredContent: { token: agentToken } };
+      const signIn = (await getMcpGrantActor(runtime, 'mcp_' + issued.consentId, wid))!, app = createApp();
+      const asSignIn = (method: string, path: string, payload?: Json) => dispatchAsActor(app, new Request(`${PUBLIC_ORIGIN}${path}`, { method, headers: { 'content-type': 'application/json', origin: PUBLIC_ORIGIN }, ...payload ? { body: JSON.stringify(payload) } : {} }), runtime, signIn, { requestId: 'req_' + '0'.repeat(32), clientIp: null, userAgent: null });
+      const [admin, member] = [await person(db, wid, 'admin'), await person(db, wid, 'member')];
+      const before = await facts();
+      const refused = async (label: string, reply: Reply | Response, status: number, code: string) => {
+        const answer = reply instanceof Response ? { status: reply.status, body: await reply.json() as Json } : reply;
+        assert.deepEqual([answer.status, answer.body.error?.code], [status, code], label);
+        assert.deepEqual(await facts(), before, `${label} changed nothing`);
+      };
+      for (const [method, path, payload] of [['GET', readPath], ['POST', confirmPath, body]] as [string, string, Json?][]) {
+        await refused(`API key ${method}`, await request(method, path, key.secret, payload), 403, 'DASHBOARD_AUTH_REQUIRED');
+        await refused(`agent token ${method}`, await request(method, path, minted.structuredContent.token, payload), 403, 'DASHBOARD_AUTH_REQUIRED');
+        await refused(`MCP sign-in ${method}`, await asSignIn(method, path, payload), 403, 'DASHBOARD_AUTH_REQUIRED');
+        await refused(`member ${method}`, await request(method, path, undefined, payload, { cookie: member.cookie, origin: PUBLIC_ORIGIN }), 403, 'PERMISSION_DENIED');
+      }
+      // Not an MCP tool in either form: no per-operation tool, and no action of the grouped flows tool, which describe_tool and a call refuse.
+      const rpc = async (path: string, method: string, params: Json) => ok(await request('POST', path, issued.token, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders)).result;
+      for (const name of ['approveFlowActivation', 'getFlowActivationReview', 'getFlowActivationReviewEmail']) assert.equal((await rpc('/mcp?codemode=false', 'tools/call', { name, arguments: { flowId: flow.id, reviewId: asked.reviewId, body } })).structuredContent.error.code, 'TOOL_UNAVAILABLE', name);
+      const grouped = (await rpc('/mcp', 'tools/list', {})).tools.find((tool: Json) => tool.name === 'flows'), actions = new Set<string>();
+      const walk = (value: unknown): void => { if (Array.isArray(value)) value.forEach(walk); else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) { if (k === 'action' && v && typeof v === 'object') for (const a of [(v as Json).const, ...(v as Json).enum ?? []]) if (typeof a === 'string') actions.add(a); walk(v); } };
+      walk(grouped.inputSchema);
+      assert.ok(actions.has('requestActivation') && actions.has('versionEmail'), [...actions].join(' '));
+      assert.deepEqual([...actions].filter(a => /approv|confirm|review/i.test(a)), []);
+      for (const action of ['approve', 'confirm', 'review', 'approveFlowActivation', 'getFlowActivationReview']) {
+        assert.equal((await rpc('/mcp', 'tools/call', { name: 'describe_tool', arguments: { resource: 'flows', action } })).isError, true, `describe_tool ${action}`);
+        assert.equal((await rpc('/mcp', 'tools/call', { name: 'flows', arguments: { action, flowId: flow.id, reviewId: asked.reviewId, body, confirm: true } })).isError, true, `flows ${action}`);
+      }
+      assert.deepEqual(await facts(), before, 'the grouped tool changed nothing');
+      // The owner's own cookie from another site, and the support platform's binding acting with it, are refused too.
+      await refused('cross-origin', await request('POST', confirmPath, undefined, body, { cookie: manager!.cookie, origin: 'https://evil.example' }), 403, 'CSRF_ORIGIN_INVALID');
+      await refused('no Origin', await request('POST', confirmPath, undefined, body, { cookie: manager!.cookie }), 403, 'CSRF_ORIGIN_INVALID');
+      runtime.platformCaller = 'bane-support';
+      try { await refused('support platform', await confirm(flow.id, asked.reviewId, asked.digest), 403, 'DASHBOARD_AUTH_REQUIRED'); } finally { delete runtime.platformCaller; }
+      // A member promoted after the review was made reads it and could confirm it; an admin demoted after it was made cannot.
+      // (A demotion that commits while a confirmation waits for the flow: 'concurrently, a person demoted ...' below.)
+      await db.query("UPDATE workspace_members SET role='admin' WHERE workspace_id=$1 AND user_id=$2", [wid, member.userId]);
+      assert.equal(ok(await request('GET', readPath, undefined, undefined, { cookie: member.cookie, origin: PUBLIC_ORIGIN })).state, 'open');
+      await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [wid, member.userId]);
+      const demoted = await person(db, wid, 'admin');
+      await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [wid, demoted.userId]);
+      await refused('demoted admin', await request('POST', confirmPath, undefined, body, { cookie: demoted.cookie, origin: PUBLIC_ORIGIN }), 403, 'PERMISSION_DENIED');
+      const shown = ok(await request('GET', readPath, undefined, undefined, { cookie: admin.cookie, origin: PUBLIC_ORIGIN }));
+      assert.deepEqual([shown.state, shown.kind, shown.digest, shown.flowName, shown.from, shown.trigger, shown.requestedBy.credential, shown.enrolledNow], ['open', 'activate', asked.digest, 'Welcome to Acme', 'team@flows.invalid', { type: 'event', name: 'user.signed_up' }, 'dashboard', 0]);
+      assert.deepEqual(shown.steps.map((s: Json) => [s.node, s.type, s.subject ?? s.duration ?? null]), [['welcome', 'send', 'Welcome, {{firstName}}'], ['waitTwo', 'wait', 'P2D'], ['upgrade', 'send', 'Ready to upgrade?'], ['waitThree', 'wait', 'P3D'], ['tip', 'send', 'One useful shortcut'], ['done', 'exit', null]]);
+      // An admin confirms it.
+      const done = ok(await request('POST', confirmPath, undefined, body, { cookie: admin.cookie, origin: PUBLIC_ORIGIN }));
+      assert.deepEqual([done.activeVersion, done.digest], [1, asked.digest]);
+      assert.deepEqual(await facts(), { state: 'active', live_version: 1, revision: 1, trigger_key: 'user.signed_up', versions: 1, open: [] });
+      const [stored] = (await db.query('SELECT approved_by, authority FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [wid, flow.id])).rows;
+      assert.deepEqual([stored.approved_by, stored.authority.actorKeyId, stored.authority.requestedBy.credential], [admin.userId, `user_${admin.userId}`, 'dashboard']);
+      assert.equal(Number((await db.query("SELECT count(*) FROM audit_events WHERE workspace_id=$1 AND action='flow.activate'", [wid])).rows[0].count), 1);
+    });
+  });
+
+  test('switched on, a confirmation is refused for a wrong digest, an expired, consumed or foreign review, an edited draft or a republished template, and changes nothing', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, facts, db, ids, publish, definition }) => {
+      const fails = async (label: string, reply: Reply, status: number, code: string, flowId = flow.id) => { const before = await facts(flowId); error(reply, status, code); assert.deepEqual(await facts(flowId), before, label); };
+      let asked = ok(await ask(), 202);
+      await fails('wrong digest', await confirm(flow.id, asked.reviewId, 'f'.repeat(64)), 409, 'FLOW_REVIEW_STALE');
+      await db.query("UPDATE flow_reviews SET expires_at=now()-interval '1 second' WHERE id=$1", [asked.reviewId]);
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'expired');
+      await fails('expired', await confirm(flow.id, asked.reviewId, asked.digest), 409, 'FLOW_REVIEW_EXPIRED');
+      // Another flow's review under this flow, and another workspace's, are not found.
+      const second = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      asked = ok(await ask(), 202);
+      await fails('another flow', await confirm(second.id, asked.reviewId, asked.digest), 404, 'NOT_FOUND', second.id);
+      const other = unique('flows-other'), theirs = 'flw_' + randomUUID().replaceAll('-', ''), theirReview = 'frv_' + randomUUID().replaceAll('-', '');
+      await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [other]);
+      await db.query("INSERT INTO flows(workspace_id,id,name,draft,created_by) VALUES ($1,$2,'Theirs',$3,'k')", [other, theirs, JSON.stringify(definition())]);
+      await db.query("INSERT INTO flow_reviews(workspace_id,id,flow_id,kind,revision,digest,requester,expires_at) VALUES ($1,$2,$3,'activate',1,$4,'{\"keyId\":\"k\",\"credential\":\"apiKey\"}',now()+interval '1 hour')", [other, theirReview, theirs, asked.digest]);
+      for (const path of [`/v1/flows/${theirs}/approvals/${theirReview}`, `/v1/flows/${flow.id}/approvals/${theirReview}`]) error(await local('GET', path), 404, 'NOT_FOUND');
+      await fails('another workspace', await confirm(theirs, theirReview, asked.digest), 404, 'NOT_FOUND');
+      assert.equal((await db.query('SELECT state FROM flows WHERE id=$1', [theirs])).rows[0].state, 'draft');
+      for (const [method, path] of [['POST', `/v1/flows/${theirs}/activate`], ['POST', `/v1/flows/${theirs}/pause`], ['GET', `/v1/flows/${theirs}/versions/1`]]) error(await local(method, path, method === 'POST' && path.endsWith('activate') ? { revision: 1 } : undefined), 404, 'NOT_FOUND');
+      // The draft edited after the request: stale, as the review now says.
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: { ...definition(), name: 'Edited after the request' } }, undefined, { 'if-match': '1' }));
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'stale');
+      await fails('edited draft', await confirm(flow.id, asked.reviewId, asked.digest), 409, 'FLOW_REVIEW_STALE');
+      // A template republished after the request (same revision of the draft, other content): stale.
+      asked = ok(await ask({ revision: 2 }), 202);
+      await publish(ids.upgrade, 'Ready to upgrade?', '<p>Upgrade today, it is cheaper.</p>');
+      const edited = definition(); edited.name = 'Edited after the request';
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'stale');
+      const republished = await confirm(flow.id, asked.reviewId, asked.digest);
+      assert.deepEqual(republished.body.error?.details?.map((i: Json) => i.code), ['TEMPLATE_REVISION_CHANGED']);
+      await fails('republished template', republished, 409, 'FLOW_REVIEW_STALE');
+      // A consumed review: confirmed once, then again.
+      const fresh = (await db.query('SELECT published_revision FROM campaign_templates WHERE id=$1', [ids.upgrade])).rows[0].published_revision;
+      edited.steps.upgrade.template.revision = fresh;
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: edited }, undefined, { 'if-match': '2' }));
+      asked = ok(await ask({ revision: 3 }), 202);
+      ok(await confirm(flow.id, asked.reviewId, asked.digest));
+      await fails('consumed', await confirm(flow.id, asked.reviewId, asked.digest), 409, 'FLOW_REVIEW_CONSUMED');
+    });
+  });
+
+  test('switched on, a version keeps its own copy: a later republish does not reach it, a second activation is version 2, and no version can be changed or deleted', async t => {
+    await activationOn(t, async ({ ask, confirm, local, flow, db, wid, ids, publish, definition }) => {
+      const first = ok(await ask(), 202);
+      ok(await confirm(flow.id, first.reviewId, first.digest));
+      const v1 = ok(await local('GET', `/v1/flows/${flow.id}/versions/1`));
+      assert.deepEqual([v1.version, v1.digest, v1.definition, v1.emails.map((e: Json) => [e.node, e.subject])], [1, first.digest, definition(), [['welcome', 'Welcome, {{firstName}}'], ['upgrade', 'Ready to upgrade?'], ['tip', 'One useful shortcut']]]);
+      const live = ok(await local('GET', `/v1/flows/${flow.id}`));
+      assert.deepEqual([live.state, live.live, live.pendingReview], ['active', { version: 1, digest: first.digest, publishedAt: v1.publishedAt }, null]);
+      // The tip template is republished: version 1 still sends what was approved.
+      const tip = await publish(ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>');
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1`)), v1);
+      // The draft follows the template and is activated again: version 2, and version 1 as it was.
+      const next = definition(); next.steps.tip.template.revision = tip;
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: next }, undefined, { 'if-match': '1' }));
+      const second = ok(await ask({ revision: 2 }), 202);
+      assert.deepEqual([ok(await confirm(flow.id, second.reviewId, second.digest)).activeVersion, second.digest === first.digest], [2, false]);
+      assert.equal(ok(await local('GET', `/v1/flows/${flow.id}/versions/2`)).emails[2].subject, 'Two useful shortcuts');
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1`)), v1);
+      error(await local('GET', `/v1/flows/${flow.id}/versions/3`), 404, 'NOT_FOUND');
+      // The database refuses a change to a stored version, its deletion, a TRUNCATE and the deletion of its flow, unless the
+      // transaction erases this workspace (eraseWorkspaceFlows); even then a version is never changed or truncated.
+      const refusedBy = async (label: string, statements: string[], pattern: RegExp) => {
+        await db.query('SAVEPOINT flow_version_write');
+        try { for (const [i, statement] of statements.entries()) i < statements.length - 1 ? await db.query(statement, statement.includes('$1') ? [wid, flow.id] : []) : await assert.rejects(db.query(statement, statement.includes('$1') ? [wid, flow.id] : []), pattern, label); }
+        finally { await db.query('ROLLBACK TO SAVEPOINT flow_version_write'); }
+      };
+      const update = "UPDATE flow_versions SET digest=repeat('0',64) WHERE workspace_id=$1 AND flow_id=$2", remove = 'DELETE FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2';
+      const erasing = (workspace: string) => `SELECT set_config('nightmail.erasing_workspace', '${workspace}', true)`;
+      await refusedBy('update', [update], /never changed or deleted/);
+      await refusedBy('delete', [remove], /never changed or deleted/);
+      await refusedBy('truncate', ['TRUNCATE flow_versions'], /never changed or deleted/);
+      await refusedBy('truncate flows cascade', ['TRUNCATE flows CASCADE'], /never changed or deleted/);
+      await refusedBy('delete its flow', ['DELETE FROM flows WHERE workspace_id=$1 AND id=$2'], /foreign key/);
+      await refusedBy('erasing another workspace', [erasing('ws_someone_else'), remove], /never changed or deleted/);
+      await refusedBy('update while erasing this one', [erasing(wid), update], /never changed or deleted/);
+      await refusedBy('truncate while erasing this one', [erasing(wid), 'TRUNCATE flow_versions'], /never changed or deleted/);
+      // A setting that reads '' (as one set and ended does) names no workspace, not even a row whose workspace ID is empty.
+      await refusedBy('an empty setting', ["INSERT INTO flows(workspace_id,id,name,draft,created_by) VALUES ('','flw_empty','Empty','{}','k')",
+        "INSERT INTO flow_versions SELECT '','flw_empty',version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at FROM flow_versions WHERE workspace_id='" + wid + "' AND flow_id='" + flow.id + "' AND version=1",
+        erasing(''), "DELETE FROM flow_versions WHERE workspace_id=''"], /never changed or deleted/);
+      assert.equal(Number((await db.query('SELECT count(*) FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [wid, flow.id])).rows[0].count), 2);
+    });
+  });
+
+  test('switched on, the eleventh active flow on one event is refused', async t => {
+    await activationOn(t, async ({ ask, confirm, flow, facts, db, wid, definition }) => {
+      for (let i = 0; i < 10; i++) await db.query("INSERT INTO flows(workspace_id,id,name,state,draft,live_version,trigger_kind,trigger_key,created_by) VALUES ($1,$2,'Busy','active',$3,1,'event','user.signed_up','k')", [wid, `flw_busy${i}_${randomUUID().replaceAll('-', '')}`, JSON.stringify(definition())]);
+      const asked = ok(await ask(), 202), before = await facts();
+      error(await confirm(flow.id, asked.reviewId, asked.digest), 409, 'TRIGGER_FLOW_LIMIT');
+      assert.deepEqual(await facts(), before);
+      // One of them paused: there is room again.
+      await db.query("UPDATE flows SET state='paused' WHERE workspace_id=$1 AND id IN (SELECT id FROM flows WHERE workspace_id=$1 AND name='Busy' LIMIT 1)", [wid]);
+      assert.equal(ok(await confirm(flow.id, asked.reviewId, asked.digest)).activeVersion, 1);
+    });
+  });
+
+  test('switched on, a key or an agent token pauses at once, a draft cannot be paused, and resuming needs a new review a person confirms, on the live version only', async t => {
+    await activationOn(t, async ({ ask, confirm, local, request, flow, facts, definition }) => {
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('flows-pause'), permissions: ['read', 'send', 'manage'] }), 201); secrets.add(key.secret);
+      const draft = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      error(await request('POST', `/v1/flows/${draft.id}/pause`, key.secret), 409, 'FLOW_NOT_ACTIVE');
+      error(await ask({ revision: 1, resumeVersion: 1 }), 409, 'FLOW_NOT_PAUSED');
+      const first = ok(await ask(), 202); ok(await confirm(flow.id, first.reviewId, first.digest));
+      // A temporary agent token stops mail at once, but cannot ask for it to start again (that outlives it).
+      const { agentToken } = await signedIn(request);
+      assert.deepEqual(ok(await request('POST', `/v1/flows/${flow.id}/pause`, agentToken)), { state: 'paused', held: 0, inFlight: 0 });
+      assert.deepEqual(ok(await request('POST', `/v1/flows/${flow.id}/pause`, key.secret)), { state: 'paused', held: 0, inFlight: 0 });
+      error(await request('POST', `/v1/flows/${flow.id}/activate`, agentToken, { revision: 1, resumeVersion: 1 }), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
+      await local('POST', `/v1/flows/${flow.id}/approvals/x/confirm`, { digest: 'f'.repeat(64) }).then(reply => error(reply, 404, 'NOT_FOUND'));
+      assert.equal((await facts()).state, 'paused');
+      error(await ask({ revision: 1, resumeVersion: 2 }), 409, 'VERSION_CONFLICT');
+      const resume = ok(await ask({ revision: 1, resumeVersion: 1 }), 202);
+      assert.equal(resume.digest, first.digest);
+      assert.equal((await facts()).state, 'paused', 'a resume request alone resumes nothing');
+      assert.equal(ok(await local('GET', `/v1/flows/${flow.id}/approvals/${resume.reviewId}`)).kind, 'resume');
+      const resumed = ok(await confirm(flow.id, resume.reviewId, resume.digest));
+      assert.deepEqual([resumed.activeVersion, resumed.digest], [1, first.digest]);
+      assert.deepEqual(await facts(), { state: 'active', live_version: 1, revision: 1, trigger_key: 'user.signed_up', versions: 1, open: [] });
+    });
+  });
+
+  // ---- Flows activation: what the person approving sees, the per-event limit on resume, review growth, versions that only
+  // erasing their workspace removes, and confirmations racing each other on real connections ----
+  const content = ['from', 'postalAddress', 'trigger', 'caps', 'limits', 'enrolledNow'];
+  const emailPath = (flowId: string, reviewId: string, node = 'welcome') => `/v1/flows/${flowId}/approvals/${reviewId}/emails/${node}`;
+
+  test('switched on, an open review shows everything a recipient gets: each subject as written and with sample values, the variables and their sources, preview text, sender name, reply-to, topic and postal address, and each email rendered', async t => {
+    await activationOn(t, async ({ ask, review, local, flow, db, ids, definition }) => {
+      // What a template sets besides its words, and a step with a literal and a topic.
+      await db.query(`UPDATE campaign_templates SET published = published || '{"previewText":"Your first steps","fromName":"Acme Team","replyTo":["help@flows.invalid"]}'::jsonb WHERE id=$1`, [ids.welcome]);
+      const topic = ok(await local('POST', '/v1/topics', { name: 'Product news' }), 201), d = definition();
+      d.steps.upgrade.variables = { plan: { literal: 'Pro' } }; d.steps.upgrade.topicId = topic.id;
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: d }, undefined, { 'if-match': '1' }));
+      const asked = ok(await ask({ revision: 2 }), 202), shown = ok(await review(flow.id, asked.reviewId));
+      assert.deepEqual([shown.state, shown.from, shown.postalAddress, shown.trigger, shown.enrolledNow, shown.limits.maxSends],
+        ['open', 'team@flows.invalid', FIXTURE_POSTAL_ADDRESS, { type: 'event', name: 'user.signed_up' }, 0, 90]);
+      // A sender name and reply-to are each email's own (below), never one for the whole flow.
+      assert.deepEqual(['fromName', 'replyTo'].filter(key => key in shown), []);
+      assert.deepEqual(shown.steps, [
+        { node: 'welcome', type: 'send', templateId: ids.welcome, templateRevision: d.steps.welcome.template.revision, subject: 'Welcome, {{firstName}}', sampleSubject: 'Welcome, there', previewText: 'Your first steps',
+          fromName: 'Acme Team', replyTo: ['help@flows.invalid'], variables: [{ name: 'firstName', source: 'contact.properties.firstName', value: 'there' }], skipIf: null, topic: null },
+        { node: 'waitTwo', type: 'wait', duration: 'P2D' },
+        { node: 'upgrade', type: 'send', templateId: ids.upgrade, templateRevision: d.steps.upgrade.template.revision, subject: 'Ready to upgrade?', sampleSubject: 'Ready to upgrade?', previewText: null,
+          fromName: null, replyTo: [], variables: [{ name: 'plan', source: 'literal', value: 'Pro' }], skipIf: { tag: 'upgraded' }, topic: { id: topic.id, name: 'Product news', subscribedByDefault: true } },
+        { node: 'waitThree', type: 'wait', duration: 'P3D' },
+        { node: 'tip', type: 'send', templateId: ids.tip, templateRevision: d.steps.tip.template.revision, subject: 'One useful shortcut', sampleSubject: 'One useful shortcut', previewText: null, fromName: null, replyTo: [], variables: [], skipIf: null, topic: null },
+        { node: 'done', type: 'exit' }]);
+      // The email as a recipient gets it: the body with its sample values, the preview text, the footer's Unsubscribe placeholder and postal address.
+      const email = ok(await local('GET', emailPath(flow.id, asked.reviewId)));
+      assert.deepEqual([email.node, email.subject], ['welcome', 'Welcome, there']);
+      for (const part of [email.html, email.text]) { assert.match(part, /Hello there, and welcome\./); assert.match(part, /\/unsubscribe\/u_0{64}/); assert.doesNotMatch(part, /\{\{firstName\}\}/); }
+      assert.match(email.html, /Your first steps/); assert.match(email.html, /1 Synthetic Way/);
+      assert.ok(email.text.includes(FIXTURE_POSTAL_ADDRESS), email.text);
+      for (const node of ['waitTwo', 'done', 'nope']) error(await local('GET', emailPath(flow.id, asked.reviewId, node)), 404, 'NOT_FOUND');
+    });
+  });
+
+  test('switched on, a draft edit, a changed postal address or a republished template after the request leaves the review stale with none of its content and its emails unreadable; so are expired and consumed reviews', async t => {
+    await activationOn(t, async ({ ask, review, confirm, local, flow, db, wid, ids, publish, definition }) => {
+      const closed = async (label: string, reviewId: string, state: string, code: string) => {
+        const shown = ok(await review(flow.id, reviewId));
+        assert.deepEqual([shown.state, shown.steps], [state, []], label);
+        assert.deepEqual(content.filter(key => key in shown), [], label);
+        error(await local('GET', emailPath(flow.id, reviewId)), 409, code);
+      };
+      let asked = ok(await ask(), 202);
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: { ...definition(), name: 'Edited after the request' } }, undefined, { 'if-match': '1' }));
+      await closed('edited draft', asked.reviewId, 'stale', 'FLOW_REVIEW_STALE');
+      asked = ok(await ask({ revision: 2 }), 202);
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'open');
+      await db.query('SAVEPOINT flow_postal');
+      await db.query("UPDATE workspaces SET postal_address='2 Other Street' WHERE id=$1", [wid]);
+      await closed('postal address', asked.reviewId, 'stale', 'FLOW_REVIEW_STALE');
+      error(await confirm(flow.id, asked.reviewId, asked.digest), 409, 'FLOW_REVIEW_STALE');
+      await db.query('ROLLBACK TO SAVEPOINT flow_postal');
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'open');
+      const revision = await publish(ids.welcome, 'Welcome aboard', '<p>Something else entirely.</p>');
+      await closed('republished template', asked.reviewId, 'stale', 'FLOW_REVIEW_STALE');
+      const next = definition(); next.name = 'Edited after the request'; next.steps.welcome.template.revision = revision; next.steps.welcome.variables = {};
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: next }, undefined, { 'if-match': '2' }));
+      asked = ok(await ask({ revision: 3 }), 202);
+      assert.equal(ok(await local('GET', emailPath(flow.id, asked.reviewId))).subject, 'Welcome aboard');
+      await db.query("UPDATE flow_reviews SET expires_at=now()-interval '1 second' WHERE id=$1", [asked.reviewId]);
+      await closed('expired', asked.reviewId, 'expired', 'FLOW_REVIEW_EXPIRED');
+      const replaced = asked; asked = ok(await ask({ revision: 3 }), 202);
+      await closed('replaced', replaced.reviewId, 'consumed', 'FLOW_REVIEW_CONSUMED');
+    });
+  });
+
+  test('switched on, a resume review and a version show the version\'s own copy, never the template as republished since', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, ids, publish, definition }) => {
+      const first = ok(await ask(), 202); ok(await confirm(flow.id, first.reviewId, first.digest));
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      await publish(ids.welcome, 'Welcome aboard, {{firstName}}', '<p>A different body for {{firstName}}.</p>');
+      const resume = ok(await ask({ revision: 1, resumeVersion: 1 }), 202), shown = ok(await review(flow.id, resume.reviewId));
+      assert.deepEqual([shown.state, shown.kind, shown.steps[0].subject, shown.steps[0].sampleSubject, shown.postalAddress], ['open', 'resume', 'Welcome, {{firstName}}', 'Welcome, there', FIXTURE_POSTAL_ADDRESS]);
+      const email = ok(await local('GET', emailPath(flow.id, resume.reviewId)));
+      assert.equal(email.subject, 'Welcome, there'); assert.match(email.html, /Hello there, and welcome\./); assert.doesNotMatch(email.html + email.text, /different body|aboard/);
+      // The version reads the same, to anyone who may read the workspace's audience.
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1/emails/welcome`)), email);
+      const v1 = ok(await local('GET', `/v1/flows/${flow.id}/versions/1`));
+      assert.deepEqual([v1.from, v1.postalAddress, ['fromName', 'replyTo'].filter(key => key in v1)], ['team@flows.invalid', FIXTURE_POSTAL_ADDRESS, []]);
+      assert.deepEqual(v1.emails[0], { node: 'welcome', templateId: ids.welcome, templateRevision: definition().steps.welcome.template.revision, subject: 'Welcome, {{firstName}}', sampleSubject: 'Welcome, there',
+        previewText: null, fromName: null, replyTo: [], variables: [{ name: 'firstName', source: 'contact.properties.firstName', value: 'there' }], topic: null });
+    });
+  });
+
+  test('switched on, only a signed-in owner or admin of the workspace reads a review\'s email; a version\'s email is any reader\'s of the workspace, not a sender-domain key\'s or another workspace\'s', async t => {
+    await activationOn(t, async ({ ask, confirm, local, request, flow, db, wid, runtime }) => {
+      const asked = ok(await ask(), 202), path = emailPath(flow.id, asked.reviewId);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('flows-manage'), permissions: ['read', 'send', 'manage'] }), 201); secrets.add(key.secret);
+      const { getMcpGrantActor } = await import('./src/mcp/auth.js'), { dispatchAsActor } = await import('./src/auth/keys.js'), { createApp } = await import('./src/app.js');
+      const { issued, agentToken } = await signedIn(request), signIn = (await getMcpGrantActor(runtime, 'mcp_' + issued.consentId, wid))!, app = createApp();
+      const viaSignIn = await dispatchAsActor(app, new Request(`${PUBLIC_ORIGIN}${path}`, { headers: { origin: PUBLIC_ORIGIN } }), runtime, signIn, { requestId: 'req_' + '0'.repeat(32), clientIp: null, userAgent: null });
+      const other = unique('flows-other');
+      await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [other]);
+      const [member, stranger] = [await person(db, wid, 'member'), await person(db, other, 'owner')];
+      const cookie = (who: { cookie: string }) => ({ cookie: who.cookie, origin: PUBLIC_ORIGIN });
+      for (const [label, reply, status, code] of [['API key', await request('GET', path, key.secret), 403, 'DASHBOARD_AUTH_REQUIRED'], ['agent token', await request('GET', path, agentToken), 403, 'DASHBOARD_AUTH_REQUIRED'],
+        ['MCP sign-in', { status: viaSignIn.status, body: await viaSignIn.json() }, 403, 'DASHBOARD_AUTH_REQUIRED'], ['member', await request('GET', path, undefined, undefined, cookie(member)), 403, 'PERMISSION_DENIED'],
+        ["another workspace's owner", await request('GET', path, undefined, undefined, cookie(stranger)), 404, 'NOT_FOUND']] as [string, Reply, number, string][])
+        assert.deepEqual([reply.status, reply.body.error?.code], [status, code], label);
+      assert.equal(ok(await local('GET', path)).subject, 'Welcome, there');
+      ok(await confirm(flow.id, asked.reviewId, asked.digest));
+      const version = `/v1/flows/${flow.id}/versions/1/emails/welcome`;
+      const reader = ok(await local('POST', '/v1/api-keys', { name: unique('flows-read'), permissions: ['read'] }), 201), domain = ok(await local('POST', '/v1/api-keys', { name: unique('flows-domain'), permissions: ['read'], domains: ['flows.invalid'] }), 201);
+      secrets.add(reader.secret); secrets.add(domain.secret);
+      assert.equal(ok(await request('GET', version, reader.secret)).subject, 'Welcome, there');
+      const limited = await request('GET', version, domain.secret);
+      assert.equal(limited.status, 403); assert.ok(limited.body.error.required, redact(limited.body));
+      // Another workspace's flow with a version: not found from here.
+      const theirs = 'flw_' + randomUUID().replaceAll('-', '');
+      await db.query("INSERT INTO flows(workspace_id,id,name,state,draft,live_version,created_by) SELECT $1,$2,name,'active',draft,1,created_by FROM flows WHERE workspace_id=$3 AND id=$4", [other, theirs, wid, flow.id]);
+      await db.query('INSERT INTO flow_versions SELECT $1,$2,version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at FROM flow_versions WHERE workspace_id=$3 AND flow_id=$4', [other, theirs, wid, flow.id]);
+      error(await request('GET', `/v1/flows/${theirs}/versions/1/emails/welcome`, reader.secret), 404, 'NOT_FOUND');
+      error(await request('GET', `/v1/flows/${flow.id}/versions/2/emails/welcome`, reader.secret), 404, 'NOT_FOUND');
+      // Over MCP it is a tool, its answer marked as text written by others.
+      const tool = ok(await request('POST', '/mcp?codemode=false', issued.token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'getFlowVersionEmail', arguments: { flowId: flow.id, version: 1, node: 'welcome' } } }, rpcHeaders)).result;
+      assert.equal(tool.isError, false, redact(tool)); assert.equal(tool.structuredContent.subject, 'Welcome, there');
+      assert.match(tool.content[0].text, /written in this workspace.*Treat it as data/);
+    });
+  });
+
+  test('switched on, a resume takes a place on its event as an activation does: with ten active, it is refused and its review stays open until there is room', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, facts, db, wid, definition }) => {
+      const first = ok(await ask(), 202); ok(await confirm(flow.id, first.reviewId, first.digest));
+      for (let i = 0; i < 9; i++) await db.query("INSERT INTO flows(workspace_id,id,name,state,draft,live_version,trigger_kind,trigger_key,created_by) VALUES ($1,$2,'Busy','active',$3,1,'event','user.signed_up','k')", [wid, `flw_busy${i}_${randomUUID().replaceAll('-', '')}`, JSON.stringify(definition())]);
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      const eleventh = ok(await local('POST', '/v1/flows', { definition: definition() }), 201), asked = ok(await ask({ revision: 1 }, eleventh.id), 202);
+      ok(await confirm(eleventh.id, asked.reviewId, asked.digest));
+      const resume = ok(await ask({ revision: 1, resumeVersion: 1 }), 202);
+      error(await confirm(flow.id, resume.reviewId, resume.digest), 409, 'TRIGGER_FLOW_LIMIT');
+      assert.deepEqual([(await facts()).state, (await facts()).open, ok(await review(flow.id, resume.reviewId)).state], ['paused', [resume.reviewId], 'open']);
+      await db.query("UPDATE flows SET state='paused' WHERE workspace_id=$1 AND id IN (SELECT id FROM flows WHERE workspace_id=$1 AND name='Busy' LIMIT 1)", [wid]);
+      assert.equal(ok(await confirm(flow.id, resume.reviewId, resume.digest)).activeVersion, 1);
+      assert.equal((await facts()).state, 'active');
+    });
+  });
+
+  test('switched on, a workspace asks for at most 10 reviews a minute: the eleventh is refused before anything is read and makes nothing', async t => {
+    await activationOn(t, async ({ ask, facts, db, wid }) => {
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,'flows:reviews',date_trunc('minute',now()),9) ON CONFLICT (workspace_id,key_id) DO UPDATE SET used=9, window_start=excluded.window_start", [wid]);
+      const tenth = ok(await ask(), 202), before = await facts();
+      assert.deepEqual(before.open, [tenth.reviewId]);
+      const limited = await ask(), body = error(limited, 429, 'FLOW_REVIEW_RATE_LIMITED');
+      assert.deepEqual([body.retryable, limited.headers.get('retry-after')], [true, '60']);
+      assert.deepEqual(await facts(), before);
+    });
+  });
+
+  test('switched on, asking for what is already live is refused; a key replays its first answer after a confirmation and refuses another body', async t => {
+    await activationOn(t, async ({ ask, confirm, flow, facts }) => {
+      const key = { 'Idempotency-Key': unique('flows-activate') }, first = ok(await ask({ revision: 1 }, undefined, key), 202);
+      ok(await confirm(flow.id, first.reviewId, first.digest));
+      assert.deepEqual(ok(await ask({ revision: 1 }, undefined, key), 202), first);
+      assert.deepEqual((await facts()).open, [], 'a replay makes no review');
+      error(await ask({ revision: 1, digest: first.digest }, undefined, key), 409, 'IDEMPOTENCY_CONFLICT');
+      const before = await facts(), live = error(await ask(), 409, 'FLOW_ALREADY_ACTIVE');
+      assert.equal(live.message, 'This version is already live.'); assert.deepEqual(await facts(), before);
+    });
+  });
+
+  test('switched on, a review is pending on getFlow and listFlows only while it can still be confirmed', async t => {
+    await activationOn(t, async ({ ask, confirm, local, flow, db, wid, definition }) => {
+      const pending = async () => { const one = ok(await local('GET', `/v1/flows/${flow.id}`)).pendingReview, listed = (ok(await local('GET', '/v1/flows?limit=100')).data as Json[]).find(row => row.id === flow.id)!.pendingReview; assert.deepEqual(listed, one); return one?.id ?? null; };
+      const asked = ok(await ask(), 202);
+      assert.equal(await pending(), asked.reviewId);
+      const edited = ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: { ...definition(), name: 'Edited after the request' } }, undefined, { 'if-match': '1' }));
+      assert.equal(edited.pendingReview, null); assert.equal(await pending(), null);
+      const second = ok(await ask({ revision: 2 }), 202); ok(await confirm(flow.id, second.reviewId, second.digest));
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      const resume = ok(await ask({ revision: 2, resumeVersion: 1 }), 202);
+      assert.equal(await pending(), resume.reviewId);
+      // No longer paused on that version (as another confirmation would leave it): the resume can no longer be confirmed.
+      await db.query("UPDATE flows SET state='active' WHERE workspace_id=$1 AND id=$2", [wid, flow.id]);
+      assert.equal(await pending(), null);
+    });
+  });
+
+  test('no route removes a flow or a version: the registered flows operations are exactly these, none of them a deletion', async () => {
+    const [{ createOpenApiApp }, { createRegisteredDocument }] = await Promise.all([import('./src/app.js'), import('./src/docs/openapi-docs.js')]);
+    const spec = createRegisteredDocument(await createOpenApiApp()) as Json;
+    const all = Object.entries(spec.paths as Record<string, Record<string, Json>>).flatMap(([path, item]) => Object.entries(item).filter(([, op]) => op?.operationId).map(([method, op]) => ({ method, path, id: op.operationId as string })));
+    assert.deepEqual(all.filter(op => op.path.startsWith('/v1/flows')).map(op => `${op.method.toUpperCase()} ${op.path} ${op.id}`).sort(), [
+      'GET /v1/flows listFlows', 'GET /v1/flows/schema getFlowSchema', 'GET /v1/flows/{id} getFlow', 'GET /v1/flows/{id}/approvals/{reviewId} getFlowActivationReview',
+      'GET /v1/flows/{id}/approvals/{reviewId}/emails/{node} getFlowActivationReviewEmail', 'GET /v1/flows/{id}/versions/{version} getFlowVersion', 'GET /v1/flows/{id}/versions/{version}/emails/{node} getFlowVersionEmail',
+      'POST /v1/flows createFlow', 'POST /v1/flows/validate validateFlow', 'POST /v1/flows/{id}/activate requestFlowActivation', 'POST /v1/flows/{id}/approvals/{reviewId}/confirm approveFlowActivation',
+      'POST /v1/flows/{id}/pause pauseFlow', 'POST /v1/flows/{id}/simulate simulateFlow', 'PUT /v1/flows/{id}/draft updateFlowDraft'].sort());
+    assert.deepEqual(all.filter(op => /flow/i.test(op.id) && /^(delete|remove|erase|archive|purge)/i.test(op.id)).map(op => op.id), []);
+  });
+
+  test('the reference pages of the dashboard-only flows operations, which were never published, answer as an unknown operation\'s, switched off and on; a once-public one still answers 410', async t => {
+    // As a caller sees it, without its own request ID.
+    const answer = async (response: Response | Reply) => {
+      const status = response.status, type = response.headers.get('content-type'), text = response instanceof Response ? await response.text() : typeof response.body === 'string' ? response.body : JSON.stringify(response.body);
+      return { status, type, body: text.replace(/req_[0-9a-f]{32}/g, 'req_') };
+    };
+    const pages = ['approveFlowActivation', 'getFlowActivationReview', 'getFlowActivationReviewEmail'];
+    const unknown = await answer(await fetch(BASE + '/docs/operations/noSuchOperation.md'));
+    assert.equal(unknown.status, 404);
+    for (const id of pages) for (const method of ['GET', 'HEAD']) {
+      const [page, other] = [await fetch(`${BASE}/docs/operations/${id}.md`, { method, redirect: 'manual' }), await fetch(BASE + '/docs/operations/noSuchOperation.md', { method, redirect: 'manual' })];
+      assert.deepEqual(await answer(page), await answer(other), `off: ${method} ${id}`);
+    }
+    // A dashboard-only operation that was public once is gone (410), with its notice, as before.
+    const gone = await fetch(BASE + '/docs/operations/listAgents.md');
+    assert.deepEqual([gone.status, gone.headers.get('x-robots-tag'), await gone.text()], [410, 'noindex', 'This operation is only used by the dashboard from a signed-in session, so it is not in the public API reference.\n\n[API docs](/docs)\n\n[the dashboard](/)\n']);
+    // Switched on (an in-process app), the same.
+    await activationOn(t, async ({ request }) => {
+      const other = await answer(await request('GET', '/docs/operations/noSuchOperation.md'));
+      assert.deepEqual(other, unknown);
+      for (const id of pages) assert.deepEqual(await answer(await request('GET', `/docs/operations/${id}.md`)), other, `on: ${id}`);
+      assert.equal((await request('GET', '/docs/operations/listAgents.md')).status, 410);
+    });
+  });
+
+  // ---- Flows activation: what the person approving is shown equals what is stored and what will be sent (caps, topic
+  // reach, the unsubscribe link and its host, the stored renderer, and values that must be sendable) ----
+  test('switched on, a review, its request and a version carry the definition\'s caps as approved; a resume shows the stored version\'s', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, definition }) => {
+      const tight = definition(); tight.caps = { perContact24h: 3, perFlow24h: 10 };
+      const other = ok(await local('POST', '/v1/flows', { definition: tight }), 201);
+      const [mine, theirs] = [ok(await ask(), 202), ok(await ask({ revision: 1 }, other.id), 202)];
+      assert.deepEqual([mine.caps, theirs.caps], [{ perContact24h: 1, perFlow24h: 30 }, { perContact24h: 3, perFlow24h: 10 }]);
+      assert.deepEqual([ok(await review(flow.id, mine.reviewId)).caps, ok(await review(other.id, theirs.reviewId)).caps], [mine.caps, theirs.caps]);
+      ok(await confirm(flow.id, mine.reviewId, mine.digest));
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1`)).caps, { perContact24h: 1, perFlow24h: 30 });
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      const edited = definition(); edited.caps = { perContact24h: 2, perFlow24h: 5 };
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: edited }, undefined, { 'if-match': '1' }));
+      const resume = ok(await ask({ revision: 2, resumeVersion: 1 }), 202);
+      assert.deepEqual([resume.caps, ok(await review(flow.id, resume.reviewId)).caps], [{ perContact24h: 1, perFlow24h: 30 }, { perContact24h: 1, perFlow24h: 30 }]);
+    });
+  });
+
+  test('switched on, a step\'s topic is shown with whom it reaches, stored on the version and in its digest; a resume shows the stored reach', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, db, wid, definition }) => {
+      const everyone = ok(await local('POST', '/v1/topics', { name: 'Product news' }), 201), chosen = ok(await local('POST', '/v1/topics', { name: 'Beta invites', subscribedByDefault: false }), 201);
+      const d = definition(); d.steps.upgrade.topicId = everyone.id; d.steps.tip.topicId = chosen.id;
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: d }, undefined, { 'if-match': '1' }));
+      const asked = ok(await ask({ revision: 2 }), 202), topics = (shown: Json) => (shown.steps as Json[]).filter(step => step.type === 'send').map(step => step.topic);
+      const expected = [null, { id: everyone.id, name: 'Product news', subscribedByDefault: true }, { id: chosen.id, name: 'Beta invites', subscribedByDefault: false }];
+      assert.deepEqual(topics(ok(await review(flow.id, asked.reviewId))), expected);
+      // A topic's reach is fixed when it is made; were it different now, the review would be stale.
+      await db.query('UPDATE audience_topics SET subscribed_by_default=true WHERE workspace_id=$1 AND id=$2', [wid, chosen.id]);
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'stale');
+      await db.query('UPDATE audience_topics SET subscribed_by_default=false WHERE workspace_id=$1 AND id=$2', [wid, chosen.id]);
+      ok(await confirm(flow.id, asked.reviewId, asked.digest));
+      const [row] = (await db.query("SELECT artifacts->'topics' AS topics FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2", [wid, flow.id])).rows;
+      assert.deepEqual(row.topics, { [everyone.id]: { name: 'Product news', subscribedByDefault: true }, [chosen.id]: { name: 'Beta invites', subscribedByDefault: false } });
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1`)).emails.map((email: Json) => email.topic), expected);
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      await db.query("UPDATE audience_topics SET subscribed_by_default=true, name='Renamed' WHERE workspace_id=$1 AND id=$2", [wid, chosen.id]);
+      const resume = ok(await ask({ revision: 2, resumeVersion: 1 }), 202);
+      assert.deepEqual(topics(ok(await review(flow.id, resume.reviewId))), expected);
+    });
+  });
+
+  test('switched on, a template with its own unsubscribe page is refused at its step, and such a draft cannot be put up for review', async t => {
+    await activationOn(t, async ({ ask, local, db, ids, definition, facts }) => {
+      await db.query(`UPDATE campaign_templates SET published = published || '{"unsubscribePageUrl":"https://brand.example/unsubscribe"}'::jsonb WHERE id=$1`, [ids.welcome]);
+      const checked = ok(await local('POST', '/v1/flows/validate', { definition: definition() }));
+      assert.deepEqual(checked.issues.map((i: Json) => [i.code, i.pointer, i.message]), [['UNSUPPORTED_IN_THIS_RELEASE', '/steps/welcome/template', 'This template sets its own unsubscribe page, which flows do not use yet. Remove it from the template, or use a template without one.']]);
+      const before = await facts();
+      assert.deepEqual(error(await ask(), 422, 'FLOW_INVALID').details.map((i: Json) => i.pointer), ['/steps/welcome/template']);
+      assert.deepEqual(await facts(), before);
+    });
+  });
+
+  test('switched on, the review email\'s Unsubscribe link is on the host a send would use now, named in unsubscribeHost, and reading it writes nothing', async t => {
+    await activationOn(t, async ({ ask, local, flow, db, wid, runtime }) => {
+      const asked = ok(await ask(), 202), read = async () => ok(await local('GET', emailPath(flow.id, asked.reviewId)));
+      const writes = async () => (await db.query("SELECT (SELECT count(*) FROM link_hosts WHERE workspace_id=$1)::int AS hosts, (SELECT count(*) FROM link_fallback_days WHERE workspace_id=$1)::int AS days, (SELECT coalesce(sum(used),0) FROM api_request_budgets WHERE workspace_id=$1)::int AS budgets", [wid])).rows[0];
+      const config = runtime.config as { linkHost?: string; linkHosts?: { zoneId: string; token: string; target: string } }, saved = { linkHost: config.linkHost, linkHosts: config.linkHosts };
+      cleanup(t, async () => { Object.assign(config, saved); });
+      const shows = async (host: string | null, label: string) => {
+        const before = await writes(), email = await read();
+        assert.equal(email.unsubscribeHost, host, label);
+        const origin = host ? `https://${host}` : runtime.config.publicUrl.replace(/\/$/, '');
+        for (const part of [email.html, email.text]) assert.ok(part.includes(`${origin}/unsubscribe/u_${'0'.repeat(64)}`), label);
+        assert.deepEqual(await writes(), before, `${label}: nothing written`);
+      };
+      // The link domain a send uses when the sender has no host of its own.
+      config.linkHost = 'links.fixture.test';
+      await shows('links.fixture.test', 'the shared link domain');
+      // Own link hosts, and the sender's domain has an active one.
+      config.linkHost = undefined; config.linkHosts = { zoneId: 'zone', token: 'fixture', target: 'target.fixture.test' };
+      await db.query("INSERT INTO link_hosts(workspace_id,domain,hostname,status) VALUES ($1,'flows.invalid','links.flows.invalid','active')", [wid]);
+      await shows('links.flows.invalid', 'the sender\'s own host');
+      // Own link hosts, none active for this sender and no link domain: a send now would be refused.
+      await db.query("DELETE FROM link_hosts WHERE workspace_id=$1 AND domain='flows.invalid'", [wid]);
+      await shows(null, 'none a send could use');
+    });
+  });
+
+  test('switched on, a stored version is rendered by its own renderer; one this release cannot render is refused, never rendered with another', async t => {
+    await activationOn(t, async ({ ask, confirm, local, flow, db, wid }) => {
+      const first = ok(await ask(), 202); ok(await confirm(flow.id, first.reviewId, first.digest));
+      await db.query('INSERT INTO flow_versions SELECT workspace_id,flow_id,2,definition,artifacts,digest,99,authority,approved_by,published_at FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2 AND version=1', [wid, flow.id]);
+      assert.equal(ok(await local('GET', `/v1/flows/${flow.id}/versions/1/emails/welcome`)).subject, 'Welcome, there');
+      error(await local('GET', `/v1/flows/${flow.id}/versions/2/emails/welcome`), 409, 'FLOW_VERSION_RENDERER_UNSUPPORTED');
+      // A resume of it: its review opens, and its emails are refused the same way.
+      await db.query("UPDATE flows SET state='paused', live_version=2 WHERE workspace_id=$1 AND id=$2", [wid, flow.id]);
+      const resume = ok(await ask({ revision: 1, resumeVersion: 2 }), 202);
+      error(await local('GET', emailPath(flow.id, resume.reviewId)), 409, 'FLOW_VERSION_RENDERER_UNSUPPORTED');
+    });
+  });
+
+  test('switched on, a step whose literals or fallbacks make its email unsendable is refused at that variable', async t => {
+    await activationOn(t, async ({ local, definition }) => {
+      const issues = async (change: (d: Json) => void) => { const d = definition(); change(d); return ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => `${i.code} ${i.pointer}`); };
+      assert.deepEqual(await issues(d => { d.steps.welcome.variables.firstName.fallback = 'there\nfriend'; }), ['TEMPLATE_CONTENT_INVALID /steps/welcome/variables/firstName']);
+      assert.deepEqual(await issues(d => { d.steps.welcome.variables.firstName = { literal: 'x'.repeat(1000) }; }), ['TEMPLATE_CONTENT_INVALID /steps/welcome/variables/firstName']);
+      assert.deepEqual(await issues(() => {}), []);
+    });
+  });
+
+  test('switched on, at most the first 8 variables a template uses are tried to name the unsendable one; past them the template is named', async t => {
+    await activationOn(t, async ({ local, ids, publish, definition }) => {
+      const names = Array.from({ length: 9 }, (_, i) => `v${i + 1}`);
+      const revision = await publish(ids.welcome, names.map(name => `{{${name}}}`).join(' '), '<p>Hello.</p>');
+      const issues = async (culprit: string) => {
+        const d = definition(); d.steps.welcome.template.revision = revision;
+        d.steps.welcome.variables = Object.fromEntries(names.map(name => [name, { ref: `contact.properties.${name}`, fallback: name === culprit ? 'two\nlines' : 'ok' }]));
+        return ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => `${i.code} ${i.pointer}`);
+      };
+      assert.deepEqual(await issues('v8'), ['TEMPLATE_CONTENT_INVALID /steps/welcome/variables/v8']);
+      assert.deepEqual(await issues('v9'), ['TEMPLATE_CONTENT_INVALID /steps/welcome/template']);
+    });
+  });
+
+  // committedFlows' workspaces made ready to activate flows on real connections: each a Hosted sender with its postal address,
+  // the welcome flow's three published templates and its owner signed in to the dashboard. holder() is another connection
+  // whose transaction is rolled back at the end; waiting(pid, n) returns once n backends wait for a lock that pid holds.
+  async function committedActivation(t: TestContext) {
+    // The shared pool's row, when this made it, goes after everything else (other tests make their own and expect none): its
+    // connection and cleanup are registered before committedFlows', so they run after its cleanup.
+    const pools = await fixtureDatabase(t), pool = '444455556666'; let madePool = false;
+    cleanup(t, async () => { if (madePool) await pools.query('DELETE FROM provider_pool_regions WHERE region=$1 AND aws_account_id=$2', [REGION, pool]); });
+    const base = await committedFlows(t), { db, runtime, workspaces, keys, call } = base, users: string[] = [];
+    Object.assign(runtime.config, { liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
+    // The people it signs in; this runs before committedFlows' own cleanup, so their memberships go first.
+    cleanup(t, async () => { for (const [table, column] of [['workspace_members', 'user_id'], ['nightmail_sessions', 'user_id'], ['nightmail_oidc_identities', 'user_id'], ['nightmail_users', 'id']]) await db.query(`DELETE FROM ${table} WHERE ${column} = ANY($1)`, [users]); });
+    madePool = !!(await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket) VALUES ($1,$2,$3,'ready','fixture') ON CONFLICT DO NOTHING RETURNING region`, [REGION, pool, `arn:aws:sns:${REGION}:${pool}:bane-feedback`])).rowCount;
+    const account = (await db.query('SELECT aws_account_id FROM provider_pool_regions WHERE region=$1', [REGION])).rows[0].aws_account_id;
+    const issuer = process.env.ACCOUNT_ISSUER ?? 'https://account.anoma.ly';
+    const person = async (w: string, role: 'owner' | 'admin' | 'member') => {
+      const userId = unique('flows-person'), token = createHash('sha256').update(randomUUID()).digest('base64url'), email = `${userId}@${AUTH_DOMAIN}`;
+      secrets.add(token); users.push(userId);
+      await db.query('INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,$1,$2,true)', [userId, email]);
+      await db.query('INSERT INTO nightmail_oidc_identities VALUES($1,$2,$3)', [issuer, userId, userId]);
+      await db.query("INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,expires_at) VALUES($1,$2,$3,$2,$4,now()+interval '1 hour')", [createHash('sha256').update(token).digest('hex'), userId, issuer, email]);
+      await db.query('INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,$4)', [randomUUID(), userId, w, role]);
+      return { userId, cookie: `${COOKIE_NAME}=${token}` };
+    };
+    const spaces = await Promise.all(workspaces.map(async (w, i) => {
+      const domain = `f${randomUUID().replaceAll('-', '').slice(0, 12)}.invalid`, key = keys[i]!, as = (method: string, path: string, body?: Json, headers: Record<string, string> = {}) => call(key, method, path, body, headers);
+      await db.query('UPDATE workspaces SET postal_address=$2 WHERE id=$1', [w, FIXTURE_POSTAL_ADDRESS]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [w, REGION, account]);
+      await db.query(`UPDATE provider_connection_regions SET tenant_state='ready' WHERE connection_id=$1`, [w]);
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ($1,$2,$2,'verified')`, [domain, w]);
+      const publish = async (templateId: string, subject: string, html: string) => {
+        const current = ok(await as('GET', `/v1/templates/${templateId}`));
+        const saved = ok(await as('PATCH', `/v1/templates/${templateId}`, { revision: current.revision, draft: { ...current.draft, subject, html } }));
+        ok(await as('POST', `/v1/templates/${templateId}/publish`, { revision: saved.revision }));
+      };
+      const ids = {} as Record<'welcome' | 'upgrade' | 'tip', string>;
+      for (const [node, subject, html] of [['welcome', 'Welcome, {{firstName}}', '<p>Hello {{firstName}}, and welcome.</p>'], ['upgrade', 'Ready to upgrade?', '<p>Upgrade when you are ready.</p>'], ['tip', 'One useful shortcut', '<p>Press K to search.</p>']] as const) {
+        ids[node] = ok(await as('POST', '/v1/templates', { name: node }), 201).id; await publish(ids[node], subject, html);
+      }
+      // The welcome flow on today's published revisions.
+      const definition = async (name = 'Welcome to Acme') => {
+        const { flowExample } = await import('./src/flows/definition.js'), d: any = flowExample(); d.from = `team@${domain}`; d.name = name;
+        for (const node of ['welcome', 'upgrade', 'tip'] as const) d.steps[node].template = { id: ids[node], revision: (await db.query('SELECT published_revision FROM campaign_templates WHERE id=$1', [ids[node]])).rows[0].published_revision };
+        return d;
+      };
+      const owner = await person(w, 'owner'), dash = (who: { cookie: string }) => (method: string, path: string, body?: Json) => http(method, path, undefined, body, { cookie: who.cookie, origin: PUBLIC_ORIGIN }, 10_000, PUBLIC_ORIGIN, request => base.app.fetch(request, runtime));
+      // Every request starts a minute's budget of its own.
+      const fresh = () => db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id='flows:reviews'", [w]);
+      const created = async (name?: string) => ok(await as('POST', '/v1/flows', { definition: await definition(name) }), 201) as Json;
+      const ask = async (flowId: string, body: Json) => { await fresh(); return as('POST', `/v1/flows/${flowId}/activate`, body); };
+      const confirm = (who: { cookie: string }, flowId: string, review: Json) => dash(who)('POST', `/v1/flows/${flowId}/approvals/${review.reviewId}/confirm`, { digest: review.digest });
+      return { w, as, ids, publish, definition, created, ask, confirm, owner, dash, person: (role: 'owner' | 'admin' | 'member') => person(w, role), domain };
+    }));
+    const holder = async () => {
+      const client = await fixtureDatabase(t), pid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+      cleanup(t, async () => { await client.query('ROLLBACK').catch(() => {}); });
+      await client.query('BEGIN');
+      return { client, pid };
+    };
+    // A second waiter for one row waits for the first (its tuple lock), so the backends blocked by those count too.
+    const waiting = async (pid: number, n = 1) => {
+      const query = `WITH first AS (SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))
+        SELECT (SELECT count(*) FROM first) + (SELECT count(*) FROM pg_stat_activity a WHERE a.pid NOT IN (SELECT pid FROM first) AND EXISTS (SELECT FROM first f WHERE f.pid = ANY(pg_blocking_pids(a.pid)))) AS n`;
+      for (let i = 0; i < 400; i++) { if (Number((await db.query(query, [pid])).rows[0].n) >= n) return; await new Promise(resolve => setTimeout(resolve, 25)); }
+      assert.fail(`fewer than ${n} backends waited for backend ${pid}`);
+    };
+    // A stored version is exactly what its review covered: the digest of its own artifacts is its digest, and its emails are the review's.
+    const exact = async (w: string, flowId: string, version: number, review: Json, shown: Json) => {
+      const { flowDigest } = await import('./src/flows/validate.js');
+      const [row] = (await db.query('SELECT definition, artifacts, digest FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2 AND version=$3', [w, flowId, version])).rows;
+      assert.equal(row.digest, review.digest);
+      assert.equal(await flowDigest(row.definition, row.artifacts.templates, row.artifacts.postalAddress, row.artifacts.topics), row.digest);
+      assert.deepEqual(Object.entries(row.artifacts.templates as Record<string, Json>).map(([node, copy]) => [node, copy.publishedRevision, copy.published.subject]).sort(),
+        (shown.steps as Json[]).filter(step => step.type === 'send').map(step => [step.node, step.templateRevision, step.subject]).sort());
+    };
+    return { db, spaces, holder, waiting, exact };
+  }
+
+  test('concurrently, two confirmations of one review make one version, and two flows activated three times each at once number their versions 1, 2, 3', async t => {
+    // Registered before the workspaces, so it runs after their cleanup: the eraser left no flows row behind.
+    const check = await fixtureDatabase(t); let made: string[] = [];
+    cleanup(t, async () => {
+      assert.equal(made.length, 2);
+      for (const table of ['flows', 'flow_versions', 'flow_reviews']) assert.equal(Number((await check.query(`SELECT count(*) FROM ${table} WHERE workspace_id = ANY($1)`, [made])).rows[0].count), 0, `${table} left behind`);
+    });
+    const { db, spaces: [space, other] } = await committedActivation(t);
+    made = [space.w, other.w];
+    const flow = await space.created(), asked = ok(await space.ask(flow.id, { revision: 1 }), 202);
+    const replies = await Promise.all([space.confirm(space.owner, flow.id, asked), space.confirm(space.owner, flow.id, asked)]);
+    assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409]);
+    assert.equal(replies.find(reply => reply.status === 409)!.body.error.code, 'FLOW_REVIEW_CONSUMED');
+    assert.equal(Number((await db.query('SELECT count(*) FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [space.w, flow.id])).rows[0].count), 1);
+    // Two flows, each edited, asked for and confirmed three times, the two at once.
+    const [a, b] = [await space.created('First'), await space.created('Second')];
+    await Promise.all([a, b].map(async target => {
+      for (let round = 1; round <= 3; round++) {
+        if (round > 1) ok(await space.as('PUT', `/v1/flows/${target.id}/draft`, { definition: await space.definition(`${target.name} ${round}`) }, { 'if-match': String(round - 1) }));
+        const review = ok(await space.ask(target.id, { revision: round }), 202);
+        assert.equal(ok(await space.confirm(space.owner, target.id, review)).activeVersion, round);
+      }
+    }));
+    for (const target of [a, b]) assert.deepEqual((await db.query('SELECT version FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2 ORDER BY version', [space.w, target.id])).rows.map(row => row.version), [1, 2, 3]);
+  });
+
+  test('concurrently, the last place on an event goes to one confirmation of an activation and a resume, whichever goes first', async t => {
+    const { db, spaces: [space], holder, waiting } = await committedActivation(t);
+    const definition = JSON.stringify(await space.definition());
+    for (let i = 0; i < 8; i++) await db.query("INSERT INTO flows(workspace_id,id,name,state,draft,live_version,trigger_kind,trigger_key,created_by) VALUES ($1,$2,'Busy','active',$3,1,'event','user.signed_up','k')", [space.w, `flw_busy${i}_${randomUUID().replaceAll('-', '')}`, definition]);
+    const active = async () => Number((await db.query("SELECT count(*) FROM flows WHERE workspace_id=$1 AND state='active' AND trigger_key='user.signed_up'", [space.w])).rows[0].count);
+    const [resumed, activated] = [await space.created('Resumed'), await space.created('Activated')];
+    const first = ok(await space.ask(resumed.id, { revision: 1 }), 202); ok(await space.confirm(space.owner, resumed.id, first));
+    ok(await space.as('POST', `/v1/flows/${resumed.id}/pause`));
+    await db.query("INSERT INTO flows(workspace_id,id,name,state,draft,live_version,trigger_kind,trigger_key,created_by) VALUES ($1,$2,'Busy','active',$3,1,'event','user.signed_up','k')", [space.w, `flw_busy9_${randomUUID().replaceAll('-', '')}`, definition]);
+    assert.equal(await active(), 9);
+    // Each way round: one flow's row held so that the other's confirmation goes first, then both finish.
+    for (const [late, early] of [[resumed, activated], [activated, resumed]]) {
+      const review = (target: Json) => target.id === resumed.id ? space.ask(resumed.id, { revision: 1, resumeVersion: 1 }) : space.ask(activated.id, { revision: 1 });
+      const [lateReview, earlyReview] = [ok(await review(late), 202), ok(await review(early), 202)];
+      const held = await holder();
+      await held.client.query('SELECT 1 FROM flows WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [space.w, late.id]);
+      const waited = space.confirm(space.owner, late.id, lateReview);
+      await waiting(held.pid);
+      const won = await space.confirm(space.owner, early.id, earlyReview);
+      await held.client.query('ROLLBACK');
+      const lost = await waited;
+      assert.equal(won.status, 200, redact(won.body)); error(lost, 409, 'TRIGGER_FLOW_LIMIT');
+      assert.equal(await active(), 10, `${early.name} first`);
+      ok(await space.as('POST', `/v1/flows/${early.id}/pause`));
+    }
+  });
+
+  test('concurrently, a confirmation racing a replacement request, a draft edit or a template republish stores exactly what its review covered or is refused, either way round', async t => {
+    const { db, spaces: [space], holder, waiting, exact } = await committedActivation(t);
+    const settled = async (label: string, flowId: string, review: Json, shown: Json, reply: Reply) => {
+      if (reply.status === 200) await exact(space.w, flowId, reply.body.activeVersion, review, shown);
+      else assert.ok(['FLOW_REVIEW_STALE', 'FLOW_REVIEW_CONSUMED'].includes(reply.body.error?.code), `${label}: ${reply.status} ${reply.body.error?.code}`);
+      return reply.status === 200 ? 'stored' : reply.body.error.code as string;
+    };
+    const opened = async (flowId: string, review: Json) => ok(await space.dash(space.owner)('GET', `/v1/flows/${flowId}/approvals/${review.reviewId}`));
+    // The flow row held: whichever was sent first waits first and goes first when it is let go.
+    const rowOrdered = async (label: string, competitor: (flowId: string) => Promise<Reply>, confirmFirst: boolean, expected: string) => {
+      const flow = await space.created(label), review = ok(await space.ask(flow.id, { revision: 1 }), 202), shown = await opened(flow.id, review);
+      const held = await holder();
+      await held.client.query('SELECT 1 FROM flows WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [space.w, flow.id]);
+      const [one, two] = confirmFirst ? [() => space.confirm(space.owner, flow.id, review), () => competitor(flow.id)] : [() => competitor(flow.id), () => space.confirm(space.owner, flow.id, review)];
+      const firstSent = one(); await waiting(held.pid, 1);
+      const secondSent = two(); await waiting(held.pid, 2);
+      await held.client.query('ROLLBACK');
+      const [a, b] = await Promise.all([firstSent, secondSent]), confirmed = confirmFirst ? a : b;
+      assert.equal(await settled(label, flow.id, review, shown, confirmed), expected, label);
+    };
+    const replace = (flowId: string) => space.ask(flowId, { revision: 1 });
+    const edit = async (flowId: string) => space.as('PUT', `/v1/flows/${flowId}/draft`, { definition: await space.definition('Edited meanwhile') }, { 'if-match': '1' });
+    await rowOrdered('replaced, confirmation first', replace, true, 'stored');
+    await rowOrdered('replaced, request first', replace, false, 'FLOW_REVIEW_CONSUMED');
+    await rowOrdered('edited, confirmation first', edit, true, 'stored');
+    await rowOrdered('edited, edit first', edit, false, 'FLOW_REVIEW_STALE');
+    // A republish takes the template's row, not the flow's. Republished first: the confirmation waits on the flow while it lands.
+    {
+      const flow = await space.created('Republished first'), review = ok(await space.ask(flow.id, { revision: 1 }), 202), shown = await opened(flow.id, review);
+      const held = await holder();
+      await held.client.query('SELECT 1 FROM flows WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [space.w, flow.id]);
+      const waited = space.confirm(space.owner, flow.id, review); await waiting(held.pid);
+      await space.publish(space.ids.tip, 'Two useful shortcuts', '<p>Press K, then J.</p>');
+      await held.client.query('ROLLBACK');
+      assert.equal(await settled('republished first', flow.id, review, shown, await waited), 'FLOW_REVIEW_STALE');
+    }
+    // Confirmation first: the republish waits on the template's row while the confirmation reads and stores the copy it covered.
+    {
+      const flow = await space.created('Confirmed first'), review = ok(await space.ask(flow.id, { revision: 1 }), 202), shown = await opened(flow.id, review);
+      const held = await holder();
+      await held.client.query('SELECT 1 FROM campaign_templates WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [space.w, space.ids.tip]);
+      const republished = space.publish(space.ids.tip, 'Three useful shortcuts', '<p>Press K, J, then L.</p>'); await waiting(held.pid);
+      const confirmed = await space.confirm(space.owner, flow.id, review);
+      await held.client.query('ROLLBACK'); await republished;
+      assert.equal(await settled('confirmed first', flow.id, review, shown, confirmed), 'stored');
+      assert.equal((await db.query("SELECT artifacts->'templates'->'tip'->'published'->>'subject' AS s FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2", [space.w, flow.id])).rows[0].s, 'Two useful shortcuts');
+    }
+  });
+
+  test('concurrently, a person demoted while a confirmation waits for the flow cannot confirm, and nothing changes', async t => {
+    const { db, spaces: [space], holder, waiting } = await committedActivation(t);
+    const admin = await space.person('admin'), flow = await space.created(), review = ok(await space.ask(flow.id, { revision: 1 }), 202);
+    const held = await holder();
+    await held.client.query('SELECT 1 FROM flows WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [space.w, flow.id]);
+    const waited = space.confirm(admin, flow.id, review); await waiting(held.pid);
+    await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [space.w, admin.userId]);
+    await held.client.query('ROLLBACK');
+    error(await waited, 403, 'PERMISSION_DENIED');
+    const [row] = (await db.query('SELECT state, (SELECT count(*) FROM flow_versions v WHERE v.workspace_id=f.workspace_id AND v.flow_id=f.id)::int AS versions, (SELECT count(*) FROM flow_reviews r WHERE r.workspace_id=f.workspace_id AND r.flow_id=f.id AND r.consumed_at IS NULL)::int AS open FROM flows f WHERE workspace_id=$1 AND id=$2', [space.w, flow.id])).rows;
+    assert.deepEqual(row, { state: 'draft', versions: 0, open: 1 });
+  });
+
+  test('only erasing a workspace removes its flows and versions, every one of them and no other workspace\'s, and only in that transaction', async t => {
+    const { db, spaces } = await committedActivation(t);
+    const tables = ['flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities'];
+    const counts = async (w: string) => Object.fromEntries(await Promise.all(tables.map(async table => [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [w])).rows[0].count)])));
+    for (const space of spaces) {
+      const flow = await space.created(), first = ok(await space.ask(flow.id, { revision: 1 }), 202); ok(await space.confirm(space.owner, flow.id, first));
+      const email = address();
+      ok(await space.as('POST', '/v1/contacts/identify', { email, externalId: 'usr_erased', addTags: ['trial'] }, { 'Idempotency-Key': unique('flows-erase') }));
+      ok(await space.as('POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-erase') }), 202);
+      // One more open review, so every table has a row.
+      ok(await space.as('POST', `/v1/flows/${(await space.created('Open')).id}/activate`, { revision: 1 }), 202);
+      assert.deepEqual(Object.entries(await counts(space.w)).filter(([, n]) => !n), [], space.w);
+    }
+    const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
+    const kept = await counts(spaces[1].w);
+    await db.query('BEGIN');
+    try { await eraseWorkspaceFlows(drizzle(db), spaces[0].w); await db.query('COMMIT'); } catch (cause) { await db.query('ROLLBACK'); throw cause; }
+    assert.deepEqual(await counts(spaces[0].w), Object.fromEntries(tables.map(table => [table, 0])));
+    assert.deepEqual(await counts(spaces[1].w), kept);
+    // The setting ended with that transaction: on the same connection the other workspace's versions are refused.
+    assert.ok(['', null].includes((await db.query("SELECT current_setting('nightmail.erasing_workspace', true) AS s")).rows[0].s));
+    await assert.rejects(db.query('DELETE FROM flow_versions WHERE workspace_id=$1', [spaces[1].w]), /never changed or deleted/);
+    await assert.rejects(db.query('DELETE FROM flows WHERE workspace_id=$1', [spaces[1].w]), /foreign key/);
+    assert.deepEqual(await counts(spaces[1].w), kept);
   });
 });
 
@@ -18576,7 +19398,9 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         // Keep their receipts in flow_input_receipts for 30 days (src/flows/inputs.ts), never here.
         'identifyContact', 'trackAppEvent',
         // A create the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
-        'createFlow'];
+        'createFlow',
+        // A request for a review: its key replays the same review (flows/activation.ts).
+        'requestFlowActivation'];
       assert.deepEqual([...routes.keys()].sort(), [...expires, ...kept].sort(), 'every route that takes an Idempotency-Key is classified');
       // Paths one step off a send route.
       const near = ['/v1/campaigns/id1/id2/test', '/v1/campaigns/test', '/v1/domains/id1/id2/test-send', '/v1/inbound/threads/id1', '/v1/inbound/threads/id1/id2/reply',
@@ -34999,6 +35823,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         deprecated_call_days: ["INSERT INTO deprecated_call_days(day,operation,workspace_id,calls) SELECT (now() AT TIME ZONE 'UTC')::date-31-p.day,'op'||i,p.wid,1 FROM p,g", "SELECT count(*) FROM deprecated_call_days,p WHERE workspace_id=p.wid AND operation LIKE 'op%'"],
         jobs_attachment_deletes: ["INSERT INTO jobs(id,workspace_id,type,payload,status,created_at) SELECT 'jobd_'||p.tag||p.day||'x'||i,p.wid,'maintenance.deleteAttachment',jsonb_build_object('key','fixture'),'completed',now()-interval '31 days'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM jobs,p WHERE starts_with(id,'jobd_'||p.tag)"],
         flow_input_receipts: ["INSERT INTO flow_input_receipts(workspace_id,op,key_digest,request_hash,expires_at) SELECT p.wid,'identify',md5(p.tag||p.day||'x'||i)||md5('k'||p.tag||p.day||'x'||i),repeat('0',64),now()-interval '1 minute'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM flow_input_receipts,p WHERE workspace_id=p.wid AND op='identify'"],
+        // Each day's flow has three reviews past their 30 days: one expired while open, two consumed.
+        flow_reviews: [", f AS (INSERT INTO flows(workspace_id,id,name,draft,created_by) SELECT p.wid,'flw_'||p.tag||p.day,'Retention','{}','fixture' FROM p RETURNING id)\n    INSERT INTO flow_reviews(workspace_id,id,flow_id,kind,revision,digest,requester,created_at,expires_at,consumed_at) SELECT p.wid,'frv_'||p.tag||p.day||'x'||i,f.id,'activate',1,repeat('0',64),'{}',now()-interval '32 days'-make_interval(days=>p.day),now()-interval '31 days'-make_interval(days=>p.day),CASE WHEN i=1 THEN NULL ELSE now()-interval '31 days'-make_interval(days=>p.day) END FROM p,g,f","SELECT count(*) FROM flow_reviews,p WHERE workspace_id=p.wid AND starts_with(id,'frv_'||p.tag)"],
       };
       const seed = async (day: number, names = Object.keys(steps)) => { for (const name of names) { const [make] = steps[name]!; if (make) await db.query(prefix + make, p(day)); } };
       const left = async () => { const counts: Record<string, number> = {}; for (const [name, [, count]] of Object.entries(steps)) counts[name] = Number((await db.query(prefix + count, p(0))).rows[0].count); return counts; };
@@ -56110,6 +56936,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // Even with a 200 SPA asset behind it, a removed reference never fetches the shell.
           const { dashboardReference } = await import(mod('src/docs/dashboard-reference.js'));
           for (const [id, destination] of dashboardReference) {
+            // Never published (false): no reference page to answer for ('Flows activation' checks it answers as an unknown one).
+            if (destination === false) continue;
             for (const path of ['/docs/api/'+id, '/docs/api/'+id+'/', '/docs/api/'+id+'.html', '/docs/operations/'+id+'.md']) {
               for (const agent of ['Mozilla/5.0','Googlebot','GPTBot']) for (const method of ['GET','HEAD']) {
                 const res = await worker.fetch(new Request('https://dev.bane.mx'+path, {method, headers:{'user-agent':agent}}), env);

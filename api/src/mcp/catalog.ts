@@ -238,7 +238,7 @@ const TAG_TOOLSET: Record<string, Toolset> = {
   Auth: 'admin', ApiKeys: 'admin', Settings: 'admin', Feedback: 'admin', Workspaces: 'admin', Billing: 'admin', Domains: 'admin', Regions: 'admin', Webhooks: 'admin', 'Inbound domains': 'admin',
 };
 // listEmailEvents and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
-const UNTRUSTED_READS = new Set(['listEmailEvents', 'listWebhookDeliveries', 'getWebhookDelivery', 'listEmails', 'getEmail', 'getEmailDetail', 'getEmailContent', 'previewEmail', 'listLogs', 'testRouting', 'testRules', 'getInboxMessage', 'listInboxMessages', 'getInboxAttachment', 'getInboundMessage', 'listInboundMessages', 'getInboundThread', 'listInboundThreads', 'getInboundAttachment', 'listInboundEvents']);
+const UNTRUSTED_READS = new Set(['listEmailEvents', 'listWebhookDeliveries', 'getWebhookDelivery', 'listEmails', 'getEmail', 'getEmailDetail', 'getEmailContent', 'previewEmail', 'listLogs', 'testRouting', 'testRules', 'getInboxMessage', 'listInboxMessages', 'getInboxAttachment', 'getInboundMessage', 'listInboundMessages', 'getInboundThread', 'listInboundThreads', 'getInboundAttachment', 'listInboundEvents', 'getFlowVersionEmail']);
 const INBOX_PERMISSIONS: Record<string, McpOperation['inbox']> = {
   createInboxFolder:'modify',updateInboxFolder:'modify',deleteInboxFolder:'modify',
   listInboxFolders:'read',getInboxChanges:'read',moveInboxMessage:'modify',copyInboxMessage:'modify',deleteInboxMessage:'modify',expungeInboxFolder:'modify',
@@ -445,6 +445,9 @@ export const HUMAN_STEPS: Record<string, string> = {
   bindMcpConnection: 'Human step: a signed-in person binds a connected MCP client to a default workspace in the dashboard. Agents set their own default with setDefaultWorkspace.',
   listAgents: 'Human step: lists connected agents and MCP sign-ins for a signed-in owner or admin in the dashboard.',
   revokeAgent: 'Human step: a signed-in owner or admin revokes a connected agent or MCP sign-in in the dashboard.',
+  getFlowActivationReview: 'Human step: a signed-in owner or admin reads the review in the dashboard (reviewUrl from flows · requestActivation).',
+  getFlowActivationReviewEmail: 'Human step: a signed-in owner or admin opens each email of the review in the dashboard. Agents read a version’s with flows · versionEmail.',
+  approveFlowActivation: 'Human step: a signed-in owner or admin confirms it in the dashboard. Agents ask with flows · requestActivation and pass on its reviewUrl.',
 };
 /** Internal routes (Nightmail operators and support grants): never tools, and not listed in the customer coverage document. */
 export const INTERNAL_PATH = /^\/v1\/(?:support|operator)(?:\/|$)/;

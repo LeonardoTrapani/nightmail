@@ -13,6 +13,8 @@ export const FLOW_LIMITS = {
   pilotEnrollments: 30,
   /** An activation review a person has not confirmed expires. */
   reviewMs: 24 * 3_600_000,
+  /** Activation requests a workspace may make a minute (each keeps a review). */
+  reviewsPerMinute: 10,
 } as const;
 export const FLOW_INPUT_LIMITS = {
   /** identifyContact calls per workspace per minute. */

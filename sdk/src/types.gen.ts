@@ -1435,6 +1435,158 @@ export type SimulateFlowInput = {
     until?: string;
 };
 
+export type FlowActivationRequest = {
+    reviewId: string;
+    /**
+     * Give this link to an owner or admin: they confirm in the dashboard. The link alone confers nothing.
+     */
+    reviewUrl: string;
+    expiresAt: string;
+    digest: string;
+    /**
+     * Each email’s subject with its fallbacks and literals filled in.
+     */
+    firstSubjects: Array<{
+        node: string;
+        subject: string;
+    }>;
+    limits: {
+        /**
+         * The pilot: people a workspace may enroll in all its flows, for life.
+         */
+        enrollments: {
+            cap: number;
+            used: number;
+        };
+        /**
+         * The most emails one person gets from one run.
+         */
+        sendsPerEnrollment: number;
+        /**
+         * The most emails this flow can send in the pilot.
+         */
+        maxSends: number;
+        /**
+         * What maxSends would cost at the email rate, in US dollars, before any free allowance.
+         */
+        maxSpend: string;
+    };
+    /**
+     * The definition’s caps, as approved.
+     */
+    caps: {
+        /**
+         * The most emails one person gets from this flow in 24 hours.
+         */
+        perContact24h: number;
+        /**
+         * The most emails this flow sends in 24 hours.
+         */
+        perFlow24h: number;
+    };
+    estimatedReach: null;
+};
+
+export type FlowActivationInput = {
+    /**
+     * The draft revision you read (409 VERSION_CONFLICT otherwise). Not checked for a resume.
+     */
+    revision: number;
+    /**
+     * From simulateFlow: the request is refused (409 FLOW_DIGEST_MISMATCH) unless the draft and today’s templates still give it.
+     */
+    digest?: string;
+    /**
+     * To resume a paused flow on its live version, instead of activating the draft.
+     */
+    resumeVersion?: number;
+};
+
+export type FlowPaused = {
+    state: 'paused';
+    /**
+     * Enrollments waiting on a step, held until the flow resumes.
+     */
+    held: number;
+    /**
+     * Emails already queued, which still go out.
+     */
+    inFlight: number;
+};
+
+export type FlowVersion = {
+    flowId: string;
+    version: number;
+    definition: {
+        [key: string]: unknown;
+    };
+    digest: string;
+    publishedAt: string;
+    /**
+     * The user ID of the owner or admin who confirmed it.
+     */
+    approvedBy: string;
+    from: string;
+    /**
+     * The postal address every email’s footer shows.
+     */
+    postalAddress: string;
+    /**
+     * The definition’s caps, as approved.
+     */
+    caps: {
+        /**
+         * The most emails one person gets from this flow in 24 hours.
+         */
+        perContact24h: number;
+        /**
+         * The most emails this flow sends in 24 hours.
+         */
+        perFlow24h: number;
+    };
+    /**
+     * The copy this version sends, kept when it was approved: later template changes do not reach it.
+     */
+    emails: Array<{
+        node: string;
+        templateId: string;
+        templateRevision: number;
+        /**
+         * As written, placeholders included.
+         */
+        subject: string;
+        /**
+         * With the step’s literals and fallbacks filled in: what a person without any of the values gets. {{email}} stays as written.
+         */
+        sampleSubject: string;
+        previewText: string | null;
+        /**
+         * The sender name this email shows.
+         */
+        fromName: string | null;
+        replyTo: Array<string>;
+        variables: Array<{
+            name: string;
+            /**
+             * literal, or where the value is read: contact.email, contact.name, contact.properties.<key> or event.properties.<key>.
+             */
+            source: string;
+            /**
+             * The literal, or the fallback used when the person or the event has no value.
+             */
+            value: string | number | boolean;
+        }>;
+        topic: {
+            id: string;
+            name: string;
+            /**
+             * True: it reaches everyone subscribed to marketing until they opt out of it; false: only those who opted in.
+             */
+            subscribedByDefault: boolean;
+        } | null;
+    }>;
+};
+
 export type AudienceQueryResult = {
     columns: Array<string>;
     rows: Array<{
@@ -11966,6 +12118,630 @@ export type SimulateFlowResponses = {
 };
 
 export type SimulateFlowResponse = SimulateFlowResponses[keyof SimulateFlowResponses];
+
+export type RequestFlowActivationData = {
+    body: FlowActivationInput;
+    headers?: {
+        /**
+         * Optional. Makes retries safe. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. This route's keys do not expire: a repeat with the same key replays the original result at any later time. Without a key, every request is processed, so a retried send can deliver twice.
+         */
+        'Idempotency-Key'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/activate';
+};
+
+export type RequestFlowActivationErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type RequestFlowActivationError = RequestFlowActivationErrors[keyof RequestFlowActivationErrors];
+
+export type RequestFlowActivationResponses = {
+    /**
+     * Waiting for a person
+     */
+    202: FlowActivationRequest;
+};
+
+export type RequestFlowActivationResponse = RequestFlowActivationResponses[keyof RequestFlowActivationResponses];
+
+export type GetFlowActivationReviewData = {
+    body?: never;
+    path: {
+        id: string;
+        reviewId: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/approvals/{reviewId}';
+};
+
+export type GetFlowActivationReviewErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowActivationReviewError = GetFlowActivationReviewErrors[keyof GetFlowActivationReviewErrors];
+
+export type GetFlowActivationReviewResponses = {
+    /**
+     * Success
+     */
+    200: {
+        id: string;
+        flowId: string;
+        flowName: string;
+        kind: 'activate' | 'resume';
+        state: 'open' | 'expired' | 'consumed' | 'stale';
+        requestedBy: {
+            credential: string;
+            label?: string;
+        };
+        requestedAt: string;
+        expiresAt: string;
+        digest: string;
+        from?: string;
+        /**
+         * The postal address every email’s footer shows.
+         */
+        postalAddress?: string;
+        trigger?: {
+            type: 'event';
+            name: string;
+        };
+        /**
+         * The definition’s caps, as approved.
+         */
+        caps?: {
+            /**
+             * The most emails one person gets from this flow in 24 hours.
+             */
+            perContact24h: number;
+            /**
+             * The most emails this flow sends in 24 hours.
+             */
+            perFlow24h: number;
+        };
+        /**
+         * In the order a person meets them; empty unless the review is open.
+         */
+        steps: Array<{
+            node: string;
+            type: 'send';
+            templateId: string;
+            templateRevision: number;
+            /**
+             * As written, placeholders included.
+             */
+            subject: string;
+            /**
+             * With the step’s literals and fallbacks filled in: what a person without any of the values gets. {{email}} stays as written.
+             */
+            sampleSubject: string;
+            previewText: string | null;
+            /**
+             * The sender name this email shows.
+             */
+            fromName: string | null;
+            replyTo: Array<string>;
+            variables: Array<{
+                name: string;
+                /**
+                 * literal, or where the value is read: contact.email, contact.name, contact.properties.<key> or event.properties.<key>.
+                 */
+                source: string;
+                /**
+                 * The literal, or the fallback used when the person or the event has no value.
+                 */
+                value: string | number | boolean;
+            }>;
+            topic: {
+                id: string;
+                name: string;
+                /**
+                 * True: it reaches everyone subscribed to marketing until they opt out of it; false: only those who opted in.
+                 */
+                subscribedByDefault: boolean;
+            } | null;
+            skipIf: {
+                tag: string;
+            } | null;
+        } | {
+            node: string;
+            type: 'wait';
+            duration: string;
+        } | {
+            node: string;
+            type: 'exit';
+        }>;
+        limits?: {
+            /**
+             * The pilot: people a workspace may enroll in all its flows, for life.
+             */
+            enrollments: {
+                cap: number;
+                used: number;
+            };
+            /**
+             * The most emails one person gets from one run.
+             */
+            sendsPerEnrollment: number;
+            /**
+             * The most emails this flow can send in the pilot.
+             */
+            maxSends: number;
+            /**
+             * What maxSends would cost at the email rate, in US dollars, before any free allowance.
+             */
+            maxSpend: string;
+        };
+        enrolledNow?: number;
+    };
+};
+
+export type GetFlowActivationReviewResponse = GetFlowActivationReviewResponses[keyof GetFlowActivationReviewResponses];
+
+export type GetFlowActivationReviewEmailData = {
+    body?: never;
+    path: {
+        id: string;
+        reviewId: string;
+        node: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/approvals/{reviewId}/emails/{node}';
+};
+
+export type GetFlowActivationReviewEmailErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowActivationReviewEmailError = GetFlowActivationReviewEmailErrors[keyof GetFlowActivationReviewEmailErrors];
+
+export type GetFlowActivationReviewEmailResponses = {
+    /**
+     * Success
+     */
+    200: {
+        node: string;
+        subject: string;
+        /**
+         * The whole HTML message: show it only in a sandboxed frame.
+         */
+        html: string | null;
+        text: string;
+        /**
+         * The host of the footer’s Unsubscribe link, as a send would choose it now; null when a send now could not choose one (the footer then shows this installation’s own).
+         */
+        unsubscribeHost: string | null;
+    };
+};
+
+export type GetFlowActivationReviewEmailResponse = GetFlowActivationReviewEmailResponses[keyof GetFlowActivationReviewEmailResponses];
+
+export type ApproveFlowActivationData = {
+    body: {
+        /**
+         * The digest the review showed.
+         */
+        digest: string;
+    };
+    path: {
+        id: string;
+        reviewId: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/approvals/{reviewId}/confirm';
+};
+
+export type ApproveFlowActivationErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type ApproveFlowActivationError = ApproveFlowActivationErrors[keyof ApproveFlowActivationErrors];
+
+export type ApproveFlowActivationResponses = {
+    /**
+     * Success
+     */
+    200: {
+        activeVersion: number;
+        digest: string;
+        activatedAt: string;
+    };
+};
+
+export type ApproveFlowActivationResponse = ApproveFlowActivationResponses[keyof ApproveFlowActivationResponses];
+
+export type PauseFlowData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/pause';
+};
+
+export type PauseFlowErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type PauseFlowError = PauseFlowErrors[keyof PauseFlowErrors];
+
+export type PauseFlowResponses = {
+    /**
+     * Success
+     */
+    200: FlowPaused;
+};
+
+export type PauseFlowResponse = PauseFlowResponses[keyof PauseFlowResponses];
+
+export type GetFlowVersionData = {
+    body?: never;
+    path: {
+        id: string;
+        version: number;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/versions/{version}';
+};
+
+export type GetFlowVersionErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowVersionError = GetFlowVersionErrors[keyof GetFlowVersionErrors];
+
+export type GetFlowVersionResponses = {
+    /**
+     * Success
+     */
+    200: FlowVersion;
+};
+
+export type GetFlowVersionResponse = GetFlowVersionResponses[keyof GetFlowVersionResponses];
+
+export type GetFlowVersionEmailData = {
+    body?: never;
+    path: {
+        id: string;
+        version: number;
+        node: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/versions/{version}/emails/{node}';
+};
+
+export type GetFlowVersionEmailErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowVersionEmailError = GetFlowVersionEmailErrors[keyof GetFlowVersionEmailErrors];
+
+export type GetFlowVersionEmailResponses = {
+    /**
+     * Success
+     */
+    200: {
+        node: string;
+        subject: string;
+        /**
+         * The whole HTML message: show it only in a sandboxed frame.
+         */
+        html: string | null;
+        text: string;
+        /**
+         * The host of the footer’s Unsubscribe link, as a send would choose it now; null when a send now could not choose one (the footer then shows this installation’s own).
+         */
+        unsubscribeHost: string | null;
+    };
+};
+
+export type GetFlowVersionEmailResponse = GetFlowVersionEmailResponses[keyof GetFlowVersionEmailResponses];
 
 export type QueryAudienceData = {
     body: {

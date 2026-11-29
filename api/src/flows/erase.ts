@@ -1,6 +1,21 @@
 import { sql } from 'drizzle-orm';
 import type { DbExecutor } from '../core/types.js';
 
+/** The transaction-local setting that lets a transaction delete its workspace's flow versions (migration 602). */
+const ERASING = 'nightmail.erasing_workspace';
+/**
+ * For the workspace eraser only: every flows row a workspace has, deleted inside the caller's transaction. A version is
+ * what a person approved and what enrolled people are sent, so the database refuses to change or delete one; this names
+ * the workspace in a transaction-local setting (it ends with the transaction, so it never outlives it on a pooled
+ * connection), which lets exactly that workspace's versions go. No route, job or MCP tool calls it. Tables are deleted
+ * in dependency order; a later table that holds flows data is added here.
+ */
+export async function eraseWorkspaceFlows(tx: DbExecutor, workspaceId: string) {
+  await tx.execute(sql`SELECT set_config(${ERASING}, ${workspaceId}, true)`);
+  for (const table of ['flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities'])
+    await tx.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE workspace_id = ${workspaceId}`);
+}
+
 /**
  * Deleting a contact erases what flows hold about them: their external ID, their tags, the stored answers to requests
  * about them and their app events. Called in deleteContact's transaction, with the contact locked, whether flows are on or not (the tables may

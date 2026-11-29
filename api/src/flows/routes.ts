@@ -1,10 +1,10 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, asc, count, eq, gt, sql } from 'drizzle-orm';
-import type { App, Ctx, DbExecutor } from '../core/types.js';
-import { actor, lasting } from '../core/access.js';
-import { ApiError, errors, notFound } from '../core/errors.js';
+import type { App } from '../core/types.js';
+import { actor } from '../core/access.js';
+import { ApiError, errors } from '../core/errors.js';
 import { IdempotencyHeaders, idempotent, idempotentRequest } from '../core/idempotency.js';
-import { IdParams, PageQuery, id, isoTime, json, page, response, security } from '../core/http.js';
+import { IdParams, PageQuery, id, json, page, response, security } from '../core/http.js';
 import { utf8Bytes } from '../core/read-bounds.js';
 import { paginate } from '../audience/schemas.js';
 import { flows } from '../db/flows.js';
@@ -13,14 +13,11 @@ import { simulate } from './simulate.js';
 import { flowDigest, validateDefinition } from './validate.js';
 import { FLOW_LIMITS } from './limits.js';
 import { Flow, FlowDraftInput, FlowSchemaResult, FlowSummary, FlowValidation, SimulateInput, SimulationResult } from './schemas.js';
+import { findFlow, flowViews, manage, scoped, versionConflict, type FlowRow } from './store.js';
+import { registerFlowActivation } from './activation.js';
 
 const tags = ['Flows'];
-type FlowRow = typeof flows.$inferSelect;
-const summary = (row: FlowRow) => ({ id: row.id, workspaceId: row.workspaceId, name: row.name, state: row.state, revision: row.revision,
-  // Activation, which sets these, comes later: until then a flow has no live version and no review.
-  live: null, pendingReview: null, createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! });
-const body = (row: FlowRow) => ({ ...summary(row), definition: row.draft });
-const scoped = (workspaceId: string, flowId: string) => and(eq(flows.workspaceId, workspaceId), eq(flows.id, flowId));
+const body = async (db: Parameters<typeof flowViews>[0], publicUrl: string, row: FlowRow) => ({ ...(await flowViews(db, publicUrl, row.workspaceId, [row]))[0]!, definition: row.draft });
 const nameOf = (definition: Record<string, unknown>) => typeof definition.name === 'string' && definition.name.trim().length >= 1 && definition.name.length <= 120 ? definition.name : 'Untitled flow';
 const DEPTH = 32;
 /**
@@ -68,14 +65,6 @@ async function stored<T>(work: () => Promise<T>): Promise<T> {
     throw error;
   }
 }
-// Saving a flow outlives a temporary agent token (lastingRoute lists these routes for the MCP listing).
-const manage = (c: Ctx) => { const a = actor(c, 'manage'); lasting(c, 'create or change flows'); return a; };
-const versionConflict = (revision: number, sent: string) => new ApiError(409, 'VERSION_CONFLICT', `The draft is at revision ${revision}, not ${sent}. Read the flow again with getFlow, reapply your change and send its revision.`);
-async function findFlow(db: DbExecutor, workspaceId: string, flowId: string, lock = false) {
-  const query = db.select().from(flows).where(scoped(workspaceId, flowId));
-  const [row] = await (lock ? query.for('update') : query);
-  return row ?? notFound('Flow');
-}
 
 export function registerFlows(app: App) {
   // Before /v1/flows/{id}: schema is a path, not an ID.
@@ -99,7 +88,7 @@ export function registerFlows(app: App) {
       const [{ n }] = await tx.select({ n: count() }).from(flows).where(eq(flows.workspaceId, a.workspaceId));
       if (n! >= FLOW_LIMITS.flowsPerWorkspace) throw new ApiError(409, 'FLOW_LIMIT_REACHED', `This workspace has ${FLOW_LIMITS.flowsPerWorkspace} flows, the most it may keep in this release. Change an existing draft instead.`);
       const [made] = await tx.insert(flows).values({ workspaceId: a.workspaceId, id: id('flw'), name: nameOf(definition), draft: definition, createdBy: a.userId ?? a.keyId }).returning();
-      return body(made!);
+      return body(tx, c.env.config.publicUrl, made!);
     }, { replayed: async () => { replayed = true; } }));
     if (replayed) c.header('Idempotent-Replayed', 'true');
     c.header('ETag', `"${flow.revision}"`);
@@ -109,13 +98,13 @@ export function registerFlows(app: App) {
     request: { query: PageQuery }, responses: { 200: response(page(FlowSummary)), ...errors } }), async c => {
     const a = actor(c), query = c.req.valid('query');
     const rows = await c.env.db.select().from(flows).where(and(eq(flows.workspaceId, a.workspaceId), query.cursor ? gt(flows.id, query.cursor) : undefined)).orderBy(asc(flows.id)).limit(query.limit + 1);
-    return c.json(paginate(rows.map(summary), query.limit), 200);
+    return c.json(paginate(await flowViews(c.env.db, c.env.config.publicUrl, a.workspaceId, rows), query.limit), 200);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}', operationId: 'getFlow', tags, security, summary: 'Get a flow', description: 'A flow with its draft definition. Its revision is also the ETag.',
     request: { params: IdParams }, responses: { 200: response(Flow), ...errors } }), async c => {
     const a = actor(c), row = await findFlow(c.env.db, a.workspaceId, c.req.valid('param').id);
     c.header('ETag', `"${row.revision}"`);
-    return c.json(body(row), 200);
+    return c.json(await body(c.env.db, c.env.config.publicUrl, row), 200);
   });
   app.openapi(createRoute({ method: 'put', path: '/v1/flows/{id}/draft', operationId: 'updateFlowDraft', tags, security, summary: 'Update a flow draft',
     description: 'Replace a flow’s draft definition. If-Match must carry the revision you read (409 VERSION_CONFLICT otherwise); the answer has the next one. What people are already enrolled in does not change.',
@@ -130,7 +119,7 @@ export function registerFlows(app: App) {
       return saved!;
     }));
     c.header('ETag', `"${row.revision}"`);
-    return c.json(body(row), 200);
+    return c.json(await body(c.env.db, c.env.config.publicUrl, row), 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/flows/validate', operationId: 'validateFlow', tags, security, summary: 'Validate a flow definition',
     description: 'Every problem with a definition at once, structural and against this workspace: its sender, postal address, templates and topics. Saves and changes nothing; always 200.',
@@ -152,6 +141,7 @@ export function registerFlows(app: App) {
       clock: input.clock, until: input.until, trigger: { properties: input.trigger?.properties ?? {} }, changes: input.changes ?? [],
       contact: { email: contact.email ?? 'lee@example.com', name: contact.name, properties: contact.properties ?? {}, tags: contact.tags ?? [], consent: contact.consent ?? 'subscribed', suppressed: contact.suppressed ?? false },
     });
-    return c.json({ digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress), timeline, truncated }, 200);
+    return c.json({ digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress, checked.topics), timeline, truncated }, 200);
   });
+  registerFlowActivation(app);
 }

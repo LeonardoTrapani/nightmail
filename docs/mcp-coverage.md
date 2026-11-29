@@ -70,6 +70,13 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `updateFlowDraft` | `flows` · `updateDraft` · sending |
 | `validateFlow` | `flows` · `validate` · sending |
 | `simulateFlow` | `flows` · `simulate` · sending |
+| `requestFlowActivation` | `flows` · `requestActivation` · sending |
+| `getFlowActivationReview` | Human step: a signed-in owner or admin reads the review in the dashboard (reviewUrl from flows · requestActivation). |
+| `getFlowActivationReviewEmail` | Human step: a signed-in owner or admin opens each email of the review in the dashboard. Agents read a version’s with flows · versionEmail. |
+| `approveFlowActivation` | Human step: a signed-in owner or admin confirms it in the dashboard. Agents ask with flows · requestActivation and pass on its reviewUrl. |
+| `pauseFlow` | `flows` · `pause` · sending |
+| `getFlowVersion` | `flows` · `getVersion` · sending |
+| `getFlowVersionEmail` | `flows` · `versionEmail` · sending |
 | `queryAudience` | `audience` · `query` · sending |
 | `planAudienceMutation` | `audience` · `plan` · sending |
 | `applyAudiencePlan` | `audience` · `apply` · sending |

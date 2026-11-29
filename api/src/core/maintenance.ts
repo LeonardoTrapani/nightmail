@@ -381,6 +381,8 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     expired('flow_events', 'flow_events', at('received_at'), sql`received_at < now() - interval '30 days'`),
     // At most eight rows a workspace and no index on day: taken in no particular order.
     expired('flow_input_usage', 'flow_input_usage', at('day'), sql`day < (now() AT TIME ZONE 'UTC')::date - 7`, { unordered: true }),
+    // Flow activation reviews (src/flows/activation.ts) go 30 days after they were confirmed, replaced or expired; an open one stays.
+    expired('flow_reviews', 'flow_reviews', sql`(coalesce(consumed_at, expires_at))`, sql`(coalesce(consumed_at, expires_at)) < now() - interval '30 days'`),
     { name: 'audience_list_counts', size: Infinity, statement: foldListCounts },
     expired('deprecated_call_days', 'deprecated_call_days', at('day'), sql`day < (now() AT TIME ZONE 'UTC')::date - 31`, { size: 256 }),
     // Uncommitted previews hold their parsed CSV (up to 5 MiB) and expire after IMPORT_PREVIEW_RETENTION_DAYS (7 days).
