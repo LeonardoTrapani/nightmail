@@ -2163,14 +2163,18 @@ dependencies = [
  "deadpool-postgres",
  "hyper",
  "hyper-util",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
  "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

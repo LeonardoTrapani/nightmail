@@ -341,8 +341,9 @@ when this file differs.
 `typescript`: the request passes through. `rust`: this server answers requests of the shape named; every other request to
 the operation passes through.
 
-A Rust answer is counted in `health_minutes` as the TypeScript server counts it. Still to come for the Rust rows: the read
-comparison mode, benchmark tooling, TLS to the database and named prepared statements.
+A Rust answer is counted in `health_minutes` as the TypeScript server counts it. The database is reached over TLS, always
+verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
+direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
@@ -684,6 +685,7 @@ mod tests {
             connection: config::Connection {
                 postgres: format!("postgres://api@{postgres}").parse().unwrap(),
                 pool: 1,
+                statements: config::Statements::Unnamed,
             },
             rate_limit: 1200,
             account_issuer: "https://account.example".into(),

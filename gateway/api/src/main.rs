@@ -26,6 +26,10 @@ const DRAIN: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     log::init(env::var("DEPLOY_SHA").ok().as_deref());
+    // Once for the process: the database's TLS (db.rs) runs on it.
+    tokio_rustls::rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
     let ended = match env::args_os().nth(1) {
         None => serve(),
         Some(command) if command == "--check-statements" => check_statements(),

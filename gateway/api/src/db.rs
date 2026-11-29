@@ -8,12 +8,17 @@ use axum::http::StatusCode;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Json, ToSql, Type};
 use tokio_postgres::{Error, NoTls, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_rustls::rustls::crypto::CryptoProvider;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::auth::KeyRow;
 use crate::clock;
-use crate::config::{Connection, Owned};
+use crate::config::{Connection, Owned, Statements};
 use crate::emails::{Found, MailRow, strings};
 use crate::health;
 use crate::respond::Failure;
@@ -191,18 +196,33 @@ pub static STATEMENTS: [&Statement; 4] = [
 
 pub struct Database {
     pool: Pool,
+    statements: Statements,
 }
 
 impl Database {
-    /// Connects to nothing yet.
+    /// Connects to nothing yet. TLS trusts the built-in roots and nothing else.
     pub fn new(connection: &Connection) -> Option<Self> {
+        let roots = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+        Self::trusting(connection, roots)
+    }
+
+    /// `new` with the roots given: a test's own.
+    fn trusting(connection: &Connection, roots: RootCertStore) -> Option<Self> {
         let recycling = ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         };
-        let manager = Manager::from_config(connection.postgres.clone(), NoTls, recycling);
+        let postgres = connection.postgres.clone();
+        // Only "require" gets a TLS connector: tokio-postgres never falls back to clear text then. Anything else never TLS.
+        let manager = if postgres.get_ssl_mode() == SslMode::Require {
+            let tls = MakeRustlsConnect::new(tls(roots)?);
+            Manager::from_config(postgres, tls, recycling)
+        } else {
+            Manager::from_config(postgres, NoTls, recycling)
+        };
         let pool = Pool::builder(manager).max_size(connection.pool);
         Some(Self {
             pool: pool.build().ok()?,
+            statements: connection.statements,
         })
     }
 
@@ -215,19 +235,40 @@ impl Database {
         }
     }
 
-    /// Parse, bind and execute in one round trip, unnamed: safe behind a transaction pooler.
+    /// Unnamed: parse, bind and execute in one round trip, safe behind a transaction pooler. Prepared: prepared once on this
+    /// connection with the declared types, then executed by name.
     async fn query(
         &self,
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Failure> {
-        let typed: Vec<_> = values
-            .iter()
-            .copied()
-            .zip(statement.params.iter().cloned())
-            .collect();
         let connection = self.connection().await?;
-        let rows = connection.query_typed(statement.sql, &typed).await;
+        let rows = match self.statements {
+            Statements::Unnamed => {
+                let typed: Vec<_> = values
+                    .iter()
+                    .copied()
+                    .zip(statement.params.iter().cloned())
+                    .collect();
+                connection.query_typed(statement.sql, &typed).await
+            }
+            Statements::Prepared => {
+                let prepared = connection
+                    .prepare_typed_cached(statement.sql, statement.params)
+                    .await;
+                let rows = match prepared {
+                    Ok(prepared) => connection.query(&prepared, values).await,
+                    Err(error) => Err(error),
+                };
+                // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
+                // every later use of the connection would fail the same way.
+                let unknown = rows.as_ref().err().and_then(Error::code);
+                if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
+                    drop(Object::take(connection));
+                }
+                rows
+            }
+        };
         rows.map_err(|error| failure(&error))
     }
 
@@ -307,6 +348,18 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// The server's chain verified against `roots` and its host name always, no client certificate, on the crypto provider
+/// installed at start (main).
+fn tls(roots: RootCertStore) -> Option<ClientConfig> {
+    let provider = CryptoProvider::get_default()?.clone();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some(config)
 }
 
 fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {
@@ -419,7 +472,12 @@ fn refused(code: &str, message: &str) -> Failure {
             _ => Failure::internal(),
         }
         };
-    failure.database_code = Some(code.to_owned());
+    // Logged only in the shape Postgres gives it: a server that puts other text there does not write our log lines.
+    let shaped = code.len() == 5
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    failure.database_code = shaped.then(|| code.to_owned());
     failure
 }
 
@@ -444,9 +502,14 @@ fn unavailable() -> Failure {
 pub(crate) mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::Arc;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::crypto::ring;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     /// One answer of the stand-in below.
     pub(crate) enum Reply {
@@ -466,66 +529,135 @@ pub(crate) mod tests {
         pub bind: Vec<u8>,
     }
 
+    /// The SSLRequest code.
+    const TLS_REQUEST: [u8; 4] = 80_877_103_u32.to_be_bytes();
+
     /// Speaks just enough of Postgres's protocol to one connection at a time to answer each statement with the next reply.
+    /// A request for TLS is answered "N" and ends that connection, seen as "N" with whatever arrived after the answer.
     pub(crate) async fn stand_in(
         replies: Vec<Reply>,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<Seen>) {
+        serve(replies, None).await
+    }
+
+    /// The same behind TLS with this certificate chain. Each connection is seen first as "tls", after its request for it.
+    async fn stand_in_tls(
+        replies: Vec<Reply>,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<Seen>) {
+        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        serve(replies, Some(TlsAcceptor::from(Arc::new(config)))).await
+    }
+
+    async fn serve(
+        replies: Vec<Reply>,
+        tls: Option<TlsAcceptor>,
     ) -> (SocketAddr, mpsc::UnboundedReceiver<Seen>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, seen) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut replies = replies.into_iter();
-            'connections: while let Ok((mut stream, _)) = listener.accept().await {
-                let length = stream.read_u32().await.unwrap();
-                let mut startup = vec![0; length as usize - 4];
-                stream.read_exact(&mut startup).await.unwrap();
-                let mut greeting = message(b'R', &0_u32.to_be_bytes());
-                greeting.extend(message(b'Z', b"I"));
-                stream.write_all(&greeting).await.unwrap();
-                while let Some(request) = request(&mut stream).await {
-                    // START TRANSACTION, COMMIT or ROLLBACK: seen, and always taken.
-                    if request.tags == "Q" {
-                        sender.send(request).unwrap_or_default();
-                        stream.write_all(&message(b'C', b"OK\0")).await.unwrap();
-                        stream.write_all(&message(b'Z', b"I")).await.unwrap();
-                        continue;
-                    }
-                    // A statement the check prepared, being closed.
-                    if request.tags == "CS" {
-                        stream.write_all(&message(b'3', b"")).await.unwrap();
-                        stream.write_all(&message(b'Z', b"I")).await.unwrap();
-                        continue;
-                    }
-                    let bound = request.tags.contains('B');
-                    sender.send(request).unwrap_or_default();
-                    let answer = match replies.next() {
-                        Some(Reply::Rows(columns, values)) => rows(bound, &columns, values),
-                        Some(Reply::Error(code, text)) => {
-                            let fields = format!("SERROR\0C{code}\0M{text}\0\0");
-                            message(b'E', fields.as_bytes())
-                        }
-                        Some(Reply::Held(released)) => {
-                            // The test ended, or let go: either way this connection is done waiting.
-                            if released.await.is_err() {
-                                continue 'connections;
-                            }
-                            rows(bound, &[], None)
-                        }
-                        Some(Reply::HangUp) | None => continue 'connections,
-                    };
-                    // A client that closed its connection (a write past its deadline) is not waiting for this.
-                    if stream.write_all(&answer).await.is_err()
-                        || stream.write_all(&message(b'Z', b"I")).await.is_err()
-                    {
-                        continue 'connections;
-                    }
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                accept(stream, tls.as_ref(), &mut replies, &sender).await;
             }
         });
         (address, seen)
     }
 
-    async fn request(stream: &mut TcpStream) -> Option<Seen> {
+    async fn accept(
+        mut stream: TcpStream,
+        tls: Option<&TlsAcceptor>,
+        replies: &mut std::vec::IntoIter<Reply>,
+        sender: &mpsc::UnboundedSender<Seen>,
+    ) -> Option<()> {
+        let seen = |tags: &str, parse: Vec<u8>| {
+            let bind = Vec::new();
+            let tags = tags.to_owned();
+            sender.send(Seen { tags, parse, bind }).unwrap_or_default();
+        };
+        let requested = startup(&mut stream).await? == TLS_REQUEST;
+        let Some(acceptor) = tls else {
+            if !requested {
+                return session(stream, replies, sender).await;
+            }
+            stream.write_all(b"N").await.ok()?;
+            let mut after = Vec::new();
+            stream.read_to_end(&mut after).await.ok()?;
+            seen("N", after);
+            return None;
+        };
+        if !requested {
+            return None;
+        }
+        stream.write_all(b"S").await.ok()?;
+        let mut stream = acceptor.accept(stream).await.ok()?;
+        seen("tls", Vec::new());
+        startup(&mut stream).await?;
+        session(stream, replies, sender).await
+    }
+
+    /// The startup message (or the request for TLS) without its length.
+    async fn startup(stream: &mut (impl AsyncRead + Unpin)) -> Option<Vec<u8>> {
+        let length = stream.read_u32().await.ok()?;
+        let mut startup = vec![0; usize::try_from(length).ok()?.checked_sub(4)?];
+        stream.read_exact(&mut startup).await.ok()?;
+        Some(startup)
+    }
+
+    /// One connection after its startup message.
+    async fn session(
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        replies: &mut std::vec::IntoIter<Reply>,
+        sender: &mpsc::UnboundedSender<Seen>,
+    ) -> Option<()> {
+        let mut greeting = message(b'R', &0_u32.to_be_bytes());
+        greeting.extend(message(b'Z', b"I"));
+        stream.write_all(&greeting).await.ok()?;
+        while let Some(request) = request(&mut stream).await {
+            // START TRANSACTION, COMMIT or ROLLBACK: seen, and always taken.
+            if request.tags == "Q" {
+                sender.send(request).unwrap_or_default();
+                stream.write_all(&message(b'C', b"OK\0")).await.ok()?;
+                stream.write_all(&message(b'Z', b"I")).await.ok()?;
+                continue;
+            }
+            // A prepared statement being closed.
+            if request.tags == "CS" {
+                stream.write_all(&message(b'3', b"")).await.ok()?;
+                stream.write_all(&message(b'Z', b"I")).await.ok()?;
+                continue;
+            }
+            let tags = request.tags.clone();
+            let declared = declared(&request.parse).to_vec();
+            sender.send(request).unwrap_or_default();
+            let answer = match replies.next() {
+                Some(Reply::Rows(columns, values)) => rows(&tags, &declared, &columns, values),
+                Some(Reply::Error(code, text)) => {
+                    let fields = format!("SERROR\0C{code}\0M{text}\0\0");
+                    message(b'E', fields.as_bytes())
+                }
+                Some(Reply::Held(released)) => {
+                    // The test ended, or let go: either way this connection is done waiting.
+                    released.await.ok()?;
+                    rows(&tags, &declared, &[], None)
+                }
+                Some(Reply::HangUp) | None => return None,
+            };
+            // A client that closed its connection (a write past its deadline) is not waiting for this.
+            stream.write_all(&answer).await.ok()?;
+            stream.write_all(&message(b'Z', b"I")).await.ok()?;
+        }
+        None
+    }
+
+    async fn request(stream: &mut (impl AsyncRead + Unpin)) -> Option<Seen> {
         let mut seen = Seen {
             tags: String::new(),
             parse: Vec::new(),
@@ -551,6 +683,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// The parameter types a Parse message declares, as a ParameterDescription carries them (Postgres echoes them).
+    fn declared(parse: &[u8]) -> &[u8] {
+        parse.splitn(3, |byte| *byte == 0).nth(2).unwrap_or(&[0, 0])
+    }
+
     fn message(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut message = vec![tag];
         message.extend(u32::try_from(body.len() + 4).unwrap().to_be_bytes());
@@ -558,8 +695,11 @@ pub(crate) mod tests {
         message
     }
 
+    /// The answer to what was sent: ParseComplete for a Parse, BindComplete for a Bind, the parameters and columns for a
+    /// Describe, the row and the end for an Execute.
     fn rows(
-        bound: bool,
+        tags: &str,
+        declared: &[u8],
         columns: &[(&str, Type)],
         values: Option<Vec<Option<Vec<u8>>>>,
     ) -> Vec<u8> {
@@ -573,12 +713,20 @@ pub(crate) mod tests {
             description.extend((-1_i32).to_be_bytes());
             description.extend(1_u16.to_be_bytes());
         }
-        let mut answer = message(b'1', b"");
-        if bound {
+        let mut answer = Vec::new();
+        if tags.contains('P') {
+            answer.extend(message(b'1', b""));
+        }
+        if tags.contains('B') {
             answer.extend(message(b'2', b""));
         }
-        answer.extend(message(b't', &0_u16.to_be_bytes()));
-        answer.extend(message(b'T', &description));
+        if tags.contains('D') {
+            answer.extend(message(b't', declared));
+            answer.extend(message(b'T', &description));
+        }
+        if !tags.contains('E') {
+            return answer;
+        }
         if let Some(values) = values {
             let mut data = count.to_vec();
             for value in values {
@@ -633,6 +781,11 @@ pub(crate) mod tests {
                 assert_eq!(failure.database_code.as_deref(), Some(*code));
                 assert!(!failure.message.contains("never shown"));
             }
+        }
+        for code in ["", "42P0", "42P011", "42p01", "42P0\n", "\"x\":1"] {
+            let failure = refused(code, "never shown");
+            assert_eq!(code_of(&failure), internal, "{code:?}");
+            assert_eq!(failure.database_code, None, "{code:?}");
         }
         assert_eq!(
             refused("08006", "").message,
@@ -747,7 +900,219 @@ pub(crate) mod tests {
         Database::new(&Connection {
             postgres: url.parse().unwrap(),
             pool: 1,
+            statements: Statements::Unnamed,
         })
         .unwrap()
+    }
+
+    /// One connection at most, through the configuration's own rules.
+    fn connection(url: &str, statements: &str) -> Connection {
+        let env = |name: &str| match name {
+            "DATABASE_URL" => Some(url.into()),
+            "NIGHTMAIL_DB_POOL" => Some("1".into()),
+            "NIGHTMAIL_DB_STATEMENTS" => Some(statements.into()),
+            _ => None,
+        };
+        Connection::load(env).unwrap().unwrap()
+    }
+
+    /// As main does at start.
+    fn crypto() {
+        ring::default_provider().install_default().ok();
+    }
+
+    /// A certificate authority of the test's own.
+    fn authority(name: &str) -> (rcgen::Issuer<'static, rcgen::KeyPair>, RootCertStore) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.der().clone()).unwrap();
+        (rcgen::Issuer::new(params, key), roots)
+    }
+
+    /// A server certificate for `name` from `issuer`.
+    fn server(
+        name: &str,
+        issuer: &rcgen::Issuer<'static, rcgen::KeyPair>,
+    ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        let certificate = params.signed_by(&key, issuer).unwrap();
+        let key = PrivatePkcs8KeyDer::from(key.serialize_der());
+        (vec![certificate.der().clone()], key.into())
+    }
+
+    /// Why the pool could not connect, with every cause.
+    async fn refusal(database: &Database) -> String {
+        let Err(deadpool_postgres::PoolError::Backend(error)) = database.pool.get().await else {
+            panic!("connected");
+        };
+        let mut text = error.to_string();
+        let mut cause = error.source();
+        while let Some(source) = cause {
+            text.push_str(&format!(" / {source}"));
+            cause = source.source();
+        }
+        text
+    }
+
+    fn tls_url(address: SocketAddr, extra: &str) -> String {
+        let port = address.port();
+        format!("postgres://api@localhost:{port}/test?hostaddr=127.0.0.1&sslmode=require{extra}")
+    }
+
+    #[tokio::test]
+    async fn tls_verifies_the_chain_and_the_host_name() {
+        crypto();
+        let empty = || Reply::Rows(vec![], None);
+        let (issuer, roots) = authority("test CA");
+        let (chain, key) = server("localhost", &issuer);
+        let replies = vec![empty(), empty(), empty(), empty()];
+        let (address, mut seen) = stand_in_tls(replies, chain, key).await;
+        let trusted = |address| {
+            let connection = connection(&tls_url(address, ""), "unnamed");
+            Database::trusting(&connection, roots.clone()).unwrap()
+        };
+        assert_eq!(trusted(address).check().await, Ok(()));
+        let handshake = seen.recv().await.unwrap();
+        assert_eq!(handshake.tags, "tls");
+        assert_eq!(seen.recv().await.unwrap().tags, "PDS");
+
+        // From the trusted authority, for another name.
+        let (chain, key) = server("db.example", &issuer);
+        let (address, mut seen) = stand_in_tls(vec![], chain, key).await;
+        let refused = refusal(&trusted(address)).await;
+        assert!(
+            refused.contains(r#"certificate not valid for name "localhost""#),
+            "{refused}"
+        );
+        // To a request, what TypeScript answers a certificate its own TLS refuses (not one of api/src/core/errors.ts's
+        // transient failures): a retry does not mend it.
+        let get = trusted(address);
+        let failed = get.key_get_email(1200, "hash", "em_1").await.unwrap_err();
+        assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
+        assert!(seen.try_recv().is_err(), "no session");
+
+        // For the right name, from an authority not trusted.
+        let (other, _) = authority("other CA");
+        let (chain, key) = server("localhost", &other);
+        let (address, mut seen) = stand_in_tls(vec![], chain, key).await;
+        let refused = refusal(&trusted(address)).await;
+        assert!(
+            refused.contains("invalid peer certificate: UnknownIssuer"),
+            "{refused}"
+        );
+        assert!(seen.try_recv().is_err(), "no session");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_tls_is_a_failed_connection_and_hears_nothing_more() {
+        crypto();
+        let (address, mut seen) = stand_in(vec![]).await;
+        let (_, roots) = authority("test CA");
+        let database = Database::trusting(&connection(&tls_url(address, ""), "unnamed"), roots);
+        let database = database.unwrap();
+        assert!(
+            refusal(&database)
+                .await
+                .contains("server does not support TLS")
+        );
+        let answered = seen.recv().await.unwrap();
+        assert_eq!(answered.tags, "N");
+        assert_eq!(
+            answered.parse, b"",
+            "nothing in clear text after the answer"
+        );
+        assert_eq!(database.check().await, Err("connect -----".to_owned()));
+        // As TypeScript answers "The server does not support SSL connections".
+        let failed = database.key_get_email(1200, "hash", "em_1").await;
+        let failed = failed.unwrap_err();
+        assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
+    }
+
+    /// The other kind of failed handshake, as errors.ts sorts it (a reset or ended connection): briefly unavailable.
+    #[tokio::test]
+    async fn a_connection_that_ends_at_the_request_for_tls_is_unavailable() {
+        crypto();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                // The request is read, and the connection closed without an answer.
+                drop(startup(&mut stream).await);
+            }
+        });
+        let (_, roots) = authority("test CA");
+        let database = Database::trusting(&connection(&tls_url(address, ""), "unnamed"), roots);
+        let database = database.unwrap();
+        let failed = database.key_get_email(1200, "hash", "em_1").await;
+        let failed = failed.unwrap_err();
+        let unavailable = (503, "DATABASE_UNAVAILABLE", true, Some("1"));
+        assert_eq!(code_of(&failed), unavailable);
+    }
+
+    #[test]
+    fn production_trusts_the_built_in_roots() {
+        crypto();
+        let url = "postgres://db.example/db?sslmode=verify-full&sslrootcert=system";
+        assert!(Database::new(&connection(url, "prepared")).is_some());
+    }
+
+    #[tokio::test]
+    async fn prepared_statements_are_prepared_once_per_connection() {
+        let empty = || Reply::Rows(vec![], None);
+        let replies = vec![
+            empty(),
+            empty(),
+            empty(),
+            Reply::Error("26000", "prepared statement \"s9\" does not exist"),
+            empty(),
+            empty(),
+        ];
+        let (address, mut seen) = stand_in(replies).await;
+        let url = format!("postgres://api@{address}/test");
+        let database = Database::new(&connection(&url, "prepared")).unwrap();
+        let get = || database.key_get_email(1200, "hash", "em_1");
+        assert!(get().await.unwrap().is_none());
+        let prepare = seen.recv().await.unwrap();
+        assert_eq!(prepare.tags, "PDS");
+        let name_end = prepare.parse.iter().position(|byte| *byte == 0).unwrap();
+        let name = prepare.parse[..name_end].to_vec();
+        assert!(!name.is_empty(), "named");
+        assert!(
+            prepare.parse[name_end..].starts_with(format!("\0{}\0", KEY_GET_EMAIL.sql).as_bytes())
+        );
+        let mut types = vec![0, 4];
+        for kind in KEY_GET_EMAIL.params {
+            types.extend(kind.oid().to_be_bytes());
+        }
+        assert_eq!(declared(&prepare.parse), types.as_slice(), "declared types");
+        let by_name = [&b"\0"[..], &name, b"\0"].concat();
+        let execute = seen.recv().await.unwrap();
+        assert_eq!(execute.tags, "BES");
+        assert!(execute.bind.starts_with(&by_name));
+
+        assert!(get().await.unwrap().is_none());
+        let again = seen.recv().await.unwrap();
+        assert_eq!(again.tags, "BES", "prepared already");
+        assert!(again.bind.starts_with(&by_name));
+
+        // Unknown to the server: answered as any database error, and the connection is closed.
+        let failed = get().await.unwrap_err();
+        assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
+        assert_eq!(failed.database_code.as_deref(), Some("26000"));
+        assert_eq!(seen.recv().await.unwrap().tags, "BES");
+        assert_eq!(database.connections(), 0);
+
+        // A new connection prepares again.
+        assert!(get().await.unwrap().is_none());
+        assert_eq!(seen.recv().await.unwrap().tags, "PDS");
+        assert_eq!(seen.recv().await.unwrap().tags, "BES");
+        assert_eq!(database.connections(), 1);
     }
 }

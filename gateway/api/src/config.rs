@@ -5,7 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use axum::http::uri::{Authority, Uri};
-use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::config::{Host, SslMode, SslNegotiation};
+use tokio_rustls::rustls::pki_types::ServerName;
 
 #[derive(Debug, PartialEq)]
 pub struct Config {
@@ -30,8 +31,21 @@ pub struct Owned {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Connection {
+    /// TLS (SslMode::Require, always verified) or none (SslMode::Disable): never anything in between.
     pub postgres: tokio_postgres::Config,
     pub pool: usize,
+    pub statements: Statements,
+}
+
+/// NIGHTMAIL_DB_STATEMENTS: how the request statements are sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Statements {
+    /// "unnamed", the default and the production choice, through PgBouncer: parse, bind and execute in one round trip,
+    /// nothing named.
+    Unnamed,
+    /// "prepared", a comparison mode for direct connections (port 5432): each request statement is prepared once per
+    /// connection with its declared types and executed by name from then on.
+    Prepared,
 }
 
 /// The variable that was refused. Its value is never logged.
@@ -77,12 +91,26 @@ impl Connection {
             .ok()
             .filter(|size| (1..=32).contains(size))
             .ok_or(Invalid("NIGHTMAIL_DB_POOL"))?;
+        let statements = match read(&env, "NIGHTMAIL_DB_STATEMENTS", "unnamed")?.as_str() {
+            "unnamed" => Statements::Unnamed,
+            "prepared" => Statements::Prepared,
+            _ => return Err(Invalid("NIGHTMAIL_DB_STATEMENTS")),
+        };
         if env("DATABASE_URL").is_none() {
             return Ok(None);
         }
         let url = read(&env, "DATABASE_URL", "")?;
         let postgres = postgres(&url).ok_or(Invalid("DATABASE_URL"))?;
-        Ok(Some(Self { postgres, pool }))
+        // A named statement behind a transaction pooler that does not track them can be bound on a server connection where
+        // another client gave a different statement the same name. 6432 is the pooler's port (PgBouncer's, and PlanetScale's).
+        if statements == Statements::Prepared && postgres.get_ports().contains(&6432) {
+            return Err(Invalid("NIGHTMAIL_DB_STATEMENTS"));
+        }
+        Ok(Some(Self {
+            postgres,
+            pool,
+            statements,
+        }))
     }
 }
 
@@ -137,29 +165,103 @@ fn https(text: &str) -> bool {
     })
 }
 
-/// This server speaks to Postgres without TLS for now, so only to this machine, or where the URL says in so many words that
-/// there is no TLS. An address in `hostaddr` is the one connected to, whatever the host says.
+/// DATABASE_URL. TLS ("require" or "verify-full", the same here) always verifies the server's chain against the built-in roots
+/// and its host name, and never falls back to clear text. Without TLS only to this machine, or where the URL says in so many
+/// words that there is none ("disable"). An address in `hostaddr` is the one connected to, whatever the host says; with TLS
+/// the host is the name verified. sslrootcert=system is the built-in roots and, as in libpq, makes verify-full the default.
+/// TLS is asked for the Postgres way; sslnegotiation=direct is refused, because nothing here would check the server's ALPN
+/// answer.
 fn postgres(url: &str) -> Option<tokio_postgres::Config> {
-    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-        return None;
+    let rest = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))?;
+    // The TLS parameters are read here (tokio-postgres knows no verify-full or sslrootcert); the rest goes to tokio-postgres,
+    // split where its parser splits: the parameters start at the first `?` after the credentials.
+    let after_credentials = rest.find('@').map_or(0, |at| at + 1);
+    let start = rest[after_credentials..]
+        .find('?')
+        .map_or(rest.len(), |at| after_credentials + at);
+    let (base, query) = rest.split_at(start);
+    let (mut mode, mut root, mut negotiation) = (None, None, None);
+    let mut kept = String::new();
+    let pairs = query.strip_prefix('?').filter(|pairs| !pairs.is_empty());
+    for pair in pairs.into_iter().flat_map(|pairs| pairs.split('&')) {
+        let (key, value) = pair.split_once('=')?;
+        let slot = match decode(key)?.as_str() {
+            "sslmode" => &mut mode,
+            "sslrootcert" => &mut root,
+            "sslnegotiation" => &mut negotiation,
+            // sslcert, sslkey and every other TLS parameter are unknown to tokio-postgres, which refuses them.
+            _ => {
+                kept.push(if kept.is_empty() { '?' } else { '&' });
+                kept.push_str(pair);
+                continue;
+            }
+        };
+        // Said twice is refused, whatever the two say.
+        if slot.replace(decode(value)?).is_some() {
+            return None;
+        }
     }
-    let mut config: tokio_postgres::Config = url.parse().ok()?;
+    let mut config: tokio_postgres::Config = format!("postgres://{base}{kept}").parse().ok()?;
     let loopback = |host: &Host| match host {
         Host::Tcp(name) => {
             name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
         }
         Host::Unix(_) => false,
     };
-    let local = !config.get_hosts().is_empty()
-        && config.get_hosts().iter().all(loopback)
+    // Every host a name the certificate must carry: no socket path, no bare hostaddr.
+    let named = |host: &Host| matches!(host, Host::Tcp(name) if ServerName::try_from(name.as_str()).is_ok());
+    let hosts = config.get_hosts();
+    let local = !hosts.is_empty()
+        && hosts.iter().all(loopback)
         && config.get_hostaddrs().iter().all(IpAddr::is_loopback);
-    let allowed = match config.get_ssl_mode() {
-        SslMode::Disable => true,
-        SslMode::Prefer => local,
-        _ => false,
+    let verifiable = !hosts.is_empty() && hosts.iter().all(named);
+    let system = match root.as_deref() {
+        None => false,
+        Some("system") => true,
+        Some(_) => return None,
     };
-    config.ssl_mode(SslMode::Disable);
-    allowed.then_some(config)
+    let tls = match (mode.as_deref(), system) {
+        (Some("require" | "verify-full"), _) | (None, true) => true,
+        (Some("disable"), false) => false,
+        (None | Some("prefer"), false) if local => false,
+        _ => return None,
+    };
+    let asked_first = matches!(negotiation.as_deref(), None | Some("postgres"));
+    if !asked_first || tls && !verifiable {
+        return None;
+    }
+    config.ssl_mode(if tls {
+        SslMode::Require
+    } else {
+        SslMode::Disable
+    });
+    config.ssl_negotiation(SslNegotiation::Postgres);
+    Some(config)
+}
+
+/// Percent-decoding as tokio-postgres's URL parser does it: a `%` without two hex digits is itself.
+fn decode(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        let digit = |at: usize| {
+            tail.get(at)
+                .and_then(|digit| char::from(*digit).to_digit(16))
+        };
+        match (byte, digit(0), digit(1)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push(u8::try_from(high * 16 + low).ok()?);
+                rest = &tail[2..];
+            }
+            _ => {
+                decoded.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Exactly `http://host:port`: no path (not even a slash), query or credentials.
@@ -248,9 +350,13 @@ mod tests {
             "postgres://db.example/db?sslmode=disable",
             "postgres://192.0.2.1:6432/db?application_name=api&sslmode=disable",
             "postgres://%2Frun%2Fpostgresql/db?sslmode=disable",
+            "postgres://localhost/db?sslnegotiation=postgres",
+            "postgres://localhost/db?ssl%6Dode=%64isable",
+            "postgres://localhost/db?",
         ] {
             let config = postgres(url).expect(url);
             assert_eq!(config.get_ssl_mode(), SslMode::Disable, "{url}");
+            assert_eq!(config.get_ssl_negotiation(), SslNegotiation::Postgres);
         }
         for url in [
             "",
@@ -268,13 +374,124 @@ mod tests {
             "postgres://localhost/db?host=db.example",
             "postgres://localhost/db?hostaddr=192.0.2.1",
             "postgres://%2Frun%2Fpostgresql/db",
-            "postgres://localhost/db?sslmode=require",
-            "postgres://db.example/db?sslmode=require",
-            "postgres://db.example/db?sslmode=verify-full",
+            "postgres://db.example/db?sslmode=prefer",
             "postgres://db.example/db?sslmode=disable&sslmode=prefer",
             "postgres://localhost:port/db",
         ] {
             assert_eq!(postgres(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn tls_is_verified_for_every_host_and_never_optional() {
+        for url in [
+            "postgres://db.example/db?sslmode=require",
+            "postgres://db.example/db?sslmode=verify-full",
+            "postgres://localhost/db?sslmode=require",
+            "postgres://127.0.0.1:6432/db?sslmode=verify-full",
+            "postgres://[2001:db8::1]/db?sslmode=require",
+            // PlanetScale's documented form.
+            "postgresql://u:p@db.example:5432/postgres?sslmode=verify-full&sslrootcert=system",
+            "postgres://db.example/db?sslrootcert=system&sslmode=require",
+            // As in libpq: the system roots make verify-full the default.
+            "postgres://db.example/db?sslrootcert=system",
+            "postgres://localhost/db?sslrootcert=system",
+            "postgres://db.example/db?ssl%6Dode=verify%2Dfull",
+            "postgres://db.example/db?sslrootcert=%73ystem",
+            "postgres://db.example,db2.example:6432/db?sslmode=require",
+            "postgres://db.example/db?sslmode=require&host=db2.example",
+            "postgres://db.example/db?hostaddr=192.0.2.1&sslmode=require",
+            "postgres://u:p%3F%26@db.example/db?application_name=a%3Db&sslmode=require",
+            "postgres://u:p?w@db.example/db?sslmode=require",
+            "postgres://db.example/db?sslmode=require&sslnegotiation=postgres",
+        ] {
+            let config = postgres(url).expect(url);
+            assert_eq!(config.get_ssl_mode(), SslMode::Require, "{url}");
+            assert_eq!(config.get_ssl_negotiation(), SslNegotiation::Postgres);
+        }
+        let kept = postgres("postgres://u:p%3F%26@db.example/db?application_name=a%3Db&sslmode=require&connect_timeout=5").unwrap();
+        assert_eq!(kept.get_password(), Some(&b"p?&"[..]));
+        assert_eq!(kept.get_application_name(), Some("a=b"));
+        assert_eq!(kept.get_connect_timeout(), Some(&Duration::from_secs(5)));
+        let raw = postgres("postgres://u:p?w@db.example/db?sslmode=require").unwrap();
+        assert_eq!(raw.get_password(), Some(&b"p?w"[..]));
+        assert_eq!(raw.get_hosts(), [Host::Tcp("db.example".into())]);
+        let addressed =
+            postgres("postgres://db.example/db?hostaddr=192.0.2.1&sslmode=require").unwrap();
+        assert_eq!(
+            addressed.get_hostaddrs(),
+            ["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+        for url in [
+            // Modes this server does not have, or does not spell that way.
+            "postgres://db.example/db?sslmode=allow",
+            "postgres://db.example/db?sslmode=verify-ca",
+            "postgres://db.example/db?sslmode=REQUIRE",
+            "postgres://db.example/db?sslmode=require%20",
+            "postgres://db.example/db?sslmode=",
+            "postgres://db.example/db?sslmode",
+            "postgres://db.example/db?sslmode=%FF",
+            // Said twice.
+            "postgres://db.example/db?sslmode=require&sslmode=require",
+            "postgres://db.example/db?sslmode=require&ssl%6Dode=disable",
+            "postgres://db.example/db?sslrootcert=system&sslrootcert=system",
+            "postgres://db.example/db?sslmode=require&sslnegotiation=direct&sslnegotiation=direct",
+            // Trust other than the built-in roots, or a client certificate.
+            "postgres://localhost/db?sslrootcert=/some/file",
+            "postgres://db.example/db?sslmode=require&sslrootcert=/etc/ssl/ca.pem",
+            "postgres://db.example/db?sslmode=require&sslrootcert=System",
+            "postgres://db.example/db?sslmode=require&sslrootcert=",
+            "postgres://db.example/db?sslmode=require&sslcert=/c.pem",
+            "postgres://db.example/db?sslmode=require&sslkey=/k.pem",
+            "postgres://db.example/db?sslmode=require&sslpassword=x",
+            "postgres://db.example/db?sslmode=require&sslcrl=/crl.pem",
+            "postgres://db.example/db?sslmode=require&sslsni=0",
+            "postgres://db.example/db?requiressl=1",
+            // The system roots with a mode that does not verify.
+            "postgres://localhost/db?sslmode=disable&sslrootcert=system",
+            "postgres://localhost/db?sslmode=prefer&sslrootcert=system",
+            // TLS first, with no request for it: not offered.
+            "postgres://db.example/db?sslmode=require&sslnegotiation=direct",
+            "postgres://db.example/db?sslnegotiation=direct&sslrootcert=system",
+            "postgres://db.example/db?sslmode=require&sslnegotiation=%64irect",
+            "postgres://localhost/db?sslnegotiation=direct",
+            "postgres://localhost/db?sslmode=disable&sslnegotiation=direct",
+            "postgres://db.example/db?sslmode=require&sslnegotiation=Direct",
+            "postgres://db.example/db?sslmode=require&sslnegotiation=",
+            // No name to verify.
+            "postgres://%2Frun%2Fpostgresql/db?sslmode=require",
+            "postgres://localhost,%2Frun%2Fpostgresql/db?sslmode=require",
+            "postgres:///db?hostaddr=192.0.2.1&sslmode=require",
+            "postgres:///db?hostaddr=127.0.0.1&sslmode=require",
+            "postgres://db..example/db?sslmode=require",
+            // Malformed parameters.
+            "postgres://db.example/db?sslmode=require&",
+            "postgres://db.example/db?&sslmode=require",
+        ] {
+            assert_eq!(postgres(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn statements_are_unnamed_unless_prepared_is_asked_for() {
+        let mode = |vars: &[(&str, &str)]| {
+            load(vars).map(|config| config.owned.unwrap().connection.statements)
+        };
+        assert_eq!(mode(&[UPSTREAM, LOCAL]), Ok(Statements::Unnamed));
+        let unnamed = ("NIGHTMAIL_DB_STATEMENTS", "unnamed");
+        assert_eq!(mode(&[UPSTREAM, LOCAL, unnamed]), Ok(Statements::Unnamed));
+        let prepared = ("NIGHTMAIL_DB_STATEMENTS", "prepared");
+        assert_eq!(mode(&[UPSTREAM, LOCAL, prepared]), Ok(Statements::Prepared));
+        // Never through the pooler's port, whichever of the hosts has it.
+        for url in [
+            "postgres://localhost:6432/db",
+            "postgres://localhost:5432,localhost:6432/db",
+            "postgres://db.example/db?sslmode=require&port=6432",
+        ] {
+            let pooled = ("DATABASE_URL", url);
+            let refused = mode(&[UPSTREAM, pooled, prepared]);
+            assert_eq!(refused, Err(Invalid("NIGHTMAIL_DB_STATEMENTS")), "{url}");
+            assert_eq!(mode(&[UPSTREAM, pooled]), Ok(Statements::Unnamed));
         }
     }
 
@@ -308,6 +525,10 @@ mod tests {
             ),
             ("DATABASE_URL", &["", "postgres://db.example/db"]),
             ("NIGHTMAIL_DB_POOL", &["", "0", "33", "-1", "four"]),
+            (
+                "NIGHTMAIL_DB_STATEMENTS",
+                &["", "fast", "Prepared", "named", "unnamed "],
+            ),
             (
                 "API_RATE_LIMIT_PER_MINUTE",
                 &["", "59", "100001", "1200.5", "-60", "many"],
