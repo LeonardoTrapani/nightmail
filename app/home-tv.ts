@@ -97,7 +97,7 @@ function homeShell(): Plugin {
       const mark = (element: string, name: string) => element.replace(/^(<\w+\b[^>]*?\sclass=")([^"]*)"/, `$1$2 ${name}"`)
       const arrow = /<svg\b[^>]*\bsrt-cta-arrow\b[\s\S]*?<\/svg>/.exec(shell)?.[0] ?? ''
       swap(/(<div class="chyp(?: chyp-under)?">)(<button\b[^>]*\sclass="chyp-go"[\s\S]*?<\/button>)(<\/div>)/g, (_match, open, way, close) => `${open}${mark(way!, 'hs-visitor')}<a class="chyp-go hs-member" href="/overview"><span class="srt-cta-label">Open dashboard${arrow}</span></a>${close}`, 2)
-      swap(/<p class="sign-in-consent chy-consent">[\s\S]*?<\/p>(?=<\/div><section class="chy-sr chy-words")/, line => mark(line!, 'hs-visitor'))
+      swap(/<p class="sign-in-consent chy-consent">[\s\S]*?<\/p>(?=<p class="chy-line">)/, line => mark(line!, 'hs-visitor'))
       // Behind the glass, the still, where the live picture's canvas goes; the table's reflections as the page draws
       // them for it; the room at the page's light; no remote and no knobs (they are drawn by the app).
       swap(/(<button[^>]*class="chy-screen"[^>]*>)<canvas aria-hidden="true"><\/canvas>/, `$1<img class="hs-still" src="${picture}" alt="" width="964" height="720" fetchpriority="high">`)

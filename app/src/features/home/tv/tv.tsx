@@ -613,13 +613,13 @@ const Label = ({ start, under }: { start: HomeStart; under?: boolean }) => <div 
 /** What "Copy for your agent" copies: the homepage's Markdown twin, whose steps an agent follows (pricing/readable.ts). */
 
 /** home.html's first screen (app/home-tv.ts: this page as first rendered, with a still of the tape behind the glass),
- *  over this one until now: it goes, handing its focus on to the same control here (the label, or the glass). */
+ *  over this one until now: it goes, handing its focus on to the same control here (the label, the glass, or a link). */
 function takeOver(set: HTMLElement | null) {
   const shell = document.getElementById('home-shell')
   if (!shell) return
   const active = shell.contains(document.activeElement) ? document.activeElement : null
-  const headerHref = active?.closest('.chy-top a')?.getAttribute('href')
-  const focused = headerHref ? `.chy-top a[href="${CSS.escape(headerHref)}"]`
+  const href = active?.closest('.chy-foot a')?.getAttribute('href')
+  const focused = href ? `.chy-foot a[href="${CSS.escape(href)}"]`
     : ['.chyp-go', '.chy-screen'].find(control => active?.closest(control))
   // Get started pressed there is on its way here too: its play mark goes on blinking in step (tv.css, chyp-play).
   const blink = shell.querySelector('.chyp-go[data-busy]')?.getAnimations({ subtree: true })[0]?.startTime
@@ -735,13 +735,7 @@ export function TvHome({ start, notice }: HomeProps) {
     <li><span>{TAPE.title}</span></li>
     {TAPE.rows.map(row => <li key={row.name} data-ours={row.ours || undefined}><span>{row.name}</span><span>{row.value}</span></li>)}
   </>
-  // The room: the site's bar across its top (the wordmark, the sections, the repository and a quiet way in: the label
-  // on the table stays the page's own), then the page itself.
   return <div className="chy chy-home">
-    <header className="chy-top">
-      <a className="chy-anomaly" href="https://anoma.ly" target="_blank" rel="noopener" title="Anomaly (opens in a new tab)"><AnomalyLogo height={36} /></a>
-      <a className="chy-github" href={repositoryUrl} target="_blank" rel="noopener" aria-label={`${productName} on GitHub`} title={`${productName} on GitHub`}><GitHubMark size={20} /></a>
-    </header>
     <main className="chy-col">
       {/* In words, for whoever can't watch the picture (words.tsx): what it is here, the rest after the way in. */}
       <Heading />
@@ -771,7 +765,14 @@ export function TvHome({ start, notice }: HomeProps) {
       </div>
       <div className="chy-under">
         <div className="chy-way"><Label start={way} under /><div className="chy-notice">{said}</div></div>
-        {visitor && <p className="sign-in-consent chy-consent">By continuing you agree to the <Link to="/legal/terms">Terms of Service</Link> and <Link to="/legal/privacy">Privacy Policy</Link>.</p>}
+        <footer className="chy-foot">
+          {visitor && <p className="sign-in-consent chy-consent">By continuing you agree to the <Link to="/legal/terms">Terms of Service</Link> and <Link to="/legal/privacy">Privacy Policy</Link>.</p>}
+          <p className="chy-line">
+            <NightmailWordmark title={productName} />
+            <a className="chy-by" href="https://anoma.ly" target="_blank" rel="noopener" title="Anomaly (opens in a new tab)">by <AnomalyLogo height={22} /></a>
+            <a className="chy-github" href={repositoryUrl} target="_blank" rel="noopener" aria-label={`${productName} on GitHub`} title={`${productName} on GitHub`}><GitHubMark size={14} /></a>
+          </p>
+        </footer>
       </div>
       <Words />
     </main>

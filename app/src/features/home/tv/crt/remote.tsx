@@ -207,7 +207,8 @@ export function Remote({ light, onZap, onDigit, onHold }: { light: RoomLight; on
       turn = beside && onLeft ? 1 : -1
       W = box.width; mm = W / 460 * (beside ? .86 : .72); side = SPAN * 2 * mm
       screen = { x: W * .443, y: box.height * .47 }
-      rest = beside ? { x: onLeft ? -away : W + away, y: box.height * 1.0 } : { x: W * .24, y: box.height * 1.02 }
+      // (with no room beside it, in front of it: clear of the label on the table, which a phone has under the table, tv.css)
+      rest = beside ? { x: onLeft ? -away : W + away, y: box.height * 1.0 } : { x: W * (innerWidth > 640 ? .1 : .24), y: box.height * 1.02 }
       el.style.width = el.style.height = `${side}px`
       const scaleBy = Math.min(devicePixelRatio || 1, 2), px = Math.round(side * scaleBy)
       if (el.width !== px) { el.width = el.height = px; drawn = '' }

@@ -22,21 +22,10 @@
 :root:has(.chy) body { background: #050607; }
 /* Nothing on this page shows a focus ring (Ryan's call: a ring round a photographed object breaks the picture). */
 .chy :focus, .chy :focus-visible { outline: none; }
-/* Across the top of the room, over the page, two marks and nothing else (Ryan's call): Anomaly's on the left, opening
-   anoma.ly, and the repository's on the right. The page keeps its one screen, and the set stands clear of them (--bar),
-   under the remote when that is carried up there. Only the marks take a press. The set is as tall as leaves room for
-   the bar, the table's front edge, the way in's line and the terms under it (--h's 106 px, with the page's own edges),
-   so the whole page is one screen. */
-.chy-top { position: absolute; z-index: 3; inset: env(safe-area-inset-top, 0px) 0 auto; display: flex; align-items: center; justify-content: space-between; height: 64px; padding-inline: 24px 18px; pointer-events: none; }
-.chy-top > * { pointer-events: auto; }
-.chy-anomaly, .chy-github { display: grid; place-items: center; color: var(--room-soft); transition: color .15s; -webkit-tap-highlight-color: transparent; }
-.chy-anomaly svg { display: block; }
-.chy-github { width: 44px; height: 44px; }
-.chy-anomaly:active, .chy-github:active, .chy-anomaly:focus-visible, .chy-github:focus-visible { color: var(--ink); }
-@media (hover: hover) { .chy-anomaly:hover, .chy-github:hover { color: var(--ink); } }
-@media (max-width: 640px) { .chy-top { height: 56px; padding-inline: 20px 8px; } .chy-anomaly svg { width: auto; height: 30px; } }
-.chy-col { --table: .155; --bar: 0px; --h: min((100dvh - 106px - var(--bar)) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; max-width: 48rem; margin: 0 auto; padding: calc(var(--bar) + 12px) 0 20px; text-align: center; }
-.chy-home .chy-col { --bar: 52px; }
+/* The room is the set alone: nothing across its top (Ryan's call). The page keeps its one screen: the set is as tall as
+   leaves room for the table's front edge, the way in's line and, under it, the terms and the page's last line (--h's
+   128 px, with the page's own edges, 20 above and below), as wide as the window, or 860 px. */
+.chy-col { --table: .155; --h: min((100dvh - 128px) / (1 + var(--table)), (100vw - 48px) / 1.5136, 860px); position: relative; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; max-width: 48rem; margin: 0 auto; padding: 20px 0; text-align: center; }
 
 
 /* The scene is one photograph: the television on its table in a dark room, lit by its own screen, the glass open so
@@ -117,9 +106,9 @@
 .chy-flat [data-ours] { color: #9DAEFF; }
 .chy-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Under the table: the way in, a line for what there is to say about it, then the terms line, clear of the table's
-   front edge (which the photograph carries .155 of the set's height below the set). */
-.chy-under { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; margin-top: calc(var(--table) * var(--h) + 12px); }
+/* Under the table: the way in, a line for what there is to say about it, then the terms and the last line, clear of the
+   table's front edge (which the photograph carries .155 of the set's height below the set). */
+.chy-under { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; align-self: stretch; gap: 8px; margin-top: calc(var(--table) * var(--h) + 12px); }
 .chy-way { display: grid; justify-items: center; max-width: 100%; }
 /* That no place is open, or what a sign-in has to say: one quiet line under the way in, in the terms' type, with
    nothing behind it. Its line is kept whether or not there is anything on it (--h leaves room for it), so its words
@@ -137,27 +126,42 @@
 .chy-consent a { color: inherit; }
 .chy .chy-consent a:focus-visible { color: var(--ink); }
 @media (hover: hover) { .chy .chy-consent a:hover { color: var(--ink); } }
+/* The page's last line. Whose it is, as one lockup: the wordmark, "by" and Anomaly's script, all three on one line (the
+   wordmark's foot and the script's own baseline, 72% of its height down: AnomalyLogo.tsx; the script's swash hangs below).
+   Then, apart from it, the repository's mark, centred on the wordmark's height. The two links take a press beyond
+   themselves, 44 px high, without making the line taller. */
+.chy-foot { display: grid; justify-items: center; gap: 12px; }
+.chy-line { display: flex; align-items: baseline; gap: 9px; height: 20px; margin: 0; color: var(--room-soft); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.chy-line .nightmail-wordmark { --logo-cap: 10px; flex: none; color: currentColor; }
+.chy-line svg { display: block; flex: none; }
+.chy-by, .chy-github { position: relative; display: flex; align-items: baseline; gap: 6px; color: inherit; text-decoration: none; transition: color .15s; -webkit-tap-highlight-color: transparent; }
+.chy-by::after, .chy-github::after { content: ''; position: absolute; inset: -12px -10px; }
+.chy-by svg { margin-top: -6px; translate: 0 28%; }
+.chy-github { margin-left: 17px; }
+.chy-github svg { translate: 0 2px; }
+.chy-github::after { inset: -13px -15px -17px; }
+:is(.chy-by, .chy-github):is(:active, :focus-visible) { color: var(--ink); }
+@media (hover: hover) { :is(.chy-by, .chy-github):hover { color: var(--ink); } }
 
 /* A phone: the set is at the top of the screen and the whole of it fits the width, with the same narrow margin
    either side, so nothing of it is cut and it is centred as a whole; the way in and the terms sit under it on the same centre line. */
 @media (max-width: 640px) {
   .chy { padding: 0 20px 24px; }
   /* the page's foot padding is part of the first screen, so the page does not scroll by it */
-  /* the set starts under the bar, which is two rows here */
-  .chy-col { --h: calc((100vw - 20px) / 1.3587); min-height: calc(100dvh - 24px); justify-content: flex-start; padding-top: calc(var(--bar) + env(safe-area-inset-top, 0px)); }
-  .chy-home .chy-col { --bar: 60px; }
+  /* the set stands clear of the top edge (a notch's too), a little more of it on a taller screen */
+  .chy-col { --h: calc((100vw - 20px) / 1.3587); min-height: calc(100dvh - 24px); justify-content: flex-start; padding-top: calc(max(20px, 5dvh) + env(safe-area-inset-top, 0px)); }
   .chy-set { left: 0; }
   /* The rest of the screen is shared out, so none of it is left empty at the foot: the way in stands in the middle of
-     what is under the table (the empty first item balances the terms line), and the terms are at the foot. The
+     what is under the table (the empty first item balances the terms), and the terms and the last line are at the foot. The
      notice hangs under the way in, out of the flow, in the room the gap always leaves for its two lines. */
-  .chy-under { flex: 1 1 auto; justify-content: space-between; gap: 56px; align-self: stretch; }
+  .chy-under { flex: 1 1 auto; justify-content: space-between; gap: 56px; }
   .chy-way { position: relative; align-self: stretch; }
   .chy-notice { position: absolute; top: calc(100% + 10px); left: 0; right: 0; min-height: 0; }
   .chy-under::before { content: ''; }
 }
 /* A short screen (a phone's browser with its own bars showing): the way in stands straight under the table, with
    nothing above it to balance the terms, and the gap closes up to the notice's two lines, so the page still fits its
-   screen with the bar's two rows above the set. */
+   screen. */
 @media (max-width: 640px) and (max-height: 750px) {
   .chy-under { gap: 44px; }
   .chy-under::before { content: none; }
