@@ -218,6 +218,7 @@ export async function byoStackTopic(runtime: Runtime, arn: string) {
 }
 // The same code regional cleanup answers with (byo-regional.ts): a repeated DELETE finishes the disconnect.
 const disconnecting = () => new ApiError(409, 'CONNECTION_DISCONNECTING', 'This connection is being disconnected. Repeat DELETE /v1/connection to finish.');
+const disconnectBusy = () => new ApiError(409, 'CONNECTION_DISCONNECTING', 'Another request is finishing this disconnect. Repeat DELETE /v1/connection in a moment.', undefined, true);
 async function provision(runtime: Runtime, row: Row, account: string, confirmation?: Confirmation, audit?: AuditContext) {
   if (row.template_version==='v5') throw new ApiError(409,'REGIONAL_SETUP_REQUIRED','This connection requires regional setup, not stack import.');
   const roleArn = `arn:aws:iam::${account}:role/${stackName(row)}`;
@@ -599,7 +600,10 @@ export function registerProviderConnections(app: App) {
       if (current?.template_version==='v5') {const result=await disconnectV5(c.env,wid,current.id,(db,conn)=>recordAudit(db,c,{action:'connection.delete',workspaceId:wid,target:{type:'connection',id:conn.id},before:{kind:'byo',region:conn.region,state:conn.state}}));c.get('actor').wakeJobs=1;return c.json(result,202);}
       // No AWS call runs in a transaction: fence the connection under the send-admission lock, delete its shared identities,
       // then release its claims and delete it. A failure leaves the fence (nothing sends on it); a repeated DELETE resumes.
-      const row = await c.env.db.transaction(async db => {
+      // One request at a time does the cleanup, under a two-minute lease it renews before every identity and every
+      // deletion: a second DELETE while it is live is refused. Otherwise a slow one could still be deleting by name after
+      // a faster one finished, the workspace reconnected and added the same domain again under the same claim token.
+      const { row, held } = await c.env.db.transaction(async db => {
         await getRegionSettings(db, wid, 'update'); // Serialize with send admission, which takes FOR SHARE on this row.
         const row = (await db.execute<Row & { paused_at: string | null; pause_reason: string | null }>(sql`SELECT * FROM provider_connections pc WHERE workspace_id=${wid} AND ${notProvisioning()}
           AND NOT EXISTS (SELECT 1 FROM sending_emails WHERE workspace_id=${wid} AND status IN ('queued','attempting','acceptance_unknown'))
@@ -610,24 +614,39 @@ export function registerProviderConnections(app: App) {
         }
         // Disconnect/reconnect must not serve as a workspace-controlled unpause, even to finish an earlier DELETE.
         if (row.paused_at || row.pause_reason) throw new ApiError(409, 'HOSTED_SENDING_PAUSED', row.pause_reason ?? 'Sending is paused for this workspace.');
-        if (row.state === 'disconnecting' && row.template_version !== 'v5') return row; // An earlier DELETE fenced it after these checks.
-        if (row.template_version==='v5' || (await db.execute(sql`SELECT FROM provider_connection_regions WHERE connection_id=${row.id} AND NOT legacy AND NOT (${row.kind}='shared' AND region='us-east-1' AND pool_tenant_name IS NOT NULL AND receiving_state='off' AND sending_state='ready') LIMIT 1`)).rowCount) throw new ApiError(409,'REGIONAL_DISCONNECT_REQUIRED','A regional connection requires reviewed cleanup before disconnecting.');
-        await db.execute(sql`UPDATE provider_connections SET state='disconnecting' WHERE id=${row.id}`);
-        return row;
+        // An earlier DELETE fenced it after these checks: this one resumes it.
+        if (!(row.state === 'disconnecting' && row.template_version !== 'v5') && (row.template_version==='v5' || (await db.execute(sql`SELECT FROM provider_connection_regions WHERE connection_id=${row.id} AND NOT legacy AND NOT (${row.kind}='shared' AND region='us-east-1' AND pool_tenant_name IS NOT NULL AND receiving_state='off' AND sending_state='ready') LIMIT 1`)).rowCount)) throw new ApiError(409,'REGIONAL_DISCONNECT_REQUIRED','A regional connection requires reviewed cleanup before disconnecting.');
+        const held = (await db.execute<{ lease: string }>(sql`UPDATE provider_connections SET state='disconnecting',disconnect_lease_until=clock_timestamp()+interval '2 minutes' WHERE id=${row.id} AND (disconnect_lease_until IS NULL OR disconnect_lease_until<clock_timestamp()) RETURNING disconnect_lease_until::text AS lease`)).rows[0];
+        if (!held) throw disconnectBusy();
+        return { row, held };
       });
-      await (await wrapModuleLoad(() => import('../../domains/hosted.js'))).deleteConnectionIdentities(c.env, wid, { id: row.id, kind: row.kind, region: row.region, aws_account_id: row.aws_account_id!, role_arn: row.role_arn!, external_id: row.external_id!, tenant_state: row.tenant_state });
+      let lease = held.lease;
+      // Checked and renewed before each identity and each deletion: a request that lost its lease touches nothing more.
+      const renew = async () => {
+        const next = (await c.env.db.execute<{ lease: string }>(sql`UPDATE provider_connections SET disconnect_lease_until=clock_timestamp()+interval '2 minutes' WHERE id=${row.id} AND state='disconnecting' AND disconnect_lease_until=${lease}::timestamptz RETURNING disconnect_lease_until::text AS lease`)).rows[0];
+        if (!next) throw disconnectBusy();
+        lease = next.lease;
+      };
+      try {
+      await (await wrapModuleLoad(() => import('../../domains/hosted.js'))).deleteConnectionIdentities(c.env, wid, { id: row.id, kind: row.kind, region: row.region, aws_account_id: row.aws_account_id!, role_arn: row.role_arn!, external_id: row.external_id!, tenant_state: row.tenant_state }, renew);
       // A pause can land during the AWS cleanup: re-check it under the connection's lock (the fence's lock order) before
       // releasing anything. The connection stays fenced; a DELETE after the resume finishes. Once a concurrent DELETE has
       // finished, both statements are no-ops, so only one audits.
       await c.env.db.transaction(async db => {
         await getRegionSettings(db, wid, 'update');
-        const fenced = (await db.execute<{ paused_at: string | null; pause_reason: string | null }>(sql`SELECT paused_at, pause_reason FROM provider_connections WHERE id=${row.id} AND state='disconnecting' FOR UPDATE`)).rows[0];
+        const fenced = (await db.execute<{ paused_at: string | null; pause_reason: string | null; mine: boolean | null }>(sql`SELECT paused_at, pause_reason, disconnect_lease_until=${lease}::timestamptz AS mine FROM provider_connections WHERE id=${row.id} AND state='disconnecting' FOR UPDATE`)).rows[0];
         if (!fenced) return;
+        if (!fenced.mine) throw disconnectBusy();
         if (fenced.paused_at || fenced.pause_reason) throw new ApiError(409, 'HOSTED_SENDING_PAUSED', fenced.pause_reason ?? 'Sending is paused for this workspace.');
         await db.execute(sql`WITH ${releaseConnectionClaims(wid, sql`SELECT ${row.id}::text AS id`)} SELECT 1`);
         await db.execute(sql`WITH deleted AS (DELETE FROM provider_connections WHERE id=${row.id} AND state='disconnecting' RETURNING id),
           audit AS (${auditInsert(auditContext(c), { action: 'connection.delete', workspaceId: wid, target: { type: 'connection', id: row.id }, before: { kind: row.kind, region: row.region, state: row.state } }, { from: sql`deleted` })}) SELECT 1`);
       });
+      } catch (e) {
+        // The fence stays; the lease goes back, so a repeated DELETE resumes at once. One this request lost is not its to clear.
+        await c.env.db.execute(sql`UPDATE provider_connections SET disconnect_lease_until=NULL WHERE id=${row.id} AND disconnect_lease_until=${lease}::timestamptz`).catch(() => {});
+        throw e;
+      }
     } catch (e) { if (e instanceof ModuleLoadError) throw e; throw awsError(e); }
     return c.json({ deleted: true as const }, 200);
   });

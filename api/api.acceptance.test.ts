@@ -4757,7 +4757,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             default:throw Error(cmd.constructor.name);
           }
         });
-        let denyForwarding = false, loseCreateResponse = false, failTenantOnce = false, dropCreate = false,quotaFull=false,denyDelete=false,pauseOnDelete:string|undefined;
+        let denyForwarding = false, loseCreateResponse = false, failTenantOnce = false, dropCreate = false,quotaFull=false,denyDelete=false,pauseOnDelete:string|undefined,holdGet:{gate:Promise<void>;entered:()=>void}|undefined;
         const root = `${unique('claims')}.invalid`, domain = `mail.${root}`, foreign = `existing.${unique('ses')}.invalid`;
         const importParent=`${unique('import')}.invalid`,imported=`mail.${importParent}`, reserved=`${unique('reserved')}.invalid`;
         const verifiedIdentity = { VerificationStatus:'SUCCESS', VerifiedForSendingStatus:true, DkimAttributes:{ SigningEnabled:true, Status:'SUCCESS', Tokens:['fixture1','fixture2','fixture3'], SigningHostedZone:'dkim.amazonses.com' } };
@@ -4769,7 +4769,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const region = await this.config.region(), name = command.constructor.name, i = command.input, topic = topics.get(i.TopicArn ?? i.ResourceArn ?? i.SubscriptionArn?.split(':').slice(0, 6).join(':'));
           calls.push(name);
           switch (name) {
-            case 'GetEmailIdentityCommand': return identities.get(`${account}:${i.EmailIdentity}`) ?? missing();
+            case 'GetEmailIdentityCommand': if (holdGet) { const held=holdGet; holdGet=undefined; held.entered(); await held.gate; }
+              return identities.get(`${account}:${i.EmailIdentity}`) ?? missing();
             case 'CreateEmailIdentityCommand': {
               if(quotaFull)throw Object.assign(Error('fixture regional identity quota'),{name:'LimitExceededException',$metadata:{httpStatusCode:429}});
               if (dropCreate) { dropCreate=false; throw new Error('Synthetic connection reset before SES received Create'); }
@@ -5861,13 +5862,25 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         denyDelete=true; error(await local('DELETE', path, undefined, a.cookie), 403, 'SES_ACCESS_DENIED');
         assert.equal(ok(await local('GET', path, undefined, a.cookie)).connection.state,'disconnecting'); assert.equal((await released())[0].connection_id,reconnected.id);
         error(await choose('shared', a.cookie),409,'CONNECTION_DISCONNECTING');
+        // One request at a time cleans up, under a lease. A second DELETE while the first is still at AWS is refused and
+        // calls AWS for nothing. A request whose lease another has taken (it stalled past it) deletes nothing more: it
+        // would otherwise delete by name whatever a reconnect had made in the meantime.
+        let release!:()=>void,entered!:()=>void;const inside=new Promise<void>(r=>{entered=r;});holdGet={gate:new Promise<void>(r=>{release=r;}),entered};
+        const slow=local('DELETE', path, undefined, a.cookie);await inside;const during=calls.length;
+        assert.equal(error(await local('DELETE', path, undefined, a.cookie),409,'CONNECTION_DISCONNECTING').retryable,true);assert.equal(calls.length,during,'The refused DELETE made no AWS call.');
+        await pool.query("UPDATE provider_connections SET disconnect_lease_until=now()+interval '5 minutes' WHERE workspace_id=$1",[a.org.id]);
+        release();error(await slow,409,'CONNECTION_DISCONNECTING');
+        assert.ok(identities.has(`${platform}:${domain}`),'Without its lease the request stopped before the deletion.');assert.deepEqual(calls.slice(during),['ListResourceTenantsCommand']);
+        assert.equal((await released())[0].connection_id,reconnected.id);
+        assert.equal((await pool.query('SELECT disconnect_lease_until>now() AS live FROM provider_connections WHERE workspace_id=$1',[a.org.id])).rows[0].live,true,'It left the lease it no longer held.');
+        await pool.query('UPDATE provider_connections SET disconnect_lease_until=NULL WHERE workspace_id=$1',[a.org.id]);
         // A pause landing during the AWS cleanup keeps the fence and the claims, and blocks every retry until it is lifted.
         pauseOnDelete=a.org.id; error(await local('DELETE', path, undefined, a.cookie),409,'HOSTED_SENDING_PAUSED');
         assert.equal((await released())[0].connection_id,reconnected.id); error(await local('DELETE', path, undefined, a.cookie),409,'HOSTED_SENDING_PAUSED');
         assert.equal(ok(await local('GET', path, undefined, a.cookie)).connection.state,'disconnecting');
         await pool.query('UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL WHERE workspace_id=$1',[a.org.id]);
         ok(await local('DELETE', path, undefined, a.cookie));
-        assert.deepEqual(calls.slice(sharedCalls),['GetEmailIdentityCommand','ListResourceTenantsCommand','DeleteTenantResourceAssociationCommand','DeleteEmailIdentityCommand','GetEmailIdentityCommand','ListResourceTenantsCommand','DeleteEmailIdentityCommand','GetEmailIdentityCommand']);
+        assert.deepEqual(calls.slice(sharedCalls),['GetEmailIdentityCommand','ListResourceTenantsCommand','DeleteTenantResourceAssociationCommand','DeleteEmailIdentityCommand','GetEmailIdentityCommand','ListResourceTenantsCommand','GetEmailIdentityCommand','ListResourceTenantsCommand','DeleteEmailIdentityCommand','GetEmailIdentityCommand']);
         assert.ok(!identities.has(`${platform}:${domain}`)); assert.equal(associations.size,[...associations].filter(k=>!k.endsWith(`:identity/${domain}`)).length);
         assert.equal((await released())[0].connection_id,null); assert.equal((await pool.query('SELECT 1 FROM operation_domains WHERE workspace_id=$1 AND name=$2',[a.org.id,domain])).rowCount,0);
         assert.deepEqual(ok(await local('GET', path, undefined, a.cookie)), { connection: null });

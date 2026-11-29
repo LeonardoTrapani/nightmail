@@ -377,34 +377,38 @@ export function recoverIdentity(runtime:Runtime,wid:string,domainId:string,token
 }
 // Removes only this claim's tagged identity (and, in the shared pool, its tenant association). Used by
 // domain deletion and by disconnecting a shared connection, so a later reconnect never meets its own ghost.
-export async function deleteClaimIdentity(runtime:Runtime,wid:string,row:Pick<HostedDomain,'name'|'region'|'token'|'connection'>) {
+export async function deleteClaimIdentity(runtime:Runtime,wid:string,row:Pick<HostedDomain,'name'|'region'|'token'|'connection'>,held?:()=>Promise<void>) {
   const client=await getSes({...runtime,config:{...runtime.config,regions:[row.region]}},row.region,{...row.connection,identitySession:{name:row.name,purpose:'delete'}});
   const ignoreMissing=async <T>(fn:(sesv2: Sesv2Mod)=>Promise<T>)=>{ try {return await sesCall(fn);} catch(e){if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND') throw e;} };
   const identity=await ignoreMissing(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})));
   if (!identity || !ownsIdentity(identity,row.token)) return;
   // Read actual SES membership, not readiness: DNS can regress, or the association acknowledgement can be lost.
-  // The caller holds the claim lock through deletion, or has fenced its connection (deleteConnectionIdentities), so a
-  // concurrent release/re-claim cannot delete a new owner's identity.
+  // The caller holds the claim lock through deletion, or has fenced its connection and holds its disconnect lease
+  // (deleteConnectionIdentities: `held` checks and renews it right before each deletion, and throws once it is lost),
+  // so a concurrent release/re-claim cannot delete a new owner's identity.
   if (row.connection.kind==='shared' && row.connection.aws_account_id) {
     const binding=identityBinding(row,wid); let next: string | undefined;
     do {
       const page=await sesCall(({ ListResourceTenantsCommand })=>client.send(new ListResourceTenantsCommand({ResourceArn:binding.ResourceArn,NextToken:next})));
       if (page.ResourceTenants?.some(t=>t.TenantName===binding.TenantName)) {
+        await held?.();
         await ignoreMissing(({ DeleteTenantResourceAssociationCommand })=>client.send(new DeleteTenantResourceAssociationCommand(binding))); break;
       }
       next=page.NextToken;
     } while (next);
   }
+  await held?.();
   await ignoreMissing(({ DeleteEmailIdentityCommand })=>client.send(new DeleteEmailIdentityCommand({EmailIdentity:row.name})));
 }
 /** Disconnect: a shared connection's tagged identities are deleted; BYO identities, adopted ones and the built-in domain
  * (a name under the platform's parent identity, with none of its own) are not touched. The caller has fenced the
  * connection (state 'disconnecting'), so no claim read sees it any more; taking the claims' locks first waits out a write
- * already under way (an identity create). No transaction or lock is held across the AWS calls. */
-export async function deleteConnectionIdentities(runtime:Runtime,wid:string,connection:HostedDomain['connection'] & {region:string}) {
+ * already under way (an identity create). No transaction or lock is held across the AWS calls: the caller's disconnect
+ * lease (`held`, connections.ts) keeps a second request from running this at the same time. */
+export async function deleteConnectionIdentities(runtime:Runtime,wid:string,connection:HostedDomain['connection'] & {region:string},held?:()=>Promise<void>) {
   if (connection.kind!=='shared') return;
   const claims=(await runtime.db.transaction(db=>db.execute<{name:string;token:string;region:string;managed_tenant:boolean;pool_tenant_name:string|null}>(sql`SELECT dc.name,dc.token,b.region,r.managed_tenant,r.pool_tenant_name FROM domain_claims dc JOIN domain_sending_bindings b USING(workspace_id,name,connection_id) JOIN regional_connections r ON r.id=b.connection_id AND r.region=b.region WHERE dc.workspace_id=${wid} AND dc.connection_id=${connection.id} AND NOT coalesce(dc.identity ?| array['adopted','builtin'],false) FOR UPDATE OF dc`))).rows;
-  for (const claim of claims) await deleteClaimIdentity(runtime,wid,{...claim,connection:{...connection,managed_tenant:claim.managed_tenant,pool_tenant_name:claim.pool_tenant_name}});
+  for (const claim of claims) { await held?.(); await deleteClaimIdentity(runtime,wid,{...claim,connection:{...connection,managed_tenant:claim.managed_tenant,pool_tenant_name:claim.pool_tenant_name}},held); }
 }
 export async function releaseClaim(db:DbExecutor,wid:string,row:{token:string}) {
   await db.execute(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND token=${row.token} RETURNING name,token), ${releasedClaimCleanup(wid)}
