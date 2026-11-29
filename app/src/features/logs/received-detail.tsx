@@ -4,7 +4,7 @@ import { Download, Paperclip } from 'lucide-react'
 import { useApiDef, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import type { ReceivedEmailDetail } from '../../data/types'
-import { Alert, CopyButton, ErrorState, Identifier, PageHeader, Sheet, type Fact, type Tone } from '../../components/ui'
+import { Alert, CopyButton, Dot, ErrorState, Identifier, PageHeader, Sheet, type Fact, type Tone } from '../../components/ui'
 import { useEmailDocument } from '../../components/EmailPreview'
 import { EmailViews, type InsightSource } from '../../components/EmailInsight'
 import { AddressList, PrivateAddress, Sender } from '../../components/PrivateAddress'
@@ -151,7 +151,7 @@ function Checks({ email, titled = true }: { email: ReceivedEmailDetail; titled?:
   return <section className="email-detail__section" aria-labelledby={titled ? id : undefined} aria-label={titled ? undefined : 'Checks'}>
     {titled && <h2 id={id} className="ss__title">Checks</h2>}
     <ul className="received-checks">{keys.map(key => { const value = String(verdicts[key]); return <li key={key}>
-      <span className={'delivery__dot ui-tone--' + checkTone(value.toUpperCase())} aria-hidden="true" /><span>{checkName[key]}</span><span className="received-checks__verdict">{verdictLabel(value)}</span>
+      <Dot tone={checkTone(value.toUpperCase())} /><span>{checkName[key]}</span><span className="received-checks__verdict">{verdictLabel(value)}</span>
     </li> })}</ul>
   </section>
 }

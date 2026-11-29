@@ -13,6 +13,7 @@ import { TOUCH, matches, usePhone, useTouch } from '../../lib/media';
 import { SkeletonText, PaginationSkeleton, ControlSkeleton } from './skeleton';
 import { Sheet, SheetOpenEffects, useSheetDrag } from './sheet';
 import { isDuplicateSubmission } from '../../lib/single-flight';
+import { readStorage, removeStorage, writeStorage } from '../../lib/storage';
 import { useDialogAnalytics, useFieldErrorAnalytics } from '../Analytics';
 import { Icon } from './icon';
 import { cx } from './cx';
@@ -383,16 +384,21 @@ export function statusTone(status: string): Tone {
   if (['failed', 'complaint', 'complained', 'error', 'rejected', 'rendering_failed', 'suppressed', 'shutdown'].includes(value)) return 'danger';
   return 'neutral';
 }
+/** A tone's 6 px dot on its own, for a status whose words are laid out around it (a delivery step, a check); its tone comes
+ *  from the nearest ui-tone class unless `tone` sets one. StatusBadge and StatusDot put a word beside it. */
+export function Dot({ tone, className }: { tone?: Tone; className?: string }) {
+  return <span className={cx('ui-status__dot', tone && `ui-tone--${tone}`, className)} aria-hidden="true" />;
+}
 // A status reads whole, its label wrapping beside its dot. In a table row or a phone's card line, which keep one line,
 // a label narrower than its cell ends in an ellipsis and the badge says the whole of it on hover.
 export function StatusBadge({ status, tone = statusTone(status) }: { status: string; tone?: Tone }) {
   const text = formatLabel(status);
-  return <span data-component="StatusBadge" className={cx('ui-status', `ui-tone--${tone}`)} onPointerEnter={event => { const label = event.currentTarget.lastElementChild; event.currentTarget.title = label && label.scrollWidth > label.clientWidth ? text : ''; }}><span className="ui-status__dot" aria-hidden="true" /><span className="ui-status__label">{text}</span></span>;
+  return <span data-component="StatusBadge" className={cx('ui-status', `ui-tone--${tone}`)} onPointerEnter={event => { const label = event.currentTarget.lastElementChild; event.currentTarget.title = label && label.scrollWidth > label.clientWidth ? text : ''; }}><Dot /><span className="ui-status__label">{text}</span></span>;
 }
 // A status as one quiet line of a table cell: the tone's dot, the value itself (a host, say) and an optional muted note.
 // The note gives way first when the cell is narrow; `title` carries the whole text for whatever is clipped.
 export function StatusDot({ tone, children, note, title, muted = false }: { tone: Tone; children: ReactNode; note?: ReactNode; title?: string; muted?: boolean }) {
-  return <span className={cx('ui-status-dot', `ui-tone--${tone}`, muted && 'ui-status-dot--muted')} title={title}><span className="ui-status__dot" aria-hidden="true" /><span className="ui-status-dot__value">{children}</span>{note && <span className="ui-status-dot__note">{note}</span>}</span>;
+  return <span className={cx('ui-status-dot', `ui-tone--${tone}`, muted && 'ui-status-dot--muted')} title={title}><Dot /><span className="ui-status-dot__value">{children}</span>{note && <span className="ui-status-dot__note">{note}</span>}</span>;
 }
 // `timer`: a notice that dismisses itself shows the time it has left as a thin bar that empties (paused while `paused`).
 export function Alert({ tone = 'neutral', title, children, onDismiss, timer, ...rest }: { tone?: Tone; title?: ReactNode; children: ReactNode; onDismiss?: () => void; timer?: { duration: number; paused: boolean } } & Omit<HTMLAttributes<HTMLDivElement>, 'title' | 'children'>) {
@@ -454,9 +460,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // A reload for a new build (lib/preloadable.ts) keeps what was just confirmed, such as "Joined <workspace>".
   const shown = useRef(toasts); shown.current = toasts;
   useEffect(() => {
-    try { const kept = sessionStorage.getItem(KEPT_TOASTS); sessionStorage.removeItem(KEPT_TOASTS); if (kept) for (const { message, tone } of JSON.parse(kept) as { message: string; tone: ToastTone }[]) toast(message, tone); } catch { /* Nothing to restore. */ }
+    const kept = readStorage(KEPT_TOASTS, 'session'); removeStorage(KEPT_TOASTS, 'session');
+    if (kept) try { for (const { message, tone } of JSON.parse(kept) as { message: string; tone: ToastTone }[]) toast(message, tone); } catch { /* Nothing to restore. */ }
     // A toast's action belongs to this page: one with an action (Undo) isn't kept.
-    const keep = () => { try { sessionStorage.setItem(KEPT_TOASTS, JSON.stringify(shown.current.filter(item => !item.action).map(({ message, tone }) => ({ message, tone })))); } catch { /* The toasts go with the page. */ } };
+    const keep = () => { writeStorage(KEPT_TOASTS, JSON.stringify(shown.current.filter(item => !item.action).map(({ message, tone }) => ({ message, tone }))), 'session'); };
     const clear = () => setToasts([]);
     window.addEventListener('nightmail:reloading', keep);
     window.addEventListener('nightmail:scope-changed', clear);

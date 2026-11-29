@@ -2,6 +2,7 @@ import { supportActionsApi, supportApi, type CurrentSupportConversation } from '
 import { ApiError } from '../../data/types'
 import { FileError, parseServerMessage, sniff, type ClientMessage, type Connection, type FiledTicket, type SupportTransport, type TransportEvent } from './protocol'
 import { hostedHosts, productName, supportHost } from '../../../../api/src/brand'
+import { readStorage, writeStorage } from '../../lib/storage'
 
 // The live transport (support/PROTOCOL.md §1–2, §5): one continuous conversation per person and workspace.
 // The server is the source of truth: on open without a cached socket URL, GET /v1/support-conversations/current checks
@@ -23,26 +24,20 @@ export function forgetSaved() {
     for (const key of Object.keys(sessionStorage)) if (/^bane\.support\.(conversation|last|draft|parked)\./.test(key)) sessionStorage.removeItem(key)
   } catch { /* Session-only. */ }
 }
-export function loadDraft(mode: 'demo' | 'live', userId: string, workspaceId: string, slot: 'draft' | 'parked' = 'draft'): string {
-  try { return sessionStorage.getItem(draftKey(mode, userId, workspaceId, slot)) ?? '' } catch { return '' }
-}
+export const loadDraft = (mode: 'demo' | 'live', userId: string, workspaceId: string, slot: 'draft' | 'parked' = 'draft'): string =>
+  readStorage(draftKey(mode, userId, workspaceId, slot), 'session') ?? ''
 export function saveDraft(mode: 'demo' | 'live', userId: string, workspaceId: string, draft: string, slot: 'draft' | 'parked' = 'draft') {
-  try {
-    const key = draftKey(mode, userId, workspaceId, slot)
-    if (draft) sessionStorage.setItem(key, draft)
-    else sessionStorage.removeItem(key)
-  } catch { /* Session-only. */ }
+  writeStorage(draftKey(mode, userId, workspaceId, slot), draft || null, 'session')
 }
 function load(key: string): Saved | null {
-  let raw: string | null = null
-  try { raw = sessionStorage.getItem(key) } catch { return null }
+  const raw = readStorage(key, 'session')
   if (!raw) return null
   let saved: Saved | null = null
   try { saved = JSON.parse(raw) as Saved } catch { /* Not ours: forgotten below. */ }
   if (typeof saved?.conversationId !== 'string') { save(key, null); return null }
   return saved
 }
-const save = (key: string, value: Saved | null) => { try { if (value) sessionStorage.setItem(key, JSON.stringify(value)); else sessionStorage.removeItem(key) } catch { /* Session-only. */ } }
+const save = (key: string, value: Saved | null) => { writeStorage(key, value ? JSON.stringify(value) : null, 'session') }
 const fresh = (expiresAt?: string) => Boolean(expiresAt && Date.parse(expiresAt) - Date.now() > 60_000)
 
 // A screenshot upload (§5.1) over XHR, which reports upload progress (fetch doesn't).

@@ -3,6 +3,8 @@ import { useLocation } from 'react-router'
 import { X } from 'lucide-react'
 import { chunk } from '../lib/preloadable'
 import { usePhone } from '../lib/media'
+import { isTyping } from '../lib/hotkeys'
+import { readStorage, removeStorage, writeStorage } from '../lib/storage'
 import { Button, IconButton } from './ui'
 import { NightmailMark } from './NightmailLogo'
 import { productName } from '../../../api/src/brand'
@@ -24,13 +26,11 @@ export type SupportMode = 'demo' | 'live'
 function readMode(hosted: boolean, staff: boolean) {
   const param = new URLSearchParams(window.location.search).get('support')
   const demoAllowed = import.meta.env.DEV || staff
-  try {
-    if (param === 'demo' && demoAllowed) sessionStorage.setItem(modeKey, 'demo')
-    if (param === 'off' || !demoAllowed) sessionStorage.removeItem(modeKey)
-  } catch { /* Session storage is unavailable: the parameter still applies to this load. */ }
-  let stored: string | null = null
-  try { stored = demoAllowed ? sessionStorage.getItem(modeKey) : null } catch { stored = demoAllowed && param === 'demo' ? 'demo' : null }
-  const mode: SupportMode | null = stored === 'demo' ? 'demo' : hosted ? 'live' : null
+  if (param === 'demo' && demoAllowed) writeStorage(modeKey, 'demo', 'session')
+  if (param === 'off' || !demoAllowed) removeStorage(modeKey, 'session')
+  // Without session storage the parameter still applies to this load.
+  const demo = demoAllowed && (param === 'demo' || readStorage(modeKey, 'session') === 'demo')
+  const mode: SupportMode | null = demo ? 'demo' : hosted ? 'live' : null
   return { mode, resume: mode === 'live' && param?.startsWith('conv_') ? param : null }
 }
 
@@ -73,7 +73,7 @@ export function SupportHost({ chat }: { chat: SupportChat }) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       const focused = document.activeElement
-      if (focused?.closest('#support-panel, input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return
+      if (focused?.closest('#support-panel') || isTyping(focused)) return
       if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return
       chat.setOpen(false)
     }

@@ -12,6 +12,7 @@ import { errorText } from '../data/types'
 import { openConnectAgent } from '../lib/connect-agent'
 import { togglePrivacy, usePrivacy } from '../lib/privacy'
 import { useTheme } from '../lib/theme'
+import { readStorage, writeStorage } from '../lib/storage'
 import { useMailServers } from '../features/docs/mail-settings'
 import { Dialog, Icon, Kbd, useToast } from './ui'
 
@@ -50,11 +51,9 @@ type Group = { label: string | null; items: Command[] }
 // What you ran last, newest first, in this browser.
 const RECENT_KEY = 'nightmail.command-recent', RECENT_KEPT = 8, RECENT_SHOWN = 4
 function readRecent(): string[] {
-  try { const value: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]'); return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string').slice(0, RECENT_KEPT) : [] } catch { return [] }
+  try { const value: unknown = JSON.parse(readStorage(RECENT_KEY) ?? '[]'); return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string').slice(0, RECENT_KEPT) : [] } catch { return [] }
 }
-function remember(id: string) {
-  try { localStorage.setItem(RECENT_KEY, JSON.stringify([id, ...readRecent().filter(item => item !== id)].slice(0, RECENT_KEPT))) } catch { /* The list just isn't kept. */ }
-}
+const remember = (id: string) => writeStorage(RECENT_KEY, JSON.stringify([id, ...readRecent().filter(item => item !== id)].slice(0, RECENT_KEPT)))
 
 // Matching: the whole title, then a title that starts with what you typed, then each word you typed starting a word of
 // the title ("api k"), the title's initials ("mr" for Mail routing), a word it answers to ("receiving"), anywhere in the

@@ -3,6 +3,7 @@ import { Link } from 'react-router'
 import { Scale } from 'lucide-react'
 import { POLICY_CHANGES, policyDay } from '../../../api/src/policy-changes'
 import { useSession } from '../data/context'
+import { readStorage, writeStorage } from '../lib/storage'
 import { Banner } from './ui'
 
 // An announced change to the legal pages (api/src/policy-changes.ts), on every dashboard page of the hosted service from
@@ -15,11 +16,11 @@ const { announced, from } = POLICY_CHANGES.abuseHolds
 
 export function PolicyBanner() {
   const multiTenant = useSession()?.identity?.multiTenant
-  const [dismissed, setDismissed] = useState(() => { try { return localStorage.getItem(DISMISSED) === 'abuseHolds' } catch { return false } })
+  const [dismissed, setDismissed] = useState(() => readStorage(DISMISSED) === 'abuseHolds')
   const now = Date.now()
   if (!multiTenant || dismissed || now < Date.parse(announced) || now >= Date.parse(from)) return null
   function dismiss() {
-    try { localStorage.setItem(DISMISSED, 'abuseHolds') } catch { /* Hidden for this page load. */ }
+    writeStorage(DISMISSED, 'abuseHolds')
     setDismissed(true)
   }
   return <Banner className="policy-banner" tone="neutral" icon={Scale} data-policy="abuseHolds" onDismiss={dismiss}

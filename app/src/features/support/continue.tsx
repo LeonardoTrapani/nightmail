@@ -6,6 +6,7 @@ import { supportApi, type SupportPendingEmail } from '../../data/support'
 import { ApiError } from '../../data/types'
 import { countdown, useSecondsLeft } from '../../lib/countdown'
 import { date } from '../../lib/format'
+import { readStorage, removeStorage, writeStorage } from '../../lib/storage'
 import { productName } from '../../../../api/src/brand'
 import './continue.css'
 
@@ -75,11 +76,11 @@ export function SupportContinuePage() {
   const [address, setAddress] = useState<string | null>(null)
   const [working, setWorking] = useState(false), [answering, setAnswering] = useState(false)
   // Back from the sign-in this page's emailed link started, in this tab: the email is confirmed once it shows.
-  const [returned] = useState(() => { try { return !linked && sessionStorage.getItem(CLAIM_KEY) === `${id}/${messageId}` } catch { return false } })
+  const [returned] = useState(() => !linked && readStorage(CLAIM_KEY, 'session') === `${id}/${messageId}`)
   const confirmOnce = useRef(returned)
   useEffect(() => {
     document.title = `Continue your support email · ${productName.toLowerCase()}`
-    if (!linked) try { sessionStorage.removeItem(CLAIM_KEY) } catch { /* Nothing was kept. */ }
+    if (!linked) removeStorage(CLAIM_KEY, 'session')
   }, [])
   function failed(error: unknown) { setAddress(mailboxAddress(error)); setState(outcome(error)) }
   async function load(tries = 3): Promise<void> {
@@ -93,7 +94,7 @@ export function SupportContinuePage() {
   }
   // The emailed link: sign in with the account for its address, back to this page (the link rides in the return URL).
   function follow() {
-    try { sessionStorage.setItem(CLAIM_KEY, `${id}/${messageId}`) } catch { /* Then it waits for Continue. */ }
+    writeStorage(CLAIM_KEY, `${id}/${messageId}`, 'session')
     session?.signIn(undefined, true)
   }
   useEffect(() => { if (!valid) return; if (linked) follow(); else void load() }, [id, messageId])

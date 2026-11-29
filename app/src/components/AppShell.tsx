@@ -12,6 +12,7 @@ import { openConnectAgent, useConnectAgentOpen } from '../lib/connect-agent'
 import { Alert, Button, EmptyState, ErrorState, Icon, Kbd, Meter, Select, Sheet, Skeleton, SkeletonText, useToast, type IconSize } from './ui'
 import { CommandMenu, type Command } from './CommandMenu'
 import { useRowKeys } from '../lib/row-keys'
+import { isTyping, useHotkey } from '../lib/hotkeys'
 import { modKey, useCompactShell } from '../lib/media'
 import { RouteSkeleton } from './RouteSkeleton'
 import { ThemeToggle } from './ThemeToggle'
@@ -67,7 +68,6 @@ const goKeys: Record<string, string> = { '/overview': 'O', '/logs': 'L', '/recei
 // What else ⌘K finds each page by: its old name, the things on it.
 const pageWords: Record<string, string> = { '/overview': 'home dashboard', '/logs': 'emails sent received delivered bounced', '/receiving': 'receiving inbound addresses rules destinations inboxes', '/campaigns': 'marketing broadcast templates', '/audience': 'contacts lists segments subscribers', '/domains': 'dns dkim verify', '/api-keys': 'tokens app passwords agents', '/smtp-imap': 'smtp imap mail app server port password', '/docs': 'documentation guides reference', '/settings': 'billing members webhooks account', '/support': 'inbox conversations', '/operator': 'staff admin health', '/glass': 'live board deliverability health status' }
 const commandId = (path: string) => path.startsWith('/newsletters') ? 'go-newsletter' : `go-${path.slice(1).replace(/[^a-z0-9]+/g, '-')}`
-const typing = (target: EventTarget | null) => Boolean((target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"]'))
 const commandKey = `${modKey}K`
 // A link of the navigation. `on`: undefined lets the address decide, as everywhere; a boolean decides for it.
 function Nav({ on, className, ...props }: Omit<NavLinkProps, 'className' | 'children' | 'style'> & { on?: boolean; className?: string; children: ReactNode }) {
@@ -207,9 +207,9 @@ export function AppShell() {
   // "/" jumps to the page's search box, as in most list-heavy tools, unless you are already typing somewhere.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // No shift check: some layouts type "/" with ⇧.
       if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return
-      const target = event.target as HTMLElement | null
-      if (target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="dialog"]')) return
+      if (isTyping(event.target) || (event.target as Element | null)?.closest?.('[role="dialog"]')) return
       // A hidden search box (the docs' table of contents on a narrow screen) can't take focus: leave the key alone.
       const search = [...content.current?.querySelectorAll<HTMLInputElement>('input[type="search"]:not(:disabled)') ?? []].find(input => input.getClientRects().length > 0)
       if (!search) return
@@ -219,21 +219,14 @@ export function AppShell() {
     return () => document.removeEventListener('keydown', onKey)
   }, [])
   // ⇧P turns privacy mode (lib/privacy.ts) on or off, unless you are typing.
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'P' || !event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.repeat || event.defaultPrevented) return
-      if ((event.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return
-      event.preventDefault(); togglePrivacy()
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [])
-  // ⌘K (Ctrl+K) opens or closes the command menu, except inside the email editor, where it is the editor's own.
+  useHotkey('p', togglePrivacy, { shift: true })
+  // ⌘K (Ctrl+K, on a Mac too) opens or closes the command menu from a field as well, except inside the email editor,
+  // where it is the editor's own.
   const [commandOpen, setCommandOpen] = useState(false)
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key.toLowerCase() !== 'k' || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.defaultPrevented) return
-      if ((event.target as HTMLElement | null)?.closest?.('[contenteditable=""], [contenteditable="true"]')) return
+      if (event.target instanceof HTMLElement && event.target.isContentEditable) return
       event.preventDefault(); setCommandOpen(open => !open)
     }
     document.addEventListener('keydown', onKey)
@@ -246,7 +239,7 @@ export function AppShell() {
   useEffect(() => {
     let armed = 0
     const onKey = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.repeat || typing(event.target)) return
+      if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.repeat || isTyping(event.target)) return
       if ((event.target as HTMLElement | null)?.closest?.('[role="dialog"], [role="menu"], [role="listbox"]')) return
       const key = event.key.toUpperCase()
       if (armed && Date.now() - armed < 1000) {

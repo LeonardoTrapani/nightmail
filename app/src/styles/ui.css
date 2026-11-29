@@ -699,6 +699,45 @@ button.ui-facet[aria-pressed='true']:focus-visible { background: var(--color-con
 .ui-identifier .ui-icon-button { width: 24px; height: 24px; margin-block: calc(-1 * var(--space-2)); opacity: 0; transition: opacity var(--motion-duration) var(--ease-standard); }
 .ui-identifier:is(:hover, :focus-within) .ui-icon-button, .ui-identifier .ui-icon-button:focus-visible { opacity: 1; }
 @media (hover: none), (pointer: coarse) { .ui-identifier .ui-icon-button { opacity: 1; } }
+/* A banner (Banner) across the top of every dashboard page: the account's standing (restrict, pause), an empty balance,
+   sending not set up, a policy change. Flat: a solid neutral strip (no rule), the tone in its icon's ink and the line's own
+   words; no tinted box. What happened has a reserved line (two below 1100 px, three below 640 px), so a reason arriving
+   after the page never moves anything; the billing, setup and policy banners' text is fixed, so it needs none. */
+.standing-banner + .standing-banner { margin-top: calc(-1 * var(--page-gap) + var(--space-8)); }
+.standing-banner { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-12); margin-bottom: var(--page-gap); padding: var(--space-8) var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-sm); }
+.standing-banner__icon { flex: none; align-self: flex-start; height: 1lh; color: var(--tone-ink); }
+.standing-banner__text { flex: 1; min-width: 0; }
+.standing-banner__text > p { height: var(--leading-sm); margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.standing-banner__what { display: flex; align-items: center; font-weight: var(--font-weight-bold); font-variant-numeric: tabular-nums; }
+.standing-banner__what:not(:has(.ui-skeleton-block)) { display: block; }
+.standing-banner__did { color: var(--color-muted); }
+.standing-banner__fix { flex: none; }
+/* Dismiss sits in the top right corner at every width (a phone's banners otherwise wrap their button under the text). */
+.standing-banner__dismiss { flex: none; align-self: flex-start; }
+/* An announced change to the legal pages (components/PolicyBanner.tsx): one sentence of fixed text with its link in it, not
+   a problem, so not bold. */
+.policy-banner .standing-banner__what { font-weight: var(--font-weight-regular); }
+.policy-banner .standing-banner__what a { white-space: nowrap; text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; }
+.standing-banner.policy-banner { flex-wrap: nowrap; }
+.policy-banner > .standing-banner__text { flex-basis: auto; }
+@media (max-width: 899px) { .standing-banner__dismiss { margin-block: calc((var(--leading-sm) - var(--control-height-sm)) / 2); } }
+/* Below 1100 px the text wraps instead of being cut; below 900 px the button drops below it. */
+@media (max-width: 1100px) {
+  .standing-banner__text > p { white-space: normal; text-overflow: clip; }
+  .standing-banner__text > .standing-banner__did { height: auto; }
+  .standing-banner__text > .standing-banner__what { display: -webkit-box; height: calc(2 * var(--leading-sm)); -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .standing-banner__text > .standing-banner__what:has(.ui-skeleton-block) { display: flex; align-items: flex-start; padding-top: var(--space-4); }
+  .billing-banner .standing-banner__text > .standing-banner__what, .setup-banner .standing-banner__text > .standing-banner__what, .policy-banner .standing-banner__text > .standing-banner__what { display: block; height: auto; -webkit-line-clamp: unset; }
+}
+@media (max-width: 899px) {
+  .standing-banner { flex-wrap: wrap; align-items: flex-start; }
+  .standing-banner__text { flex-basis: calc(100% - 28px); }
+  .standing-banner__fix { margin-left: calc(var(--space-16) + var(--space-12)); }
+}
+@media (max-width: 640px) {
+  .standing-banner__text > .standing-banner__what { height: calc(3 * var(--leading-sm)); -webkit-line-clamp: 3; }
+  .billing-banner .standing-banner__text > .standing-banner__what, .setup-banner .standing-banner__text > .standing-banner__what, .policy-banner .standing-banner__text > .standing-banner__what { height: auto; -webkit-line-clamp: unset; }
+}
 
 /* A keycap: a shortcut beside the control it triggers (⌘K, /, G O). Flat, mono, a solid cap in its surface's control
    fill (set into a control, --color-kbd-inset); never outlined, pressed or lit. */

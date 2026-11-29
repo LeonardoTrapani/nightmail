@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronRight } from 'lucide-react'
 import { useApi, useApiDef, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { pendingEmailStatuses as pendingStatuses, type Email, type EmailEvent } from '../../data/types'
-import { Alert, Button, CopyButton, elapsed, ErrorState, Icon, Identifier, PageHeader, Sheet, Tooltip, Waterfall, type Fact, type Tone } from '../../components/ui'
+import { Alert, Button, CopyButton, Dot, elapsed, ErrorState, Icon, Identifier, PageHeader, Sheet, Tooltip, Waterfall, type Fact, type Tone } from '../../components/ui'
 import { useEmailDocument } from '../../components/EmailPreview'
 import { Checks, ChecksChip, ChecksToggle, EmailViews, useSendability, type InsightSource } from '../../components/EmailInsight'
 import { AddressList, Sender } from '../../components/PrivateAddress'
@@ -129,7 +129,7 @@ export const Subject = ({ text }: { text: string }) => <Clamped className="email
 
 /** Where an email stands now, as a dot and a word: the cue beside the ID in a desktop's bar. */
 export function StatusCue({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return <span className="email-bar__status"><span className={`delivery__dot ui-tone--${tone}`} aria-hidden="true" />{children}</span>
+  return <span className="email-bar__status"><Dot tone={tone} />{children}</span>
 }
 const SentCue = ({ email }: { email: Email }) => <StatusCue tone={toneOf(eventKey(email.status))}>{label(statusOf(email))}</StatusCue>
 
@@ -140,7 +140,7 @@ export const shortWhen = (at: string) => sameDay(at, new Date().toISOString()) ?
 export function StatusLine({ tone, chip, onOpen, children }: { tone: Tone; chip?: ReactNode; onOpen: (opener: HTMLElement) => void; children: ReactNode }) {
   return <div className="email-status">
     <button type="button" className="email-status__facts" aria-haspopup="dialog" onClick={event => onOpen(event.currentTarget)}>
-      <span className={`delivery__dot ui-tone--${tone}`} aria-hidden="true" />
+      <Dot tone={tone} />
       <span className="email-status__text"><span className="sr-only">Details: </span>{children}</span>
       <ChevronRight size={14} aria-hidden="true" />
     </button>
@@ -316,7 +316,7 @@ function Delivery({ email, vertical, why }: { email: Email; vertical: boolean; w
       {steps.map((step, index) => {
         const name = nameOf(step), at = times[index], tip = stepTip(step, day)
         const fact = <span className="delivery__fact" tabIndex={tip ? 0 : undefined}>
-          <span className={`delivery__dot ui-tone--${toneOf(step.key)}`} aria-hidden="true" />
+          <Dot tone={toneOf(step.key)} />
           <span className="delivery__name">{name}{step.events.length > 1 && <span className="delivery__count"> {step.events.length}×</span>}</span>
           {at && <time className="delivery__time" dateTime={step.at}>{at}{index === lastShown && <span className="delivery__zone"> UTC</span>}</time>}
         </span>

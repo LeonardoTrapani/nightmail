@@ -2,7 +2,7 @@ import { forwardRef, type ReactNode } from 'react'
 import { ArrowUpRight, ChevronDown, Download } from 'lucide-react'
 import { Link, useLocation } from 'react-router'
 import { useSession } from '../../data/context'
-import { Button, type ButtonProps, EmptyState, FacetRail, LoadingRegion, Meter, MetricRow, PageHeader, SearchField, SectionHeader, Select, Skeleton, Sparkline, SplitPane, TableSkeleton, Tabs, type FacetGroup, type SkeletonColumn, type Tone } from '../../components/ui'
+import { Button, ButtonLink, type ButtonProps, EmptyState, FacetRail, LoadingRegion, Meter, MetricRow, PageHeader, SearchField, SectionHeader, Select, Skeleton, Sparkline, SplitPane, TableSkeleton, Tabs, type FacetGroup, type SkeletonColumn, type Tone } from '../../components/ui'
 import type { AbuseBand, DeliverabilityWindow } from '../../data/operator'
 import { CopyAction } from '../../components/motion'
 import { supportAgentPrompt } from '../../data/support-agents'
@@ -114,7 +114,7 @@ export function SelfHostedHealthSkeleton() {
 // The Sign-ups tab's header action, for the operator role: it opens the limit's dialog.
 export const SetLimitTrigger = (props: ButtonProps) => <Button {...props}>Set limit…</Button>
 /** Direct jump to the live Glass board, placed in Operator's header. */
-export const GlassLink = () => <Link className="ui-button ui-button--ghost ui-button--md" to="/glass">Glass <ArrowUpRight size={16} aria-hidden="true" /></Link>
+export const GlassLink = () => <ButtonLink variant="ghost" to="/glass">Glass <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 const signupSubItems = [{ value: 'signups', label: 'Workspaces' }, { value: 'waitlist', label: 'Waitlist' }]
 export function SignupSubTabs({ value, onChange, actions }: { value: 'signups' | 'waitlist'; onChange?: (next: 'signups' | 'waitlist') => void; actions?: ReactNode }) {
   return <div className="data-toolbar"><Tabs value={value} onValueChange={next => onChange?.(next as 'signups' | 'waitlist')} disabled={!onChange} items={signupSubItems} label="Sign-ups views" />{actions}</div>
@@ -403,7 +403,7 @@ function GlassGroupList({ groups, row: fillRow }: { groups: GlassGroupDef[]; row
     })}
   </section>)}</div>
 }
-const groupLink = (to?: [string, string]) => to && <Link className="ui-button ui-button--ghost ui-button--sm" to={to[0]}>{to[1]} <ArrowUpRight size={16} aria-hidden="true" /></Link>
+const groupLink = (to?: [string, string]) => to && <ButtonLink variant="ghost" size="sm" to={to[0]}>{to[1]} <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 /** The board, filled by `fill`; without it, every figure is a placeholder of its own size. `feed`: the activity column's rows. */
 export function GlassBoard({ fill, feed, live }: { fill?: GlassBoardFill; feed?: ReactNode; live?: ReactNode }) {
   const regions = fill ? [...fill.regions, ...Array.from({ length: Math.max(0, GLASS_REGION_SLOTS - fill.regions.length) }, (): GlassRegionFill => ({ region: '', place: '', sending: '', receiving: '', rate: '', quota: '', share: '', checked: '', empty: true }))]
@@ -448,7 +448,7 @@ const glassViews = [{ value: 'live', label: 'Live' }, { value: 'deliverability',
 export const GlassTabs = ({ value, onValueChange }: { value: GlassView; onValueChange?: (view: GlassView) => void }) =>
   <div className="glass-views"><Tabs value={value} onValueChange={view => onValueChange?.(view as GlassView)} items={glassViews} label="Glass views" disabled={!onValueChange} /></div>
 export function GlassHeaderActions({ asOf }: { asOf: ReactNode }) {
-  return <div className="cluster">{asOf}<Link className="ui-button ui-button--ghost ui-button--sm" to="/operator">Operator <ArrowUpRight size={16} aria-hidden="true" /></Link></div>
+  return <div className="cluster">{asOf}<ButtonLink variant="ghost" size="sm" to="/operator">Operator <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink></div>
 }
 export function GlassSkeleton() {
   const view = glassView(useLocation().search)

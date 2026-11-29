@@ -15,7 +15,8 @@ import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, 
 import { useDebounced } from '../../lib/pagination'
 import { AbuseView } from './abuse'
 import { HealthView } from './health'
-import { At, def, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
+import { At, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
+import { columnDef } from '../../lib/columns'
 
 // The operator console (lazy, /operator): Nightmail staff with a platform role review flagged Hosted workspaces and act on
 // them through the audited operator API. Impersonation-free: it reads standing, score, limits and evidence, never
@@ -52,13 +53,13 @@ export function OperatorPage() {
 const useSignupPlaces = () => useQuery({ queryKey: ['operator', 'signups'], queryFn: ({ signal }) => operatorApi.signups(signal) })
 const standingText: Record<StandingStep, string> = { ok: 'Good', notice: 'Notice', warn: 'Warned', restrict: 'Restricted', pause: 'Paused' }
 const signupColumns: Column<WorkspaceSummary>[] = [
-  { ...def(signupColumnDefs, 'name'), render: row => <span className="op-ws" title={`${row.name} · ${row.id}`}><span className="op-cell">{row.name}</span><span className="op-muted-id">{row.id}</span></span>, cardRender: row => row.name },
-  { ...def(signupColumnDefs, 'owner'), render: row => row.owner ? <span className="op-email"><PrivateAddress value={row.owner} /></span> : <span className="muted">—</span>, cardRender: row => row.owner ? <PrivateAddress value={row.owner} /> : 'No owner' },
-  { ...def(signupColumnDefs, 'joined'), render: row => <At value={row.createdAt} />, cardRender: row => `joined ${when(row.createdAt)}` },
-  { ...def(signupColumnDefs, 'domain'), render: row => row.domain ? <span className="op-cell" title={row.domain}>{row.domain}{row.domains > 1 && <span className="muted">{` +${row.domains - 1}`}</span>}</span> : <span className="muted">None</span>,
+  { ...columnDef(signupColumnDefs, 'name'), render: row => <span className="op-ws" title={`${row.name} · ${row.id}`}><span className="op-cell">{row.name}</span><span className="op-muted-id">{row.id}</span></span>, cardRender: row => row.name },
+  { ...columnDef(signupColumnDefs, 'owner'), render: row => row.owner ? <span className="op-email"><PrivateAddress value={row.owner} /></span> : <span className="muted">—</span>, cardRender: row => row.owner ? <PrivateAddress value={row.owner} /> : 'No owner' },
+  { ...columnDef(signupColumnDefs, 'joined'), render: row => <At value={row.createdAt} />, cardRender: row => `joined ${when(row.createdAt)}` },
+  { ...columnDef(signupColumnDefs, 'domain'), render: row => row.domain ? <span className="op-cell" title={row.domain}>{row.domain}{row.domains > 1 && <span className="muted">{` +${row.domains - 1}`}</span>}</span> : <span className="muted">None</span>,
     cardRender: row => row.domain ? `${row.domain}${row.domains > 1 ? ` +${row.domains - 1}` : ''}` : 'No verified domain' },
-  { ...def(signupColumnDefs, 'sent'), render: row => number(row.sent), cardRender: row => `${number(row.sent)} sent` },
-  { ...def(signupColumnDefs, 'standing'), render: row => !row.standing ? <span className="muted">—</span> : <span className={row.standing === 'ok' ? 'muted' : undefined}>{standingText[row.standing]}</span> },
+  { ...columnDef(signupColumnDefs, 'sent'), render: row => number(row.sent), cardRender: row => `${number(row.sent)} sent` },
+  { ...columnDef(signupColumnDefs, 'standing'), render: row => !row.standing ? <span className="muted">—</span> : <span className={row.standing === 'ok' ? 'muted' : undefined}>{standingText[row.standing]}</span> },
 ]
 function Signups({ sub, onSub, canAct }: { sub: 'signups' | 'waitlist'; onSub: (next: 'signups' | 'waitlist') => void; canAct: boolean }) {
   const query = useSignupPlaces(), places = query.data, unknown = query.isError && !places
@@ -127,12 +128,12 @@ function SignupLimitForm({ places, idempotencyKey, onClose }: { places: SignupPl
 
 const flags = (row: OperatorQueueItem) => [row.paused && 'paused', row.quarantined > 0 && `${row.quarantined} quarantined`, row.watch && 'watched', row.strikes > 0 && `${row.strikes} ${row.strikes === 1 ? 'strike' : 'strikes'}`].filter(Boolean).join(' · ')
 const queueColumns: Column<OperatorQueueItem>[] = [
-  { ...def(queueColumnDefs, 'name'), render: row => <span className="op-ws" title={`${row.name} · ${row.workspaceId}`}><span className="op-cell">{row.name}</span><span className="op-muted-id">{row.workspaceId}</span></span>, cardRender: row => row.name },
-  { ...def(queueColumnDefs, 'step'), render: row => <StepBadge step={row.step} /> },
-  { ...def(queueColumnDefs, 'reason'), render: row => <span className="op-cell" title={row.reasons.map(reason => reason.message).join('\n')}>{flags(row) && <span className="op-flags">{flags(row)} · </span>}{row.reasons[0]?.message ?? '—'}</span> },
-  { ...def(queueColumnDefs, 'score'), render: row => row.score === null ? '—' : row.score.toFixed(1), cardRender: row => row.score === null ? 'Calibrating' : `Score ${row.score.toFixed(1)}` },
-  { ...def(queueColumnDefs, 'limit'), render: row => row.dailyLimit === null ? 'None' : number(row.dailyLimit), cardRender: row => row.dailyLimit === null ? 'No daily limit' : `${number(row.dailyLimit)}/day` },
-  { ...def(queueColumnDefs, 'since'), render: row => <At value={row.since} />, cardRender: row => `since ${when(row.since)}` },
+  { ...columnDef(queueColumnDefs, 'name'), render: row => <span className="op-ws" title={`${row.name} · ${row.workspaceId}`}><span className="op-cell">{row.name}</span><span className="op-muted-id">{row.workspaceId}</span></span>, cardRender: row => row.name },
+  { ...columnDef(queueColumnDefs, 'step'), render: row => <StepBadge step={row.step} /> },
+  { ...columnDef(queueColumnDefs, 'reason'), render: row => <span className="op-cell" title={row.reasons.map(reason => reason.message).join('\n')}>{flags(row) && <span className="op-flags">{flags(row)} · </span>}{row.reasons[0]?.message ?? '—'}</span> },
+  { ...columnDef(queueColumnDefs, 'score'), render: row => row.score === null ? '—' : row.score.toFixed(1), cardRender: row => row.score === null ? 'Calibrating' : `Score ${row.score.toFixed(1)}` },
+  { ...columnDef(queueColumnDefs, 'limit'), render: row => row.dailyLimit === null ? 'None' : number(row.dailyLimit), cardRender: row => row.dailyLimit === null ? 'No daily limit' : `${number(row.dailyLimit)}/day` },
+  { ...columnDef(queueColumnDefs, 'since'), render: row => <At value={row.since} />, cardRender: row => `since ${when(row.since)}` },
 ]
 function Queue() {
   const [search, setSearch] = useState('')
@@ -159,11 +160,11 @@ const actionReason = (row: OperatorAction) => {
   return row.reason ?? (row.action === 'operator-set-signup-limit' && typeof from === 'number' && typeof to === 'number' ? `${number(from)} → ${number(to)}` : null)
 }
 const actionColumns: Column<OperatorAction>[] = [
-  { ...def(actionColumnDefs, 'action'), render: actionLabel },
-  { ...def(actionColumnDefs, 'at'), render: row => <At value={row.at} /> },
-  { ...def(actionColumnDefs, 'workspace'), render: actionWorkspace },
-  { ...def(actionColumnDefs, 'reason'), render: row => { const reason = actionReason(row); return <span className="op-cell" title={reason ?? undefined}>{reason ?? '—'}</span> } },
-  { ...def(actionColumnDefs, 'ticket'), render: row => <span className="op-cell">{row.ticketRef ?? '—'}</span>, cardRender: row => row.ticketRef ? `Ticket ${row.ticketRef}` : row.via ?? '' },
+  { ...columnDef(actionColumnDefs, 'action'), render: actionLabel },
+  { ...columnDef(actionColumnDefs, 'at'), render: row => <At value={row.at} /> },
+  { ...columnDef(actionColumnDefs, 'workspace'), render: actionWorkspace },
+  { ...columnDef(actionColumnDefs, 'reason'), render: row => { const reason = actionReason(row); return <span className="op-cell" title={reason ?? undefined}>{reason ?? '—'}</span> } },
+  { ...columnDef(actionColumnDefs, 'ticket'), render: row => <span className="op-cell">{row.ticketRef ?? '—'}</span>, cardRender: row => row.ticketRef ? `Ticket ${row.ticketRef}` : row.via ?? '' },
 ]
 // A table row's whole story, for what a cell cuts short (a phone has no hover to show it).
 function DetailDialog({ title, rows, onClose }: { title: string; rows: [string, ReactNode][]; onClose: () => void }) {
@@ -195,12 +196,12 @@ function Actions() {
 const emailedText = { sent: 'emailed', queued: 'email queued', failed: 'email failed' } as const
 const letInText = (row: WaitlistEntry) => `${when(row.letInAt)} · ${row.emailed ? emailedText[row.emailed] : 'not emailed'}`
 const waitlistColumns: Column<WaitlistEntry>[] = [
-  { ...def(waitlistColumnDefs, 'email'), render: row => <span className="op-email"><PrivateAddress value={row.email} /></span> },
-  { ...def(waitlistColumnDefs, 'name'), render: row => <span className="op-cell" title={row.name ?? undefined}>{row.name || '—'}</span>, cardRender: row => row.name || 'No name' },
-  { ...def(waitlistColumnDefs, 'attempts'), render: row => number(row.attempts), cardRender: row => `${number(row.attempts)} ${row.attempts === 1 ? 'attempt' : 'attempts'}` },
-  { ...def(waitlistColumnDefs, 'first'), render: row => <At value={row.firstAt} />, cardRender: row => `first ${when(row.firstAt)}` },
-  { ...def(waitlistColumnDefs, 'last'), render: row => <At value={row.lastAt} /> },
-  { ...def(waitlistColumnDefs, 'letIn'), render: row => row.letInAt ? <span className="op-cell" title={letInText(row)}>{letInText(row)}</span> : <span className="muted">—</span>, cardRender: row => row.letInAt ? `Let in ${letInText(row)}` : 'Waiting' },
+  { ...columnDef(waitlistColumnDefs, 'email'), render: row => <span className="op-email"><PrivateAddress value={row.email} /></span> },
+  { ...columnDef(waitlistColumnDefs, 'name'), render: row => <span className="op-cell" title={row.name ?? undefined}>{row.name || '—'}</span>, cardRender: row => row.name || 'No name' },
+  { ...columnDef(waitlistColumnDefs, 'attempts'), render: row => number(row.attempts), cardRender: row => `${number(row.attempts)} ${row.attempts === 1 ? 'attempt' : 'attempts'}` },
+  { ...columnDef(waitlistColumnDefs, 'first'), render: row => <At value={row.firstAt} />, cardRender: row => `first ${when(row.firstAt)}` },
+  { ...columnDef(waitlistColumnDefs, 'last'), render: row => <At value={row.lastAt} /> },
+  { ...columnDef(waitlistColumnDefs, 'letIn'), render: row => row.letInAt ? <span className="op-cell" title={letInText(row)}>{letInText(row)}</span> : <span className="muted">—</span>, cardRender: row => row.letInAt ? `Let in ${letInText(row)}` : 'Waiting' },
 ]
 function Waitlist() {
   const toast = useToast()
@@ -289,41 +290,41 @@ function WorkspaceBody({ data, canAct, onReleaseCampaign }: { data: OperatorWork
   }
   const offer = standing?.selfService
   const factorColumns: Column<SenderScoreFactor>[] = [
-    { ...def(factorColumnDefs, 'factor'), render: f => <span title={f.basis}>{f.label}</span> },
-    { ...def(factorColumnDefs, 'score'), render: f => f.score === null ? 'Neutral' : f.score.toFixed(1), cardRender: f => f.score === null ? 'Neutral' : `Score ${f.score.toFixed(1)}` },
-    { ...def(factorColumnDefs, 'value'), render: f => f.value === null ? '—' : factorFormats[f.key](f.value), cardRender: f => f.value === null ? 'No data' : factorFormats[f.key](f.value) },
-    { ...def(factorColumnDefs, 'weight'), render: f => number(f.weight), cardRender: f => `weight ${f.weight}` },
-    { ...def(factorColumnDefs, 'points'), render: f => f.points === null ? '—' : f.points.toFixed(2), cardRender: f => f.points === null ? 'no points' : `${f.points.toFixed(2)} pts` },
+    { ...columnDef(factorColumnDefs, 'factor'), render: f => <span title={f.basis}>{f.label}</span> },
+    { ...columnDef(factorColumnDefs, 'score'), render: f => f.score === null ? 'Neutral' : f.score.toFixed(1), cardRender: f => f.score === null ? 'Neutral' : `Score ${f.score.toFixed(1)}` },
+    { ...columnDef(factorColumnDefs, 'value'), render: f => f.value === null ? '—' : factorFormats[f.key](f.value), cardRender: f => f.value === null ? 'No data' : factorFormats[f.key](f.value) },
+    { ...columnDef(factorColumnDefs, 'weight'), render: f => number(f.weight), cardRender: f => `weight ${f.weight}` },
+    { ...columnDef(factorColumnDefs, 'points'), render: f => f.points === null ? '—' : f.points.toFixed(2), cardRender: f => f.points === null ? 'no points' : `${f.points.toFixed(2)} pts` },
   ]
   const domainColumns: Column<OperatorDomain>[] = [
-    { ...def(domainColumnDefs, 'name'), render: d => <span className="op-cell" title={d.name}>{d.name}</span>, cardRender: d => d.name },
-    { ...def(domainColumnDefs, 'pool'), render: d => label(d.pool) },
-    { ...def(domainColumnDefs, 'region'), render: d => d.region ?? '—' },
-    { ...def(domainColumnDefs, 'dkim'), render: d => yes(d.dkim), cardRender: d => `DKIM ${d.dkim ? 'on' : 'off'}` },
-    { ...def(domainColumnDefs, 'mailFrom'), render: d => yes(d.mailFrom), cardRender: d => `MAIL FROM ${d.mailFrom ? 'on' : 'off'}` },
-    { ...def(domainColumnDefs, 'dmarc'), render: d => d.dmarc ? label(d.dmarc) : 'None', cardRender: d => `DMARC ${d.dmarc ?? 'none'}` },
+    { ...columnDef(domainColumnDefs, 'name'), render: d => <span className="op-cell" title={d.name}>{d.name}</span>, cardRender: d => d.name },
+    { ...columnDef(domainColumnDefs, 'pool'), render: d => label(d.pool) },
+    { ...columnDef(domainColumnDefs, 'region'), render: d => d.region ?? '—' },
+    { ...columnDef(domainColumnDefs, 'dkim'), render: d => yes(d.dkim), cardRender: d => `DKIM ${d.dkim ? 'on' : 'off'}` },
+    { ...columnDef(domainColumnDefs, 'mailFrom'), render: d => yes(d.mailFrom), cardRender: d => `MAIL FROM ${d.mailFrom ? 'on' : 'off'}` },
+    { ...columnDef(domainColumnDefs, 'dmarc'), render: d => d.dmarc ? label(d.dmarc) : 'None', cardRender: d => `DMARC ${d.dmarc ?? 'none'}` },
   ]
   const billing = useQuery({ queryKey: ['operator', 'billing', data.workspace.id], queryFn: ({ signal }) => operatorApi.billing(data.workspace.id, signal) })
   const [freeAction, setFreeAction] = useState<FreeAction | null>(null)
   const [reason, setReason] = useState<StandingReason | null>(null)
   const personFree = (userId: string) => billing.data?.free.people.find(p => p.userId === userId)?.free ?? null
   const memberColumns: Column<OperatorMember>[] = [
-    { ...def(memberColumnDefs, 'email'), render: m => <span className="op-email"><PrivateAddress value={m.email} /></span> },
-    { ...def(memberColumnDefs, 'role'), render: m => label(m.role) },
-    { ...def(memberColumnDefs, 'user'), render: m => <span className="op-muted-id">{m.userId}</span> },
-    { ...def(memberColumnDefs, 'billing'), render: m => !billing.data ? billing.isError ? '—' : <SkeletonText width={96} /> : personFree(m.userId)?.live ? <span className="op-cell" title={personFree(m.userId)!.reason}>Free account{personFree(m.userId)!.until ? ` · until ${when(personFree(m.userId)!.until)}` : ''}</span> : <span className="muted">Billed</span> },
-    { ...def(memberColumnDefs, 'actions'), render: m => canAct && billing.data ? <DropdownMenu label={`Billing for member ${m.userId}`} title="Billing" items={[personFree(m.userId)
+    { ...columnDef(memberColumnDefs, 'email'), render: m => <span className="op-email"><PrivateAddress value={m.email} /></span> },
+    { ...columnDef(memberColumnDefs, 'role'), render: m => label(m.role) },
+    { ...columnDef(memberColumnDefs, 'user'), render: m => <span className="op-muted-id">{m.userId}</span> },
+    { ...columnDef(memberColumnDefs, 'billing'), render: m => !billing.data ? billing.isError ? '—' : <SkeletonText width={96} /> : personFree(m.userId)?.live ? <span className="op-cell" title={personFree(m.userId)!.reason}>Free account{personFree(m.userId)!.until ? ` · until ${when(personFree(m.userId)!.until)}` : ''}</span> : <span className="muted">Billed</span> },
+    { ...columnDef(memberColumnDefs, 'actions'), render: m => canAct && billing.data ? <DropdownMenu label={`Billing for member ${m.userId}`} title="Billing" items={[personFree(m.userId)
       ? { label: 'End free account…', onSelect: () => setFreeAction({ kind: 'person', on: false, userId: m.userId, key: crypto.randomUUID() }) }
       : { label: 'Make account free…', onSelect: () => setFreeAction({ kind: 'person', on: true, userId: m.userId, key: crypto.randomUUID() }) }]} /> : null },
   ]
   const free = billing.data?.free
   const billingState = !free ? null : free.free ? `Free (not billed) · ${free.via === 'workspace' ? 'workspace flag' : 'an owner’s free account'}${free.until ? ` · until ${when(free.until)}` : ''}` : 'Billed · Prepaid'
   const campaignColumns: Column<OperatorCampaign>[] = [
-    { ...def(campaignColumnDefs, 'name'), render: c => <span className="op-cell">{c.name}</span> },
-    { ...def(campaignColumnDefs, 'state'), render: c => <StatusBadge status={c.state} /> },
-    { ...def(campaignColumnDefs, 'pause'), render: c => <span className="op-cell" title={c.pauseReason?.message}>{c.pauseReason?.code ? label(c.pauseReason.code.toLowerCase()) : '—'}</span> },
-    { ...def(campaignColumnDefs, 'quarantines'), render: c => number(c.quarantines), cardRender: c => `${number(c.quarantines)} ${c.quarantines === 1 ? 'quarantine' : 'quarantines'}` },
-    { ...def(campaignColumnDefs, 'actions'), render: c => canAct && c.state === 'paused' ? <DropdownMenu label={`Actions for ${c.name}`} title={c.name} items={[{ label: 'Release campaign…', onSelect: () => onReleaseCampaign(c) }]} /> : null },
+    { ...columnDef(campaignColumnDefs, 'name'), render: c => <span className="op-cell">{c.name}</span> },
+    { ...columnDef(campaignColumnDefs, 'state'), render: c => <StatusBadge status={c.state} /> },
+    { ...columnDef(campaignColumnDefs, 'pause'), render: c => <span className="op-cell" title={c.pauseReason?.message}>{c.pauseReason?.code ? label(c.pauseReason.code.toLowerCase()) : '—'}</span> },
+    { ...columnDef(campaignColumnDefs, 'quarantines'), render: c => number(c.quarantines), cardRender: c => `${number(c.quarantines)} ${c.quarantines === 1 ? 'quarantine' : 'quarantines'}` },
+    { ...columnDef(campaignColumnDefs, 'actions'), render: c => canAct && c.state === 'paused' ? <DropdownMenu label={`Actions for ${c.name}`} title={c.name} items={[{ label: 'Release campaign…', onSelect: () => onReleaseCampaign(c) }]} /> : null },
   ]
   return <div className="op-page">
     <dl className="op-facts">{facts.map(title => <div key={title}><dt>{title}</dt><dd>{factValues[title]}</dd></div>)}</dl>
@@ -392,10 +393,10 @@ function detailText(item: OperatorTimelineItem) {
   return parts.filter(part => typeof part === 'string' && part).join(' · ')
 }
 const timelineColumns: Column<OperatorTimelineItem & { key: string }>[] = [
-  { ...def(timelineColumnDefs, 'title'), render: item => <span className="op-cell" title={item.title}>{item.title}</span> },
-  { ...def(timelineColumnDefs, 'kind'), render: item => <StatusBadge status={label(item.kind)} tone={kindTone[item.kind] ?? 'neutral'} /> },
-  { ...def(timelineColumnDefs, 'detail'), render: item => { const text = detailText(item); return <span className="op-cell muted" title={text}>{text || '—'}</span> } },
-  { ...def(timelineColumnDefs, 'at'), render: item => <At value={item.at} /> },
+  { ...columnDef(timelineColumnDefs, 'title'), render: item => <span className="op-cell" title={item.title}>{item.title}</span> },
+  { ...columnDef(timelineColumnDefs, 'kind'), render: item => <StatusBadge status={label(item.kind)} tone={kindTone[item.kind] ?? 'neutral'} /> },
+  { ...columnDef(timelineColumnDefs, 'detail'), render: item => { const text = detailText(item); return <span className="op-cell muted" title={text}>{text || '—'}</span> } },
+  { ...columnDef(timelineColumnDefs, 'at'), render: item => <At value={item.at} /> },
 ]
 // The evidence timeline: standing changes, operator actions, the daily score, bounces and complaints by recipient
 // domain and screen rejections, newest first. "Load more" pages back with the API's cursor.

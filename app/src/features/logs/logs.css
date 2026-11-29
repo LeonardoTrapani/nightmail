@@ -33,7 +33,6 @@
 .delivery__step { display: flex; flex: none; align-items: center; }
 .delivery__step + .delivery__step::before { content: '›'; flex: none; margin-inline: var(--space-8); color: var(--color-faint); }
 .delivery__fact { display: inline-flex; align-items: center; gap: var(--space-6); border-radius: var(--radius-xs); color: var(--color-text); text-decoration: none; cursor: default; }
-.delivery__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
 .delivery__count, .delivery__time { color: var(--color-muted); font-variant-numeric: tabular-nums; }
 /* Why it ended this way, under the steps: one sentence, then the receiving server's own reply, quieter and on one line
    beside it (in a column: under it, two lines at most; in a phone's sheet: all of it). A reply that is cut opens in

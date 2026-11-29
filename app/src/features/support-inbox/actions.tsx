@@ -5,6 +5,8 @@ import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { inboxKeys, patchConversation, snapshotInbox, supportInboxApi, type Channel, type HeldReason, type InboxView, type SupportAction, type SupportConversation, type SupportDetail, type SupportInboxPage, type SupportMessage } from '../../data/support-inbox'
 import { shortDateTime } from '../../lib/format'
+import { isTyping } from '../../lib/hotkeys'
+import { useShown } from '../operator/shared'
 
 // What the inbox list (index.tsx) and a conversation (conversation.tsx) share: the list a conversation was opened from,
 // the single-key shortcuts and the send key, and every change staff make, shown at once and put back if the API refuses.
@@ -38,7 +40,6 @@ export function isSendKey(event: { key: string; keyCode?: number; metaKey: boole
   if (event.metaKey || event.ctrlKey) return true
   return !touch && !event.shiftKey
 }
-const typing = (target: EventTarget | null) => target instanceof HTMLElement && Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'))
 /** The inbox's single-key shortcuts: never while typing, inside a dialog or menu, or with a modifier. Arrows move like j and k. */
 export function useShortcuts(keys: Record<string, () => void>, enabled = true) {
   const latest = useRef(keys)
@@ -46,7 +47,7 @@ export function useShortcuts(keys: Record<string, () => void>, enabled = true) {
   useEffect(() => {
     if (!enabled) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.isComposing || typing(event.target)) return
+      if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.isComposing || isTyping(event.target)) return
       if (document.querySelector('[role=dialog][data-state=open], [role=alertdialog], [role=menu]')) return
       const key = event.key === 'ArrowDown' ? 'j' : event.key === 'ArrowUp' ? 'k' : event.key
       // Enter on a focused link or button is that control's own (a view's tab only changes the view, so Enter opens).
@@ -169,9 +170,7 @@ export function menuItems(c: SupportConversation, { canAct, actions, onConfirm, 
   return items.filter((item): item is MenuItem => Boolean(item))
 }
 export function ConfirmAction({ confirming, onClose, actions }: { confirming: Confirming | null; onClose: () => void; actions: Actions }) {
-  const last = useRef(confirming)
-  if (confirming) last.current = confirming
-  const shown = confirming ?? last.current, copy = shown ? confirmCopy[shown.action] : confirmCopy.pause
+  const shown = useShown(confirming), copy = shown ? confirmCopy[shown.action] : confirmCopy.pause
   return <ConfirmDialog open={confirming !== null} onOpenChange={open => { if (!open) onClose() }} title={copy.title} description={copy.description} confirmLabel={copy.confirm} onConfirm={() => shown ? actions.confirm(shown) : undefined} />
 }
 

@@ -8,6 +8,7 @@ import type { RegionCatalogEntry, Webhook, WebhookDelivery, WebhookEvent, Webhoo
 import { useRegionCatalog } from '../../data/regions'
 import { date, label, number, shortDateTime, time } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
+import { columnDef } from '../../lib/columns'
 import { AdminOnlyPage } from './admin-only'
 import { deliveryColumns, SettingsRouteSkeleton, WebhookBodySkeleton, webhookColumns } from './skeletons'
 import { headerDraftErrors, HeaderNames, headerPayload, headersChanged, WebhookHeadersField, type HeaderDraft } from './webhook-headers'
@@ -18,7 +19,6 @@ const events: WebhookEvent[] = ['email.sent', 'email.delivered', 'email.bounced'
 // The same defaults as POST /v1/webhooks: every delivery outcome. Opens, clicks, subscription and standing changes are opt-in.
 const defaultEvents: WebhookEvent[] = ['email.sent', 'email.delivered', 'email.bounced', 'email.complained', 'email.rejected', 'email.rendering_failed', 'email.delivery_delayed']
 const blankEndpoint: WebhookInput = { name: '', url: '', regionIds: 'all', events: [...defaultEvents] }
-const column = (columns: ReturnType<typeof webhookColumns>, key: string) => columns.find(item => item.key === key)!
 // The endpoint's answer as a labelled value; a delivery still waiting has had none yet.
 const responseText = (delivery: WebhookDelivery) => delivery.response ? `Response ${delivery.response}` : delivery.status === 'pending' || delivery.status === 'retry_pending' ? 'No response yet' : 'No response'
 const eventLabel = (event: string) => event === 'account.standing.changed' ? 'Sending standing changed' : label(event.replace(/^email\./, '').replace('.', '_'))
@@ -72,12 +72,12 @@ export function WebhooksSection() {
   return <section id="webhooks" className="section stack settings-group settings-rule">
     {multiTenant ? <div className="settings-actions"><Button onClick={() => navigate('/settings/webhooks/new')}>Add webhook</Button></div> : <SectionHeader title="Webhooks" actions={<Button onClick={() => navigate('/settings/webhooks/new')}>Add webhook</Button>} />}
     {webhooks.error ? <ErrorState error={webhooks.error} onRetry={() => void webhooks.refetch()} /> : <DataTable className="ui-table--two-line" loading={webhooks.isPending} skeletonRows={2} minRows={2} rows={webhooks.data ?? []} rowKey={webhook => webhook.id} rowHref={webhook => `/settings/webhooks/${webhook.id}`} empty={<EmptyState title="No webhooks" />} columns={[
-      { ...column(columns, 'name'), render: (webhook: Webhook) => <div className="settings-webhook-name"><span title={webhook.name}>{webhook.name}</span><span className="muted" title={webhook.url}>{webhook.url}</span></div>, cardRender: (webhook: Webhook) => webhook.name },
-      { ...column(columns, 'url'), render: (webhook: Webhook) => webhook.url },
-      ...multiTenant ? [] : [{ ...column(columns, 'scope'), render: (webhook: Webhook) => scopeText(webhook.regionIds) }],
-      { ...column(columns, 'events'), render: (webhook: Webhook) => <span className="settings-webhook-events" title={webhook.events.map(eventLabel).join(', ')}>{eventSummary(webhook.events)}</span>, cardRender: (webhook: Webhook) => eventSummary(webhook.events) },
-      ...withHeaders ? [{ ...column(columns, 'headers'), render: (webhook: Webhook) => <HeaderNames headers={webhook.headers} /> }] : [],
-      { ...column(columns, 'status'), render: (webhook: Webhook) => <StatusBadge status={label(webhook.status)} /> },
+      { ...columnDef(columns, 'name'), render: (webhook: Webhook) => <div className="settings-webhook-name"><span title={webhook.name}>{webhook.name}</span><span className="muted" title={webhook.url}>{webhook.url}</span></div>, cardRender: (webhook: Webhook) => webhook.name },
+      { ...columnDef(columns, 'url'), render: (webhook: Webhook) => webhook.url },
+      ...multiTenant ? [] : [{ ...columnDef(columns, 'scope'), render: (webhook: Webhook) => scopeText(webhook.regionIds) }],
+      { ...columnDef(columns, 'events'), render: (webhook: Webhook) => <span className="settings-webhook-events" title={webhook.events.map(eventLabel).join(', ')}>{eventSummary(webhook.events)}</span>, cardRender: (webhook: Webhook) => eventSummary(webhook.events) },
+      ...withHeaders ? [{ ...columnDef(columns, 'headers'), render: (webhook: Webhook) => <HeaderNames headers={webhook.headers} /> }] : [],
+      { ...columnDef(columns, 'status'), render: (webhook: Webhook) => <StatusBadge status={label(webhook.status)} /> },
     ]} />}
     {webhooks.data && <Pagination page={pagination.page} pageSize={20} nextCursor={webhooks.data.nextCursor} onPageChange={next => pagination.onPageChange(next, webhooks.data.nextCursor)} />}
   </section>
@@ -202,13 +202,13 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
     <section className="section stack settings-rule"><SectionHeader title="Delivery history" /><MutationError error={retry.error} />
       {refreshError ? <ErrorState error={refreshError} onRetry={onRefresh} /> : null}
       <DataTable className="ui-table--two-line" minRows={3} rows={rows} rowKey={delivery => delivery.id} empty={<EmptyState title="No deliveries yet" />} columns={[
-        { ...column(deliveryColumnSet, 'time'), render: (delivery: WebhookDelivery) => <div>{time(delivery.at)}<div className="muted">{date(delivery.at)}</div></div>, cardRender: (delivery: WebhookDelivery) => `${date(delivery.at, { month: 'short', day: 'numeric', timeZone: 'UTC' })} · ${time(delivery.at)}` },
-        ...multiTenant ? [] : [{ ...column(deliveryColumnSet, 'region'), render: (delivery: WebhookDelivery) => delivery.regionId }],
-        { ...column(deliveryColumnSet, 'event'), // The event is its name (email.delivered), never a word that reads as the outcome; Status says how it went.
+        { ...columnDef(deliveryColumnSet, 'time'), render: (delivery: WebhookDelivery) => <div>{time(delivery.at)}<div className="muted">{date(delivery.at)}</div></div>, cardRender: (delivery: WebhookDelivery) => `${date(delivery.at, { month: 'short', day: 'numeric', timeZone: 'UTC' })} · ${time(delivery.at)}` },
+        ...multiTenant ? [] : [{ ...columnDef(deliveryColumnSet, 'region'), render: (delivery: WebhookDelivery) => delivery.regionId }],
+        { ...columnDef(deliveryColumnSet, 'event'), // The event is its name (email.delivered), never a word that reads as the outcome; Status says how it went.
         render: (delivery: WebhookDelivery) => <span className="settings-cell-stack"><code title={eventLabel(delivery.event)}>{delivery.event}</code>{delivery.test && <span className="muted">Test event</span>}</span>, cardRender: (delivery: WebhookDelivery) => <><code>{delivery.event}</code>{delivery.test && <span className="muted"> · test</span>}<span className="muted"> · {responseText(delivery)}</span></> },
-        { ...column(deliveryColumnSet, 'status'), render: (delivery: WebhookDelivery) => <div className="settings-cell-stack"><StatusBadge status={label(delivery.status)} /><span className="muted">{responseText(delivery)}</span></div>, cardRender: (delivery: WebhookDelivery) => <StatusBadge status={label(delivery.status)} /> },
-        { ...column(deliveryColumnSet, 'attempts'), render: (delivery: WebhookDelivery) => number(delivery.attempts), cardRender: (delivery: WebhookDelivery) => `${number(delivery.attempts)} ${delivery.attempts === 1 ? 'attempt' : 'attempts'}` },
-        { ...column(deliveryColumnSet, 'actions'), render: (delivery: WebhookDelivery) => <div className="cluster settings-row-actions">{['retry_pending', 'failed'].includes(delivery.status) && <Button disabled={pending || webhook.status === 'paused'} loading={retry.isPending && retry.variables?.deliveryId === delivery.id} onClick={() => void retryDelivery(delivery)}>Retry now</Button>}<Button variant="ghost" onClick={() => setInspected(delivery)}>Inspect</Button></div>,
+        { ...columnDef(deliveryColumnSet, 'status'), render: (delivery: WebhookDelivery) => <div className="settings-cell-stack"><StatusBadge status={label(delivery.status)} /><span className="muted">{responseText(delivery)}</span></div>, cardRender: (delivery: WebhookDelivery) => <StatusBadge status={label(delivery.status)} /> },
+        { ...columnDef(deliveryColumnSet, 'attempts'), render: (delivery: WebhookDelivery) => number(delivery.attempts), cardRender: (delivery: WebhookDelivery) => `${number(delivery.attempts)} ${delivery.attempts === 1 ? 'attempt' : 'attempts'}` },
+        { ...columnDef(deliveryColumnSet, 'actions'), render: (delivery: WebhookDelivery) => <div className="cluster settings-row-actions">{['retry_pending', 'failed'].includes(delivery.status) && <Button disabled={pending || webhook.status === 'paused'} loading={retry.isPending && retry.variables?.deliveryId === delivery.id} onClick={() => void retryDelivery(delivery)}>Retry now</Button>}<Button variant="ghost" onClick={() => setInspected(delivery)}>Inspect</Button></div>,
           cardRender: (delivery: WebhookDelivery) => <DropdownMenu label={`Actions for the ${eventLabel(delivery.event)} delivery`} title={eventLabel(delivery.event)} items={[
             ...['retry_pending', 'failed'].includes(delivery.status) ? [{ label: 'Retry now', disabled: pending || webhook.status === 'paused', onSelect: () => void retryDelivery(delivery) }] : [],
             { label: 'Inspect', onSelect: () => setInspected(delivery) },

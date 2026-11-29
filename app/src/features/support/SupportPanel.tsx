@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { ArrowUp, Check, CircleAlert, Image as ImageIcon, ImagePlus, Square, UserRound, X } from 'lucide-react'
-import { Button, DropdownMenu, IconButton, Skeleton } from '../../components/ui'
+import { Button, cx, DropdownMenu, IconButton, Skeleton } from '../../components/ui'
 import { SheetOpenEffects, useSheetDrag } from '../../components/ui/sheet'
 import { useSession } from '../../data/context'
 import { PrivateAddress } from '../../components/PrivateAddress'
@@ -15,7 +15,6 @@ import './support.css'
 import { NightmailMark } from '../../components/NightmailLogo'
 import { productName } from '../../../../api/src/brand'
 
-const cx = (...values: Array<string | false | null | undefined>) => values.filter(Boolean).join(' ')
 // The account in this tab changes or signs out (data/context.tsx, or a 401 from the API): its conversation, socket and state
 // end with it. A sign-out also forgets the conversations this tab saved.
 for (const type of ['nightmail:account-changed', 'nightmail:account-signed-out', 'nightmail:unauthorized', 'nightmail:support-reset']) window.addEventListener(type, event => {

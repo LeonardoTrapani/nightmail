@@ -1,7 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Alert, Button, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, FacetRail, Field, Input, MutationError, PageHeader, SectionHeader, Skeleton, SplitPane, StatusBadge, Textarea, useToast, type Column, type MenuItem, type Tone } from '../../components/ui'
+import { Alert, Button, ButtonLink, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, FacetRail, Field, Input, MutationError, PageHeader, SectionHeader, Skeleton, SplitPane, StatusBadge, Textarea, useToast, type Column, type MenuItem, type Tone } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { isoTime, operatorApi, type AbuseAccount, type AbuseAlert, type AbuseBand, type AbuseCluster, type AbuseClusterDetail, type AbuseLink, type AbuseReason, type AbuseReview, type AbuseWorkspace, type SlackCard } from '../../data/operator'
@@ -9,7 +9,8 @@ import { errorText } from '../../data/types'
 import { label, number, shortDateTime } from '../../lib/format'
 import { abuseFacets, abuseView, alertColumnDefs, bandLabel, bandTone, ClusterBodySkeleton, clusterAccountColumnDefs, clusterColumnDefs, clusterFacts, ClusterRailSkeleton, clusterWorkspaceColumnDefs, dailyLimitError, reviewActions, StaffOnly } from './skeletons'
 import { ListsView } from './lists'
-import { At, def, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
+import { At, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
+import { columnDef } from '../../lib/columns'
 
 // Operator → Abuse: accounts and workspaces that abuse monitoring found related, by risk, for a person to review.
 // A cluster opens beside the list of the others: why it scored, what links its members (kinds and counts, never a
@@ -26,11 +27,11 @@ const Risk = ({ band, score }: { band: AbuseBand; score: number }) => <span clas
 const why = (cluster: AbuseCluster) => [...cluster.reasons].sort((a, b) => b.points - a.points).map(reasonText).join(' · ')
 
 const clusterColumns: Column<AbuseCluster>[] = [
-  { ...def(clusterColumnDefs, 'risk'), render: row => <Risk band={row.band} score={row.score} /> },
-  { ...def(clusterColumnDefs, 'why'), render: row => <span className="op-cell" title={why(row)}>{why(row) || '—'}</span> },
-  { ...def(clusterColumnDefs, 'accounts'), render: row => number(row.accounts), cardRender: row => `${number(row.accounts)} accounts` },
-  { ...def(clusterColumnDefs, 'workspaces'), render: row => number(row.workspaces), cardRender: row => `${number(row.workspaces)} ${row.workspaces === 1 ? 'workspace' : 'workspaces'}` },
-  { ...def(clusterColumnDefs, 'changed'), render: row => <At value={row.changedAt} />, cardRender: row => `changed ${when(row.changedAt)}` },
+  { ...columnDef(clusterColumnDefs, 'risk'), render: row => <Risk band={row.band} score={row.score} /> },
+  { ...columnDef(clusterColumnDefs, 'why'), render: row => <span className="op-cell" title={why(row)}>{why(row) || '—'}</span> },
+  { ...columnDef(clusterColumnDefs, 'accounts'), render: row => number(row.accounts), cardRender: row => `${number(row.accounts)} accounts` },
+  { ...columnDef(clusterColumnDefs, 'workspaces'), render: row => number(row.workspaces), cardRender: row => `${number(row.workspaces)} ${row.workspaces === 1 ? 'workspace' : 'workspaces'}` },
+  { ...columnDef(clusterColumnDefs, 'changed'), render: row => <At value={row.changedAt} />, cardRender: row => `changed ${when(row.changedAt)}` },
 ]
 const kindText: Record<AbuseAlert['kind'], string> = { new: 'New', raised: 'Risk raised', grew: 'New member' }
 // Stored: its post to Slack is queued, the one thing here still waiting on us (amber), or no webhook is set. Stale: it
@@ -49,10 +50,10 @@ const alertTitle = (row: AbuseAlert) => `${bandLabel[row.band]} risk · ${kindTe
 const alertCardTitle = (row: AbuseAlert) => `${bandLabel[row.band]} risk · ${row.score}`
 // The alert's name opens its card; on a phone the whole card does.
 const alertColumns = (open: (row: AbuseAlert) => void, posting: boolean): Column<AbuseAlert>[] => [
-  { ...def(alertColumnDefs, 'alert'), render: row => <button type="button" className="op-reason" onClick={event => { event.stopPropagation(); open(row) }}>{alertTitle(row)}</button>, cardRender: alertCardTitle },
-  { ...def(alertColumnDefs, 'status'), render: row => row.review ? <span title={reviewTitle(row.review)}><StatusBadge status={reviewText[row.review.action]} tone="neutral" /></span> : <StatusBadge status={deliveryText(row, posting)} tone={statusTones[row.status]} /> },
-  { ...def(alertColumnDefs, 'workspaces'), render: row => number(row.workspaces), cardRender: row => `${kindText[row.kind]} · ${number(row.workspaces)} ${row.workspaces === 1 ? 'workspace' : 'workspaces'}` },
-  { ...def(alertColumnDefs, 'created'), render: row => <At value={row.createdAt} /> },
+  { ...columnDef(alertColumnDefs, 'alert'), render: row => <button type="button" className="op-reason" onClick={event => { event.stopPropagation(); open(row) }}>{alertTitle(row)}</button>, cardRender: alertCardTitle },
+  { ...columnDef(alertColumnDefs, 'status'), render: row => row.review ? <span title={reviewTitle(row.review)}><StatusBadge status={reviewText[row.review.action]} tone="neutral" /></span> : <StatusBadge status={deliveryText(row, posting)} tone={statusTones[row.status]} /> },
+  { ...columnDef(alertColumnDefs, 'workspaces'), render: row => number(row.workspaces), cardRender: row => `${kindText[row.kind]} · ${number(row.workspaces)} ${row.workspaces === 1 ? 'workspace' : 'workspaces'}` },
+  { ...columnDef(alertColumnDefs, 'created'), render: row => <At value={row.createdAt} /> },
 ]
 
 /** The Abuse tab of /operator: a facet rail (risk levels, the outbox) beside the clusters or the alerts. */
@@ -90,7 +91,7 @@ function Alerts() {
   return <>
     <DataTable loading={alerts.isPending} skeletonRows={6} rows={rows} rowKey={row => row.id} onRowClick={setShown} columns={alertColumns(setShown, delivery === 'slack')} empty={<EmptyState title="No alerts yet" />} />
     <InfiniteMore query={alerts} />
-    {shown && <Dialog open onOpenChange={next => { if (!next) setShown(null) }} title="Slack card" footer={<><Button onClick={() => setShown(null)}>Close</Button><Link className="ui-button ui-button--primary ui-button--md" to={`/operator/abuse/${shown.clusterId}`}>Open cluster</Link></>}>
+    {shown && <Dialog open onOpenChange={next => { if (!next) setShown(null) }} title="Slack card" footer={<><Button onClick={() => setShown(null)}>Close</Button><ButtonLink variant="primary" to={`/operator/abuse/${shown.clusterId}`}>Open cluster</ButtonLink></>}>
       {shown.status === 'unconfirmed' && <Alert tone="warning">Slack didn’t answer either post in time, so this card may be in the channel once or twice, or not at all. Check the channel.</Alert>}
       <SlackPreview card={shown.payload} />
     </Dialog>}
@@ -167,22 +168,22 @@ function ClusterBody({ cluster, alert, canAct, onAct }: { cluster: AbuseClusterD
     Review: !alert ? <Skeleton width={88} height={14} /> : latest?.review ? <><span title={reviewTitle(latest.review)}>{reviewText[latest.review.action]}</span>{latest.review.by && <><span className="op-review-by">·</span><PrivateAddress value={latest.review.by} /></>}</> : latest ? 'Open' : '—',
   }
   const workspaceColumns: Column<AbuseWorkspace>[] = [
-    { ...def(clusterWorkspaceColumnDefs, 'name'), render: w => <span className="op-ws" title={`${w.name} · ${w.id}`}><Link className="op-cell" to={`/operator/workspaces/${encodeURIComponent(w.id)}`}>{w.name}</Link><span className="op-muted-id">{w.id}</span></span>, cardRender: w => w.name },
-    { ...def(clusterWorkspaceColumnDefs, 'account'), render: w => <span className="op-muted-id">{w.account ?? '—'}</span> },
-    { ...def(clusterWorkspaceColumnDefs, 'plan'), render: w => planLabel[w.plan] },
-    { ...def(clusterWorkspaceColumnDefs, 'sent'), render: w => use(w.sent), cardRender: w => `Sent ${use(w.sent)}` },
-    { ...def(clusterWorkspaceColumnDefs, 'received'), render: w => use(w.received), cardRender: w => `Received ${use(w.received)}` },
-    { ...def(clusterWorkspaceColumnDefs, 'step'), render: w => w.step ? <StepBadge step={w.step} /> : <span className="muted">{w.sending === 'shared' ? 'Not graded' : w.sending === 'byo' ? 'Own AWS' : 'Not sending'}</span> },
-    { ...def(clusterWorkspaceColumnDefs, 'actions'), render: w => {
+    { ...columnDef(clusterWorkspaceColumnDefs, 'name'), render: w => <span className="op-ws" title={`${w.name} · ${w.id}`}><Link className="op-cell" to={`/operator/workspaces/${encodeURIComponent(w.id)}`}>{w.name}</Link><span className="op-muted-id">{w.id}</span></span>, cardRender: w => w.name },
+    { ...columnDef(clusterWorkspaceColumnDefs, 'account'), render: w => <span className="op-muted-id">{w.account ?? '—'}</span> },
+    { ...columnDef(clusterWorkspaceColumnDefs, 'plan'), render: w => planLabel[w.plan] },
+    { ...columnDef(clusterWorkspaceColumnDefs, 'sent'), render: w => use(w.sent), cardRender: w => `Sent ${use(w.sent)}` },
+    { ...columnDef(clusterWorkspaceColumnDefs, 'received'), render: w => use(w.received), cardRender: w => `Received ${use(w.received)}` },
+    { ...columnDef(clusterWorkspaceColumnDefs, 'step'), render: w => w.step ? <StepBadge step={w.step} /> : <span className="muted">{w.sending === 'shared' ? 'Not graded' : w.sending === 'byo' ? 'Own AWS' : 'Not sending'}</span> },
+    { ...columnDef(clusterWorkspaceColumnDefs, 'actions'), render: w => {
       const items: MenuItem[] = [{ label: 'Open workspace', onSelect: () => navigate(`/operator/workspaces/${encodeURIComponent(w.id)}`) },
         ...(canAct && w.sending === 'shared' ? [...(w.paused ? [] : [{ label: 'Pause sending…', destructive: true, onSelect: () => onAct('pause', w) }]), { label: 'Set daily limit…', onSelect: () => onAct('limit', w) }] : [])]
       return <DropdownMenu label={`Actions for ${w.name}`} title={w.name} items={items} />
     } },
   ]
   const accountColumns: Column<AbuseAccount>[] = [
-    { ...def(clusterAccountColumnDefs, 'key'), render: a => <span className="op-muted-id">{a.key}</span> },
-    { ...def(clusterAccountColumnDefs, 'who'), render: a => a.kind === 'refused' ? <span className="muted">Refused sign-in</span> : a.email ? <span className="op-email"><PrivateAddress value={a.email} /></span> : <span className="op-cell">{a.name ?? 'User'}</span> },
-    { ...def(clusterAccountColumnDefs, 'user'), render: a => a.userId ? <span className="op-muted-id op-cell" title={a.userId}>{a.userId}</span> : '—', cardRender: a => a.userId ?? 'Never admitted' },
+    { ...columnDef(clusterAccountColumnDefs, 'key'), render: a => <span className="op-muted-id">{a.key}</span> },
+    { ...columnDef(clusterAccountColumnDefs, 'who'), render: a => a.kind === 'refused' ? <span className="muted">Refused sign-in</span> : a.email ? <span className="op-email"><PrivateAddress value={a.email} /></span> : <span className="op-cell">{a.name ?? 'User'}</span> },
+    { ...columnDef(clusterAccountColumnDefs, 'user'), render: a => a.userId ? <span className="op-muted-id op-cell" title={a.userId}>{a.userId}</span> : '—', cardRender: a => a.userId ?? 'Never admitted' },
   ]
   const reasons = [...cluster.reasons].sort((a, b) => b.points - a.points), shared = cluster.links.filter(link => !link.owner)
   return <div className="op-page">

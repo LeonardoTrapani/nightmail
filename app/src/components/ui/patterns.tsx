@@ -94,7 +94,7 @@ export function SubNav({ title, titleAs = 'h1', label, groups, top, after, picke
  * change): its tone's icon, a bold line (`title`) over a muted one (`body`), and one `action` (a small ButtonLink or
  * Button) or a dismiss button. Each line holds one line's height, so `title` may be a skeleton until it loads and
  * nothing under the banner moves when it does; `fullTitle` says a title cut by its ellipsis whole, on hover. `role` is
- * status unless the notice stops something (alert). Styles: .standing-banner in styles/app.css.
+ * status unless the notice stops something (alert). Styles: .standing-banner in styles/ui.css.
  */
 export type BannerProps = { tone: Tone; icon: LucideIcon; title: ReactNode; fullTitle?: string; body?: ReactNode; action?: ReactNode; onDismiss?: () => void; className?: string } & Omit<HTMLAttributes<HTMLDivElement>, 'title' | 'children' | 'className'>;
 export function Banner({ tone, icon: Glyph, title, fullTitle, body, action, onDismiss, className, role = 'status', ...rest }: BannerProps) {
@@ -107,6 +107,6 @@ export function Banner({ tone, icon: Glyph, title, fullTitle, body, action, onDi
       {body != null && <p className="standing-banner__did">{body}</p>}
     </div>
     {fix}
-    {onDismiss && <IconButton className="policy-banner__dismiss" size="sm" label="Dismiss" onClick={onDismiss}><Icon icon={X} size="md" /></IconButton>}
+    {onDismiss && <IconButton className="standing-banner__dismiss" size="sm" label="Dismiss" onClick={onDismiss}><Icon icon={X} size="md" /></IconButton>}
   </div>;
 }
