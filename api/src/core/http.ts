@@ -163,7 +163,9 @@ export async function budgetExhausted(runtime: Pick<Runtime, 'db'>, workspaceId:
   const { rows: [row] } = await runtime.db.execute<{ exhausted: boolean }>(sql`SELECT (window_start >= date_trunc('minute', now()) AND used >= ${limit}) AS exhausted FROM api_request_budgets WHERE workspace_id = ${workspaceId} AND key_id = ${key}`);
   return row?.exhausted === true;
 }
-export async function chargeBudget(runtime: Pick<Runtime, 'db'>, workspaceId: string, key: string, limit: number) {
+// `runtime.db` may be an open transaction: a Worker's pool holds one connection, so a charge made beside a transaction
+// would wait for the very connection that transaction is holding.
+export async function chargeBudget(runtime: { db: DbExecutor }, workspaceId: string, key: string, limit: number) {
   const { rows: [row] } = await runtime.db.execute<{ used: number }>(sql`INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used)
     VALUES (${workspaceId}, ${key}, date_trunc('minute', now()), 1)
     ON CONFLICT (workspace_id, key_id) DO UPDATE SET

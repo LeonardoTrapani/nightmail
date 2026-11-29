@@ -111,9 +111,10 @@ async function startDevice(c: Ctx, db: DbExecutor, clientName: string | null, as
       nextStep: `Now ${askToOpen(c, code)}They sign in, check that the code ${shownCode(code)} matches and approve. It works for ${DEVICE_MINUTES} minutes${asker ? ', and their dashboard shows you waiting' : ''}. Meanwhile poll POST /v1/agent/device/token with this device_code every ${POLL_SECONDS} seconds until it returns your key. If they'd rather, they can give you ${freshPrompt(c)}.` };
   }
 }
-/** A device code for an agent, unless every network together has started too many this minute. */
+/** A device code for an agent, unless every network together has started too many this minute. The charge goes through
+ *  `db` too: a poll renews an expired code inside its transaction (below), and a charge on another connection never got one. */
 const deviceIfAllowed = async (c: Ctx, db: DbExecutor, clientName: string | null, asker: Asker | null, renewedFrom: string | null = null) =>
-  await chargeBudget(c.env, BUDGET, 'device:all', DEVICES_PER_MINUTE) ? await startDevice(c, db, clientName, asker, renewedFrom) : null;
+  await chargeBudget({ db }, BUDGET, 'device:all', DEVICES_PER_MINUTE) ? await startDevice(c, db, clientName, asker, renewedFrom) : null;
 
 async function limited(c: Ctx, key: string, perMinute: number, message: string) {
   if (await chargeBudget(c.env, BUDGET, key, perMinute)) return;
