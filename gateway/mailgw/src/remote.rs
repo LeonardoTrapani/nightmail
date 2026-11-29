@@ -266,7 +266,7 @@ impl Api {
                 p.get("kid").and_then(Value::as_str),
                 matches!(
                     p["op"].as_str(),
-                    Some("snapshot" | "body" | "projections" | "subject" | "submit")
+                    Some("snapshot" | "body" | "projections" | "search" | "subject" | "submit")
                 ),
             )
             .map_err(|status| (status, String::new()))?;
@@ -1101,12 +1101,6 @@ impl MailStore for Store {
             return Err(store::Error::Limit);
         }
         let folder = self.keys.get(p).ok_or(store::Error::Missing)?;
-        if field == Field::Subject {
-            return self
-                .api
-                .json(json!({"op":"subject","kid":self.principal.kid,"folder":folder,"term":term}))
-                .map(Some);
-        }
         // null: a message in the folder doesn't have the field kept, so SEARCH reads the headers. An API older than
         // this gateway refuses the op (422); the headers are read then too.
         match self.api.json::<Option<Vec<u32>>>(json!({"op":"search","kid":self.principal.kid,"folder":folder,"field":field.name(),"term":term})) {
@@ -2666,6 +2660,7 @@ mod tests {
         let e = store.folder("INBOX").unwrap().entries[0].clone();
         assert_eq!(&*store.materialize("INBOX", &e).unwrap().raw, b"Hello");
         assert_eq!(store.indexed("INBOX", Field::From, "x").unwrap(), None);
+        assert_eq!(store.indexed("INBOX", Field::Subject, "x").unwrap(), None);
     }
 
     /// A locked-out name is refused without asking the API, and the refusal is marked as a lockout, so the shell can say

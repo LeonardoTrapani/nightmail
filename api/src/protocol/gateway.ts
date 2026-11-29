@@ -218,7 +218,7 @@ export function registerMailGateway(app: App) {
       const term = sql`lower(${p.term})`, has = (text: SQL) => sql`strpos(lower(${text}),${term})>0`;
       const match = p.field === 'subject' ? has(sql`m.subject`) : p.field === 'from' ? has(sql`coalesce(m.from_name,'')||' '||m.from_address`)
         : sql`EXISTS(SELECT FROM jsonb_array_elements(m.${sql.identifier(p.field)}) x WHERE ${has(sql`coalesce(x->>'name','')||' '||coalesce(x->>'address','')`)})`;
-      const unkept = p.field === 'subject' ? sql`false` : sql`EXISTS(SELECT FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=a.w AND m.verdicts->>'origin'='client-append' AND NOT (m.verdicts ? 'fields') AND e.inbox_id=a.b AND e.role=${p.folder})`;
+      const unkept = sql`EXISTS(SELECT FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=a.w AND m.verdicts->>'origin'='client-append' AND NOT (m.verdicts ? 'fields') AND e.inbox_id=a.b AND e.role=${p.folder})`;
       const row = (
         await budgetedRead(runtime.db, db => db.execute<{ uids: number[]; unkept: boolean }>(
           sql`WITH a AS MATERIALIZED (${auth}), u AS MATERIALIZED (SELECT a.*, ${unkept} AS unkept FROM a)

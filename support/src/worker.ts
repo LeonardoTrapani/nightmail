@@ -1,4 +1,4 @@
-import { verifyWebhook } from './webhook.js';
+import { verifyWebhook } from '../../sdk/src/webhooks.js';
 import type { Env } from './env.js';
 import type { Handoff } from './nightmail.js';
 import { addressHash, chatToken, MissingSecret, newId, readChatToken } from './tokens.js';

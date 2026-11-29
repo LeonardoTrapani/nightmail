@@ -2607,6 +2607,27 @@ describe('support Worker', () => {
       assert.ok(!(await replies(thread, instance)).some(c => String(c[3]?.text ?? '').includes('bane-mx-security')), 'What the agent wrote never reaches the customer.');
     }, 180_000);
 
+    test('the staff inbox: a gate-held email reply whose ticket is refused by the daily cap is recorded as unanswered so staff still see it', async () => {
+      const thread = 'thr_phish_cap', sender = 'phishcap@else.test';
+      const day = new Date().toISOString().slice(0, 10), key = `sender:${await addressHash(sender)}:tickets`;
+      await (await db()).prepare('INSERT INTO daily_counters (day, key, n) VALUES (?, ?, 50) ON CONFLICT (day, key) DO UPDATE SET n = 50').bind(day, key).run();
+      await hook('msg_phish_cap_1', thread, sender);
+      const id = await conversationOf(thread);
+      await setInbox({ id, channel: 'email' });
+      const box = await eventually(async () => { await drive(id, { tick: true }); const b = await inboxOf(id); return b?.messages.length >= 3 ? b : undefined; });
+      const sent = (await replies(thread, instance))[0];
+      assert.ok(sent && HELD.test(sent[3].text) && !sent[3].text.includes('bane-mx-security'), sent?.[3].text);
+      assert.equal(await (await db()).prepare('SELECT id FROM tickets WHERE conversation_id = ?').bind(id).first(), null, 'No ticket was created past the daily cap.');
+      assert.deepEqual(box.messages.map((m: any) => [m.author, m.kind, m.delivery, m.reason]), [
+        ['customer', null, undefined, undefined],
+        ['agent', 'held', 'held', 'gate'],
+        ['system', 'unanswered', undefined, undefined],
+      ]);
+      assert.equal(box.messages[2].source, undefined, 'No source suppression: No reply sent holds the thread for staff.');
+      const counter = await (await db()).prepare('SELECT n FROM daily_counters WHERE day = ? AND key = ?').bind(day, key).first<{ n: number }>();
+      assert.equal(counter?.n, 51, 'harnessTicket was attempted once.');
+    }, 180_000);
+
     test('the staff inbox: while staff have paused the agent, a chat records and mirrors what the customer writes, takes no turn and says so once; after hand back it answers', async () => {
       const c = await chat();
       await setInbox({ id: c.id, channel: 'chat', paused: true });

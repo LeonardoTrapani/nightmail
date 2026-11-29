@@ -298,9 +298,9 @@ export class Email {
     await this.send(answer, { text: progress.text, to: progress.mode === 'verified' ? progress.recipient! : answer.sender, ...(progress.fixed ? { subject: FIXED_SUBJECT } : {}) }, answer.route.key);
     const at = new Date().toISOString();
     // The earlier build's sign-in-and-Help reply asks them to act first: no reply to what they asked.
-    // The busy reply of an email no ticket could be filed for isn't an answer: No reply sent holds it for staff.
+    // The busy or gate-held reply of an email no ticket could be filed for isn't an answer: No reply sent holds it for staff.
     if (progress.fixed) this.s.record({ id: newId('msg'), role: 'assistant', kind: progress.fixed === 'help' ? 'waiting' : progress.fixed === 'busy' && progress.unticketed ? 'unanswered' : 'notice', text: FIXED_LABEL[progress.fixed]!, at, tools: [], channel: 'email' });
-    else this.s.record({ id: newId('msg'), role: 'assistant', kind: 'reply', text: progress.text, at, tools: [], channel: 'email' });
+    else this.s.record({ id: newId('msg'), role: 'assistant', kind: progress.unticketed ? 'unanswered' : 'reply', text: progress.text, at, tools: [], channel: 'email' });
     // A general answer that offered one from the account: it follows once they claim the email (parked for that, checked
     // now and then as any sign-in is). Unless a ticket took the thread since: then the team answers.
     // A message that joined a follow-up already waiting has it answer this one too. So does one released by "Answer me by
@@ -569,11 +569,13 @@ export class Email {
   }
   /** An email reply the output gate held: logged, and the team gets one guardrail ticket for this answer. */
   async heldTicket(progress: AnswerRow, save: () => void, reasons: string[], body: string, messageId: string, dmarc: string) {
-    if (progress.ticketed) return;
+    if (progress.ticketed || progress.unticketed) return;
     const meta = this.s.meta()!;
     log('warn', { event: 'email', code: 'OUTPUT_GATE_TRIPPED', conversation: meta.conversationId, reasons });
-    await this.s.harnessTicket(meta, internal('Email reply held by the output gate', `The output gate held an email reply (${reasons.join(', ')}).`, body.slice(0, 600), 'Read the thread and reply to the customer.', 'guardrail', [messageId]), dmarc);
-    progress.ticketed = true; save();
+    const filed = await this.s.harnessTicket(meta, internal('Email reply held by the output gate', `The output gate held an email reply (${reasons.join(', ')}).`, body.slice(0, 600), 'Read the thread and reply to the customer.', 'guardrail', [messageId]), dmarc);
+    if (filed.refused) progress.unticketed = true;
+    else progress.ticketed = true;
+    save();
   }
 
 }

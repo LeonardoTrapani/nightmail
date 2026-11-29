@@ -3755,10 +3755,21 @@ test('mail gateway: bodies by folder and UID, and SEARCH FROM, TO and CC from th
   // SEARCH FROM, TO and CC: a substring of the decoded name or address, any case.
   const search=async(field:string,term:string)=>(await rpc({op:'search',kid,folder:'inbox',field,term})).body;
   assert.deepEqual([await search('from','ana sender'),await search('from','EXAMPLE.invalid'),await search('to','bob@'),await search('cc','caröl'),await search('cc','bob'),await search('subject','repo')],[[uid],[uid],[uid],[uid],[],[uid]]);
-  // A client APPEND stored before its addresses were kept: the store can't answer, so the gateway reads the headers.
+  // A client APPEND stored before its headers were kept: the store can't answer, so the gateway reads the headers.
   await db.query("UPDATE mail_messages SET verdicts=verdicts-'fields' WHERE workspace_id=$1",[wid]);
   assert.equal(await search('to','bob'),null);
+  assert.equal(await search('subject','repo'),null);
+  assert.deepEqual((await rpc({op:'subject',kid,folder:'inbox',term:'repo'})).body,[uid]);
+  // Restore 'fields' on the parsed append, then APPEND a message whose headers exceed the 64 KiB parse prefix:
+  // verdicts ? 'fields' stays false so op:'search' (both subject and from) falls back to raw header scanning.
+  await db.query(`UPDATE mail_messages SET verdicts=verdicts||'{"fields":true}' WHERE workspace_id=$1`,[wid]);
   assert.deepEqual(await search('subject','repo'),[uid]);
+  const bigRaw=Buffer.from(`From: Big Sender <big@example.invalid>\r\nX-Pad: ${'a'.repeat(66000)}\r\nSubject: Oversized Header\r\n\r\nBody\r\n`);
+  const bigUid=await append(bigRaw);
+  const bigVerdict=(await db.query("SELECT verdicts->>'origin' AS origin, (verdicts ? 'fields') AS has_fields FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=$1 AND e.inbox_id=$2 AND e.role='inbox' AND e.uid=$3",[wid,bid,bigUid])).rows[0];
+  assert.deepEqual(bigVerdict,{origin:'client-append',has_fields:false});
+  assert.equal(await search('subject','oversized'),null);
+  assert.equal(await search('from','big'),null);
   // Revoked: no body and no search.
   await db.query('SELECT inbox_revoke_password($1,$2,$3)',[wid,bid,kid]);
   assert.equal((await call({op:'body',kid,folder:'inbox',uid})).status,404);
