@@ -385,9 +385,17 @@ const provision=runV5(async(r,c,p,attempt)=>{
       throw defer(30_000,{...p,generation:gen,retries});
     }
     // Failed for good or out of retries: the region's selections close in the same statement, so none waits in pending.
+    // The queue row is failed with them under the connection lock a selection takes first, so a selection that arrives
+    // after this rearms a failed row instead of finding the running one it cannot touch.
     const reason=err.retryable ? 'region_failed' : err.code;
-    await r.db.execute(sql`WITH failed AS (UPDATE provider_connection_regions SET sending_state='failed',lease_until=NULL,provision_error=${err.code} WHERE ${owned} RETURNING connection_id,region)
-      UPDATE byo_domain_intents i SET closed_reason=${reason} FROM failed f WHERE i.connection_id=f.connection_id AND i.region=f.region AND i.closed_reason IS NULL`);
+    await r.db.transaction(async db=>{
+      await connection(db,c.workspace_id,true);
+      const marked=(await db.execute<{regions:number}>(sql`WITH failed AS (UPDATE provider_connection_regions SET sending_state='failed',lease_until=NULL,provision_error=${err.code} WHERE ${owned} RETURNING connection_id,region),
+        closed AS (UPDATE byo_domain_intents i SET closed_reason=${reason} FROM failed f WHERE i.connection_id=f.connection_id AND i.region=f.region AND i.closed_reason IS NULL)
+        SELECT count(*)::int AS regions FROM failed`)).rows[0]!;
+      // Only this run's row, and only while it still owns the region: a successor carries another run or attempt.
+      if (marked.regions) await db.execute(sql`UPDATE jobs SET status='failed',lease_until=NULL,last_error=${err.code},available_at=now() WHERE id=${task} AND status='running' AND attempts=${attempt} AND payload->>'run'=${p.run}`);
+    });
     throw err.retryable ? new ApiError(err.status, err.code, err.message, err.field, false) : err;
   }
 });
