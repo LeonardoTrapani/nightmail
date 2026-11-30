@@ -4,7 +4,7 @@
 //! client, the statements and the route are built on this.
 //!
 //! One classifier. There is no failover here and no breaker: every request, cache key and verdict is the one configured
-//! classifier's, and without its score a mail is held. Stricter: where TypeScript asks its second classifier, this server
+//! classifier's, and a mail it was asked about without a score is held. Stricter: where TypeScript asks its second classifier, this server
 //! never has one.
 //!
 //! Screening is a positive grammar, as owning is (send.rs): Rust stores screened = true only with a passing verdict it

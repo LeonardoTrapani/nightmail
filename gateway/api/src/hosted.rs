@@ -7,7 +7,8 @@
 //! it ([Hosted::owns]).
 //!
 //! What is stored as screened is the screen's own outcome for this mail ([screened_row], the one place it is read):
-//! there is no other way here to a row, a receipt, an answer or a wake.
+//! there is no other way here to a row, a receipt, an answer or a wake. A mail this process did not get judged has no
+//! outcome: nothing of it is admitted ([unjudged]).
 //!
 //! A request outlives its client (routes.rs send_hosted runs it in a task of its own), so the listener's connection cap
 //! does not bound this work: [IN_FLIGHT] does, for the whole process. One taken before the first statement is held until
@@ -76,8 +77,8 @@ fn screening(classifier: &classify::Settings, limit_bytes: usize) -> Duration {
 }
 
 /// Requests (with their wakes) at once in this process. Each asks at most four windows at once, so 64 of them are the 256
-/// exchanges classify.rs allows (EXCHANGES): no workspace's windows wait for an exchange because of the others', only for
-/// their own workspace's share (SHARE, sixteen four-window mails), and all of them for a lookup. Each runs at most 14 statements and
+/// exchanges classify.rs allows (EXCHANGES): a window waits for its own workspace's share (SHARE, sixteen four-window mails)
+/// and for the classifier's address, never for an exchange. Each runs at most 14 statements and
 /// commands, so 64 that all wait for the database at once ask it for 896: 224 on each of the default pool's four
 /// connections, which serves them within the 12 s a request's may wait in all at up to 53 ms each. The listener's cap
 /// (1,024 connections) is sixteen times it: past it a send is answered by TypeScript, not refused.

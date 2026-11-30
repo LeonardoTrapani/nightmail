@@ -1,10 +1,11 @@
 //! The hosted screen's classifier client (api/src/screening/classifier.ts screenSnapshot, evaluate, jevQuestions;
 //! api/src/config.ts 225-244, 305, 412-415, 483-484): the configuration, one HTTPS exchange, a mail's windows, the verdict
 //! cache, and the call records and log lines. Every decision is screen.rs's (requests, cache key, what an answer is, the
-//! verdict, the outcome); this is configuration, I/O, concurrency and time. Not wired to any route.
+//! verdict, the outcome); this is configuration, I/O, concurrency and time. hosted.rs asks it, for the sends it owns with
+//! NIGHTMAIL_RS_SENDS=hosted-screened.
 //!
-//! One classifier is asked, once per window, and never a second one: without its score the mail is held, as TypeScript
-//! holds it when it has one (classifier.ts evaluate: "if (!backup) return ask(primary, ...)"; no breaker exists without a
+//! One classifier is asked, once per window, and never a second one: asked and without a score, it holds the mail, as
+//! TypeScript holds it when it has one (classifier.ts evaluate: "if (!backup) return ask(primary, ...)"; no breaker exists without a
 //! backup). A configuration with two is not Rust's ([asked]).
 //!
 //! Its lines, written as they happen: CONTENT_SCREEN_CALL per request, then for the mail CONTENT_SCREEN_HELD,
@@ -16,7 +17,8 @@
 //! kept and hyper reads at most 32,768 ahead. A mail asks at most four windows at once, one request each; connections are
 //! not reused (TypeScript's fetch may keep one alive), so every request pays a TCP and TLS handshake inside its deadline.
 //! TypeScript has no cap per process on its one classifier; this has [EXCHANGES], of which one workspace holds at most
-//! [SHARE], and [LOOKUPS]: a window waits at most [PERMIT_WAIT] for all of them together, before its deadline begins.
+//! [SHARE]. Its name is resolved once at a time ([Names]) and used again for [REUSE_MS]. A window waits at most [PERMIT_WAIT]
+//! for its share, an exchange and the address together, before its deadline begins.
 //!
 //! Where this differs from TypeScript, and in which direction. The rule: never in the permissive direction. Held is the
 //! strict direction: the mail waits, unscreened, for TypeScript's own held-mail job.
@@ -35,19 +37,25 @@
 //!    chunks in any form but hexadecimal digits, CRLF, the data, CRLF; a 100 or 101; a version other than 1.0 and 1.1;
 //!    whatever else hyper refuses in the head or the framing; a TLS error once the request is sent.
 //!
-//! No room. Stricter: where a window does not get its workspace's share, an exchange and a lookup within [PERMIT_WAIT],
+//! No room. Stricter: where a window does not get its workspace's share, an exchange and the address within [PERMIT_WAIT],
 //! the mail is not judged at all ([Unjudged::Busy]; the flow answers 503 and admits nothing). TypeScript has no such bound
 //! and would have asked: want of room here is no failure of the classifier, so it never holds a mail. No request is made
 //! for that window and nothing recorded or kept; what the mail's other windows asked is recorded.
-//! The same otherwise: a failure to look up, connect or shake hands, a reset or an end before a whole head, or inside a
-//! body with a length or chunks, is network; the deadline, over all of it, is timeout; any status outside 200 to 299 is
-//! that status, its body never read.
+//! After a failure. Neutral for the mail: once one of its windows has no score no further one is begun, where TypeScript's
+//! other workers go on. It is held in both; fewer call records are written here.
+//! The lookup. TypeScript's is inside its request's deadline and a failed or late one holds the mail. Here it comes before
+//! the deadline, in the second for room: late is no room (stricter), and one that takes part of that second leaves the
+//! request its whole deadline (the same judge, as under luck below). For [REUSE_MS] an address that changed is still used,
+//! unless it does not answer: that mail is held, as a connection TypeScript keeps may fail it.
+//! The same otherwise: a resolver's error, a failure to connect or shake hands, a reset or an end before a whole head, or
+//! inside a body with a length or chunks, is network; the deadline, over all of it but the lookup, is timeout; any status
+//! outside 200 to 299 is that status, its body never read.
 //! The transport's own luck. Stricter where only this one fails (a new connection's handshake): held. Where only
 //! TypeScript's fails, this has the score the same classifier gave to the same question, under the same threshold, and
 //! TypeScript would have held the mail and asked for it again: the same judge either way.
 //! The cache is this process's own, as each TypeScript process's is its own: neither knows a verdict another keeps.
-//! Later. The same decision: a mail one of whose windows failed is answered held once every worker has ended (TypeScript
-//! answers at the first failure), at most the remaining windows' own waits later.
+//! Later. The same decision: a mail one of whose windows failed is answered held once those in flight with it have ended
+//! (TypeScript answers at the first failure), at most their own waits later.
 //! A caller that goes away. Stricter: its screen stops asking (TypeScript's runs on), its requests in flight dropped
 //! unrecorded; a mail that shared its request asks for itself instead.
 //! Not a difference in any direction: fetch adds connection, accept, accept-language, accept-encoding, user-agent and
@@ -111,7 +119,7 @@ const CACHE_ENTRIES: usize = 5000;
 /// 512 windows a second when every request times out (500 ms each) and several thousand when they answer.
 pub(crate) const EXCHANGES: usize = 256;
 /// Of those, the most one workspace holds at a time: a quarter, sixteen four-window mails. Over its share a workspace waits
-/// for itself, with nothing of the others', so no burst of one holds another's mail.
+/// for itself, with nothing of the others', so no burst of one leaves another's mail without room.
 const SHARE: usize = 64;
 /// How long what the classifier's name resolved to is used again. There is nothing exact to mirror: Node resolves in a pool
 /// of its own, caches nothing and keeps connections. Long enough that a burst asks once, short enough that a changed address
@@ -269,8 +277,8 @@ impl Settings {
         self.limit_bytes
     }
 
-    /// The longest a mail of so many windows is waited for: each worker's windows one after the other, each its wait for
-    /// room and its deadline.
+    /// The longest a mail of so many windows is waited for: each its wait for room and its deadline, four at a time. A window
+    /// is begun when one of the four before it has ended, so by round k/4, and none after one that has no score.
     pub(crate) fn longest(&self, windows: usize) -> Duration {
         let rounds = u32::try_from(windows.div_ceil(WINDOW_CONCURRENCY)).unwrap_or(u32::MAX);
         (PERMIT_WAIT + self.deadline).saturating_mul(rounds)
