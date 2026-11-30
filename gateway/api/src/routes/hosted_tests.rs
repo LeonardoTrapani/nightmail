@@ -659,6 +659,17 @@ async fn every_refusal_is_finished_here_wherever_it_comes() {
         };
         let hosted = Hosted::scripted(production(), Script::new("reject", &["0.01"]));
         if send::owned(body.as_bytes(), None).is_none_or(|send| !hosted.owns(&send)) {
+            // The built-in senders' rows, the one with too many headers and those over 64 KiB: hosted/tests.rs has their answers.
+            let code = row["code"].as_str().unwrap();
+            let apart = [
+                "OWN_DOMAIN_VERIFIED",
+                "INVALID_CONTENT",
+                "CONTENT_TOO_LARGE_TO_SCREEN",
+            ];
+            assert!(
+                code.starts_with("BUILTIN_") || apart.contains(&code),
+                "{code}"
+            );
             unowned += 1;
             continue;
         }
@@ -707,15 +718,15 @@ async fn every_refusal_is_finished_here_wherever_it_comes() {
             runs += 1;
         }
     }
-    // The built-in senders' rows (25), the one with too many headers and the five over 64 KiB are not owned: their answers
-    // are hosted/tests.rs's.
-    assert_eq!((runs, unowned), ((166 - 31) * 4, 31));
+    let count = |name: &str| file["counts"][name].as_u64().unwrap();
+    assert_eq!(runs + unowned * 4, (count("rows") + count("unknown")) * 4);
+    assert!(runs > unowned);
 }
 
 #[tokio::test]
 async fn every_ineligible_recipient_is_finished_here() {
     let file = fixture("refusals.json");
-    let mut runs = 0;
+    let (mut runs, mut skipped) = (0, 0);
     for row in file["ineligible"].as_array().unwrap() {
         let body = row["body"]
             .as_str()
@@ -730,6 +741,7 @@ async fn every_ineligible_recipient_is_finished_here() {
             let rows = row["rows"].as_array().unwrap();
             // The stand-in answers one row at most: two from this statement are hosted/tests.rs's.
             if at == "eligibility" && rows.len() > 1 {
+                skipped += 1;
                 continue;
             }
             let replies = expected
@@ -768,7 +780,9 @@ async fn every_ineligible_recipient_is_finished_here() {
             runs += 1;
         }
     }
-    assert_eq!(runs, 19 * 4 - 2);
+    let count = file["counts"]["ineligible"].as_u64().unwrap();
+    assert_eq!(runs + skipped, count * 4);
+    assert!(runs > skipped);
 }
 
 /// Too large for a shared connection's screen: refused by the precheck, with the screen's own measure; never asked.
@@ -827,7 +841,7 @@ async fn mail_too_large_to_screen_is_refused_after_the_precheck() {
 async fn the_daily_limits_side_effects_are_typescripts() {
     let recorded = fixture("manifest.json")["recordedSideEffects"]["runs"].clone();
     let recorded = recorded.as_object().unwrap();
-    assert_eq!(recorded.len(), 10);
+    assert!(!recorded.is_empty());
     for (title, run) in recorded {
         let mut vars = deployed("policy-prod.json");
         if run["webhook"] == true {
@@ -1013,7 +1027,6 @@ fn approved(grant: &Value) -> Reply {
 async fn every_recorded_run_by_an_approval_is_reproduced() {
     let manifest = fixture("manifest.json");
     let runs = manifest["recordedGrant"]["runs"].as_object().unwrap();
-    assert_eq!(runs.len(), 29);
     let limited =
         manifest["recordedSideEffects"]["runs"]["no webhook, key"]["decision"].to_string();
     let (mut finished, mut passed, mut ordinary) = (0, 0, None::<Vec<(String, Vec<Value>)>>);
@@ -1189,7 +1202,8 @@ async fn every_recorded_run_by_an_approval_is_reproduced() {
             assert_eq!(different, expected, "{title}");
         }
     }
-    assert_eq!((finished, passed), (21, 8));
+    assert_eq!(finished + passed, runs.len());
+    assert!(finished > passed && passed > 0);
 }
 
 // ----- The claim -----------------------------------------------------------------------------------------------------

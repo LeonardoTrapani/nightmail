@@ -616,14 +616,18 @@ fn a_sender_under_the_built_in_domain_or_mail_that_is_not_ascii_is_not_owned() {
 
 // ----- Refusals ------------------------------------------------------------------------------------------------------
 
-/// Every refusal TypeScript answers (refusals.json: 164 decisions and the two it does not know), byte for byte: status,
+/// Every refusal TypeScript answers (refusals.json: its decisions and those with a code it does not know), byte for byte: status,
 /// body and headers. No row is skipped: those whose request is not owned are rendered from their decision all the same.
 #[test]
 fn every_refusal_is_typescripts_own_answer() {
     let file = fixture("refusals.json");
     let settings = production();
     let rows = ["rows", "unknown"].map(|key| file[key].as_array().unwrap().clone());
-    assert_eq!((rows[0].len(), rows[1].len()), (164, 2));
+    let counts = &file["counts"];
+    assert_eq!(json!(rows[0].len()), counts["rows"]);
+    assert_eq!(json!(rows[1].len()), counts["unknown"]);
+    // Iterating proves something.
+    assert!(!rows[0].is_empty() && !rows[1].is_empty());
     for row in rows.iter().flatten() {
         let name = format!("{} {}", row["code"], row["variant"]);
         let decision = row["decision"].as_object().unwrap();
