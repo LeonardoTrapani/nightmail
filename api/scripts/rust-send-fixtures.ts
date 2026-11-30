@@ -10,7 +10,7 @@
 // which the acceptance test calls) runs that part in a child process.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sql, type SQL } from 'drizzle-orm';
@@ -27,6 +27,7 @@ import { sesHeaders } from '../src/sending/mime.js';
 import { regionPattern } from '../src/ses/region-state.js';
 import { dispatchWakeKey } from '../src/sending/dispatcher.js';
 import { peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
+import { extraHostedParts, hostedFixtureFiles } from './rust-hosted-fixtures.js';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Env = Record<string, string>;
@@ -346,7 +347,16 @@ export async function startupPolicy(settings: Record<string, Json>) {
 }
 /** Both parts of policy.json that load configurations by the thousand. */
 export async function policyFacts() { const settings = await policySettings(); return { settings, startup: await startupPolicy(settings) as unknown as Json }; }
-type Facts = Awaited<ReturnType<typeof policyFacts>>;
+/** The Hosted screened fixtures (rust-hosted-fixtures.ts) over the owned text-only shapes of vectors.json. They load the stage
+ *  configurations, which log and remember the features they disable: generated beside policyFacts, in the child. */
+async function hostedFacts(settings: Json) {
+  const { files } = await statementFiles();
+  const owned = (vector: Vector) => { const mail = SingleSendInput.safeParse(JSON.parse(vector.body.replace(/^\uFEFF/, ''))); return mail.success ? exclusion(vector, mail.data) : 'invalid'; };
+  const shapes = corpus().filter(v => { try { return owned(v) === null; } catch { return false; } });
+  return hostedFixtureFiles({ singleNoKey: files[DIR + '/statement-nokey.sql']!, corpus: shapes, owned, settings });
+}
+export async function childFacts() { const facts = await policyFacts(); return { ...facts, hosted: await hostedFacts(facts.settings) }; }
+type Facts = Awaited<ReturnType<typeof childFacts>>;
 const SETTINGS_MARK = 'RUST_SEND_FIXTURE_SETTINGS ';
 function settingsInChild(): Facts {
   let out: string;
@@ -911,7 +921,7 @@ async function policyFile({ settings, startup }: Facts) {
 async function generate(facts: Facts) {
   const { files } = await statementFiles();
   await batchStatements(files);
-  return { ...files, [DIR + '/policy.json']: await policyFile(facts), [DIR + '/vectors.json']: await vectorFile(), [DIR + '/vectors-batch.json']: await batchVectorFile() };
+  return { ...files, [DIR + '/policy.json']: await policyFile(facts), [DIR + '/vectors.json']: await vectorFile(), [DIR + '/vectors-batch.json']: await batchVectorFile(), ...facts.hosted.files };
 }
 /** Every generated file, path from the repository root to content, as TypeScript generates it now. */
 export async function rustSendFixtures(): Promise<Record<string, string>> { return generate(settingsInChild()); }
@@ -922,7 +932,7 @@ export function staleRustSendFixture(generated: Record<string, string>) {
     try { current = readFileSync(ROOT + path, 'utf8'); } catch { /* A missing file is stale. */ }
     if (current !== content) return path;
   }
-  return null;
+  return extraHostedParts(generated, ROOT)[0] ?? null; // a vectors part beyond the current count
 }
 export const RUST_SEND_FIXTURES_COMMAND = COMMAND;
 
@@ -931,19 +941,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const quiet = () => { for (const level of ['info', 'warn', 'error', 'log'] as const) console[level] = () => {}; };
   if (process.argv.includes('--settings')) {
     quiet();
-    process.stdout.write(SETTINGS_MARK + JSON.stringify(await policyFacts()) + '\n');
-    process.exit(0);
+    // Exit once the pipe has taken it all: process.exit would cut megabytes of output short.
+    process.stdout.write(SETTINGS_MARK + JSON.stringify(await childFacts()) + '\n', () => process.exit(0));
+    await new Promise(() => {});
   }
   const say = { log: console.log, error: console.error };
   quiet();
-  const generated = await generate(await policyFacts());
+  const facts = await childFacts(), generated = await generate(facts);
   if (process.argv.includes('--check')) {
     const stale = staleRustSendFixture(generated);
     if (stale) { say.error(stale + ' is stale: run ' + COMMAND + ' in api/ and commit the result.'); process.exit(1); }
     say.log('The Rust send fixtures are current.');
   } else {
     for (const [path, content] of Object.entries(generated)) { mkdirSync(dirname(ROOT + path), { recursive: true }); writeFileSync(ROOT + path, content, 'utf8'); }
+    const extra = extraHostedParts(generated, ROOT);
+    for (const path of extra) unlinkSync(ROOT + path);
+    if (extra.length) say.log('Deleted ' + extra.join(', ') + ' (vectors parts beyond the current count).');
     say.log('Wrote ' + Object.keys(generated).join(', ') + '.');
+    say.log('Hosted: ' + JSON.stringify(facts.hosted.counts));
   }
   process.exit(0);
 }

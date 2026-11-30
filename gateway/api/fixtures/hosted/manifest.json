@@ -1,0 +1,715 @@
+{
+  "configuration": "the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)",
+  "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
+  "notRecorded": [
+    "SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)",
+    "a built-in sender's pre-queries before the claim (front-door.ts:572-575) are recorded but not owned (recordedNotOwned); not recorded: their refusals (OWN_DOMAIN_VERIFIED, BUILTIN_DOMAIN_RECIPIENT, BUILTIN_DOMAIN_UNSUPPORTED) and awaitBuiltinSetup's polling while the domain is set up",
+    "the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself",
+    "an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new",
+    "every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them"
+  ],
+  "prodDev": "identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)",
+  "recorded": {
+    "admission throws, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "BEGIN",
+      "admission-counted",
+      "ROLLBACK",
+      "claim-release"
+    ],
+    "builtin sender, key": [
+      "credential-key",
+      "builtin-still-sends",
+      "builtin-recipients",
+      "builtin-setup",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "BEGIN",
+      "admission-counted",
+      "claim-complete",
+      "COMMIT",
+      "wake"
+    ],
+    "byo screen: true oversize, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "claim-release"
+    ],
+    "byo unscreened, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "admission",
+      "claim-complete",
+      "COMMIT",
+      "wake"
+    ],
+    "cache hit, no key": [
+      "credential",
+      "precheck",
+      "eligibility",
+      "admission-counted",
+      "wake"
+    ],
+    "held, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "BEGIN",
+      "admission",
+      "claim-complete",
+      "COMMIT"
+    ],
+    "held, no key": [
+      "credential",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "admission"
+    ],
+    "pass, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "BEGIN",
+      "admission-counted",
+      "claim-complete",
+      "COMMIT",
+      "wake"
+    ],
+    "pass, no key": [
+      "credential",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "admission-counted",
+      "wake"
+    ],
+    "reject, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "screen-rejected",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "claim-release"
+    ],
+    "trusted reject, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "screen-rejected",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "claim-release"
+    ]
+  },
+  "recordedNotOwned": {
+    "note": "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)",
+    "statements": [
+      {
+        "file": "statements/builtin-still-sends.sql",
+        "name": "builtin-still-sends",
+        "placeholders": [
+          {
+            "cast": null,
+            "n": 1
+          },
+          {
+            "cast": "text[]",
+            "n": 2
+          },
+          {
+            "cast": null,
+            "n": 3
+          }
+        ],
+        "when": "a sender at a subdomain of the built-in domain (isBuiltinHost): assertBuiltinStillSends; refuses 409 OWN_DOMAIN_VERIFIED once a domain of its own verifies"
+      },
+      {
+        "file": "statements/builtin-recipients.sql",
+        "name": "builtin-recipients",
+        "placeholders": [
+          {
+            "cast": null,
+            "n": 1
+          },
+          {
+            "cast": "text[]",
+            "n": 2
+          }
+        ],
+        "when": "as builtin-still-sends, while NIGHTMAIL_BUILTIN_SEND_SCOPE=members: assertBuiltinRecipients; a recipient who is not a member is 422 BUILTIN_DOMAIN_RECIPIENT"
+      },
+      {
+        "file": "statements/builtin-setup.sql",
+        "name": "builtin-setup",
+        "placeholders": [
+          {
+            "cast": null,
+            "n": 1
+          },
+          {
+            "cast": null,
+            "n": 2
+          },
+          {
+            "cast": null,
+            "n": 3
+          },
+          {
+            "cast": null,
+            "n": 4
+          },
+          {
+            "cast": null,
+            "n": 5
+          },
+          {
+            "cast": null,
+            "n": 6
+          }
+        ],
+        "when": "as builtin-still-sends: awaitBuiltinSetup; waits (polling) while the built-in domain is still being set up"
+      }
+    ]
+  },
+  "singleSendTail": {
+    "admission": "equal to statement-nokey.sql's text after renumbering",
+    "admission-counted": "the same plus the screen_counted CTE (INSERT INTO hosted_screen_hourly), same parameters"
+  },
+  "statements": [
+    {
+      "file": "statements/credential.sql",
+      "name": "credential",
+      "node": "before the response",
+      "order": 1,
+      "placeholders": [
+        {
+          "carries": "max_requests: the minute budget",
+          "cast": "int",
+          "from": "configuration API_RATE_LIMIT_PER_MINUTE (10000 in both vars files)",
+          "n": 1
+        },
+        {
+          "carries": "the key hash: sha256 hex of the bearer token",
+          "cast": null,
+          "from": "request: Authorization: Bearer <token>",
+          "n": 2
+        },
+        {
+          "carries": "last_used_at: the server clock as ISO 8601 with milliseconds",
+          "cast": "timestamptz",
+          "from": "server clock",
+          "n": 3
+        }
+      ],
+      "step": "budget-db",
+      "tx": null,
+      "when": "no Idempotency-Key (or an invalid one, which the handler then refuses with 422)",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/credential-key.sql",
+      "name": "credential-key",
+      "node": "before the response",
+      "order": 2,
+      "placeholders": [
+        {
+          "carries": "max_requests: the minute budget",
+          "cast": "int",
+          "from": "configuration API_RATE_LIMIT_PER_MINUTE (10000 in both vars files)",
+          "n": 1
+        },
+        {
+          "carries": "the key hash: sha256 hex of the bearer token",
+          "cast": null,
+          "from": "request: Authorization: Bearer <token>",
+          "n": 2
+        },
+        {
+          "carries": "the request path",
+          "cast": null,
+          "from": "request: /v1/emails/send",
+          "n": 3
+        },
+        {
+          "carries": "the Idempotency-Key",
+          "cast": null,
+          "from": "request header Idempotency-Key",
+          "n": 4
+        },
+        {
+          "carries": "last_used_at: the server clock as ISO 8601 with milliseconds",
+          "cast": "timestamptz",
+          "from": "server clock",
+          "n": 5
+        }
+      ],
+      "step": "budget-db",
+      "tx": null,
+      "when": "a valid Idempotency-Key: the gate variant (idempotency_admits)",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/claim.sql",
+      "name": "claim",
+      "node": "before the response",
+      "order": 3,
+      "placeholders": [
+        {
+          "carries": "workspace id",
+          "cast": null,
+          "from": "credential result: workspace_id",
+          "n": 1
+        },
+        {
+          "carries": "key id",
+          "cast": null,
+          "from": "credential result: id",
+          "n": 2
+        },
+        {
+          "carries": "the request path",
+          "cast": null,
+          "from": "request",
+          "n": 3
+        },
+        {
+          "carries": "the Idempotency-Key",
+          "cast": null,
+          "from": "request header",
+          "n": 4
+        },
+        {
+          "carries": "the request hash: sha256 hex of canonical(normalizeSender(schema output)) (vectors.json's hash)",
+          "cast": null,
+          "from": "request body",
+          "n": 5
+        }
+      ],
+      "step": "claim-db",
+      "tx": null,
+      "when": "a valid Idempotency-Key; commits the pending claim before the classifier. A non-null state replays or answers 409, and nothing below runs",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/precheck.sql",
+      "name": "precheck",
+      "node": "before the response",
+      "order": 4,
+      "placeholders": [
+        {
+          "carries": "workspace id",
+          "cast": null,
+          "from": "credential result: workspace_id",
+          "n": 1
+        },
+        {
+          "carries": "the actor: {\"id\": key id, \"domains\": key domains}",
+          "cast": "jsonb",
+          "from": "credential result: id, domains",
+          "n": 2
+        },
+        {
+          "carries": "the policy: policy-<stage>.json's policy with stage \"send\", locks \"none\", and the request's mails, cost, marketing, billable",
+          "cast": "jsonb",
+          "from": "configuration and request",
+          "n": 3
+        },
+        {
+          "carries": "workspace id again (the probation reason's sender_standing lookup)",
+          "cast": null,
+          "from": "credential result: workspace_id",
+          "n": 4
+        }
+      ],
+      "step": "precheck-db",
+      "tx": null,
+      "when": "always (screened mail: mayScreenAtAccept, front-door.ts:596-600); a refusal is thrown here (then claim-release with a key)",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/eligibility.sql",
+      "name": "eligibility",
+      "node": "before the response",
+      "order": 5,
+      "placeholders": [
+        {
+          "carries": "the recipients: [{ord, marketing false, destinations (to, cc, bcc lower-cased), reply_authors [], topic null}]",
+          "cast": "jsonb",
+          "from": "request",
+          "n": 1
+        },
+        {
+          "carries": "workspace id",
+          "cast": null,
+          "from": "credential result: workspace_id",
+          "n": 2
+        }
+      ],
+      "step": "eligible-db",
+      "tx": null,
+      "when": "always for an API key (skipped only for system notice keys); an ineligible recipient is thrown here",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/screen-rejected.sql",
+      "name": "screen-rejected",
+      "node": "before the response",
+      "order": 6,
+      "placeholders": [
+        {
+          "carries": "workspace id",
+          "cast": "text",
+          "from": "credential result: workspace_id",
+          "n": 1
+        },
+        {
+          "carries": "the judged mails: [{recipients: to, cc, bcc as sent, rejected: 1}]",
+          "cast": "jsonb",
+          "from": "request and the verdict",
+          "n": 2
+        }
+      ],
+      "step": "screen",
+      "tx": null,
+      "when": "a rejection (CONTENT_REJECTED_SPAM) of mail judged on a shared connection; errors swallowed",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/screen-calls-settings.sql",
+      "name": "screen-calls-settings",
+      "node": "inline, inside the screen step, before the admission",
+      "order": 7,
+      "placeholders": [
+        {
+          "carries": "statement_timeout for the write, in ms (calls.ts WRITE_MS)",
+          "cast": null,
+          "from": "constant 2000",
+          "n": 1
+        },
+        {
+          "carries": "lock_timeout for the write, in ms (calls.ts LOCK_MS)",
+          "cast": null,
+          "from": "constant 1500",
+          "n": 2
+        }
+      ],
+      "step": "screen",
+      "tx": "screen-calls",
+      "when": "every classifier request made (none on a verdict-cache hit)",
+      "worker": "after the response (deferNudge, a new connection)"
+    },
+    {
+      "file": "statements/screen-calls-insert.sql",
+      "name": "screen-calls-insert",
+      "node": "inline, inside the screen step",
+      "order": 8,
+      "placeholders": [
+        {
+          "carries": "the call records: one per classifier request (content_screen_calls columns)",
+          "cast": "jsonb",
+          "from": "the classifier requests",
+          "n": 1
+        },
+        {
+          "carries": "the statement_timeout to restore",
+          "cast": null,
+          "from": "screen-calls-settings result: statement",
+          "n": 2
+        },
+        {
+          "carries": "the lock_timeout to restore",
+          "cast": null,
+          "from": "screen-calls-settings result: lock",
+          "n": 3
+        }
+      ],
+      "step": "screen",
+      "tx": "screen-calls",
+      "when": "as screen-calls-settings",
+      "worker": "after the response"
+    },
+    {
+      "file": "statements/claim-release.sql",
+      "name": "claim-release",
+      "node": "before the response",
+      "order": 9,
+      "placeholders": [
+        {
+          "carries": "workspace id",
+          "cast": null,
+          "from": "credential result: workspace_id",
+          "n": 1
+        },
+        {
+          "carries": "key id",
+          "cast": null,
+          "from": "credential result: id",
+          "n": 2
+        },
+        {
+          "carries": "the request path",
+          "cast": null,
+          "from": "request",
+          "n": 3
+        },
+        {
+          "carries": "the Idempotency-Key",
+          "cast": null,
+          "from": "request header",
+          "n": 4
+        }
+      ],
+      "step": "release-db",
+      "tx": null,
+      "when": "a valid Idempotency-Key and any refusal or failure after the claim: a rejection, a precheck or eligibility refusal, CONTENT_TOO_LARGE_TO_SCREEN for bring-your-own mail with screen: true, and anything that throws inside the admit transaction, after its ROLLBACK (idempotency.ts:130-131)",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/admission-counted.sql",
+      "name": "admission-counted",
+      "node": "before the response",
+      "order": 10,
+      "placeholders": [
+        {
+          "carries": "key id",
+          "cast": "text",
+          "from": "credential result: id",
+          "n": 1
+        },
+        {
+          "carries": "workspace id",
+          "cast": "text",
+          "from": "credential result: workspace_id",
+          "n": 2
+        },
+        {
+          "carries": "the key permissions",
+          "cast": "jsonb",
+          "from": "credential result: permissions",
+          "n": 3
+        },
+        {
+          "carries": "the key sender domains",
+          "cast": "jsonb",
+          "from": "credential result: domains",
+          "n": 4
+        },
+        {
+          "carries": "the rows: [{ord, id, snapshot (with screenVerdict), screened, count_screened, marketing, destinations, reply_authors}] (vectors' rows)",
+          "cast": "jsonb",
+          "from": "request and the verdict",
+          "n": 5
+        },
+        {
+          "carries": "the policy: policy-<stage>.json's policy with stage \"send\", locks \"take\", and the request's mails, cost, marketing, billable",
+          "cast": "jsonb",
+          "from": "configuration and request",
+          "n": 6
+        },
+        {
+          "carries": "simulated (false: live SES with credentials)",
+          "cast": null,
+          "from": "configuration",
+          "n": 7
+        },
+        {
+          "carries": "status",
+          "cast": null,
+          "from": "constant: queued",
+          "n": 8
+        },
+        {
+          "carries": "scheduled_at (null: not scheduled)",
+          "cast": "timestamptz",
+          "from": "request",
+          "n": 9
+        }
+      ],
+      "step": "admit-db",
+      "tx": "admit (only with a valid Idempotency-Key; autocommit without one)",
+      "when": "a mail judged on a shared connection (count_screened): the screen_counted CTE",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/admission.sql",
+      "name": "admission",
+      "node": "before the response",
+      "order": 11,
+      "placeholders": [
+        {
+          "carries": "key id",
+          "cast": "text",
+          "from": "credential result: id",
+          "n": 1
+        },
+        {
+          "carries": "workspace id",
+          "cast": "text",
+          "from": "credential result: workspace_id",
+          "n": 2
+        },
+        {
+          "carries": "the key permissions",
+          "cast": "jsonb",
+          "from": "credential result: permissions",
+          "n": 3
+        },
+        {
+          "carries": "the key sender domains",
+          "cast": "jsonb",
+          "from": "credential result: domains",
+          "n": 4
+        },
+        {
+          "carries": "the rows: [{ord, id, snapshot (with screenVerdict), screened, count_screened, marketing, destinations, reply_authors}] (vectors' rows)",
+          "cast": "jsonb",
+          "from": "request and the verdict",
+          "n": 5
+        },
+        {
+          "carries": "the policy: policy-<stage>.json's policy with stage \"send\", locks \"take\", and the request's mails, cost, marketing, billable",
+          "cast": "jsonb",
+          "from": "configuration and request",
+          "n": 6
+        },
+        {
+          "carries": "simulated (false: live SES with credentials)",
+          "cast": null,
+          "from": "configuration",
+          "n": 7
+        },
+        {
+          "carries": "status",
+          "cast": null,
+          "from": "constant: queued",
+          "n": 8
+        },
+        {
+          "carries": "scheduled_at (null: not scheduled)",
+          "cast": "timestamptz",
+          "from": "request",
+          "n": 9
+        }
+      ],
+      "step": "admit-db",
+      "tx": "admit (only with a valid Idempotency-Key; autocommit without one)",
+      "when": "no mail judged on a shared connection: held mail, BYO",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/claim-complete.sql",
+      "name": "claim-complete",
+      "node": "before the response",
+      "order": 12,
+      "placeholders": [
+        {
+          "carries": "the receipt (the 202 body without warnings)",
+          "cast": "jsonb",
+          "from": "the admission",
+          "n": 1
+        },
+        {
+          "carries": "workspace id",
+          "cast": null,
+          "from": "credential result: workspace_id",
+          "n": 2
+        },
+        {
+          "carries": "key id",
+          "cast": null,
+          "from": "credential result: id",
+          "n": 3
+        },
+        {
+          "carries": "the request path",
+          "cast": null,
+          "from": "request",
+          "n": 4
+        },
+        {
+          "carries": "the Idempotency-Key",
+          "cast": null,
+          "from": "request header",
+          "n": 5
+        }
+      ],
+      "step": "admit-db",
+      "tx": "admit",
+      "when": "a valid Idempotency-Key, after the admission, in its transaction",
+      "worker": "before the response"
+    },
+    {
+      "file": "statements/wake.sql",
+      "name": "wake",
+      "node": "awaited after the handler, before the response is written (app.ts:352)",
+      "order": 13,
+      "placeholders": [
+        {
+          "carries": "dispatchWakeKey: '<aws account>:<region>' of the admitted mail's connection",
+          "cast": null,
+          "from": "admission result: s.mails[0].connection.aws_account_id and s.mails[0].region",
+          "n": 1
+        }
+      ],
+      "step": "after admit-db",
+      "tx": null,
+      "when": "a 202 with at least one transactional mail not held (Node only: the Worker wakes a Durable Object instead)",
+      "worker": "not run: a Durable Object fetch after the response"
+    }
+  ],
+  "transactions": {
+    "admit": [
+      "BEGIN",
+      "admission | admission-counted",
+      "claim-complete",
+      "COMMIT"
+    ],
+    "screen-calls": [
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT"
+    ]
+  }
+}

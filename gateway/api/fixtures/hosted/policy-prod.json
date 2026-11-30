@@ -1,0 +1,265 @@
+{
+  "gaps": [
+    {
+      "decides": "whether JevF is the primary classifier with Jev as its fallback (and its 500 ms primary deadline, breaker and failover) or Jev is the only one; not determinable from the repository. These fixtures use Jev alone, except classifier.json's failover table.",
+      "kind": "secret, optional",
+      "name": "JEVF_API_KEY"
+    },
+    {
+      "decides": "the classifier settings; the config.ts defaults apply unless set by hand as secrets (spec 0)",
+      "kind": "not in the vars files",
+      "name": "JEV_* / JEVF_* (endpoints, models, thresholds, deadlines, mode, primary)"
+    },
+    {
+      "decides": "see secrets: made up here",
+      "kind": "secrets",
+      "name": "TYPESAFE_API_KEY, AWS credentials"
+    },
+    {
+      "decides": "the content policy inputs: the fixtures read them from the precheck answer, which here is the fake database's",
+      "kind": "database",
+      "name": "sender standing, connection rows, pool tier, probation"
+    }
+  ],
+  "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
+  "note": "sources: for each key, the settings policy.json's settings name for it that this vars file sets (with their values), the secrets among them and the ones it leaves unset",
+  "policy": {
+    "builtin": {
+      "perDay": 10,
+      "perMinute": 3,
+      "scope": "members"
+    },
+    "caps": {
+      "firstWeek": 500
+    },
+    "emailUc": "20000",
+    "headroom": 10,
+    "limits": {
+      "attachmentBytes": 26214400,
+      "attachmentCacheBytes": 33554432,
+      "attachments": 100,
+      "batchContentChars": 10485760,
+      "builtin": {
+        "anyone": {
+          "perDay": 100,
+          "perMinute": 10
+        },
+        "members": {
+          "perDay": 10,
+          "perMinute": 3
+        }
+      },
+      "bulkVolume": 5000,
+      "campaignPendingKey": 2000000,
+      "campaignPendingWorkspace": 4000000,
+      "dmarcMaxAgeHours": 48,
+      "encodedBytes": 40000000,
+      "isolateWorkingBytes": 67108864,
+      "jsonAttachmentBytes": 8388608,
+      "laneBytes": 8388608,
+      "mime": {
+        "bodyFactor": 1.4,
+        "envelope": 16384,
+        "lineFactor": 1.04,
+        "perAttachment": 2048
+      },
+      "mimeFieldChars": 78,
+      "pendingCeiling": 200000,
+      "pendingFloor": 10000,
+      "schedule": {
+        "horizonSeconds": 2592000,
+        "skewSeconds": 60,
+        "workspace": 100000
+      },
+      "screen": {
+        "campaignBytes": 131072,
+        "linkHostBytes": 3000,
+        "linkHosts": 150,
+        "messageBytes": 65536
+      },
+      "storedAttachmentBytes": 107374182400
+    },
+    "locks": "take",
+    "multiTenant": true,
+    "platform": {
+      "fixtures": "^e2e(?:-[a-z0-9-]+)?$",
+      "host": "nightmail.dev",
+      "owner": "ws_90b0696c835f49fbaa9396fb726e9fe2",
+      "reserved": "^(?:dev|e2e(?:-[a-z0-9-]+)?|in|domainconnect|imap|smtp|tracker)$"
+    },
+    "platformWorkspace": "ws_90b0696c835f49fbaa9396fb726e9fe2",
+    "readiness": null,
+    "regional": true,
+    "requireDmarc": true,
+    "simulated": false,
+    "stage": "send",
+    "trustedPool": true
+  },
+  "screen": {
+    "jevfKeyBound": {
+      "jev": {
+        "apiKey": "<TYPESAFE_API_KEY>",
+        "endpoint": "https://api.typesafe.ai/v1/systemone",
+        "model": "jev-latest",
+        "threshold": 0.7
+      },
+      "jevf": {
+        "apiKey": "<JEVF_API_KEY>",
+        "deadlineMs": 5000,
+        "endpoint": "https://jevf-inference.opencode.ai/v1/systemone",
+        "maxConcurrency": 8,
+        "model": "jevf",
+        "threshold": 0.5
+      },
+      "mode": "reject",
+      "primary": "jevf"
+    },
+    "jevfKeyUnbound": {
+      "jev": {
+        "apiKey": "<TYPESAFE_API_KEY>",
+        "endpoint": "https://api.typesafe.ai/v1/systemone",
+        "model": "jev-latest",
+        "threshold": 0.7
+      },
+      "mode": "reject",
+      "primary": "jev"
+    }
+  },
+  "secrets": {
+    "ACCOUNT_CLIENT_PRIVATE_KEY": "nothing on this path; configuration requires it beside ACCOUNT_CLIENT_ID (config.ts:347)",
+    "AWS_ACCESS_KEY_ID": "policy.simulated=false (live SES needs credentials, core/ses.ts:14)",
+    "AWS_SECRET_ACCESS_KEY": "as AWS_ACCESS_KEY_ID",
+    "BANE_ROOT_SECRET": "nothing on this path (session signing, encryption)",
+    "TYPESAFE_API_KEY": "the classifier key (Jev); configuration refuses Hosted live screening without it (config.ts:358-359)"
+  },
+  "sources": {
+    "builtin": {
+      "secrets": [],
+      "unset": [
+        "BANE_BUILTIN_DOMAIN",
+        "BANE_BUILTIN_SEND_SCOPE",
+        "MX_BUILTIN_DOMAIN",
+        "MX_BUILTIN_SEND_SCOPE"
+      ],
+      "vars": {
+        "MULTI_TENANT": "true",
+        "NIGHTMAIL_BUILTIN_DOMAIN": "nightmail.email",
+        "NIGHTMAIL_BUILTIN_SEND_SCOPE": "members",
+        "PREVIOUS_PUBLIC_URLS": "https://bane.mx",
+        "PUBLIC_URL": "https://nightmail.dev"
+      }
+    },
+    "caps": {
+      "constant": "hostedSendCaps is { firstWeek: EVALUATION.limit }, a code constant (src/config.ts, src/standing-model.ts)."
+    },
+    "emailUc": {
+      "constant": "RATES.emailUc, a code constant (src/billing/rates.ts)."
+    },
+    "headroom": {
+      "secrets": [],
+      "unset": [
+        "DISPATCH_DAILY_HEADROOM_PERCENT"
+      ],
+      "vars": {}
+    },
+    "multiTenant": {
+      "secrets": [],
+      "unset": [],
+      "vars": {
+        "MULTI_TENANT": "true"
+      }
+    },
+    "platform": {
+      "secrets": [],
+      "unset": [
+        "BANE_PLATFORM_DOMAIN_WORKSPACE",
+        "BANE_REGIONAL_SENDING",
+        "MX_PLATFORM_DOMAIN_WORKSPACE",
+        "MX_REGIONAL_SENDING"
+      ],
+      "vars": {
+        "MULTI_TENANT": "true",
+        "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE": "ws_90b0696c835f49fbaa9396fb726e9fe2",
+        "NIGHTMAIL_REGIONAL_SENDING": "true",
+        "PUBLIC_URL": "https://nightmail.dev"
+      }
+    },
+    "platformWorkspace": {
+      "secrets": [],
+      "unset": [
+        "BANE_PLATFORM_DOMAIN_WORKSPACE",
+        "MX_PLATFORM_DOMAIN_WORKSPACE"
+      ],
+      "vars": {
+        "MULTI_TENANT": "true",
+        "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE": "ws_90b0696c835f49fbaa9396fb726e9fe2"
+      }
+    },
+    "readiness": {
+      "secrets": [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY"
+      ],
+      "unset": [
+        "AWS_RUNTIME_CREDENTIALS",
+        "AWS_SESSION_TOKEN"
+      ],
+      "vars": {
+        "ENABLE_LIVE_SES": "true",
+        "MULTI_TENANT": "true",
+        "PUBLIC_URL": "https://nightmail.dev",
+        "SES_FEEDBACK_URL": "https://nightmail.dev/v1/events/ses"
+      }
+    },
+    "regional": {
+      "secrets": [],
+      "unset": [
+        "BANE_REGIONAL_SENDING",
+        "MX_REGIONAL_SENDING"
+      ],
+      "vars": {
+        "MULTI_TENANT": "true",
+        "NIGHTMAIL_REGIONAL_SENDING": "true"
+      }
+    },
+    "requireDmarc": {
+      "secrets": [],
+      "unset": [
+        "BANE_REQUIRE_DMARC_FOR_BULK",
+        "MX_REQUIRE_DMARC_FOR_BULK"
+      ],
+      "vars": {
+        "ENABLE_LIVE_SES": "true",
+        "MULTI_TENANT": "true",
+        "NIGHTMAIL_REQUIRE_DMARC_FOR_BULK": "true"
+      }
+    },
+    "simulated": {
+      "secrets": [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY"
+      ],
+      "unset": [
+        "AWS_RUNTIME_CREDENTIALS"
+      ],
+      "vars": {
+        "ENABLE_LIVE_SES": "true"
+      }
+    },
+    "trustedPool": {
+      "secrets": [],
+      "unset": [
+        "BANE_REGIONAL_SENDING",
+        "BANE_TRUSTED_POOL",
+        "MX_REGIONAL_SENDING",
+        "MX_TRUSTED_POOL"
+      ],
+      "vars": {
+        "MULTI_TENANT": "true",
+        "NIGHTMAIL_REGIONAL_SENDING": "true",
+        "NIGHTMAIL_TRUSTED_POOL": "true"
+      }
+    }
+  },
+  "vars": "api/wrangler.prod.jsonc"
+}

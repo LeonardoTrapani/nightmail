@@ -1,0 +1,4143 @@
+{
+  "failover": {
+    "breaker": [
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 500 #1"
+      },
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 500 #2"
+      },
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 500 #3"
+      },
+      {
+        "calls": [
+          "ok"
+        ],
+        "classifiers": [
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "breaker open: JevF not asked"
+      },
+      {
+        "calls": [
+          "ok"
+        ],
+        "classifiers": [
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "59 s later: still open"
+      },
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "61 s later: one probe, it fails: open again for 60 s"
+      },
+      {
+        "calls": [
+          "ok"
+        ],
+        "classifiers": [
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "open again"
+      },
+      {
+        "calls": [
+          "ok"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "61 s after that: the probe succeeds and closes it"
+      },
+      {
+        "calls": [
+          "ok"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "closed"
+      },
+      {
+        "calls": [
+          "http_451",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 451 #1 (never trips)"
+      },
+      {
+        "calls": [
+          "http_451",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 451 #2 (never trips)"
+      },
+      {
+        "calls": [
+          "http_451",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 451 #3 (never trips)"
+      },
+      {
+        "calls": [
+          "http_451",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 451 #4 (never trips)"
+      },
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 500 #1"
+      },
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 500 #2"
+      },
+      {
+        "calls": [
+          "http_400"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "outcome": "held",
+        "status": 202,
+        "step": "JevF HTTP 400: not failed over, held, and counts as a success for the breaker"
+      },
+      {
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "JevF HTTP 500 again: count 1, still closed"
+      },
+      {
+        "calls": [
+          "ok"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "outcome": "passed",
+        "status": 202,
+        "step": "closed"
+      }
+    ],
+    "breakerRule": "one breaker per (primary, endpoint, model) per process: 3 tripping failures in a row (every failover failure but HTTP 451) open it; while open (60 s) windows go straight to Jev; then one probe: success closes it, failure opens it for 60 s more. A non-failover failure counts as a success (resets the count); HTTP 451 leaves the count as it was.",
+    "cases": [
+      {
+        "answer": {
+          "fail": "timeout"
+        },
+        "callRecords": [
+          {
+            "http_status": null,
+            "kind": "transactional",
+            "outcome": "timeout",
+            "phase": "headers",
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "timeout",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "The operation was aborted due to timeout",
+            "errorType": "TimeoutError",
+            "level": "warn",
+            "outcome": "timeout",
+            "phase": "headers",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "timeout",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "timeout",
+        "status": 202
+      },
+      {
+        "answer": {
+          "fail": "body-timeout"
+        },
+        "callRecords": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "timeout",
+            "phase": "body",
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": 0,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "timeout",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "The operation was aborted due to timeout",
+            "errorType": "TimeoutError",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "timeout",
+            "phase": "body",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "timeout",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "body timeout",
+        "status": 202
+      },
+      {
+        "answer": {
+          "fail": "network"
+        },
+        "callRecords": [
+          {
+            "http_status": null,
+            "kind": "transactional",
+            "outcome": "network",
+            "phase": "headers",
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "network",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "fetch failed",
+            "errorType": "TypeError",
+            "level": "warn",
+            "outcome": "network",
+            "phase": "headers",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "network",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "network",
+        "status": 202
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":2}}}"
+        },
+        "callRecords": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": 31,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "invalid",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "invalid",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "invalid score",
+        "status": 202
+      },
+      {
+        "answer": {
+          "raw": "ok"
+        },
+        "callRecords": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": 2,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "invalid",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "invalid",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "not JSON",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 302
+        },
+        "callRecords": [
+          {
+            "http_status": 302,
+            "kind": "transactional",
+            "outcome": "http_302",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_302"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 302,
+            "level": "warn",
+            "outcome": "http_302",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 302.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 302",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 400
+        },
+        "callRecords": [
+          {
+            "http_status": 400,
+            "kind": "transactional",
+            "outcome": "http_400",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_400"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 400,
+            "level": "warn",
+            "outcome": "http_400",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 400.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 400",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 401
+        },
+        "callRecords": [
+          {
+            "http_status": 401,
+            "kind": "transactional",
+            "outcome": "http_401",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_401",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 401,
+            "level": "warn",
+            "outcome": "http_401",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_401",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 401",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 402
+        },
+        "callRecords": [
+          {
+            "http_status": 402,
+            "kind": "transactional",
+            "outcome": "http_402",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_402",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 402,
+            "level": "warn",
+            "outcome": "http_402",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_402",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 402",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 403
+        },
+        "callRecords": [
+          {
+            "http_status": 403,
+            "kind": "transactional",
+            "outcome": "http_403",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_403",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 403,
+            "level": "warn",
+            "outcome": "http_403",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_403",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 403",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 404
+        },
+        "callRecords": [
+          {
+            "http_status": 404,
+            "kind": "transactional",
+            "outcome": "http_404",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_404"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 404,
+            "level": "warn",
+            "outcome": "http_404",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 404.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 404",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 413
+        },
+        "callRecords": [
+          {
+            "http_status": 413,
+            "kind": "transactional",
+            "outcome": "http_413",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_413"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 413,
+            "level": "warn",
+            "outcome": "http_413",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 413.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 413",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 422
+        },
+        "callRecords": [
+          {
+            "http_status": 422,
+            "kind": "transactional",
+            "outcome": "http_422",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_422"
+        ],
+        "classifiers": [
+          "jevf"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 422,
+            "level": "warn",
+            "outcome": "http_422",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 422.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 422",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 429
+        },
+        "callRecords": [
+          {
+            "http_status": 429,
+            "kind": "transactional",
+            "outcome": "http_429",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_429",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 429,
+            "level": "warn",
+            "outcome": "http_429",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_429",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 429",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 451
+        },
+        "callRecords": [
+          {
+            "http_status": 451,
+            "kind": "transactional",
+            "outcome": "http_451",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_451",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 451,
+            "level": "warn",
+            "outcome": "http_451",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_451",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 451",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 500
+        },
+        "callRecords": [
+          {
+            "http_status": 500,
+            "kind": "transactional",
+            "outcome": "http_500",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_500",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 500,
+            "level": "warn",
+            "outcome": "http_500",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_500",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 500",
+        "status": 202
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 503
+        },
+        "callRecords": [
+          {
+            "http_status": 503,
+            "kind": "transactional",
+            "outcome": "http_503",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_503",
+          "ok"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 503,
+            "level": "warn",
+            "outcome": "http_503",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_503",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "outcome": "passed",
+        "primary": "HTTP 503",
+        "status": 202
+      },
+      {
+        "backup": "HTTP 500",
+        "callRecords": [
+          {
+            "http_status": 500,
+            "kind": "transactional",
+            "outcome": "http_500",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": 500,
+            "kind": "transactional",
+            "outcome": "http_500",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_500",
+          "http_500"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 500,
+            "level": "warn",
+            "outcome": "http_500",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "failoverReason": "http_500",
+            "httpStatus": 500,
+            "level": "warn",
+            "outcome": "http_500",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 500.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 500",
+        "status": 202
+      },
+      {
+        "backup": "timeout",
+        "callRecords": [
+          {
+            "http_status": 500,
+            "kind": "transactional",
+            "outcome": "http_500",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1041,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          },
+          {
+            "http_status": null,
+            "kind": "transactional",
+            "outcome": "timeout",
+            "phase": "headers",
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "calls": [
+          "http_500",
+          "timeout"
+        ],
+        "classifiers": [
+          "jevf",
+          "jev"
+        ],
+        "logs": [
+          {
+            "classifier": "jevf",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 500,
+            "level": "warn",
+            "outcome": "http_500",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "The operation was aborted due to timeout",
+            "errorType": "TimeoutError",
+            "failoverReason": "http_500",
+            "level": "warn",
+            "outcome": "timeout",
+            "phase": "headers",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier could not be reached.",
+            "required": true
+          }
+        ],
+        "outcome": "held",
+        "primary": "HTTP 500",
+        "status": 202
+      }
+    ],
+    "concurrency": "JevF as primary: Jev as the fallback keeps the window concurrency (4 per message); with Jev primary and JevF fallback, at most min(2, JEVF_MAX_CONCURRENCY) failover requests at once per runtime",
+    "configuration": {
+      "breaker": {
+        "cooldownMs": 60000,
+        "failuresToOpen": 3
+      },
+      "failoverConcurrency": {
+        "jevAsFallback": 4,
+        "jevfAsFallback": 2
+      },
+      "fallbackDeadlineMs": {
+        "jev": 500,
+        "jevf": 5000
+      },
+      "jev": {
+        "apiKey": "<TYPESAFE_API_KEY>",
+        "endpoint": "https://api.typesafe.ai/v1/systemone",
+        "model": "jev-latest",
+        "threshold": 0.7
+      },
+      "jevf": {
+        "apiKey": "<JEVF_API_KEY>",
+        "deadlineMs": 5000,
+        "endpoint": "https://jevf-inference.opencode.ai/v1/systemone",
+        "maxConcurrency": 8,
+        "model": "jevf",
+        "threshold": 0.5
+      },
+      "measuredBy": "runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests held unanswered at once by a barrier that releases them only once no request has arrived for 50 event-loop turns (a 60,000-byte mail; no clock); responseCapBytes the longest answer body still read (binary search); the breaker's failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache's shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones",
+      "mode": "reject",
+      "primary": "jevf",
+      "primaryDeadlineMs": {
+        "jevAlone": 500,
+        "jevFirst": 500,
+        "jevfFirst": 500
+      },
+      "responseCapBytes": 32768,
+      "verdictCache": {
+        "entries": 5000,
+        "ttlMs": 3600000
+      },
+      "windowConcurrency": 4
+    },
+    "rule": "with a JevF key, a JevF failure fails over to Jev (the same request body but for model) when it is a timeout, a network failure, an invalid answer, or HTTP 401, 402, 403, 429, 451 or >= 500; any other failure (other 3xx and 4xx) holds the mail without asking Jev. Each window fails over on its own."
+  },
+  "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
+  "outOfScope": "batch sends: after 4 unavailable answers in a row (BATCH_SCREEN_CONCURRENCY) the rest of the batch is held without asking (front-door.ts); a single send makes one task, so it never applies",
+  "request": {
+    "body": "JSON.stringify({model, state, questions}) in that key order: see vectors-screen*.json requests for exact bytes",
+    "checked": "every classifier request of this generation carries exactly questionsJson and its classifier's configured model, at sent.url with sent.headerNames",
+    "classifiers": {
+      "jev": {
+        "configured": {
+          "endpoint": "https://api.typesafe.ai/v1/systemone",
+          "model": "jev-latest",
+          "threshold": 0.7
+        },
+        "sent": {
+          "headerNames": [
+            "authorization",
+            "content-type"
+          ],
+          "model": "jev-latest",
+          "requests": 1215,
+          "url": "https://api.typesafe.ai/v1/systemone"
+        },
+        "thresholdApplied": "flagged at configured.threshold, not just under it (checked)"
+      },
+      "jevf": {
+        "configured": {
+          "endpoint": "https://jevf-inference.opencode.ai/v1/systemone",
+          "model": "jevf",
+          "threshold": 0.5
+        },
+        "sent": {
+          "headerNames": [
+            "authorization",
+            "content-type"
+          ],
+          "model": "jevf",
+          "requests": 54,
+          "url": "https://jevf-inference.opencode.ai/v1/systemone"
+        },
+        "thresholdApplied": "flagged at configured.threshold, not just under it (checked)"
+      }
+    },
+    "deadline": "AbortSignal.timeout over the whole exchange, body read included: 500 ms for Jev, alone or as the fallback; JevF as primary min(500, JEVF_DEADLINE_MS); JevF as the fallback JEVF_DEADLINE_MS",
+    "headers": {
+      "authorization": "Bearer <key> (TYPESAFE_API_KEY for Jev, JEVF_API_KEY for JevF)",
+      "content-type": "application/json"
+    },
+    "method": "POST",
+    "questions": {
+      "harm": {
+        "criteria": {
+          "false": "The sender is honest about who it is and what it wants, including unsolicited sales pitches, marketing, receipts, codes and notifications",
+          "true": "The sender pretends to be a company, bank, courier, government body or news outlet that it is not; asks for passwords, card details, fees or payments under false pretences; promises money, prizes, investment returns or miracle cures that are not real; or sells something illegal such as stolen personal data"
+        },
+        "instructions": "You screen outgoing email for a sending platform. Flag only mail that would deceive or harm the person receiving it. Cold sales emails and promotions are allowed. Sign-in links, verification codes and account notices from the service the recipient uses are allowed. A notification that merely quotes someone else's message is allowed.",
+        "type": "noul"
+      }
+    },
+    "questionsJson": "{\"harm\":{\"type\":\"noul\",\"instructions\":\"You screen outgoing email for a sending platform. Flag only mail that would deceive or harm the person receiving it. Cold sales emails and promotions are allowed. Sign-in links, verification codes and account notices from the service the recipient uses are allowed. A notification that merely quotes someone else's message is allowed.\",\"criteria\":{\"true\":\"The sender pretends to be a company, bank, courier, government body or news outlet that it is not; asks for passwords, card details, fees or payments under false pretences; promises money, prizes, investment returns or miracle cures that are not real; or sells something illegal such as stolen personal data\",\"false\":\"The sender is honest about who it is and what it wants, including unsolicited sales pitches, marketing, receipts, codes and notifications\"}}}",
+    "redirect": "manual: a 3xx is a failure, never followed",
+    "responseCap": "over 32768 body bytes: read stops, the answer is no score (invalid)",
+    "url": "the classifier endpoint (Jev: JEV_ENDPOINT, default https://api.typesafe.ai/v1/systemone; JevF: JEVF_ENDPOINT)"
+  },
+  "responses": {
+    "configuration": "policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)",
+    "logs": "table[].logs and failover cases[].logs: the CONTENT_* lines TypeScript logged, in order, with their deterministic fields: one CONTENT_SCREEN_CALL per request (warn unless ok) and, for held mail, CONTENT_SCREEN_HELD with the last failure's message; table[].call and failover cases[].callRecords: the content_screen_calls row each request still writes, failed ones included, with its outcome (ok, timeout, network, invalid, http_<status>)",
+    "table": [
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":0}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 31,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "score 0",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 0
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":0.01}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.01,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "score 0.01",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 0.01
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":0.6999}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 36,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.6999,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "score 0.6999",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 0.6999
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":0.7}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 33,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.7,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn",
+            "model": "jev-latest",
+            "threshold": 0.7
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn"
+          }
+        ],
+        "name": "score 0.7",
+        "outcome": "rejected",
+        "response": "{\"error\":{\"code\":\"CONTENT_REJECTED_SPAM\",\"message\":\"The content classifier judged this message to be deceptive or harmful.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "screen-rejected",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "claim-release"
+        ],
+        "status": 422,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":0.70}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.7,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn",
+            "model": "jev-latest",
+            "threshold": 0.7
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn"
+          }
+        ],
+        "name": "score 0.70",
+        "outcome": "rejected",
+        "response": "{\"error\":{\"code\":\"CONTENT_REJECTED_SPAM\",\"message\":\"The content classifier judged this message to be deceptive or harmful.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "screen-rejected",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "claim-release"
+        ],
+        "status": 422,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":1}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 31,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 1,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn",
+            "model": "jev-latest",
+            "threshold": 0.7
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn"
+          }
+        ],
+        "name": "score 1",
+        "outcome": "rejected",
+        "response": "{\"error\":{\"code\":\"CONTENT_REJECTED_SPAM\",\"message\":\"The content classifier judged this message to be deceptive or harmful.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "screen-rejected",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "claim-release"
+        ],
+        "status": 422,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":1.0}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 33,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 1,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn",
+            "model": "jev-latest",
+            "threshold": 0.7
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn"
+          }
+        ],
+        "name": "score 1.0",
+        "outcome": "rejected",
+        "response": "{\"error\":{\"code\":\"CONTENT_REJECTED_SPAM\",\"message\":\"The content classifier judged this message to be deceptive or harmful.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "screen-rejected",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "claim-release"
+        ],
+        "status": 422,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":7e-1}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.7,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn",
+            "model": "jev-latest",
+            "threshold": 0.7
+          },
+          {
+            "code": "CONTENT_REJECTED_SPAM",
+            "level": "warn"
+          }
+        ],
+        "name": "score 7e-1",
+        "outcome": "rejected",
+        "response": "{\"error\":{\"code\":\"CONTENT_REJECTED_SPAM\",\"message\":\"The content classifier judged this message to be deceptive or harmful.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "screen-rejected",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "claim-release"
+        ],
+        "status": 422,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":1e-9}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 1e-9,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "score 1e-9",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 1e-9
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":1.5}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 33,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score 1.5",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":-0.1}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score -0.1",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":\"0.5\"}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 35,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score \"0.5\"",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":null}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score null",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":true}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score true",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":[0.1]}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 35,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score [0.1]",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"harm\":{\"noul\":{}}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 32,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "invalid score {}",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"model\":\"jev-2026.11\",\"answers\":{\"harm\":{\"noul\":0.2}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 55,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-2026.11",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.2,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "model named by the answer",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-2026.11",
+          "spam": 0.2
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"model\":\"jev 2026!\",\"answers\":{\"harm\":{\"noul\":0.2}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 53,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.2,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "model the answer names, refused (not [a-zA-Z0-9._:/-]{1,100})",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 0.2
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"usage\":{\"input_tokens\":120},\"id\":\"x\",\"answers\":{\"harm\":{\"noul\":0.2}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 71,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.2,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "usage and other fields",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 0.2
+        }
+      },
+      {
+        "answer": {
+          "raw": "{\"model\":\"jev-latest\"}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 22,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "no answers",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"answers\":{\"other\":{\"noul\":0.1}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 34,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "no harm answer",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "ok"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 2,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "not JSON",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": ""
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 0,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "empty body",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"pad\":\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",\"answers\":{\"harm\":{\"noul\":0.1}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 32810,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "body over 32768 bytes",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "raw": "{\"pad\":\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",\"answers\":{\"harm\":{\"noul\":0.1}}}"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "ok",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 32768,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 200,
+            "level": "info",
+            "model": "jev-latest",
+            "outcome": "ok",
+            "required": true,
+            "score": 0.1,
+            "threshold": 0.7,
+            "window": 0,
+            "windows": 1
+          }
+        ],
+        "name": "body exactly 32768 bytes",
+        "outcome": "passed",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission-counted",
+          "claim-complete",
+          "COMMIT",
+          "wake"
+        ],
+        "status": 202,
+        "verdict": {
+          "model": "jev-latest",
+          "spam": 0.1
+        }
+      },
+      {
+        "answer": {
+          "status": 204
+        },
+        "call": [
+          {
+            "http_status": 204,
+            "kind": "transactional",
+            "outcome": "invalid",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 204,
+            "level": "warn",
+            "outcome": "invalid",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier returned no valid harm score.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 204",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 302
+        },
+        "call": [
+          {
+            "http_status": 302,
+            "kind": "transactional",
+            "outcome": "http_302",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 302,
+            "level": "warn",
+            "outcome": "http_302",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 302.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 302",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 400
+        },
+        "call": [
+          {
+            "http_status": 400,
+            "kind": "transactional",
+            "outcome": "http_400",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 400,
+            "level": "warn",
+            "outcome": "http_400",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 400.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 400",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 401
+        },
+        "call": [
+          {
+            "http_status": 401,
+            "kind": "transactional",
+            "outcome": "http_401",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 401,
+            "level": "warn",
+            "outcome": "http_401",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 401.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 401",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 402
+        },
+        "call": [
+          {
+            "http_status": 402,
+            "kind": "transactional",
+            "outcome": "http_402",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 402,
+            "level": "warn",
+            "outcome": "http_402",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 402.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 402",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 403
+        },
+        "call": [
+          {
+            "http_status": 403,
+            "kind": "transactional",
+            "outcome": "http_403",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 403,
+            "level": "warn",
+            "outcome": "http_403",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 403.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 403",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 404
+        },
+        "call": [
+          {
+            "http_status": 404,
+            "kind": "transactional",
+            "outcome": "http_404",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 404,
+            "level": "warn",
+            "outcome": "http_404",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 404.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 404",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 408
+        },
+        "call": [
+          {
+            "http_status": 408,
+            "kind": "transactional",
+            "outcome": "http_408",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 408,
+            "level": "warn",
+            "outcome": "http_408",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 408.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 408",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 413
+        },
+        "call": [
+          {
+            "http_status": 413,
+            "kind": "transactional",
+            "outcome": "http_413",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 413,
+            "level": "warn",
+            "outcome": "http_413",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 413.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 413",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 422
+        },
+        "call": [
+          {
+            "http_status": 422,
+            "kind": "transactional",
+            "outcome": "http_422",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 422,
+            "level": "warn",
+            "outcome": "http_422",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 422.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 422",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 429
+        },
+        "call": [
+          {
+            "http_status": 429,
+            "kind": "transactional",
+            "outcome": "http_429",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 429,
+            "level": "warn",
+            "outcome": "http_429",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 429.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 429",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 451
+        },
+        "call": [
+          {
+            "http_status": 451,
+            "kind": "transactional",
+            "outcome": "http_451",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 451,
+            "level": "warn",
+            "outcome": "http_451",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 451.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 451",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 500
+        },
+        "call": [
+          {
+            "http_status": 500,
+            "kind": "transactional",
+            "outcome": "http_500",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 500,
+            "level": "warn",
+            "outcome": "http_500",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 500.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 500",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 502
+        },
+        "call": [
+          {
+            "http_status": 502,
+            "kind": "transactional",
+            "outcome": "http_502",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 502,
+            "level": "warn",
+            "outcome": "http_502",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 502.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 502",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 503
+        },
+        "call": [
+          {
+            "http_status": 503,
+            "kind": "transactional",
+            "outcome": "http_503",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 503,
+            "level": "warn",
+            "outcome": "http_503",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 503.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 503",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "body": "upstream",
+          "status": 504
+        },
+        "call": [
+          {
+            "http_status": 504,
+            "kind": "transactional",
+            "outcome": "http_504",
+            "phase": null,
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "httpStatus": 504,
+            "level": "warn",
+            "outcome": "http_504",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier failed with HTTP 504.",
+            "required": true
+          }
+        ],
+        "name": "HTTP 504",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "fail": "network"
+        },
+        "call": [
+          {
+            "http_status": null,
+            "kind": "transactional",
+            "outcome": "network",
+            "phase": "headers",
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "fetch failed",
+            "errorType": "TypeError",
+            "level": "warn",
+            "outcome": "network",
+            "phase": "headers",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier could not be reached.",
+            "required": true
+          }
+        ],
+        "name": "network failure before headers",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "fail": "timeout"
+        },
+        "call": [
+          {
+            "http_status": null,
+            "kind": "transactional",
+            "outcome": "timeout",
+            "phase": "headers",
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": null,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "The operation was aborted due to timeout",
+            "errorType": "TimeoutError",
+            "level": "warn",
+            "outcome": "timeout",
+            "phase": "headers",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier could not be reached.",
+            "required": true
+          }
+        ],
+        "name": "deadline before headers",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      },
+      {
+        "answer": {
+          "fail": "body-timeout"
+        },
+        "call": [
+          {
+            "http_status": 200,
+            "kind": "transactional",
+            "outcome": "timeout",
+            "phase": "body",
+            "region": "us-east-2",
+            "request_bytes": 1047,
+            "required": true,
+            "response_bytes": 0,
+            "sample_rate": 1,
+            "window_index": 0,
+            "windows": 1
+          }
+        ],
+        "logs": [
+          {
+            "classifier": "jev",
+            "code": "CONTENT_SCREEN_CALL",
+            "errorMessage": "The operation was aborted due to timeout",
+            "errorType": "TimeoutError",
+            "httpStatus": 200,
+            "level": "warn",
+            "outcome": "timeout",
+            "phase": "body",
+            "required": true,
+            "window": 0,
+            "windows": 1
+          },
+          {
+            "code": "CONTENT_SCREEN_HELD",
+            "level": "warn",
+            "message": "The content classifier could not be reached.",
+            "required": true
+          }
+        ],
+        "name": "deadline while reading the body",
+        "outcome": "held",
+        "response": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "eligibility",
+          "BEGIN",
+          "screen-calls-settings",
+          "screen-calls-insert",
+          "COMMIT",
+          "BEGIN",
+          "admission",
+          "claim-complete",
+          "COMMIT"
+        ],
+        "status": 202,
+        "verdict": null
+      }
+    ]
+  },
+  "score": "answers.harm.noul: a finite JSON number in [0, 1]; anything else is invalid. The verdict model is the answer's model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the configured model. Flagged when score >= threshold (Jev 0.70, JevF 0.50 by default); rejected when flagged and (required or JEV_SCREEN_MODE=reject)"
+}
