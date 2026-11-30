@@ -53,7 +53,10 @@ impl Screener {
         match self {
             Screener::Client(client) => client.screen(mail, policy, call).await,
             #[cfg(test)]
-            Screener::Scripted(script) => script.screen(mail, policy, call),
+            Screener::Scripted(script) => {
+                script.held().await;
+                script.screen(mail, policy, call)
+            }
         }
     }
 }
@@ -537,7 +540,7 @@ impl Request<'_> {
         receipt: &Value,
         too_large: Option<&Failure>,
     ) -> Result<Map<String, Value>, Stop> {
-        let mut transaction = self.db.hosted_begin_admission().await?;
+        let mut transaction = self.db.hosted_begin().await?;
         let admitted = match transaction.admit(admitting).await {
             Ok(admitted) => self.read_admission(admitted, too_large),
             Err(failure) => Err(failure.into()),

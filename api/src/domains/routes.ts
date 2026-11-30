@@ -276,7 +276,7 @@ export function registerDomainsAndSettings(app: App) {
     if (row.identity?.builtin) throw builtinDomainFixed();
     const found=await discover(row.name);
     const [report]=await withLinkRecords(c.env,wid,[derivedReadiness(row)]);
-    const selection=pendingGroups(report!,row.connection.kind==='shared',row.claim_scope!=='account' && (row.connection.kind==='byo' || row.pool_receiving) && row.identity?.mx?.state==='missing',row.sending_state==='failed' ? [] : c.req.valid('query').groups?.split(','));
+    const selection=pendingGroups(report!,row.connection.kind==='shared',row.claim_scope!=='account' && (row.connection.kind==='byo' || row.pool_receiving) && row.identity?.mx?.state==='missing',row.sending_state==='failed' ? [] : c.req.valid('query').groups?.split(','),found?.version);
     const provider=found && {id:found.id,name:found.name}, applyUrl=found && signedApply(c.env.config,found,row,selection,wid,a.keyId.slice(5));
     return c.json({provider,groups:selection.groups,applyUrl},200);
   });

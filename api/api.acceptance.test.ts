@@ -800,10 +800,16 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
     assert.deepEqual({ ...listed, annotations: undefined }, { ...tool, annotations: undefined }, tool.name);
   }
   for (const {name,action,operation} of resourceInventory()) {
-    const schema = plain.find(t=>t.name===name)!.inputSchema as Json;
-    // A resource with one action (sendFeedback) lists that action's arguments without a branch.
-    const branch = schema.oneOf ? schema.oneOf.find((v:Json)=>v.properties.action.const===action) : schema;
-    assert.ok(branch, `${name}.${action}`); assert.deepEqual(branch.required ?? [], catalog.get(operation)!.tool.inputSchema.required ?? []);
+    const schema = plain.find(t=>t.name===name)!.inputSchema as Json, required: string[] = catalog.get(operation)!.tool.inputSchema.required ?? [];
+    // A resource with one action (sendFeedback) lists that action's arguments, with their required list. Any other names each
+    // action's arguments in its action argument's description: every required one, as name or name.field, and confirm.
+    if (!schema.properties.action) assert.deepEqual(schema.required ?? [], required, `${name}.${action}`);
+    else {
+      assert.ok(schema.properties.action.enum.includes(action), `${name}.${action}`);
+      const listed = (schema.properties.action.description ?? '').split('; ').find((x: string) => x.startsWith(action + ': '))?.slice(action.length + 2).split(', ') ?? [];
+      for (const k of required) assert.ok(listed.some((x: string) => x === k || x.startsWith(k + '.')), `${name}.${action} lists ${k}`);
+      for (const k of required) if (k !== 'confirm') assert.ok(schema.properties[k], `${name}.${action}: ${k} is a property`);
+    }
     // Every required field and required array item in the plain summary keeps a concrete schema (never empty {}).
     const checkReq = (node: Json, at: string) => {
       for (const req of (node?.required ?? []) as string[]) {
@@ -814,11 +820,148 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
         checkReq(prop, `${at}.${req}`);
       }
     };
-    checkReq(branch, `${name}.${action}`);
+    checkReq({ properties: schema.properties, required: required.filter(k => k !== 'confirm') }, `${name}.${action}`);
   }
   for (const tool of [...plain, ...[...catalog.values()].map(op=>op.tool)]) assert.ok(tool.description && tool.description.length <= 400, tool.name);
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+});
+/**
+ * What a tool's input schema must be for the model APIs agents run on to accept it, as their documentation and error
+ * messages state it (checked November 2026). Every listing (root rules):
+ * - MCP: inputSchema is an object schema (type "object"). https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-11-25/schema.ts
+ * - Anthropic Messages API: input_schema has type "object"; a 400 "input_schema does not support oneOf, allOf, or anyOf at
+ *   the top level" refuses a union at the root. https://platform.claude.com/docs/en/api/messages/create (Tool.input_schema),
+ *   https://github.com/anthropics/claude-code/issues/4886
+ * - OpenAI: "Root objects must not be anyOf and must be an object" (https://platform.openai.com/docs/guides/structured-outputs);
+ *   function parameters are refused with 400 "schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/'enum'/'not'
+ *   at the top level" (https://github.com/langchain-ai/langchainjs/issues/9804, https://github.com/openai/codex/issues/27877).
+ * The grouped listing (/mcp) is for any client, so it also keeps to the strictest of them (subset rules): Gemini's
+ * FunctionDeclaration.parameters, a 22-field OpenAPI 3.0 subset (https://ai.google.dev/api/caching#Schema). Its fields
+ * only, so no const, oneOf, allOf, $ref, $defs or additionalProperties; one type, required, from its Type list (a schema
+ * that is only an anyOf goes without); enum on strings only; an object lists its properties ("should be non-empty for
+ * OBJECT type", https://discuss.ai.google.dev/t/gemini-api-2-0-flash-exp-requires-non-empty-properties-for-open-ended-object-parameters/64086); required names its properties; property names as Gemini's
+ * parameter names (https://googleapis.github.io/dotnet-genai/api/Google.GenAI.Types.FunctionDeclaration.html).
+ * Refused here too, though no provider documents them: an empty anyOf or enum, anyOf beside other keywords, anyOf more than
+ * one level inside another, an array without items, and an action description over 1,024 characters (the length OpenAI
+ * allows a function's description; a property's has no limit we found).
+ * openMaps names, by full path, the arguments that are open maps by design (metadata, a recipe's params, a flow
+ * definition) and the one object kept short on purpose (a segment rule's nested rules, whole in describe_tool): no
+ * property list can describe them, so they are objects without properties, a known limit for Gemini.
+ */
+const GEMINI_SCHEMA_FIELDS = new Set(['type', 'format', 'title', 'description', 'nullable', 'enum', 'items', 'maxItems', 'minItems', 'properties', 'required', 'minProperties', 'maxProperties', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'example', 'anyOf', 'propertyOrdering', 'default']);
+function portableSchemaIssues(root: Json, at: string, rules: 'root' | 'subset', openMaps: ReadonlySet<string> = new Set()): string[] {
+  const issues: string[] = [];
+  if (root?.type !== 'object') issues.push(`${at}: type is ${JSON.stringify(root?.type)}, not object`);
+  for (const k of ['oneOf', 'anyOf', 'allOf', 'not', 'enum', 'const', 'if', 'then', 'else']) if (root && k in root) issues.push(`${at}: ${k} at the root`);
+  if (rules === 'root') return issues;
+  if ((root.properties?.action?.description ?? '').length > 1024) issues.push(`${at}: action description over 1,024 characters`);
+  const walk = (s: Json, path: string, unions: number) => {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return void issues.push(`${path}: not a schema`);
+    for (const k of Object.keys(s)) if (!GEMINI_SCHEMA_FIELDS.has(k)) issues.push(`${path}: ${k}`);
+    if (s.type === undefined ? !s.anyOf : !['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'].includes(s.type)) issues.push(`${path}: type ${JSON.stringify(s.type)}`);
+    if (s.enum && (s.type !== 'string' || !s.enum.length || !s.enum.every((v: unknown) => typeof v === 'string'))) issues.push(`${path}: enum ${JSON.stringify(s.enum)} of ${s.type}`);
+    if (s.anyOf && (!s.anyOf.length || Object.keys(s).length > 1)) issues.push(`${path}: anyOf empty or beside other keywords`);
+    if (s.anyOf && unions >= 2) issues.push(`${path}: anyOf inside two other anyOfs`);
+    if (s.type === 'array' && !s.items) issues.push(`${path}: array without items`);
+    if (s.type === 'object' && path !== at && !Object.keys(s.properties ?? {}).length && !openMaps.has(path)) issues.push(`${path}: object without properties`);
+    if ('properties' in s && (!s.properties || typeof s.properties !== 'object')) issues.push(`${path}: properties is not an object`);
+    for (const k of s.required ?? []) if (!Object.hasOwn(s.properties ?? {}, k)) issues.push(`${path}: required ${k} is not a property`);
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) issues.push(`${path}: property name ${k}`);
+      walk(v, `${path}.${k}`, unions);
+    }
+    if (s.items) walk(s.items, `${path}[]`, unions);
+    (s.anyOf ?? []).forEach((v: Json, i: number) => walk(v, `${path}|${i}`, unions + 1));
+  };
+  walk(root, at, 0);
+  return issues;
+}
+// A JSON Schema's $ref (missing: anything) and allOf folded in, for the samples below.
+function foldSchema(s: Json, defs: Json): Json {
+  if (!s || typeof s !== 'object') return {};
+  if (s.$ref) return foldSchema(defs[String(s.$ref).slice('#/$defs/'.length)], defs);
+  if (!Array.isArray(s.allOf)) return s;
+  const { allOf, ...rest } = s;
+  return allOf.map((m: Json) => foldSchema(m, defs)).reduce((into: Json, m: Json) => ({ ...into, ...m, properties: { ...into.properties, ...m.properties }, required: [...into.required ?? [], ...m.required ?? []] }), rest);
+}
+const SAMPLE_STRINGS = ['a', 'a1', 'ab-c', 'abc', 'A', '1', '42', 'a@example.com', 'https://example.com/a', '2026-12-01T00:00:00Z', '2026-12-01', 'example.com', 'a.example.com', 'usr_42', 'mbx_a', '#a1b2c3', 'a b', 'us-east-1', 'aqp_' + '0'.repeat(32)];
+// One value of a schema: required properties only, unless all is set, which adds every optional one down to depth 2.
+function sampleValue(s: Json, defs: Json, all = false, depth = 0): unknown {
+  s = foldSchema(s, defs);
+  if (s.const !== undefined) return s.const;
+  if (Array.isArray(s.enum) && s.enum.length) return s.enum.find((v: unknown) => v !== null) ?? s.enum[0];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) return sampleValue(variants.find((v: Json) => foldSchema(v, defs).type !== 'null') ?? variants[0], defs, all, depth);
+  const type = Array.isArray(s.type) ? s.type.find((t: string) => t !== 'null') ?? 'null' : s.type ?? (s.properties ? 'object' : s.items ? 'array' : 'string');
+  if (type === 'string') {
+    const fits = (x: string) => x.length >= (s.minLength ?? 0) && x.length <= (s.maxLength ?? Infinity) && (!s.pattern || new RegExp(s.pattern, 'u').test(x));
+    return SAMPLE_STRINGS.find(fits) ?? 'a'.repeat(Math.max(1, s.minLength ?? 1));
+  }
+  if (type === 'integer' || type === 'number') return Math.min(s.maximum ?? Infinity, s.minimum ?? (s.exclusiveMinimum !== undefined ? Math.floor(s.exclusiveMinimum) + 1 : 1));
+  if (type === 'boolean') return true;
+  if (type === 'null') return null;
+  if (type === 'array') return s.maxItems === 0 ? [] : Array.from({ length: Math.max(1, s.minItems ?? 1) }, (_, i) => { const v = sampleValue(s.items ?? {}, defs, all, depth); return typeof v === 'string' && s.uniqueItems && i ? v + i : v; });
+  if (type === 'object') return Object.fromEntries(Object.entries<Json>(s.properties ?? {}).filter(([k]) => (s.required ?? []).includes(k) || (all && depth <= 2)).map(([k, v]) => [k, sampleValue(v, defs, all, depth + 1)]));
+  return 'a';
+}
+// Values of a schema to try: the required-only value, then that value with one more part each: every optional property
+// of the objects down to depth 2 (the arguments, body's fields and theirs), every variant of a union, at any depth.
+function sampleValues(s: Json, defs: Json, depth = 0): unknown[] {
+  s = foldSchema(s, defs);
+  const out: unknown[] = [sampleValue(s, defs)];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) for (const v of variants) out.push(...sampleValues(v, defs, depth));
+  const type = Array.isArray(s.type) ? null : s.type ?? (s.properties ? 'object' : s.items ? 'array' : null);
+  if (Array.isArray(s.type)) for (const t of s.type) out.push(...sampleValues({ ...s, type: t }, defs, depth));
+  if (type === 'array' && s.items) for (const v of sampleValues(s.items, defs, depth)) out.push([v]);
+  if (type === 'object' && depth <= 2) {
+    const base = out[0] as Json;
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) for (const value of sampleValues(v, defs, depth + 1)) out.push({ ...base, [k]: value });
+  }
+  return [...new Map(out.map(v => [JSON.stringify(v), v])).values()].slice(0, 4000);
+}
+test('MCP: every listed input schema is one the model APIs accept: plain listing in their common subset, Code Mode at the root', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js');
+  const { resourceTools } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js'), { supportTools } = await import('./src/mcp/support.js');
+  // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
+  const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools];
+  const openMaps = new Set(['addresses.body.metadata', 'addresses.body.split|0.params', 'domains.body.metadata', 'rules.body.params', 'rules.body.senderLists', 'rules.body.recipe|0.params',
+    'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
+  // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset; staff sign-ins add the support tools.
+  const plain = [...resourceTools(catalog), workspaceResource, ...supportTools];
+  assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
+  assert.deepEqual(codeMode.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'root')), []);
+  // Code Mode's complete schemas (constraints, $defs, additionalProperties: false) are outside the stricter subset; the
+  // clients that ask for it pass them on in their own way. Count them, so a change shows here.
+  const outside = codeMode.filter(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps).length);
+  t.diagnostic(`Code Mode tools outside the subset: ${outside.length} of ${codeMode.length}`);
+});
+test('MCP: a plain tool\'s listed schema admits every call its actions\' own schemas admit', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js'), { Validator } = await import('@cfworker/json-schema');
+  const { resourceTools, resourceInventory } = await import('./src/mcp/resources.js');
+  const catalog = buildMcpCatalog(await createOpenApiApp()), plain = new Map(resourceTools(catalog).map(tool => [tool.name, tool]));
+  const listed = new Map([...plain].map(([name, tool]) => [name, new Validator(structuredClone(tool.inputSchema) as Json, '2020-12', false)]));
+  const refused: string[] = [], unsampled: string[] = [];
+  let calls = 0;
+  for (const { name, action, operation } of resourceInventory()) {
+    const op = catalog.get(operation)!, input = op.tool.inputSchema as Json, defs = input.$defs ?? {};
+    // Calls the action's own schema (as dispatch validates it) admits: the required-only call, each optional part added
+    // in turn, and every optional part at once.
+    const samples = [...sampleValues(input, defs), sampleValue(input, defs, true)].filter(args => op.validate(args));
+    if (!op.validate(sampleValue(input, defs))) unsampled.push(`${name}.${action}`);
+    const named = !!plain.get(name)!.inputSchema.properties?.action;
+    // In a plain tool, action names the action: an operation's own argument of that name (listActivity's filter) can't
+    // be passed there.
+    for (const args of samples.filter(args => !named || !Object.hasOwn(args as Json, 'action'))) {
+      calls++;
+      const call = named ? { action, ...(args as Json) } : args;
+      if (!listed.get(name)!.validate(call).valid) refused.push(`${name}.${action} ${JSON.stringify(args).slice(0, 300)}`);
+    }
+  }
+  t.diagnostic(`${calls} calls the actions' own schemas admit, checked against the listed schemas`);
+  assert.deepEqual(refused.slice(0, 20), []);
+  assert.deepEqual(unsampled, [], 'Every action has a required-only call its schema admits');
 });
 // Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
 const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
@@ -5271,14 +5414,20 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         });
         await providerTest.test('Domain Connect: inline cached discovery, sorted signature and workspace-bound dashboard return',async dc=>{
           const { operationJobs }=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/core/jobs.js');
-          const { domainConnectProviderIds }=await import('./src/brand.js');
+          const { domainConnectProviderIds, linkHostTarget }=await import('./src/brand.js');
           const zone=`${unique('dc')}.co.uk`, name=`mail.${zone}`, pathFor=(id:string)=>`/v2/domainTemplates/providers/${id}/services/mail`, providerPath=pathFor('nightmail.dev');
           const cf='https://api.cloudflare.com/client/v4/dns/domainconnect';
-          let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, alias=false, existingMx=false;
+          let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, supportBody:string|null=null, alias=false, existingMx=false;
           let listed:string[]=[...domainConnectProviderIds];
-          const requests:string[]=[];
+          // Every fetch in this process lands in this mock, including ones this test didn't start: createDomain looks up the name's
+          // NS records beside the claim, so one that is refused (the domain-limit test before this) answers without waiting for
+          // it, and when Cloudflare's resolver fails the lookup's fallback to dns.google arrives here, in any window below. So
+          // the counts are of Domain Connect's own requests: discovery's TXT lookup at _domainconnect.<name> and the provider's
+          // v2 API (settings, template support). The message of a failed count lists every request in its window.
+          const requests:string[]=[], connect:string[]=[], seen=(from:number)=>`\nRequests since the window opened:\n${requests.slice(from).join('\n')}`;
           dc.mock.method(globalThis,'fetch',async (input:RequestInfo|URL,init?:RequestInit)=>{
             const url=new URL(String(input)); requests.push(url.href);
+            if(url.searchParams.get('name')?.startsWith('_domainconnect.') || url.pathname.includes('/v2/')) connect.push(url.href);
             if(url.origin==='https://cloudflare-dns.com') {
               const q=url.searchParams.get('name'), type=url.searchParams.get('type');
               if(type==='MX') return Response.json({Status:0,Answer:existingMx && q===name?[{name:q,type:15,data:'10 existing.invalid.'}]:[]});
@@ -5294,7 +5443,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(init?.redirect,'manual');
             if(url.href===`${settingsHost}/v2/${zone}/settings`) return Response.json({providerId,providerName,urlAPI:api,urlSyncUX:sync});
             const id=domainConnectProviderIds.find(id=>url.href===api+pathFor(id)); assert.ok(id,url.href);
-            return new Response(null,{status:listed.includes(id) ? supportStatus : 404});
+            return new Response(listed.includes(id) ? supportBody : null,{status:listed.includes(id) ? supportStatus : 404});
           });
           const created=ok(await add(b.cookie,name),201), detail=`/v1/domains/${created.id}`, setup=detail+'/dns-setup';
           dc.after(async()=>{runtime.config.domainConnect=undefined; await local('DELETE',detail,undefined,b.cookie,select(b.org.id));});
@@ -5304,11 +5453,12 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const keyRefusal=error(await http('GET',setup,keyed.secret,undefined,{origin},5000,origin,r=>app.fetch(r,runtime)),403,'PERMISSION_DENIED');
           assert.ok(keyRefusal.message.startsWith(`One-click DNS setup is for an owner or admin signed in to the dashboard: it returns a link a person approves at their DNS provider. Every record to publish is in GET /v1/domains/${created.id} (dns: each record's name, type, value and status). Publish them at the DNS provider, then call POST /v1/domains/${created.id}/verify`),keyRefusal.message);
           assert.ok(ok(await http('GET',detail,keyed.secret,undefined,{origin},5000,origin,r=>app.fetch(r,runtime))).dns.length>0,'The same key reads the records.');
-          // Creation asks DNS one thing, whether anyone serves the name (its NS records); never the provider.
-          assert.deepEqual(requests.map(u=>new URL(u).searchParams.get('type')),['NS'],'Domain creation does not discover the provider.'); requests.length=0;
+          // Creation asks DNS one thing about the name, whether anyone serves it (its NS records); never the provider.
+          assert.deepEqual(requests.filter(u=>u.includes(zone)).map(u=>new URL(u).searchParams.get('type')),['NS'],'Domain creation does not discover the provider.'+seen(0));
+          assert.deepEqual(connect,[],'Domain creation does not discover the provider.'); requests.length=0;
           const expectedProvider={id:providerId,name:providerName};
           assert.deepEqual(await getSetup(),{provider:expectedProvider,groups:['sending','ownership'],applyUrl:null},'Supported provider with signing disabled.');
-          assert.equal(requests.length,4,'Cold GET walks two labels, fetches settings, and checks template support inline.');
+          assert.equal(connect.length,4,'Cold GET walks two labels, fetches settings, and checks template support inline.'+seen(0));
           const accountIdentity=identities.get(`${platform}:${name}`)!;
           accountIdentity.DkimAttributes={...accountIdentity.DkimAttributes,Status:'PENDING',SigningHostedZone:`dkim.${region}.amazonses.com`};
           const {rows:[vjob]}=await pool.query("SELECT * FROM jobs WHERE type='domain.verify' AND payload->>'domainId'=$1",[created.id]);
@@ -5339,7 +5489,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const {getDashboardActor}=await import('./src/auth/dashboard-session.js');
           const authStart=queries.mock.callCount(); await getDashboardActor(runtime,new Headers({cookie:b.cookie}));
           const authQueries=queries.mock.callCount()-authStart, setupStart=queries.mock.callCount();
-          const before=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
+          const before=connect.length, beforeRequests=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
           const total=queries.mock.callCount()-setupStart; assert.equal(total-authQueries,1); dc.diagnostic(`GET dns-setup: ${total-authQueries} domain statement; ${total} pg round trips including dashboard auth.`);
           assert.deepEqual(offered.provider,expectedProvider); assert.deepEqual(offered.groups,['sending','ownership','receivingReply','mailfrom']);
           assert.ok(!params.has('receivingHost') && !params.has('bounceHost'),'The signed apply does not accept receiving or MAIL FROM host variables.');
@@ -5358,7 +5508,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const same=(shown:string)=>record.groupId==='ownership' ? shown.replace(/^_(?:nightmail|bane|opensend)\./,'')===target.replace(/^_(?:nightmail|bane)\./,'') : shown===target;
             assert.ok(manual.dns.some((r:Json)=>same(r.name) && r.type===type && r.value===value && r.priority===record.priority),`Signed ${type} at ${target} must match the manual DNS record`);
           }
-          assert.deepEqual((await getSetup('?groups=ownership')).groups,['ownership']); assert.equal(requests.length,before,'Cached consent URL generation makes no outbound calls.');
+          assert.deepEqual((await getSetup('?groups=ownership')).groups,['ownership']); assert.equal(connect.length,before,'Cached consent URL generation makes no outbound calls.'+seen(beforeRequests));
           const ret=new URL(params.get('redirect_uri')!); assert.equal(ret.origin,origin); const token=params.get('state')!; assert.equal(ret.pathname.split('/').at(-1),token);
           await pool.query("UPDATE jobs SET status='completed',available_at=now()+interval '1 day' WHERE id=$1",[vjob.id]);
           error(await local('GET',setup,undefined,guest),403); assert.equal((await local('GET',ret.pathname,undefined,a.cookie)).status,303,'Invalid returns land on the domain page and change nothing.');
@@ -5389,8 +5539,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(ok(await local('GET',detail,undefined,b.cookie)).verified,false,'Approval never promotes sending or receiving.');
           let clock=Date.now()+601_000; dc.mock.method(Date,'now',()=>clock);
           assert.equal((await local('GET',ret.pathname,undefined,b.cookie)).status,303,'Invalid returns land on the domain page and change nothing.');
-          supportStatus=503; assert.equal((await getSetup()).provider,null); const after503=requests.length;
-          supportStatus=200; clock+=29_000; assert.equal((await getSetup()).applyUrl,null); assert.equal(requests.length,after503);
+          supportStatus=503; assert.equal((await getSetup()).provider,null); const after503=connect.length, after503Requests=requests.length;
+          supportStatus=200; clock+=29_000; assert.equal((await getSetup()).applyUrl,null); assert.equal(connect.length,after503,'A 503 is cached for 30 seconds: no discovery in between.'+seen(after503Requests));
           clock+=2000; assert.deepEqual((await getSetup()).provider,expectedProvider,'503 recovers after 30 seconds, not five minutes.');
           clock+=301_000; supportStatus=404; const unsupported=await getSetup(); assert.equal(unsupported.provider,null); assert.equal(unsupported.applyUrl,null);
           supportStatus=200; clock+=31_000; assert.equal((await getSetup()).provider,null,'404 is a definitive negative for five minutes.');
@@ -5404,10 +5554,39 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(applied.pathname,'/sync'+providerPath+'/apply');
           assert.equal(signed.get('region'),region); assert.equal(signed.get('inboundRegion'),region);
           assert.ok(!signed.get('groupId')!.includes('tracking'));
-          const {pendingGroups}=await import('./src/domains/connect.js');
+          const {pendingGroups, discover, signedApply}=await import('./src/domains/connect.js');
           const split={...manual,region:'us-east-1',dns:manual.dns.map((r:Json)=>r.type==='MX'?{...r,value:r.purpose==='receiving'?'inbound-smtp.us-east-2.amazonaws.com':'feedback-smtp.us-east-1.amazonses.com'}:r)};
           assert.deepEqual(pendingGroups(split,true,true,['receivingReply','mailfrom']),{groups:['receivingReply','mailfrom'],vars:{inboundRegion:'us-east-2',region:'us-east-1'}});
           assert.ok(!template.records.some((r:Json)=>r.host==='_dmarc'));
+          // A provider listing an older template than this repository's (v2 added 'links') is asked only for the groups it
+          // has, and only for the link target the template writes: the links record stays a manual step otherwise, and a
+          // body that is empty, oversized or a redirect never makes it any other group. Nothing to apply is no apply URL.
+          const withLinks={...manual,region,dns:[...manual.dns,{name:`links.${name}`,type:'CNAME',value:linkHostTarget,purpose:'links',status:'pending'}]};
+          const linksOnly=(value:string)=>({...manual,region,dns:[{name:`links.${name}`,type:'CNAME',value,purpose:'links',status:'pending'}]});
+          const applyFor=async(version:number|null)=>{
+            supportBody=version===null?null:JSON.stringify({version}); clock+=301_000;
+            const found=(await discover(name))!, selection=pendingGroups(withLinks,true,true,undefined,found.version), parameters=new URL(signedApply(runtime.config,found,{id:created.id,name},selection,b.org.id,me.id)!).searchParams;
+            const wire=new URLSearchParams(parameters); wire.delete('key'); wire.delete('sig'); wire.sort();
+            return {version:found.version, groups:selection.groups, parameters, valid:verifySignature('RSA-SHA256',Buffer.from(wire.toString()),publicKey,Buffer.from(parameters.get('sig')!,'base64'))};
+          };
+          const v1=await applyFor(1);
+          assert.equal(v1.version,1,'The version is cached with the rest of the discovery.');
+          assert.deepEqual(v1.groups,['sending','ownership','receivingReply','mailfrom'],'A v1 provider is not asked for the group a later template added.');
+          assert.ok(!v1.parameters.has('linkTarget') && !v1.parameters.get('groupId')!.includes('links')); assert.ok(v1.valid,'The signature covers exactly what is sent.');
+          const hits=connect.length, hitsRequests=requests.length; assert.equal((await discover(name))?.version,1); assert.equal(connect.length,hits,'A cached discovery answers with its version and makes no request.'+seen(hitsRequests));
+          const v2=await applyFor(2);
+          assert.deepEqual(v2.groups,['sending','links','ownership','receivingReply','mailfrom']); assert.equal(v2.parameters.get('linkTarget'),null); assert.ok(v2.valid);
+          const unknown=await applyFor(null);
+          assert.equal(unknown.version,undefined); assert.deepEqual(unknown.groups,v1.groups,'An unknown version is asked only for the groups every version has.');
+          supportBody='{"version":2}'; clock+=301_000;
+          const later=(await discover(name))!;
+          assert.deepEqual(pendingGroups(linksOnly('cname.example.invalid'),true,true,undefined,later.version).groups,[],'The template writes one name: any other target stays a manual record.');
+          assert.deepEqual(pendingGroups(linksOnly(linkHostTarget.toUpperCase()+'.'),true,true,undefined,later.version).groups,['links'],'Case and a trailing dot still match the template’s name.');
+          assert.equal(signedApply(runtime.config,later,{id:created.id,name},pendingGroups(linksOnly(linkHostTarget),true,true,undefined,1),b.org.id,me.id),null,'A record the provider cannot apply is left to the person, never signed as an empty apply.');
+          supportBody=`{"version":2,"description":"${'x'.repeat(3_000_000)}"}`; clock+=301_000;
+          const oversized=await discover(name); assert.ok(oversized,'A 3 MB template still lists the template.'); assert.equal(oversized.version,undefined,'Only 64 KiB of the body is read, so its version is unknown.');
+          supportBody=null; supportStatus=302; clock+=301_000;
+          assert.equal(await discover(name),null,'A redirect is never followed: the provider is unsupported for that answer.'); supportStatus=200;
         });
         // B owns a shared identity; later A connects BYO, and its discovery must skip B's claim.
         await providerTest.test('MX domains: exclusive claims, SES provenance, tenant binding and DNS proof', async dt => {
@@ -7275,12 +7454,12 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await rpc(token, 'tools/list', {}, '/mcp?toolsets=all')).tools, catalog.tools);
     assert.ok(defaults.some((tool:Json)=>tool.name==='describe_tool') && defaults.some((tool:Json)=>tool.name==='workspaces'));
     // Every plain tool but describe_tool, workspaces and single-action tools (sendFeedback, connections) has actions.
-    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.oneOf?.length) && !tool.outputSchema));
+    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.properties.action?.enum?.length) && !tool.outputSchema));
     // Every workspace tool takes the workspace it acts in; the account service's token names a person, not a workspace.
     assert.ok(defaults.every((tool:Json)=>tool.name==='describe_tool' || tool.inputSchema.properties.workspace?.type==='string'));
     assert.ok(catalog.tools.every((tool:Json)=>tool.name==='workspaces' || tool.inputSchema.properties.workspace?.type==='string'));
-    const listContactsBranch = defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.oneOf.find((b:Json)=>b.properties.action.const==='list');
-    assert.equal(listContactsBranch.properties.email, undefined);
+    // listContacts' email filter is an option describe_tool shows, not a listed argument.
+    assert.equal(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.email, undefined);
     const tools = new Map<string, Json>(catalog.tools.map((tool: Json) => [tool.name, tool]));
     for (const name of ['search_tools', 'describe_tool']) assert.ok(!tools.has(name), name);
     // Receiving follows the role: the person owns the workspace and approved bane:manage, so the receiving tools are listed.
@@ -7910,7 +8089,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual([await offered(issued.token), await offered(grantKey.secret), await offered(agent.token)], [true, true, false]);
     // The plain listing offers it as keys · update to the person's sign-in too.
     const keysTool = (await rpc(issued.token, 'tools/list', {}, '/mcp')).tools.find((tool: Json) => tool.name === 'keys');
-    assert.ok(keysTool.inputSchema.oneOf.some((branch: Json) => branch.properties.action.const === 'update'), 'keys · update is listed');
+    assert.ok(keysTool.inputSchema.properties.action.enum.includes('update'), 'keys · update is listed');
     // Edits kept every tie: revoking the editing approval ends only the key it made and an ended key isn't changed;
     // revoking the approval that made the other agent's key ends that one, and the dashboard key keeps working.
     assert.equal(ok(await http('POST', `/v1/agents/${agentId}/revoke`, MANAGER)).scope, 'agent');
@@ -8304,7 +8483,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const send = (bearer: string, method: string, params: Json = {}, path = '/mcp?codemode=false') => request('POST', path, bearer, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders);
       const listed = async (bearer: string, codemode = true) => {
         const tools = ok(await send(bearer, 'tools/list', {}, codemode ? '/mcp?codemode=false' : '/mcp')).result.tools as Json[];
-        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? tool.inputSchema?.oneOf?.map((branch: Json) => branch.properties.action.const) ?? []) as string[];
+        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? []) as string[];
         return { tools, ops: new Set(codemode ? tools.map(x => x.name as string) : tools.flatMap(x => actionsOf(x).map(a => actions.get(`${x.name}.${a}`)!).filter(Boolean))) };
       };
       const call = async (bearer: string, name: string, args: Json = {}) => ok(await send(bearer, 'tools/call', { name, arguments: args })).result;
@@ -8494,7 +8673,7 @@ describe('Hosted MCP OAuth and tools', () => {
         }
         for (const tool of grouped) {
           if (tool.name === 'describe_tool') continue;
-          const action = tool.inputSchema.properties?.action?.enum?.[0] ?? tool.inputSchema.oneOf?.[0]?.properties?.action?.const;
+          const action = tool.inputSchema.properties?.action?.enum?.[0];
           const refused = await call(tool.name, { action: tool.name === 'workspaces' ? 'setDefault' : action, workspace: foreign }, '/mcp');
           assert.deepEqual(failure(refused), [true, 'WORKSPACE_ACCESS_DENIED', 403], `${tool.name}.${action}: ${redact(refused)}`);
         }
@@ -14877,7 +15056,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.equal(denied.structuredContent.error.code, 'TOOL_UNAVAILABLE', redact(denied));
     const plainTools = (await rpc(token, 'tools/list', {}, '/mcp')).tools;
     const contacts = plainTools.find((tool:Json) => tool.name === 'contacts');
-    const actions = contacts.inputSchema.oneOf.map((branch:Json) => branch.properties.action.const);
+    const actions = contacts.inputSchema.properties.action.enum as string[];
     assert.ok(actions.includes('get') && !actions.includes('create'));
     await t.test('L1: read-only descriptions omit contact writes, credential creation and inbound keys', () => {
       assert.match(contacts.description, /list contacts/i);
@@ -36961,6 +37140,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         '<img src="https://x.invalid/p.png" width="300" height="300"><p>Your order of the blue chair has shipped and arrives on Monday, track it from your account page today.</p>']) assert.ok(screenedHtml(html).includes('<img'),html);
       assert.equal(screenedHtml('<img src="https://x.invalid/l.png" width="140" height="40" style="min-width:600px;min-height:400px;max-width:100%;height:auto"><p>Hi</p>'),doc('<img src="https://x.invalid/l.png" width="140" height="40" style="max-width:100%;height:auto"><p>Hi</p>'));
       assert.deepEqual([visibleWords('a b \u115F \u3164 c1 \u200B d'),visibleWords('\u115F\u1160\u3164\uFFA0'),visibleWords('日本語 テスト')],[4,0,2]);
+      // The refusal says how many words the message has beside its images and the fewest that let them through, and that
+      // minimum is exact: a message with that many words passes and one with a word fewer is refused, in the probation
+      // copy and in markup kept as written alike.
+      {
+        const {assertKeptImages}=await import('./src/screening/screened-html.js');
+        const said=(check:()=>unknown)=>{try{check();return undefined;}catch(e){const {code,message,details}=e as {code:string;message:string;details:unknown};return {code,message,details};}};
+        const some=(count:number)=>Array.from({length:count},(_,i)=>`word${i}`).join(' ');
+        // 600 x 400 is 200,000 px past the free logo, 27.8 times 7,200 px, so 28 words; 600 x 300 beside a 200 x 200 logo is 25 exactly.
+        for (const [pictures,needed] of [['<img src="https://x.invalid/hero.png" width="600" height="400">',28],['<img src="https://x.invalid/logo.png" width="200" height="200"><img src="https://x.invalid/hero.png" width="600" height="300">',25]] as const)
+          for (const check of [screenedHtml,assertKeptImages]) {
+            assert.deepEqual(said(()=>check(`${pictures}<p>${some(needed-1)}</p>`)),{code:'CONTENT_IMAGE_ONLY',message:`This message has ${needed-1} words beside its images and needs at least ${needed}. Add body text or use smaller images.`,details:[{words:needed-1,wordsNeeded:needed}]},`${pictures}: ${needed-1} words`);
+            assert.equal(said(()=>check(`${pictures}<p>${some(needed)}</p>`)),undefined,`${pictures}: ${needed} words pass`);
+          }
+        assert.deepEqual([said(()=>screenedHtml('<img src="https://x.invalid/hero.png"><p>Hi</p>'))?.message,said(()=>screenedHtml('<img src="https://x.invalid/hero.png">'))?.message],
+          ['This message has 1 word beside its images and needs at least 28. Add body text or use smaller images.','This message has no words beside its images and needs at least 28. Add body text or use smaller images.']);
+      }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
       assert.equal(screenedHtml('<html dir="rtl"><body dir="rtl"><table dir="rtl" style="direction:rtl"><tr dir="rtl"><td dir="rtl" style="direction:rtl;text-align:right">o</td><td>n</td></tr></table><p dir="rtl" style="direction:rtl;float:left;writing-mode:vertical-rl;order:2;flex-direction:row-reverse;display:flex">x <bdi>y</bdi> <bdo dir="rtl">z</bdo></p></body></html>'),
@@ -37152,11 +37347,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         {subject:'fillerWords',html:`<img src="https://cdn.brand.example/hero.png"><p>${'\u115F '.repeat(25)}</p>`},
         {subject:'logoShort',html:'<img src="cid:logo3" width="140" height="40"><p>Your code is 123456.</p>',text:'Your code is 123456.',attachments:[png,pdf]},
         ...Object.entries(screenCorpus()).map(([subject,{html}])=>({subject,html:html.replace(/data:image\/png;base64,[A-Za-z0-9+/=]+/,'https://cdn.brand.example/chart.png')}))];
-      const outcome:Record<string,string>={}, ids:string[]=[], idToSubject=new Map<string,string>();
+      const outcome:Record<string,string>={}, ids:string[]=[], idToSubject=new Map<string,string>(), refusals=new Map<string,Json>();
       for (const m of mail) {
         const r=await local('POST','/v1/emails/send',{from:'a@screened.invalid',to:'success@simulator.amazonses.com',...m},'live',{authorization:`Bearer ${key.secret}`});
-        if (r.status===202) { ids.push(r.body.id); idToSubject.set(r.body.id,m.subject); } else outcome[m.subject]=r.body.error.code;
+        if (r.status===202) { ids.push(r.body.id); idToSubject.set(r.body.id,m.subject); } else { outcome[m.subject]=r.body.error.code; refusals.set(m.subject,r.body.error); }
       }
+      // An image refusal says, in its message and details, the words the message has beside its images and the fewest it needs.
+      assert.deepEqual(['imageOnly','banner','fillerWords'].map(s=>[refusals.get(s)?.message,refusals.get(s)?.details]),[
+        ['This message has 2 words beside its images and needs at least 28. Add body text or use smaller images.',[{words:2,wordsNeeded:28}]],
+        ['This message has 2 words beside its images and needs at least 20. Add body text or use smaller images.',[{words:2,wordsNeeded:20}]],
+        ['This message has no words beside its images and needs at least 28. Add body text or use smaller images.',[{words:0,wordsNeeded:28}]]]);
       const report=await runDispatcher(runtime,{region:REGION,accountId:acct,batchSize:24,lanes:1,gate:initialGate()});
       const rows=(await db.query('SELECT id,subject,status,error_code FROM sending_emails WHERE id=ANY($1)',[ids])).rows as {id:string;subject:string;status:string;error_code:string|null}[];
       for (const r of rows) outcome[idToSubject.get(r.id) ?? r.subject]=r.error_code??r.status;
@@ -46795,7 +46995,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const staged = new Map<string, Buffer>(), stored = new Map<string, Buffer>();
     runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: { put: async (k: string, b: Uint8Array) => { stored.set(k, Buffer.from(b)); } } } as unknown as typeof runtime.mailR2;
     // onCheck answers the commit's own check of an object instead; unsummed objects were stored without a SHA-256.
-    const s3: { onCheck?: (signal: AbortSignal) => unknown } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
+    // onDelete runs while a removal is on its way to S3, before the object goes.
+    const s3: { onCheck?: (signal: AbortSignal) => unknown; onDelete?: () => Promise<unknown> } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
     // When each staged object was written, and every command S3 was sent, to assert the conditions it carried.
     const modified = new Map<string, Date>(), sent: { name: string; input: Json }[] = [];
     const precondition = () => Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } });
@@ -46820,6 +47021,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       if (name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
       // A copy lands as a new object, written now.
       if (name === 'CopyObjectCommand' && staged.has(source)) { staged.set(cmd.input.Key, staged.get(source)!); modified.set(cmd.input.Key, new Date()); }
+      if (name === 'DeleteObjectCommand') { await s3.onDelete?.(); staged.delete(cmd.input.Key); modified.delete(cmd.input.Key); }
       return {};
     });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,$2,'ready','ready',$3,$4)
@@ -47129,6 +47331,119 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await f.rpc(read)).body, { recorded: 1, queued: 1 });
       await f.ingest(read.id);
       assert.deepEqual(commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(c => (c.input.IfUnmodifiedSince ?? c.input.CopySourceIfUnmodifiedSince)?.getTime()), commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(() => bound(read.id).getTime()));
+    });
+  });
+  // Two workspaces, each with a receiving domain of its own, both owing money past the grace under an enforced receive hold.
+  async function heldPair(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
+    const { mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
+    const f = await mxFixture(t, runtime, db, fetch), other = unique('ws-held'), elsewhere = `${unique('mx-held')}.example`;
+    const ours = `inbox@${f.host}`, theirs = `inbox@${elsewhere}`;
+    ok(await local('POST', '/v1/inbound/addresses', { address: ours }), 201);
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+    await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+    await f.domain(elsewhere, true, other);
+    for (const wid of [f.wid, other]) {
+      await db.query("SELECT billing_post($1,'adjustment','adjustment:held-copy',-100000,0,'{}','operator:fixture')", [wid]);
+      await db.query("UPDATE billing_accounts SET mode='prepaid',unpaid_since=now()-interval '8 days' WHERE workspace_id=$1", [wid]);
+    }
+    await db.query("UPDATE billing_config SET mode='enforce',receive_hold=true");
+    const ingest = async (wid: string, id: string) => {
+      const { rows: [job] } = await db.query("UPDATE jobs SET status='running',attempts=attempts+1 WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending' RETURNING id", [wid, id]);
+      await mailboxIngestJobs['mailbox.ingest']!(runtime, { sesMessageId: id }, { id: job.id, workspaceId: wid, attempts: 1 });
+      await db.query("UPDATE jobs SET status='completed' WHERE id=$1", [job.id]);
+    };
+    const state = async (id: string) => (await f.receipts(id)).sort((a, b) => (a.workspace_id === f.wid ? -1 : 1) - (b.workspace_id === f.wid ? -1 : 1)).map(r => [r.status, r.error, r.object_key]);
+    const pay = async (wid: string) => {
+      await db.query("SELECT billing_post($1,'topup',$2,2000000,0,'{}','stripe')", [wid, 'attempt:held-copy-' + wid]);
+      assert.equal((await db.query('SELECT billing_release_receive_holds($1,500) AS n', [wid])).rows[0].n, 1);
+    };
+    const raw = async (wid: string, id: string) => { const { rows } = await db.query('SELECT raw_key FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2', [wid, id]); return rows.map(r => f.stored.get(r.raw_key)); };
+    // An SES notification for a staged message, as SES sends it.
+    const notify = async (p: Json) => (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+      mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+      receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(Object.entries(p.verdicts as Record<string, string>).map(([k, v]) => [k + 'Verdict', { status: v }])),
+        action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+    return { f, other, ours, theirs, ingest, state, pay, raw, notify };
+  }
+  test('own MX: a held message\'s stored copy belongs to its own workspace; releasing one workspace\'s hold leaves another workspace\'s copy in place', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw: rawOf } = await heldPair(t, runtime, db, local, fetch);
+      // One message to both workspaces: a receipt in each, both parked.
+      const p = f.stage(mxMessage(ours), [ours, theirs]), raw = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 2, queued: 2 });
+      await ingest(f.wid, p.id); await ingest(other, p.id);
+      assert.deepEqual(await state(p.id), [['held', 'BILLING_HOLD', 'held/' + p.id], ['held', 'BILLING_HOLD', 'held/' + p.id]]);
+      // The first workspace pays: its message is stored, and the parked copy stays for the workspace still held.
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      assert.deepEqual([(await f.messages(p.id)).length, (await state(p.id)).map(r => r[0])], [1, ['processed', 'held']]);
+      // Days later the staged object has expired; the parked copy is the only one. The second workspace pays: its message
+      // is stored with the same bytes.
+      f.staged.delete('staging/' + p.id);
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual(await rawOf(other, p.id), [raw]);
+      // The parked copy went with the last receipt that named it, and no stored receipt names it any more.
+      assert.equal(f.staged.has('held/' + p.id), false);
+      assert.deepEqual((await state(p.id)).map(r => r[2]), [`workspaces/${f.wid}/raw/${p.id}.eml`, `workspaces/${other}/raw/${p.id}.eml`]);
+    });
+  });
+  test('receive hold: a held receipt released without storing anything gives up the parked copy, so a later recipient of the message reads the staged message', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw, notify } = await heldPair(t, runtime, db, local, fetch);
+      const p = f.stage(mxMessage(ours), [ours, theirs], unique('ses')), bytes = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.equal(await notify(p), 2);
+      await ingest(f.wid, p.id); await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r[0]), ['held', 'held']);
+      // While held, our only recipient gets a route that drops its mail: released, our receipt stores nothing.
+      ok(await local('POST', '/v1/routing/routes', { match: ours, to: 'drop' }), 201);
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      assert.deepEqual([(await state(p.id)).map(r => r.slice(0, 2)), await f.messages(p.id)], [[['processed', null], ['held', 'BILLING_HOLD']], []]);
+      // The other workspace pays and stores; the parked copy goes with it.
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual([(await state(p.id)).map(r => r[0]), f.staged.has('held/' + p.id)], [['processed', 'processed'], false]);
+      // The message is delivered again with one more recipient of ours: our receipt reopens, reads the staged message and
+      // stores it.
+      assert.equal(await notify({ ...p, recipients: [ours, `second@${f.host}`] }), 1);
+      await ingest(f.wid, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual([(await f.messages(p.id)).length, await raw(f.wid, p.id)], [1, [bytes]]);
+    });
+  });
+  test('own MX: a parked copy stays while another workspace\'s receipt for the message waits on its receive limit, and that receipt is parked and released intact', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw } = await heldPair(t, runtime, db, local, fetch);
+      // The other workspace has used its message limit: its receipt for the message waits, not yet parked.
+      assert.deepEqual((await f.rpc(f.stage(mxMessage(theirs), [theirs]))).body, { recorded: 1, queued: 1 });
+      await db.query('INSERT INTO mail_receive_limits(workspace_id,message_limit,backlog_limit) VALUES($1,1,1000) ON CONFLICT(workspace_id) DO UPDATE SET message_limit=1', [other]);
+      const p = f.stage(mxMessage(ours), [ours, theirs]), bytes = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 2, queued: 1 });
+      await ingest(f.wid, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r[0] + ':' + r[2]), ['held:held/' + p.id, `held:workspaces/${other}/raw/${p.id}.eml`]);
+      // Its limit comes back and its receipt is parked, at the latest while a removal of the copy is still on its way.
+      let parked = false;
+      const park = async () => {
+        if (parked) return; parked = true;
+        await db.query('UPDATE mail_receive_limits SET message_limit=1000 WHERE workspace_id=$1', [other]);
+        await db.query("UPDATE mail_receipts SET budget_retry_at=now()-interval '1 second' WHERE workspace_id=$1 AND ses_message_id=$2", [other, p.id]);
+        await db.query('SELECT release_receive_holds($1,true)', [other]);
+        await ingest(other, p.id);
+      };
+      f.s3.onDelete = park;
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      f.s3.onDelete = undefined;
+      await park();
+      assert.deepEqual(await state(p.id), [['processed', null, `workspaces/${f.wid}/raw/${p.id}.eml`], ['held', 'BILLING_HOLD', 'held/' + p.id]]);
+      // Days later the staged object has expired; the other workspace pays and its message is stored with the same bytes.
+      f.staged.delete('staging/' + p.id);
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual([await raw(other, p.id), f.staged.has('held/' + p.id)], [[bytes], false]);
     });
   });
   test('own MX: a stored message is recorded only for the envelope it was stored with, also after it was recorded', async t => {

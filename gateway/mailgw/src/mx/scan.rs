@@ -360,6 +360,7 @@ pub mod tests {
     use super::*;
     use futures_util::stream;
     use reqwest::dns::{Name, Resolve, Resolving};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::{
         collections::VecDeque,
         future::pending,
@@ -455,31 +456,35 @@ pub mod tests {
         pub rspamd: Script,
         pub clamd_addr: String,
         pub rspamd_url: String,
+        /// While set, clamd's port takes each connection and closes it unanswered. Its listener stays bound for the
+        /// whole test, so no other test can take the port in between.
+        clamd_down: Arc<AtomicBool>,
         servers: [JoinHandle<()>; 2],
     }
     impl Fakes {
         pub async fn start() -> Self {
-            let any = "127.0.0.1:0";
             let clamd = Script::new(clamd_says("stream: OK"));
             let rspamd = Script::new(action("no action"));
-            let (clamd_addr, clamd_server) = serve(any, clamd.clone(), serve_clamd).await;
-            let (rspamd_addr, rspamd_server) = serve(any, rspamd.clone(), serve_rspamd).await;
+            let clamd_down = Arc::<AtomicBool>::default();
+            let (clamd_addr, clamd_server) = serve(clamd.clone(), &clamd_down, serve_clamd).await;
+            let rspamd_down = Arc::<AtomicBool>::default();
+            let (rspamd_addr, rspamd_server) =
+                serve(rspamd.clone(), &rspamd_down, serve_rspamd).await;
             Self {
                 clamd,
                 rspamd,
+                clamd_down,
                 clamd_addr,
                 rspamd_url: format!("http://{rspamd_addr}"),
                 servers: [clamd_server, rspamd_server],
             }
         }
-        /// From now on nothing listens on clamd's port.
+        /// From now on clamd closes every connection without an answer, as one that is gone.
         pub async fn stop_clamd(&mut self) {
-            self.servers[0].abort();
-            (&mut self.servers[0]).await.ok();
+            self.clamd_down.store(true, Relaxed);
         }
         pub async fn start_clamd(&mut self) {
-            let (_, server) = serve(&self.clamd_addr, self.clamd.clone(), serve_clamd).await;
-            self.servers[0] = server;
+            self.clamd_down.store(false, Relaxed);
         }
         fn scanner(&self) -> Scanner {
             self.scanner_on(&Arc::default())
@@ -495,14 +500,19 @@ pub mod tests {
     }
 
     async fn serve<F: Future<Output = io::Result<()>> + Send + 'static>(
-        addr: &str,
         script: Script,
+        down: &Arc<AtomicBool>,
         call: impl Fn(Script, Act, TcpStream) -> F + Send + 'static,
     ) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let down = down.clone();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                if down.load(Relaxed) {
+                    drop(stream);
+                    continue;
+                }
                 // A broken call shows in what was recorded.
                 drop(tokio::spawn(call(script.clone(), script.act(), stream)));
             }
@@ -619,9 +629,20 @@ pub mod tests {
             ),
         )
     }
-    async fn refusing() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().to_string()
+    /// An address where nothing answers: each connection is closed at once. The port stays bound while the guard
+    /// lives, so no other test can take it. (A bound socket that doesn't listen would do on Linux, but macOS lets a
+    /// connection to one wait for its timeout.)
+    async fn refusing() -> (String, Held) {
+        let down = Arc::new(AtomicBool::new(true));
+        let (addr, server) = serve(Script::new(Hang), &down, serve_clamd).await;
+        (addr, Held(server))
+    }
+    /// Stops its server when dropped.
+    struct Held(JoinHandle<()>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
     }
     async fn message(size: usize) -> (Stored, Vec<u8>) {
         let line = "Received: x\r\n";
@@ -832,7 +853,8 @@ pub mod tests {
             assert_eq!(fakes.clamd.calls().len(), 1);
         }
         let mut fakes = Fakes::start().await;
-        fakes.clamd_addr = refusing().await;
+        let (refused, _held) = refusing().await;
+        fakes.clamd_addr = refused;
         let result = scan(&fakes.scanner(), &stored).await;
         assert_eq!(result.unwrap_err(), Unavailable);
     }
@@ -1061,7 +1083,8 @@ pub mod tests {
             assert_eq!(fakes.rspamd.calls().len(), 1);
         }
         let mut fakes = Fakes::start().await;
-        fakes.rspamd_url = format!("http://{}", refusing().await);
+        let (refused, _held) = refusing().await;
+        fakes.rspamd_url = format!("http://{refused}");
         let result = scan(&fakes.scanner(), &stored).await;
         assert_eq!(result.unwrap_err(), Unavailable);
     }
@@ -1243,10 +1266,11 @@ pub mod tests {
             let mut fakes = Fakes::start().await;
             fakes.clamd.script([pong.clone()]);
             fakes.rspamd.script([ping.clone()]);
+            let (refused, _held) = refusing().await;
             if clamd_down {
-                fakes.clamd_addr = refusing().await;
+                fakes.clamd_addr = refused;
             } else {
-                fakes.rspamd_url = format!("http://{}", refusing().await);
+                fakes.rspamd_url = format!("http://{refused}");
             }
             assert!(!fakes.scanner().probe().await);
         }

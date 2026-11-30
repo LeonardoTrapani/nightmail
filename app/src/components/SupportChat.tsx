@@ -1,16 +1,17 @@
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import { useLocation } from 'react-router'
-import { X } from 'lucide-react'
+import { ChevronDown, MessageCircleQuestionMark, X } from 'lucide-react'
 import { chunk } from '../lib/preloadable'
 import { usePhone } from '../lib/media'
 import { isTyping } from '../lib/hotkeys'
 import { readStorage, removeStorage, writeStorage } from '../lib/storage'
-import { Button, IconButton } from './ui'
+import { Button, Icon, IconButton } from './ui'
 import { NightmailMark } from './NightmailLogo'
 import { productName } from '../../../api/src/brand'
 
 // The support chat's Help controls and the panel's host, in the dashboard shell (AppShell) and on Get started, which has no
-// shell (onboarding). The panel's code loads once the page is idle (hover, focus or press warms it sooner); the
+// shell (onboarding). Help is the launcher in the page's bottom-right corner (SupportLauncher), on every signed-in page of a
+// hosted workspace; the chat docks right above it. The panel's code loads once the page is idle (hover, focus or press warms it sooner); the
 // conversation and its transport start when Help opens.
 //
 // Where it runs: every hosted workspace talks to the live support Worker; a self-hosted installation has no Help. Help is
@@ -34,9 +35,14 @@ function readMode(hosted: boolean, staff: boolean) {
   return { mode, resume: mode === 'live' && param?.startsWith('conv_') ? param : null }
 }
 
+// Whether Help's launcher is on screen, known while the shell first renders (before its page reads it): Overview's Latest
+// emails fits its rows above the room every page keeps for it (features/overview/latest.ts).
+let launcherShown = false
+export const supportLauncherShown = () => launcherShown
+
 export type SupportChat = ReturnType<typeof useSupportChat>
 export function useSupportChat({ hosted, staff }: { hosted: boolean; staff: boolean }) {
-  const [{ mode, resume }] = useState(() => readMode(hosted, staff))
+  const [{ mode, resume }] = useState(() => { const read = readMode(hosted, staff); launcherShown = Boolean(read.mode); return read })
   const [open, setOpen] = useState(Boolean(resume))
   const [used, setUsed] = useState(Boolean(resume))
   const [unread, setUnread] = useState(false)
@@ -53,11 +59,24 @@ export function useSupportChat({ hosted, staff }: { hosted: boolean; staff: bool
 }
 
 // What makes a control the chat's Help: it toggles the panel, warms its code first, and a dot marks a reply that arrived
-// while the chat was closed. The sidebar's Help row (AppShell); a phone or tablet opens the chat from More, and ⌘K finds it.
+// while the chat was closed. The corner's launcher (below); More on a phone or tablet, ⌘K and Get started's workspace
+// menu open the chat too.
 export function supportTriggerProps(chat: SupportChat) {
   return { id: 'support-trigger', className: 'support-trigger', 'aria-haspopup': 'dialog' as const, 'aria-expanded': chat.open, 'aria-controls': chat.used ? 'support-panel' : undefined,
     'aria-description': chat.unread && !chat.open ? 'New reply' : undefined, 'data-unread': chat.unread || undefined,
     onPointerEnter: chat.preload, onFocus: chat.preload, onPointerDown: chat.preload, onClick: () => chat.setOpen(!chat.open) }
+}
+
+// Help in the page's bottom-right corner: a primary button with Help's glyph and the word Help, raised on the popover
+// shadow, the same width in every state. The panel docks above it and grows out of it; while it is open the glyph turns
+// into a chevron that folds it away. Its name stays Help (aria-expanded says whether the chat is open), "Help, new reply"
+// while a reply waits. It comes after the page in the document, so Tab reaches it after the page's own controls, and the
+// open panel right after it.
+export function SupportLauncher({ chat }: { chat: SupportChat }) {
+  return <Button {...supportTriggerProps(chat)} aria-description={undefined} className="support-trigger support-launcher" variant="primary" aria-label={chat.unread && !chat.open ? 'Help, new reply' : 'Help'}>
+    <span className="support-launcher__icons" aria-hidden="true"><Icon icon={MessageCircleQuestionMark} size="lg" /><Icon icon={ChevronDown} size="lg" /></span>
+    <span className="support-launcher__label">Help</span>
+  </Button>
 }
 
 export function SupportHost({ chat }: { chat: SupportChat }) {

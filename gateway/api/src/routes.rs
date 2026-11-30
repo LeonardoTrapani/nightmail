@@ -835,7 +835,29 @@ the operation passes through.
 
 A Rust answer is counted in `health_minutes` as the TypeScript server counts it. The database is reached over TLS, always
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
-direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
+direct connections, never behind a pooler). A pooled connection closes after 30 s idle (NIGHTMAIL_DB_IDLE_MS, as
+node-postgres's idleTimeoutMillis) or 30 minutes after it was made (NIGHTMAIL_DB_LIFETIME_MS; node-postgres keeps one
+while it works). Still to come for the Rust rows: benchmark tooling.
+
+Every request, owned or not, meets these limits before it is routed:
+- A head of more than 16,384 bytes as sent (the request line and header lines with their padding and line endings) or
+  of more than 100 headers is answered 431 and the connection closes. Node counts its 16 KiB over fewer of the same bytes
+  (the target, header names and values) and keeps any number of headers, so a head between the two limits passes Node
+  but not this server: never one Node refuses.
+- At most NIGHTMAIL_MAX_CONNECTIONS (1,024) connections at once: past it nothing more is accepted until one ends, and
+  the next clients wait in the listen queue. Node takes any number.
+- A head must arrive within 30 s of the wait for it starting (a new connection, or the end of the previous response),
+  or the connection closes without an answer; Node allows 60 s, checks every 30 s, and answers 408.
+- Between requests a connection closes after 5 s without a byte, as Node's keepAliveTimeout; a request may take as long
+  as it takes.
+- A write the client leaves waiting for 60 s ends the connection; Node waits for as long as the client does.
+
+Every statement this server sends waits at most 5 seconds for a row or notification lock (55P03, answered 503
+DATABASE_UNAVAILABLE), where TypeScript waits for as long as the lock is held, and its answer at most 15 seconds: then
+the request is answered 503 DATABASE_UNAVAILABLE, never retried or passed through, while the statement is left to finish
+on its connection, which is closed after it. A send so answered may still have been admitted, as when the connection is
+lost mid-statement. Nothing bounds the statement on the database's side: a wait for a table lock (behind a migration)
+comes before the statement's own lock limit applies.
 
 sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
 claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
@@ -856,8 +878,8 @@ With NIGHTMAIL_RS_SENDS=hosted-screened, sendEmail runs TypeScript's own stateme
 the classifier (gateway/api/fixtures/hosted). Once the key's statement has run the request is answered here, every refusal
 and the daily limit's notice included: the minute budget is charged once. Its stated differences:
 - `warnings` as above.
-- A statement ends after 15 seconds (the admission's transaction as a whole) with 503 DATABASE_UNAVAILABLE, where
-  TypeScript waits for as long as it runs.
+- A statement is waited for 15 seconds, then answered 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as it
+  runs; a transaction it was in is rolled back with its connection.
 - A key an approval made is checked by getEmail's statement for such keys, not by TypeScript's own text.
 - The call records of one request are written together, its own and no other request's; records not written within 2.5
   seconds are dropped with a line, as TypeScript drops them.
@@ -1205,6 +1227,8 @@ pub(crate) mod tests {
         pub(crate) sends: bool,
         pub(crate) checkout: Duration,
         pub(crate) body_deadline: Duration,
+        /// How long a request waits for its statement's answer.
+        pub(crate) deadline: Duration,
         /// The minute now, as the guards read it.
         pub(crate) clock: fn() -> u64,
         /// The Hosted send (with `sends` off).
@@ -1217,6 +1241,7 @@ pub(crate) mod tests {
                 sends: true,
                 checkout: Duration::from_secs(10),
                 body_deadline: BODY_DEADLINE,
+                deadline: crate::db::STATEMENT_DEADLINE,
                 clock: || 7,
                 hosted: None,
             }
@@ -1270,6 +1295,8 @@ pub(crate) mod tests {
                 postgres: format!("postgres://api@{postgres}").parse().unwrap(),
                 pool: 1,
                 statements: config::Statements::Unnamed,
+                idle: Duration::from_secs(30),
+                lifetime: Duration::from_secs(1800),
             },
             rate_limit: 1200,
             account_issuer: "https://account.example".into(),
@@ -1285,7 +1312,9 @@ pub(crate) mod tests {
             owned: None,
         };
         let owned = Arc::new(Owned {
-            db: database(postgres).with_checkout(options.checkout),
+            db: database(postgres)
+                .with_checkout(options.checkout)
+                .with_deadline(options.deadline),
             hosted: options.hosted,
             settings,
             admission: Admission::default(),
@@ -1303,7 +1332,8 @@ pub(crate) mod tests {
         let address = listener.local_addr().unwrap();
         let never = std::future::pending();
         tokio::spawn(async move {
-            crate::server::serve(listener, router, never, Duration::ZERO).await;
+            let limits = crate::server::Limits::new(1024);
+            crate::server::serve(listener, router, never, Duration::ZERO, limits).await;
         });
         Server {
             address,

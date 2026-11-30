@@ -33,6 +33,14 @@ pub(crate) struct Script {
     /// No request is made: a verdict-cache hit.
     pub cached: bool,
     pub asked: AtomicBool,
+    /// Held, once asked, until let go.
+    pub hold: Option<Hold>,
+}
+
+/// Says when the screen is asked, and holds it until told.
+pub(crate) struct Hold {
+    pub entered: std::sync::Arc<tokio::sync::Notify>,
+    pub release: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Script {
@@ -46,6 +54,14 @@ impl Script {
             scores: scores.iter().map(|score| (*score).to_owned()).collect(),
             cached: false,
             asked: AtomicBool::new(false),
+            hold: None,
+        }
+    }
+
+    pub(super) async fn held(&self) {
+        if let Some(hold) = &self.hold {
+            hold.entered.notify_one();
+            hold.release.notified().await;
         }
     }
 

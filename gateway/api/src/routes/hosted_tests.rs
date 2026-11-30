@@ -6,10 +6,11 @@
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::types::Type;
 
@@ -18,7 +19,7 @@ use crate::auth::digest;
 use crate::db::hosted::{side_effects, statements};
 use crate::db::tests::{Reply, Seen, stand_in};
 use crate::db::{GRANT_GET_EMAIL, Statement};
-use crate::hosted::tests::{Script, case, deployed, fixture, loaded, production, vectors};
+use crate::hosted::tests::{Hold, Script, case, deployed, fixture, loaded, production, vectors};
 use crate::hosted::{Hosted, Settings};
 use crate::proxy::tests::{WAIT, exchange, values};
 use crate::send;
@@ -1381,4 +1382,91 @@ async fn bring_your_own_mail_is_never_asked_about() {
     );
     let asked = server.owned.hosted.as_ref().unwrap().asked();
     assert_eq!(asked.map(|asked| asked.load(Ordering::SeqCst)), Some(false));
+}
+
+/// No database connection is taken while the classifier is asked, with a key (its claim committed) or without.
+#[tokio::test]
+async fn no_connection_is_held_while_the_classifier_is_asked() {
+    for key in [None, Some("k")] {
+        let mut replies = vec![working()];
+        replies.extend(key.map(|_| claim(None)));
+        replies.extend([
+            precheck(&shared(), None),
+            nothing(),
+            limits(),
+            nothing(),
+            admission(&shared(), None),
+            nothing(),
+            nothing(),
+        ]);
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let mut script = Script::new("reject", &["0.01"]);
+        script.hold = Some(Hold {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let server = serving(replies, production(), script).await;
+        let address = server.address;
+        let sent = tokio::spawn(async move { exchange(address, &post(BODY, key)).await });
+        timeout(WAIT, entered.notified()).await.unwrap();
+        assert_eq!(server.owned.db.connections(), 1);
+        assert_eq!(server.owned.db.taken(), 0);
+        release.notify_one();
+        assert_eq!(read(&sent.await.unwrap()).0, 202);
+    }
+}
+
+/// A statement past its deadline inside the admission's transaction: 503, and its connection never goes back to the pool.
+/// It stays out, its transaction open behind the running statement, and is closed once Postgres has answered; the next
+/// request has a connection of its own.
+#[tokio::test]
+async fn a_statement_past_its_deadline_in_a_transaction_gives_its_connection_up() {
+    let (letgo, held) = oneshot::channel();
+    let replies = vec![
+        working(),
+        claim(None),
+        precheck(&shared(), None),
+        nothing(),
+        limits(),
+        nothing(),
+        Reply::Held(held),
+        // The next request's, on a new connection.
+        row(vec![credential(WORKSPACE, r#"["read"]"#, Some(1), None)]),
+    ];
+    let (postgres, statements) = stand_in(replies).await;
+    let options = Options {
+        sends: false,
+        hosted: Some(Hosted::scripted(
+            production(),
+            Script::new("reject", &["0.01"]),
+        )),
+        deadline: Duration::from_secs(2),
+        checkout: Duration::from_secs(1),
+        ..Options::default()
+    };
+    let mut server = serve_on(postgres, statements, options).await;
+    let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+    let (status, head, body) = read(&answer);
+    assert_eq!(status, 503, "{body}");
+    assert!(code_is(body, "DATABASE_UNAVAILABLE"));
+    // Its one connection is still behind the statement, so the release had none; the claim stays pending.
+    assert_eq!(steps(head).last().unwrap(), "release-db");
+    assert_eq!(server.owned.db.taken(), 1);
+    let names = sequence(&mut server, 10).await;
+    assert_eq!(&names[8..], ["BEGIN", "admission-counted"]);
+    assert!(server.statements.try_recv().is_err());
+    letgo.send(()).unwrap();
+    // The empty query sent behind the statement, then the connection ends without COMMIT.
+    assert_eq!(sequence(&mut server, 1).await, [""]);
+    timeout(WAIT, async {
+        while server.owned.db.connections() > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (status, ..) = read(&exchange(server.address, &post(BODY, None)).await);
+    assert_eq!(status, 403);
+    assert_eq!(sequence(&mut server, 1).await, ["credential"]);
+    none_now(&mut server);
 }

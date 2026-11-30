@@ -1,14 +1,14 @@
 /* The support chat (SupportPanel.tsx). Borderless: one solid overlay surface on a soft drop, no edge line or inner rule;
-   spacing separates the header, the conversation and the message box. Desktop: a card docked in the page's bottom-right
-   corner (Help is the sidebar's row); the page stays usable beside it. Phone: a sheet above the tab bar. Motion is micro only: the
+   spacing separates the header, the conversation and the message box. Desktop: a card docked right above Help, the
+   launcher in the page's bottom-right corner (styles/app.css), growing out of it; the page stays usable beside it. Phone: a sheet above the tab bar. Motion is micro only: the
    panel's open and close, entrances, the caret, the status line's dot, sheen and labels. Under reduced motion each
    keeps a short fade and loses its travel. */
-.support-panel { --rest: max(var(--launcher-inset), calc(var(--keyboard-inset, 0px) + var(--space-8))); position: fixed; right: var(--launcher-inset); bottom: var(--rest); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - var(--sidebar-width) - 2 * var(--launcher-inset))); height: min(640px, calc(100dvh - var(--rest) - 84px)); overflow: hidden; --support-bg: var(--color-overlay-surface, var(--color-layer-1)); background: var(--support-bg); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-dialog); outline: none; transform-origin: right bottom; opacity: 0; transform: translateY(6px) scale(.97); visibility: hidden; transition: opacity 140ms ease-out, transform 160ms ease-out, visibility 0s 160ms; }
+.support-panel { --rest: max(var(--help-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))); position: fixed; right: var(--help-right); bottom: var(--rest); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - var(--sidebar-width) - 2 * var(--launcher-inset))); height: min(640px, calc(100dvh - var(--rest) - 84px)); overflow: hidden; --support-bg: var(--color-overlay-surface, var(--color-layer-1)); background: var(--support-bg); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-dialog); outline: none; transform-origin: calc(100% - var(--help-width) / 2) calc(100% + var(--space-12) + var(--help-size) / 2); opacity: 0; transform: translateY(6px) scale(.97); visibility: hidden; transition: opacity 140ms ease-out, transform 160ms ease-out, visibility 0s 160ms; }
 .support-panel[data-open] { opacity: 1; transform: none; visibility: visible; transition: opacity 180ms var(--ease-out-strong), transform 260ms var(--ease-out-strong), visibility 0s; }
 @starting-style { .support-panel[data-open] { opacity: 0; transform: translateY(6px) scale(.97); } }
-/* A tablet (the compact shell, wider than a phone): Help is in the top bar, so the card hangs from under it on the right,
-   above the tab bar. */
-.app-shell--compact .support-panel:not(.support-panel--sheet) { inset: calc(var(--mobile-bar-height) + env(safe-area-inset-top)) var(--page-inset) max(calc(var(--tab-bar-height) + env(safe-area-inset-bottom) + var(--page-inset)), calc(var(--keyboard-inset, 0px) + var(--page-inset))) auto; width: min(400px, calc(100vw - 2 * var(--page-inset))); height: auto; max-height: 720px; transform-origin: right top; }
+/* A tablet (the compact shell, wider than a phone): the card stands on the launcher, above the tab bar, and reaches up to
+   the top bar at most. */
+.app-shell--compact .support-panel:not(.support-panel--sheet) { inset: auto var(--help-right) max(var(--help-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))) auto; width: min(400px, calc(100vw - 2 * var(--help-right))); height: min(720px, calc(100dvh - var(--mobile-bar-height) - env(safe-area-inset-top) - var(--space-12) - max(var(--help-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))))); max-height: none; }
 
 /* Phone: a full-height sheet resting on the tab bar (which stays in reach), above the keyboard while typing. Get started
    has no tab bar: the sheet rests on the screen's bottom edge. */

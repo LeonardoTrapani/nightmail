@@ -2,32 +2,32 @@
 //! (gateway/api/fixtures/hosted/statements, manifest.json), and how each is sent. Nothing here decides anything: a
 //! statement's answer is read into what it says and no more.
 //!
-//! Deadlines. Every statement sent alone has [STATEMENT] after its connection (at most 10 s of waiting, CHECKOUT_TIMEOUT);
-//! the admission's transaction has both as a whole, from BEGIN's wait to COMMIT's answer; the call records' transaction has TypeScript's own limits
-//! (2 s, lock waits 1.5 s, given up on after 2.5 s in all). Past a deadline the connection is closed, never reused: an
-//! open transaction is rolled back with it. No connection is held while the classifier is asked: each statement takes
-//! one and gives it back.
+//! Deadlines. Every statement, alone or in a transaction, and BEGIN, COMMIT and ROLLBACK, waits for its answer as any other
+//! here does (db.rs Database::answered). Past it the connection is abandoned (db.rs abandon): it never goes back to the
+//! pool, and is closed once Postgres has answered behind the statement still running, which rolls an open transaction
+//! back. The call records' transaction has TypeScript's own limits besides (2 s, lock waits 1.5 s, given up on after
+//! 2.5 s in all, its connection abandoned alike). No connection is held while the classifier is asked: each statement
+//! takes one and gives it back.
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use deadpool_postgres::Object;
 use serde_json::Value;
+use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{Json, ToSql, Type};
 
 use super::{
-    Database, GRANT_GET_EMAIL, Statement, column, failure, key_columns, settled, unavailable,
+    Database, GRANT_GET_EMAIL, Statement, abandon, column, failure, key_columns, unavailable,
 };
 use crate::auth::KeyRow;
 use crate::clock;
 use crate::config;
 use crate::respond::Failure;
 
-/// How long a statement sent alone, and the admission's transaction, may take once a connection is there.
-const STATEMENT: Duration = Duration::from_secs(15);
 /// api/src/screening/calls.ts WRITE_MS, LOCK_MS and WAIT_MS.
 const WRITE_MS: &str = "2000";
 const LOCK_MS: &str = "1500";
@@ -245,21 +245,6 @@ fn admitted(rows: &[Row]) -> Result<Admitted, Failure> {
 }
 
 impl Database {
-    /// One statement sent alone, once.
-    async fn alone(
-        &self,
-        statement: &Statement,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, Failure> {
-        let connection = self.connection().await?;
-        let Ok(rows) = timeout(STATEMENT, self.send(&connection, statement, values)).await else {
-            late(statement.name);
-            drop(Object::take(connection));
-            return Err(unavailable());
-        };
-        settled(connection, rows)
-    }
-
     pub(crate) async fn hosted_credential(
         &self,
         rate_limit: i32,
@@ -271,11 +256,11 @@ impl Database {
             Some((path, key)) => {
                 let values: [&(dyn ToSql + Sync); 5] =
                     [&rate_limit, &key_hash, &path, &key, &clock];
-                self.alone(&CREDENTIAL_KEY, &values).await?
+                self.query(&CREDENTIAL_KEY, &values).await?
             }
             None => {
                 let values: [&(dyn ToSql + Sync); 3] = [&rate_limit, &key_hash, &clock];
-                self.alone(&CREDENTIAL, &values).await?
+                self.query(&CREDENTIAL, &values).await?
             }
         };
         let credential = |row| {
@@ -306,7 +291,7 @@ impl Database {
             &Json(&key.permissions),
             &Json(&key.domains),
         ];
-        let rows = self.alone(&GRANT_GET_EMAIL, &values).await?;
+        let rows = self.query(&GRANT_GET_EMAIL, &values).await?;
         Ok(!rows.is_empty())
     }
 
@@ -323,7 +308,7 @@ impl Database {
             &scope.key,
             &hash,
         ];
-        let rows = self.alone(&CLAIM, &values).await?;
+        let rows = self.query(&CLAIM, &values).await?;
         let row = rows.first().ok_or_else(Failure::internal)?;
         column(row, "state")
     }
@@ -335,7 +320,7 @@ impl Database {
         policy: &Value,
     ) -> Result<Precheck, Failure> {
         let values: [&(dyn ToSql + Sync); 4] = [&workspace, actor, policy, &workspace];
-        let rows = self.alone(&PRECHECK, &values).await?;
+        let rows = self.query(&PRECHECK, &values).await?;
         let row = rows.first().ok_or_else(Failure::internal)?;
         let probation: Option<String> = column(row, "probation")?;
         Ok(Precheck {
@@ -351,7 +336,7 @@ impl Database {
         workspace: &str,
     ) -> Result<Vec<Value>, Failure> {
         let values: [&(dyn ToSql + Sync); 2] = [recipients, &workspace];
-        let rows = self.alone(&ELIGIBILITY, &values).await?;
+        let rows = self.query(&ELIGIBILITY, &values).await?;
         let recipient = |row: &Row| {
             let (email, reason): (String, String) = (column(row, "email")?, column(row, "reason")?);
             Ok(serde_json::json!({ "ord": 0, "email": email, "reason": reason }))
@@ -365,14 +350,14 @@ impl Database {
         judged: &Value,
     ) -> Result<(), Failure> {
         let values: [&(dyn ToSql + Sync); 2] = [&workspace, judged];
-        self.alone(&SCREEN_REJECTED, &values).await.map(drop)
+        self.query(&SCREEN_REJECTED, &values).await.map(drop)
     }
 
     /// The call records, in their own transaction under TypeScript's own limits (calls.ts flushScreenCalls).
     pub(crate) async fn hosted_screen_calls(&self, records: &Value) -> Result<(), Unwritten> {
         let until = Instant::now() + CALLS_WAIT;
         let written = async {
-            let mut transaction = self.hosted_begin(until).await?;
+            let mut transaction = self.hosted_begin().await?;
             let limits: [&(dyn ToSql + Sync); 2] = [&WRITE_MS, &LOCK_MS];
             let before = transaction.query(&SCREEN_CALLS_SETTINGS, &limits).await;
             let before = match before.and_then(restored) {
@@ -401,7 +386,7 @@ impl Database {
     pub(crate) async fn hosted_release(&self, scope: Scope<'_>) -> Result<(), Failure> {
         let values: [&(dyn ToSql + Sync); 4] =
             [&scope.workspace, &scope.actor, &scope.path, &scope.key];
-        self.alone(&CLAIM_RELEASE, &values).await.map(drop)
+        self.query(&CLAIM_RELEASE, &values).await.map(drop)
     }
 
     /// The admission without an Idempotency-Key: one statement, committed with its answer.
@@ -409,33 +394,16 @@ impl Database {
         &self,
         admitting: &Admitting<'_>,
     ) -> Result<Admitted, Failure> {
-        let connection = self.connection().await?;
-        let statement = admitting.statement();
         let values = AdmissionValues::new(admitting);
-        let values = values.list();
-        let sent = self.send(&connection, statement, &values);
-        let Ok(rows) = timeout(STATEMENT, sent).await else {
-            late(statement.name);
-            drop(Object::take(connection));
-            return Err(unavailable());
-        };
-        admitted(&settled(connection, rows)?)
+        let rows = self.query(admitting.statement(), &values.list()).await?;
+        admitted(&rows)
     }
 
-    /// BEGIN, for the admission with an Idempotency-Key.
-    pub(crate) async fn hosted_begin_admission(&self) -> Result<Transaction<'_>, Failure> {
-        self.hosted_begin(Instant::now() + super::CHECKOUT_TIMEOUT + STATEMENT)
-            .await
-    }
-
-    async fn hosted_begin(&self, until: Instant) -> Result<Transaction<'_>, Failure> {
-        let connection = timeout_at(until, self.connection())
-            .await
-            .map_err(|_| unavailable())??;
+    /// BEGIN on a connection of its own.
+    pub(crate) async fn hosted_begin(&self) -> Result<Transaction<'_>, Failure> {
         let mut transaction = Transaction {
             database: self,
-            connection: Some(connection),
-            until,
+            connection: Some(self.connection().await?),
         };
         transaction.command("BEGIN").await?;
         Ok(transaction)
@@ -451,7 +419,7 @@ impl Database {
         let values: [&(dyn ToSql + Sync); 8] = [
             &id, &workspace, &KIND, &dedupe, &data, &workspace, &workspace, &KIND,
         ];
-        self.alone(&LIMIT_NOTICE, &values).await.map(drop)
+        self.query(&LIMIT_NOTICE, &values).await.map(drop)
     }
 
     /// The operators' card for the same (operator/alerts.ts dailyLimitAlert): one recipient incoming, none marketing.
@@ -478,12 +446,12 @@ impl Database {
             &PREFIX,
             &"1 day",
         ];
-        self.alone(&LIMIT_OPERATOR_CARD, &values).await.map(drop)
+        self.query(&LIMIT_OPERATOR_CARD, &values).await.map(drop)
     }
 
     /// The dispatcher's wake (server.ts runtime.dispatch).
     pub(crate) async fn hosted_wake(&self, key: &str) -> Result<(), Failure> {
-        self.alone(&WAKE, &[&key]).await.map(drop)
+        self.query(&WAKE, &[&key]).await.map(drop)
     }
 }
 
@@ -491,10 +459,6 @@ impl Database {
 fn restored(rows: Vec<Row>) -> Result<(String, String), Failure> {
     let row = rows.first().ok_or_else(Failure::internal)?;
     Ok((column(row, "statement")?, column(row, "lock")?))
-}
-
-fn late(statement: &'static str) {
-    tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement);
 }
 
 /// The admission's parameters that must outlive its sending.
@@ -533,11 +497,12 @@ impl<'a> AdmissionValues<'a> {
     }
 }
 
-/// An open transaction on a connection of its own. Dropped before it ended, its connection is closed, which rolls it back.
+/// An open transaction on a connection of its own. Its connection goes back to the pool only after COMMIT or ROLLBACK
+/// answered; whatever else ends it (an error after which it is not rolled back, a deadline, its request dropped)
+/// abandons the connection, which closes it and so rolls the transaction back.
 pub(crate) struct Transaction<'d> {
     database: &'d Database,
     connection: Option<Object>,
-    until: Instant,
 }
 
 impl Transaction<'_> {
@@ -549,37 +514,35 @@ impl Transaction<'_> {
         let Some(connection) = &self.connection else {
             return Err(Failure::internal());
         };
-        let sent = self.database.send(connection, statement, values);
-        match timeout_at(self.until, sent).await {
-            Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(error)) => {
-                // As settled: a connection whose cache the server no longer knows is never used again.
+        match self.database.answered(connection, statement, values).await {
+            Some(Ok(rows)) => Ok(rows),
+            Some(Err(error)) => {
+                // As Database::query: a connection whose cache the server no longer knows is never used again.
                 if error.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-                    self.close();
+                    self.give_up();
                 }
                 Err(failure(&error))
             }
-            Err(_) => {
-                late(statement.name);
-                self.close();
+            None => {
+                self.give_up();
                 Err(unavailable())
             }
         }
     }
 
-    async fn command(&mut self, command: &str) -> Result<(), Failure> {
+    async fn command(&mut self, command: &'static str) -> Result<(), Failure> {
         let Some(connection) = &self.connection else {
             return Err(Failure::internal());
         };
-        let sent = timeout_at(self.until, connection.batch_execute(command)).await;
-        match sent {
+        match timeout(self.database.deadline, connection.batch_execute(command)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
-                self.close();
+                self.give_up();
                 Err(failure(&error))
             }
             Err(_) => {
-                self.close();
+                tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = command);
+                self.give_up();
                 Err(unavailable())
             }
         }
@@ -621,8 +584,14 @@ impl Transaction<'_> {
         }
     }
 
-    fn close(&mut self) {
-        if let Some(connection) = self.connection.take() {
+    fn give_up(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        // A task of its own waits behind what may still run; without a runtime (it is ending) the connection just closes.
+        if Handle::try_current().is_ok() {
+            abandon(connection);
+        } else {
             drop(Object::take(connection));
         }
     }
@@ -630,7 +599,7 @@ impl Transaction<'_> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
-        self.close();
+        self.give_up();
     }
 }
 
