@@ -1,5 +1,5 @@
 //! The classifier client against a loopback fake driven by gateway/api/fixtures/hosted/classifier.json and the vectors:
-//! the answer table, the failover cases and the breaker's steps over the wire, the request bytes and headers, the
+//! the answer table over the wire, the one classifier asked, the request bytes and headers, the
 //! deadline, the cap, redirects, TLS, what this stack refuses, the bounds, the windows, the cache, the lines and the
 //! configuration. No test
 //! depends on how fast the machine is: a deadline is asserted as "not before", every other wait is generous.
@@ -47,6 +47,8 @@ enum Reply {
     Slow(Vec<Vec<u8>>, Duration),
     /// These bytes once `n` requests are in flight at once, or all `m` expected have arrived.
     Gate(usize, usize, Vec<u8>),
+    /// These bytes once the semaphore lets one more through.
+    When(Arc<Semaphore>, Vec<u8>),
     /// These bytes after a pause.
     Late(Duration, Vec<u8>),
 }
@@ -217,6 +219,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or_default();
             stream.write_all(&bytes).await.unwrap_or_default();
         }
+        Reply::When(gate, bytes) => {
+            gate.acquire().await.unwrap().forget();
+            stream.write_all(&bytes).await.unwrap_or_default();
+        }
         Reply::Late(pause, bytes) => {
             sleep(pause).await;
             stream.write_all(&bytes).await.unwrap_or_default();
@@ -247,26 +253,15 @@ fn configured(vars: &[(&str, &str)]) -> Box<Settings> {
 /// policy-prod.json: Jev alone, at a fake.
 fn jev_alone(jev: &Fake) -> Box<Settings> {
     let mut settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
-    settings.primary.endpoint.via = Some(jev.address);
-    settings.primary.endpoint.plain = true;
+    settings.transport.endpoint.via = Some(jev.address);
+    settings.transport.endpoint.plain = true;
     settings
 }
 
-/// classifier.json failover.configuration: JevF first, Jev as the fallback, each at a fake.
-fn jevf_first(jevf: &Fake, jev: &Fake) -> Box<Settings> {
-    let mut settings = configured(&[("TYPESAFE_API_KEY", KEY), ("JEVF_API_KEY", "jevf-key")]);
-    settings.primary.endpoint.via = Some(jevf.address);
-    settings.primary.endpoint.plain = true;
-    let fallback = settings.fallback.as_mut().unwrap();
-    fallback.endpoint.via = Some(jev.address);
-    fallback.endpoint.plain = true;
-    settings
-}
-
-/// A client with deadlines no loaded machine reaches; a test of a deadline sets the real one for the request it stalls.
+/// A client with a deadline no loaded machine reaches; a test of a deadline sets the real one for the request it stalls.
 fn client(settings: Box<Settings>) -> Client {
     crypto();
-    Client::new(settings).unwrap().with_deadlines(LONG, LONG)
+    Client::new(settings).unwrap().with_deadline(LONG)
 }
 
 /// The real deadline for a request the fake stalls, a long one otherwise.
@@ -287,16 +282,11 @@ fn standard() -> Facts<'static> {
     }
 }
 
-/// Whether each fake was asked and each request got as far as the recorded one: to its status, or to none.
-fn got_to(fakes: &[&Fake], screened: &Screened, calls: &Value) -> bool {
-    let calls = calls.as_array().unwrap();
-    fakes.iter().all(|fake| fake.seen().len() == 1)
-        && screened.records.len() == calls.len()
-        && screened
-            .records
-            .iter()
-            .zip(calls)
-            .all(|(record, call)| json!(record.http_status) == call["http_status"])
+/// Whether the fake was asked and the request got as far as the recorded one: to its status, or to none.
+fn got_to(fake: &Fake, screened: &Screened, calls: &Value) -> bool {
+    fake.seen().len() == 1
+        && screened.records.len() == 1
+        && json!(screened.records[0].http_status) == calls[0]["http_status"]
 }
 
 fn hosted() -> Policy {
@@ -319,7 +309,7 @@ fn minimal() -> Mail<'static> {
     }
 }
 
-/// classifier.json responses.requestBody: the mail every recorded answer, failover case and breaker step screened.
+/// classifier.json responses.requestBody: the mail every recorded answer screened.
 fn recorded_mail() -> Screenable<'static> {
     let send = fixture("classifier.json")["responses"]["requestBody"]["send"].clone();
     let body: Value = serde_json::from_str(send.as_str().unwrap()).unwrap();
@@ -464,6 +454,13 @@ async fn every_answer_in_the_table_over_the_wire() {
     let classifier = fixture("classifier.json");
     let table = classifier["responses"]["table"].as_array().unwrap();
     assert_eq!(table.len(), 44);
+    // Recorded with one classifier, Jev: one request a row.
+    for row in table {
+        assert_eq!(row["call"].as_array().unwrap().len(), 1);
+        let lines = row["logs"].as_array().unwrap();
+        let calls = lines.iter().filter(|l| l["code"] == "CONTENT_SCREEN_CALL");
+        assert!(calls.into_iter().all(|l| l["classifier"] == "jev"));
+    }
     let mail = recorded_mail();
     for row in table {
         let name = row["name"].as_str().unwrap();
@@ -474,11 +471,11 @@ async fn every_answer_in_the_table_over_the_wire() {
         let (screened, jev, took) = loop {
             let jev = fake().await;
             jev.push(reply_of(&row["answer"]));
-            let client = client(jev_alone(&jev)).with_deadlines(deadline, LONG);
+            let client = client(jev_alone(&jev)).with_deadline(deadline);
             let started = Instant::now();
             let screened = client.screen(&mail, &hosted(), &call("ws_1")).await;
             let took = started.elapsed();
-            if !stalls || deadline > LONG || got_to(&[&jev], &screened, &row["call"]) {
+            if !stalls || deadline > LONG || got_to(&jev, &screened, &row["call"]) {
                 break (screened, jev, took);
             }
             deadline *= 2;
@@ -522,147 +519,6 @@ async fn every_answer_in_the_table_over_the_wire() {
         assert_eq!(jev.seen().len(), 1, "{name}");
         received_as_recorded(&jev, "jev");
     }
-}
-
-/// What a step's call names makes the fake do.
-fn reply_named(call: &str) -> Reply {
-    match call {
-        "ok" => Reply::Raw(score("0.01")),
-        "timeout" => Reply::Stall,
-        "network" => Reply::Close,
-        "invalid" => Reply::Raw(ok("{\"answers\":{\"harm\":{\"noul\":2}}}")),
-        http => {
-            let status = http.trim_start_matches("http_").trim_start_matches("HTTP ");
-            Reply::Raw(answer(&format!("{status} X"), "", "upstream"))
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_failover_case_over_the_wire() {
-    let failover = fixture("classifier.json")["failover"].clone();
-    let cases = failover["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 19);
-    let mail = recorded_mail();
-    for case in cases {
-        let label = case["primary"].as_str().unwrap();
-        let primary_stalls = label == "timeout"
-            || label == "body timeout"
-            || case["answer"].get("fail").is_some_and(|f| f != "network");
-        let backup_stalls = case.get("backup").is_some_and(|b| b == "timeout");
-        // As in the table: the real deadlines, longer ones only while this machine was too slow to reach the stall.
-        let mut times = 1;
-        let (screened, jevf, jev) = loop {
-            let (jevf, jev) = (fake().await, fake().await);
-            jevf.push(
-                case.get("answer")
-                    .map_or_else(|| reply_named(label), reply_of),
-            );
-            if let Some(backup) = case.get("backup").and_then(Value::as_str) {
-                jev.push(reply_named(backup));
-            }
-            let client = client(jevf_first(&jevf, &jev)).with_deadlines(
-                deadline_for(primary_stalls) * times,
-                deadline_for(backup_stalls) * times,
-            );
-            let screened = client.screen(&mail, &hosted(), &call("ws_1")).await;
-            let fakes = [&jevf, &jev];
-            let asked = &fakes[..case["classifiers"].as_array().unwrap().len()];
-            if !(primary_stalls || backup_stalls)
-                || times > 64
-                || got_to(asked, &screened, &case["callRecords"])
-            {
-                break (screened, jevf, jev);
-            }
-            times *= 2;
-        };
-        let asked: Vec<Value> = screened
-            .logs
-            .iter()
-            .filter_map(|l| l.fields.iter().find(|(n, _)| *n == "classifier"))
-            .map(|(_, v)| v.clone())
-            .collect();
-        let records: Vec<Value> = screened.records.iter().map(pinned).collect();
-        assert_eq!(
-            (json!(asked), result(&screened)),
-            (
-                case["classifiers"].clone(),
-                case["outcome"].as_str().unwrap()
-            ),
-            "{label}"
-        );
-        assert!(
-            same(&json!(records), &case["callRecords"]),
-            "{label}: {} != {}",
-            json!(records),
-            case["callRecords"]
-        );
-        let lines: Vec<Value> = screened.logs.iter().map(logged).collect();
-        assert!(
-            same(&json!(lines), &case["logs"]),
-            "{label}: {} != {}",
-            json!(lines),
-            case["logs"]
-        );
-        received_as_recorded(&jevf, "jevf");
-        received_as_recorded(&jev, "jev");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_breaker_takes_every_step_over_the_wire() {
-    let failover = fixture("classifier.json")["failover"].clone();
-    let steps = failover["breaker"].as_array().unwrap();
-    let (jevf, jev) = (fake().await, fake().await);
-    let clock = Arc::new(AtomicU64::new(1_000_000));
-    let time = clock.clone();
-    let client =
-        client(jevf_first(&jevf, &jev)).with_clock(Arc::new(move || time.load(Ordering::SeqCst)));
-    let mail = recorded_mail();
-    let (mut now, mut opened) = (1_000_000, 1_000_000);
-    for (i, step) in steps.iter().enumerate() {
-        let text = step["step"].as_str().unwrap();
-        let seconds = text
-            .split_once(" s ")
-            .filter(|(_, rest)| rest.starts_with("later") || rest.starts_with("after that"));
-        now = match seconds {
-            Some((n, _)) => opened + n.parse::<u64>().unwrap() * 1000,
-            None => now + 1000,
-        };
-        clock.store(now, Ordering::SeqCst);
-        for (classifier, call) in step["classifiers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(step["calls"].as_array().unwrap())
-        {
-            let fake = if classifier == "jevf" { &jevf } else { &jev };
-            fake.push(reply_named(call.as_str().unwrap()));
-        }
-        // A workspace per step: never a cached verdict.
-        let workspace = format!("ws_{i}");
-        let screened = client.screen(&mail, &hosted(), &call(&workspace)).await;
-        let asked: Vec<Value> = screened
-            .logs
-            .iter()
-            .filter_map(|l| l.fields.iter().find(|(n, _)| *n == "classifier"))
-            .map(|(_, v)| v.clone())
-            .collect();
-        assert_eq!(
-            (json!(asked), result(&screened)),
-            (
-                step["classifiers"].clone(),
-                step["outcome"].as_str().unwrap()
-            ),
-            "{text}"
-        );
-        if locked(&client.breaker).is_open() && asked.first().is_some_and(|a| a == "jevf") {
-            opened = now;
-        }
-    }
-    assert!(!locked(&client.breaker).is_open());
-    received_as_recorded(&jevf, "jevf");
-    received_as_recorded(&jev, "jev");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -790,7 +646,7 @@ async fn a_slow_body_is_read_and_a_stalled_one_times_out_not_before_the_deadline
     let pieces: Vec<Vec<u8>> = whole.chunks(7).map(<[u8]>::to_vec).collect();
     jev.push(Reply::Slow(pieces, Duration::from_millis(20)));
     let screened = client(jev_alone(&jev))
-        .with_deadlines(LONG, LONG)
+        .with_deadline(LONG)
         .screen(&mail, &hosted(), &call("ws_1"))
         .await;
     assert_eq!(result(&screened), "passed");
@@ -804,7 +660,7 @@ async fn a_slow_body_is_read_and_a_stalled_one_times_out_not_before_the_deadline
         ));
         let started = Instant::now();
         let screened = client(jev_alone(&jev))
-            .with_deadlines(deadline, LONG)
+            .with_deadline(deadline)
             .screen(&mail, &hosted(), &call("ws_1"))
             .await;
         assert!(started.elapsed() >= deadline);
@@ -830,8 +686,8 @@ async fn a_slow_body_is_read_and_a_stalled_one_times_out_not_before_the_deadline
 async fn a_connection_that_cannot_be_made_is_a_network_failure() {
     // Port 0: no connection can be made to it (refused on Linux, not available on macOS), and no port is taken or freed.
     let mut settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
-    settings.primary.endpoint.via = Some("127.0.0.1:0".parse().unwrap());
-    settings.primary.endpoint.plain = true;
+    settings.transport.endpoint.via = Some("127.0.0.1:0".parse().unwrap());
+    settings.transport.endpoint.plain = true;
     let screened = client(settings)
         .screen(
             &Screenable::new(minimal()).unwrap(),
@@ -851,13 +707,74 @@ async fn a_connection_that_cannot_be_made_is_a_network_failure() {
     );
 }
 
+// ----- One classifier ----------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_holds_and_nobody_else_is_asked() {
+    let long = Duration::from_millis(50);
+    for (reply, outcome) in [
+        (Reply::Close, "network"),
+        (Reply::Stall, "timeout"),
+        (Reply::Raw(answer("500 X", "", "")), "http_500"),
+        (Reply::Raw(answer("429 X", "", "")), "http_429"),
+        (Reply::Raw(answer("451 X", "", "")), "http_451"),
+        (Reply::Raw(ok("not JSON")), "invalid"),
+        (Reply::Raw(b"garbage\r\n\r\n".to_vec()), "unmapped"),
+    ] {
+        let (jev, other) = (fake().await, fake().await);
+        let (at, elsewhere) = (jev.address, other.address);
+        let mut settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
+        settings.transport.endpoint.plain = true;
+        // Every name but Jev's is the other's.
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let asked = names.clone();
+        let mut client = client(settings);
+        client.resolve = Arc::new(move |host, _| {
+            locked(&asked).push(host.to_owned());
+            Ok(vec![if host == "api.typesafe.ai" {
+                at
+            } else {
+                elsewhere
+            }])
+        });
+        // Five mails: enough for TypeScript's breaker, had it another classifier to turn to.
+        for n in 0..5 {
+            jev.push(reply.clone());
+            if outcome == "timeout" {
+                client.settings.deadline = long;
+            }
+            let who = format!("ws_{n}");
+            let screened = client
+                .screen(&recorded_mail(), &hosted(), &call(&who))
+                .await;
+            let outcomes: Vec<&str> = screened
+                .records
+                .iter()
+                .map(|r| r.outcome.as_str())
+                .collect();
+            assert_eq!((result(&screened), outcomes), ("held", vec![outcome]));
+            assert!(client_line(&screened, 0).get("failoverReason").is_none());
+        }
+        assert!(other.seen().is_empty(), "{outcome}");
+        assert!(locked(&names).iter().all(|name| name == "api.typesafe.ai"));
+        // And then the first is asked again, at once.
+        client.settings.deadline = LONG;
+        let before = locked(&jev.replies).len();
+        locked(&jev.replies).clear();
+        assert!(outcome == "timeout" || before == 0);
+        let screened = client
+            .screen(&recorded_mail(), &hosted(), &call("ws_5"))
+            .await;
+        assert_eq!(result(&screened), "passed", "{outcome}");
+    }
+}
+
 // ----- What this stack refuses (K2) --------------------------------------------------------------------------------
 
 const OK_BODY: &str = "{\"answers\":{\"harm\":{\"noul\":0.01}}}";
 
-/// The raw answers fetch and this stack may not read alike, and what a mail whose JevF gives one ends as: "passed" (JevF
-/// scored), "unmapped" (held, Jev not asked), or "failover" (Jev asked and scored). Each was run against node 24.16.0's
-/// fetch, whose own reading is beside it.
+/// The raw answers fetch and this stack may not read alike, and what a mail whose classifier gives one ends as: "passed",
+/// or held with this outcome recorded. Each was run against node 24.16.0's fetch, whose own reading is beside it.
 fn refusals() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     let head = |status: &str, headers: &str| {
         format!(
@@ -942,18 +859,20 @@ fn refusals() -> Vec<(&'static str, Vec<u8>, &'static str)> {
             "unmapped",
         ),
         (
-            "a key as the model",
-            answer_text("{\"model\":\"my-jevf-key\",\"answers\":{\"harm\":{\"noul\":0.01}}}"),
+            "the key in the model",
+            answer_text(
+                "{\"model\":\"my-fixture-classifier-key\",\"answers\":{\"harm\":{\"noul\":0.01}}}",
+            ),
             "unmapped",
         ),
         (
-            "the other key as the model",
+            "the key as the model",
             answer_text(
                 "{\"model\":\"fixture-classifier-ke\\u0079\",\"answers\":{\"harm\":{\"noul\":0.01}}}",
             ),
             "unmapped",
         ),
-        // fetch: refused (and TypeScript fails over), and this holds.
+        // fetch: refused (network, and held), and this holds.
         (
             "a value of 17,000",
             plain(&format!("x: {}\r\n", "v".repeat(17_000))),
@@ -1032,25 +951,25 @@ fn refusals() -> Vec<(&'static str, Vec<u8>, &'static str)> {
             "unmapped",
         ),
         // fetch: refused, and the same here: the connection was lost.
-        ("nothing", String::new(), "failover"),
+        ("nothing", String::new(), "network"),
         (
             "half a head",
             "HTTP/1.1 200 OK\r\ncontent-le".to_owned(),
-            "failover",
+            "network",
         ),
         (
             "a short body",
             plain("").replace(OK_BODY, "{\"answ"),
-            "failover",
+            "network",
         ),
-        ("half a chunk", chunked("ff\r\nBODY"), "failover"),
+        ("half a chunk", chunked("ff\r\nBODY"), "network"),
         // An answer, never read.
         (
             "500 in an encoding",
             head("500 X", "content-encoding: gzip\r\n"),
-            "failover",
+            "http_500",
         ),
-        ("599", head("599 X", ""), "failover"),
+        ("599", head("599 X", ""), "http_599"),
     ];
     rows.into_iter()
         .map(|(name, bytes, want)| (name, bytes.into_bytes(), want))
@@ -1062,30 +981,25 @@ fn answer_text(body: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_this_stack_refuses_holds_and_asks_nobody_else() {
+async fn what_this_stack_refuses_holds() {
     let mail = recorded_mail();
     for (name, bytes, want) in refusals() {
-        let (jevf, jev) = (fake().await, fake().await);
-        jevf.push(Reply::Raw(bytes));
-        let screened = client(jevf_first(&jevf, &jev))
+        let jev = fake().await;
+        jev.push(Reply::Raw(bytes));
+        let screened = client(jev_alone(&jev))
             .screen(&mail, &hosted(), &call("ws_1"))
             .await;
-        let outcomes: Vec<&str> = screened
-            .records
-            .iter()
-            .map(|r| r.outcome.as_str())
-            .collect();
-        let got = match (result(&screened), outcomes.as_slice(), jev.seen().len()) {
-            ("passed", ["ok"], 0) => "passed",
-            ("held", ["unmapped"], 0) => "unmapped",
-            ("passed", [_, "ok"], 1) => "failover",
+        assert_eq!((screened.records.len(), jev.seen().len()), (1, 1), "{name}");
+        let outcome = screened.records[0].outcome.as_str();
+        let got = match (result(&screened), outcome) {
+            ("passed", "ok") => "passed",
+            ("held", outcome) => outcome,
             _ => "something else",
         };
-        assert_eq!(got, want, "{name}: {outcomes:?} {:?}", screened.logs);
-        assert_eq!(jevf.seen().len(), 1, "{name}");
+        assert_eq!(got, want, "{name}: {:?}", screened.logs);
         assert_eq!(
             client_line(&screened, 0)["outcome"],
-            json!(outcomes[0]),
+            json!(outcome),
             "{name}"
         );
     }
@@ -1096,106 +1010,45 @@ fn client_line(screened: &Screened, at: usize) -> Value {
     Value::Object(fields.map(|(n, v)| ((*n).to_owned(), v.clone())).collect())
 }
 
-/// A client whose primary's breaker is open, one second before its next probe; its clock.
-async fn opened(jevf: &Fake, jev: &Fake) -> (Client, Arc<AtomicU64>) {
-    let clock = Arc::new(AtomicU64::new(1_000_000));
-    let time = clock.clone();
-    let client =
-        client(jevf_first(jevf, jev)).with_clock(Arc::new(move || time.load(Ordering::SeqCst)));
-    for n in 0..3 {
-        jevf.push(Reply::Close);
-        let screened = client
-            .screen(&recorded_mail(), &hosted(), &call(&format!("open_{n}")))
-            .await;
-        assert_eq!((result(&screened), screened.records.len()), ("passed", 2));
-    }
-    assert!(locked(&client.breaker).is_open());
-    clock.store(1_059_999, Ordering::SeqCst);
-    let screened = client
-        .screen(&recorded_mail(), &hosted(), &call("still_open"))
-        .await;
-    assert_eq!((result(&screened), jevf.seen().len()), ("passed", 3));
-    clock.store(1_060_000, Ordering::SeqCst);
-    (client, clock)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unmapped_answer_leaves_the_breaker_as_it_was() {
-    // A probe: released, so the next mail probes at once, and the breaker is open until one answers.
-    let (jevf, jev) = (fake().await, fake().await);
-    let (client_open, _) = opened(&jevf, &jev).await;
-    for n in 0..2 {
-        jevf.push(Reply::Raw(b"garbage\r\n\r\n".to_vec()));
-        let screened = client_open
-            .screen(&recorded_mail(), &hosted(), &call(&format!("ws_{n}")))
-            .await;
-        assert_eq!((result(&screened), jevf.seen().len()), ("held", 4 + n));
-        assert!(locked(&client_open.breaker).is_open());
-    }
-    let screened = client_open
-        .screen(&recorded_mail(), &hosted(), &call("ws_2"))
-        .await;
-    assert_eq!((result(&screened), jevf.seen().len()), ("passed", 6));
-    assert!(!locked(&client_open.breaker).is_open());
-    // Closed: neither a failure (two and two unmapped do not open it) nor a success (the third failure does).
-    let (jevf, jev) = (fake().await, fake().await);
-    let closed = client(jevf_first(&jevf, &jev));
-    for (n, reply) in [
-        Reply::Close,
-        Reply::Close,
-        Reply::Raw(b"garbage\r\n\r\n".to_vec()),
-        Reply::Raw(b"garbage\r\n\r\n".to_vec()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        jevf.push(reply);
-        let _screened = closed
-            .screen(&recorded_mail(), &hosted(), &call(&format!("ws_{n}")))
-            .await;
-        assert!(!locked(&closed.breaker).is_open(), "{n}");
-    }
-    jevf.push(Reply::Close);
-    let _screened = closed
-        .screen(&recorded_mail(), &hosted(), &call("ws_4"))
-        .await;
-    assert!(locked(&closed.breaker).is_open());
-}
-
 // ----- A screen nobody waits for any more, and windows that fail (K1) ----------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_screen_releases_what_it_held() {
-    let (jevf, jev) = (fake().await, fake().await);
-    let (client, _) = opened(&jevf, &jev).await;
-    jevf.push(Reply::Stall);
+    let jev = fake().await;
+    let client = client(jev_alone(&jev));
+    jev.push(Reply::Stall);
     {
         let mail = recorded_mail();
         let (policy, who) = (hosted(), call("ws_1"));
         let mut screen = pin!(client.screen(&mail, &policy, &who));
-        // Until the probe is in flight, then dropped.
+        // Until its request is in flight, then dropped.
         tokio::select! {
             _ = &mut screen => panic!("answered"),
-            () = async {
-                while jevf.seen().len() < 4 {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            } => {}
+            () = asked(&jev, 1) => {}
         }
         assert_eq!(client.in_flight.load(Ordering::SeqCst), 1);
-        // While it is in flight another mail asks Jev.
-        let mail = recorded_mail();
-        let other = client.screen(&mail, &policy, &call("ws_2")).await;
-        assert_eq!((result(&other), jevf.seen().len()), ("passed", 4));
+        assert_eq!(locked(&client.shares)["ws_1"].0, 1);
     }
+    nothing_held(&client);
+    let next = client
+        .screen(&recorded_mail(), &hosted(), &call("ws_1"))
+        .await;
+    assert_eq!((result(&next), jev.seen().len()), ("passed", 2));
+}
+
+/// Until the fake has had this many requests.
+async fn asked(fake: &Fake, requests: usize) {
+    while fake.seen().len() < requests {
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Nothing in flight, waited for or held.
+fn nothing_held(client: &Client) {
     assert_eq!(client.in_flight.load(Ordering::SeqCst), 0);
     assert_eq!(client.exchanges.available_permits(), EXCHANGES);
-    assert!(locked(&client.flights).is_empty());
-    let next = client
-        .screen(&recorded_mail(), &hosted(), &call("ws_3"))
-        .await;
-    assert_eq!((result(&next), jevf.seen().len()), ("passed", 5));
-    assert!(!locked(&client.breaker).is_open());
+    assert!(locked(&client.verdicts).flights.is_empty());
+    assert!(locked(&client.shares).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1224,11 +1077,11 @@ async fn a_screen_waiting_on_a_dropped_one_asks_for_itself() {
         (result(&screened), screened.records.len(), jev.seen().len()),
         ("passed", 1, 2)
     );
-    assert!(locked(&client.flights).is_empty());
+    assert!(locked(&client.verdicts).flights.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_window_ends_recorded_and_reaches_the_breaker_though_one_failed() {
+async fn every_window_ends_recorded_though_one_failed() {
     let text = "x".repeat(60_000);
     let mail = long_mail(&text);
     // Jev alone: the first answer fails its mail; the other workers ask the remaining windows, as TypeScript's do.
@@ -1246,28 +1099,17 @@ async fn every_window_ends_recorded_and_reaches_the_breaker_though_one_failed() 
         .filter(|r| r.outcome == "http_503")
         .count();
     assert_eq!((failed, alone.in_flight.load(Ordering::SeqCst)), (1, 0));
-    // JevF and Jev both failing four windows: four workers, four windows, eight records, and JevF's breaker open.
-    let (jevf, jev) = (fake().await, fake().await);
-    for _ in 0..8 {
-        jevf.push(Reply::Close);
-        jev.push(Reply::Raw(answer("500 X", "", "")));
-    }
-    let first = client(jevf_first(&jevf, &jev));
-    let screened = first.screen(&mail, &hosted(), &call("ws_1")).await;
-    assert_eq!((result(&screened), screened.records.len()), ("held", 8));
-    assert!(locked(&first.breaker).is_open());
 }
 
 // ----- The bounds (K5) ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_room_holds_without_a_request() {
-    let (jevf, jev) = (fake().await, fake().await);
-    let (mut client, _) = opened(&jevf, &jev).await;
+    let jev = fake().await;
+    let mut client = client(jev_alone(&jev));
     client.exchanges = Arc::new(Semaphore::new(1));
     client.permit_wait = Duration::from_millis(10);
-    let taken = client.permit(&client.exchanges).await.unwrap();
-    let before = (jevf.seen().len(), jev.seen().len());
+    let taken = client.exchanges.clone().try_acquire_owned().unwrap();
     let screened = client
         .screen(&recorded_mail(), &hosted(), &call("ws_1"))
         .await;
@@ -1278,19 +1120,96 @@ async fn no_room_holds_without_a_request() {
         (&held["code"], &held["message"]),
         (&json!("CONTENT_SCREEN_HELD"), &json!(UNREACHED))
     );
-    assert_eq!((jevf.seen().len(), jev.seen().len()), before);
-    // The wait is before the request: nothing in flight, and the breaker's probe not taken.
-    assert_eq!(client.in_flight.load(Ordering::SeqCst), 0);
+    // The wait is before the request: nothing in flight, and the share given back.
+    assert_eq!(
+        (jev.seen().len(), client.in_flight.load(Ordering::SeqCst)),
+        (0, 0)
+    );
+    assert!(locked(&client.shares).is_empty());
     drop(taken);
     client.permit_wait = LONG;
     let screened = client
         .screen(&recorded_mail(), &hosted(), &call("ws_1"))
         .await;
-    assert_eq!(
-        (result(&screened), jevf.seen().len()),
-        ("passed", before.0 + 1)
-    );
+    assert_eq!((result(&screened), jev.seen().len()), ("passed", 1));
     assert_eq!(client.exchanges.available_permits(), 1);
+}
+
+/// A screen of one window of its own text, on a task of its own: what it ended as.
+fn screening(
+    client: &Arc<Client>,
+    workspace: &'static str,
+    text: String,
+) -> tokio::task::JoinHandle<&'static str> {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let mail = long_mail(&text);
+        result(&client.screen(&mail, &hosted(), &call(workspace)).await)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_workspaces_burst_takes_its_share_and_no_more() {
+    let jev = fake().await;
+    let client = Arc::new({
+        let mut client = client(jev_alone(&jev));
+        client.permit_wait = LONG;
+        client
+    });
+    // A's share, every request of it unanswered, then five more of A's mails.
+    let gate = Arc::new(Semaphore::new(0));
+    for _ in 0..SHARE {
+        jev.push(Reply::When(gate.clone(), score("0.01")));
+    }
+    let mut burst: Vec<_> = (0..SHARE)
+        .map(|n| screening(&client, "ws_a", format!("mail {n}")))
+        .collect();
+    asked(&jev, SHARE).await;
+    burst.extend((0..5).map(|n| screening(&client, "ws_a", format!("more {n}"))));
+    while locked(&client.shares)["ws_a"].0 < SHARE + 5 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    // They wait for A's own: none of the rest of the room is taken, and B's mail is judged.
+    assert_eq!(client.exchanges.available_permits(), EXCHANGES - SHARE);
+    let b = screening(&client, "ws_b", "b".into()).await.unwrap();
+    assert_eq!((b, jev.seen().len()), ("passed", SHARE + 1));
+    assert_eq!(locked(&client.shares).len(), 1);
+    gate.add_permits(SHARE);
+    for mail in burst {
+        assert_eq!(mail.await.unwrap(), "passed");
+    }
+    assert_eq!(jev.seen().len(), SHARE + 6);
+    nothing_held(&client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_its_share_a_workspace_is_held_and_leaves_nothing_behind() {
+    let jev = fake().await;
+    let mut client = client(jev_alone(&jev));
+    client.permit_wait = Duration::from_millis(10);
+    let mut taken = Vec::new();
+    for _ in 0..SHARE {
+        let mut share = Share::of(&client.shares, "ws_a");
+        assert!(share.taken(Instant::now() + LONG).await);
+        taken.push(share);
+    }
+    let screened = client
+        .screen(&recorded_mail(), &hosted(), &call("ws_a"))
+        .await;
+    assert_eq!((result(&screened), screened.records.len()), ("held", 0));
+    // One that stops waiting leaves nothing either.
+    {
+        let mut waiting = Share::of(&client.shares, "ws_a");
+        let mut wait = pin!(waiting.taken(Instant::now() + LONG));
+        assert!(poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx).is_pending())).await);
+    }
+    assert_eq!(locked(&client.shares)["ws_a"].0, SHARE);
+    assert_eq!(
+        (jev.seen().len(), client.exchanges.available_permits()),
+        (0, EXCHANGES)
+    );
+    drop(taken);
+    nothing_held(&client);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1298,8 +1217,8 @@ async fn a_lookup_keeps_its_permit_until_it_ends() {
     let jev = fake().await;
     let address = jev.address;
     let mut settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
-    settings.primary.endpoint.plain = true;
-    let mut client = client(settings).with_deadlines(Duration::from_millis(50), LONG);
+    settings.transport.endpoint.plain = true;
+    let mut client = client(settings).with_deadline(Duration::from_millis(50));
     client.lookups = Arc::new(Semaphore::new(1));
     client.permit_wait = Duration::from_millis(10);
     let (release, stuck) = std::sync::mpsc::channel::<()>();
@@ -1345,7 +1264,7 @@ async fn a_lookup_keeps_its_permit_until_it_ends() {
     // It ends: there is room again.
     release.send(()).unwrap();
     client.permit_wait = LONG;
-    client.deadlines = (LONG, LONG);
+    client.settings.deadline = LONG;
     let screened = client
         .screen(&recorded_mail(), &hosted(), &call("ws_3"))
         .await;
@@ -1400,21 +1319,21 @@ fn lines_are_scrubbed_as_typescripts_are() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_classifier_supplies_is_scrubbed_bounded_and_never_a_key() {
-    let (jevf, jev) = (fake().await, fake().await);
+    let jev = fake().await;
     let headers = format!(
-        "x-request-id: Bearer jevf-key {KEY}jevf-key reader@example.com {}\r\ncf-ray: {KEY}{}\r\nserver-timing: a@b.co {}\r\nretry-after: {}\r\n",
+        "x-request-id: Bearer {KEY} {KEY}{KEY} reader@example.com {}\r\ncf-ray: {KEY}{}\r\nserver-timing: a@b.co {}\r\nretry-after: {}\r\n",
         "s3cret".repeat(10),
         "r ".repeat(60),
         "t ".repeat(300),
         "7".repeat(60),
     );
-    jevf.push(Reply::Raw(answer("500 X", &headers, "")));
-    let screened = client(jevf_first(&jevf, &jev))
+    jev.push(Reply::Raw(answer("500 X", &headers, "")));
+    let screened = client(jev_alone(&jev))
         .screen(&recorded_mail(), &hosted(), &call("ws_1"))
         .await;
     let line = client_line(&screened, 0);
     let all = format!("{:?}{:?}", screened.records, screened.logs);
-    for secret in ["jevf-key", KEY, "reader@", "a@b.co", "s3cret"] {
+    for secret in [KEY, "reader@", "a@b.co", "s3cret"] {
         assert!(!all.contains(secret), "{secret}: {all}");
     }
     assert_eq!(
@@ -1440,7 +1359,6 @@ async fn what_a_classifier_supplies_is_scrubbed_bounded_and_never_a_key() {
     // A long run of one character class is no credential; bounded.
     assert_eq!(line["retryAfter"], json!("7".repeat(40)));
     // The caller's own values, too.
-    jev.push(Reply::Raw(score("0.02")));
     let other = format!("ws_{KEY}");
     let alone = fake().await;
     let screened = client(jev_alone(&alone))
@@ -1457,8 +1375,8 @@ async fn what_a_classifier_supplies_is_scrubbed_bounded_and_never_a_key() {
 async fn every_rejection_and_every_suspicion_is_said_from_the_cache_too() {
     let jev = fake().await;
     let mut settings = configured(&[("TYPESAFE_API_KEY", KEY), ("JEV_SCREEN_MODE", "flag")]);
-    settings.primary.endpoint.via = Some(jev.address);
-    settings.primary.endpoint.plain = true;
+    settings.transport.endpoint.via = Some(jev.address);
+    settings.transport.endpoint.plain = true;
     let client = client(settings);
     let mail = recorded_mail();
     // Required mail is rejected whatever the mode; trusted mail in flag mode passes.
@@ -1572,14 +1490,14 @@ async fn tls_is_verified_against_the_endpoints_name() {
     let mail = Screenable::new(minimal()).unwrap();
     let tls_at = |fake: &Fake| {
         let mut settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
-        settings.primary.endpoint.via = Some(fake.address);
+        settings.transport.endpoint.via = Some(fake.address);
         settings
     };
     // The endpoint's own name, from a root the client trusts: answered.
     let good = fake_with(Some(acceptor("api.typesafe.ai", &issuer))).await;
     let screened = Client::trusting(tls_at(&good), roots.clone())
         .unwrap()
-        .with_deadlines(LONG, LONG)
+        .with_deadline(LONG)
         .screen(&mail, &hosted(), &call("ws_1"))
         .await;
     assert_eq!(result(&screened), "passed");
@@ -1597,7 +1515,7 @@ async fn tls_is_verified_against_the_endpoints_name() {
     ] {
         let screened = Client::trusting(tls_at(&fake), roots)
             .unwrap()
-            .with_deadlines(LONG, LONG)
+            .with_deadline(LONG)
             .screen(&mail, &hosted(), &call("ws_1"))
             .await;
         assert_eq!(
@@ -1622,7 +1540,7 @@ fn long_mail(text: &str) -> Screenable<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_windows_at_once_and_jev_as_the_fallback_keeps_four() {
+async fn four_windows_at_once() {
     // A 60,000-byte mail: eight windows (classifier.json measuredBy).
     let text = "x".repeat(60_000);
     let mail = long_mail(&text);
@@ -1631,30 +1549,14 @@ async fn four_windows_at_once_and_jev_as_the_fallback_keeps_four() {
         jev.push(Reply::Gate(WINDOW_CONCURRENCY, 8, score("0.01")));
     }
     let screened = client(jev_alone(&jev))
-        .with_deadlines(LONG, LONG)
+        .with_deadline(LONG)
         .screen(&mail, &hosted(), &call("ws_1"))
         .await;
     assert_eq!((result(&screened), screened.records.len()), ("passed", 8));
     assert_eq!(jev.most.load(Ordering::SeqCst), WINDOW_CONCURRENCY);
-    // JevF failing every window: Jev as the fallback gets four at once too.
-    let (jevf, jev) = (fake().await, fake().await);
-    for _ in 0..8 {
-        jevf.push(Reply::Raw(answer("500 X", "", "")));
-        jev.push(Reply::Gate(WINDOW_CONCURRENCY, 8, score("0.01")));
-    }
-    let screened = client(jevf_first(&jevf, &jev))
-        .with_deadlines(LONG, LONG)
-        .screen(&mail, &hosted(), &call("ws_1"))
-        .await;
-    assert_eq!(result(&screened), "passed");
-    assert_eq!(jev.most.load(Ordering::SeqCst), WINDOW_CONCURRENCY);
     let configuration = &fixture("classifier.json")["failover"]["configuration"];
     assert_eq!(
         configuration["windowConcurrency"],
-        json!(WINDOW_CONCURRENCY)
-    );
-    assert_eq!(
-        configuration["failoverConcurrency"]["jevAsFallback"],
         json!(WINDOW_CONCURRENCY)
     );
 }
@@ -1666,7 +1568,7 @@ async fn one_failed_window_holds_the_mail_with_its_message() {
     let jev = fake().await;
     jev.push(Reply::Raw(answer("503 X", "", "")));
     let screened = client(jev_alone(&jev))
-        .with_deadlines(LONG, LONG)
+        .with_deadline(LONG)
         .screen(&mail, &hosted(), &call("ws_1"))
         .await;
     assert_eq!(result(&screened), "held");
@@ -1719,7 +1621,7 @@ async fn a_verdict_is_kept_an_hour_and_a_failure_never() {
 async fn screens_of_one_mail_at_once_share_one_request() {
     let jev = fake().await;
     jev.push(Reply::Late(Duration::from_millis(300), score("0.01")));
-    let client = client(jev_alone(&jev)).with_deadlines(LONG, LONG);
+    let client = client(jev_alone(&jev)).with_deadline(LONG);
     let mail = Screenable::new(minimal()).unwrap();
     let (policy, who) = (hosted(), call("ws_1"));
     let (a, b) = tokio::join!(
@@ -1729,7 +1631,7 @@ async fn screens_of_one_mail_at_once_share_one_request() {
     assert_eq!((result(&a), result(&b)), ("passed", "passed"));
     assert_eq!(a.records.len() + b.records.len(), 1);
     assert_eq!(jev.seen().len(), 1);
-    assert!(locked(&client.flights).is_empty());
+    assert!(locked(&client.verdicts).flights.is_empty());
 }
 
 #[test]
@@ -1742,39 +1644,124 @@ fn the_cache_keeps_the_newest_5000_by_when_they_came() {
         ),
         (json!(CACHE_ENTRIES), json!(CACHE_TTL_MS))
     );
-    let classifiers = Classifiers::new(
+    let judge = Judge::new(
         Classifier::new(
             Name::Jev,
             "https://e".into(),
             "m".into(),
             Threshold::new(0.7).unwrap(),
         ),
-        None,
         Mode::Reject,
-    )
-    .unwrap();
+    );
     let mail = Screenable::new(minimal()).unwrap();
     let policy = hosted();
-    let Screening::Ask(screen) = mail.screen(&policy, &classifiers, "ws", 65_536) else {
+    let Screening::Ask(screen) = mail.screen(&policy, &judge, "ws", 65_536) else {
         panic!()
     };
-    let answer = screen
-        .answer(0, Which::Primary, 200, OK_BODY.as_bytes())
-        .unwrap();
-    let kept = screen.verdict(vec![answer]).unwrap().keep();
+    let verdict = |spam: &str| {
+        let body = format!("{{\"answers\":{{\"harm\":{{\"noul\":{spam}}}}}}}");
+        let answer = screen.answer(0, 200, body.as_bytes()).unwrap();
+        screen.verdict(vec![answer]).unwrap().keep()
+    };
+    let spam = |kept: &Kept| screen.cached(kept).unwrap().score().spam();
+    let (clean, flagged) = (verdict("0.01"), verdict("0.9"));
     let mut cache = Cache::default();
     for n in 0..=CACHE_ENTRIES {
-        cache.keep(format!("k{n}"), kept.clone(), 10);
+        cache.keep(&format!("k{n}"), clean.clone(), 0);
     }
     assert!(cache.hit("k0", 0).is_none());
     assert!(cache.hit("k1", 0).is_some());
-    // Kept again, a key keeps its place: it is the next to go.
-    cache.keep("k1".into(), kept.clone(), 10);
-    cache.keep("new".into(), kept.clone(), 10);
-    assert!(cache.hit("k1", 0).is_none());
+    // Kept again once its hour is over, a key keeps its place: it is the next to go.
+    cache.keep("k1", clean.clone(), CACHE_TTL_MS);
+    cache.keep("new", clean.clone(), CACHE_TTL_MS);
+    assert!(cache.hit("k1", CACHE_TTL_MS).is_none());
     // Expired at its time, and dropped.
-    assert!(cache.hit("k2", 10).is_none());
+    assert!(cache.hit("k2", CACHE_TTL_MS - 1).is_some());
+    assert!(cache.hit("k2", CACHE_TTL_MS).is_none());
     assert_eq!(cache.entries.len(), CACHE_ENTRIES - 1);
+    // Within its hour a verdict stays what it is, and is the answer; after it, it is replaced.
+    assert_eq!(spam(&cache.keep("r", flagged, 10)), 0.9);
+    let late = 10 + CACHE_TTL_MS;
+    assert_eq!(spam(&cache.keep("r", clean.clone(), late - 1)), 0.9);
+    assert_eq!(cache.hit("r", late - 1).as_ref().map(spam), Some(0.9));
+    assert_eq!(spam(&cache.keep("r", clean, late)), 0.01);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejection_is_the_answer_to_every_screen_of_the_mail() {
+    let jev = fake().await;
+    let client = Arc::new(client(jev_alone(&jev)));
+    let screen = || screening(&client, "ws_1", "the mail".into());
+    let (one, two) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    // While A asks, the same mail again waits for it, or finds what it kept: one request, the rejection everyone's.
+    jev.push(Reply::When(one.clone(), score("0.9")));
+    let a = screen();
+    asked(&jev, 1).await;
+    let b = screen();
+    one.add_permits(1);
+    assert_eq!(
+        (a.await.unwrap(), b.await.unwrap()),
+        ("rejected", "rejected")
+    );
+    assert_eq!((screen().await.unwrap(), jev.seen().len()), ("rejected", 1));
+    // Had a second screen of a mail begun beside the first (its flight taken away here: no lookup and claim can do it), the
+    // pass it was given after the rejection was kept would be nobody's.
+    let screen = || screening(&client, "ws_2", "the mail".into());
+    jev.push(Reply::When(one.clone(), score("0.9")));
+    let a = screen();
+    asked(&jev, 2).await;
+    locked(&client.verdicts).flights.clear();
+    jev.push(Reply::When(two.clone(), score("0.01")));
+    let b = screen();
+    asked(&jev, 3).await;
+    one.add_permits(1);
+    assert_eq!(a.await.unwrap(), "rejected");
+    two.add_permits(1);
+    assert_eq!(b.await.unwrap(), "rejected");
+    assert_eq!((screen().await.unwrap(), jev.seen().len()), ("rejected", 3));
+    nothing_held(&client);
+}
+
+#[test]
+fn a_key_is_looked_up_and_claimed_in_one_step() {
+    let verdicts = Mutex::new(Verdicts::default());
+    let Found::Nothing(leading) = found(&verdicts, "k", 5) else {
+        panic!()
+    };
+    let Found::InFlight(waiting) = found(&verdicts, "k", 5) else {
+        panic!()
+    };
+    // Ended without a verdict: those waiting have the failure, and the next one asks.
+    assert!(leading.landed(Err("held".into())).is_err());
+    assert_eq!(
+        waiting.borrow().as_ref().and_then(|f| f.as_ref().err()),
+        Some(&"held".to_owned())
+    );
+    let Found::Nothing(leading) = found(&verdicts, "k", 6) else {
+        panic!()
+    };
+    // Dropped: the next one asks too.
+    drop(leading);
+    let Found::Nothing(leading) = found(&verdicts, "k", 7) else {
+        panic!()
+    };
+    let judge = configured(&[("TYPESAFE_API_KEY", KEY)]).judge;
+    let (mail, policy) = (recorded_mail(), hosted());
+    let Screening::Ask(screen) = mail.screen(&policy, &judge, "ws", 65_536) else {
+        panic!()
+    };
+    let answer = screen.answer(0, 200, OK_BODY.as_bytes()).unwrap();
+    let kept = screen.verdict(vec![answer]).unwrap().keep();
+    assert!(leading.landed(Ok(kept)).is_ok());
+    assert!(locked(&verdicts).flights.is_empty());
+    assert!(matches!(
+        found(&verdicts, "k", 6 + CACHE_TTL_MS),
+        Found::Kept(_)
+    ));
+    assert!(matches!(
+        found(&verdicts, "k", 7 + CACHE_TTL_MS),
+        Found::Nothing(_)
+    ));
 }
 
 // ----- Configuration -----------------------------------------------------------------------------------------------
@@ -1791,13 +1778,13 @@ fn the_configuration_is_typescripts() {
         ("JEV_MODEL", ""),
         ("JEVF_MODEL", ""),
     ]);
-    let primary = settings.classifiers.get(Which::Primary).unwrap();
+    let classifier = settings.judge().classifier();
     assert_eq!(
         (
-            primary.name(),
-            primary.endpoint(),
-            primary.model(),
-            primary.threshold().get()
+            classifier.name(),
+            classifier.endpoint(),
+            classifier.model(),
+            classifier.threshold().get()
         ),
         (
             Name::Jev,
@@ -1806,45 +1793,43 @@ fn the_configuration_is_typescripts() {
             0.7
         )
     );
-    assert!(settings.fallback.is_none() && settings.classifiers.get(Which::Fallback).is_none());
     assert_eq!(
         (
-            settings.primary_deadline,
+            settings.deadline,
             settings.limit_bytes,
             settings.jevf_disabled
         ),
         (DEADLINE, 65_536, false)
     );
-    // With JevF's key: JevF first at 0.5 and min(500, JEVF_DEADLINE_MS), Jev after.
+    // With JevF's key there are two, and it is not Rust's whichever is first.
+    for (first, why) in [
+        ("", "a second classifier is configured"),
+        ("jevf", "a second classifier is configured"),
+        ("jev", "TypeScript runs the shadow classifier"),
+    ] {
+        let vars = [
+            ("TYPESAFE_API_KEY", KEY),
+            ("JEVF_API_KEY", "k"),
+            ("JEV_SCREEN_PRIMARY", first),
+        ];
+        let Ok(Loaded::NotRusts(reason)) = load(env(&vars)) else {
+            panic!("{first}")
+        };
+        assert!(reason.contains(why), "{reason}");
+    }
+    // JevF's other settings without its key configure nothing.
     let settings = configured(&[
         ("TYPESAFE_API_KEY", KEY),
-        ("JEVF_API_KEY", "k"),
-        ("JEVF_DEADLINE_MS", "200"),
+        ("JEVF_MODEL", "m"),
+        ("JEV_SCREEN_PRIMARY", "jevf"),
     ]);
-    let (first, then) = (
-        settings.classifiers.get(Which::Primary).unwrap(),
-        settings.classifiers.get(Which::Fallback).unwrap(),
-    );
-    assert_eq!(
-        (
-            first.name(),
-            first.model(),
-            first.threshold().get(),
-            then.name()
-        ),
-        (Name::JevF, "jevf", 0.5, Name::Jev)
-    );
-    assert_eq!(settings.primary_deadline, Duration::from_millis(200));
-    // The measured deadlines.
+    assert_eq!(settings.judge().classifier().name(), Name::Jev);
+    // The measured deadline.
     let configuration = &fixture("classifier.json")["failover"]["configuration"];
-    for deadline in [
-        &configuration["primaryDeadlineMs"]["jevAlone"],
-        &configuration["primaryDeadlineMs"]["jevfFirst"],
-        &configuration["fallbackDeadlineMs"]["jev"],
-    ] {
-        assert_eq!(deadline, &json!(DEADLINE.as_millis() as u64));
-    }
-    assert_eq!(configuration["jevf"]["deadlineMs"], json!(5000));
+    assert_eq!(
+        configuration["primaryDeadlineMs"]["jevAlone"],
+        json!(DEADLINE.as_millis() as u64)
+    );
     // Not Rust's: no classifier, the shadow, an endpoint not in the canonical form, a key fetch would refuse or trim, a
     // number in a form Rust does not read.
     for vars in [
@@ -2036,13 +2021,16 @@ fn the_configuration_is_typescripts() {
         ],
     ] {
         let settings = configured(&vars);
-        assert!(
-            settings.jevf_disabled && settings.fallback.is_none(),
-            "{vars:?}"
-        );
+        // TypeScript's one classifier: Jev, its own deadline and threshold.
+        let classifier = settings.judge().classifier();
+        assert!(settings.jevf_disabled, "{vars:?}");
         assert_eq!(
-            settings.classifiers.get(Which::Primary).unwrap().name(),
-            Name::Jev
+            (
+                classifier.name(),
+                classifier.threshold().get(),
+                settings.deadline
+            ),
+            (Name::Jev, 0.7, DEADLINE)
         );
     }
     // Forms Rust reads as Number() does.
@@ -2050,25 +2038,25 @@ fn the_configuration_is_typescripts() {
         ("TYPESAFE_API_KEY", KEY),
         ("JEV_SCREEN_THRESHOLD", ".5"),
         ("JEV_MESSAGE_LIMIT_BYTES", "4096"),
-        ("JEVF_API_KEY", "k"),
-        ("JEVF_DEADLINE_MS", "1e2"),
     ]);
     assert_eq!(
-        settings
-            .classifiers
-            .get(Which::Fallback)
-            .unwrap()
-            .threshold()
-            .get(),
-        0.5
+        (
+            settings.judge().classifier().threshold().get(),
+            settings.limit_bytes
+        ),
+        (0.5, 4096)
     );
-    assert_eq!(
-        (settings.limit_bytes, settings.primary_deadline),
-        (4096, Duration::from_millis(100))
+    let vars = [
+        ("TYPESAFE_API_KEY", KEY),
+        ("JEVF_API_KEY", "k"),
+        ("JEVF_DEADLINE_MS", "1e2"),
+    ];
+    assert!(
+        matches!(load(env(&vars)), Ok(Loaded::NotRusts(why)) if why.contains("second classifier"))
     );
     // A key never shows in Debug.
     let shown = format!("{settings:?}");
-    assert!(!shown.contains(KEY) && !shown.contains("\"k\""), "{shown}");
+    assert!(!shown.contains(KEY), "{shown}");
     assert_eq!(format!("{:?}", Key("secret".into())), "Key");
 }
 
@@ -2105,7 +2093,7 @@ async fn unscreened_and_refused_mail_asks_nothing() {
         .await;
     assert_eq!((result(&screened), screened.records.len()), ("refused", 0));
     assert!(jev.seen().is_empty());
-    assert_eq!(client.settings().classifiers().mode(), Mode::Reject);
+    assert_eq!(client.settings().judge().mode(), Mode::Reject);
 }
 
 // ----- The lab's build (lab-loopback-classifier) -------------------------------------------------------------------
@@ -2382,7 +2370,7 @@ mod lab {
             let settings = configured(&vars);
             assert!(
                 settings
-                    .primary
+                    .transport
                     .endpoint
                     .loopback
                     .unwrap()
@@ -2520,20 +2508,20 @@ mod lab {
         crypto();
         let (issuer, _, pem) = authority();
         let root = Pem::of(&pem);
-        // JevF is the stub, so the root is loaded; Jev's name is looked up to this machine, its certificate from the root.
-        let stub = fake_with(Some(acceptor("127.0.0.1", &issuer))).await;
+        // Configured for a stub, so the root is loaded; its endpoint then a name looked up to this machine, its
+        // certificate from the root.
         let named = fake_with(Some(acceptor("lab.example.com", &issuer))).await;
-        stub.push(Reply::Raw(answer("500 X", "", "")));
-        let settings = configured(&[
+        let mut settings = configured(&[
             ("TYPESAFE_API_KEY", KEY),
-            ("JEVF_API_KEY", "jevf-key"),
-            ("JEVF_ENDPOINT", &at(&stub)),
-            ("JEV_ENDPOINT", "https://lab.example.com/v1/systemone"),
+            ("JEV_ENDPOINT", LOOPBACK[0]),
             ("NIGHTMAIL_LAB_CLASSIFIER_CA", root.path()),
         ]);
         assert!(settings.lab_root.is_some());
+        settings.transport.endpoint =
+            Endpoint::parse("https://lab.example.com/v1/systemone").unwrap();
         let address = named.address;
         let mut client = client(settings);
+        assert!(client.lab_tls.is_some());
         client.resolve = Arc::new(move |host, port| {
             assert_eq!((host, port), ("lab.example.com", 443));
             Ok(vec![address])
@@ -2541,16 +2529,11 @@ mod lab {
         let screened = client
             .screen(&recorded_mail(), &hosted(), &call("ws_1"))
             .await;
-        let outcomes: Vec<&str> = screened
-            .records
-            .iter()
-            .map(|r| r.outcome.as_str())
-            .collect();
         assert_eq!(
-            (result(&screened), outcomes),
-            ("held", vec!["http_500", "network"])
+            (result(&screened), screened.records[0].outcome.as_str()),
+            ("held", "network")
         );
-        assert_eq!((stub.seen().len(), named.seen().len()), (1, 0));
+        assert!(named.seen().is_empty());
         // The same server is trusted by a client that has the root for every name: only the root was wanting.
         let trusted = Client::trusting(
             configured(&[
@@ -2565,7 +2548,7 @@ mod lab {
                 roots
             },
         );
-        let mut trusted = trusted.unwrap().with_deadlines(LONG, LONG);
+        let mut trusted = trusted.unwrap().with_deadline(LONG);
         trusted.resolve = Arc::new(move |_, _| Ok(vec![address]));
         let screened = trusted
             .screen(&recorded_mail(), &hosted(), &call("ws_1"))
