@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 const USAGE: &str = "usage: nightmail-bench load --url http://HOST:PORT (--path TARGET | --path-file FILE) [--keys-file FILE]
          [--method GET] [--body-file FILE] [--content-type TYPE] [--header 'name: value']...
-         [--rate 50] [--seconds 60] [--warmup 10] [--connections 32]
+         [--rate 50] [--seconds 60] [--warmup 10] [--connections 32] [--seq-token TOKEN]
        nightmail-bench pgcount --listen 127.0.0.1:PORT --to HOST:PORT";
 
 fn main() -> ExitCode {

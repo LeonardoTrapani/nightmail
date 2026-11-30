@@ -48,6 +48,117 @@ pub struct Plan {
     pub connections: usize,
     /// Local addresses connection slot i binds to, i mod len; empty: the system picks.
     pub sources: Vec<Ipv4Addr>,
+    /// --seq-token: the body and --header values with a number unique to each request in place of the token.
+    pub seq: Option<Seq>,
+}
+
+/// The body and the --header values cut at every occurrence of the token, and the number request 0 gets: request n
+/// carries first + n.
+pub struct Seq {
+    first: u64,
+    /// The body's pieces between occurrences (one more than there are occurrences).
+    body: Vec<Bytes>,
+    /// For each of Plan.headers: its value's pieces when it holds the token.
+    headers: Vec<Option<Vec<Bytes>>>,
+}
+
+/// What request n sends in place of the plan's body and header values.
+struct Unique {
+    body: Bytes,
+    headers: Vec<Option<HeaderValue>>,
+}
+
+impl Seq {
+    /// None when the token occurs nowhere. `header_values` are the --header values, in Plan.headers order.
+    fn new(token: &[u8], body: &[u8], header_values: &[&[u8]], first: u64) -> Option<Self> {
+        let body = pieces(body, token);
+        let headers: Vec<_> = header_values
+            .iter()
+            .map(|value| Some(pieces(value, token)).filter(|pieces| pieces.len() > 1))
+            .collect();
+        let found = body.len() > 1 || headers.iter().any(Option::is_some);
+        found.then_some(Self {
+            first,
+            body,
+            headers,
+        })
+    }
+
+    fn number(&self, n: u64) -> u64 {
+        self.first.saturating_add(n)
+    }
+
+    /// Request n's body and header values: one allocation each, the size of the result.
+    fn unique(&self, n: u64) -> Result<Unique, hyper::http::Error> {
+        let mut buffer = [0; 20];
+        let number = digits(self.number(n), &mut buffer);
+        let headers = self
+            .headers
+            .iter()
+            .map(|pieces| {
+                pieces
+                    .as_ref()
+                    .map(|pieces| {
+                        HeaderValue::from_maybe_shared(Bytes::from(filled(pieces, number)))
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Unique {
+            body: Bytes::from(filled(&self.body, number)),
+            headers,
+        })
+    }
+}
+
+/// The text cut at each occurrence of the token, left to right, occurrences not overlapping.
+fn pieces(text: &[u8], token: &[u8]) -> Vec<Bytes> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.windows(token.len()).position(|window| window == token) {
+        pieces.push(Bytes::copy_from_slice(&rest[..at]));
+        rest = &rest[at + token.len()..];
+    }
+    pieces.push(Bytes::copy_from_slice(rest));
+    pieces
+}
+
+/// The pieces joined by the number, in one allocation of exactly the result's size.
+fn filled(pieces: &[Bytes], number: &[u8]) -> Vec<u8> {
+    let size = pieces.iter().map(Bytes::len).sum::<usize>() + number.len() * (pieces.len() - 1);
+    let mut out = Vec::with_capacity(size);
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(number);
+        }
+        out.extend_from_slice(piece);
+    }
+    out
+}
+
+/// n in decimal, written into the buffer.
+fn digits(mut n: u64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buffer[at..];
+        }
+    }
+}
+
+/// The number a run's first request gets: the wall clock in nanoseconds since 1970 when the run is planned. A run that
+/// starts after another has finished starts past every number the other used (it sends fewer than one request a
+/// nanosecond), so two runs reuse a number only if they overlap and the later one starts within as many nanoseconds of
+/// the earlier as the earlier sends requests.
+fn first_number() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX / 2)
+        })
 }
 
 impl Plan {
@@ -76,7 +187,12 @@ impl Plan {
         Duration::from_nanos((n as f64 * 1e9 / self.rate).round() as u64)
     }
 
-    fn request(&self, n: u64) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
+    /// Request n; with --seq-token, its unique body and header values.
+    fn request(
+        &self,
+        n: u64,
+        unique: Option<&Unique>,
+    ) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
         let n = n as usize;
         let mut request = Request::builder()
             .method(self.method.clone())
@@ -85,10 +201,15 @@ impl Plan {
         if !self.keys.is_empty() {
             request = request.header(AUTHORIZATION, self.keys[n % self.keys.len()].clone());
         }
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
+        for (i, (name, value)) in self.headers.iter().enumerate() {
+            let unique = unique
+                .and_then(|unique| unique.headers.get(i))
+                .and_then(Option::as_ref);
+            request = request.header(name, unique.unwrap_or(value));
         }
-        request.body(Full::new(self.body.clone()))
+        // A Full body has an exact size: hyper writes Content-Length from it, the substituted body's own.
+        let body = unique.map_or_else(|| self.body.clone(), |unique| unique.body.clone());
+        request.body(Full::new(body))
     }
 }
 
@@ -116,6 +237,8 @@ pub struct Report {
     warmup_latencies: Vec<u64>,
     /// Measured requests by source address, when binding.
     sources: Option<BTreeMap<Ipv4Addr, u64>>,
+    /// With --seq-token: the first and last number sent (warm-up included).
+    seq: Option<(u64, u64)>,
 }
 
 impl Report {
@@ -156,6 +279,11 @@ impl Report {
                 .map(|(source, count)| (source.to_string(), json!(count)))
                 .collect();
             report["sources"] = Value::Object(sources);
+        }
+        if let Some((first, last)) = self.seq {
+            report["seq_token"] = json!(true);
+            report["seq_first"] = json!(first);
+            report["seq_last"] = json!(last);
         }
         report
     }
@@ -244,8 +372,18 @@ where
     let mut free: BTreeSet<usize> = (0..plan.connections).collect();
     let mut served = vec![0_u64; plan.sources.len().max(1)];
     let start = Instant::now();
+    let mut sent = 0;
     for n in 0..plan.due_before(plan.warmup + plan.seconds) {
         let due = start + plan.offset(n);
+        // Made before the request is due, while the loop waits for it: due times stay start + n / rate, and the
+        // substitution is never part of a latency.
+        let unique = match &plan.seq {
+            Some(seq) => match seq.unique(n) {
+                Ok(unique) => Some(unique),
+                Err(_) => break,
+            },
+            None => None,
+        };
         tokio::time::sleep_until(due).await;
         while let Ok((slot, sender, since)) = back_rx.try_recv() {
             match sender {
@@ -269,6 +407,7 @@ where
             },
         };
         served[plan.source_index(slot)] += 1;
+        sent = n + 1;
         let (plan, connect, samples, back) = (
             plan.clone(),
             connect.clone(),
@@ -276,7 +415,7 @@ where
             back_tx.clone(),
         );
         tokio::spawn(async move {
-            let exchanged = exchange(&plan, n, sender, || connect(slot));
+            let exchanged = exchange(&plan, n, unique, sender, || connect(slot));
             let (status, sender) = match tokio::time::timeout(REQUEST_TIMEOUT, exchanged).await {
                 Ok(Ok((status, sender))) => (Some(status), Some(sender)),
                 Ok(Err(_)) | Err(_) => (None, None),
@@ -297,12 +436,19 @@ where
     while let Some(sample) = samples_rx.recv().await {
         samples.push(sample);
     }
-    summarize(&plan, start, samples)
+    let mut report = summarize(&plan, start, samples);
+    report.seq = plan
+        .seq
+        .as_ref()
+        .filter(|_| sent > 0)
+        .map(|seq| (seq.number(0), seq.number(sent - 1)));
+    report
 }
 
 async fn exchange<C, F, S>(
     plan: &Plan,
     n: u64,
+    unique: Option<Unique>,
     sender: Option<Sender>,
     connect: C,
 ) -> Result<(u16, Sender), Error>
@@ -325,7 +471,9 @@ where
             sender
         }
     };
-    let response = sender.send_request(plan.request(n)?).await?;
+    let response = sender
+        .send_request(plan.request(n, unique.as_ref())?)
+        .await?;
     let status = response.status().as_u16();
     response.into_body().collect().await?;
     Ok((status, sender))
@@ -376,6 +524,7 @@ fn summarize(plan: &Plan, start: Instant, samples: Vec<Sample>) -> Report {
         warmup_requests,
         warmup_latencies,
         sources: (!plan.sources.is_empty()).then_some(sources),
+        seq: None,
     }
 }
 
@@ -450,6 +599,7 @@ fn parse(args: &[String]) -> Result<(Plan, String), String> {
         "connections",
         "bind-from",
         "bind-count",
+        "seq-token",
     ];
     let flags = Flags::parse(args, &known)?;
     let (authority, address) = origin(flags.one("url").ok_or("--url is required")?)?;
@@ -499,6 +649,19 @@ fn parse(args: &[String]) -> Result<(Plan, String), String> {
         Some(file) => Bytes::from(std::fs::read(file).map_err(|error| format!("{file}: {error}"))?),
         None => Bytes::new(),
     };
+    // Only the --header values (not --content-type, which follows them) and the body.
+    let seq = match flags.one("seq-token") {
+        None => None,
+        Some("") => return Err("--seq-token must not be empty".into()),
+        Some(token) => {
+            let values: Vec<&[u8]> = headers.iter().map(|(_, value)| value.as_bytes()).collect();
+            let values = &values[..flags.all("header").count()];
+            let seq = Seq::new(token.as_bytes(), &body, values, first_number());
+            Some(seq.ok_or(format!(
+                "--seq-token {token} occurs neither in the --body-file nor in a --header value"
+            ))?)
+        }
+    };
     let plan = Plan {
         method: Method::from_bytes(flags.one("method").unwrap_or("GET").as_bytes())
             .map_err(|_| "bad --method")?,
@@ -512,6 +675,7 @@ fn parse(args: &[String]) -> Result<(Plan, String), String> {
         warmup: flags.number("warmup", 10.0)?,
         connections: flags.number("connections", 32)?,
         sources: bind_sources(flags.one("bind-from"), flags.one("bind-count"))?,
+        seq,
     };
     let valid = plan.rate > 0.0 && plan.seconds > 0.0 && plan.warmup >= 0.0 && plan.connections > 0;
     if !valid || !(plan.rate * (plan.seconds + plan.warmup)).is_finite() {
@@ -601,6 +765,7 @@ mod tests {
             warmup,
             connections,
             sources: Vec::new(),
+            seq: None,
         })
     }
 
@@ -906,5 +1071,213 @@ mod tests {
                 .map(String::from)
                 .collect();
         assert_eq!(parse(&args).ok().map(|(plan, _)| plan.connections), Some(6));
+    }
+    fn text(bytes: &[u8]) -> &str {
+        std::str::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_token_is_replaced_wherever_it_occurs() {
+        let unique = |body: &str, token: &str, n: u64| {
+            let seq = Seq::new(token.as_bytes(), body.as_bytes(), &[], 1000).unwrap();
+            let unique = seq.unique(n).unwrap();
+            String::from_utf8(unique.body.to_vec()).unwrap()
+        };
+        assert_eq!(
+            unique(r#"{"key":"{seq}"}"#, "{seq}", 0),
+            r#"{"key":"1000"}"#
+        );
+        assert_eq!(
+            unique("{seq} and {seq} and {seq}", "{seq}", 5),
+            "1005 and 1005 and 1005"
+        );
+        assert_eq!(unique("{seq}x", "{seq}", 1), "1001x");
+        assert_eq!(unique("x{seq}", "{seq}", 2), "x1002");
+        assert_eq!(unique("{seq}", "{seq}", 3), "1003");
+        // A literal match, left to right, never overlapping: within other text too.
+        assert_eq!(unique("seq seqs xseq", "seq", 0), "1000 1000s x1000");
+        assert_eq!(unique("aaa", "aa", 0), "1000a");
+        // No occurrence anywhere: no Seq at all.
+        assert!(Seq::new(b"{seq}", b"{\"key\":1}", &[b"plain"], 0).is_none());
+    }
+
+    #[test]
+    fn header_values_carry_the_number_and_others_stay_as_they_are() {
+        let seq = Seq::new(
+            b"{seq}",
+            b"{}",
+            &[b"plain", b"req-{seq}", b"{seq}/{seq}"],
+            7,
+        )
+        .unwrap();
+        let unique = seq.unique(3).unwrap();
+        let values: Vec<_> = unique
+            .headers
+            .iter()
+            .map(|v| v.as_ref().map(|v| text(v.as_bytes()).to_string()))
+            .collect();
+        assert_eq!(values, [None, Some("req-10".into()), Some("10/10".into())]);
+        assert_eq!(&unique.body[..], b"{}");
+        // Only a header holds it: still unique.
+        assert!(Seq::new(b"{seq}", b"{}", &[b"k-{seq}"], 0).is_some());
+    }
+
+    #[test]
+    fn the_substituted_body_is_exactly_its_size_and_numbers_are_digits() {
+        let pieces = pieces(b"ab{seq}cd{seq}", b"{seq}");
+        let mut buffer = [0; 20];
+        for n in [0, 9, 10, u64::MAX] {
+            let number = digits(n, &mut buffer).to_vec();
+            assert_eq!(text(&number), n.to_string());
+            let body = filled(&pieces, &number);
+            assert_eq!(body.len(), 4 + 2 * number.len());
+            assert_eq!(
+                body.capacity(),
+                body.len(),
+                "one allocation of the body's size"
+            );
+        }
+        assert!(
+            first_number()
+                .to_string()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        );
+        assert!(first_number() > 1_700_000_000_000_000_000);
+    }
+
+    #[test]
+    fn a_token_that_occurs_nowhere_is_a_usage_error() {
+        let dir = std::env::temp_dir().join(format!("bench-seq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = dir.join("body.json");
+        std::fs::write(&body, r#"{"key":"{seq}"}"#).unwrap();
+        let parsed = |extra: &str| {
+            let mut args: Vec<String> = [
+                "--url",
+                "http://127.0.0.1:1",
+                "--path",
+                "/",
+                "--body-file",
+                body.to_str().unwrap(),
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+            args.extend(extra.split('|').filter(|a| !a.is_empty()).map(String::from));
+            parse(&args).map(|(plan, _)| plan)
+        };
+        assert!(parsed("").unwrap().seq.is_none(), "no option, no scanning");
+        assert!(parsed("--seq-token|{seq}").unwrap().seq.is_some());
+        assert!(
+            parsed("--seq-token|{key}|--header|idempotency-key: k-{key}")
+                .unwrap()
+                .seq
+                .is_some()
+        );
+        assert_eq!(
+            parsed("--seq-token|{nope}").err(),
+            Some(
+                "--seq-token {nope} occurs neither in the --body-file nor in a --header value"
+                    .to_string()
+            )
+        );
+        // --content-type is not a --header value.
+        assert!(parsed("--seq-token|json|--content-type|application/json").is_err());
+        assert!(parsed("--seq-token|").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_request_carries_its_own_number_in_body_and_header() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let connect = server(move |request: Request<Incoming>| {
+            let record = record.clone();
+            async move {
+                let header = request.headers()["idempotency-key"]
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let length = request.headers()["content-length"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                record.lock().unwrap().push((
+                    header,
+                    length,
+                    String::from_utf8(body.to_vec()).unwrap(),
+                ));
+                ok()
+            }
+        });
+        let mut plan = Arc::try_unwrap(plan(100.0, 0.5, 0.2, 4, &["/"], &[]))
+            .ok()
+            .unwrap();
+        plan.method = Method::POST;
+        plan.headers = vec![(
+            HeaderName::from_static("idempotency-key"),
+            HeaderValue::from_static("key-{seq}"),
+        )];
+        plan.body = Bytes::from_static(br#"{"to":"r@example.net","subject":"run {seq}"}"#);
+        plan.seq = Seq::new(b"{seq}", &plan.body, &[b"key-{seq}"], 5_000);
+        let report = run(Arc::new(plan), connect).await;
+        let json = report.json();
+        assert_eq!(
+            (json["requests"].clone(), json["warmup_requests"].clone()),
+            (json!(50), json!(20))
+        );
+        assert_eq!(json["seq_token"], true);
+        assert_eq!(
+            (json["seq_first"].clone(), json["seq_last"].clone()),
+            (json!(5_000), json!(5_069))
+        );
+        let seen = seen.lock().unwrap();
+        let mut numbers: Vec<u64> = seen
+            .iter()
+            .map(|(header, length, body)| {
+                let number = header.strip_prefix("key-").unwrap();
+                assert_eq!(
+                    *body,
+                    format!(r#"{{"to":"r@example.net","subject":"run {number}"}}"#)
+                );
+                assert_eq!(*length, body.len());
+                number.parse().unwrap()
+            })
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(
+            numbers,
+            (5_000..5_070).collect::<Vec<_>>(),
+            "70 requests, 70 numbers, none twice"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_the_option_requests_are_as_they_were() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let connect = server(move |request: Request<Incoming>| {
+            let record = record.clone();
+            async move {
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                record.lock().unwrap().push(body);
+                ok()
+            }
+        });
+        let mut plan = Arc::try_unwrap(plan(10.0, 1.0, 0.0, 1, &["/"], &[]))
+            .ok()
+            .unwrap();
+        plan.body = Bytes::from_static(b"{seq}");
+        let report = run(Arc::new(plan), connect).await;
+        assert!(report.json().get("seq_token").is_none());
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|body| &body[..] == b"{seq}")
+        );
     }
 }

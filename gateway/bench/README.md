@@ -21,6 +21,12 @@ recently used first) counts. Prints one JSON object; exits 1 after printing if a
 - `rate_achieved`: measured requests / max(seconds, time from the end of the warm-up to the last measured answer).
 - `--bind-from 127.0.0.2 --bind-count N`: slot i binds to address i mod N, each address carries an equal share (`sources`),
   because both servers refuse one peer above 6,000 requests a minute; on Linux every 127.0.0.0/8 address is local.
+- `--seq-token TOKEN` (say `'{seq}'`): every occurrence of TOKEN in the --body-file and in each --header value (not
+  --content-type) becomes a number unique to the request (warm-up included), so sends miss every cache and each carries
+  its own Idempotency-Key. Request n gets first + n, first being the wall clock in nanoseconds when the run is planned;
+  Content-Length is the substituted body's. Each request is filled in before it is due, so it never counts in a latency
+  and due times stay start + n / rate. TOKEN found nowhere is a usage error. The report adds `seq_token`, `seq_first`
+  and `seq_last`. Without the option nothing is scanned and requests are as before.
 
 ## nightmail-bench pgcount
 
