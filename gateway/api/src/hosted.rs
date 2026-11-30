@@ -16,7 +16,11 @@
 //! sends are TypeScript's to answer, as without this server.
 
 use std::ffi::OsString;
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -105,6 +109,7 @@ impl Screener {
             #[cfg(test)]
             Screener::Scripted(script) => {
                 script.held().await;
+                script.panics("screen");
                 script.screen(mail, policy, call)
             }
         }
@@ -117,6 +122,14 @@ impl Screener {
             Screener::Client(client) => client.settings(),
             #[cfg(test)]
             Screener::Scripted(script) => script.classifier(),
+        }
+    }
+
+    /// Panics where a test's script says to.
+    #[cfg(test)]
+    fn panics(&self, at: &str) {
+        if let Screener::Scripted(script) = self {
+            script.panics(at);
         }
     }
 
@@ -382,7 +395,16 @@ impl Hosted {
                 Ok(None) => {}
             }
         }
-        match request.admitted(&mut steps).await {
+        // A panic frees the claim as an error does, and goes on: the route answers it (500). What it was doing is dropped
+        // first, so an open transaction's connection is already given up.
+        let admitted = match caught(request.admitted(&mut steps)).await {
+            Ok(admitted) => admitted,
+            Err(panic) => {
+                request.release(db).await;
+                resume_unwind(panic);
+            }
+        };
+        match admitted {
             Ok(queued) => Answer {
                 workspace: Some(workspace),
                 steps: steps.0,
@@ -391,14 +413,8 @@ impl Hosted {
             },
             Err(stopped) => {
                 // idempotent's catch: whatever ended the request after its claim frees it, if it has no result.
-                // Its own wait, kept back from the flow's: a claim that cannot be freed within it stays pending, as when
-                // TypeScript's release fails (idempotency.ts:131).
-                if let Some(scope) = request.scope() {
-                    let release = db.within(RELEASE, Instant::now() + RELEASE);
-                    steps
-                        .time("release-db", release.hosted_release(scope))
-                        .await
-                        .unwrap_or_default();
+                if request.scope().is_some() {
+                    steps.time("release-db", request.release(db)).await;
                 }
                 if let Some((code, refusal)) = stopped.note {
                     let mut fields = vec![
@@ -435,6 +451,19 @@ impl Hosted {
             }
         }
     }
+}
+
+/// The work's result, or its panic, once it has been dropped.
+async fn caught<T>(work: impl Future<Output = T>) -> std::thread::Result<T> {
+    let mut work = pin!(work);
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(done)) => Poll::Ready(Ok(done)),
+            Err(panic) => Poll::Ready(Err(panic)),
+        },
+    )
+    .await
 }
 
 /// notices.ts queueNotice and alerts.ts queue: what could not be queued is written down.
@@ -513,6 +542,16 @@ impl Request<'_> {
             path: PATH,
             key,
         })
+    }
+
+    /// Frees this request's claim, if it has one without a result (core/idempotency.ts release). Its own wait, kept back
+    /// from the flow's: a claim that cannot be freed within it stays pending, as when TypeScript's release fails
+    /// (idempotency.ts:131).
+    async fn release(&self, db: &Database) {
+        if let Some(scope) = self.scope() {
+            let statements = db.within(RELEASE, Instant::now() + RELEASE);
+            statements.hosted_release(scope).await.unwrap_or_default();
+        }
     }
 
     /// The policy parameter (admission.ts policy, charges; front-door.ts admissionMails).
@@ -611,6 +650,8 @@ impl Request<'_> {
             }
         };
         let decision = steps.time("admit-db", admission).await?;
+        #[cfg(test)]
+        self.hosted.screener.panics("committed");
         Ok(Queued {
             answer: judged.answer,
             wake: judged
@@ -700,6 +741,8 @@ impl Request<'_> {
                 return Err(stopped);
             }
         };
+        #[cfg(test)]
+        self.hosted.screener.panics("transaction");
         if let Err(failure) = transaction.complete(scope, receipt).await {
             transaction.rollback().await;
             return Err(failure.into());

@@ -35,6 +35,8 @@ pub(crate) struct Script {
     pub asked: AtomicBool,
     /// Held, once asked, until let go.
     pub hold: Option<Hold>,
+    /// Where the request panics: while it is screened, in its transaction, or once admitted.
+    pub panic: Option<&'static str>,
 }
 
 /// Says when the screen is asked, and holds it until told.
@@ -55,11 +57,16 @@ impl Script {
             cached: false,
             asked: AtomicBool::new(false),
             hold: None,
+            panic: None,
         }
     }
 
     pub(super) fn classifier(&self) -> &classify::Settings {
         &self.classifier
+    }
+
+    pub(super) fn panics(&self, at: &str) {
+        assert!(self.panic != Some(at), "injected: {at}");
     }
 
     pub(super) async fn held(&self) {

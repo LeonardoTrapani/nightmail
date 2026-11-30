@@ -2150,7 +2150,7 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
     }
 }
 
-// ----- The bound on sends in flight ----------------------------------------------------------------------------------------
+// ----- What ends otherwise: no room, and a panic ---------------------------------------------------------------------
 
 /// A server with room for `most` hosted sends.
 async fn bounded(most: usize, replies: Vec<Reply>, script: Script, options: Options) -> Server {
@@ -2316,4 +2316,103 @@ async fn no_more_than_the_bound_are_worked_on_at_once() {
     assert_eq!(sequence(&mut server, 3).await, ["credential-key"; 3]);
     none_now(&mut server);
     room_is(&server, 3).await;
+}
+
+/// A panic after the claim frees it as an error does, by the recorded statement alone (which leaves a claim that has its
+/// result), and is answered 500. Without a key there is nothing to free. The room comes back.
+#[tokio::test]
+async fn a_panic_after_the_claim_frees_it() {
+    const ELIGIBLE: [&str; 4] = ["credential-key", "claim", "precheck", "eligibility"];
+    const CALLS: [&str; 4] = [
+        "BEGIN",
+        "screen-calls-settings",
+        "screen-calls-insert",
+        "COMMIT",
+    ];
+    const ADMITTED: [&str; 4] = ["BEGIN", "admission-counted", "claim-complete", "COMMIT"];
+    for (at, key, expected) in [
+        (
+            "screen",
+            Some("k"),
+            [&ELIGIBLE[..], &["claim-release"]].concat(),
+        ),
+        (
+            "screen",
+            None,
+            vec!["credential", "precheck", "eligibility"],
+        ),
+        (
+            "transaction",
+            Some("k"),
+            [&ELIGIBLE[..], &CALLS, &ADMITTED[..2], &["claim-release"]].concat(),
+        ),
+        (
+            "committed",
+            Some("k"),
+            [&ELIGIBLE[..], &CALLS, &ADMITTED, &["claim-release"]].concat(),
+        ),
+    ] {
+        let mut replies = admitted_replies();
+        if key.is_none() {
+            replies.remove(1);
+        }
+        match at {
+            "screen" => replies.truncate(3 + usize::from(key.is_some())),
+            "transaction" => replies.truncate(7),
+            _ => replies.truncate(8),
+        }
+        // The release's, here or on a connection of its own.
+        replies.push(nothing());
+        let apart = Connected {
+            replies: vec![nothing()],
+            stalls: None,
+        };
+        let first = Connected {
+            replies,
+            stalls: None,
+        };
+        let (postgres, statements) = stand_in_each(vec![first, apart]).await;
+        let mut script = Script::new("reject", &["0.01"]);
+        script.panic = Some(at);
+        let options = Options {
+            sends: false,
+            pool: 2,
+            hosted: Some(Hosted::scripted(production(), script).bounded(1)),
+            ..Options::default()
+        };
+        let mut server = serve_on(postgres, statements, options).await;
+        let answer = exchange(server.address, &post(BODY, key)).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, 500, "{at}: {body}");
+        assert!(code_is(body, "INTERNAL_ERROR"), "{at}: {body}");
+        assert!(steps(head).is_empty(), "{at}");
+        room_is(&server, 1).await;
+        let mut all = Vec::new();
+        while let Ok(seen) = server.statements.try_recv() {
+            // The empty query behind the connection given up.
+            if seen.parse != b"\0" {
+                all.push(seen);
+            }
+        }
+        let names: Vec<String> = all.iter().map(name).collect();
+        assert_eq!(names, expected, "{at} {key:?}");
+        assert!(server.upstream.try_recv().is_err(), "passed through");
+        if let Some(key) = key {
+            assert_eq!(
+                parameters_of(&all, "claim-release"),
+                [
+                    json!(WORKSPACE),
+                    json!(KEY_ID),
+                    json!("/v1/emails/send"),
+                    json!(key)
+                ]
+            );
+        }
+    }
+    // What protects an admitted mail's receipt is the recorded text.
+    let release = statements().into_iter().find(|s| s.name == "claim-release");
+    assert_eq!(
+        release.unwrap().sql,
+        "DELETE FROM sending_idempotency WHERE workspace_id = $1 AND actor_key_id = $2 AND path = $3 AND request_key = $4 AND result IS NULL"
+    );
 }
