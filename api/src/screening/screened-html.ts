@@ -37,7 +37,26 @@ export const visibleWords = (text: string) => text.match(VISIBLE_WORDS)?.length 
 // Pictures carry words the screen cannot read: a probation message is refused when its images, by the size a client
 // draws them at, outweigh the words beside them. A 200 x 200 logo needs none; every further 600 x 300 needs 25 words.
 const IMAGE_FREE_PIXELS = 200 * 200, IMAGE_PIXELS_PER_WORD = 600 * 300 / 25;
-const imageOnly = () => new ApiError(422, 'CONTENT_IMAGE_ONLY', 'Add body text beside the images so Hosted sending can screen the message.');
+const tooFewWords = (imageArea: number, words: number) => imageArea > IMAGE_FREE_PIXELS + words * IMAGE_PIXELS_PER_WORD;
+/** The fewest words that let pictures of this drawn area through, by the rule's own comparison (tooFewWords), so a
+ *  message with exactly this many passes and one with a word fewer does not. Undefined when no count could. */
+function wordsNeeded(imageArea: number) {
+  let n = Math.max(0, Math.ceil((imageArea - IMAGE_FREE_PIXELS) / IMAGE_PIXELS_PER_WORD));
+  if (!Number.isSafeInteger(n)) return Number.isNaN(n) ? 0 : undefined;
+  while (tooFewWords(imageArea, n)) n++;
+  while (n > 0 && !tooFewWords(imageArea, n - 1)) n--;
+  return n;
+}
+/** Refused under the image rule: the words the message has beside its pictures and the fewest it needs, as counted. */
+function imageOnly(words: number, imageArea: number) {
+  const needed = wordsNeeded(imageArea);
+  const has = words === 0 ? 'no words' : words === 1 ? '1 word' : `${words} words`;
+  const error = new ApiError(422, 'CONTENT_IMAGE_ONLY', needed === undefined
+    ? `This message has ${has} beside its images, which are too large for any amount of text. Use smaller images.`
+    : `This message has ${has} beside its images and needs at least ${needed}. Add body text or use smaller images.`);
+  error.details = [{ words, wordsNeeded: needed ?? null }];
+  return error;
+}
 
 // ----- Attachments --------------------------------------------------------------------------------------------------
 
@@ -745,7 +764,7 @@ export function probationCopy<T extends { subject: string; text?: string; fromNa
 export function assertKeptImages(html: string) {
   const stats: HtmlStats = { words: 0, imageArea: 0, images: 0, hiddenWords: 0, recoloredWords: 0 };
   pass(html, undefined, stats, true);
-  if (stats.imageArea > IMAGE_FREE_PIXELS + stats.words * IMAGE_PIXELS_PER_WORD) throw imageOnly();
+  if (tooFewWords(stats.imageArea, stats.words)) throw imageOnly(stats.words, stats.imageArea);
 }
 /** A Hosted message as it is delivered: on probation the copy the screen read, otherwise as written under the image rule. */
 export function hostedCopy<T extends { subject: string; text?: string; fromName?: string; previewText?: string; html?: string }>(s: T, probation: boolean): T {
@@ -756,8 +775,7 @@ export function hostedCopy<T extends { subject: string; text?: string; fromName?
 export function screenedHtmlStats(html: string) {
   const stats: HtmlStats = { words: 0, imageArea: 0, images: 0, hiddenWords: 0, recoloredWords: 0 };
   pass(html, undefined, stats);
-  const required = Math.max(0, Math.ceil((stats.imageArea - IMAGE_FREE_PIXELS) / IMAGE_PIXELS_PER_WORD));
-  return { ...stats, wordsRequiredByImages: required, imageRulePasses: stats.words >= required };
+  return { ...stats, wordsRequiredByImages: wordsNeeded(stats.imageArea) ?? Infinity, imageRulePasses: !tooFewWords(stats.imageArea, stats.words) };
 }
 // `kept`: the markup is delivered as written (assertKeptImages), so the pictures this reading leaves out still count.
 function pass(html: string, previewText?: string, stats?: HtmlStats, kept = false): string {
@@ -939,7 +957,7 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   if (style) body.attrs.push({ name: 'style', value: style });
   clean(body, state);
   if (stats) Object.assign(stats, { words, imageArea });
-  else if (imageArea > IMAGE_FREE_PIXELS + words * IMAGE_PIXELS_PER_WORD) throw imageOnly();
+  else if (tooFewWords(imageArea, words)) throw imageOnly(words, imageArea);
   if (previewText) {
     const preheader = defaultTreeAdapter.createElement('div', HTML, [{ name: 'data-bane-preview', value: 'true' }, { name: 'data-skip-in-text', value: 'true' }, { name: 'style', value: PREHEADER_STYLE }]);
     defaultTreeAdapter.appendChild(preheader, defaultTreeAdapter.createTextNode(previewText));

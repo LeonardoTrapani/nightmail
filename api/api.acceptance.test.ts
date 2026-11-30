@@ -800,10 +800,16 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
     assert.deepEqual({ ...listed, annotations: undefined }, { ...tool, annotations: undefined }, tool.name);
   }
   for (const {name,action,operation} of resourceInventory()) {
-    const schema = plain.find(t=>t.name===name)!.inputSchema as Json;
-    // A resource with one action (sendFeedback) lists that action's arguments without a branch.
-    const branch = schema.oneOf ? schema.oneOf.find((v:Json)=>v.properties.action.const===action) : schema;
-    assert.ok(branch, `${name}.${action}`); assert.deepEqual(branch.required ?? [], catalog.get(operation)!.tool.inputSchema.required ?? []);
+    const schema = plain.find(t=>t.name===name)!.inputSchema as Json, required: string[] = catalog.get(operation)!.tool.inputSchema.required ?? [];
+    // A resource with one action (sendFeedback) lists that action's arguments, with their required list. Any other names each
+    // action's arguments in its action argument's description: every required one, as name or name.field, and confirm.
+    if (!schema.properties.action) assert.deepEqual(schema.required ?? [], required, `${name}.${action}`);
+    else {
+      assert.ok(schema.properties.action.enum.includes(action), `${name}.${action}`);
+      const listed = (schema.properties.action.description ?? '').split('; ').find((x: string) => x.startsWith(action + ': '))?.slice(action.length + 2).split(', ') ?? [];
+      for (const k of required) assert.ok(listed.some((x: string) => x === k || x.startsWith(k + '.')), `${name}.${action} lists ${k}`);
+      for (const k of required) if (k !== 'confirm') assert.ok(schema.properties[k], `${name}.${action}: ${k} is a property`);
+    }
     // Every required field and required array item in the plain summary keeps a concrete schema (never empty {}).
     const checkReq = (node: Json, at: string) => {
       for (const req of (node?.required ?? []) as string[]) {
@@ -814,11 +820,148 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
         checkReq(prop, `${at}.${req}`);
       }
     };
-    checkReq(branch, `${name}.${action}`);
+    checkReq({ properties: schema.properties, required: required.filter(k => k !== 'confirm') }, `${name}.${action}`);
   }
   for (const tool of [...plain, ...[...catalog.values()].map(op=>op.tool)]) assert.ok(tool.description && tool.description.length <= 400, tool.name);
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+});
+/**
+ * What a tool's input schema must be for the model APIs agents run on to accept it, as their documentation and error
+ * messages state it (checked November 2026). Every listing (root rules):
+ * - MCP: inputSchema is an object schema (type "object"). https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-11-25/schema.ts
+ * - Anthropic Messages API: input_schema has type "object"; a 400 "input_schema does not support oneOf, allOf, or anyOf at
+ *   the top level" refuses a union at the root. https://platform.claude.com/docs/en/api/messages/create (Tool.input_schema),
+ *   https://github.com/anthropics/claude-code/issues/4886
+ * - OpenAI: "Root objects must not be anyOf and must be an object" (https://platform.openai.com/docs/guides/structured-outputs);
+ *   function parameters are refused with 400 "schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/'enum'/'not'
+ *   at the top level" (https://github.com/langchain-ai/langchainjs/issues/9804, https://github.com/openai/codex/issues/27877).
+ * The grouped listing (/mcp) is for any client, so it also keeps to the strictest of them (subset rules): Gemini's
+ * FunctionDeclaration.parameters, a 22-field OpenAPI 3.0 subset (https://ai.google.dev/api/caching#Schema). Its fields
+ * only, so no const, oneOf, allOf, $ref, $defs or additionalProperties; one type, required, from its Type list (a schema
+ * that is only an anyOf goes without); enum on strings only; an object lists its properties ("should be non-empty for
+ * OBJECT type", https://discuss.ai.google.dev/t/gemini-api-2-0-flash-exp-requires-non-empty-properties-for-open-ended-object-parameters/64086); required names its properties; property names as Gemini's
+ * parameter names (https://googleapis.github.io/dotnet-genai/api/Google.GenAI.Types.FunctionDeclaration.html).
+ * Refused here too, though no provider documents them: an empty anyOf or enum, anyOf beside other keywords, anyOf more than
+ * one level inside another, an array without items, and an action description over 1,024 characters (the length OpenAI
+ * allows a function's description; a property's has no limit we found).
+ * openMaps names, by full path, the arguments that are open maps by design (metadata, a recipe's params, a flow
+ * definition) and the one object kept short on purpose (a segment rule's nested rules, whole in describe_tool): no
+ * property list can describe them, so they are objects without properties, a known limit for Gemini.
+ */
+const GEMINI_SCHEMA_FIELDS = new Set(['type', 'format', 'title', 'description', 'nullable', 'enum', 'items', 'maxItems', 'minItems', 'properties', 'required', 'minProperties', 'maxProperties', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'example', 'anyOf', 'propertyOrdering', 'default']);
+function portableSchemaIssues(root: Json, at: string, rules: 'root' | 'subset', openMaps: ReadonlySet<string> = new Set()): string[] {
+  const issues: string[] = [];
+  if (root?.type !== 'object') issues.push(`${at}: type is ${JSON.stringify(root?.type)}, not object`);
+  for (const k of ['oneOf', 'anyOf', 'allOf', 'not', 'enum', 'const', 'if', 'then', 'else']) if (root && k in root) issues.push(`${at}: ${k} at the root`);
+  if (rules === 'root') return issues;
+  if ((root.properties?.action?.description ?? '').length > 1024) issues.push(`${at}: action description over 1,024 characters`);
+  const walk = (s: Json, path: string, unions: number) => {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return void issues.push(`${path}: not a schema`);
+    for (const k of Object.keys(s)) if (!GEMINI_SCHEMA_FIELDS.has(k)) issues.push(`${path}: ${k}`);
+    if (s.type === undefined ? !s.anyOf : !['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'].includes(s.type)) issues.push(`${path}: type ${JSON.stringify(s.type)}`);
+    if (s.enum && (s.type !== 'string' || !s.enum.length || !s.enum.every((v: unknown) => typeof v === 'string'))) issues.push(`${path}: enum ${JSON.stringify(s.enum)} of ${s.type}`);
+    if (s.anyOf && (!s.anyOf.length || Object.keys(s).length > 1)) issues.push(`${path}: anyOf empty or beside other keywords`);
+    if (s.anyOf && unions >= 2) issues.push(`${path}: anyOf inside two other anyOfs`);
+    if (s.type === 'array' && !s.items) issues.push(`${path}: array without items`);
+    if (s.type === 'object' && path !== at && !Object.keys(s.properties ?? {}).length && !openMaps.has(path)) issues.push(`${path}: object without properties`);
+    if ('properties' in s && (!s.properties || typeof s.properties !== 'object')) issues.push(`${path}: properties is not an object`);
+    for (const k of s.required ?? []) if (!Object.hasOwn(s.properties ?? {}, k)) issues.push(`${path}: required ${k} is not a property`);
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) issues.push(`${path}: property name ${k}`);
+      walk(v, `${path}.${k}`, unions);
+    }
+    if (s.items) walk(s.items, `${path}[]`, unions);
+    (s.anyOf ?? []).forEach((v: Json, i: number) => walk(v, `${path}|${i}`, unions + 1));
+  };
+  walk(root, at, 0);
+  return issues;
+}
+// A JSON Schema's $ref (missing: anything) and allOf folded in, for the samples below.
+function foldSchema(s: Json, defs: Json): Json {
+  if (!s || typeof s !== 'object') return {};
+  if (s.$ref) return foldSchema(defs[String(s.$ref).slice('#/$defs/'.length)], defs);
+  if (!Array.isArray(s.allOf)) return s;
+  const { allOf, ...rest } = s;
+  return allOf.map((m: Json) => foldSchema(m, defs)).reduce((into: Json, m: Json) => ({ ...into, ...m, properties: { ...into.properties, ...m.properties }, required: [...into.required ?? [], ...m.required ?? []] }), rest);
+}
+const SAMPLE_STRINGS = ['a', 'a1', 'ab-c', 'abc', 'A', '1', '42', 'a@example.com', 'https://example.com/a', '2026-12-01T00:00:00Z', '2026-12-01', 'example.com', 'a.example.com', 'usr_42', 'mbx_a', '#a1b2c3', 'a b', 'us-east-1', 'aqp_' + '0'.repeat(32)];
+// One value of a schema: required properties only, unless all is set, which adds every optional one down to depth 2.
+function sampleValue(s: Json, defs: Json, all = false, depth = 0): unknown {
+  s = foldSchema(s, defs);
+  if (s.const !== undefined) return s.const;
+  if (Array.isArray(s.enum) && s.enum.length) return s.enum.find((v: unknown) => v !== null) ?? s.enum[0];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) return sampleValue(variants.find((v: Json) => foldSchema(v, defs).type !== 'null') ?? variants[0], defs, all, depth);
+  const type = Array.isArray(s.type) ? s.type.find((t: string) => t !== 'null') ?? 'null' : s.type ?? (s.properties ? 'object' : s.items ? 'array' : 'string');
+  if (type === 'string') {
+    const fits = (x: string) => x.length >= (s.minLength ?? 0) && x.length <= (s.maxLength ?? Infinity) && (!s.pattern || new RegExp(s.pattern, 'u').test(x));
+    return SAMPLE_STRINGS.find(fits) ?? 'a'.repeat(Math.max(1, s.minLength ?? 1));
+  }
+  if (type === 'integer' || type === 'number') return Math.min(s.maximum ?? Infinity, s.minimum ?? (s.exclusiveMinimum !== undefined ? Math.floor(s.exclusiveMinimum) + 1 : 1));
+  if (type === 'boolean') return true;
+  if (type === 'null') return null;
+  if (type === 'array') return s.maxItems === 0 ? [] : Array.from({ length: Math.max(1, s.minItems ?? 1) }, (_, i) => { const v = sampleValue(s.items ?? {}, defs, all, depth); return typeof v === 'string' && s.uniqueItems && i ? v + i : v; });
+  if (type === 'object') return Object.fromEntries(Object.entries<Json>(s.properties ?? {}).filter(([k]) => (s.required ?? []).includes(k) || (all && depth <= 2)).map(([k, v]) => [k, sampleValue(v, defs, all, depth + 1)]));
+  return 'a';
+}
+// Values of a schema to try: the required-only value, then that value with one more part each: every optional property
+// of the objects down to depth 2 (the arguments, body's fields and theirs), every variant of a union, at any depth.
+function sampleValues(s: Json, defs: Json, depth = 0): unknown[] {
+  s = foldSchema(s, defs);
+  const out: unknown[] = [sampleValue(s, defs)];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) for (const v of variants) out.push(...sampleValues(v, defs, depth));
+  const type = Array.isArray(s.type) ? null : s.type ?? (s.properties ? 'object' : s.items ? 'array' : null);
+  if (Array.isArray(s.type)) for (const t of s.type) out.push(...sampleValues({ ...s, type: t }, defs, depth));
+  if (type === 'array' && s.items) for (const v of sampleValues(s.items, defs, depth)) out.push([v]);
+  if (type === 'object' && depth <= 2) {
+    const base = out[0] as Json;
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) for (const value of sampleValues(v, defs, depth + 1)) out.push({ ...base, [k]: value });
+  }
+  return [...new Map(out.map(v => [JSON.stringify(v), v])).values()].slice(0, 4000);
+}
+test('MCP: every listed input schema is one the model APIs accept: plain listing in their common subset, Code Mode at the root', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js');
+  const { resourceTools } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js'), { supportTools } = await import('./src/mcp/support.js');
+  // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
+  const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools];
+  const openMaps = new Set(['addresses.body.metadata', 'addresses.body.split|0.params', 'domains.body.metadata', 'rules.body.params', 'rules.body.senderLists', 'rules.body.recipe|0.params',
+    'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
+  // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset; staff sign-ins add the support tools.
+  const plain = [...resourceTools(catalog), workspaceResource, ...supportTools];
+  assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
+  assert.deepEqual(codeMode.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'root')), []);
+  // Code Mode's complete schemas (constraints, $defs, additionalProperties: false) are outside the stricter subset; the
+  // clients that ask for it pass them on in their own way. Count them, so a change shows here.
+  const outside = codeMode.filter(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps).length);
+  t.diagnostic(`Code Mode tools outside the subset: ${outside.length} of ${codeMode.length}`);
+});
+test('MCP: a plain tool\'s listed schema admits every call its actions\' own schemas admit', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js'), { Validator } = await import('@cfworker/json-schema');
+  const { resourceTools, resourceInventory } = await import('./src/mcp/resources.js');
+  const catalog = buildMcpCatalog(await createOpenApiApp()), plain = new Map(resourceTools(catalog).map(tool => [tool.name, tool]));
+  const listed = new Map([...plain].map(([name, tool]) => [name, new Validator(structuredClone(tool.inputSchema) as Json, '2020-12', false)]));
+  const refused: string[] = [], unsampled: string[] = [];
+  let calls = 0;
+  for (const { name, action, operation } of resourceInventory()) {
+    const op = catalog.get(operation)!, input = op.tool.inputSchema as Json, defs = input.$defs ?? {};
+    // Calls the action's own schema (as dispatch validates it) admits: the required-only call, each optional part added
+    // in turn, and every optional part at once.
+    const samples = [...sampleValues(input, defs), sampleValue(input, defs, true)].filter(args => op.validate(args));
+    if (!op.validate(sampleValue(input, defs))) unsampled.push(`${name}.${action}`);
+    const named = !!plain.get(name)!.inputSchema.properties?.action;
+    // In a plain tool, action names the action: an operation's own argument of that name (listActivity's filter) can't
+    // be passed there.
+    for (const args of samples.filter(args => !named || !Object.hasOwn(args as Json, 'action'))) {
+      calls++;
+      const call = named ? { action, ...(args as Json) } : args;
+      if (!listed.get(name)!.validate(call).valid) refused.push(`${name}.${action} ${JSON.stringify(args).slice(0, 300)}`);
+    }
+  }
+  t.diagnostic(`${calls} calls the actions' own schemas admit, checked against the listed schemas`);
+  assert.deepEqual(refused.slice(0, 20), []);
+  assert.deepEqual(unsampled, [], 'Every action has a required-only call its schema admits');
 });
 // Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
 const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
@@ -5271,14 +5414,20 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         });
         await providerTest.test('Domain Connect: inline cached discovery, sorted signature and workspace-bound dashboard return',async dc=>{
           const { operationJobs }=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/core/jobs.js');
-          const { domainConnectProviderIds }=await import('./src/brand.js');
+          const { domainConnectProviderIds, linkHostTarget }=await import('./src/brand.js');
           const zone=`${unique('dc')}.co.uk`, name=`mail.${zone}`, pathFor=(id:string)=>`/v2/domainTemplates/providers/${id}/services/mail`, providerPath=pathFor('nightmail.dev');
           const cf='https://api.cloudflare.com/client/v4/dns/domainconnect';
-          let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, alias=false, existingMx=false;
+          let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, supportBody:string|null=null, alias=false, existingMx=false;
           let listed:string[]=[...domainConnectProviderIds];
-          const requests:string[]=[];
+          // Every fetch in this process lands in this mock, including ones this test didn't start: createDomain looks up the name's
+          // NS records beside the claim, so one that is refused (the domain-limit test before this) answers without waiting for
+          // it, and when Cloudflare's resolver fails the lookup's fallback to dns.google arrives here, in any window below. So
+          // the counts are of Domain Connect's own requests: discovery's TXT lookup at _domainconnect.<name> and the provider's
+          // v2 API (settings, template support). The message of a failed count lists every request in its window.
+          const requests:string[]=[], connect:string[]=[], seen=(from:number)=>`\nRequests since the window opened:\n${requests.slice(from).join('\n')}`;
           dc.mock.method(globalThis,'fetch',async (input:RequestInfo|URL,init?:RequestInit)=>{
             const url=new URL(String(input)); requests.push(url.href);
+            if(url.searchParams.get('name')?.startsWith('_domainconnect.') || url.pathname.includes('/v2/')) connect.push(url.href);
             if(url.origin==='https://cloudflare-dns.com') {
               const q=url.searchParams.get('name'), type=url.searchParams.get('type');
               if(type==='MX') return Response.json({Status:0,Answer:existingMx && q===name?[{name:q,type:15,data:'10 existing.invalid.'}]:[]});
@@ -5294,7 +5443,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(init?.redirect,'manual');
             if(url.href===`${settingsHost}/v2/${zone}/settings`) return Response.json({providerId,providerName,urlAPI:api,urlSyncUX:sync});
             const id=domainConnectProviderIds.find(id=>url.href===api+pathFor(id)); assert.ok(id,url.href);
-            return new Response(null,{status:listed.includes(id) ? supportStatus : 404});
+            return new Response(listed.includes(id) ? supportBody : null,{status:listed.includes(id) ? supportStatus : 404});
           });
           const created=ok(await add(b.cookie,name),201), detail=`/v1/domains/${created.id}`, setup=detail+'/dns-setup';
           dc.after(async()=>{runtime.config.domainConnect=undefined; await local('DELETE',detail,undefined,b.cookie,select(b.org.id));});
@@ -5304,11 +5453,12 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const keyRefusal=error(await http('GET',setup,keyed.secret,undefined,{origin},5000,origin,r=>app.fetch(r,runtime)),403,'PERMISSION_DENIED');
           assert.ok(keyRefusal.message.startsWith(`One-click DNS setup is for an owner or admin signed in to the dashboard: it returns a link a person approves at their DNS provider. Every record to publish is in GET /v1/domains/${created.id} (dns: each record's name, type, value and status). Publish them at the DNS provider, then call POST /v1/domains/${created.id}/verify`),keyRefusal.message);
           assert.ok(ok(await http('GET',detail,keyed.secret,undefined,{origin},5000,origin,r=>app.fetch(r,runtime))).dns.length>0,'The same key reads the records.');
-          // Creation asks DNS one thing, whether anyone serves the name (its NS records); never the provider.
-          assert.deepEqual(requests.map(u=>new URL(u).searchParams.get('type')),['NS'],'Domain creation does not discover the provider.'); requests.length=0;
+          // Creation asks DNS one thing about the name, whether anyone serves it (its NS records); never the provider.
+          assert.deepEqual(requests.filter(u=>u.includes(zone)).map(u=>new URL(u).searchParams.get('type')),['NS'],'Domain creation does not discover the provider.'+seen(0));
+          assert.deepEqual(connect,[],'Domain creation does not discover the provider.'); requests.length=0;
           const expectedProvider={id:providerId,name:providerName};
           assert.deepEqual(await getSetup(),{provider:expectedProvider,groups:['sending','ownership'],applyUrl:null},'Supported provider with signing disabled.');
-          assert.equal(requests.length,4,'Cold GET walks two labels, fetches settings, and checks template support inline.');
+          assert.equal(connect.length,4,'Cold GET walks two labels, fetches settings, and checks template support inline.'+seen(0));
           const accountIdentity=identities.get(`${platform}:${name}`)!;
           accountIdentity.DkimAttributes={...accountIdentity.DkimAttributes,Status:'PENDING',SigningHostedZone:`dkim.${region}.amazonses.com`};
           const {rows:[vjob]}=await pool.query("SELECT * FROM jobs WHERE type='domain.verify' AND payload->>'domainId'=$1",[created.id]);
@@ -5339,7 +5489,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const {getDashboardActor}=await import('./src/auth/dashboard-session.js');
           const authStart=queries.mock.callCount(); await getDashboardActor(runtime,new Headers({cookie:b.cookie}));
           const authQueries=queries.mock.callCount()-authStart, setupStart=queries.mock.callCount();
-          const before=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
+          const before=connect.length, beforeRequests=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
           const total=queries.mock.callCount()-setupStart; assert.equal(total-authQueries,1); dc.diagnostic(`GET dns-setup: ${total-authQueries} domain statement; ${total} pg round trips including dashboard auth.`);
           assert.deepEqual(offered.provider,expectedProvider); assert.deepEqual(offered.groups,['sending','ownership','receivingReply','mailfrom']);
           assert.ok(!params.has('receivingHost') && !params.has('bounceHost'),'The signed apply does not accept receiving or MAIL FROM host variables.');
@@ -5358,7 +5508,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const same=(shown:string)=>record.groupId==='ownership' ? shown.replace(/^_(?:nightmail|bane|opensend)\./,'')===target.replace(/^_(?:nightmail|bane)\./,'') : shown===target;
             assert.ok(manual.dns.some((r:Json)=>same(r.name) && r.type===type && r.value===value && r.priority===record.priority),`Signed ${type} at ${target} must match the manual DNS record`);
           }
-          assert.deepEqual((await getSetup('?groups=ownership')).groups,['ownership']); assert.equal(requests.length,before,'Cached consent URL generation makes no outbound calls.');
+          assert.deepEqual((await getSetup('?groups=ownership')).groups,['ownership']); assert.equal(connect.length,before,'Cached consent URL generation makes no outbound calls.'+seen(beforeRequests));
           const ret=new URL(params.get('redirect_uri')!); assert.equal(ret.origin,origin); const token=params.get('state')!; assert.equal(ret.pathname.split('/').at(-1),token);
           await pool.query("UPDATE jobs SET status='completed',available_at=now()+interval '1 day' WHERE id=$1",[vjob.id]);
           error(await local('GET',setup,undefined,guest),403); assert.equal((await local('GET',ret.pathname,undefined,a.cookie)).status,303,'Invalid returns land on the domain page and change nothing.');
@@ -5389,8 +5539,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(ok(await local('GET',detail,undefined,b.cookie)).verified,false,'Approval never promotes sending or receiving.');
           let clock=Date.now()+601_000; dc.mock.method(Date,'now',()=>clock);
           assert.equal((await local('GET',ret.pathname,undefined,b.cookie)).status,303,'Invalid returns land on the domain page and change nothing.');
-          supportStatus=503; assert.equal((await getSetup()).provider,null); const after503=requests.length;
-          supportStatus=200; clock+=29_000; assert.equal((await getSetup()).applyUrl,null); assert.equal(requests.length,after503);
+          supportStatus=503; assert.equal((await getSetup()).provider,null); const after503=connect.length, after503Requests=requests.length;
+          supportStatus=200; clock+=29_000; assert.equal((await getSetup()).applyUrl,null); assert.equal(connect.length,after503,'A 503 is cached for 30 seconds: no discovery in between.'+seen(after503Requests));
           clock+=2000; assert.deepEqual((await getSetup()).provider,expectedProvider,'503 recovers after 30 seconds, not five minutes.');
           clock+=301_000; supportStatus=404; const unsupported=await getSetup(); assert.equal(unsupported.provider,null); assert.equal(unsupported.applyUrl,null);
           supportStatus=200; clock+=31_000; assert.equal((await getSetup()).provider,null,'404 is a definitive negative for five minutes.');
@@ -5404,10 +5554,39 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(applied.pathname,'/sync'+providerPath+'/apply');
           assert.equal(signed.get('region'),region); assert.equal(signed.get('inboundRegion'),region);
           assert.ok(!signed.get('groupId')!.includes('tracking'));
-          const {pendingGroups}=await import('./src/domains/connect.js');
+          const {pendingGroups, discover, signedApply}=await import('./src/domains/connect.js');
           const split={...manual,region:'us-east-1',dns:manual.dns.map((r:Json)=>r.type==='MX'?{...r,value:r.purpose==='receiving'?'inbound-smtp.us-east-2.amazonaws.com':'feedback-smtp.us-east-1.amazonses.com'}:r)};
           assert.deepEqual(pendingGroups(split,true,true,['receivingReply','mailfrom']),{groups:['receivingReply','mailfrom'],vars:{inboundRegion:'us-east-2',region:'us-east-1'}});
           assert.ok(!template.records.some((r:Json)=>r.host==='_dmarc'));
+          // A provider listing an older template than this repository's (v2 added 'links') is asked only for the groups it
+          // has, and only for the link target the template writes: the links record stays a manual step otherwise, and a
+          // body that is empty, oversized or a redirect never makes it any other group. Nothing to apply is no apply URL.
+          const withLinks={...manual,region,dns:[...manual.dns,{name:`links.${name}`,type:'CNAME',value:linkHostTarget,purpose:'links',status:'pending'}]};
+          const linksOnly=(value:string)=>({...manual,region,dns:[{name:`links.${name}`,type:'CNAME',value,purpose:'links',status:'pending'}]});
+          const applyFor=async(version:number|null)=>{
+            supportBody=version===null?null:JSON.stringify({version}); clock+=301_000;
+            const found=(await discover(name))!, selection=pendingGroups(withLinks,true,true,undefined,found.version), parameters=new URL(signedApply(runtime.config,found,{id:created.id,name},selection,b.org.id,me.id)!).searchParams;
+            const wire=new URLSearchParams(parameters); wire.delete('key'); wire.delete('sig'); wire.sort();
+            return {version:found.version, groups:selection.groups, parameters, valid:verifySignature('RSA-SHA256',Buffer.from(wire.toString()),publicKey,Buffer.from(parameters.get('sig')!,'base64'))};
+          };
+          const v1=await applyFor(1);
+          assert.equal(v1.version,1,'The version is cached with the rest of the discovery.');
+          assert.deepEqual(v1.groups,['sending','ownership','receivingReply','mailfrom'],'A v1 provider is not asked for the group a later template added.');
+          assert.ok(!v1.parameters.has('linkTarget') && !v1.parameters.get('groupId')!.includes('links')); assert.ok(v1.valid,'The signature covers exactly what is sent.');
+          const hits=connect.length, hitsRequests=requests.length; assert.equal((await discover(name))?.version,1); assert.equal(connect.length,hits,'A cached discovery answers with its version and makes no request.'+seen(hitsRequests));
+          const v2=await applyFor(2);
+          assert.deepEqual(v2.groups,['sending','links','ownership','receivingReply','mailfrom']); assert.equal(v2.parameters.get('linkTarget'),null); assert.ok(v2.valid);
+          const unknown=await applyFor(null);
+          assert.equal(unknown.version,undefined); assert.deepEqual(unknown.groups,v1.groups,'An unknown version is asked only for the groups every version has.');
+          supportBody='{"version":2}'; clock+=301_000;
+          const later=(await discover(name))!;
+          assert.deepEqual(pendingGroups(linksOnly('cname.example.invalid'),true,true,undefined,later.version).groups,[],'The template writes one name: any other target stays a manual record.');
+          assert.deepEqual(pendingGroups(linksOnly(linkHostTarget.toUpperCase()+'.'),true,true,undefined,later.version).groups,['links'],'Case and a trailing dot still match the template’s name.');
+          assert.equal(signedApply(runtime.config,later,{id:created.id,name},pendingGroups(linksOnly(linkHostTarget),true,true,undefined,1),b.org.id,me.id),null,'A record the provider cannot apply is left to the person, never signed as an empty apply.');
+          supportBody=`{"version":2,"description":"${'x'.repeat(3_000_000)}"}`; clock+=301_000;
+          const oversized=await discover(name); assert.ok(oversized,'A 3 MB template still lists the template.'); assert.equal(oversized.version,undefined,'Only 64 KiB of the body is read, so its version is unknown.');
+          supportBody=null; supportStatus=302; clock+=301_000;
+          assert.equal(await discover(name),null,'A redirect is never followed: the provider is unsupported for that answer.'); supportStatus=200;
         });
         // B owns a shared identity; later A connects BYO, and its discovery must skip B's claim.
         await providerTest.test('MX domains: exclusive claims, SES provenance, tenant binding and DNS proof', async dt => {
@@ -7275,12 +7454,12 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await rpc(token, 'tools/list', {}, '/mcp?toolsets=all')).tools, catalog.tools);
     assert.ok(defaults.some((tool:Json)=>tool.name==='describe_tool') && defaults.some((tool:Json)=>tool.name==='workspaces'));
     // Every plain tool but describe_tool, workspaces and single-action tools (sendFeedback, connections) has actions.
-    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.oneOf?.length) && !tool.outputSchema));
+    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.properties.action?.enum?.length) && !tool.outputSchema));
     // Every workspace tool takes the workspace it acts in; the account service's token names a person, not a workspace.
     assert.ok(defaults.every((tool:Json)=>tool.name==='describe_tool' || tool.inputSchema.properties.workspace?.type==='string'));
     assert.ok(catalog.tools.every((tool:Json)=>tool.name==='workspaces' || tool.inputSchema.properties.workspace?.type==='string'));
-    const listContactsBranch = defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.oneOf.find((b:Json)=>b.properties.action.const==='list');
-    assert.equal(listContactsBranch.properties.email, undefined);
+    // listContacts' email filter is an option describe_tool shows, not a listed argument.
+    assert.equal(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.email, undefined);
     const tools = new Map<string, Json>(catalog.tools.map((tool: Json) => [tool.name, tool]));
     for (const name of ['search_tools', 'describe_tool']) assert.ok(!tools.has(name), name);
     // Receiving follows the role: the person owns the workspace and approved bane:manage, so the receiving tools are listed.
@@ -7910,7 +8089,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual([await offered(issued.token), await offered(grantKey.secret), await offered(agent.token)], [true, true, false]);
     // The plain listing offers it as keys · update to the person's sign-in too.
     const keysTool = (await rpc(issued.token, 'tools/list', {}, '/mcp')).tools.find((tool: Json) => tool.name === 'keys');
-    assert.ok(keysTool.inputSchema.oneOf.some((branch: Json) => branch.properties.action.const === 'update'), 'keys · update is listed');
+    assert.ok(keysTool.inputSchema.properties.action.enum.includes('update'), 'keys · update is listed');
     // Edits kept every tie: revoking the editing approval ends only the key it made and an ended key isn't changed;
     // revoking the approval that made the other agent's key ends that one, and the dashboard key keeps working.
     assert.equal(ok(await http('POST', `/v1/agents/${agentId}/revoke`, MANAGER)).scope, 'agent');
@@ -8304,7 +8483,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const send = (bearer: string, method: string, params: Json = {}, path = '/mcp?codemode=false') => request('POST', path, bearer, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders);
       const listed = async (bearer: string, codemode = true) => {
         const tools = ok(await send(bearer, 'tools/list', {}, codemode ? '/mcp?codemode=false' : '/mcp')).result.tools as Json[];
-        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? tool.inputSchema?.oneOf?.map((branch: Json) => branch.properties.action.const) ?? []) as string[];
+        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? []) as string[];
         return { tools, ops: new Set(codemode ? tools.map(x => x.name as string) : tools.flatMap(x => actionsOf(x).map(a => actions.get(`${x.name}.${a}`)!).filter(Boolean))) };
       };
       const call = async (bearer: string, name: string, args: Json = {}) => ok(await send(bearer, 'tools/call', { name, arguments: args })).result;
@@ -8494,7 +8673,7 @@ describe('Hosted MCP OAuth and tools', () => {
         }
         for (const tool of grouped) {
           if (tool.name === 'describe_tool') continue;
-          const action = tool.inputSchema.properties?.action?.enum?.[0] ?? tool.inputSchema.oneOf?.[0]?.properties?.action?.const;
+          const action = tool.inputSchema.properties?.action?.enum?.[0];
           const refused = await call(tool.name, { action: tool.name === 'workspaces' ? 'setDefault' : action, workspace: foreign }, '/mcp');
           assert.deepEqual(failure(refused), [true, 'WORKSPACE_ACCESS_DENIED', 403], `${tool.name}.${action}: ${redact(refused)}`);
         }
@@ -10808,6 +10987,8 @@ describe('Hosted MCP OAuth and tools', () => {
         ok(await stamped(chats.member, 'GET', `/v1/support/emails/${routed}`));
         error(await stamped(chats.member, 'GET', `/v1/support/emails/${stored}`), 404);
         ok(await stamped(chats.owner, 'GET', `/v1/support/emails/${stored}`));
+        await db.query(`UPDATE mail_messages SET verdicts='{"dmarc":"PASS","author":{"verified":true}}' WHERE id=$1`, [stored]);
+        assert.deepEqual(ok(await stamped(chats.owner, 'GET', `/v1/support/emails/${stored}`)).authentication, { dmarc: 'PASS' });
       });
 
       await t.test('4 removal: the next request drops a workspace the person left, and scope reports shrunk once it had been read', async () => {
@@ -14877,7 +15058,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.equal(denied.structuredContent.error.code, 'TOOL_UNAVAILABLE', redact(denied));
     const plainTools = (await rpc(token, 'tools/list', {}, '/mcp')).tools;
     const contacts = plainTools.find((tool:Json) => tool.name === 'contacts');
-    const actions = contacts.inputSchema.oneOf.map((branch:Json) => branch.properties.action.const);
+    const actions = contacts.inputSchema.properties.action.enum as string[];
     assert.ok(actions.includes('get') && !actions.includes('create'));
     await t.test('L1: read-only descriptions omit contact writes, credential creation and inbound keys', () => {
       assert.match(contacts.description, /list contacts/i);
@@ -16193,6 +16374,159 @@ describe('Flows inputs', () => {
       assert.equal(left, 0, `round ${round}: ${got.join(', ')}`);
     }
     t.diagnostic(`identify, track and delete answers over 200 rounds: ${JSON.stringify(Object.fromEntries(answers))}`);
+  });
+
+  // ---- flows: entry, enrollment and the runner on committed rows, for real concurrency (src/flows/enroll.ts, runner.ts) ----
+  // An active flow on user.signed_up in workspace w, as a confirmed activation stores it: its version approved by an owner
+  // of w, its own copies and w's postal address.
+  async function enrollingFlow(t: TestContext, f: Awaited<ReturnType<typeof committedFlows>>, w = f.workspaces[0], edit: (definition: any) => void = () => {}) {
+    const [{ flowExample }, { CAMPAIGN_RENDERER_VERSION }] = await Promise.all([import('./src/flows/definition.js'), import('./src/sending/schemas.js')]);
+    const { db, runtime } = f, flowId = 'flw_' + randomUUID().replaceAll('-', ''), userId = unique('flows-approver'), definition = { ...flowExample(), from: 'team@flows.invalid' };
+    edit(definition);
+    const copy = (subject: string) => ({ templateId: 'tpl_fixture', publishedRevision: 1, published: { subject, previewText: null, fromName: null, replyTo: [], html: '<p>Hello {{firstName}}.</p>', unsubscribePageUrl: null } });
+    // The flow and its enrollments go with committedFlows' workspace eraser; the approver here.
+    cleanup(t, async () => {
+      await db.query('DELETE FROM workspace_members WHERE user_id=$1', [userId]);
+      await db.query('DELETE FROM nightmail_oidc_identities WHERE user_id=$1', [userId]);
+      await db.query('DELETE FROM nightmail_users WHERE id=$1', [userId]);
+    });
+    await db.query('INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,$1,$2,true)', [userId, `${userId}@${AUTH_DOMAIN}`]);
+    await db.query('INSERT INTO nightmail_oidc_identities VALUES($1,$2,$3)', [runtime.config.accountIssuer, userId, userId]);
+    await db.query("INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), userId, w]);
+    await db.query('UPDATE workspaces SET postal_address=$2 WHERE id=$1', [w, FIXTURE_POSTAL_ADDRESS]);
+    await db.query(`INSERT INTO flows(workspace_id,id,name,draft,created_by,state,live_version,trigger_kind,trigger_key,activated_at) VALUES ($1,$2,'Committed welcome',$3,'fixture','active',1,'event','user.signed_up',clock_timestamp())`,
+      [w, flowId, JSON.stringify(definition)]);
+    await db.query(`INSERT INTO flow_versions(workspace_id,flow_id,version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at) VALUES ($1,$2,1,$3,$4,$5,$6,$7,$8,clock_timestamp() - interval '1 minute')`,
+      [w, flowId, JSON.stringify(definition), JSON.stringify({ templates: { welcome: copy('Welcome, {{firstName}}'), upgrade: copy('Ready to upgrade?'), tip: copy('One useful shortcut') }, postalAddress: FIXTURE_POSTAL_ADDRESS }),
+        'e'.repeat(64), CAMPAIGN_RENDERER_VERSION, JSON.stringify({ actorKeyId: `user_${userId}` }), userId]);
+    return flowId;
+  }
+  const subscribedContact = async (f: Awaited<ReturnType<typeof committedFlows>>, email: string, w = f.workspaces[0], secret = f.keys[0]) => {
+    const made = ok(await f.call(secret, 'POST', '/v1/contacts/identify', { email }));
+    await f.db.query("UPDATE audience_contacts SET marketing_consent='subscribed' WHERE workspace_id=$1 AND id=$2", [w, made.contactId]);
+    return made.contactId as string;
+  };
+
+  test('flows: twenty events for one contact at once enroll it once, and the others answer already_entered', async t => {
+    const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, flowId = await enrollingFlow(t, f), email = address();
+    await subscribedContact(f, email);
+    const replies = await Promise.all(Array.from({ length: 20 }, () => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-burst') })));
+    const answers = replies.map(reply => ok(reply, 202));
+    assert.equal(answers.filter(answer => answer.enrollments.length === 1 && answer.enrollments[0].flowId === flowId).length, 1);
+    assert.equal(answers.filter(answer => JSON.stringify(answer.skipped) === JSON.stringify([{ flowId, reason: 'already_entered' }])).length, 19);
+    assert.deepEqual((await f.db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1)::int AS e, (SELECT count(*) FROM flow_people WHERE workspace_id=$1)::int AS p,
+      (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1)::int AS r, (SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id=$1) AS used`, [w])).rows[0], { e: 1, p: 1, r: 1, used: 1 });
+  });
+
+  test('flows: events, tag changes, deletions, pauses and the runner on a few contacts all at once never deadlock, and a deleted contact keeps only the record that it entered', async t => {
+    const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, flowId = await enrollingFlow(t, f);
+    const [{ decideStep, flowJobs }, { JobDeferred }] = await Promise.all([import('./src/flows/runner.js'), import('./src/core/jobs.js')]);
+    const moved = new Map<string, number>();
+    // The due steps, each decided with nothing caught, so a deadlock or any other failure fails the test.
+    const drive = async () => {
+      const { rows } = await f.db.query(`SELECT workspace_id AS "workspaceId", enrollment_id AS "enrollmentId", node, contact_id AS "contactId", flow_id AS "flowId" FROM flow_step_runs
+        WHERE workspace_id=$1 AND state = 'pending' AND due_at <= clock_timestamp() ORDER BY due_at LIMIT 10`, [w]);
+      for (const ref of rows) {
+        const outcome = await decideStep(f.runtime, ref);
+        if (outcome) moved.set(outcome, (moved.get(outcome) ?? 0) + 1);
+      }
+    };
+    const tick = () => flowJobs['flow.tick']!(f.runtime, { run: 'load' }, { id: `flow:${w}`, attempts: 1, workspaceId: w }).catch((cause: unknown) => { if (!(cause instanceof JobDeferred)) throw cause; });
+    const steady = [address(), address(), address()], answers = new Map<string, number>();
+    for (const email of steady) await subscribedContact(f, email);
+    let previous = { email: address(), id: '' };
+    previous.id = await subscribedContact(f, previous.email);
+    ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email: previous.email } }, { 'Idempotency-Key': unique('flows-load') }), 202);
+    for (let round = 0; round < 120; round++) {
+      // Each round starts with the flow active, the pilot count and the request budgets free.
+      await f.db.query("UPDATE flows SET state='active' WHERE workspace_id=$1 AND id=$2", [w, flowId]);
+      await f.db.query('UPDATE flow_workspace_usage SET pilot_enrollments=0 WHERE workspace_id=$1', [w]);
+      await f.db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1', [w]);
+      // This round's person enters while the last round's, whose first step is due again now, changes tags and is deleted.
+      const fresh = { email: address(), id: '' }, gone = previous;
+      fresh.id = await subscribedContact(f, fresh.email);
+      const event = (email: string) => () => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-load') });
+      const ops: [string, () => Promise<Reply>][] = [['track', event(fresh.email)], ['track', event(steady[round % 3]!)], ['track', event(gone.email)],
+        ['identify', () => f.call(secret, 'POST', '/v1/contacts/identify', { email: gone.email, addTags: [`round-${round % 5}`] })], ['delete', () => f.call(secret, 'DELETE', `/v1/contacts/${gone.id}`)],
+        ...round % 10 === 0 ? [['pause', () => f.call(secret, 'POST', `/v1/flows/${flowId}/pause`)] as [string, () => Promise<Reply>]] : []];
+      const [replies, stages] = await Promise.all([Promise.all(ops.map(([, op]) => op())), Promise.allSettled([drive(), tick(), drive()])]);
+      for (const stage of stages) if (stage.status === 'rejected') throw stage.reason;
+      const got = replies.map((reply, i) => `${ops[i]![0]} ${reply.status} ${reply.body?.error?.code ?? ''}`.trim());
+      for (const answer of got) answers.set(answer, (answers.get(answer) ?? 0) + 1);
+      assert.ok(got.every(answer => ['track 202', 'track 422 CONTACT_NOT_IDENTIFIED', 'identify 200', 'identify 409 CONTACT_DELETED', 'delete 200', 'pause 200'].includes(answer)), got.join(', '));
+      const left = (await f.db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2)::int + (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2)::int AS n,
+        (SELECT count(*) FROM flow_people WHERE workspace_id=$1 AND contact_id=$2)::int AS entered`, [w, gone.id])).rows[0];
+      assert.ok(left.n === 0 && left.entered <= 1, `round ${round}: ${got.join(', ')}: ${JSON.stringify(left)}`);
+      previous = fresh;
+      await f.db.query("UPDATE flow_step_runs SET due_at=least(due_at, clock_timestamp()) WHERE workspace_id=$1 AND contact_id=$2", [w, fresh.id]);
+    }
+    // One more pass of the real tick over whatever is left; steps were decided under load, not only entered.
+    await tick();
+    assert.ok([...moved.values()].reduce((a, b) => a + b, 0) >= 20, JSON.stringify(Object.fromEntries(moved)));
+    t.diagnostic(`answers over 120 rounds: ${JSON.stringify(Object.fromEntries(answers))}; decisions: ${JSON.stringify(Object.fromEntries(moved))}`);
+  });
+
+  test('flows: people entering at once on many connections never pass the pilot limit, and a deleted contact gives none back', async t => {
+    const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, flowId = await enrollingFlow(t, f);
+    await f.db.query('INSERT INTO flow_workspace_usage(workspace_id, pilot_enrollments) VALUES ($1, 25)', [w]);
+    const emails = Array.from({ length: 12 }, () => address()), ids: string[] = [];
+    for (const email of emails) ids.push(await subscribedContact(f, email));
+    const answers = (await Promise.all(emails.map(email => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-pilot') })))).map(reply => ok(reply, 202));
+    const used = async () => (await f.db.query('SELECT pilot_enrollments AS n FROM flow_workspace_usage WHERE workspace_id=$1', [w])).rows[0].n;
+    const entered = answers.flatMap((answer, i) => answer.enrollments.length ? [i] : []);
+    assert.deepEqual([entered.length, answers.filter(answer => JSON.stringify(answer.skipped) === JSON.stringify([{ flowId, reason: 'pilot_limit' }])).length, await used()], [5, 7, 30]);
+    assert.equal((await f.db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1', [w])).rows[0].n, 5);
+    // Deleting one of them gives nothing back: the next person is still refused.
+    ok(await f.call(secret, 'DELETE', `/v1/contacts/${ids[entered[0]!]}`));
+    const later = address(); await subscribedContact(f, later);
+    assert.deepEqual(ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email: later } }, { 'Idempotency-Key': unique('flows-pilot') }), 202).skipped, [{ flowId, reason: 'pilot_limit' }]);
+    assert.equal(await used(), 30);
+  });
+
+  test('flows: two runs of one workspace deciding the same due step at once, on two connections, move it once', async t => {
+    const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, { decideStep } = await import('./src/flows/runner.js');
+    // A flow that starts with a wait, so a step can be made due and moved by either run.
+    await enrollingFlow(t, f, w, d => { d.start = 'waitTwo'; delete d.steps.welcome; });
+    for (let round = 0; round < 8; round++) {
+      const email = address(); await subscribedContact(f, email);
+      const enrolled = ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-twice') }), 202).enrollments[0].enrollmentId as string;
+      const { rows: [ref] } = await f.db.query(`UPDATE flow_step_runs SET due_at=clock_timestamp() - interval '1 second' WHERE workspace_id=$1 AND enrollment_id=$2
+        RETURNING workspace_id AS "workspaceId", enrollment_id AS "enrollmentId", node, contact_id AS "contactId", flow_id AS "flowId"`, [w, enrolled]);
+      const outcomes = await Promise.all([decideStep(f.runtime, ref), decideStep(f.runtime, ref)]);
+      const steps = (await f.db.query('SELECT node, state FROM flow_step_runs WHERE workspace_id=$1 AND enrollment_id=$2 ORDER BY node', [w, enrolled])).rows;
+      assert.deepEqual([outcomes.filter(Boolean), steps], [['done'], [{ node: 'upgrade', state: 'pending' }, { node: 'waitTwo', state: 'done' }]], `round ${round}`);
+    }
+  });
+
+  test('flows: pausing a flow answers how many enrollments it holds, with nothing in flight, as nothing is sent yet', async t => {
+    const f = await committedFlows(t), [secret] = f.keys, flowId = await enrollingFlow(t, f);
+    for (let i = 0; i < 3; i++) {
+      const email = address(); await subscribedContact(f, email);
+      ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-held') }), 202);
+    }
+    assert.deepEqual(ok(await f.call(secret, 'POST', `/v1/flows/${flowId}/pause`)), { state: 'paused', held: 3, inFlight: 0 });
+    assert.deepEqual(ok(await f.call(secret, 'POST', `/v1/flows/${flowId}/pause`)), { state: 'paused', held: 3, inFlight: 0 }, 'pausing again answers the same');
+  });
+
+  test('flows: an event waiting on a flow while a new version of it is activated enrolls on the new version, never silently skipping the flow', async t => {
+    const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, flowId = await enrollingFlow(t, f), email = address();
+    await subscribedContact(f, email);
+    const v1 = (await f.db.query('SELECT * FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [w, flowId])).rows[0];
+    // Another connection activates version 2 as a confirmation writes it, and holds the flow's row until it commits.
+    const client = await fixtureDatabase(t), pid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+    cleanup(t, async () => { await client.query('ROLLBACK').catch(() => {}); });
+    await client.query('BEGIN');
+    await client.query(`INSERT INTO flow_versions(workspace_id,flow_id,version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at) VALUES ($1,$2,2,$3,$4,$5,$6,$7,$8,clock_timestamp() - interval '1 minute')`,
+      [w, flowId, JSON.stringify(v1.definition), JSON.stringify(v1.artifacts), 'f'.repeat(64), v1.renderer_version, JSON.stringify(v1.authority), v1.approved_by]);
+    await client.query('UPDATE flows SET live_version=2 WHERE workspace_id=$1 AND id=$2', [w, flowId]);
+    const event = f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-race') });
+    let waited = false;
+    for (let i = 0; i < 400 && !waited; i++) { waited = !!(await f.db.query('SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid])).rowCount; if (!waited) await new Promise(resolve => setTimeout(resolve, 25)); }
+    assert.ok(waited, 'the event waited for the flow');
+    await client.query('COMMIT');
+    const answer = ok(await event, 202);
+    assert.deepEqual([answer.enrollments.map((e: Json) => e.flowId), answer.skipped], [[flowId], []]);
+    assert.equal((await f.db.query('SELECT version FROM flow_enrollments WHERE workspace_id=$1 AND flow_id=$2', [w, flowId])).rows[0]?.version, 2);
   });
 });
 
@@ -29910,9 +30244,9 @@ async function simulatedSesFixture(t: TestContext, scenario: (fixture: {
   jobs: (type: string) => Promise<Json[]>;
 }) => Promise<void>) {
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(FIXTURE_DATABASE_URL!).hostname), 'Simulated SES fixtures require an isolated local database.');
-  const [{ createApp }, { nodeRuntime }, { drizzle }, { jobHandlers }, { operationJobs }, { ensureRegionSettings }, { dispatchDue }, { JobDeferred }, { newsletterJobs }] = await Promise.all([
+  const [{ createApp }, { nodeRuntime }, { drizzle }, { jobHandlers }, { operationJobs }, { ensureRegionSettings }, { dispatchDue }, { JobDeferred }, { newsletterJobs }, { flowJobs }] = await Promise.all([
     import('./src/app.js'), import('./src/adapters/node.js'), import('drizzle-orm/node-postgres'), import('./src/sending/jobs.js'),
-    import('./src/webhooks/operations.js'), import('./src/ses/region-state.js'), import('./src/sending/dispatcher.js'), import('./src/core/jobs.js'), import('./src/campaigns/newsletters.js'),
+    import('./src/webhooks/operations.js'), import('./src/ses/region-state.js'), import('./src/sending/dispatcher.js'), import('./src/core/jobs.js'), import('./src/campaigns/newsletters.js'), import('./src/flows/runner.js'),
   ]);
   const db = await fixtureDatabase(t);
   const instance = nodeRuntime({ DATABASE_URL: FIXTURE_DATABASE_URL, BANE_ROOT_SECRET: AUTH_SECRET,
@@ -29925,7 +30259,7 @@ async function simulatedSesFixture(t: TestContext, scenario: (fixture: {
   runtime.snsCertificateState = new SnsCertificateState();
   assert.deepEqual(runtime.config.simulatedSes, { latencyMs: 100, maxSendRate: 1000, deliveryDelayMs: 250 }, 'Test dispatch must default to the 100 ms provider simulator.');
   runtime.config.simulatedSes.latencyMs = 0;
-  const app = createApp(), handlers = { ...jobHandlers, ...operationJobs, ...newsletterJobs };
+  const app = createApp(), handlers = { ...jobHandlers, ...operationJobs, ...newsletterJobs, ...flowJobs };
   const rollback = new Error('Rollback isolated simulated SES fixtures');
   const fetchIssuer=globalThis.fetch; let unexpectedNetwork=0;
   t.mock.method(globalThis,'fetch',async (input:RequestInfo|URL,init?:RequestInit)=>{
@@ -36219,6 +36553,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         deprecated_call_days: ["INSERT INTO deprecated_call_days(day,operation,workspace_id,calls) SELECT (now() AT TIME ZONE 'UTC')::date-31-p.day,'op'||i,p.wid,1 FROM p,g", "SELECT count(*) FROM deprecated_call_days,p WHERE workspace_id=p.wid AND operation LIKE 'op%'"],
         jobs_attachment_deletes: ["INSERT INTO jobs(id,workspace_id,type,payload,status,created_at) SELECT 'jobd_'||p.tag||p.day||'x'||i,p.wid,'maintenance.deleteAttachment',jsonb_build_object('key','fixture'),'completed',now()-interval '31 days'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM jobs,p WHERE starts_with(id,'jobd_'||p.tag)"],
         flow_input_receipts: ["INSERT INTO flow_input_receipts(workspace_id,op,key_digest,request_hash,expires_at) SELECT p.wid,'identify',md5(p.tag||p.day||'x'||i)||md5('k'||p.tag||p.day||'x'||i),repeat('0',64),now()-interval '1 minute'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM flow_input_receipts,p WHERE workspace_id=p.wid AND op='identify'"],
+        // Each day's flow has three records of entry whose contact rows are gone.
+        flow_people_orphaned: [", f AS (INSERT INTO flows(workspace_id,id,name,draft,created_by) SELECT p.wid,'flwp_'||p.tag||p.day,'Retention','{}','fixture' FROM p RETURNING id)\n    INSERT INTO flow_people(workspace_id,flow_id,contact_id,first_entry_at) SELECT p.wid,f.id,'con_gone_'||p.tag||p.day||'x'||i,now()-make_interval(days=>p.day) FROM p,g,f","SELECT count(*) FROM flow_people,p WHERE workspace_id=p.wid AND starts_with(flow_id,'flwp_'||p.tag)"],
         // Each day's flow has three reviews past their 30 days: one expired while open, two consumed.
         flow_reviews: [", f AS (INSERT INTO flows(workspace_id,id,name,draft,created_by) SELECT p.wid,'flw_'||p.tag||p.day,'Retention','{}','fixture' FROM p RETURNING id)\n    INSERT INTO flow_reviews(workspace_id,id,flow_id,kind,revision,digest,requester,created_at,expires_at,consumed_at) SELECT p.wid,'frv_'||p.tag||p.day||'x'||i,f.id,'activate',1,repeat('0',64),'{}',now()-interval '32 days'-make_interval(days=>p.day),now()-interval '31 days'-make_interval(days=>p.day),CASE WHEN i=1 THEN NULL ELSE now()-interval '31 days'-make_interval(days=>p.day) END FROM p,g,f","SELECT count(*) FROM flow_reviews,p WHERE workspace_id=p.wid AND starts_with(id,'frv_'||p.tag)"],
       };
@@ -36275,7 +36611,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         // The budget ended the first run before every step; the next run started at the first it hadn't reached.
         assert.ok(runs.length === 2 && runs[0].unreached.length > 0, `${runs.length} runs, ${runs[0].unreached.length} steps left by the first`);
         const resumed = runs[0].unreached[0];
-        assert.ok(removed(runs.slice(1))[resumed] > 0 || runs[1].failed.includes(resumed), `the second run took ${resumed}`);
+        // It reached that step, and removed its rows if this test made any (a step without a seed here has none to remove).
+        assert.ok(!runs[1].unreached.includes(resumed) && (removed(runs.slice(1))[resumed] > 0 || runs[1].failed.includes(resumed) || !steps[resumed]?.[0]), `the second run took ${resumed}`);
         // The backlog got its share, a 60 s batch a run, oldest first; the other tables still got theirs.
         if (day === 1) assert.equal(removed([runs[0]]).operation_events, 5000, 'the first run started at the backlog and gave it one batch, not the budget');
         const end = await backlog();
@@ -36961,6 +37298,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         '<img src="https://x.invalid/p.png" width="300" height="300"><p>Your order of the blue chair has shipped and arrives on Monday, track it from your account page today.</p>']) assert.ok(screenedHtml(html).includes('<img'),html);
       assert.equal(screenedHtml('<img src="https://x.invalid/l.png" width="140" height="40" style="min-width:600px;min-height:400px;max-width:100%;height:auto"><p>Hi</p>'),doc('<img src="https://x.invalid/l.png" width="140" height="40" style="max-width:100%;height:auto"><p>Hi</p>'));
       assert.deepEqual([visibleWords('a b \u115F \u3164 c1 \u200B d'),visibleWords('\u115F\u1160\u3164\uFFA0'),visibleWords('日本語 テスト')],[4,0,2]);
+      // The refusal says how many words the message has beside its images and the fewest that let them through, and that
+      // minimum is exact: a message with that many words passes and one with a word fewer is refused, in the probation
+      // copy and in markup kept as written alike.
+      {
+        const {assertKeptImages}=await import('./src/screening/screened-html.js');
+        const said=(check:()=>unknown)=>{try{check();return undefined;}catch(e){const {code,message,details}=e as {code:string;message:string;details:unknown};return {code,message,details};}};
+        const some=(count:number)=>Array.from({length:count},(_,i)=>`word${i}`).join(' ');
+        // 600 x 400 is 200,000 px past the free logo, 27.8 times 7,200 px, so 28 words; 600 x 300 beside a 200 x 200 logo is 25 exactly.
+        for (const [pictures,needed] of [['<img src="https://x.invalid/hero.png" width="600" height="400">',28],['<img src="https://x.invalid/logo.png" width="200" height="200"><img src="https://x.invalid/hero.png" width="600" height="300">',25]] as const)
+          for (const check of [screenedHtml,assertKeptImages]) {
+            assert.deepEqual(said(()=>check(`${pictures}<p>${some(needed-1)}</p>`)),{code:'CONTENT_IMAGE_ONLY',message:`This message has ${needed-1} words beside its images and needs at least ${needed}. Add body text or use smaller images.`,details:[{words:needed-1,wordsNeeded:needed}]},`${pictures}: ${needed-1} words`);
+            assert.equal(said(()=>check(`${pictures}<p>${some(needed)}</p>`)),undefined,`${pictures}: ${needed} words pass`);
+          }
+        assert.deepEqual([said(()=>screenedHtml('<img src="https://x.invalid/hero.png"><p>Hi</p>'))?.message,said(()=>screenedHtml('<img src="https://x.invalid/hero.png">'))?.message],
+          ['This message has 1 word beside its images and needs at least 28. Add body text or use smaller images.','This message has no words beside its images and needs at least 28. Add body text or use smaller images.']);
+      }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
       assert.equal(screenedHtml('<html dir="rtl"><body dir="rtl"><table dir="rtl" style="direction:rtl"><tr dir="rtl"><td dir="rtl" style="direction:rtl;text-align:right">o</td><td>n</td></tr></table><p dir="rtl" style="direction:rtl;float:left;writing-mode:vertical-rl;order:2;flex-direction:row-reverse;display:flex">x <bdi>y</bdi> <bdo dir="rtl">z</bdo></p></body></html>'),
@@ -37152,11 +37505,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         {subject:'fillerWords',html:`<img src="https://cdn.brand.example/hero.png"><p>${'\u115F '.repeat(25)}</p>`},
         {subject:'logoShort',html:'<img src="cid:logo3" width="140" height="40"><p>Your code is 123456.</p>',text:'Your code is 123456.',attachments:[png,pdf]},
         ...Object.entries(screenCorpus()).map(([subject,{html}])=>({subject,html:html.replace(/data:image\/png;base64,[A-Za-z0-9+/=]+/,'https://cdn.brand.example/chart.png')}))];
-      const outcome:Record<string,string>={}, ids:string[]=[], idToSubject=new Map<string,string>();
+      const outcome:Record<string,string>={}, ids:string[]=[], idToSubject=new Map<string,string>(), refusals=new Map<string,Json>();
       for (const m of mail) {
         const r=await local('POST','/v1/emails/send',{from:'a@screened.invalid',to:'success@simulator.amazonses.com',...m},'live',{authorization:`Bearer ${key.secret}`});
-        if (r.status===202) { ids.push(r.body.id); idToSubject.set(r.body.id,m.subject); } else outcome[m.subject]=r.body.error.code;
+        if (r.status===202) { ids.push(r.body.id); idToSubject.set(r.body.id,m.subject); } else { outcome[m.subject]=r.body.error.code; refusals.set(m.subject,r.body.error); }
       }
+      // An image refusal says, in its message and details, the words the message has beside its images and the fewest it needs.
+      assert.deepEqual(['imageOnly','banner','fillerWords'].map(s=>[refusals.get(s)?.message,refusals.get(s)?.details]),[
+        ['This message has 2 words beside its images and needs at least 28. Add body text or use smaller images.',[{words:2,wordsNeeded:28}]],
+        ['This message has 2 words beside its images and needs at least 20. Add body text or use smaller images.',[{words:2,wordsNeeded:20}]],
+        ['This message has no words beside its images and needs at least 28. Add body text or use smaller images.',[{words:0,wordsNeeded:28}]]]);
       const report=await runDispatcher(runtime,{region:REGION,accountId:acct,batchSize:24,lanes:1,gate:initialGate()});
       const rows=(await db.query('SELECT id,subject,status,error_code FROM sending_emails WHERE id=ANY($1)',[ids])).rows as {id:string;subject:string;status:string;error_code:string|null}[];
       for (const r of rows) outcome[idToSubject.get(r.id) ?? r.subject]=r.error_code??r.status;
@@ -46795,7 +47153,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const staged = new Map<string, Buffer>(), stored = new Map<string, Buffer>();
     runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: { put: async (k: string, b: Uint8Array) => { stored.set(k, Buffer.from(b)); } } } as unknown as typeof runtime.mailR2;
     // onCheck answers the commit's own check of an object instead; unsummed objects were stored without a SHA-256.
-    const s3: { onCheck?: (signal: AbortSignal) => unknown } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
+    // onDelete runs while a removal is on its way to S3, before the object goes.
+    const s3: { onCheck?: (signal: AbortSignal) => unknown; onDelete?: () => Promise<unknown> } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
     // When each staged object was written, and every command S3 was sent, to assert the conditions it carried.
     const modified = new Map<string, Date>(), sent: { name: string; input: Json }[] = [];
     const precondition = () => Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } });
@@ -46820,6 +47179,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       if (name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
       // A copy lands as a new object, written now.
       if (name === 'CopyObjectCommand' && staged.has(source)) { staged.set(cmd.input.Key, staged.get(source)!); modified.set(cmd.input.Key, new Date()); }
+      if (name === 'DeleteObjectCommand') { await s3.onDelete?.(); staged.delete(cmd.input.Key); modified.delete(cmd.input.Key); }
       return {};
     });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,$2,'ready','ready',$3,$4)
@@ -47129,6 +47489,408 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await f.rpc(read)).body, { recorded: 1, queued: 1 });
       await f.ingest(read.id);
       assert.deepEqual(commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(c => (c.input.IfUnmodifiedSince ?? c.input.CopySourceIfUnmodifiedSince)?.getTime()), commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(() => bound(read.id).getTime()));
+    });
+  });
+  // Deliveries of one Message-ID (ingest's store step): through SES's notification or our own mail server's commit, two
+  // addresses of one workspace, and what each address's inbox shows.
+  async function deliveriesFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
+    const [{ acceptInboundNotification, mailboxIngestJobs }, { replyRecipients }] = await Promise.all([import('./src/mailbox/ingest/pipeline.js'), import('./src/mailbox/send.js')]);
+    const f = await mxFixture(t, runtime, db, fetch), inbox = `inbox@${f.host}`, second = `second@${f.host}`, third = `third@${f.host}`, author = 'alice@sender.example';
+    const boxes = { inbox: ok(await local('POST', '/v1/inbound/addresses', { address: inbox }), 201).id as string, second: ok(await local('POST', '/v1/inbound/addresses', { address: second }), 201).id as string, third: ok(await local('POST', '/v1/inbound/addresses', { address: third }), 201).id as string };
+    type Verdicts = { spf: string; dkim: string; dmarc: string; spam: string; virus: string };
+    // extra: header lines added after the Message-ID; parts: sent as multipart, with this many attachments after the text.
+    type Copy = { replyTo?: string; signed?: boolean; envelope: string; verdicts: Verdicts; extra?: string; parts?: number };
+    const pass: Verdicts = { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS', spam: 'PASS', virus: 'PASS' };
+    // Signed by the author's domain, replies to the author; and the same message unsigned, from another envelope, replies elsewhere.
+    const signed: Copy = { replyTo: author, signed: true, envelope: author, verdicts: pass };
+    const unsigned: Copy = { replyTo: 'collect@other.example', envelope: 'bounce@other.example', verdicts: { ...pass, dkim: 'GRAY', dmarc: 'FAIL' } };
+    // Only DKIM speaks for the author: its one aligned signature verifies the author; with a second signature it does not.
+    const sole: Copy = { ...signed, verdicts: { ...pass, spf: 'GRAY', dmarc: 'GRAY' } };
+    const doubled: Copy = { ...sole, extra: 'DKIM-Signature: v=1; a=rsa-sha256; d=sender.example; s=s2; h=from:subject; bh=YWJj; b=YWJj\r\n' };
+    // Every delivery is received at least a millisecond after the one before (and not before now), so the order copies are
+    // listed in is the order they came.
+    let clock = 0;
+    // One message: a Message-ID, From, Subject, Date and body shared by every copy of it.
+    const message = () => {
+      const messageId = `${randomUUID()}@sender.example`, sent: string[] = [];
+      const body = (c: Copy) => `From: Alice <${author}>\r\nTo: ${inbox}, ${second}\r\n` + (c.replyTo ? `Reply-To: ${c.replyTo}\r\n` : '')
+        + `Subject: Quarterly figures\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${messageId}>\r\n` + (c.extra ?? '')
+        + (c.signed ? 'DKIM-Signature: v=1; a=rsa-sha256; d=sender.example; s=s1; h=from:reply-to:subject:date:message-id; bh=YWJj; b=YWJj\r\n' : '')
+        + (c.parts === undefined ? 'Content-Type: text/plain; charset=utf-8\r\n\r\nThe figures are in.\r\n'
+          : 'Content-Type: multipart/mixed; boundary="part"\r\n\r\n--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe figures are in.\r\n'
+            + Array.from({ length: c.parts }, (_, i) => `--part\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename="figures-${i}.txt"\r\n\r\n${i}\r\n`).join('') + '--part--\r\n');
+      // Stores one delivery and records it. Ingested now unless told otherwise; the ID is the delivery's.
+      const deliver = async (via: 'ses' | 'mx', c: Copy, recipients: string[], o: { id?: string; ingest?: boolean } = {}) => {
+        const id = o.id ?? (via === 'mx' ? mxId() : unique('ses'));
+        const p = f.seal({ ...f.stage(body(c), recipients, id), receivedAt: new Date(clock = Math.max(Date.now(), clock + 1)).toISOString(), mailFrom: c.envelope, verdicts: c.verdicts, headers: { from: [`Alice <${author}>`], subject: 'Quarterly figures', messageId: `<${messageId}>` } });
+        if (via === 'mx') assert.equal((await f.rpc(p)).status, 200);
+        else await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+          receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(Object.entries(c.verdicts).map(([k, v]) => [k + 'Verdict', { status: v }])),
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+        sent.push(id);
+        if (o.ingest !== false && (await db.query("SELECT FROM jobs WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending'", [f.wid, id])).rowCount) await f.ingest(id);
+        return id;
+      };
+      // Both deliveries ingested together, as the runner claims several jobs of a workspace at once.
+      const ingestTogether = async (ids: string[]) => {
+        const { rows } = await db.query("UPDATE jobs SET status='running',attempts=attempts+1 WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=ANY($2) AND status='pending' RETURNING id,payload", [f.wid, ids]);
+        assert.equal(rows.length, ids.length);
+        const outcomes = await mailboxIngestJobs['mailbox.ingest']!.batch!(runtime, rows.map(r => ({ payload: r.payload, job: { id: r.id, workspaceId: f.wid, attempts: 1 } })));
+        assert.deepEqual(outcomes.map(o => o.error), rows.map(() => undefined));
+        await db.query("UPDATE jobs SET status='completed' WHERE id=ANY($1)", [rows.map(r => r.id)]);
+      };
+      const rows = async () => (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND message_id=$2 ORDER BY received_at,id', [f.wid, messageId])).rows;
+      // What an address's inbox shows of this message: one entry per message row, with its Reply-To, authentication, spam
+      // mark, raw bytes, which delivery stored it and the entry's author-verified result.
+      const seen = async (address: keyof typeof boxes) => (await db.query(`SELECT m.ses_message_id,m.reply_to,m.verdicts,m.spam,m.raw_key,m.thread_id,l.reply_author_verified,l.labels
+        FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id WHERE l.mailbox_id=$1 AND m.message_id=$2 ORDER BY m.received_at,m.id`, [boxes[address], messageId])).rows.map(r => ({
+          delivery: r.ses_message_id, replyTo: r.reply_to.map((a: Json) => a.address), auth: [r.verdicts.spf, r.verdicts.dkim, r.verdicts.dmarc].join('/'), spam: r.spam,
+          signedBytes: Buffer.from(f.stored.get(r.raw_key)!).toString('latin1').includes('DKIM-Signature'), verified: r.reply_author_verified, spamLabel: r.labels.includes('spam') }));
+      // Makes every stored copy a message stored before results were recorded.
+      const unrecorded = () => db.query("UPDATE mail_messages SET verdicts=verdicts-'author' WHERE workspace_id=$1 AND message_id=$2", [f.wid, messageId]);
+      return { messageId, sent, deliver, ingestTogether, rows, seen, unrecorded };
+    };
+    // What each copy shows, as seen through an inbox, without the delivery it came from.
+    const looks = (c: Copy) => ({ replyTo: c.replyTo ? [c.replyTo] : [], auth: [c.verdicts.spf, c.verdicts.dkim, c.verdicts.dmarc].join('/'), spam: c.verdicts.spam !== 'PASS',
+      signedBytes: !!c.signed, verified: c.verdicts.dmarc === 'PASS', spamLabel: false });
+    const own = (id: string, c: Copy) => ({ delivery: id, ...looks(c) });
+    const replyTo = (row: Json) => replyRecipients({ direction: 'inbound', replyTo: row.reply_to, fromName: row.from_name, fromAddress: row.from_address, to: row.to, cc: row.cc } as never, [inbox, second], false).to;
+    // Runs what follows with the store function as it was before migration 603 (392's), then puts 603's back.
+    const asBefore = async (run: () => Promise<unknown>) => {
+      const definition = async (file: string) => { const sql = await readFile(`migrations/${file}`, 'utf8'), at = sql.indexOf('CREATE OR REPLACE FUNCTION public.mail_store_ritual_plan('), end = 'END $function$;'; return sql.slice(at, sql.indexOf(end, at) + end.length); };
+      await db.query(await definition('392_time_ordered_ids.sql'));
+      await run();
+      await db.query(await definition('603_inbound_keep_deliveries_apart.sql'));
+    };
+    return { f, inbox, second, third, boxes, author, pass, signed, unsigned, sole, doubled, message, looks, own, replyTo, asBefore };
+  }
+  for (const via of ['ses', 'mx'] as const) {
+    const source = via === 'ses' ? 'SES' : 'our own mail server';
+    test(`received mail through ${source}: a later delivery of a stored Message-ID is kept apart unless it agrees on who it is from, where replies go and how it was authenticated`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, signed, unsigned, sole, doubled, message, own, pass } = await deliveriesFixture(t, runtime, db, local, fetch);
+        await t.test('the same address: two messages, each as it was received', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox]);
+          assert.deepEqual(await m.seen('inbox'), [own(a, unsigned), own(b, signed)]);
+        });
+        await t.test('the same address, both ingested together', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox], { ingest: false }), b = await m.deliver(via, signed, [inbox], { ingest: false });
+          await m.ingestTogether([a, b]);
+          assert.deepEqual(await m.seen('inbox'), [own(a, unsigned), own(b, signed)]);
+        });
+        await t.test('a second address shows the message it received, with its own author-verified result', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [second]);
+          assert.deepEqual([await m.seen('inbox'), await m.seen('second')], [[own(a, unsigned)], [own(b, signed)]]);
+        });
+        await t.test('the later delivery to both addresses at once', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox, second]);
+          assert.deepEqual([await m.seen('inbox'), await m.seen('second')], [[own(a, unsigned), own(b, signed)], [own(b, signed)]]);
+        });
+        await t.test('the authenticated delivery first, the other to the same and a second address', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]), b = await m.deliver(via, unsigned, [inbox, second]);
+          assert.deepEqual([await m.seen('inbox'), await m.seen('second')], [[own(a, signed), own(b, unsigned)], [own(b, unsigned)]]);
+        });
+        await t.test('a difference in the spam verdict alone', async () => {
+          const junk = { ...signed, verdicts: { ...pass, spam: 'FAIL' } }, m = message(), a = await m.deliver(via, junk, [inbox]), b = await m.deliver(via, signed, [second]);
+          const [spammed, clean] = [await m.seen('inbox'), await m.seen('second')];
+          assert.deepEqual([spammed.map(e => [e.delivery, e.spam]), clean], [[[a, true]], [own(b, signed)]]);
+        });
+        await t.test('a difference in Reply-To alone, or in one authentication verdict alone', async () => {
+          for (const other of [{ ...signed, replyTo: 'team@sender.example' }, { ...signed, verdicts: { ...pass, dkim: 'GRAY' } }]) {
+            const m = message(), a = await m.deliver(via, signed, [inbox]), b = await m.deliver(via, other, [inbox]);
+            assert.deepEqual(await m.seen('inbox'), [own(a, signed), own(b, other)], JSON.stringify(other));
+          }
+        });
+        await t.test('the envelope sender domain is the part after its last @, and an empty sender is not a bare name', async () => {
+          for (const [first, later] of [['alice@sender.example@other.example', 'alice@sender.example'], ['', 'mailer-daemon']]) {
+            const one = { ...signed, envelope: first! }, two = { ...signed, envelope: later! }, m = message(), a = await m.deliver(via, one, [inbox]), b = await m.deliver(via, two, [inbox]);
+            assert.deepEqual((await m.rows()).map(r => [r.ses_message_id, r.envelope_from]), [[a, first], [b, later]]);
+          }
+        });
+        await t.test('a message stored without its attachments, as one with too many is, is not one that had none', async () => {
+          const many = { ...signed, parts: 101 }, none = { ...signed, parts: 0 }, m = message(), a = await m.deliver(via, many, [inbox]), b = await m.deliver(via, none, [inbox]);
+          assert.deepEqual((await m.rows()).map(r => [r.ses_message_id, r.attachment_count, r.body_truncated]), [[a, 0, true], [b, 0, false]]);
+        });
+        await t.test('a copy stored for an address with no inbox does not take a later delivery whose author is verified', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [`nobody@${f.host}`]), b = await m.deliver(via, sole, [inbox]);
+          assert.deepEqual([(await m.rows()).map(r => r.ses_message_id), await m.seen('inbox')], [[a, b], [{ ...own(b, sole), verified: true }]]);
+        });
+        await t.test('a copy stored for an address with no inbox still takes a later delivery whose author is not verified', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [`nobody@${f.host}`]);
+          await m.deliver(via, doubled, [inbox]);
+          assert.deepEqual([(await m.rows()).map(r => r.ses_message_id), await m.seen('inbox')], [[a], [own(a, doubled)]]);
+        });
+        await t.test('a third copy becomes the earlier copy it agrees with', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, signed, [second]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [2, [own(a, unsigned), own(b, signed)], [own(b, signed)]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: deliveries that agree in everything are one message, as before`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { inbox, second, signed, message, own, author } = await deliveriesFixture(t, runtime, db, local, fetch);
+        await t.test('the same message delivered twice', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, signed, [inbox]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox')], [1, [own(a, signed)]]);
+        });
+        await t.test(via === 'ses' ? 'the same notification delivered again' : 'the same message sent again after the connection dropped, and the same commit repeated', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, signed, [inbox], { id: a });
+          if (via === 'mx') await m.deliver(via, signed, [inbox]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox')], [1, [own(a, signed)]]);
+        });
+        await t.test('one message to two addresses arriving as two deliveries, each with its own envelope sender', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, { ...signed, envelope: author.replace('alice@', 'alice+second=t1@') }, [second]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [1, [own(a, signed)], [own(a, signed)]]);
+        });
+        await t.test('one message to two addresses, both deliveries ingested together', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox], { ingest: false }), b = await m.deliver(via, signed, [second], { ingest: false });
+          await m.ingestTogether([a, b]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [1, [own(a, signed)], [own(a, signed)]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: a later delivery becomes a stored message only on the author-verified result recorded with that message`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, third, boxes, signed, sole, doubled, message, own, asBefore } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const nobody = `nobody@${f.host}`, verified = (id: string) => ({ ...own(id, sole), verified: true });
+        const ids = async (m: ReturnType<typeof message>) => (await m.rows()).map(r => r.ses_message_id);
+        const recorded = async (m: ReturnType<typeof message>) => (await m.rows()).map(r => [r.ses_message_id, r.verdicts.author]);
+        await t.test('every stored message records its own result, ingested alone or together with others', async () => {
+          const one = message(), two = message(), three = message(), a = await one.deliver(via, sole, [inbox]);
+          const b = await two.deliver(via, sole, [inbox], { ingest: false }), c = await three.deliver(via, doubled, [nobody], { ingest: false });
+          await two.ingestTogether([b, c]);
+          assert.deepEqual([await recorded(one), await recorded(two), await recorded(three)], [[[a, { verified: true }]], [[b, { verified: true }]], [[c, { verified: false }]]]);
+        });
+        await t.test('the record is in no response', async () => {
+          const m = message();
+          await m.deliver(via, sole, [inbox]);
+          const [row] = await m.rows(), detail = ok(await local('GET', `/v1/inbound/messages/${row.id}?includeDelivery=true&includeAuthentication=true`));
+          assert.deepEqual(detail.verdicts, { ...sole.verdicts, forwardEligible: true });
+          assert.ok(!('author' in detail) && !('author' in detail.authentication));
+        });
+        // The state the previous store function left: a message stored before results were recorded, whose own author was
+        // not verified, with an inbox entry a later verified delivery filed as verified.
+        await t.test('a message stored before results were recorded, with an inbox entry filed as verified, does not take a verified delivery', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [nobody]);
+          await asBefore(() => m.deliver(via, sole, [inbox]));
+          await m.unrecorded();
+          assert.deepEqual([await ids(m), (await m.seen('inbox')).map(e => [e.delivery, e.verified])], [[a], [[a, true]]]);
+          const b = await m.deliver(via, sole, [second]);
+          assert.deepEqual([await ids(m), await m.seen('second')], [[a, b], [verified(b)]]);
+        });
+        await t.test('nor does it once its unverified entries were removed', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [inbox]);
+          await asBefore(() => m.deliver(via, sole, [second]));
+          await m.unrecorded();
+          await db.query('DELETE FROM mailbox_messages l USING mail_messages m WHERE m.id=l.message_id AND l.mailbox_id=$1 AND m.message_id=$2', [boxes.inbox, m.messageId]);
+          assert.deepEqual([await ids(m), (await m.seen('second')).map(e => [e.delivery, e.verified])], [[a], [[a, true]]]);
+          const b = await m.deliver(via, sole, [third]);
+          assert.deepEqual([await ids(m), await m.seen('third')], [[a, b], [verified(b)]]);
+        });
+        await t.test('a message without a recorded result takes an unverified delivery', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [nobody]);
+          await m.unrecorded();
+          await m.deliver(via, doubled, [inbox]);
+          await m.deliver(via, doubled, [second]);
+          assert.deepEqual([await ids(m), await m.seen('inbox'), await m.seen('second')], [[a], [own(a, doubled)], [own(a, doubled)]]);
+        });
+        await t.test('and not a verified one, also when its own entry is verified; the next becomes the copy that has the record', async () => {
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await m.unrecorded();
+          const b = await m.deliver(via, sole, [second]);
+          await m.deliver(via, sole, [third]);
+          assert.deepEqual([await ids(m), await m.seen('inbox'), await m.seen('second'), await m.seen('third')], [[a, b], [verified(a)], [verified(b)], [verified(b)]]);
+        });
+        for (const [label, copy] of [['DMARC', signed], ['one aligned signature', sole]] as const) await t.test(`one message, verified by ${label}, to two addresses as two deliveries is one message`, async () => {
+          const m = message(), a = await m.deliver(via, copy, [inbox]);
+          await m.deliver(via, copy, [second]);
+          const entry = [{ ...own(a, copy), verified: true }];
+          assert.deepEqual([await recorded(m), await m.seen('inbox'), await m.seen('second')], [[[a, { verified: true }]], entry, entry]);
+        });
+        await t.test('a verified message stored for an address with no inbox takes a later verified delivery', async () => {
+          const m = message(), a = await m.deliver(via, sole, [nobody]);
+          await m.deliver(via, sole, [inbox]);
+          assert.deepEqual([await ids(m), await m.seen('inbox')], [[a], [verified(a)]]);
+        });
+        await t.test('with routing on: one message to two addresses is one message, and a message without a recorded result takes no verified delivery', async () => {
+          await db.query('INSERT INTO mail_routing_state(workspace_id,version) VALUES ($1,1)', [f.wid]);
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await m.deliver(via, sole, [second]);
+          assert.deepEqual([await recorded(m), await m.seen('inbox'), await m.seen('second')], [[[a, { verified: true }]], [verified(a)], [verified(a)]]);
+          await m.unrecorded();
+          const b = await m.deliver(via, sole, [third]);
+          assert.deepEqual([await ids(m), await m.seen('third')], [[a, b], [verified(b)]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: with routing on, the author-verified result recorded with a message keeps deliveries apart`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, sole, doubled, message } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const recorded = async (m: ReturnType<typeof message>) => (await m.rows()).map(r => [r.ses_message_id, r.verdicts.ritualVerified]);
+        await t.test('routing switched on between two deliveries of one message', async () => {
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await db.query('INSERT INTO mail_routing_state(workspace_id,version) VALUES ($1,1)', [f.wid]);
+          const b = await m.deliver(via, sole, [second]);
+          assert.deepEqual(await recorded(m), [[a, undefined], [b, true]]);
+        });
+        await t.test('a difference in the author-verified result alone', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [inbox]), b = await m.deliver(via, sole, [second]);
+          assert.deepEqual([await recorded(m), [await m.seen('inbox'), await m.seen('second')].map(l => l.map(e => [e.delivery, e.verified]))], [[[a, false], [b, true]], [[[a, false]], [[b, true]]]]);
+        });
+        await t.test('deliveries that agree, routing on throughout, are one message', async () => {
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await m.deliver(via, sole, [second]);
+          assert.deepEqual(await recorded(m), [[a, true]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: copies kept apart share one thread, and a reply to either goes where that copy says`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, signed, unsigned, message, author, replyTo } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const m = message();
+        await m.deliver(via, unsigned, [inbox]);
+        await m.deliver(via, signed, [second]);
+        const copies = await m.rows();
+        assert.equal(copies.length, 2);
+        assert.equal(copies[1].thread_id, copies[0].thread_id, 'Both copies are in one thread.');
+        assert.deepEqual(copies.map(replyTo), [['collect@other.example'], [author]], 'A reply to each copy goes to its own Reply-To.');
+        assert.deepEqual(copies.map(c => c.message_id), [m.messageId, m.messageId], 'and names the same Message-ID in In-Reply-To.');
+        // A later message answering that Message-ID joins the same thread, beside both copies.
+        const answer = `From: Bob <bob@elsewhere.example>\r\nTo: ${inbox}\r\nSubject: Re: Quarterly figures\r\nDate: Sun, 29 Nov 2026 19:00:00 +0000\r\nMessage-ID: <${randomUUID()}@elsewhere.example>\r\nIn-Reply-To: <${m.messageId}>\r\nReferences: <${m.messageId}>\r\n\r\nThanks.\r\n`;
+        const p = f.seal({ ...f.stage(answer, [inbox], via === 'mx' ? mxId() : unique('ses')), mailFrom: 'bob@elsewhere.example', headers: { from: ['Bob <bob@elsewhere.example>'], subject: 'Re: Quarterly figures' } });
+        if (via === 'mx') assert.equal((await f.rpc(p)).status, 200);
+        else await (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers }, receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...cleanScans,
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+        await f.ingest(p.id);
+        assert.equal((await f.messages(p.id))[0].thread_id, copies[0].thread_id);
+        // A copy kept apart joins the first copy's thread even when its own In-Reply-To and References name another thread.
+        const other = message();
+        await other.deliver(via, signed, [inbox]);
+        const [elsewhere] = await other.rows(), n = message();
+        await n.deliver(via, unsigned, [inbox]);
+        await n.deliver(via, { ...signed, extra: `In-Reply-To: <${other.messageId}>\r\nReferences: <${other.messageId}>\r\n` }, [inbox]);
+        const pair = await n.rows();
+        assert.deepEqual([pair.length, pair[1].thread_id === pair[0].thread_id, pair[1].thread_id === elsewhere.thread_id], [2, true, false]);
+      });
+    });
+  }
+  // Two workspaces, each with a receiving domain of its own, both owing money past the grace under an enforced receive hold.
+  async function heldPair(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
+    const { mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
+    const f = await mxFixture(t, runtime, db, fetch), other = unique('ws-held'), elsewhere = `${unique('mx-held')}.example`;
+    const ours = `inbox@${f.host}`, theirs = `inbox@${elsewhere}`;
+    ok(await local('POST', '/v1/inbound/addresses', { address: ours }), 201);
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+    await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+    await f.domain(elsewhere, true, other);
+    for (const wid of [f.wid, other]) {
+      await db.query("SELECT billing_post($1,'adjustment','adjustment:held-copy',-100000,0,'{}','operator:fixture')", [wid]);
+      await db.query("UPDATE billing_accounts SET mode='prepaid',unpaid_since=now()-interval '8 days' WHERE workspace_id=$1", [wid]);
+    }
+    await db.query("UPDATE billing_config SET mode='enforce',receive_hold=true");
+    const ingest = async (wid: string, id: string) => {
+      const { rows: [job] } = await db.query("UPDATE jobs SET status='running',attempts=attempts+1 WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending' RETURNING id", [wid, id]);
+      await mailboxIngestJobs['mailbox.ingest']!(runtime, { sesMessageId: id }, { id: job.id, workspaceId: wid, attempts: 1 });
+      await db.query("UPDATE jobs SET status='completed' WHERE id=$1", [job.id]);
+    };
+    const state = async (id: string) => (await f.receipts(id)).sort((a, b) => (a.workspace_id === f.wid ? -1 : 1) - (b.workspace_id === f.wid ? -1 : 1)).map(r => [r.status, r.error, r.object_key]);
+    const pay = async (wid: string) => {
+      await db.query("SELECT billing_post($1,'topup',$2,2000000,0,'{}','stripe')", [wid, 'attempt:held-copy-' + wid]);
+      assert.equal((await db.query('SELECT billing_release_receive_holds($1,500) AS n', [wid])).rows[0].n, 1);
+    };
+    const raw = async (wid: string, id: string) => { const { rows } = await db.query('SELECT raw_key FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2', [wid, id]); return rows.map(r => f.stored.get(r.raw_key)); };
+    // An SES notification for a staged message, as SES sends it.
+    const notify = async (p: Json) => (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+      mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+      receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(Object.entries(p.verdicts as Record<string, string>).map(([k, v]) => [k + 'Verdict', { status: v }])),
+        action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+    return { f, other, ours, theirs, ingest, state, pay, raw, notify };
+  }
+  test('own MX: a held message\'s stored copy belongs to its own workspace; releasing one workspace\'s hold leaves another workspace\'s copy in place', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw: rawOf } = await heldPair(t, runtime, db, local, fetch);
+      // One message to both workspaces: a receipt in each, both parked.
+      const p = f.stage(mxMessage(ours), [ours, theirs]), raw = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 2, queued: 2 });
+      await ingest(f.wid, p.id); await ingest(other, p.id);
+      assert.deepEqual(await state(p.id), [['held', 'BILLING_HOLD', 'held/' + p.id], ['held', 'BILLING_HOLD', 'held/' + p.id]]);
+      // The first workspace pays: its message is stored, and the parked copy stays for the workspace still held.
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      assert.deepEqual([(await f.messages(p.id)).length, (await state(p.id)).map(r => r[0])], [1, ['processed', 'held']]);
+      // Days later the staged object has expired; the parked copy is the only one. The second workspace pays: its message
+      // is stored with the same bytes.
+      f.staged.delete('staging/' + p.id);
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual(await rawOf(other, p.id), [raw]);
+      // The parked copy went with the last receipt that named it, and no stored receipt names it any more.
+      assert.equal(f.staged.has('held/' + p.id), false);
+      assert.deepEqual((await state(p.id)).map(r => r[2]), [`workspaces/${f.wid}/raw/${p.id}.eml`, `workspaces/${other}/raw/${p.id}.eml`]);
+    });
+  });
+  test('receive hold: a held receipt released without storing anything gives up the parked copy, so a later recipient of the message reads the staged message', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw, notify } = await heldPair(t, runtime, db, local, fetch);
+      const p = f.stage(mxMessage(ours), [ours, theirs], unique('ses')), bytes = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.equal(await notify(p), 2);
+      await ingest(f.wid, p.id); await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r[0]), ['held', 'held']);
+      // While held, our only recipient gets a route that drops its mail: released, our receipt stores nothing.
+      ok(await local('POST', '/v1/routing/routes', { match: ours, to: 'drop' }), 201);
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      assert.deepEqual([(await state(p.id)).map(r => r.slice(0, 2)), await f.messages(p.id)], [[['processed', null], ['held', 'BILLING_HOLD']], []]);
+      // The other workspace pays and stores; the parked copy goes with it.
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual([(await state(p.id)).map(r => r[0]), f.staged.has('held/' + p.id)], [['processed', 'processed'], false]);
+      // The message is delivered again with one more recipient of ours: our receipt reopens, reads the staged message and
+      // stores it.
+      assert.equal(await notify({ ...p, recipients: [ours, `second@${f.host}`] }), 1);
+      await ingest(f.wid, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual([(await f.messages(p.id)).length, await raw(f.wid, p.id)], [1, [bytes]]);
+    });
+  });
+  test('own MX: a parked copy stays while another workspace\'s receipt for the message waits on its receive limit, and that receipt is parked and released intact', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw } = await heldPair(t, runtime, db, local, fetch);
+      // The other workspace has used its message limit: its receipt for the message waits, not yet parked.
+      assert.deepEqual((await f.rpc(f.stage(mxMessage(theirs), [theirs]))).body, { recorded: 1, queued: 1 });
+      await db.query('INSERT INTO mail_receive_limits(workspace_id,message_limit,backlog_limit) VALUES($1,1,1000) ON CONFLICT(workspace_id) DO UPDATE SET message_limit=1', [other]);
+      const p = f.stage(mxMessage(ours), [ours, theirs]), bytes = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 2, queued: 1 });
+      await ingest(f.wid, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r[0] + ':' + r[2]), ['held:held/' + p.id, `held:workspaces/${other}/raw/${p.id}.eml`]);
+      // Its limit comes back and its receipt is parked, at the latest while a removal of the copy is still on its way.
+      let parked = false;
+      const park = async () => {
+        if (parked) return; parked = true;
+        await db.query('UPDATE mail_receive_limits SET message_limit=1000 WHERE workspace_id=$1', [other]);
+        await db.query("UPDATE mail_receipts SET budget_retry_at=now()-interval '1 second' WHERE workspace_id=$1 AND ses_message_id=$2", [other, p.id]);
+        await db.query('SELECT release_receive_holds($1,true)', [other]);
+        await ingest(other, p.id);
+      };
+      f.s3.onDelete = park;
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      f.s3.onDelete = undefined;
+      await park();
+      assert.deepEqual(await state(p.id), [['processed', null, `workspaces/${f.wid}/raw/${p.id}.eml`], ['held', 'BILLING_HOLD', 'held/' + p.id]]);
+      // Days later the staged object has expired; the other workspace pays and its message is stored with the same bytes.
+      f.staged.delete('staging/' + p.id);
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual([await raw(other, p.id), f.staged.has('held/' + p.id)], [[bytes], false]);
     });
   });
   test('own MX: a stored message is recorded only for the envelope it was stored with, also after it was recorded', async t => {
@@ -47462,7 +48224,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const {type,payload} of items){if(payload.mid==='spoof')await assert.rejects(run(type,payload),{code:'MAILBOX_STAGING_ENVELOPE_UNKNOWN'});else {await run(type,payload);await run(type,payload);}}
         assert.deepEqual(quarantined,['quarantine/spoof']);assert.equal((await jobs('mailbox.ingest')).length,1);
         await run('mailbox.ingest',{sesMessageId:'orphan'});
-        assert.deepEqual((await db.query("SELECT envelope_to,verdicts FROM mail_messages WHERE workspace_id=$1 AND ses_message_id='orphan'",[wid])).rows,[{envelope_to:['blind@receive.example'],verdicts:{spam:'FAIL',virus:'PASS',forwardEligible:false}}]);
+        assert.deepEqual((await db.query("SELECT envelope_to,verdicts FROM mail_messages WHERE workspace_id=$1 AND ses_message_id='orphan'",[wid])).rows,[{envelope_to:['blind@receive.example'],verdicts:{spam:'FAIL',virus:'PASS',forwardEligible:false,author:{verified:false}}}]);
         const spoof=items.find(j=>j.payload.mid==='spoof')!;
         for(stageError of ['NoSuchKey','NotFound','PreconditionFailed']) await run(spoof.type,spoof.payload);
         stageError='AccessDenied';for(const item of [j,spoof])await assert.rejects(run(item.type,item.payload),{code:'MAILBOX_STAGING_ACCESS_DENIED',retryable:false});
@@ -57518,6 +58280,437 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
       `, true),
     ]);
+  });
+
+  // ---- flows: entry, enrollment and the runner (src/flows/enroll.ts, runner.ts); a send step waits and sends nothing yet ----
+  // The flows validation fixture (Hosted, flows.invalid verified, three published templates, the postal address) with the
+  // switch on and the welcome flow activated by the fixture's session, the workspace's owner. Time moves by moving the
+  // runs' own times back, never by sleeping.
+  const FLOW_DAY = 86_400_000, FLOW_HOUR = 3_600_000;
+  type FlowsEnrolling = Parameters<Parameters<typeof flowsFixture>[1]>[0] & {
+    flowId: string; activate: (definition: Json, flowId?: string) => Promise<string>;
+    person: (email: string, o?: { subscribed?: boolean; properties?: Json; tags?: string[] }) => Promise<string>;
+    track: (email: string, o?: { key?: string; name?: string; occurredAt?: string }) => Promise<Reply>;
+    tick: () => Promise<void>; elapse: (ms: number) => Promise<void>;
+    enrollment: (email: string, flowId?: string) => Promise<Json | undefined>; ended: (email: string, flowId?: string) => Promise<[string, string | null]>;
+    steps: (email: string, flowId?: string) => Promise<Record<string, string>>; step: (email: string, node: string, flowId?: string) => Promise<Json>;
+    due: (email: string, flowId?: string) => Promise<import('./src/flows/runner.js').RunRef>; pilot: () => Promise<number>;
+    sent: () => Promise<{ emails: number; keys: number }>;
+  };
+  async function flowsEnrolling(t: TestContext, scenario: (f: FlowsEnrolling) => Promise<void>) {
+    await flowsFixture(t, async fixture => {
+      const { runtime, db, local, wid, definition } = fixture;
+      runtime.config.flows = true;
+      cleanup(t, async () => { runtime.config.flows = false; });
+      const [{ flowJobs }, { JobDeferred }] = await Promise.all([import('./src/flows/runner.js'), import('./src/core/jobs.js')]);
+      const revision = async (flowId: string) => ok(await local('GET', `/v1/flows/${flowId}`)).revision as number;
+      const activate = async (def: Json, existing?: string) => {
+        const flowId = existing ?? ok(await local('POST', '/v1/flows', { definition: def }), 201).id as string;
+        if (existing) ok(await local('PUT', `/v1/flows/${flowId}/draft`, { definition: def }, undefined, { 'if-match': String(await revision(flowId)) }));
+        const asked = ok(await local('POST', `/v1/flows/${flowId}/activate`, { revision: await revision(flowId) }), 202);
+        ok(await local('POST', `/v1/flows/${flowId}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }));
+        return flowId;
+      };
+      const flowId = await activate(definition());
+      const person = async (email: string, o: { subscribed?: boolean; properties?: Json; tags?: string[] } = {}) => {
+        const made = ok(await local('POST', '/v1/contacts/identify', { email, ...o.properties ? { properties: o.properties } : {}, ...o.tags ? { addTags: o.tags } : {} }));
+        if (o.subscribed ?? true) ok(await local('POST', `/v1/contacts/${made.contactId}/consent`, { status: 'subscribed', source: 'acceptance-fixture', policyVersion: 'acceptance-v1',
+          evidence: 'Synthetic consent on a reserved example.com fixture, not real subscriber evidence.', occurredAt: new Date().toISOString() }));
+        return made.contactId as string;
+      };
+      const track = (email: string, o: { key?: string; name?: string; occurredAt?: string } = {}) => local('POST', '/v1/app-events',
+        { name: o.name ?? 'user.signed_up', contact: { email }, ...o.occurredAt ? { occurredAt: o.occurredAt } : {} }, undefined, { 'Idempotency-Key': o.key ?? unique('flows-event') });
+      const tick = async () => { await flowJobs['flow.tick']!(runtime, { run: 'fixture' }, { id: `flow:${wid}`, attempts: 1, workspaceId: wid }).catch((cause: unknown) => { if (!(cause instanceof JobDeferred)) throw cause; }); };
+      const back = 'make_interval(secs=>$2::float8/1000)';
+      const elapse = async (ms: number) => {
+        await db.query(`UPDATE flow_step_runs SET due_at=due_at-${back}, settled_at=settled_at-${back} WHERE workspace_id=$1`, [wid, ms]);
+        await db.query(`UPDATE flow_enrollments SET started_at=started_at-${back}, ended_at=ended_at-${back} WHERE workspace_id=$1`, [wid, ms]);
+      };
+      const runs = `FROM flow_step_runs r JOIN flow_enrollments e ON e.workspace_id=r.workspace_id AND e.id=r.enrollment_id JOIN audience_contacts c ON c.workspace_id=e.workspace_id AND c.id=e.contact_id
+        WHERE r.workspace_id=$1 AND c.email=$2 AND e.flow_id=$3`;
+      const enrollment = async (email: string, flow = flowId) => (await db.query(`SELECT e.id, e.state, e.reason, e.version FROM flow_enrollments e JOIN audience_contacts c ON c.workspace_id=e.workspace_id AND c.id=e.contact_id
+        WHERE e.workspace_id=$1 AND c.email=$2 AND e.flow_id=$3`, [wid, email, flow])).rows[0];
+      await scenario({ ...fixture, flowId, activate, person, track, tick, elapse, enrollment,
+        ended: async (email, flow = flowId) => { const row = await enrollment(email, flow); return [row?.state, row?.reason]; },
+        steps: async (email, flow = flowId) => Object.fromEntries((await db.query(`SELECT r.node, r.state ${runs}`, [wid, email, flow])).rows.map(r => [r.node, r.state])),
+        step: async (email, node, flow = flowId) => (await db.query(`SELECT r.state, r.decision, r.due_at ${runs} AND r.node=$4`, [wid, email, flow, node])).rows[0],
+        due: async (email, flow = flowId) => (await db.query(`SELECT r.workspace_id AS "workspaceId", r.enrollment_id AS "enrollmentId", r.node, r.contact_id AS "contactId", r.flow_id AS "flowId"
+          ${runs} AND r.state = 'pending'`, [wid, email, flow])).rows[0],
+        pilot: async () => (await db.query(`SELECT coalesce((SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id=$1), 0)::int AS n`, [wid])).rows[0].n,
+        // What a send would leave behind: an email, or an idempotency key on a flows path.
+        sent: async () => (await db.query(`SELECT (SELECT count(*) FROM sending_emails WHERE workspace_id=$1)::int AS emails, (SELECT count(*) FROM sending_idempotency WHERE workspace_id=$1 AND path LIKE '/v1/flows%')::int AS keys`, [wid])).rows[0] });
+    });
+  }
+  const resubscribe = (local: FlowsEnrolling['local'], id: string) => local('POST', `/v1/contacts/${id}/consent`, { status: 'subscribed', confirmResubscribe: true, source: 'acceptance-fixture', policyVersion: 'acceptance-v1',
+    evidence: 'Synthetic consent on a reserved example.com fixture, not real subscriber evidence.', occurredAt: new Date().toISOString() });
+  // The welcome flow's emails as one flow on another event: the first skipped for a person tagged vip, then the exit.
+  const shortFlow = (definition: () => any, name: string, event: string) => {
+    const d = definition(); d.name = name; d.trigger.name = event; d.steps.welcome.skipIf = { tag: 'vip' }; d.steps.welcome.next = 'done';
+    for (const node of ['waitTwo', 'upgrade', 'waitThree', 'tip']) delete d.steps[node];
+    return d;
+  };
+
+  test('flows: a repeated event answers the same enrollments, a second event for the same person is already_entered, and an event from before the activation enrolls nobody', async t => {
+    await flowsEnrolling(t, async ({ db, wid, flowId, person, track, pilot }) => {
+      await person('ana@example.com');
+      const key = unique('flows-signup'), first = ok(await track('ana@example.com', { key }), 202), again = await track('ana@example.com', { key });
+      assert.deepEqual([ok(again, 202), again.headers.get('idempotent-replayed')], [first, 'true']);
+      assert.equal(first.enrollments.length, 1);
+      assert.deepEqual(ok(await track('ana@example.com'), 202).skipped, [{ flowId, reason: 'already_entered' }]);
+      await person('ben@example.com');
+      const activated = (await db.query('SELECT published_at FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [wid, flowId])).rows[0].published_at as Date;
+      assert.deepEqual(ok(await track('ben@example.com', { occurredAt: new Date(activated.getTime() - 60_000).toISOString() }), 202).skipped, [{ flowId, reason: 'event_before_activation' }]);
+      assert.deepEqual([await pilot(), (await db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1', [wid])).rows[0].n], [1, 1]);
+    });
+  });
+
+  test('flows: a workspace enrolls at most 30 people for life, across its flows, a pause, a clone and a deleted contact', async t => {
+    await flowsEnrolling(t, async ({ db, wid, local, flowId, definition, activate, person, track, pilot }) => {
+      const second = definition(); second.name = 'Second welcome'; const secondId = await activate(second);
+      await db.query('INSERT INTO flow_workspace_usage(workspace_id, pilot_enrollments) VALUES ($1, 28)', [wid]);
+      const p1 = await person('p1@example.com');
+      assert.deepEqual(ok(await track('p1@example.com'), 202).enrollments.map((e: Json) => e.flowId).sort(), [flowId, secondId].sort());
+      await person('p2@example.com');
+      const limited = async (...flows: string[]) => assert.deepEqual(ok(await track('p2@example.com'), 202).skipped.map((s: Json) => `${s.flowId} ${s.reason}`).sort(), flows.map(f => `${f} pilot_limit`).sort());
+      await limited(flowId, secondId);
+      assert.equal(await pilot(), 30);
+      // What a review shows: the workspace's count and this flow's enrollments under way (a changed draft: the live one is active).
+      const edited = definition(); edited.name = 'Welcome, reviewed';
+      ok(await local('PUT', `/v1/flows/${flowId}/draft`, { definition: edited }, undefined, { 'if-match': '1' }));
+      const asked = ok(await local('POST', `/v1/flows/${flowId}/activate`, { revision: 2 }), 202);
+      assert.deepEqual(asked.limits.enrollments, { cap: 30, used: 30 });
+      assert.equal(ok(await local('GET', `/v1/flows/${flowId}/approvals/${asked.reviewId}`)).enrolledNow, 1);
+      // Deleting an enrolled contact gives nothing back; the refused person was never entered, so is refused for the limit again.
+      ok(await local('DELETE', `/v1/contacts/${p1}`));
+      assert.equal(await pilot(), 30);
+      await limited(flowId, secondId);
+      // Paused, and a copy of it activated: the limit is the workspace's.
+      ok(await local('POST', `/v1/flows/${secondId}/pause`));
+      const cloneId = await activate({ ...second, name: 'Second welcome, again' });
+      await limited(flowId, cloneId);
+      assert.equal(await pilot(), 30);
+    });
+  });
+
+  test('flows: an event whose kept properties are too large as stored (fourteen 1e308 numbers) skips the flow that binds them (event_too_large) and still enrolls in the flow that binds none', async t => {
+    await flowsEnrolling(t, async ({ db, wid, local, definition, activate, person }) => {
+      const names = Array.from({ length: 14 }, (_, i) => `n${i}`);
+      const wide = definition(); wide.name = 'Binds them'; wide.trigger.name = 'user.upgraded';
+      for (const name of names) wide.steps.welcome.variables[name] = { ref: `event.properties.${name}`, fallback: 0 };
+      const plain = definition(); plain.name = 'Binds none'; plain.trigger.name = 'user.upgraded';
+      const [wideId, plainId] = [await activate(wide), await activate(plain)];
+      await person('big@example.com');
+      const tracked = ok(await local('POST', '/v1/app-events', { name: 'user.upgraded', contact: { email: 'big@example.com' }, properties: Object.fromEntries(names.map(name => [name, 1e308])) },
+        undefined, { 'Idempotency-Key': unique('flows-event') }), 202);
+      assert.deepEqual([tracked.enrollments.map((e: Json) => e.flowId), tracked.skipped], [[plainId], [{ flowId: wideId, reason: 'event_too_large' }]]);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_events WHERE workspace_id=$1 AND name=$2', [wid, 'user.upgraded'])).rows[0].n, 1);
+    });
+  });
+
+  test('flows: re-arming a running tick leaves it running and unclaimable by another worker; a finished one starts again, and a waiting one only ever comes earlier', async t => {
+    await flowsEnrolling(t, async ({ runtime, db, wid }) => {
+      const { armFlowTick } = await import('./src/flows/runner.js'), job = `flow:${wid}`;
+      const row = async () => (await db.query('SELECT status, attempts, payload, lease_until, available_at FROM jobs WHERE id=$1', [job])).rows[0];
+      await armFlowTick(runtime.db, wid, new Date());
+      await db.query(`UPDATE jobs SET status='running', attempts=1, lease_until=clock_timestamp() + interval '3 minutes', payload=jsonb_build_object('run', 'run_live') WHERE id=$1`, [job]);
+      const running = await row();
+      await armFlowTick(runtime.db, wid, new Date(Date.now() - 60_000));
+      assert.deepEqual(await row(), running, 'a running tick is left as it is');
+      await db.query("UPDATE jobs SET status='completed', lease_until=NULL WHERE id=$1", [job]);
+      await armFlowTick(runtime.db, wid, new Date(Date.now() + 60_000));
+      const restarted = await row();
+      assert.deepEqual([restarted.status, restarted.attempts, restarted.payload.run === 'run_live'], ['pending', 0, false]);
+      await armFlowTick(runtime.db, wid, new Date(Date.now() + 3_600_000));
+      assert.deepEqual(await row(), restarted, 'never later');
+      await armFlowTick(runtime.db, wid, new Date(Date.now()));
+      assert.ok((await row()).available_at.getTime() < restarted.available_at.getTime(), 'earlier');
+    });
+  });
+
+  test('flows: confirming a new version of a paused flow, or its resume, arms the tick and wakes the job runner at once', async t => {
+    await flowsEnrolling(t, async ({ runtime, db, wid, local, flowId, definition, activate }) => {
+      let wakes = 0; const wake = runtime.wake; runtime.wake = async () => { wakes++; };
+      cleanup(t, async () => { runtime.wake = wake; });
+      const armed = async () => (await db.query('SELECT status FROM jobs WHERE id=$1', [`flow:${wid}`])).rows;
+      ok(await local('POST', `/v1/flows/${flowId}/pause`));
+      await db.query('DELETE FROM jobs WHERE id=$1', [`flow:${wid}`]);
+      const edited = definition(); edited.name = 'Welcome, again';
+      const before = wakes; await activate(edited, flowId);
+      assert.deepEqual([await armed(), wakes > before], [[{ status: 'pending' }], true]);
+      ok(await local('POST', `/v1/flows/${flowId}/pause`));
+      await db.query('DELETE FROM jobs WHERE id=$1', [`flow:${wid}`]);
+      const live = (await db.query('SELECT live_version, revision FROM flows WHERE workspace_id=$1 AND id=$2', [wid, flowId])).rows[0];
+      const asked = ok(await local('POST', `/v1/flows/${flowId}/activate`, { revision: live.revision, resumeVersion: live.live_version }), 202);
+      const resumed = wakes;
+      ok(await local('POST', `/v1/flows/${flowId}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }));
+      assert.deepEqual([await armed(), wakes > resumed], [[{ status: 'pending' }], true]);
+    });
+  });
+
+
+  test('flows: a person who completed a flow, or left it, is already_entered when its event comes again', async t => {
+    await flowsEnrolling(t, async ({ local, definition, activate, person, track, tick, elapse, ended, steps }) => {
+      const shortId = await activate(shortFlow(definition, 'Short', 'user.trial_started'));
+      // Completed: the email is skipped for a vip, and the exit step ends the run.
+      await person('cv@example.com', { tags: ['vip'] }); ok(await track('cv@example.com', { name: 'user.trial_started' }), 202); await tick();
+      assert.deepEqual([await steps('cv@example.com', shortId), await ended('cv@example.com', shortId)], [{ welcome: 'skipped', done: 'done' }, ['completed', 'completed']]);
+      assert.deepEqual(ok(await track('cv@example.com', { name: 'user.trial_started' }), 202).skipped, [{ flowId: shortId, reason: 'already_entered' }]);
+      // Left: unsubscribed while waiting at the email, then subscribed again.
+      const cw = await person('cw@example.com'); ok(await track('cw@example.com', { name: 'user.trial_started' }), 202); await tick();
+      ok(await local('POST', `/v1/contacts/${cw}/consent`, { status: 'unsubscribed' }));
+      await elapse(FLOW_HOUR); await tick();
+      assert.deepEqual(await ended('cw@example.com', shortId), ['exited', 'unsubscribed']);
+      ok(await resubscribe(local, cw));
+      assert.deepEqual(ok(await track('cw@example.com', { name: 'user.trial_started' }), 202).skipped, [{ flowId: shortId, reason: 'already_entered' }]);
+    });
+  });
+
+  test('flows: deleting a contact leaves only the record that it entered each flow, with its four columns; restored by an import and sent a fresh event, it is already_entered and enrolled nowhere', async t => {
+    await flowsEnrolling(t, async ({ db, wid, flowId, local, person, track, tick }) => {
+      const re = await person('re@example.com'); ok(await track('re@example.com'), 202); await tick();
+      ok(await local('POST', '/v1/contacts/identify', { email: 're@example.com', externalId: 'usr_restored', addTags: ['trial'] }));
+      ok(await local('DELETE', `/v1/contacts/${re}`));
+      const left = async () => Object.fromEntries(await Promise.all(['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_events', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities']
+        .map(async table => [table, (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE workspace_id=$1 AND contact_id=$2`, [wid, re])).rows[0].n])));
+      assert.deepEqual(await left(), { flow_people: 1, flow_enrollments: 0, flow_step_runs: 0, flow_events: 0, flow_input_receipts: 0, audience_contact_tags: 0, audience_contact_identities: 0 });
+      assert.deepEqual((await db.query("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='flow_people' ORDER BY column_name")).rows.map(r => r.column_name),
+        ['contact_id', 'first_entry_at', 'flow_id', 'workspace_id']);
+      // An import revives the retained row; a fresh event with a new key does not send it through the flow again.
+      const preview = ok(await local('POST', '/v1/contact-imports', { csv: 'email\nre@example.com\n', mapping: { email: 'email' } }), 201);
+      ok(await local('POST', `/v1/contact-imports/${preview.id}/commit`));
+      assert.deepEqual((await db.query('SELECT id, deleted_at, marketing_consent FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [wid, 're@example.com'])).rows, [{ id: re, deleted_at: null, marketing_consent: 'subscribed' }]);
+      const again = ok(await track('re@example.com', { key: unique('flows-restored') }), 202);
+      assert.deepEqual([again.enrollments, again.skipped, (await left()).flow_enrollments], [[], [{ flowId, reason: 'already_entered' }], 0]);
+    });
+  });
+
+  test('flows: retention removes a record of entry whose contact row is gone and keeps one whose row is there', async t => {
+    await flowsEnrolling(t, async ({ runtime, db, wid, flowId, person, track, tick }) => {
+      const { cleanup } = await import('./src/core/maintenance.js');
+      const kept = await person('rk@example.com'); ok(await track('rk@example.com'), 202); await tick();
+      // A record of entry whose contact row no longer exists (nothing in the product removes one today).
+      await db.query("INSERT INTO flow_people(workspace_id, flow_id, contact_id) VALUES ($1, $2, 'con_gone_for_good')", [wid, flowId]);
+      await cleanup(runtime);
+      assert.deepEqual((await db.query('SELECT contact_id FROM flow_people WHERE workspace_id=$1 ORDER BY contact_id', [wid])).rows.map(r => r.contact_id), [kept]);
+    });
+  });
+
+  test('flows: erasing a workspace removes every flows row, the records of entry and the pilot count included', async t => {
+    await flowsEnrolling(t, async ({ db, wid, person, track, tick }) => {
+      const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
+      await person('ew@example.com'); ok(await track('ew@example.com'), 202); await tick();
+      await eraseWorkspaceFlows(drizzle(db), wid);
+      const tables = ['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_workspace_usage', 'flows', 'flow_versions', 'flow_events'];
+      assert.deepEqual(Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].n]))),
+        Object.fromEntries(tables.map(table => [table, 0])));
+    });
+  });
+
+  test('flows: switched off with rows in every flows table, an event is the unknown route and enrolls nobody, the tick and the minute reconciler run no statement and arm nothing, and deleting a contact still erases its flow data', async t => {
+    await flowsEnrolling(t, async ({ runtime, db, wid, local, person, track, tick }) => {
+      const [{ seedFlowTicks }, { PgDialect }] = await Promise.all([import('./src/flows/runner.js'), import('drizzle-orm/pg-core')]);
+      // Rows in every flows table: a person waiting at an email, tags, an external ID, app events with their receipts and
+      // daily count, the people who entered, the pilot count, the flow, its version and review.
+      await person('so@example.com', { tags: ['trial'] });
+      ok(await local('POST', '/v1/contacts/identify', { email: 'so@example.com', externalId: 'usr_switch' }));
+      ok(await track('so@example.com'), 202); await tick();
+      const waiting = await person('sp@example.com'); ok(await track('sp@example.com'), 202);
+      const tables = ['flows', 'flow_versions', 'flow_reviews', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities',
+        'flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_workspace_usage'];
+      const rows = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.query(`SELECT jsonb_agg(to_jsonb(x) ORDER BY to_jsonb(x)::text) AS r FROM ${table} x WHERE workspace_id=$1`, [wid])).rows[0].r as Json[] | null])));
+      const ticks = async () => (await db.query("SELECT status FROM jobs WHERE workspace_id=$1 AND type='flow.tick'", [wid])).rows;
+      await db.query('DELETE FROM jobs WHERE id=$1', [`flow:${wid}`]);
+      const before = await rows();
+      for (const table of tables) assert.ok(before[table]?.length, `${table} has rows`);
+      runtime.config.flows = false;
+      // Every statement the tick and the reconciler run, read off the runtime's executor.
+      const dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db), ran: string[] = [];
+      const spy = t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => { ran.push(dialect.sqlToQuery((query as { getSQL(): import('drizzle-orm').SQL }).getSQL()).sql); return execute(query); });
+      await tick(); await seedFlowTicks(runtime);
+      spy.mock.restore();
+      assert.deepEqual([ran, await rows(), await ticks()], [[], before, []]);
+      // No event is taken, so none enrolls anyone: the unknown route, and every flows row as it was.
+      assert.equal((await track('so@example.com')).status, 404);
+      assert.deepEqual(await rows(), before);
+      // Contact deletion's erasure still runs: the enrollment and its step are gone, the record of entry stays.
+      ok(await local('DELETE', `/v1/contacts/${waiting}`));
+      assert.deepEqual((await db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2)::int AS e, (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2)::int AS r,
+        (SELECT count(*) FROM flow_events WHERE workspace_id=$1 AND contact_id=$2)::int AS v, (SELECT count(*) FROM flow_people WHERE workspace_id=$1 AND contact_id=$2)::int AS p`, [wid, waiting])).rows[0], { e: 0, r: 0, v: 0, p: 1 });
+      runtime.config.flows = true;
+      await db.query("UPDATE flow_step_runs SET due_at=clock_timestamp() WHERE workspace_id=$1 AND state='pending'", [wid]);
+      await seedFlowTicks(runtime);
+      assert.deepEqual(await ticks(), [{ status: 'pending' }], 'on, the due step arms its workspace\'s tick');
+    });
+  });
+
+  test('flows: an event in one workspace never enrolls another workspace\'s flow on the same event for the same address', async t => {
+    await flowsEnrolling(t, async ({ db, wid, flowId, person, track }) => {
+      const other = unique('flows-tenant'), theirs = 'flw_' + randomUUID().replaceAll('-', '');
+      const mine = (await db.query('SELECT * FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [wid, flowId])).rows[0];
+      await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [other]);
+      await db.query(`INSERT INTO flows(workspace_id,id,name,draft,created_by,state,live_version,trigger_kind,trigger_key,activated_at) VALUES ($1,$2,'Theirs',$3,'fixture','active',1,'event','user.signed_up',now())`, [other, theirs, JSON.stringify(mine.definition)]);
+      await db.query(`INSERT INTO flow_versions(workspace_id,flow_id,version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at) VALUES ($1,$2,1,$3,$4,$5,$6,$7,$8,now() - interval '1 hour')`,
+        [other, theirs, JSON.stringify(mine.definition), JSON.stringify(mine.artifacts), mine.digest, mine.renderer_version, JSON.stringify(mine.authority), mine.approved_by]);
+      await db.query("INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent) VALUES ($1,$2,'shared@example.com','subscribed')", [unique('flows-contact'), other]);
+      await person('shared@example.com');
+      assert.deepEqual(ok(await track('shared@example.com'), 202).enrollments.map((e: Json) => e.flowId), [flowId]);
+      assert.deepEqual((await db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1)::int AS e, (SELECT count(*) FROM flow_people WHERE workspace_id=$1)::int AS p,
+        (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1)::int AS r, (SELECT count(*) FROM jobs WHERE workspace_id=$1)::int AS j`, [other])).rows[0], { e: 0, p: 0, r: 0, j: 0 });
+    });
+  });
+
+  test('flows: a person without consent, unsubscribed, suppressed or risky when the event arrives is not enrolled, with the reason, and uses no pilot place; opting in later replays nothing', async t => {
+    await flowsEnrolling(t, async ({ db, wid, flowId, local, person, track, tick, enrollment, pilot }) => {
+      const ids: Record<string, string> = {};
+      for (const who of ['ec', 'eu', 'es', 'er']) ids[who] = await person(`${who}@example.com`, { subscribed: who !== 'ec' });
+      ok(await local('POST', `/v1/contacts/${ids.eu}/consent`, { status: 'unsubscribed' }));
+      await db.query("UPDATE audience_contacts SET suppressed=true, suppressed_at=now(), suppression_reason='hard_bounce' WHERE workspace_id=$1 AND id=$2", [wid, ids.es]);
+      await db.query("UPDATE audience_contacts SET risk='typo_domain' WHERE workspace_id=$1 AND id=$2", [wid, ids.er]);
+      const reasons: Record<string, string> = { ec: 'consent_missing', eu: 'unsubscribed', es: 'hard_bounce', er: 'risky' };
+      for (const who of Object.keys(reasons)) {
+        const answer = ok(await track(`${who}@example.com`), 202);
+        assert.deepEqual([answer.enrollments, answer.skipped], [[], [{ flowId, reason: reasons[who] }]], who);
+      }
+      ok(await local('POST', `/v1/contacts/${ids.ec}/consent`, { status: 'subscribed', source: 'acceptance-fixture', evidence: 'Synthetic consent on a reserved example.com fixture.' }));
+      await tick();
+      for (const who of Object.keys(reasons)) assert.equal(await enrollment(`${who}@example.com`), undefined, who);
+      assert.equal(await pilot(), 0);
+    });
+  });
+
+  test('flows: people stay on the version they entered: what a new version skips is skipped only for those who enter after it', async t => {
+    await flowsEnrolling(t, async ({ flowId, definition, activate, person, track, tick, enrollment, step }) => {
+      await person('va@example.com', { tags: ['vip'] }); ok(await track('va@example.com'), 202);
+      const next = definition(); next.steps.welcome.skipIf = { tag: 'vip' };
+      await activate(next, flowId);
+      await person('vb@example.com', { tags: ['vip'] }); ok(await track('vb@example.com'), 202);
+      await tick();
+      assert.deepEqual([(await enrollment('va@example.com'))!.version, (await step('va@example.com', 'welcome')).decision], [1, { parked: 'send' }]);
+      assert.deepEqual([(await enrollment('vb@example.com'))!.version, (await step('vb@example.com', 'welcome')).decision], [2, { reason: 'tag:vip' }]);
+    });
+  });
+
+  test('flows: a wait completes when it is due, and the next step is due from that time on the database clock, however late the tick runs', async t => {
+    await flowsEnrolling(t, async ({ definition, activate, person, track, tick, elapse, step, steps }) => {
+      const waits = definition(); waits.name = 'Waits first'; waits.trigger.name = 'user.trial_started'; waits.start = 'waitTwo'; waits.steps.waitTwo.next = 'waitThree';
+      for (const node of ['welcome', 'upgrade']) delete waits.steps[node];
+      const waitsId = await activate(waits);
+      await person('wa@example.com'); ok(await track('wa@example.com', { name: 'user.trial_started' }), 202); await tick();
+      assert.deepEqual(await steps('wa@example.com', waitsId), { waitTwo: 'pending' }, 'not due yet: nothing moved');
+      // The tick runs five minutes after the wait was due.
+      await elapse(2 * FLOW_DAY + 5 * 60_000);
+      const due = (await step('wa@example.com', 'waitTwo', waitsId)).due_at as Date;
+      await tick();
+      const next = await step('wa@example.com', 'waitThree', waitsId);
+      assert.deepEqual([await steps('wa@example.com', waitsId), next.due_at.getTime() - due.getTime()], [{ waitTwo: 'done', waitThree: 'pending' }, 3 * FLOW_DAY]);
+    });
+  });
+
+  test('flows: an email the person\'s tag skips is skipped, and its next step entered at once', async t => {
+    await flowsEnrolling(t, async ({ definition, activate, person, track, tick, step, sent }) => {
+      const vip = definition(); vip.name = 'Skips VIPs'; vip.trigger.name = 'user.trial_started'; vip.steps.welcome.skipIf = { tag: 'vip' };
+      const vipId = await activate(vip);
+      await person('sk@example.com', { tags: ['vip'] }); ok(await track('sk@example.com', { name: 'user.trial_started' }), 202); await tick();
+      const skipped = await step('sk@example.com', 'welcome', vipId), next = await step('sk@example.com', 'waitTwo', vipId);
+      assert.deepEqual([skipped.state, skipped.decision, next?.state], ['skipped', { reason: 'tag:vip' }, 'pending']);
+      assert.ok(Math.abs(next.due_at.getTime() - Date.now() - 2 * FLOW_DAY) < 60_000, 'its wait counts from the skip');
+      assert.deepEqual(await sent(), { emails: 0, keys: 0 });
+    });
+  });
+
+  test('flows: a person who unsubscribes or is suppressed after entering leaves at the next decision; a deleted one leaves no enrollment or step behind', async t => {
+    await flowsEnrolling(t, async ({ db, wid, local, person, track, tick, ended, steps }) => {
+      const ids: Record<string, string> = {};
+      for (const who of ['un', 'su', 'de']) { ids[who] = await person(`${who}@example.com`); ok(await track(`${who}@example.com`), 202); }
+      // Entered, their first email due and not yet decided.
+      for (const who of ['un', 'su', 'de']) assert.deepEqual(await steps(`${who}@example.com`), { welcome: 'pending' }, who);
+      ok(await local('POST', `/v1/contacts/${ids.un}/consent`, { status: 'unsubscribed' }));
+      await db.query("UPDATE audience_contacts SET suppressed=true, suppressed_at=now(), suppression_reason='hard_bounce' WHERE workspace_id=$1 AND id=$2", [wid, ids.su]);
+      ok(await local('DELETE', `/v1/contacts/${ids.de}`));
+      await tick();
+      assert.deepEqual([await ended('un@example.com'), await ended('su@example.com'), await steps('un@example.com'), await steps('su@example.com')],
+        [['exited', 'unsubscribed'], ['exited', 'hard_bounce'], { welcome: 'cancelled' }, { welcome: 'cancelled' }]);
+      assert.deepEqual((await db.query('SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2)::int AS e, (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2)::int AS r', [wid, ids.de])).rows[0], { e: 0, r: 0 });
+    });
+  });
+
+  test('flows: a send step parks: it stays pending with { parked: "send" } and nothing else, is decided again an hour later, and nothing is rendered, admitted or queued', async t => {
+    await flowsEnrolling(t, async ({ person, track, tick, elapse, step, sent }) => {
+      await person('pk@example.com', { properties: { firstName: 'Pia' } }); ok(await track('pk@example.com'), 202); await tick();
+      const parked = await step('pk@example.com', 'welcome');
+      assert.deepEqual([parked.state, parked.decision], ['pending', { parked: 'send' }]);
+      assert.ok(Math.abs(parked.due_at.getTime() - Date.now() - FLOW_HOUR) < 60_000, 'decided again in an hour');
+      // Not before: a tick within the hour leaves it as it is.
+      await tick();
+      assert.equal((await step('pk@example.com', 'welcome')).due_at.getTime(), parked.due_at.getTime());
+      await elapse(FLOW_HOUR); await tick();
+      const again = await step('pk@example.com', 'welcome');
+      assert.deepEqual([again.state, again.decision], ['pending', { parked: 'send' }]);
+      assert.ok(again.due_at.getTime() > Date.now() + FLOW_HOUR - 60_000, 'and again an hour on');
+      // Nothing of the email exists: no email, no idempotency key, and none of the person's values in the step. The suite
+      // has no seam on the renderer, so "nothing rendered" is these absences: the runner imports nothing that renders.
+      assert.deepEqual(await sent(), { emails: 0, keys: 0 });
+      assert.ok(!JSON.stringify(again).includes('Pia') && !JSON.stringify(again).includes('pk@example.com'));
+    });
+  });
+
+  test('flows: a parked email whose person is tagged an hour later is skipped, and the next step entered', async t => {
+    await flowsEnrolling(t, async ({ local, definition, activate, person, track, tick, elapse, step, steps }) => {
+      const vip = definition(); vip.name = 'Skips VIPs'; vip.trigger.name = 'user.trial_started'; vip.steps.welcome.skipIf = { tag: 'vip' };
+      const vipId = await activate(vip);
+      await person('lt@example.com'); ok(await track('lt@example.com', { name: 'user.trial_started' }), 202); await tick();
+      assert.deepEqual((await step('lt@example.com', 'welcome', vipId)).decision, { parked: 'send' });
+      ok(await local('POST', '/v1/contacts/identify', { email: 'lt@example.com', addTags: ['vip'] }));
+      await elapse(FLOW_HOUR); await tick();
+      assert.deepEqual([(await step('lt@example.com', 'welcome', vipId)).decision, await steps('lt@example.com', vipId)], [{ reason: 'tag:vip' }, { welcome: 'skipped', waitTwo: 'pending' }]);
+    });
+  });
+
+  test('flows: a paused flow\'s pending steps are held where they are however often the tick runs, and decided after an approved resume', async t => {
+    await flowsEnrolling(t, async ({ runtime, local, flowId, person, track, tick, elapse, step, due }) => {
+      const { decideStep } = await import('./src/flows/runner.js');
+      await person('pz@example.com'); ok(await track('pz@example.com'), 202);
+      ok(await local('POST', `/v1/flows/${flowId}/pause`));
+      await elapse(2 * FLOW_HOUR);
+      const held = await step('pz@example.com', 'welcome');
+      for (let round = 0; round < 3; round++) await tick();
+      assert.equal(await decideStep(runtime, await due('pz@example.com')), null);
+      assert.deepEqual([await step('pz@example.com', 'welcome'), held.decision], [held, null]);
+      const asked = ok(await local('POST', `/v1/flows/${flowId}/activate`, { revision: 1, resumeVersion: 1 }), 202);
+      ok(await local('POST', `/v1/flows/${flowId}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }));
+      await tick();
+      const resumed = await step('pz@example.com', 'welcome');
+      assert.deepEqual([resumed.state, resumed.decision], ['pending', { parked: 'send' }]);
+      assert.ok(resumed.due_at.getTime() > Date.now() + FLOW_HOUR - 60_000, 'decided once resumed');
+    });
+  });
+
+  test('flows: a run 90 days old fails at its next decision (expired)', async t => {
+    await flowsEnrolling(t, async ({ person, track, tick, elapse, ended, step, enrollment }) => {
+      const warned: Json[] = [];
+      t.mock.method(console, 'warn', (line: string) => { try { warned.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      await person('ex@example.com'); ok(await track('ex@example.com'), 202); await tick();
+      await elapse(91 * FLOW_DAY); await tick();
+      const id = (await enrollment('ex@example.com'))!.id;
+      assert.deepEqual([await ended('ex@example.com'), (await step('ex@example.com', 'welcome')).decision], [['failed', 'expired'], { reason: 'expired' }]);
+      assert.deepEqual(warned.filter(line => line.enrollmentId === id).map(line => [line.code, line.reason, JSON.stringify(line).includes('@')]), [['FLOW_STEP_FAILED', 'expired', false]]);
+    });
+  });
+
+  test('flows: nothing is sent yet: a person enrolled in a flow whose every step is an email gets no email, no idempotency key and no job but the flow tick, across ten ticks', async t => {
+    await flowsEnrolling(t, async ({ db, wid, definition, activate, person, track, tick, elapse, steps, sent }) => {
+      const emails = definition(); emails.name = 'Only emails'; emails.trigger.name = 'user.trial_started';
+      emails.steps.welcome.next = 'upgrade'; emails.steps.upgrade.next = 'tip'; delete emails.steps.waitTwo; delete emails.steps.waitThree;
+      const emailsId = await activate(emails);
+      await person('ns@example.com', { properties: { firstName: 'Nell' } });
+      const jobs = async () => (await db.query('SELECT id, type FROM jobs WHERE workspace_id=$1', [wid])).rows as { id: string; type: string }[];
+      const before = new Set((await jobs()).map(job => job.id)), was = await sent();
+      ok(await track('ns@example.com', { name: 'user.trial_started' }), 202);
+      for (let round = 0; round < 10; round++) { await tick(); await elapse(FLOW_HOUR); }
+      assert.deepEqual([await sent(), was], [{ emails: 0, keys: 0 }, { emails: 0, keys: 0 }]);
+      assert.deepEqual([...new Set((await jobs()).filter(job => !before.has(job.id)).map(job => job.type))], ['flow.tick']);
+      assert.deepEqual(await steps('ns@example.com', emailsId), { welcome: 'pending' });
+    });
   });
 });
 

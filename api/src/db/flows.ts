@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { date, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import { date, index, integer, jsonb, pgTable, primaryKey, text, timestamp, unique, uniqueIndex } from 'drizzle-orm/pg-core';
 
 // Flows' inputs (src/flows/inputs.ts, migration 599): a contact's external ID and tags, and the answers kept for retries.
 const scope = () => ({ workspaceId: text('workspace_id').notNull() });
@@ -31,3 +31,22 @@ export const flowReviews = pgTable('flow_reviews', { ...scope(), id: text('id').
   version: integer('version'), digest: text('digest').notNull(), requester: jsonb('requester').$type<{ keyId: string; credential: string; label?: string }>().notNull(), createdAt: at('created_at').notNull().defaultNow(),
   expiresAt: at('expires_at').notNull(), consumedAt: at('consumed_at') },
   t => [primaryKey({ columns: [t.workspaceId, t.id] }), uniqueIndex('flow_reviews_open').on(t.workspaceId, t.flowId).where(sql`${t.consumedAt} IS NULL`), index('flow_reviews_retired').on(sql`(coalesce(${t.consumedAt}, ${t.expiresAt}))`)]);
+
+// Enrollment (src/flows/enroll.ts and runner.ts, migration 604): who entered each flow once, each person's run through a
+// version, the steps it reached, and the pilot enrollments a workspace used.
+export const flowPeople = pgTable('flow_people', { ...scope(), flowId: text('flow_id').notNull(), contactId: text('contact_id').notNull(), firstEntryAt: at('first_entry_at').notNull().defaultNow() },
+  t => [primaryKey({ columns: [t.workspaceId, t.flowId, t.contactId] })]);
+export type EnrollmentState = 'active' | 'completed' | 'exited' | 'failed' | 'unknown';
+export const flowEnrollments = pgTable('flow_enrollments', { ...scope(), id: text('id').notNull(), flowId: text('flow_id').notNull(), version: integer('version').notNull(), contactId: text('contact_id').notNull(),
+  entryKey: text('entry_key').notNull(), triggerContext: jsonb('trigger_context').$type<Record<string, unknown>>().notNull(), state: text('state').$type<EnrollmentState>().notNull().default('active'),
+  reason: text('reason'), startedAt: at('started_at').notNull().defaultNow(), endedAt: at('ended_at') },
+  t => [primaryKey({ columns: [t.workspaceId, t.id] }), unique('flow_enrollments_entry').on(t.workspaceId, t.flowId, t.contactId, t.entryKey),
+    uniqueIndex('flow_enrollments_open').on(t.workspaceId, t.flowId, t.contactId).where(sql`${t.endedAt} IS NULL`), index('flow_enrollments_contact').on(t.workspaceId, t.contactId), index('flow_enrollments_flow').on(t.workspaceId, t.flowId, t.id)]);
+// Steps written now: pending, done, skipped, cancelled. The others are the states a send step moves through once sending exists.
+export type StepState = 'pending' | 'sending' | 'awaiting' | 'sent' | 'skipped' | 'done' | 'rejected' | 'unknown' | 'cancelled';
+const live = sql`state IN ('pending', 'sending', 'awaiting')`;
+export const flowStepRuns = pgTable('flow_step_runs', { ...scope(), enrollmentId: text('enrollment_id').notNull(), node: text('node').notNull(), flowId: text('flow_id').notNull(), contactId: text('contact_id').notNull(),
+  state: text('state').$type<StepState>().notNull().default('pending'), dueAt: at('due_at').notNull(), settledAt: at('settled_at'), decision: jsonb('decision').$type<Record<string, unknown>>() },
+  t => [primaryKey({ columns: [t.workspaceId, t.enrollmentId, t.node] }),
+    index('flow_step_runs_due').on(t.dueAt, t.workspaceId).where(live), index('flow_step_runs_workspace_due').on(t.workspaceId, t.dueAt).where(live)]);
+export const flowWorkspaceUsage = pgTable('flow_workspace_usage', { workspaceId: text('workspace_id').primaryKey(), pilotEnrollments: integer('pilot_enrollments').notNull() });

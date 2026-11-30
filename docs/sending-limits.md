@@ -96,7 +96,7 @@ Every message is screened either way. In good standing it goes out as written, a
 
 The screen reads no picture, so every sender keeps the picture rules, in good standing too:
 
-- **Words beside images.** A 200 × 200 logo needs none; every further 600 × 300 px of images needs 25 words (422 `CONTENT_IMAGE_ONLY`). For a message delivered as written, every picture it can show counts, including images that are hidden, only some clients show, backgrounds and images its style sheets draw; an image whose size its CSS could change (its own `style`, or any style sheet rule, media queries included, that could select it) counts at full size, at least 600 × 400.
+- **Words beside images.** A 200 × 200 logo needs none; every further 600 × 300 px of images needs 25 words (422 `CONTENT_IMAGE_ONLY`, whose message and `details[0]` say how many words the message has and how many it needs). For a message delivered as written, every picture it can show counts, including images that are hidden, only some clients show, backgrounds and images its style sheets draw; an image whose size its CSS could change (its own `style`, or any style sheet rule, media queries included, that could select it) counts at full size, at least 600 × 400.
 - **No SVG**, and inline images only as PNG, JPEG, GIF, WebP or BMP whose bytes match (422 `ATTACHMENT_TYPE_UNSCREENABLE`). A mail app's other inline parts go out as ordinary attachments.
 
 ## Campaign list probe

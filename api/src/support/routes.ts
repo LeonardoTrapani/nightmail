@@ -489,6 +489,7 @@ export function registerSupport(app: App) {
       FROM mail_messages WHERE id = ${emailId} AND workspace_id = ANY(${ids(list)}) AND direction = 'inbound' ${routed}`);
     if (!received) notFound('Email');
     const { verdicts, text, html, content_shared: contentShared, ...rest } = received! as typeof received & { content_shared: boolean };
+    if (verdicts) delete verdicts.author; // The store's own record: no response shows it.
     return c.json({ ...rest, at: new Date(received!.at).toISOString(), events: [], authentication: verdicts ?? null, content: contentShared ? { subject: received!.subject, text, html } : null }, 200);
   });
   app.openapi(createRoute({ ...meta('listSupportEvents', 'Delivery events of sent mail (send, delivery, bounce, complaint, reject, open, click), newest first.'), path: '/v1/support/events', request: { query: WorkspaceFilter.extend(Page.shape).extend(Since.shape).extend({

@@ -26,7 +26,8 @@ function encodeIncoming(entry: IncomingBatchEntry) {
   // An existing inbox still receives; `valid` only gates automatic address creation for an unknown recipient.
   const envelopes = m.envelopeTo.map((addr, n) => ({ addr, n, valid: ADDRESS.test(addr) && !platformValidationMailbox(addr, platformHosts) }));
   return {
-    msg: { ...row, reply_author_verified: replyAuthorVerified },
+    // The message's own author-verified result, kept with it: a later delivery becomes this message only on it (migration 603).
+    msg: { ...row, verdicts: { ...m.verdicts, author: { verified: replyAuthorVerified } }, reply_author_verified: replyAuthorVerified },
     files,
     refs,
     envelopes,
