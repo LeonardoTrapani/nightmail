@@ -3,7 +3,7 @@ import { z } from '@hono/zod-openapi';
 import { type SQL, sql, or, eq, like, and, inArray, lt, desc, isNull } from 'drizzle-orm';
 import type { GetEmailIdentityCommandOutput } from '@aws-sdk/client-sesv2';
 import { senderDomainAllowed, actor } from '../core/access.js';
-import { lazyModule, denied, ModuleLoadError, ApiError, notFound, wrapModuleLoad } from '../core/errors.js';
+import { lazyModule, denied, ModuleLoadError, ApiError, notFound, wrapModuleLoad, awsDenialFacts } from '../core/errors.js';
 import { assertSharedAccount, getSes, preloadSesTransport, assertSesConfigured, region } from '../core/ses.js';
 import { log } from '../log.js';
 import type { Actor, DbExecutor, Runtime, Config, JobHandler, Ctx } from '../core/types.js';
@@ -59,17 +59,32 @@ export const DomainPage = z.object({ data: z.array(domainSchema), nextCursor: z.
 // The refusal names the domain only when the caller sent its name (`named`): a domain loaded by ID stays unnamed to a key
 // whose scope doesn't cover it.
 export function allowedDomain(a: Actor, name: string, named = false) { if (!senderDomainAllowed(a.domains, name)) throw denied('DOMAIN_NOT_ALLOWED', 'The API key is not authorized for this domain or its parent domain.', { permission: 'configuration', ...(named ? { scope: `domain:${name}` as const } : {}) }); }
-export async function sesCall<T>(operation: (sesv2: Sesv2Mod) => Promise<T>,creatingIdentity=false): Promise<T> {
+/** creatingIdentity: the call is a CreateEmailIdentity (a full regional quota is its own answer). region, workspaceId: for the log line.
+ * hostedPool: the call runs in the platform's own account for a Hosted workspace, whose people can't change its IAM. */
+type SesCallOptions = { creatingIdentity?: boolean; region?: string; workspaceId?: string; hostedPool?: boolean };
+// A denial in the Hosted pool is ours to look into, never the customer's: they are told to try again (the denials seen
+// so far passed within about a minute), and the log line says which call AWS refused and why.
+export const hostedSetupUnavailable = () => Object.assign(new ApiError(503, 'DOMAIN_SETUP_UNAVAILABLE', 'Couldn’t set up this domain just now. Try again in a minute.', undefined, true), { retryAfterSeconds: 60 });
+export async function sesCall<T>(operation: (sesv2: Sesv2Mod) => Promise<T>, { creatingIdentity = false, region, workspaceId, hostedPool = false }: SesCallOptions = {}): Promise<T> {
   const sesv2 = await loadOperationsSesv2();
-  try { return await operation(sesv2); } catch (error) {
+  // The command the operation picks from the module is the AWS operation the log line names.
+  let command: string | undefined;
+  const tracked = new Proxy(sesv2, { get(target, key, receiver) { if (typeof key === 'string' && key.endsWith('Command')) command = key.slice(0, -'Command'.length); return Reflect.get(target, key, receiver); } });
+  try { return await operation(tracked); } catch (error) {
     if (error instanceof ModuleLoadError || error instanceof ApiError) throw error;
-    const provider = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+    const provider = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number; requestId?: string } };
     const name = provider?.name ?? '', status = provider?.$metadata?.httpStatusCode;
     if (creatingIdentity && name==='LimitExceededException') {
       log('error',{code:'SES_IDENTITY_QUOTA_EXHAUSTED',operation:'CreateEmailIdentity',message:'Request additional regional SES identity capacity.'});
       throw new ApiError(409,'SES_IDENTITY_QUOTA_EXHAUSTED','The regional SES identity quota is full. An account operator must request a quota increase before adding another domain.');
     }
-    if (status === 403 || /AccessDenied|Unauthorized|InvalidClientTokenId|UnrecognizedClient|ExpiredToken/.test(name)) throw new ApiError(403, 'SES_ACCESS_DENIED', 'AWS denied the SES operation. Check deployment credentials and IAM permissions.');
+    if (status === 403 || /AccessDenied|Unauthorized|InvalidClientTokenId|UnrecognizedClient|ExpiredToken/.test(name)) {
+      // The denied IAM action can differ from the operation (CreateEmailIdentity with tags is also authorized as TagResource).
+      // Never the resource or AWS's message: they name the domain.
+      log('warn', { code: 'SES_ACCESS_DENIED', operation: command, awsError: name || undefined, httpStatus: status, region, workspaceId, hostedPool, ...awsDenialFacts(provider) });
+      if (hostedPool) throw hostedSetupUnavailable();
+      throw new ApiError(403, 'SES_ACCESS_DENIED', 'AWS denied the SES operation. Check deployment credentials and IAM permissions.');
+    }
     if (status === 429 || /TooManyRequests|Throttl|LimitExceeded/.test(name)) throw new ApiError(429, 'SES_RATE_LIMITED', 'The SES control-plane quota was exceeded. Retry after a short delay.', undefined, true);
     if (status === 404 || name === 'NotFoundException') throw new ApiError(404, 'SES_IDENTITY_NOT_FOUND', 'The requested identity does not exist in this SES region.');
     if (status === 409 || name === 'AlreadyExistsException') throw new ApiError(409, 'SES_IDENTITY_EXISTS', 'The identity already exists in this SES region.');
@@ -332,14 +347,12 @@ const receivingHostConflict=(error:unknown)=>{
 const receivingMx=(db:DbExecutor,row:HostedDomain,wid:string):Promise<DomainObservation>=>observeReceiving(db,row,wid,dnsUnavailable);
 export const sesFacts = (identity: Partial<GetEmailIdentityCommandOutput>): IdentityFacts['ses'] => ({ VerificationStatus: identity.VerificationStatus, VerifiedForSendingStatus: identity.VerifiedForSendingStatus, DkimAttributes: identity.DkimAttributes, MailFromAttributes: identity.MailFromAttributes });
 // Creates this claim's tagged identity, or adopts the one an earlier lost response left behind. Never adopts by name.
-async function ensureIdentity(client: Awaited<ReturnType<typeof getSes>>, name: string, token: string,installation?:string,regionalByo=false) {
+async function ensureIdentity(client: Awaited<ReturnType<typeof getSes>>, name: string, token: string,installation:string|undefined,regionalByo:boolean,context:{region:string;workspaceId:string;hostedPool:boolean}) {
   try {
-    return await sesCall(({ CreateEmailIdentityCommand })=>client.send(new CreateEmailIdentityCommand({EmailIdentity:name,DkimSigningAttributes:{NextSigningKeyLength:'RSA_2048_BIT'},Tags:[{Key:claimTag,Value:token},...(installation?[mxOwnerTag,{Key:tagKey('installation-id'),Value:installation}]:[]),...(regionalByo?[{Key:tagKey('purpose'),Value:'domain-identity'}]:[])]})),true);
+    return await sesCall(({ CreateEmailIdentityCommand })=>client.send(new CreateEmailIdentityCommand({EmailIdentity:name,DkimSigningAttributes:{NextSigningKeyLength:'RSA_2048_BIT'},Tags:[{Key:claimTag,Value:token},...(installation?[mxOwnerTag,{Key:tagKey('installation-id'),Value:installation}]:[]),...(regionalByo?[{Key:tagKey('purpose'),Value:'domain-identity'}]:[])]})),{...context,creatingIdentity:true});
   } catch(e) {
     if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_EXISTS') throw e;
-    const existing=await sesCall(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:name})));
-    // A connected account's identity Nightmail didn't create is never changed: it can only be imported, as it is.
-    if (regionalByo && !ownsIdentity(existing,token)) throw new ApiError(409,'DOMAIN_EXISTS_IN_ACCOUNT',`${name} already exists in this AWS account's SES, set up outside ${productName}. Import it from the domains found in your account, and ${productName} uses it as it is, or remove it in SES first.`);
+    const existing=await sesCall(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:name})),context);
     // A connected account's identity Nightmail didn't create is never changed: it can only be imported, as it is.
     if (regionalByo && !ownsIdentity(existing,token)) throw new ApiError(409,'DOMAIN_EXISTS_IN_ACCOUNT',`${name} already exists in this AWS account's SES, set up outside ${productName}. Import it from the domains found in your account, and ${productName} uses it as it is, or remove it in SES first.`);
     if (!ownsIdentity(existing,token) || regionalByo && !hasTags(existing.Tags,[mxOwnerTag,{Key:tagKey('installation-id'),Value:installation!},{Key:tagKey('purpose'),Value:'domain-identity'}])) throw unavailableDomain();
@@ -357,7 +370,8 @@ export function recoverIdentity(runtime:Runtime,wid:string,domainId:string,token
       if (current.dns_first && !current.ever_proven) return null;
       const regionalByo=current.connection.kind==='byo' && current.connection.legacy===false;
       const pooled=current.connection.kind==='shared' && runtime.config.trustedPool;
-      const identity=await ensureIdentity(client,current.name,token,pooled?POOL_INSTALLATION:current.connection.legacy===false || (runtime.config.regionalSending && current.connection.kind==='shared')?current.connection.id:undefined,regionalByo || pooled);
+      const identity=await ensureIdentity(client,current.name,token,pooled?POOL_INSTALLATION:current.connection.legacy===false || (runtime.config.regionalSending && current.connection.kind==='shared')?current.connection.id:undefined,regionalByo || !!pooled,
+        {region:current.region,workspaceId:wid,hostedPool:runtime.config.multiTenant && current.connection.kind==='shared'});
       // A configuration-set SNS destination already receives feedback. Do this only after create or a
       // tag-checked recovery, never on a customer import or an operator-adopted identity.
       if (!('FeedbackForwardingStatus' in identity) || identity.FeedbackForwardingStatus !== false) {

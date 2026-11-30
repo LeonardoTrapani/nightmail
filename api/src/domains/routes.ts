@@ -125,7 +125,9 @@ export function registerDomainsAndSettings(app: App) {
       catch(e) {
         if (e instanceof ModuleLoadError) throw e;
         await identityQuotaAlert(runtime,row.region,claim.connection.aws_account_id,e);
-        if (e instanceof ApiError && (e.code==='DOMAIN_UNAVAILABLE' || (claim.fresh && !e.retryable && e.status<500))) await releaseClaim(c.env.db,a.workspaceId,claim);
+        // A Hosted-pool denial (DOMAIN_SETUP_UNAVAILABLE) is retryable but, like the 403 it replaces, made no identity:
+        // a fresh claim is released so the name is free when the person tries again.
+        if (e instanceof ApiError && (e.code==='DOMAIN_UNAVAILABLE' || (claim.fresh && ((!e.retryable && e.status<500) || e.code==='DOMAIN_SETUP_UNAVAILABLE')))) await releaseClaim(c.env.db,a.workspaceId,claim);
         throw e;
       }
       if (identity===null) return created(derivedReadiness({...row,...claim.claim,token:claim.token,connection:claim.connection,dns_first:true}),claim.token);
@@ -139,12 +141,12 @@ export function registerDomainsAndSettings(app: App) {
     assertSesConfigured(c.env);
     const body = { name: input.name, region: input.region ?? c.env.config.regions[0]! };
     const client = await getSes(c.env, body.region); let identity: GetEmailIdentityCommandOutput | undefined;
-    try { identity = await sesCall(({ GetEmailIdentityCommand }) => client.send(new GetEmailIdentityCommand({ EmailIdentity: body.name }))); }
+    try { identity = await sesCall(({ GetEmailIdentityCommand }) => client.send(new GetEmailIdentityCommand({ EmailIdentity: body.name })), { region: body.region }); }
     catch (error) {
       if (!(error instanceof ApiError) || error.code !== 'SES_IDENTITY_NOT_FOUND') throw error;
     }
     if (!identity) {
-      try { await sesCall(({ CreateEmailIdentityCommand }) => client.send(new CreateEmailIdentityCommand({ EmailIdentity: body.name, DkimSigningAttributes: { NextSigningKeyLength: 'RSA_2048_BIT' } }))); }
+      try { await sesCall(({ CreateEmailIdentityCommand }) => client.send(new CreateEmailIdentityCommand({ EmailIdentity: body.name, DkimSigningAttributes: { NextSigningKeyLength: 'RSA_2048_BIT' } })), { region: body.region }); }
       catch (createError) { if (!(createError instanceof ApiError) || createError.code !== 'SES_IDENTITY_EXISTS') throw createError; }
       await new Promise(resolve => setTimeout(resolve, 1000));
     }

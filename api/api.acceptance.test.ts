@@ -5160,7 +5160,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             default:throw Error(cmd.constructor.name);
           }
         });
-        let denyForwarding = false, loseCreateResponse = false, failTenantOnce = false, dropCreate = false,quotaFull=false,denyDelete=false,pauseOnDelete:string|undefined,holdGet:{gate:Promise<void>;entered:()=>void}|undefined;
+        let denyForwarding = false, loseCreateResponse = false, failTenantOnce = false, dropCreate = false,quotaFull=false,denyDelete=false,denyCreate=0,pauseOnDelete:string|undefined,holdGet:{gate:Promise<void>;entered:()=>void}|undefined;
         const root = `${unique('claims')}.invalid`, domain = `mail.${root}`, foreign = `existing.${unique('ses')}.invalid`;
         const importParent=`${unique('import')}.invalid`,imported=`mail.${importParent}`, reserved=`${unique('reserved')}.invalid`;
         const verifiedIdentity = { VerificationStatus:'SUCCESS', VerifiedForSendingStatus:true, DkimAttributes:{ SigningEnabled:true, Status:'SUCCESS', Tokens:['fixture1','fixture2','fixture3'], SigningHostedZone:'dkim.amazonses.com' } };
@@ -5176,6 +5176,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
               return identities.get(`${account}:${i.EmailIdentity}`) ?? missing();
             case 'CreateEmailIdentityCommand': {
               if(quotaFull)throw Object.assign(Error('fixture regional identity quota'),{name:'LimitExceededException',$metadata:{httpStatusCode:429}});
+              // How IAM refuses a tagged create: the denied action is the TagResource it also authorizes, on the identity's ARN.
+              if (denyCreate>0) { denyCreate--; throw Object.assign(new Error(`User: arn:aws:iam::${platform}:user/bane-runtime is not authorized to perform: ses:TagResource on resource: arn:aws:ses:${region}:${platform}:identity/${i.EmailIdentity} because no identity-based policy allows the ses:TagResource action`),{name:'AccessDeniedException',$metadata:{httpStatusCode:403,requestId:'fixture-denied-create'}}); }
               if (dropCreate) { dropCreate=false; throw new Error('Synthetic connection reset before SES received Create'); }
               if (identities.has(`${account}:${i.EmailIdentity}`)) throw Object.assign(new Error('Existing identity'),{name:'AlreadyExistsException'});
               assert.equal(i.Tags[0].Key,'bane:domain-claim');
@@ -5328,6 +5330,24 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const deliver=()=>reputationAlertJobs['reputation.alert']!({...runtime,config:{...runtime.config,reputationAlertUrl:'https://fixture.invalid/alerts'}},{code:'SES_IDENTITY_QUOTA_EXHAUSTED',region},{id:'quota',workspaceId:b.org.id,attempts:1});
           await assert.rejects(deliver(),{code:'REPUTATION_ALERT_FAILED',retryable:true});status=204;await deliver();
         }finally{quotaFull=false;}});
+        await providerTest.test('a denied identity create in the Hosted pool asks to try again, logs what AWS refused and frees the name',async dt=>{
+          const name=unique('denied-create')+'.invalid', logs:string[]=[];
+          dt.mock.method(console,'warn',(line:string)=>logs.push(line));
+          denyCreate=1;
+          try {
+            const r=await add(b.cookie,name);
+            error(r,503,'DOMAIN_SETUP_UNAVAILABLE');
+            assert.deepEqual([r.body.error.message,r.body.error.retryable,r.headers.get('retry-after')],['Couldn’t set up this domain just now. Try again in a minute.',true,'60']);
+            assert.ok(!/IAM|credentials/.test(r.body.error.message),'A Hosted customer is never told to check IAM.');
+            assert.equal((await pool.query('SELECT FROM domain_claims WHERE name=$1 UNION ALL SELECT FROM operation_domains WHERE name=$1',[name])).rowCount,0,'The fresh claim is released, as after the 403 it replaces.');
+            const denial=logs.flatMap(l=>{try{return [JSON.parse(l)];}catch{return [];}}).find(l=>l.code==='SES_ACCESS_DENIED' && l.operation);
+            assert.deepEqual([denial.operation,denial.awsError,denial.httpStatus,denial.region,denial.workspaceId,denial.hostedPool,denial.deniedAction,denial.awsRequestId],
+              ['CreateEmailIdentity','AccessDeniedException',403,region,b.org.id,true,'ses:TagResource','fixture-denied-create']);
+            assert.ok(!logs.some(l=>l.includes(name)),'No log line names the domain.');
+            const again=ok(await add(b.cookie,name),201);
+            ok(await local('DELETE',`/v1/domains/${again.id}`,undefined,b.cookie));
+          } finally {denyCreate=0;}
+        });
         const discovery = `/v1/regions/${region}/discovery`;
         await providerTest.test('MX refuses public suffixes and reserved domain trees before reserving or contacting SES',async()=>{
           const own=new URL(runtime.config.publicUrl).hostname, start=calls.length;
@@ -58711,6 +58731,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([...new Set((await jobs()).filter(job => !before.has(job.id)).map(job => job.type))], ['flow.tick']);
       assert.deepEqual(await steps('ns@example.com', emailsId), { welcome: 'pending' });
     });
+  });
+});
+
+test('Self-hosted: AWS denying a domain create keeps the operator advice and logs what it refused', async t => {
+  await simulatedSesFixture(t, async ({ runtime, local }) => {
+    const before = { liveEnabled: runtime.config.liveEnabled, aws: runtime.config.aws };
+    t.after(() => Object.assign(runtime.config, before));
+    runtime.config.liveEnabled = true; runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' };
+    const { SESv2Client } = await import('@aws-sdk/client-sesv2');
+    t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+      if (cmd.constructor.name === 'GetEmailIdentityCommand') throw Object.assign(new Error('missing'), { name: 'NotFoundException', $metadata: { httpStatusCode: 404 } });
+      assert.equal(cmd.constructor.name, 'CreateEmailIdentityCommand');
+      throw Object.assign(new Error(`User: arn:aws:iam::111122223333:user/fixture is not authorized to perform: ses:CreateEmailIdentity on resource: arn:aws:ses:${REGION}:111122223333:identity/${cmd.input.EmailIdentity}`), { name: 'AccessDeniedException', $metadata: { httpStatusCode: 403, requestId: 'fixture-self-hosted' } });
+    });
+    const logs: string[] = []; t.mock.method(console, 'warn', (line: string) => logs.push(line));
+    const name = `${unique('denied')}.example.com`, r = await local('POST', '/v1/domains', { name, region: REGION }, 'live');
+    error(r, 403, 'SES_ACCESS_DENIED');
+    assert.deepEqual([r.body.error.message, r.body.error.retryable], ['AWS denied the SES operation. Check deployment credentials and IAM permissions.', false], 'The operator runs the account: the advice stays.');
+    const denial = logs.flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } }).find(l => l.code === 'SES_ACCESS_DENIED' && l.operation);
+    assert.deepEqual([denial?.operation, denial?.awsError, denial?.httpStatus, denial?.region, denial?.hostedPool, denial?.deniedAction, denial?.awsRequestId],
+      ['CreateEmailIdentity', 'AccessDeniedException', 403, REGION, false, 'ses:CreateEmailIdentity', 'fixture-self-hosted']);
+    assert.ok(!logs.some(l => l.includes(name)), 'No log line names the domain.');
   });
 });
 

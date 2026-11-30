@@ -26,6 +26,13 @@ export class ApiError extends Error {
   logReason?: string;
   constructor(public status: number, public code: string, message: string, public field?: string, public retryable = false, public resetAt?: string) { super(message); }
 }
+/** What a log line may say about an AWS refusal: the IAM action AWS's message names and AWS's request ID, never the
+ * resource or the message itself (they can name a domain or an address). */
+export function awsDenialFacts(failure: { message?: unknown; $metadata?: { requestId?: unknown } }) {
+  const deniedAction = typeof failure.message === 'string' ? failure.message.slice(0, 8192).match(/not authorized to perform(?::\s*|\s+['"])([a-z0-9-]+:[A-Za-z0-9]+)\b/)?.[1] : undefined;
+  const id = failure.$metadata?.requestId, awsRequestId = typeof id === 'string' && /^[A-Za-z0-9-]{1,128}$/.test(id) ? id : undefined;
+  return { ...(awsRequestId ? { awsRequestId } : {}), ...(deniedAction ? { deniedAction } : {}) };
+}
 /** Classify once, whether the error is the whole response or a failed part of a private dashboard read. */
 export function describeApiFailure(error: unknown) {
   const known = error instanceof ApiError;

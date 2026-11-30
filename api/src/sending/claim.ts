@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import type { SESv2Client, Attachment, SendEmailCommandInput } from '@aws-sdk/client-sesv2';
-import { ApiError, logError, databaseConflict, transientDatabaseError } from '../core/errors.js';
+import { ApiError, logError, databaseConflict, transientDatabaseError, awsDenialFacts } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { rowId } from '../core/http.js';
 import { log } from '../log.js';
@@ -496,9 +496,8 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
 
 export function redactDenial(runtime: Runtime, failure: { name?: string; message?: string; $metadata?: { httpStatusCode?: number; requestId?: string } }) {
   const denial = failure.name === 'AccessDeniedException' && typeof failure.message === 'string' ? failure.message.slice(0, 8192) : '';
-  const deniedAction = denial.match(/not authorized to perform(?::\s*|\s+['"])([a-z0-9-]+:[A-Za-z0-9]+)\b/)?.[1];
+  const { deniedAction, awsRequestId } = awsDenialFacts({ message: denial, $metadata: failure.$metadata });
   const deniedResource = denial.match(/on resource:\s*(arn:aws:[a-z0-9-]+:[a-z0-9-]*:\d{12}:[A-Za-z0-9_+=,.@/*:-]{1,512}|\*)(?=\s|$)/)?.[1]?.replace(/[A-Za-z0-9_+=,.%-]+@/g, '[redacted]@');
-  const awsRequestId = typeof failure.$metadata?.requestId === 'string' && /^[A-Za-z0-9-]{1,128}$/.test(failure.$metadata.requestId) ? failure.$metadata.requestId : undefined;
   const denialMessage = [runtime.config.aws?.accessKeyId, runtime.config.aws?.secretAccessKey, runtime.config.aws?.sessionToken]
     .reduce<string>((text, secret) => secret ? text.replaceAll(secret, '[redacted credential]') : text, denial)
     .replace(/https?:\/\/[^\s]+/gi, '[redacted URL]')
