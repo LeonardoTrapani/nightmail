@@ -69,7 +69,9 @@ impl From<config::Invalid> for Stopped {
 }
 
 fn serve() -> Result<(), Stopped> {
-    block_on(run(config::Config::load(|name| env::var_os(name))?))
+    let config = config::Config::load(|name| env::var_os(name))?;
+    let limits = server::Limits::new(config::max_connections(|name| env::var_os(name))?);
+    block_on(run(config, limits))
 }
 
 fn block_on(work: impl Future<Output = Result<(), Stopped>>) -> Result<(), Stopped> {
@@ -101,7 +103,7 @@ fn parity_ledger() -> Result<(), Stopped> {
     Ok(())
 }
 
-async fn run(config: config::Config) -> Result<(), Stopped> {
+async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopped> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|_| "STARTUP_FAILED")?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "STARTUP_FAILED")?;
     let proxy = proxy::Proxy::new(&config);
@@ -118,12 +120,14 @@ async fn run(config: config::Config) -> Result<(), Stopped> {
     // Ends with the runtime: nothing is written on the way out, as with the Node server.
     if let Some(owned) = &owned {
         tokio::spawn(health::flush_every(owned.clone()));
+        let swept = owned.clone();
+        tokio::spawn(async move { swept.db.sweep_every().await });
         drop(owned.start());
     }
     tracing::info!(code = "API_READY", port);
     let stop = async {
         tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
     };
-    server::serve(listener, routes::router(proxy, owned), stop, DRAIN).await;
+    server::serve(listener, routes::router(proxy, owned), stop, DRAIN, limits).await;
     Ok(())
 }

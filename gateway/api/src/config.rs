@@ -38,6 +38,12 @@ pub struct Connection {
     pub postgres: tokio_postgres::Config,
     pub pool: usize,
     pub statements: Statements,
+    /// NIGHTMAIL_DB_IDLE_MS: how long an idle connection is kept, node-postgres's idleTimeoutMillis (30 s,
+    /// api/src/adapters/node.ts).
+    pub idle: Duration,
+    /// NIGHTMAIL_DB_LIFETIME_MS: how long a connection is used at most from its start (30 minutes). node-postgres keeps one
+    /// for as long as it works.
+    pub lifetime: Duration,
 }
 
 /// NIGHTMAIL_DB_STATEMENTS: how the request statements are sent.
@@ -94,6 +100,16 @@ impl Connection {
             .ok()
             .filter(|size| (1..=32).contains(size))
             .ok_or(Invalid("NIGHTMAIL_DB_POOL"))?;
+        let millis = |name, default| {
+            read(&env, name, default)?
+                .parse::<u32>()
+                .ok()
+                .filter(|ms| *ms >= 1000)
+                .map(|ms| Duration::from_millis(ms.into()))
+                .ok_or(Invalid(name))
+        };
+        let idle = millis("NIGHTMAIL_DB_IDLE_MS", "30000")?;
+        let lifetime = millis("NIGHTMAIL_DB_LIFETIME_MS", "1800000")?;
         let statements = match read(&env, "NIGHTMAIL_DB_STATEMENTS", "unnamed")?.as_str() {
             "unnamed" => Statements::Unnamed,
             "prepared" => Statements::Prepared,
@@ -113,8 +129,20 @@ impl Connection {
             postgres,
             pool,
             statements,
+            idle,
+            lifetime,
         }))
     }
+}
+
+/// NIGHTMAIL_MAX_CONNECTIONS: client connections served at once, 1,024 unless set (1 to 65,536). Each can hold one more
+/// descriptor to the upstream, so the process needs about twice as many file descriptors, plus the pool's.
+pub fn max_connections(env: impl Fn(&str) -> Option<OsString>) -> Result<usize, Invalid> {
+    read(&env, "NIGHTMAIL_MAX_CONNECTIONS", "1024")?
+        .parse()
+        .ok()
+        .filter(|cap| (1..=65_536).contains(cap))
+        .ok_or(Invalid("NIGHTMAIL_MAX_CONNECTIONS"))
 }
 
 fn read(
@@ -736,5 +764,59 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let refused = Config::load(|_| Some(OsString::from_vec(vec![0xff])));
         assert_eq!(refused, Err(Invalid("HOST")));
+    }
+
+    #[test]
+    fn idle_connections_and_old_ones_end() {
+        let load = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = [("DATABASE_URL", "postgres://api@127.0.0.1/db")]
+                .iter()
+                .chain(vars)
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            Connection::load(move |name| {
+                vars.iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, value)| value.into())
+            })
+            .map(|connection| connection.map(|c| (c.idle, c.lifetime)))
+        };
+        let (s, m) = (Duration::from_secs, |minutes: u64| {
+            Duration::from_secs(60 * minutes)
+        });
+        assert_eq!(load(&[]), Ok(Some((s(30), m(30)))));
+        let set = [
+            ("NIGHTMAIL_DB_IDLE_MS", "1000"),
+            ("NIGHTMAIL_DB_LIFETIME_MS", "60000"),
+        ];
+        assert_eq!(load(&set), Ok(Some((s(1), m(1)))));
+        for name in ["NIGHTMAIL_DB_IDLE_MS", "NIGHTMAIL_DB_LIFETIME_MS"] {
+            for refused in ["999", "0", "-1", "", "5s", "4294967296"] {
+                assert_eq!(
+                    load(&[(name, refused)]),
+                    Err(Invalid(name)),
+                    "{name}={refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_connection_cap_is_1024_unless_set() {
+        let cap = |value: Option<&str>| {
+            max_connections(|name| {
+                assert_eq!(name, "NIGHTMAIL_MAX_CONNECTIONS");
+                value.map(OsString::from)
+            })
+        };
+        assert_eq!(cap(None), Ok(1024));
+        assert_eq!(cap(Some("1")), Ok(1));
+        assert_eq!(cap(Some("65536")), Ok(65_536));
+        for refused in ["0", "65537", "-1", "", "1k"] {
+            assert_eq!(
+                cap(Some(refused)),
+                Err(Invalid("NIGHTMAIL_MAX_CONNECTIONS"))
+            );
+        }
     }
 }

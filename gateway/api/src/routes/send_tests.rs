@@ -1209,3 +1209,54 @@ async fn a_send_body_held_across_the_minute_is_checked_in_the_minute_it_arrives(
     refused_41st(&mut server).await;
     quiet(&mut server).await;
 }
+#[tokio::test]
+async fn a_statement_past_its_deadline_is_answered_once_and_its_connection_never_reused() {
+    let (release, released) = oneshot::channel();
+    let options = Options {
+        deadline: Duration::from_millis(300),
+        ..Options::default()
+    };
+    let replies = vec![Reply::Held(released), Reply::Error("XX000", "x")];
+    let mut server = serving_with(replies, options).await;
+    let started = std::time::Instant::now();
+    let answer = exchange(server.address, &post(BODY, Some("k1"))).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let (status, head, body) = read(&answer);
+    let message = "The database is briefly unavailable. Retry the request.";
+    assert_eq!(
+        (status, body),
+        (
+            503,
+            envelope(head, "DATABASE_UNAVAILABLE", message, true, "").as_str()
+        )
+    );
+    sent_as(&SEND_KEY, &server.statements.recv().await.unwrap());
+    // Sent once, and still running: its connection stays out of the pool, and nothing passed through.
+    sleep(Duration::from_millis(150)).await;
+    assert!(server.statements.try_recv().is_err(), "sent again");
+    assert!(server.upstream.try_recv().is_err(), "passed through");
+    assert_eq!(server.owned.db.connections(), 1);
+    // Once Postgres answers it, an empty query behind it is answered too, and the connection is closed.
+    release.send(()).unwrap();
+    let fence = timeout(WAIT, server.statements.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (fence.tags.as_str(), fence.parse.as_slice()),
+        ("Q", &b"\0"[..])
+    );
+    timeout(WAIT, async {
+        while server.owned.db.connections() > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The next request gets a new connection (the stand-in serves one at a time, so the old one has ended).
+    let (status, ..) = read(&exchange(server.address, &post(BODY, Some("k2"))).await);
+    assert_eq!(status, 500);
+    sent_as(&SEND_KEY, &server.statements.recv().await.unwrap());
+    assert_eq!(server.owned.db.connections(), 1);
+    quiet(&mut server).await;
+}
