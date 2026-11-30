@@ -175,17 +175,27 @@ export async function maintainFacetAggregates(db:Database,budgetMs:number,upkeep
   if(!await captureFacetSignature(db))return false;
   if(upkeep)await discover(db);
   let retry:string[]=[];
+  // A workspace whose turn fails is left for the rest of this burst and its next scheduled turn is a minute away, so it
+  // can't hold the queue's first places; it is tried again on the next burst (its oldest changes still sort it early).
+  const failed=new Set<string>();
   for(let i=0;i<128&&performance.now()<end;i++){
-    const names=[...new Set([...(await due(db)),...retry])];retry=[];
+    const names=[...new Set([...(await due(db)),...retry])].filter(w=>!failed.has(w));retry=[];
     if(!names.length)break;
     for(const workspace of names){
       if(performance.now()>=end)break;
-      await db.execute(sql`DELETE FROM log_facet_wakes WHERE workspace_id=${workspace}`);
-      const turn=await runFacetAggregateTurn(db,workspace);
-      if(upkeep && i===0 && turn?.ready && performance.now()<end){
-        await retireSentSeedWitnesses(db,workspace);await trimFacetFootprint(db,workspace);
+      try {
+        await db.execute(sql`DELETE FROM log_facet_wakes WHERE workspace_id=${workspace}`);
+        const turn=await runFacetAggregateTurn(db,workspace);
+        if(upkeep && i===0 && turn?.ready && performance.now()<end){
+          await retireSentSeedWitnesses(db,workspace);await trimFacetFootprint(db,workspace);
+        }
+        if(turn && (!turn.ready && Object.values(turn.work).some(v=>v>0) || turn.work.published===VIEWS))retry.push(workspace);
+      } catch (error) {
+        failed.add(workspace);
+        log('warn',{code:'LOG_FACET_TURN_FAILED',workspaceId:workspace,databaseCode:databaseCodeOf(error)});
+        await db.execute(sql`UPDATE log_facet_generations SET next_at=greatest(next_at,clock_timestamp()+interval '1 minute')
+          WHERE workspace_id=${workspace}`).catch(()=>{});
       }
-      if(turn && (!turn.ready && Object.values(turn.work).some(v=>v>0) || turn.work.published===VIEWS))retry.push(workspace);
     }
   }
   return true;

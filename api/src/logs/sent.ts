@@ -1,7 +1,14 @@
 import { sql } from 'drizzle-orm';
+import { databaseCodeOf } from '../core/errors.js';
 import type { Database, DbExecutor } from '../core/types.js';
 
-const SOURCE_PAGE = 2048, CHANGE_PACKETS = 128;
+// A packet still checked against the seed's witnesses unpacks its email IDs (up to 128), so that path drains 128 packets
+// at a time. Once the witnesses are retired each packet is a signed total, cheap to sum: one pass takes DIRECT_PACKETS of
+// them, hours of an active sender's status moves (about seven packets per email), so a Logs viewer waits for one turn,
+// not one turn per 128 packets. Measured on Postgres 17, the costliest 4,096-packet slice (8,192 bucket cells to update and
+// 128 IDs per packet) takes about 200 ms with a cold buffer cache. A pass gets DIRECT_PASS_MS per 4,096 packets (at least
+// 100 ms), so falling back from 4,096 to 128 spends at most about 1.1 s before the last pass gets the turn's own 2 s.
+const SOURCE_PAGE = 2048, CHANGE_PACKETS = 128, DIRECT_PACKETS = 4096, DIRECT_PASS_MS = 500;
 type Coverage = { generation:string; floor:string; after_at:string|null; after_id:string|null; done:boolean;
   tail:string|null; xmax:string|null; retired:boolean };
 
@@ -60,20 +67,52 @@ export async function seedSentFacetPage(db:Database,workspace:string,limit=SOURC
 
 /** A visible journal row isn't necessarily newer than the source page. Its top-level XID and
  * exact (source_at,id) say whether that page already includes the change. New transactions after
- * a completed seed take the packet's signed total directly, without inspecting individual IDs. */
-export async function drainSentFacetPackets(db:Database,workspace:string,limit=CHANGE_PACKETS) {
-  if (!Number.isInteger(limit)||limit<1||limit>CHANGE_PACKETS) throw new RangeError('Invalid Logs change batch');
+ * a completed seed take the packet's signed total directly, without inspecting individual IDs.
+ * A retired pass larger than the witness page has a short time limit of its own; past it, the pass
+ * is undone and repeated at half the size, down to the witness page with the turn's full limit, so a
+ * slice of unusually costly packets still drains instead of failing the turn on the same rows again. */
+export async function drainSentFacetPackets(db:Database,workspace:string,cap=DIRECT_PACKETS) {
+  if (!Number.isInteger(cap)||cap<1||cap>DIRECT_PACKETS) throw new RangeError('Invalid Logs change batch');
+  for (let limit=cap;;limit=Math.max(CHANGE_PACKETS,Math.floor(limit/2))) {
+    try { return await drainSentPass(db,workspace,limit); }
+    catch (error) { if (!(error instanceof SmallerPass)) throw error; }
+  }
+}
+class SmallerPass extends Error {}
+function drainSentPass(db:Database,workspace:string,cap:number) {
   return db.transaction(async tx=>{
     const c=await lockFacetCoverage(tx,workspace);if(!c)return null;
     const eligible=c.done ? sql`` : c.after_at===null ? sql`AND source_at<${c.floor}::timestamptz`
       : sql`AND (source_at,sent_ids[1])<=(${c.after_at}::timestamptz,${c.after_id}::text)`;
     const order=c.done ? sql`id` : sql`source_at,sent_ids[1],id`;
-    const fast=c.retired ? sql`true` : c.xmax ? sql`writer_xid>=${c.xmax}::xid8` : sql`false`;
+    if (c.retired) {
+      // Every packet is a signed total: no email IDs are read, unpacked or kept.
+      const limit=Math.min(cap,DIRECT_PACKETS),bounded=limit>CHANGE_PACKETS;
+      const ms=Math.max(100,Math.round(DIRECT_PASS_MS*limit/DIRECT_PACKETS));
+      const prior=bounded ? (await tx.execute<{s:string}>(sql`SELECT current_setting('statement_timeout') AS s,
+        set_config('statement_timeout',${ms+'ms'},true)`)).rows[0]!.s : null;
+      try {
+        const {rows:[result]}=await tx.execute<{packets:number;remaining_partial:number}>(sql`WITH chosen AS MATERIALIZED (
+          SELECT id,region,minute,kind,status,CASE WHEN source_at<${c.floor}::timestamptz THEN 0 ELSE delta END::bigint AS n
+          FROM log_facet_changes WHERE workspace_id=${workspace} AND source='sent' ${eligible}
+          ORDER BY ${order} LIMIT ${limit} FOR UPDATE SKIP LOCKED
+        ), delta AS (SELECT region,minute,kind AS band,status,n FROM chosen WHERE n<>0),
+        ${mergeFacetCells(workspace,c.generation)}, consumed AS (DELETE FROM log_facet_changes j USING chosen p WHERE j.id=p.id)
+        SELECT count(*)::int AS packets,0 AS remaining_partial FROM chosen`);
+        if (prior!==null) await tx.execute(sql`SELECT set_config('statement_timeout',${prior},true)`);
+        return result??null;
+      } catch (error) {
+        // Rolling back to this pass's savepoint also restores the time limit.
+        if (bounded && databaseCodeOf(error)==='57014') throw new SmallerPass();
+        throw error;
+      }
+    }
+    const fast=c.xmax ? sql`writer_xid>=${c.xmax}::xid8` : sql`false`;
     const {rows:[result]}=await tx.execute<{packets:number;remaining_partial:number}>(sql`WITH chosen AS MATERIALIZED (
       SELECT id,writer_xid,region,minute,source_at,kind,status,delta,sent_ids,
         (source_at<${c.floor}::timestamptz OR ${fast}) AS direct FROM log_facet_changes
       WHERE workspace_id=${workspace} AND source='sent' ${eligible}
-      ORDER BY ${order} LIMIT ${limit} FOR UPDATE SKIP LOCKED
+      ORDER BY ${order} LIMIT ${Math.min(cap,CHANGE_PACKETS)} FOR UPDATE SKIP LOCKED
     ), keys AS MATERIALIZED (
       SELECT p.id,p.delta,k.mail_id,coalesce(w.seed_snapshot,${c.tail}::pg_snapshot) AS seed,p.writer_xid
       FROM (SELECT * FROM chosen WHERE NOT direct) p CROSS JOIN LATERAL unnest(p.sent_ids) k(mail_id)
