@@ -25,6 +25,17 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
+With NIGHTMAIL_RS_SENDS=hosted-screened, sendEmail runs TypeScript's own statements, in its order and transactions, around
+the classifier (gateway/api/fixtures/hosted). Once the key's statement has run the request is answered here, every refusal
+and the daily limit's notice included: the minute budget is charged once. Its stated differences:
+- `warnings` as above.
+- A statement ends after 15 seconds (the admission's transaction as a whole) with 503 DATABASE_UNAVAILABLE, where
+  TypeScript waits for as long as it runs.
+- A key an approval made is checked by getEmail's statement for such keys, not by TypeScript's own text.
+- The call records of one request are written together, its own and no other request's; records not written within 2.5
+  seconds are dropped with a line, as TypeScript drops them.
+- The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.
+
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
 | unsubscribeByLink | GET | /unsubscribe/{token} | typescript |
@@ -100,7 +111,7 @@ self-hosted simulated mode only:
 | sendEmailBatch | POST | /v1/emails/batch | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated: the head sendEmail owns, and a body of exactly {"emails": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes passes through) |
 | checkEmail | POST | /v1/emails/check | typescript |
 | previewEmail | POST | /v1/emails/preview | typescript |
-| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes |
+| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes; or with NIGHTMAIL_RS_SENDS=hosted-screened (a Hosted installation sending live, screened mail): the same requests whose sender, subject and text are ASCII and whose sender is not under the built-in domain |
 | getEmail | GET | /v1/emails/{id} | rust: bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | cancelEmail | POST | /v1/emails/{id}/cancel | typescript |
 | getEmailContent | GET | /v1/emails/{id}/content | typescript |

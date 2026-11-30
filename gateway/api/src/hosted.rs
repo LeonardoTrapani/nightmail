@@ -1,0 +1,699 @@
+//! POST /v1/emails/send on a Hosted installation, content-screened and text-only (NIGHTMAIL_RS_SENDS=hosted-screened):
+//! TypeScript's statements in TypeScript's order around the classifier (api/src/sending/front-door.ts admitEmails,
+//! claimedSend, prepareFrontDoor, admitSends; api/src/core/idempotency.ts idempotent). Off by default.
+//!
+//! Once the credential statement has run, the request is this server's to finish: it charged the key's minute budget,
+//! and it is charged once. Nothing passes through to TypeScript after it. What this server may answer is decided before
+//! it ([Hosted::owns]).
+//!
+//! What is stored as screened is the screen's own outcome for this mail ([screened_row], the one place it is read):
+//! there is no other way here to a row, a receipt, an answer or a wake.
+
+use std::ffi::OsString;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use tokio::time::Instant;
+
+use crate::admit::{self, Note, truthy};
+use crate::auth::{self, KeyRow};
+use crate::classify::{self, Call, CallRecord, Client, Loaded, Screened};
+use crate::clock;
+use crate::config;
+use crate::db::Database;
+use crate::db::hosted::{Admitted, Admitting, Scope, Unwritten};
+use crate::log;
+use crate::respond::{Failure, RequestId};
+use crate::screen::{Facts, Outcome, Policy, Screenable, Switches, policy};
+use crate::send::{self, Send};
+
+mod refusal;
+pub(crate) mod settings;
+
+pub use settings::Settings;
+
+/// The path, which Idempotency-Key claims are scoped to.
+const PATH: &str = "/v1/emails/send";
+
+/// What the mode runs on: its settings and the classifier.
+pub struct Hosted {
+    settings: Settings,
+    screener: Screener,
+}
+
+/// Who screens: the classifier client, or a test's own answers.
+enum Screener {
+    Client(Box<Client>),
+    #[cfg(test)]
+    Scripted(tests::Script),
+}
+
+impl Screener {
+    async fn screen(&self, mail: &Screenable<'_>, policy: &Policy, call: &Call<'_>) -> Screened {
+        match self {
+            Screener::Client(client) => client.screen(mail, policy, call).await,
+            #[cfg(test)]
+            Screener::Scripted(script) => script.screen(mail, policy, call),
+        }
+    }
+}
+
+/// An answer: what the request line, the counters and the response are made of.
+pub struct Answer {
+    /// The caller's workspace, once its key was accepted.
+    pub workspace: Option<String>,
+    /// Each step TypeScript times, in the order they first ran.
+    pub steps: Vec<(&'static str, Duration)>,
+    pub result: Result<String, Failure>,
+    /// The dispatcher's wake, after a new admission that wakes it.
+    pub wake: Option<String>,
+}
+
+/// The request's steps (core/http.ts timed and timedStep). Each runs at most once here.
+#[derive(Default)]
+struct Steps(Vec<(&'static str, Duration)>);
+
+impl Steps {
+    async fn time<T>(&mut self, name: &'static str, work: impl Future<Output = T>) -> T {
+        let started = Instant::now();
+        let done = work.await;
+        self.0.push((name, started.elapsed()));
+        done
+    }
+}
+
+type Stop = Box<Stopped>;
+
+/// A request that ended without an admission.
+struct Stopped {
+    failure: Failure,
+    note: Option<Note>,
+    daily_limit: bool,
+}
+
+impl From<Failure> for Stop {
+    fn from(failure: Failure) -> Self {
+        Box::new(Stopped {
+            failure,
+            note: None,
+            daily_limit: false,
+        })
+    }
+}
+
+/// A database answer that is not what TypeScript's own would be: 500, and written down. Nothing was admitted.
+fn unreadable(code: &'static str) -> Stop {
+    Box::new(Stopped {
+        failure: Failure::internal(),
+        note: Some((code, None)),
+        daily_limit: false,
+    })
+}
+
+/// An admitted mail: its answer, and its wake.
+struct Queued {
+    answer: String,
+    wake: Option<String>,
+}
+
+/// One request: what every step needs.
+struct Request<'a> {
+    hosted: &'a Hosted,
+    db: &'a Database,
+    send: &'a Send,
+    mail: Screenable<'a>,
+    /// The email's id, made before the classifier is asked (its records name it).
+    email: String,
+    key: KeyRow,
+    key_id: String,
+}
+
+impl Hosted {
+    /// Nothing when the classifier's configuration is not one Rust screens under: every send then passes through, and one
+    /// line says why. `settings` were loaded from the same environment.
+    pub fn start(
+        settings: Settings,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<Self>, config::Invalid> {
+        let classifier = match classify::load(env)? {
+            Loaded::Rust(classifier) => classifier,
+            Loaded::NotRusts(reason) => {
+                let fields = vec![
+                    ("code", "HOSTED_SENDS_PASS_THROUGH".into()),
+                    ("reason", reason.into()),
+                ];
+                log::write("warn", fields);
+                return Ok(None);
+            }
+        };
+        if classifier.jevf_disabled {
+            let fields = vec![
+                ("code", "OPTIONAL_FEATURE_DISABLED".into()),
+                ("feature", "secondaryClassifier".into()),
+            ];
+            log::write("error", fields);
+        }
+        let client = Client::new(classifier).ok_or(config::Invalid("NIGHTMAIL_RS_SENDS"))?;
+        Ok(Some(Self {
+            settings,
+            screener: Screener::Client(Box::new(client)),
+        }))
+    }
+
+    /// A test's own screen answers.
+    #[cfg(test)]
+    pub(crate) fn scripted(settings: Settings, script: tests::Script) -> Self {
+        Self {
+            settings,
+            screener: Screener::Scripted(script),
+        }
+    }
+
+    /// Whether a test's screen was asked.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> Option<&std::sync::atomic::AtomicBool> {
+        match &self.screener {
+            Screener::Scripted(script) => Some(&script.asked),
+            Screener::Client(_) => None,
+        }
+    }
+
+    /// Whether this server answers the send: its classifier input is provably TypeScript's, and its sender is not under the
+    /// built-in domain (isBuiltinHost: a subdomain, never the domain itself), whose sends begin with other statements.
+    pub(crate) fn owns(&self, send: &Send) -> bool {
+        let builtin = self.settings.builtin_domain.as_ref().is_some_and(|domain| {
+            send.sender_host()
+                .strip_suffix(domain.as_str())
+                .is_some_and(|rest| rest.ends_with('.'))
+        });
+        !builtin && Screenable::new(send.screened_mail()).is_some()
+    }
+
+    /// The whole request, for a send [owns] says is this server's.
+    pub(crate) async fn send(
+        &self,
+        db: &Database,
+        owned: &config::Owned,
+        key_hash: &str,
+        send: &Send,
+        request_id: &RequestId,
+    ) -> Answer {
+        let mut steps = Steps::default();
+        let ended = |steps: Steps, workspace, result| Answer {
+            workspace,
+            steps: steps.0,
+            result,
+            wake: None,
+        };
+        let gate = send.idempotency_key().map(|key| (PATH, key));
+        let credential = steps
+            .time(
+                "budget-db",
+                db.hosted_credential(owned.rate_limit, key_hash, gate),
+            )
+            .await;
+        let credential = match credential {
+            Ok(credential) => credential,
+            Err(failure) => return ended(steps, None, Err(failure)),
+        };
+        let (key_id, row) = match credential {
+            Some(credential) => (credential.id, Some(credential.key)),
+            None => (String::new(), None),
+        };
+        // The budget, then the key's end (auth/keys.ts chargeCredential, bearerActor). A key the idempotency gate left
+        // uncharged goes on: its claim says the key is held.
+        let key = match auth::working_key(row) {
+            Ok(key) => key,
+            Err(failure) => return ended(steps, None, Err(failure)),
+        };
+        if let Some(grant) = &key.grant_id {
+            match db.hosted_approval(owned, &key, grant).await {
+                Ok(true) => {}
+                Ok(false) => return ended(steps, None, Err(auth::approval_ended())),
+                Err(failure) => return ended(steps, None, Err(failure)),
+            }
+        }
+        let workspace = key.workspace_id.clone();
+        if let Err(failure) = auth::may_send(&key) {
+            return ended(steps, Some(workspace), Err(failure));
+        }
+        let Some(mail) = Screenable::new(send.screened_mail()) else {
+            return ended(steps, Some(workspace), Err(Failure::internal()));
+        };
+        let millis = u64::try_from(clock::unix_ms()).unwrap_or_default();
+        let request = Request {
+            hosted: self,
+            db,
+            send,
+            mail,
+            email: send::email_id(millis, uuid::Uuid::new_v4().into_bytes()),
+            key,
+            key_id,
+        };
+        if let Some(scope) = request.scope() {
+            let hash = send.hash();
+            match steps.time("claim-db", db.hosted_claim(scope, &hash)).await {
+                // Not released: whether it was made is not known, or it is another request's.
+                Err(failure) => return ended(steps, Some(workspace), Err(failure)),
+                Ok(Some(state)) => {
+                    return ended(steps, Some(workspace), replay(&state, send, &hash));
+                }
+                Ok(None) => {}
+            }
+        }
+        match request.admitted(&mut steps).await {
+            Ok(queued) => Answer {
+                workspace: Some(workspace),
+                steps: steps.0,
+                result: Ok(queued.answer),
+                wake: queued.wake,
+            },
+            Err(stopped) => {
+                // idempotent's catch: whatever ended the request after its claim frees it, if it has no result.
+                if let Some(scope) = request.scope() {
+                    steps
+                        .time("release-db", db.hosted_release(scope))
+                        .await
+                        .unwrap_or_default();
+                }
+                if let Some((code, refusal)) = stopped.note {
+                    let mut fields = vec![
+                        ("requestId", request_id.to_string().into()),
+                        ("code", code.into()),
+                    ];
+                    fields.extend(refusal.map(|refusal| ("refusal", refusal.into())));
+                    log::write("error", fields);
+                }
+                if stopped.daily_limit {
+                    self.limit_reached(db, &workspace).await;
+                }
+                ended(steps, Some(workspace), Err(stopped.failure))
+            }
+        }
+    }
+
+    /// app.ts onError for a send refused at the daily limit, before the answer is written and never its failure:
+    /// limitReached (the workspace's notice), then dailyLimitAlert (the operators' card, only with their webhook set).
+    async fn limit_reached(&self, db: &Database, workspace: &str) {
+        if db.hosted_limit_notice(workspace).await.is_err() {
+            unqueued("NOTICE_NOT_QUEUED", "limit_reached", workspace);
+        }
+        if self.settings.operator_card {
+            let Settings {
+                first_week,
+                headroom,
+                ..
+            } = self.settings;
+            let queued = db.hosted_limit_operator_card(workspace, first_week, headroom);
+            if queued.await.is_err() {
+                unqueued("OPERATOR_ALERT_NOT_QUEUED", "daily_limit", workspace);
+            }
+        }
+    }
+}
+
+/// notices.ts queueNotice and alerts.ts queue: what could not be queued is written down.
+fn unqueued(code: &str, kind: &str, workspace: &str) {
+    let fields = vec![
+        ("code", code.into()),
+        ("workspaceId", workspace.into()),
+        ("kind", kind.into()),
+    ];
+    log::write("warn", fields);
+}
+
+/// core/idempotency.ts replay, then routes.ts's SingleReceipt of the stored receipt with fresh warnings.
+fn replay(state: &Value, send: &Send, hash: &str) -> Result<String, Failure> {
+    let state = state.as_object().ok_or_else(Failure::internal)?;
+    admit::stored(state, &hash.into(), clock::unix_ms())?
+        .and_then(|stored| send.replayed_hosted(stored))
+        .ok_or_else(Failure::internal)
+}
+
+/// What the screen's outcome makes of an admitted mail, and nothing else does: its row, its receipt, its 202, and whether
+/// the dispatcher is woken.
+struct Judged {
+    rows: Value,
+    counted: bool,
+    receipt: Option<Value>,
+    answer: String,
+    wakes: bool,
+}
+
+/// The outcome read once ([Judged]), or its refusal (CONTENT_REJECTED_SPAM).
+fn screened_row(outcome: &Outcome, send: &Send, id: &str) -> Result<Judged, Failure> {
+    let answer = outcome.answer(id, &send.response_as(id, false))?;
+    let flags = outcome.row_flags().ok_or_else(Failure::internal)?;
+    let verdict = outcome.screen_verdict();
+    let rows = send.judged_rows(id, flags.screened, flags.count_screened, verdict.as_deref());
+    let parsed = |text: &str| serde_json::from_str(text).map_err(|_| Failure::internal());
+    let keyed = send.idempotency_key().is_some();
+    let receipt = outcome.receipt(id, keyed);
+    if keyed && receipt.is_none() {
+        return Err(Failure::internal());
+    }
+    Ok(Judged {
+        rows: parsed(&rows)?,
+        counted: flags.count_screened,
+        receipt: receipt.as_deref().map(parsed).transpose()?,
+        answer,
+        wakes: outcome.wakes(),
+    })
+}
+
+impl Request<'_> {
+    /// The claim this request made, with an Idempotency-Key.
+    fn scope(&self) -> Option<Scope<'_>> {
+        self.send.idempotency_key().map(|key| Scope {
+            workspace: &self.key.workspace_id,
+            actor: &self.key_id,
+            path: PATH,
+            key,
+        })
+    }
+
+    /// The policy parameter (admission.ts policy, charges; front-door.ts admissionMails).
+    fn policy(&self, locks: &str, oversize: bool) -> Result<Value, Failure> {
+        let mails = self.send.measured_policy_mails(oversize);
+        let recipients = self.send.billable();
+        let bulk = if self.send.is_bulk() { recipients } else { 0 };
+        let mut policy = self.hosted.settings.policy.clone();
+        policy.insert("locks".into(), locks.into());
+        policy.insert(
+            "mails".into(),
+            serde_json::from_str(&mails).map_err(|_| Failure::internal())?,
+        );
+        policy.insert("cost".into(), recipients.into());
+        policy.insert("marketing".into(), bulk.into());
+        policy.insert("billable".into(), recipients.into());
+        Ok(Value::Object(policy))
+    }
+
+    /// Everything after the claim: the precheck, the recipients, the screen and the admission.
+    async fn admitted(&self, steps: &mut Steps) -> Result<Queued, Stop> {
+        let workspace = self.key.workspace_id.as_str();
+        // Measured before the precheck, which refuses a mail too large for a shared connection's screen after every other
+        // rule (prepareFrontDoor screenRefusal).
+        let too_large = self
+            .mail
+            .measure(self.hosted.settings.limit_bytes)
+            .too_large();
+        let actor = json!({ "id": self.key_id, "domains": self.key.domains });
+        let policy_parameter = self.policy("none", too_large.is_some())?;
+        let precheck = steps
+            .time(
+                "precheck-db",
+                self.db
+                    .hosted_precheck(workspace, &actor, &policy_parameter),
+            )
+            .await?;
+        let decision = self.decided(precheck.decision, too_large.as_ref())?;
+        let route = Route::of(&decision).ok_or_else(|| unreadable("PRECHECK_UNREADABLE"))?;
+
+        let recipients = json!([{
+            "ord": 0, "marketing": false, "destinations": self.send.destinations(), "reply_authors": [], "topic": null,
+        }]);
+        let refused = steps
+            .time(
+                "eligible-db",
+                self.db.hosted_eligibility(&recipients, workspace),
+            )
+            .await?;
+        if !refused.is_empty() {
+            return Err(ineligible(&refused));
+        }
+
+        let settings = &self.hosted.settings;
+        let facts = Facts {
+            shared: route.shared,
+            pool_tier: route.pool_tier,
+            legacy_names: route.legacy_names,
+            probation: precheck.probation,
+            // Never owned ([Hosted::owns]).
+            builtin: false,
+            screen: None,
+            marketing: false,
+            simulated: false,
+        };
+        let switches = Switches {
+            hosted_screen: true,
+            trusted_pool: settings.trusted_pool,
+        };
+        let content = policy(&facts, &switches);
+        let outcome = steps
+            .time("screen", self.screened(&content, route.region))
+            .await?;
+        let judged = screened_row(&outcome, self.send, &self.email)?;
+
+        let policy_parameter = self.policy("take", too_large.is_some())?;
+        let admitting = Admitting {
+            actor: &self.key_id,
+            workspace,
+            permissions: &self.key.permissions,
+            domains: &self.key.domains,
+            rows: &judged.rows,
+            policy: &policy_parameter,
+            counted: judged.counted,
+        };
+        let admission = async {
+            match (self.scope(), &judged.receipt) {
+                (Some(scope), Some(receipt)) => {
+                    self.admit_claimed(&admitting, scope, receipt, too_large.as_ref())
+                        .await
+                }
+                _ => {
+                    let admitted = self.db.hosted_admit(&admitting).await?;
+                    self.read_admission(admitted, too_large.as_ref())
+                }
+            }
+        };
+        let decision = steps.time("admit-db", admission).await?;
+        Ok(Queued {
+            answer: judged.answer,
+            wake: judged
+                .wakes
+                .then(|| admit::wake_keys(&decision).into_iter().next())
+                .flatten(),
+        })
+    }
+
+    /// front-door.ts screenOutgoingAtAccept: the classifier, then on a rejection on a shared connection its count, then
+    /// the call records, each best effort. The screen's lines are the client's.
+    async fn screened(&self, content: &Policy, region: &str) -> Result<Outcome, Failure> {
+        let workspace = self.key.workspace_id.as_str();
+        let call = Call {
+            workspace,
+            email_id: &self.email,
+            region,
+        };
+        let screened = self
+            .hosted
+            .screener
+            .screen(&self.mail, content, &call)
+            .await;
+        // Too large for the screen: TypeScript throws it before anything is recorded.
+        let outcome = screened.result?;
+        let rejected = outcome.row_flags().is_none();
+        if rejected && content.hosted {
+            let judged = json!([{ "recipients": self.send.recipients_as_sent(), "rejected": 1 }]);
+            self.db
+                .hosted_rejected(workspace, &judged)
+                .await
+                .unwrap_or_default();
+        }
+        self.record(&screened.records).await;
+        Ok(outcome)
+    }
+
+    /// screening/calls.ts flushScreenCalls: one transaction, never the request's failure.
+    async fn record(&self, records: &[CallRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let rows = Value::Array(records.iter().map(call_row).collect());
+        let mut fields: Vec<(&'static str, Value)> =
+            vec![("code", "CONTENT_SCREEN_CALLS_UNWRITTEN".into())];
+        match self.db.hosted_screen_calls(&rows).await {
+            Ok(()) => return,
+            Err(Unwritten::Late) => fields.push(("reason", "timeout".into())),
+            Err(Unwritten::Failed(failure)) => {
+                fields.extend(
+                    failure
+                        .database_code
+                        .map(|code| ("databaseCode", code.into())),
+                );
+            }
+        }
+        fields.push(("rows", records.len().into()));
+        fields.push(("dropped", 0.into()));
+        log::write("warn", fields);
+    }
+
+    /// The admission and the claim's result in one transaction (idempotency.ts:130): whatever stops it rolls it back.
+    async fn admit_claimed(
+        &self,
+        admitting: &Admitting<'_>,
+        scope: Scope<'_>,
+        receipt: &Value,
+        too_large: Option<&Failure>,
+    ) -> Result<Map<String, Value>, Stop> {
+        let mut transaction = self.db.hosted_begin_admission().await?;
+        let admitted = match transaction.admit(admitting).await {
+            Ok(admitted) => self.read_admission(admitted, too_large),
+            Err(failure) => Err(failure.into()),
+        };
+        let decision = match admitted {
+            Ok(decision) => decision,
+            Err(stopped) => {
+                transaction.rollback().await;
+                return Err(stopped);
+            }
+        };
+        if let Err(failure) = transaction.complete(scope, receipt).await {
+            transaction.rollback().await;
+            return Err(failure.into());
+        }
+        transaction.commit().await?;
+        Ok(decision)
+    }
+
+    /// admitSends after its statement: the decision, or its refusal; then a recipient found ineligible, for which nothing
+    /// was written.
+    fn read_admission(
+        &self,
+        admitted: Admitted,
+        too_large: Option<&Failure>,
+    ) -> Result<Map<String, Value>, Stop> {
+        let decision = self.decided(admitted.decision, too_large)?;
+        match admitted.ineligible {
+            None | Some(Value::Null) => Ok(decision),
+            Some(Value::Array(rows)) if rows.is_empty() => Ok(decision),
+            Some(Value::Array(rows)) => Err(ineligible(&rows)),
+            Some(_) => Err(unreadable("ADMISSION_DECISION_UNREADABLE")),
+        }
+    }
+
+    /// admission.ts admitted: the decision when it allows, else its refusal.
+    fn decided(
+        &self,
+        decision: Option<Value>,
+        too_large: Option<&Failure>,
+    ) -> Result<Map<String, Value>, Stop> {
+        let Some(Value::Object(decision)) = decision else {
+            return Err(unreadable("ADMISSION_DECISION_UNREADABLE"));
+        };
+        self.shadow_billing(&decision);
+        match decision.get("allowed") {
+            Some(Value::Bool(true)) => Ok(decision),
+            allowed if !truthy(allowed) => {
+                let refused =
+                    refusal::refusal(&decision, &self.hosted.settings, too_large.cloned());
+                Err(Box::new(Stopped {
+                    failure: refused.failure,
+                    note: refused.note,
+                    daily_limit: refused.daily_limit,
+                }))
+            }
+            // Truthy but not true: unreachable (send_admission returns the boolean), and not guessed at.
+            _ => Err(unreadable("ADMISSION_DECISION_UNREADABLE")),
+        }
+    }
+
+    /// admission.ts shadowBilling: a balance that would refuse once enforced is written down, never refused.
+    fn shadow_billing(&self, decision: &Map<String, Value>) {
+        let Some(Value::Object(billing)) = decision.get("billing") else {
+            return;
+        };
+        let text = |name: &str| billing.get(name).and_then(Value::as_str);
+        if billing.contains_key("ok")
+            && !truthy(billing.get("ok"))
+            && !truthy(billing.get("enforced"))
+            && text("mode") == Some("prepaid")
+            && text("enforcement") == Some("shadow")
+        {
+            let amount = |name: &str| billing.get(name).cloned().unwrap_or_default();
+            let fields = vec![
+                ("code", "BILLING_SHADOW_DENY".into()),
+                ("workspaceId", self.key.workspace_id.as_str().into()),
+                ("requiredUc", amount("requiredUc")),
+                ("availableUc", amount("availableUc")),
+            ];
+            log::write("info", fields);
+        }
+    }
+}
+
+/// front-door.ts recipientIneligibleError.
+fn ineligible(rows: &[Value]) -> Stop {
+    match admit::recipient_ineligible(rows, false, 1) {
+        Err(failure) => failure.into(),
+        Ok(_) => unreadable("ADMISSION_DECISION_UNREADABLE"),
+    }
+}
+
+/// What the precheck decided for the one mail, as far as the screen reads it.
+struct Route<'a> {
+    region: &'a str,
+    shared: bool,
+    pool_tier: Option<&'a str>,
+    legacy_names: Option<bool>,
+}
+
+impl<'a> Route<'a> {
+    /// None when it is not what send_admission writes for a Hosted mail: a region, and a connection of a kind known here.
+    fn of(decision: &'a Map<String, Value>) -> Option<Self> {
+        let mail = decision.get("mails")?.as_array()?.first()?.as_object()?;
+        let connection = mail.get("connection")?.as_object()?;
+        let shared = match connection.get("kind")?.as_str()? {
+            "shared" => true,
+            "byo" => false,
+            _ => return None,
+        };
+        Some(Self {
+            region: mail.get("region")?.as_str()?,
+            shared,
+            pool_tier: match connection.get("pool_tier") {
+                None | Some(Value::Null) => None,
+                Some(tier) => Some(tier.as_str()?),
+            },
+            legacy_names: match connection.get("legacy_names") {
+                None | Some(Value::Null) => None,
+                Some(legacy) => Some(legacy.as_bool()?),
+            },
+        })
+    }
+}
+
+/// One record as calls.ts keepScreenCall keeps it: its columns, empty texts as null, whole numbers within their columns.
+fn call_row(record: &CallRecord) -> Value {
+    const INT: u64 = 2_147_483_647;
+    const SMALL: u64 = 32_767;
+    let text = |text: &str| Some(text.to_owned()).filter(|text| !text.is_empty());
+    let within = |n: usize, most: u64| u64::try_from(n).unwrap_or(u64::MAX).min(most);
+    json!({
+        "at": record.at,
+        "workspace_id": text(&record.workspace_id),
+        "email_id": text(&record.email_id),
+        "campaign_id": null,
+        "kind": text(record.kind),
+        "required": record.required,
+        "region": text(&record.region),
+        "shard": null,
+        "outcome": text(&record.outcome).unwrap_or_else(|| "unknown".to_owned()),
+        "phase": record.phase,
+        "http_status": record.http_status.map(|status| u64::from(status).min(SMALL)),
+        "headers_ms": record.headers_ms.map(|ms| ms.min(INT)),
+        "ms": record.ms.min(INT),
+        "request_bytes": within(record.request_bytes, INT),
+        "response_bytes": record.response_bytes.map(|bytes| within(bytes, INT)),
+        "in_flight": within(record.in_flight, SMALL),
+        "ses_in_flight": within(record.ses_in_flight, SMALL),
+        "window_index": within(record.window_index, SMALL),
+        "windows": within(record.windows, SMALL),
+        "request_id": record.request_id.as_deref().and_then(text),
+        "sample_rate": record.sample_rate,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

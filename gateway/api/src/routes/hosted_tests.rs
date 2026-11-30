@@ -1,0 +1,1384 @@
+//! POST /v1/emails/send with NIGHTMAIL_RS_SENDS=hosted-screened, over HTTP against the Postgres and upstream stand-ins:
+//! TypeScript's recorded runs statement by statement and parameter by parameter (gateway/api/fixtures/hosted), every
+//! refusal, the daily limit's side effects, the claim's states, a database failing at each position, and what passes
+//! through before any statement. The screen's answers are scripted (hosted/tests.rs Script) or, for held mail, the
+//! classifier client's own against a closed port.
+
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+use tokio_postgres::types::Type;
+
+use super::tests::{Cells, Options, Server, jsonb, nothing, read, row, sent_as, serve_on, text};
+use crate::auth::digest;
+use crate::db::hosted::{side_effects, statements};
+use crate::db::tests::{Reply, Seen, stand_in};
+use crate::db::{GRANT_GET_EMAIL, Statement};
+use crate::hosted::tests::{Script, case, deployed, fixture, loaded, production, vectors};
+use crate::hosted::{Hosted, Settings};
+use crate::proxy::tests::{WAIT, exchange, values};
+use crate::send;
+
+const KEY: &str = "nm_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const BODY: &str = r#"{"from":"sender@hosted.example","to":"reader@example.net","subject":"Your receipt","text":"Thanks for your order."}"#;
+const WORKSPACE: &str = "ws_1";
+const KEY_ID: &str = "key_1";
+
+fn post(body: &str, key: Option<&str>) -> String {
+    let key = key
+        .map(|key| format!("Idempotency-Key: {key}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "POST /v1/emails/send HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+// ----- The scripted database -----------------------------------------------------------------------------------------
+
+/// The credential statement's row.
+fn credential(workspace: &str, permissions: &str, used: Option<i32>, grant: Option<&str>) -> Cells {
+    vec![
+        ("id", Type::TEXT, text(KEY_ID)),
+        ("workspace_id", Type::TEXT, text(workspace)),
+        ("key_id", Type::TEXT, text(KEY_ID)),
+        ("permissions", Type::JSONB, jsonb(permissions)),
+        ("domains", Type::JSONB, jsonb("[]")),
+        ("grant_id", Type::TEXT, grant.and_then(text)),
+        ("agent_setup", Type::BOOL, Some(vec![0])),
+        ("expires_at", Type::TEXT, None),
+        ("revoked_at", Type::TEXT, None),
+        ("revoked_via", Type::TEXT, None),
+        ("ended", Type::BOOL, Some(vec![0])),
+        (
+            "max_requests",
+            Type::INT4,
+            Some(1200_i32.to_be_bytes().into()),
+        ),
+        (
+            "used",
+            Type::INT4,
+            used.map(|used| used.to_be_bytes().into()),
+        ),
+    ]
+}
+
+fn working() -> Reply {
+    row(vec![credential(WORKSPACE, r#"["send"]"#, Some(1), None)])
+}
+fn claim(state: Option<&str>) -> Reply {
+    row(vec![vec![("state", Type::JSONB, state.and_then(jsonb))]])
+}
+fn precheck(decision: &str, probation: Option<&str>) -> Reply {
+    row(vec![vec![
+        ("s", Type::JSONB, jsonb(decision)),
+        ("probation", Type::TEXT, probation.and_then(text)),
+    ]])
+}
+fn limits() -> Reply {
+    row(vec![vec![
+        ("statement", Type::TEXT, text("15min")),
+        ("lock", Type::TEXT, text("3s")),
+    ]])
+}
+fn admission(decision: &str, ineligible: Option<&str>) -> Reply {
+    row(vec![vec![
+        ("s", Type::JSONB, jsonb(decision)),
+        ("ineligible", Type::JSONB, ineligible.and_then(jsonb)),
+    ]])
+}
+fn recipient(email: &str, reason: &str) -> Reply {
+    row(vec![vec![
+        ("ord", Type::INT4, Some(0_i32.to_be_bytes().into())),
+        ("email", Type::TEXT, text(email)),
+        ("reason", Type::TEXT, text(reason)),
+    ]])
+}
+
+/// A connection as send_admission resolves one.
+fn allowed(kind: &str, tier: &str, account: &str, region: &str) -> String {
+    json!({
+        "allowed": true, "billing": null, "assets": [], "shared": kind == "shared",
+        "mails": [{ "region": region, "binding": null, "connection":
+            { "kind": kind, "pool_tier": tier, "legacy_names": false, "aws_account_id": account } }],
+    })
+    .to_string()
+}
+fn shared() -> String {
+    allowed("shared", "standard", "009882681002", "us-east-2")
+}
+
+async fn serving(replies: Vec<Reply>, settings: Settings, script: Script) -> Server {
+    serving_as(replies, Hosted::scripted(settings, script)).await
+}
+async fn serving_as(replies: Vec<Reply>, hosted: Hosted) -> Server {
+    let (postgres, statements) = stand_in(replies).await;
+    let options = Options {
+        sends: false,
+        hosted: Some(hosted),
+        ..Options::default()
+    };
+    serve_on(postgres, statements, options).await
+}
+
+/// A statement's name as the manifest gives it: a command's own text (BEGIN), else the embedded statement whose text this
+/// is, sent unnamed with its declared types in one round trip.
+fn name(seen: &Seen) -> String {
+    if seen.tags == "Q" {
+        let text = seen.parse.strip_suffix(b"\0").unwrap();
+        return String::from_utf8(text.to_vec()).unwrap();
+    }
+    let every = statements().into_iter().chain(side_effects());
+    for statement in every.chain([&GRANT_GET_EMAIL]) {
+        if seen
+            .parse
+            .starts_with(format!("\0{}\0", statement.sql).as_bytes())
+        {
+            sent_as(statement, seen);
+            return statement.name.to_owned();
+        }
+    }
+    panic!(
+        "a statement no fixture holds: {:?}",
+        String::from_utf8_lossy(&seen.parse)
+    );
+}
+
+/// The statements the database saw, once the answer is written; `more` of them after it (the wake).
+async fn seen(server: &mut Server, count: usize) -> Vec<Seen> {
+    let mut all = Vec::new();
+    while all.len() < count {
+        let next = timeout(WAIT, server.statements.recv()).await;
+        all.push(next.expect("a statement").unwrap());
+    }
+    all
+}
+async fn none_left(server: &mut Server) {
+    sleep(Duration::from_millis(100)).await;
+    none_now(server);
+}
+/// A refusal runs nothing after its answer.
+fn none_now(server: &mut Server) {
+    if let Ok(seen) = server.statements.try_recv() {
+        panic!("a statement too many: {}", name(&seen));
+    }
+    assert!(server.upstream.try_recv().is_err(), "passed through");
+}
+async fn sequence(server: &mut Server, count: usize) -> Vec<String> {
+    seen(server, count).await.iter().map(name).collect()
+}
+
+/// A Bind message's parameters.
+fn parameters(seen: &Seen, statement: &Statement) -> Vec<Value> {
+    let mut at = VecDeque::from(seen.bind.clone());
+    let mut take = |n: usize| -> Vec<u8> { at.drain(..n).collect() };
+    while take(1) != [0] {}
+    while take(1) != [0] {}
+    let short = |bytes: Vec<u8>| usize::from(u16::from_be_bytes(bytes.try_into().unwrap()));
+    let formats = short(take(2));
+    take(2 * formats);
+    let count = short(take(2));
+    assert_eq!(count, statement.params.len());
+    statement
+        .params
+        .iter()
+        .map(|kind| {
+            let length = i32::from_be_bytes(take(4).try_into().unwrap());
+            let Ok(length) = usize::try_from(length) else {
+                return Value::Null;
+            };
+            let bytes = take(length);
+            match *kind {
+                Type::JSONB => {
+                    assert_eq!(bytes.first(), Some(&1));
+                    serde_json::from_slice(&bytes[1..]).unwrap()
+                }
+                Type::INT4 => i32::from_be_bytes(bytes.try_into().unwrap()).into(),
+                Type::BOOL => (bytes == [1]).into(),
+                _ => String::from_utf8(bytes).unwrap().into(),
+            }
+        })
+        .collect()
+}
+fn parameters_of(all: &[Seen], wanted: &str) -> Vec<Value> {
+    let seen = all.iter().find(|seen| name(seen) == wanted).unwrap();
+    let mut every = statements().into_iter().chain(side_effects());
+    parameters(
+        seen,
+        every.find(|statement| statement.name == wanted).unwrap(),
+    )
+}
+
+/// Each step's name in Server-Timing, each with a time.
+fn steps(head: &str) -> Vec<String> {
+    let timings = values(head, "server-timing");
+    assert!(timings.len() < 2);
+    timings
+        .first()
+        .map_or(Vec::new(), |line| {
+            line.split(", ").map(str::to_owned).collect()
+        })
+        .iter()
+        .map(|entry: &String| {
+            let (name, dur) = entry.split_once(";dur=").unwrap();
+            let (whole, tenth) = dur.split_once('.').unwrap();
+            assert!(whole.parse::<u32>().is_ok() && tenth.len() == 1, "{entry}");
+            name.to_owned()
+        })
+        .collect()
+}
+
+// ----- The recorded runs ---------------------------------------------------------------------------------------------
+
+/// What a recorded run's database answered.
+struct Run {
+    outcome: &'static str,
+    cached: bool,
+    /// The admission statement fails.
+    fails: bool,
+}
+
+/// The run a recorded title names, and whether it has a key; none for what is not owned.
+fn run(title: &str) -> Option<(Run, bool)> {
+    let (what, keyed) = title.split_once(", ").unwrap();
+    let run = |outcome| Run {
+        outcome,
+        cached: false,
+        fails: false,
+    };
+    let run = match what {
+        "pass" => run("pass"),
+        "held" => run("held"),
+        "reject" => run("reject"),
+        "trusted reject" => run("trustedReject"),
+        "byo unscreened" => run("byoUnscreened"),
+        "cache hit" => Run {
+            cached: true,
+            ..run("pass")
+        },
+        "admission throws" => Run {
+            fails: true,
+            ..run("pass")
+        },
+        // screen: true and a built-in sender are not owned.
+        "byo screen: true oversize" | "builtin sender" => return None,
+        other => panic!("a recorded run no test knows: {other}"),
+    };
+    Some((run, keyed == "key"))
+}
+
+/// The replies the database gives a sequence, in order.
+fn replies(
+    sequence: &[Value],
+    workspace: &str,
+    decision: &str,
+    probation: Option<&str>,
+    fails: bool,
+) -> Vec<Reply> {
+    sequence
+        .iter()
+        .filter_map(|name| {
+            Some(match name.as_str().unwrap() {
+                "BEGIN" | "COMMIT" | "ROLLBACK" => return None,
+                "credential" | "credential-key" => {
+                    row(vec![credential(workspace, r#"["send"]"#, Some(1), None)])
+                }
+                "claim" => claim(None),
+                "precheck" => precheck(decision, probation),
+                "screen-calls-settings" => limits(),
+                "admission" | "admission-counted" if fails => Reply::Error("XX000", "x"),
+                "admission" | "admission-counted" => admission(decision, None),
+                "eligibility"
+                | "screen-calls-insert"
+                | "screen-rejected"
+                | "claim-complete"
+                | "claim-release"
+                | "wake"
+                | "limit-notice"
+                | "limit-operator-card" => nothing(),
+                other => panic!("{other}"),
+            })
+        })
+        .collect()
+}
+
+/// Every run the manifest records that this mode owns, for a one-window mail and one of several: the same statements in the
+/// same order and transactions, every parameter as the manifest describes it, and TypeScript's answer, receipt, rows and wake.
+#[tokio::test]
+async fn every_recorded_run_is_reproduced() {
+    let manifest = fixture("manifest.json");
+    let vectors = vectors();
+    let policies: Value =
+        serde_json::from_str(include_str!("../../fixtures/send/vectors.json")).unwrap();
+    let mut runs = 0;
+    for (title, expected) in manifest["recorded"].as_object().unwrap() {
+        let Some((run, keyed)) = run(title) else {
+            continue;
+        };
+        for vector_name in [
+            "minimal",
+            "screen-text-8001-bytes",
+            "recipients-10-across-to-cc-bcc-bulk",
+        ] {
+            let vector = vectors.iter().find(|v| v["name"] == vector_name).unwrap();
+            let context = format!("{title}: {vector_name}");
+            let body = vector["body"].as_str().unwrap();
+            let recorded = &vector["outcomes"][run.outcome];
+            let key = keyed.then_some("key-1");
+            let windows = vector["measure"]["windows"].as_u64().unwrap() as usize;
+            let case = case(run.outcome, windows).unwrap();
+            let workspace = recorded["cacheKey"]["workspace"]
+                .as_str()
+                .unwrap_or(WORKSPACE);
+            let (kind, tier, account, region) = match run.outcome {
+                "byoUnscreened" => ("byo", "standard", "444455556666", "us-east-2"),
+                "trustedReject" => ("shared", "trusted", "009882681002", "us-east-1"),
+                _ => ("shared", "standard", "009882681002", "us-east-2"),
+            };
+            let decision = allowed(kind, tier, account, region);
+            let sequence_expected = expected.as_array().unwrap();
+            let mut script = Script::new(case.mode, &case.scores);
+            script.cached = run.cached;
+            let replies = replies(sequence_expected, workspace, &decision, None, run.fails);
+            let mut server = serving(replies, production(), script).await;
+            let answer = exchange(server.address, &post(body, key)).await;
+            let (status, head, answered) = read(&answer);
+            let all = seen(&mut server, sequence_expected.len()).await;
+            let names: Vec<Value> = all.iter().map(|seen| name(seen).into()).collect();
+            assert_eq!(&names, sequence_expected, "{context}");
+            none_left(&mut server).await;
+            runs += 1;
+
+            // The answer, with this request's own IDs in place of the fixture's.
+            let request = values(head, "x-request-id")[0];
+            let admitting = ["admission", "admission-counted"]
+                .into_iter()
+                .find(|name| names.contains(&(*name).into()));
+            let id = admitting.map_or(String::new(), |name| {
+                let rows = &parameters_of(&all, name)[4];
+                rows[0]["id"].as_str().unwrap().to_owned()
+            });
+            let mut mine = answered.replace(request, "req_<ID>");
+            if !id.is_empty() {
+                mine = mine.replace(&id, "email_<ID>");
+            }
+            if run.fails {
+                assert_eq!(status, 500, "{context}");
+                assert!(answered.contains(r#""code":"INTERNAL_ERROR""#), "{context}");
+            } else {
+                assert_eq!(status, recorded["status"], "{context}");
+                assert_eq!(mine, recorded["response"].as_str().unwrap(), "{context}");
+            }
+            let mut timed = vec![
+                "budget-db",
+                "claim-db",
+                "precheck-db",
+                "eligible-db",
+                "screen",
+                "admit-db",
+                "release-db",
+            ];
+            timed.retain(|step| match *step {
+                "claim-db" => keyed,
+                "admit-db" => !id.is_empty(),
+                "release-db" => keyed && status >= 400,
+                _ => true,
+            });
+            assert_eq!(steps(head), timed, "{context}");
+
+            // The parameters.
+            let send = send::owned(body.as_bytes(), key).unwrap();
+            let policy = |locks: &str| {
+                let mut policy = fixture("policy-prod.json")["policy"].clone();
+                let recipients = send.billable();
+                let mails = policies["vectors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["name"] == vector_name);
+                let mails = mails.map_or_else(
+                    || serde_json::from_str(&send.policy_mails()).unwrap(),
+                    |vector| vector["typescript"]["policyMails"].clone(),
+                );
+                policy["locks"] = locks.into();
+                policy["mails"] = mails;
+                policy["cost"] = recipients.into();
+                policy["marketing"] = if send.is_bulk() { recipients } else { 0 }.into();
+                policy["billable"] = recipients.into();
+                policy
+            };
+            let recipients = json!(send.recipients_as_sent());
+            let destinations = json!(send.destinations());
+            let actor = json!({ "id": KEY_ID, "domains": [] });
+            let clock = |value: &Value| {
+                let text = value.as_str().unwrap();
+                assert!(text.len() == 24 && text.ends_with('Z'), "{text}");
+            };
+            for seen in &all {
+                let named = name(seen);
+                let Some(statement) = statements().into_iter().find(|s| s.name == named) else {
+                    continue;
+                };
+                let p = parameters(seen, statement);
+                match named.as_str() {
+                    "credential" => {
+                        assert_eq!(&p[..2], [json!(1200), json!(digest(KEY))]);
+                        clock(&p[2]);
+                    }
+                    "credential-key" => {
+                        assert_eq!(
+                            &p[..4],
+                            [
+                                json!(1200),
+                                json!(digest(KEY)),
+                                json!("/v1/emails/send"),
+                                json!("key-1")
+                            ]
+                        );
+                        clock(&p[4]);
+                    }
+                    "claim" => assert_eq!(
+                        p,
+                        [workspace, KEY_ID, "/v1/emails/send", "key-1", &send.hash()]
+                    ),
+                    "claim-release" => {
+                        assert_eq!(p, [workspace, KEY_ID, "/v1/emails/send", "key-1"])
+                    }
+                    "precheck" => assert_eq!(
+                        p,
+                        [
+                            json!(workspace),
+                            actor.clone(),
+                            policy("none"),
+                            json!(workspace)
+                        ],
+                        "{context}"
+                    ),
+                    "eligibility" => assert_eq!(
+                        p,
+                        [
+                            json!([{ "ord": 0, "marketing": false, "destinations": destinations, "reply_authors": [], "topic": null }]),
+                            json!(workspace),
+                        ]
+                    ),
+                    "screen-rejected" => assert_eq!(
+                        p,
+                        [
+                            json!(workspace),
+                            json!([{ "recipients": recipients, "rejected": 1 }])
+                        ]
+                    ),
+                    "screen-calls-settings" => assert_eq!(p, ["2000", "1500"]),
+                    "screen-calls-insert" => {
+                        assert_eq!(&p[1..], ["15min", "3s"]);
+                        let records = p[0].as_array().unwrap();
+                        assert_eq!(records.len(), windows, "{context}");
+                        assert!(
+                            records
+                                .iter()
+                                .all(|record| record["workspace_id"] == workspace
+                                    && record["region"] == region)
+                        );
+                    }
+                    "admission" | "admission-counted" => {
+                        assert_eq!(
+                            &p[..4],
+                            [json!(KEY_ID), json!(workspace), json!(["send"]), json!([])]
+                        );
+                        let mut rows = vector["outcomes"]["pass"]["rows"].clone();
+                        rows[0]["id"] = id.clone().into();
+                        let snapshot = rows[0]["snapshot"].as_object_mut().unwrap();
+                        snapshot.remove("screenVerdict");
+                        if !recorded["screenVerdict"].is_null() {
+                            snapshot
+                                .insert("screenVerdict".into(), recorded["screenVerdict"].clone());
+                        }
+                        for flag in ["screened", "count_screened"] {
+                            rows[0][flag] = recorded["rowFlags"][0][flag].clone();
+                        }
+                        assert_eq!(p[4], rows, "{context}");
+                        assert_eq!(p[5], policy("take"), "{context}");
+                        assert_eq!(&p[6..], [json!(false), json!("queued"), Value::Null]);
+                    }
+                    "claim-complete" => {
+                        let receipt = serde_json::to_string(&recorded["receipt"])
+                            .unwrap()
+                            .replace("email_<ID>", &id);
+                        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+                        assert_eq!(
+                            p,
+                            [
+                                receipt,
+                                json!(workspace),
+                                json!(KEY_ID),
+                                json!("/v1/emails/send"),
+                                json!("key-1")
+                            ]
+                        );
+                    }
+                    "wake" => assert_eq!(p, [recorded["wake"].clone()], "{context}"),
+                    other => panic!("{other}"),
+                }
+            }
+        }
+    }
+    assert_eq!(runs, 9 * 3);
+}
+
+/// A probation sender's ASCII mail is stored as written, under the probation rules.
+#[tokio::test]
+async fn a_probation_senders_verdict_names_the_probation_rules() {
+    let replies = vec![
+        working(),
+        precheck(&shared(), Some("evaluation")),
+        nothing(),
+        limits(),
+        nothing(),
+        admission(&shared(), None),
+        nothing(),
+    ];
+    let mut server = serving(replies, production(), Script::new("reject", &["0.01"])).await;
+    let answer = exchange(server.address, &post(BODY, None)).await;
+    assert_eq!(read(&answer).0, 202);
+    let all = seen(&mut server, 9).await;
+    let rows = &parameters_of(&all, "admission-counted")[4];
+    assert_eq!(rows[0]["snapshot"]["screenVerdict"]["rules"], "probation");
+    assert_eq!(rows[0]["snapshot"]["text"], "Thanks for your order.");
+}
+
+// ----- Held, by the classifier client itself -------------------------------------------------------------------------
+
+/// The real client against a port that closes every connection: the mail is held, stored screened false without a
+/// verdict, answered 202 without a screen, and no one is woken; its call is recorded.
+#[tokio::test]
+async fn a_classifier_that_cannot_be_reached_holds_the_mail() {
+    tokio_rustls::rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    tokio::spawn(async move { while closed.accept().await.is_ok() {} });
+    let mut vars = deployed("policy-prod.json");
+    vars.insert(
+        "JEV_ENDPOINT".into(),
+        format!("https://localhost:{port}/v1"),
+    );
+    let settings = loaded(&vars).unwrap().unwrap();
+    let hosted = Hosted::start(settings, |name| vars.get(name).map(Into::into));
+    let replies = vec![
+        working(),
+        claim(None),
+        precheck(&shared(), None),
+        nothing(),
+        limits(),
+        nothing(),
+        admission(&shared(), None),
+        nothing(),
+    ];
+    let mut server = serving_as(replies, hosted.unwrap().unwrap()).await;
+    let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+    let (status, _, body) = read(&answer);
+    assert_eq!(status, 202);
+    let id = &body[7..45];
+    assert_eq!(
+        body,
+        format!(r#"{{"id":"{id}","status":"queued","simulated":false}}"#)
+    );
+    let all = seen(&mut server, 12).await;
+    let names: Vec<String> = all.iter().map(name).collect();
+    assert_eq!(
+        json!(names),
+        fixture("manifest.json")["recorded"]["held, key"]
+    );
+    let rows = &parameters_of(&all, "admission")[4];
+    assert_eq!(
+        (&rows[0]["screened"], &rows[0]["count_screened"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(rows[0]["snapshot"].get("screenVerdict").is_none());
+    let records = &parameters_of(&all, "screen-calls-insert")[0];
+    assert_ne!(records[0]["outcome"], "ok");
+    assert_eq!(records[0]["email_id"], id);
+    none_left(&mut server).await;
+}
+
+// ----- Refusals ------------------------------------------------------------------------------------------------------
+
+/// The replies for a refusal in the precheck or in the admission, per the sequences file.
+fn refused_replies(sequence: &[Value], decision: &str, at: &str, fine: &str) -> Vec<Reply> {
+    sequence
+        .iter()
+        .filter_map(|name| {
+            Some(match name.as_str().unwrap() {
+                "BEGIN" | "COMMIT" | "ROLLBACK" => return None,
+                "credential" | "credential-key" => working(),
+                "claim" => claim(None),
+                "precheck" if at == "precheck" => precheck(decision, None),
+                "precheck" => precheck(fine, None),
+                "screen-calls-settings" => limits(),
+                "admission" | "admission-counted" => admission(decision, None),
+                _ => nothing(),
+            })
+        })
+        .collect()
+}
+
+/// Every refusal of an owned body, in the precheck and in the admission, with and without a key: the recorded statements,
+/// the recorded answer, the credential statement once, and nothing to TypeScript.
+#[tokio::test]
+async fn every_refusal_is_finished_here_wherever_it_comes() {
+    let file = fixture("refusals.json");
+    let (mut runs, mut unowned) = (0, 0);
+    for row in ["rows", "unknown"]
+        .iter()
+        .flat_map(|key| file[key].as_array().unwrap())
+    {
+        let body = match &row["body"] {
+            Value::Null => file["send"].as_str().unwrap().to_owned(),
+            Value::String(body) => body.clone(),
+            big => {
+                let text = big["text"]
+                    .as_str()
+                    .unwrap()
+                    .repeat(big["times"].as_u64().unwrap() as usize);
+                BODY.replace("Thanks for your order.", &text)
+            }
+        };
+        let hosted = Hosted::scripted(production(), Script::new("reject", &["0.01"]));
+        if send::owned(body.as_bytes(), None).is_none_or(|send| !hosted.owns(&send)) {
+            unowned += 1;
+            continue;
+        }
+        let sequences = file["sequences"][row["sequences"].as_str().unwrap()]
+            .as_object()
+            .unwrap();
+        for (title, expected) in sequences {
+            let context = format!("{} {} {title}", row["code"], row["variant"]);
+            let (at, keyed) = title.split_once(", ").unwrap();
+            let expected = expected.as_array().unwrap();
+            let decision = row["decision"].to_string();
+            let replies = refused_replies(expected, &decision, at, &shared());
+            let script = Script::new("reject", &["0.01"]);
+            let mut server = serving(replies, production(), script).await;
+            let key = (keyed == "key").then_some("k");
+            let answer = exchange(server.address, &post(&body, key)).await;
+            let (status, head, answered) = read(&answer);
+            let request = values(head, "x-request-id")[0];
+            assert_eq!(
+                answered.replace(request, "req_<ID>"),
+                row["response"].as_str().unwrap(),
+                "{context}"
+            );
+            assert_eq!(status, row["status"], "{context}");
+            for header in ["retry-after", "allow", "nightmail-required-permission"] {
+                let sent = values(head, header)
+                    .first()
+                    .map(|value| (*value).to_owned());
+                assert_eq!(
+                    sent.as_deref(),
+                    row["headers"][header].as_str(),
+                    "{context} {header}"
+                );
+            }
+            let names = sequence(&mut server, expected.len()).await;
+            assert_eq!(json!(names), json!(expected), "{context}");
+            none_now(&mut server);
+            let mut timed = vec!["budget-db"];
+            timed.extend((keyed == "key").then_some("claim-db"));
+            timed.push("precheck-db");
+            if at == "admission" {
+                timed.extend(["eligible-db", "screen", "admit-db"]);
+            }
+            timed.extend((keyed == "key").then_some("release-db"));
+            assert_eq!(steps(head), timed, "{context}");
+            runs += 1;
+        }
+    }
+    // The built-in senders' rows (11), the one with too many headers and the two over 64 KiB are not owned: their answers
+    // are hosted/tests.rs's.
+    assert_eq!((runs, unowned), ((80 - 14) * 4, 14));
+}
+
+#[tokio::test]
+async fn every_ineligible_recipient_is_finished_here() {
+    let file = fixture("refusals.json");
+    let mut runs = 0;
+    for row in file["ineligible"].as_array().unwrap() {
+        let body = row["body"]
+            .as_str()
+            .unwrap_or_else(|| file["send"].as_str().unwrap());
+        let sequences = file["sequences"][row["sequences"].as_str().unwrap()]
+            .as_object()
+            .unwrap();
+        for (title, expected) in sequences {
+            let context = format!("{} {title}", row["variant"]);
+            let (at, keyed) = title.split_once(", ").unwrap();
+            let expected = expected.as_array().unwrap();
+            let rows = row["rows"].as_array().unwrap();
+            // The stand-in answers one row at most: two from this statement are hosted/tests.rs's.
+            if at == "eligibility" && rows.len() > 1 {
+                continue;
+            }
+            let replies = expected
+                .iter()
+                .filter_map(|name| {
+                    Some(match name.as_str().unwrap() {
+                        "BEGIN" | "COMMIT" | "ROLLBACK" => return None,
+                        "credential" | "credential-key" => working(),
+                        "claim" => claim(None),
+                        "precheck" => precheck(&shared(), None),
+                        "eligibility" if at == "eligibility" => recipient(
+                            rows[0]["email"].as_str().unwrap(),
+                            rows[0]["reason"].as_str().unwrap(),
+                        ),
+                        "screen-calls-settings" => limits(),
+                        "admission-counted" => admission(&shared(), Some(&row["rows"].to_string())),
+                        _ => nothing(),
+                    })
+                })
+                .collect();
+            let script = Script::new("reject", &["0.01"]);
+            let mut server = serving(replies, production(), script).await;
+            let key = (keyed == "key").then_some("k");
+            let answer = exchange(server.address, &post(body, key)).await;
+            let (status, head, answered) = read(&answer);
+            let request = values(head, "x-request-id")[0];
+            assert_eq!(
+                answered.replace(request, "req_<ID>"),
+                row["response"].as_str().unwrap(),
+                "{context}"
+            );
+            assert_eq!(status, row["status"], "{context}");
+            let names = sequence(&mut server, expected.len()).await;
+            assert_eq!(json!(names), json!(expected), "{context}");
+            none_now(&mut server);
+            runs += 1;
+        }
+    }
+    assert_eq!(runs, 19 * 4 - 2);
+}
+
+/// Too large for a shared connection's screen: refused by the precheck, with the screen's own measure; never asked.
+#[tokio::test]
+async fn mail_too_large_to_screen_is_refused_after_the_precheck() {
+    let mut vars = deployed("policy-prod.json");
+    vars.insert("JEV_MESSAGE_LIMIT_BYTES".into(), "4096".into());
+    let body = BODY.replace("Thanks for your order.", &"x".repeat(4097));
+    let decision =
+        r#"{"allowed":false,"code":"CONTENT_TOO_LARGE_TO_SCREEN","item":0,"billing":null}"#;
+    let replies = vec![working(), claim(None), precheck(decision, None), nothing()];
+    let script = Script::new("reject", &["0.01"]);
+    let settings = loaded(&vars).unwrap().unwrap();
+    let mut server = serving(replies, settings.clone(), script).await;
+    let answer = exchange(server.address, &post(&body, Some("k"))).await;
+    let (status, head, answered) = read(&answer);
+    let request = values(head, "x-request-id")[0];
+    assert_eq!(status, 422);
+    assert_eq!(
+        answered.replace(request, "req_<ID>"),
+        r#"{"error":{"code":"CONTENT_TOO_LARGE_TO_SCREEN","message":"The screened text is 4,097 UTF-8 bytes; Hosted sending screens at most 4,096 per message. It counts the HTML's text (with its alt and title text), the text part and raw MIME. Shorten the copy by 1 bytes.","requestId":"req_<ID>","retryable":false,"details":[{"screenedBytes":4097,"limitBytes":4096}]}}"#
+    );
+    let all = seen(&mut server, 4).await;
+    assert_eq!(
+        parameters_of(&all, "precheck")[2]["mails"][0]["oversize"],
+        true
+    );
+    none_now(&mut server);
+    // A bring-your-own connection's without screen: true is admitted unscreened, and says it is oversize.
+    let byo = allowed("byo", "standard", "444455556666", "us-east-2");
+    let replies = vec![
+        working(),
+        precheck(&byo, None),
+        nothing(),
+        admission(&byo, None),
+        nothing(),
+    ];
+    let script = Script::new("reject", &[]);
+    let mut server = serving(replies, settings, script).await;
+    assert_eq!(
+        read(&exchange(server.address, &post(&body, None)).await).0,
+        202
+    );
+    let all = seen(&mut server, 5).await;
+    let p = parameters_of(&all, "admission");
+    assert_eq!(p[5]["mails"][0]["oversize"], true);
+    assert_eq!(
+        (&p[4][0]["screened"], &p[4][0]["count_screened"]),
+        (&json!(true), &json!(false))
+    );
+}
+
+/// What the daily limit's refusal queues (manifest recordedSideEffects): the recorded statements in their order, with their
+/// parameters, before the 429 and never instead of it.
+#[tokio::test]
+async fn the_daily_limits_side_effects_are_typescripts() {
+    let recorded = fixture("manifest.json")["recordedSideEffects"]["runs"].clone();
+    let recorded = recorded.as_object().unwrap();
+    assert_eq!(recorded.len(), 10);
+    for (title, run) in recorded {
+        let mut vars = deployed("policy-prod.json");
+        if run["webhook"] == true {
+            vars.insert(
+                "OPERATOR_SLACK_WEBHOOK_URL".into(),
+                "https://hooks.slack.com/never/read".into(),
+            );
+        }
+        let failing = run["failing"].as_array().cloned().unwrap_or_default();
+        let expected = run["sequence"].as_array().unwrap();
+        let decision = run["decision"].to_string();
+        let replies = expected
+            .iter()
+            .map(|name| match name.as_str().unwrap() {
+                "credential" | "credential-key" => working(),
+                "claim" => claim(None),
+                "precheck" => precheck(&decision, None),
+                _ if failing.contains(name) => Reply::Error("42P01", "x"),
+                _ => nothing(),
+            })
+            .collect();
+        let script = Script::new("reject", &["0.01"]);
+        let mut server = serving(replies, loaded(&vars).unwrap().unwrap(), script).await;
+        let key = (run["key"] == true).then_some("k");
+        let answer = exchange(server.address, &post(run["body"].as_str().unwrap(), key)).await;
+        let (status, head, answered) = read(&answer);
+        let request = values(head, "x-request-id")[0];
+        assert_eq!(
+            answered.replace(request, "req_<ID>"),
+            run["response"].as_str().unwrap(),
+            "{title}"
+        );
+        assert_eq!(status, run["status"], "{title}");
+        let after = values(head, "retry-after")
+            .first()
+            .map(|value| (*value).to_owned());
+        assert_eq!(
+            after.as_deref(),
+            run["headers"]["retry-after"].as_str(),
+            "{title}"
+        );
+        // All of it had run when the answer was written.
+        let mut all = Vec::new();
+        while let Ok(seen) = server.statements.try_recv() {
+            all.push(seen);
+        }
+        let names: Vec<String> = all.iter().map(name).collect();
+        assert_eq!(json!(names), json!(expected), "{title}");
+        assert!(server.upstream.try_recv().is_err(), "passed through");
+        let notice = parameters_of(&all, "limit-notice");
+        let id = notice[0].as_str().unwrap().strip_prefix("ant_").unwrap();
+        assert!(
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        let day = notice[3]
+            .as_str()
+            .unwrap()
+            .strip_prefix("limit:ws_1:")
+            .unwrap();
+        assert!(
+            day.len() == 10 && day.as_bytes()[4] == b'-' && day.as_bytes()[7] == b'-',
+            "{day}"
+        );
+        assert_eq!(
+            [&notice[1..3], &notice[4..]].concat(),
+            [
+                json!("ws_1"),
+                json!("limit_reached"),
+                json!({}),
+                json!("ws_1"),
+                json!("ws_1"),
+                json!("limit_reached")
+            ]
+        );
+        if names.iter().any(|name| name == "limit-operator-card") {
+            let prefix = json!("operator-alert:daily_limit:");
+            assert_eq!(
+                parameters_of(&all, "limit-operator-card"),
+                [
+                    prefix.clone(),
+                    json!("0"),
+                    json!("operator.alert"),
+                    json!("daily_limit"),
+                    json!("ws_1"),
+                    json!(1),
+                    json!(0),
+                    json!(500),
+                    json!(10),
+                    json!("ws_1"),
+                    prefix.clone(),
+                    json!("0"),
+                    prefix,
+                    json!("1 day"),
+                ],
+                "{title}"
+            );
+        }
+    }
+}
+
+// ----- The key -------------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_key_that_may_not_send_is_refused_after_one_charge() {
+    let unknown = Reply::Rows(vec![("id", Type::TEXT)], None);
+    let mut ended = credential(WORKSPACE, r#"["send"]"#, None, None);
+    ended[7].2 = text("2026-11-29 14:30:00+00");
+    ended[10].2 = Some(vec![1]);
+    for (reply, status, code, timed) in [
+        (unknown, 401, "AUTH_INVALID", &[][..]),
+        (row(vec![ended]), 401, "AUTH_INVALID", &[]),
+        (
+            row(vec![credential(WORKSPACE, r#"["send"]"#, Some(1201), None)]),
+            429,
+            "REQUEST_RATE_LIMITED",
+            &[],
+        ),
+        (
+            row(vec![credential(WORKSPACE, r#"["read"]"#, Some(1), None)]),
+            403,
+            "PERMISSION_DENIED",
+            &["budget-db"],
+        ),
+        (Reply::Error("57P01", "x"), 503, "DATABASE_UNAVAILABLE", &[]),
+        (Reply::HangUp, 503, "DATABASE_UNAVAILABLE", &[]),
+    ] {
+        let mut server = serving(vec![reply], production(), Script::new("reject", &["0.01"])).await;
+        let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+        let (got, head, body) = read(&answer);
+        assert_eq!(got, status, "{code}");
+        assert!(body.contains(&format!(r#""code":"{code}""#)), "{body}");
+        assert_eq!(steps(head), timed, "{code}");
+        assert_eq!(sequence(&mut server, 1).await, ["credential-key"]);
+        none_now(&mut server);
+    }
+}
+
+/// A key an approval made: checked against its approval, then sent like any other; without an active one, 401. Never
+/// handed on: its charge is made.
+#[tokio::test]
+async fn a_key_an_approval_made_is_finished_here() {
+    let granted = || {
+        row(vec![credential(
+            WORKSPACE,
+            r#"["manage"]"#,
+            Some(1),
+            Some("g1"),
+        )])
+    };
+    let active = || row(vec![vec![("email_id", Type::TEXT, None)]]);
+    let replies = vec![
+        granted(),
+        active(),
+        precheck(&shared(), None),
+        nothing(),
+        limits(),
+        nothing(),
+        admission(&shared(), None),
+        nothing(),
+    ];
+    let mut server = serving(replies, production(), Script::new("reject", &["0.01"])).await;
+    assert_eq!(
+        read(&exchange(server.address, &post(BODY, None)).await).0,
+        202
+    );
+    let names = sequence(&mut server, 10).await;
+    assert_eq!(&names[..3], ["credential", "grant_get_email", "precheck"]);
+    for reply in [nothing(), Reply::Error("57P01", "x")] {
+        let inactive = matches!(reply, Reply::Rows(..));
+        let mut server = serving(
+            vec![granted(), reply],
+            production(),
+            Script::new("reject", &["0.01"]),
+        )
+        .await;
+        let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, if inactive { 401 } else { 503 });
+        if inactive {
+            assert!(body.contains("The originating management approval is no longer active."));
+        }
+        assert!(steps(head).is_empty());
+        assert_eq!(
+            sequence(&mut server, 2).await,
+            ["credential-key", "grant_get_email"]
+        );
+        none_now(&mut server);
+    }
+}
+
+// ----- The claim -----------------------------------------------------------------------------------------------------
+
+/// Another request's claim is answered from its state and never released.
+#[tokio::test]
+async fn a_claim_another_request_holds_is_answered_and_left_alone() {
+    let hash = send::owned(BODY.as_bytes(), Some("k")).unwrap().hash();
+    let receipt =
+        r#"{"id":"email_1","status":"queued","simulated":false,"screen":{"status":"passed"}}"#;
+    for (state, status, expected) in [
+        (
+            format!(
+                r#"{{"previous":{receipt},"hash":"{hash}","createdAt":"2026-11-29T10:00:00+00:00"}}"#
+            ),
+            202,
+            receipt,
+        ),
+        (
+            format!(r#"{{"previous":null,"hash":"{hash}","busy":true}}"#),
+            409,
+            "IDEMPOTENCY_IN_PROGRESS",
+        ),
+        (
+            format!(r#"{{"previous":{receipt},"hash":"other"}}"#),
+            409,
+            "IDEMPOTENCY_CONFLICT",
+        ),
+        (
+            format!(
+                r#"{{"previous":null,"hash":"{hash}","createdAt":"2000-01-01T00:00:00+00:00"}}"#
+            ),
+            409,
+            "IDEMPOTENCY_OUTCOME_UNKNOWN",
+        ),
+        (
+            format!(r#"{{"previous":{{"unknown":true}},"hash":"{hash}"}}"#),
+            409,
+            "IDEMPOTENCY_OUTCOME_UNKNOWN",
+        ),
+        (
+            format!(r#"{{"previous":{{"id":"email_1"}},"hash":"{hash}"}}"#),
+            500,
+            "INTERNAL_ERROR",
+        ),
+        (r#""odd""#.to_owned(), 500, "INTERNAL_ERROR"),
+    ] {
+        // Charged or not: the idempotency gate leaves a duplicate uncharged, and the claim says why.
+        for used in [Some(1), None] {
+            let key = row(vec![credential(WORKSPACE, r#"["send"]"#, used, None)]);
+            let script = Script::new("reject", &["0.01"]);
+            let mut server = serving(vec![key, claim(Some(&state))], production(), script).await;
+            let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+            let (got, head, body) = read(&answer);
+            assert_eq!(got, status, "{state}");
+            assert!(body.contains(expected), "{state}: {body}");
+            if code_is(body, "IDEMPOTENCY_IN_PROGRESS") {
+                assert_eq!(values(head, "retry-after"), ["1"]);
+            }
+            assert_eq!(steps(head), ["budget-db", "claim-db"]);
+            assert_eq!(sequence(&mut server, 2).await, ["credential-key", "claim"]);
+            none_now(&mut server);
+        }
+    }
+}
+fn code_is(body: &str, code: &str) -> bool {
+    body.contains(&format!(r#""code":"{code}""#))
+}
+
+// ----- The database failing ------------------------------------------------------------------------------------------
+
+/// A statement that fails at each position: TypeScript's answer, the claim released once it was made here (never after a
+/// claim that itself failed), the open transaction rolled back, and nothing to TypeScript. Screening's own writes are never
+/// the request's failure.
+#[tokio::test]
+async fn a_database_error_at_each_position_is_answered_and_the_claim_released() {
+    let steps_in_order = [
+        "credential-key",
+        "claim",
+        "precheck",
+        "eligibility",
+        "screen-calls-settings",
+        "screen-calls-insert",
+        "admission-counted",
+        "claim-complete",
+    ];
+    for (position, failing) in steps_in_order.iter().enumerate() {
+        for hang in [false, true] {
+            let swallowed = failing.starts_with("screen-calls");
+            let mut replies: Vec<Reply> = vec![
+                working(),
+                claim(None),
+                precheck(&shared(), None),
+                nothing(),
+                limits(),
+                nothing(),
+                admission(&shared(), None),
+                nothing(),
+            ];
+            replies[position] = if hang {
+                Reply::HangUp
+            } else {
+                Reply::Error("57P01", "x")
+            };
+            if *failing == "screen-calls-settings" {
+                // Its insert never comes.
+                replies.remove(position + 1);
+            } else if !swallowed {
+                replies.truncate(position + 1);
+            }
+            // The release, or the wake of a send that went on.
+            replies.push(nothing());
+            let script = Script::new("reject", &["0.01"]);
+            let mut server = serving(replies, production(), script).await;
+            let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+            let (status, head, body) = read(&answer);
+            let context = format!("{failing} hang={hang}: {body}");
+            let mut names = Vec::new();
+            // Everything but a wake had run when the answer was written.
+            if swallowed {
+                while names.last().is_none_or(|name| name != "wake") {
+                    names.extend(sequence(&mut server, 1).await);
+                }
+            }
+            while let Ok(seen) = server.statements.try_recv() {
+                names.push(name(&seen));
+            }
+            assert!(
+                server.upstream.try_recv().is_err(),
+                "passed through: {context}"
+            );
+            let released = names.iter().any(|name| name == "claim-release");
+            if swallowed {
+                assert_eq!(status, 202, "{context}");
+                assert_eq!(names.last().unwrap(), "wake", "{context} {names:?}");
+                assert!(!released);
+            } else {
+                assert_eq!(status, 503, "{context}");
+                assert!(code_is(body, "DATABASE_UNAVAILABLE"), "{context}");
+                assert_eq!(released, position >= 2, "{context} {names:?}");
+                assert_eq!(
+                    released,
+                    steps(head).contains(&"release-db".to_owned()),
+                    "{context}"
+                );
+                assert!(!names.contains(&"wake".to_owned()));
+                // Rolled back, or its connection lost; committed once at most, by the call records.
+                let commits = names.iter().filter(|name| *name == "COMMIT").count();
+                assert_eq!(commits, usize::from(position >= 6), "{context} {names:?}");
+                if position >= 6 && !hang {
+                    let rolled = names.iter().position(|name| name == "ROLLBACK").unwrap();
+                    assert_eq!(names[rolled + 1], "claim-release", "{names:?}");
+                }
+            }
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|name| *name == "credential-key")
+                    .count(),
+                1,
+                "{names:?}"
+            );
+        }
+    }
+}
+
+/// A rejection whose count cannot be written is still the rejection; a release that fails changes no answer.
+#[tokio::test]
+async fn best_effort_writes_never_change_the_answer() {
+    let replies = vec![
+        working(),
+        claim(None),
+        precheck(&shared(), None),
+        nothing(),
+        Reply::Error("42P01", "x"),
+        limits(),
+        nothing(),
+        Reply::Error("57P01", "x"),
+    ];
+    let mut server = serving(replies, production(), Script::new("reject", &["0.99"])).await;
+    let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+    let (status, _, body) = read(&answer);
+    assert_eq!(status, 422);
+    assert!(code_is(body, "CONTENT_REJECTED_SPAM"));
+    let names = sequence(&mut server, 10).await;
+    assert_eq!(
+        json!(names),
+        fixture("manifest.json")["recorded"]["reject, key"]
+    );
+    none_now(&mut server);
+}
+
+/// A decision that is not what send_admission writes: 500, the claim released, nothing admitted in a transaction, and
+/// nothing to TypeScript.
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_admits_nothing() {
+    let shared = shared();
+    let no_kind = shared.replace(r#""kind":"shared""#, r#""kind":"other""#);
+    let no_connection = r#"{"allowed":true,"mails":[{"region":"us-east-2","connection":null}]}"#;
+    for decision in [
+        "null",
+        "7",
+        "[]",
+        "{}",
+        r#"{"allowed":"true"}"#,
+        r#"{"allowed":1}"#,
+        r#"{"allowed":true}"#,
+        r#"{"allowed":true,"mails":[]}"#,
+        no_connection,
+        &no_kind,
+    ] {
+        let replies = vec![working(), claim(None), precheck(decision, None), nothing()];
+        let script = Script::new("reject", &["0.01"]);
+        let mut server = serving(replies, production(), script).await;
+        let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 500, "{decision}");
+        assert!(code_is(body, "INTERNAL_ERROR"), "{decision}");
+        assert_eq!(
+            sequence(&mut server, 4).await.last().unwrap(),
+            "claim-release",
+            "{decision}"
+        );
+        none_now(&mut server);
+    }
+    for (decision, ineligible) in [
+        ("null", None),
+        (r#"{"allowed":"true"}"#, None),
+        (shared.as_str(), Some("7")),
+    ] {
+        let replies = vec![
+            working(),
+            claim(None),
+            precheck(&shared, None),
+            nothing(),
+            limits(),
+            nothing(),
+            admission(decision, ineligible),
+            nothing(),
+        ];
+        let script = Script::new("reject", &["0.01"]);
+        let mut server = serving(replies, production(), script).await;
+        let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+        assert_eq!(read(&answer).0, 500, "{decision}");
+        let names = sequence(&mut server, 12).await;
+        assert_eq!(
+            &names[8..],
+            ["BEGIN", "admission-counted", "ROLLBACK", "claim-release"]
+        );
+        none_now(&mut server);
+    }
+}
+
+/// A wake that fails changes nothing: it is after the answer.
+#[tokio::test]
+async fn a_lost_wake_never_fails_the_request() {
+    let replies = vec![
+        working(),
+        precheck(&shared(), None),
+        nothing(),
+        limits(),
+        nothing(),
+        admission(&shared(), None),
+        Reply::HangUp,
+    ];
+    let mut server = serving(replies, production(), Script::new("reject", &["0.01"])).await;
+    assert_eq!(
+        read(&exchange(server.address, &post(BODY, None)).await).0,
+        202
+    );
+    assert_eq!(sequence(&mut server, 9).await.last().unwrap(), "wake");
+}
+
+// ----- Before any statement ------------------------------------------------------------------------------------------
+
+/// Not this mode's: TypeScript gets the request as it came and the database nothing.
+#[tokio::test]
+async fn what_is_not_owned_passes_through_before_any_statement() {
+    let with = |text: &str, member: &str| {
+        BODY.replace(r#""text":"#, &format!("{member}\"text\":"))
+            .replace("Thanks for your order.", text)
+    };
+    let batch = format!(r#"{{"emails":[{BODY}]}}"#);
+    let long = with(&"x".repeat(65_536), "");
+    let cases = [
+        post(&with("café", ""), Some("k")),
+        post(&with("bell \\u0007", ""), None),
+        post(
+            &BODY.replace("sender@hosted.example", "sender@acme.nightmail.email"),
+            Some("k"),
+        ),
+        post(
+            &BODY.replace("sender@hosted.example", "sender@ACME.nightmail.email"),
+            None,
+        ),
+        post(&with("x", r#""screen":true,"#), None),
+        post(&with("x", r#""html":"<p>x</p>","#), None),
+        post(&with("x", r#""kind":"marketing","#), None),
+        post(&with("x", r#""attachments":["att_1"],"#), None),
+        post(&with("x", r#""scheduledAt":"2026-12-01T00:00:00Z","#), None),
+        post(&long, None),
+        post("{", None),
+        post(BODY, Some("a key with spaces")),
+        post(&batch, None).replacen("/v1/emails/send", "/v1/emails/batch", 1),
+        post(BODY, None).replacen("/v1/emails/send", "/v1/emails/send?x=1", 1),
+    ];
+    for request in cases {
+        let mut server = serving(vec![], production(), Script::new("reject", &["0.01"])).await;
+        let answer = exchange(server.address, &request).await;
+        assert!(answer.ends_with("upstream"), "{request:.400}");
+        let upstream = timeout(WAIT, server.upstream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        assert!(upstream.ends_with(body), "the bytes as sent");
+        // The same as when sends are off.
+        let off = Options {
+            sends: false,
+            ..Options::default()
+        };
+        let (postgres, statements) = stand_in(vec![]).await;
+        let mut plain = serve_on(postgres, statements, off).await;
+        exchange(plain.address, &request).await;
+        let plain = timeout(WAIT, plain.upstream.recv()).await.unwrap().unwrap();
+        assert_eq!(upstream, plain);
+        assert!(
+            server.statements.try_recv().is_err(),
+            "a statement: {request:.200}"
+        );
+    }
+}
+
+/// Off, the same request passes through whatever it is.
+#[tokio::test]
+async fn with_the_mode_off_the_send_passes_through() {
+    let (postgres, statements): (_, mpsc::UnboundedReceiver<Seen>) = stand_in(vec![]).await;
+    let off = Options {
+        sends: false,
+        ..Options::default()
+    };
+    let mut server = serve_on(postgres, statements, off).await;
+    let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+    assert!(answer.ends_with("upstream"));
+    assert!(server.statements.try_recv().is_err());
+    assert!(server.upstream.recv().await.unwrap().ends_with(BODY));
+}
+
+/// The classifier is never asked for mail that is not screened, and no connection is held while it is asked.
+#[tokio::test]
+async fn bring_your_own_mail_is_never_asked_about() {
+    let byo = allowed("byo", "standard", "444455556666", "us-east-2");
+    let replies = vec![
+        working(),
+        precheck(&byo, None),
+        nothing(),
+        admission(&byo, None),
+        nothing(),
+    ];
+    let script = Script::new("reject", &["0.99"]);
+    let mut server = serving(replies, production(), script).await;
+    assert_eq!(
+        read(&exchange(server.address, &post(BODY, None)).await).0,
+        202
+    );
+    assert_eq!(
+        sequence(&mut server, 5).await,
+        ["credential", "precheck", "eligibility", "admission", "wake"]
+    );
+    let asked = server.owned.hosted.as_ref().unwrap().asked();
+    assert_eq!(asked.map(|asked| asked.load(Ordering::SeqCst)), Some(false));
+}

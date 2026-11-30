@@ -24,9 +24,10 @@ use crate::db::Database;
 use crate::emails::{self, Outcome};
 use crate::guard::{Admission, Failures, Verdict, counts_failures};
 use crate::health::Counters;
+use crate::hosted::Hosted;
 use crate::log::{self, RequestLine};
 use crate::proxy::{Proxy, admission_peer, forward, read_whole};
-use crate::respond::{Failure, RequestId, add_timing, respond};
+use crate::respond::{Failure, RequestId, add_timings, respond};
 use crate::send::{self, Batch, Send, Submission};
 use crate::server::Peer;
 use crate::{clock, config};
@@ -49,7 +50,7 @@ const SEND_EMAIL: Route = Route {
     operation_id: "sendEmail",
     method: "POST",
     path: "/v1/emails/send",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes; or with NIGHTMAIL_RS_SENDS=hosted-screened (a Hosted installation sending live, screened mail): the same requests whose sender, subject and text are ASCII and whose sender is not under the built-in domain",
 };
 const SEND_EMAIL_BATCH: Route = Route {
     operation_id: "sendEmailBatch",
@@ -161,6 +162,8 @@ const HEAD_BYTES: usize = 15_000;
 pub struct Owned {
     pub db: Database,
     pub settings: config::Owned,
+    /// The Hosted send, with NIGHTMAIL_RS_SENDS=hosted-screened and a classifier Rust screens with.
+    pub hosted: Option<Hosted>,
     pub admission: Admission,
     pub failures: Failures,
     /// The requests answered, for health_minutes.
@@ -172,9 +175,18 @@ pub struct Owned {
 }
 
 impl Owned {
-    pub fn new(settings: config::Owned) -> Option<Self> {
+    /// `env` is the environment the settings were loaded from: the classifier's are read again, never kept with them.
+    pub fn new(
+        settings: config::Owned,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Option<Self> {
+        let hosted = match settings.hosted.clone() {
+            Some(hosted) => Hosted::start(hosted, env).ok()?,
+            None => None,
+        };
         Some(Self {
             db: Database::new(&settings.connection)?,
+            hosted,
             settings,
             admission: Admission::default(),
             failures: Failures::default(),
@@ -190,8 +202,7 @@ impl Owned {
     /// start-up.
     pub fn start(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<Option<&'static str>>> {
         let owned = self.clone();
-        self.settings
-            .sends
+        (self.settings.sends || self.hosted.is_some())
             .then(|| tokio::spawn(async move { admit::check_jit(&owned.db).await }))
     }
 }
@@ -244,6 +255,11 @@ async fn guarded(
         && let Some(head) = send_head(&request)
     {
         return send_email(proxy, owned, peer, started, guard, head, request).await;
+    }
+    if owned.hosted.is_some()
+        && let Some(head) = send_head(&request).filter(|head| head.sending == Sending::One)
+    {
+        return send_hosted(proxy, owned, peer, started, guard, head, request).await;
     }
     let Some(target) = get_email_target(&request) else {
         return pass_through(proxy, owned, peer, &guard, request).await;
@@ -384,6 +400,70 @@ async fn send_email(
     }
 }
 
+/// POST /v1/emails/send with an owned head on a Hosted installation: the body is read whole, then either this server
+/// answers it (hosted.rs) or, before any statement, the request passes through with the bytes already read, unchanged.
+/// Once the key's statement is sent nothing passes through.
+async fn send_hosted(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    started: Instant,
+    guard: Guard,
+    head: SendHead,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match read_whole(body, head.length, owned.body_deadline).await {
+        Ok(bytes) => bytes,
+        Err(rest) => {
+            return pass_through(proxy, owned, peer, &guard, Request::from_parts(parts, rest))
+                .await;
+        }
+    };
+    let send = owned.hosted.as_ref().and_then(|hosted| {
+        send::owned(&bytes, head.idempotency_key.as_deref()).filter(|send| hosted.owns(send))
+    });
+    let Some(send) = send else {
+        return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
+    };
+    let verdict = match guard.verdict(owned) {
+        Ok(verdict) => verdict,
+        Err(refused) => return *refused,
+    };
+    let request_id = RequestId::new();
+    // A task of its own: a client that goes away stops neither the send nor its answer's line, count and wake.
+    let answer = {
+        let (owned, guard, key_hash) = (owned.clone(), guard.clone(), head.key_hash);
+        async move {
+            let hosted = owned.hosted.as_ref()?;
+            let answer = hosted
+                .send(&owned.db, &owned.settings, &key_hash, &send, &request_id)
+                .await;
+            let unauthorized = matches!(&answer.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
+            if unauthorized && verdict == Verdict::Counted {
+                owned.failures.failed((owned.clock)(), &guard.peer_hash);
+            }
+            let response = finish_steps(
+                &SEND_ANSWERS,
+                &request_id,
+                started,
+                (answer.workspace.as_deref(), &answer.steps),
+                &answer.result,
+                &owned.health,
+            );
+            if let Some(wake) = answer.wake {
+                tokio::spawn(wake_dispatcher(owned.clone(), vec![wake], request_id));
+            }
+            Some(response)
+        }
+    };
+    match tokio::spawn(answer).await {
+        Ok(Some(response)) => response,
+        // The task died, or (never) the mode is off: this server's to answer all the same.
+        Ok(None) | Err(_) => finish(&SEND_ANSWERS, &request_id, started, None, &owned.health),
+    }
+}
+
 /// The request again, with the body that was read.
 fn buffered(parts: Parts, bytes: Bytes) -> Request {
     Request::from_parts(parts, Body::from(bytes))
@@ -430,7 +510,17 @@ async fn admitted(
 /// The lines it wrote (0 or 1), for tests.
 async fn wake_dispatcher(owned: Arc<Owned>, keys: Vec<String>, request_id: RequestId) -> usize {
     let (kept, dropped) = notifiable(keys);
-    let failed = !kept.is_empty() && owned.db.send_wake(&kept).await.is_err();
+    let failed = match &owned.hosted {
+        // TypeScript's own statement, one region's.
+        Some(_) => {
+            let mut failed = false;
+            for key in &kept {
+                failed |= owned.db.hosted_wake(key).await.is_err();
+            }
+            failed
+        }
+        None => !kept.is_empty() && owned.db.send_wake(&kept).await.is_err(),
+    };
     if dropped || failed {
         let fields = vec![
             ("requestId", request_id.to_string().into()),
@@ -464,21 +554,40 @@ fn finish(
     outcome: Option<Outcome>,
     health: &Counters,
 ) -> Response {
-    let died = Err(Failure::internal());
-    let (result, workspace, timing) = match &outcome {
-        Some(outcome) => (
+    match &outcome {
+        Some(outcome) => finish_steps(
+            answering,
+            request_id,
+            started,
+            (
+                outcome.workspace.as_deref(),
+                &[(answering.timing, outcome.timing)],
+            ),
             &outcome.result,
-            outcome.workspace.as_deref(),
-            Some(outcome.timing),
+            health,
         ),
-        None => (&died, None, None),
-    };
+        None => {
+            let died = Err(Failure::internal());
+            finish_steps(answering, request_id, started, (None, &[]), &died, health)
+        }
+    }
+}
+
+/// The same, with every step the request timed. Server-Timing is an accepted key's only.
+fn finish_steps(
+    answering: &Answering,
+    request_id: &RequestId,
+    started: Instant,
+    (workspace, steps): (Option<&str>, &[(&'static str, Duration)]),
+    result: &Result<String, Failure>,
+    health: &Counters,
+) -> Response {
     let mut response = match result {
         Ok(body) => respond(answering.success, request_id, body.clone()),
         Err(failure) => failure.response(request_id),
     };
-    if let (Some(_), Some(took)) = (workspace, timing) {
-        add_timing(&mut response, answering.timing, took);
+    if workspace.is_some() && !steps.is_empty() {
+        add_timings(&mut response, steps);
     }
     let line = RequestLine {
         request_id,
@@ -488,7 +597,7 @@ fn finish(
         took: started.elapsed(),
         failure: result.as_ref().err(),
         workspace,
-        timing: timing.map(|took| (answering.timing, took)),
+        steps,
     };
     line.write();
     health.count(
@@ -743,12 +852,25 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
+With NIGHTMAIL_RS_SENDS=hosted-screened, sendEmail runs TypeScript's own statements, in its order and transactions, around
+the classifier (gateway/api/fixtures/hosted). Once the key's statement has run the request is answered here, every refusal
+and the daily limit's notice included: the minute budget is charged once. Its stated differences:
+- `warnings` as above.
+- A statement ends after 15 seconds (the admission's transaction as a whole) with 503 DATABASE_UNAVAILABLE, where
+  TypeScript waits for as long as it runs.
+- A key an approval made is checked by getEmail's statement for such keys, not by TypeScript's own text.
+- The call records of one request are written together, its own and no other request's; records not written within 2.5
+  seconds are dropped with a line, as TypeScript drops them.
+- The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.
+
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
 ";
 
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod hosted_tests;
 #[cfg(test)]
 mod send_tests;
 
@@ -1085,6 +1207,8 @@ pub(crate) mod tests {
         pub(crate) body_deadline: Duration,
         /// The minute now, as the guards read it.
         pub(crate) clock: fn() -> u64,
+        /// The Hosted send (with `sends` off).
+        pub(crate) hosted: Option<Hosted>,
     }
 
     impl Default for Options {
@@ -1094,6 +1218,7 @@ pub(crate) mod tests {
                 checkout: Duration::from_secs(10),
                 body_deadline: BODY_DEADLINE,
                 clock: || 7,
+                hosted: None,
             }
         }
     }
@@ -1151,6 +1276,7 @@ pub(crate) mod tests {
             multi_tenant: false,
             allowed_subjects: vec!["s".into()],
             sends: options.sends,
+            hosted: None,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -1160,6 +1286,7 @@ pub(crate) mod tests {
         };
         let owned = Arc::new(Owned {
             db: database(postgres).with_checkout(options.checkout),
+            hosted: options.hosted,
             settings,
             admission: Admission::default(),
             failures: Failures::default(),

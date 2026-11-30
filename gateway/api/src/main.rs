@@ -3,13 +3,10 @@
 
 mod admit;
 mod auth;
-// The hosted screen's classifier client: the send flow that uses it comes next.
+// Some of both modules' accessors are read only by their tests.
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "used by the hosted screened send flow, a later step"
-    )
+    expect(dead_code, reason = "accessors the fixture tests read")
 )]
 mod classify;
 mod clock;
@@ -18,14 +15,14 @@ mod db;
 mod emails;
 mod guard;
 mod health;
+mod hosted;
 mod log;
 mod proxy;
 mod respond;
 mod routes;
-// The hosted screened send's pure part: the classifier client, the statements and the route that use it come next.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the hosted screened route, a later step")
+    expect(dead_code, reason = "accessors the fixture tests read")
 )]
 mod screen;
 mod send;
@@ -101,7 +98,11 @@ fn check_statements() -> Result<(), Stopped> {
         .ok_or(config::Invalid("DATABASE_URL"))?;
     block_on(async {
         let database = db::Database::new(&connection).ok_or("STARTUP_FAILED")?;
-        database.check().await.map_err(|failed| {
+        let checked = match database.check().await {
+            Ok(()) => database.check_hosted().await,
+            failed => failed,
+        };
+        checked.map_err(|failed| {
             println!("{failed}");
             "STATEMENT_REFUSED".into()
         })
@@ -122,7 +123,7 @@ async fn run(config: config::Config) -> Result<(), Stopped> {
     let proxy = proxy::Proxy::new(&config);
     let owned = match config.owned {
         Some(settings) => Some(Arc::new(
-            routes::Owned::new(settings).ok_or("STARTUP_FAILED")?,
+            routes::Owned::new(settings, |name| env::var_os(name)).ok_or("STARTUP_FAILED")?,
         )),
         None => None,
     };

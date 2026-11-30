@@ -12,6 +12,7 @@ use json::Json;
 use serde_json::Value;
 
 use crate::auth::digest;
+use crate::screen::Mail;
 
 /// The largest body Rust reads: 64 KiB. A larger one passes through unread.
 pub(crate) const MAX_BODY: usize = 64 * 1024;
@@ -276,16 +277,77 @@ impl Send {
         member(out, "id", id);
         out.push_str(",\"snapshot\":");
         self.snapshot(out, copies);
-        out.push_str(
-            ",\"screened\":true,\"count_screened\":false,\"marketing\":false,\"destinations\":[",
-        );
-        for (i, address) in self.recipients().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            string_json(out, &address.to_ascii_lowercase());
+        out.push_str(",\"screened\":true,\"count_screened\":false");
+        self.row_end(out);
+    }
+
+    /// The rest of a row, after its flags.
+    fn row_end(&self, out: &mut String) {
+        out.push_str(",\"marketing\":false,\"destinations\":");
+        strings_json(out, &self.destinations());
+        out.push_str(",\"reply_authors\":[]}");
+    }
+
+    /// The rows parameter of the Hosted admission: this send's one row with the flags and the verdict of its own screen
+    /// (screen.rs Outcome row_flags and screen_verdict), and nothing assumed. `verdict` is snapshot.screenVerdict as JSON.
+    pub(crate) fn judged_rows(
+        &self,
+        id: &str,
+        screened: bool,
+        count_screened: bool,
+        verdict: Option<&str>,
+    ) -> String {
+        let mut out = String::from("[{\"ord\":0");
+        member(&mut out, "id", id);
+        out.push_str(",\"snapshot\":");
+        self.snapshot(&mut out, false);
+        if let Some(verdict) = verdict {
+            // Inside the snapshot, after its last key.
+            out.pop();
+            out.push_str(",\"screenVerdict\":");
+            out.push_str(verdict);
+            out.push('}');
         }
-        out.push_str("],\"reply_authors\":[]}");
+        out.push_str(&format!(
+            ",\"screened\":{screened},\"count_screened\":{count_screened}"
+        ));
+        self.row_end(&mut out);
+        out.push(']');
+        out
+    }
+
+    /// Every recipient lower-cased, in to, cc, bcc order.
+    pub(crate) fn destinations(&self) -> Vec<String> {
+        self.recipients()
+            .map(|address| address.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Every recipient as sent, in to, cc, bcc order.
+    pub(crate) fn recipients_as_sent(&self) -> Vec<&str> {
+        self.recipients().map(String::as_str).collect()
+    }
+
+    /// The sender's host, lower-cased.
+    pub(crate) fn sender_host(&self) -> String {
+        let host = self.from.rsplit_once('@').map_or("", |(_, host)| host);
+        host.to_ascii_lowercase()
+    }
+
+    /// Whether admission counts the mail as bulk (front-door.ts directMessages marketing).
+    pub(crate) fn is_bulk(&self) -> bool {
+        self.bulk()
+    }
+
+    /// What the Hosted screen reads of this send.
+    pub(crate) fn screened_mail(&self) -> Mail<'_> {
+        Mail {
+            from: &self.from,
+            from_name: self.from_name.as_deref(),
+            subject: &self.subject,
+            text: &self.text,
+            recipients: self.billable(),
+        }
     }
 
     /// front-door.ts structuredSnapshot, with bulk as directMessages sets it, keys in TypeScript's order.
@@ -384,16 +446,20 @@ impl Send {
 
     /// The mails array of the admission statement's policy parameter (front-door.ts admissionMails).
     pub(crate) fn policy_mails(&self) -> String {
+        self.measured_policy_mails(false)
+    }
+
+    /// The same for a send the screen measured: whether it is too large to screen.
+    pub(crate) fn measured_policy_mails(&self, oversize: bool) -> String {
         let mut out = String::from("[");
-        self.policy_mail(&mut out);
+        self.policy_mail(&mut out, oversize);
         out.push(']');
         out
     }
 
-    fn policy_mail(&self, out: &mut String) {
-        let host = self.from.rsplit_once('@').map_or("", |(_, host)| host);
+    fn policy_mail(&self, out: &mut String, oversize: bool) {
         out.push_str("{\"host\":");
-        string_json(out, &host.to_ascii_lowercase());
+        string_json(out, &self.sender_host());
         if let Some(region) = &self.region {
             member(out, "region", region);
         }
@@ -401,7 +467,8 @@ impl Send {
         let body_bytes = self.text.len() + self.subject.len();
         out.push_str(",\"kind\":\"transactional\",\"attachments\":[],\"bodyBytes\":");
         out.push_str(&body_bytes.to_string());
-        out.push_str(",\"duplicate\":false,\"invalid\":false,\"oversize\":false}");
+        out.push_str(",\"duplicate\":false,\"invalid\":false,\"oversize\":");
+        out.push_str(if oversize { "true}" } else { "false}" });
     }
 
     /// The policy parameter's billable: every recipient in to, cc and bcc, duplicates counted (hostedCost).
@@ -424,6 +491,32 @@ impl Send {
     /// The same for a replayed receipt that says whether it was simulated: a key first used while this installation sent
     /// live mail keeps the receipt it got then.
     pub(crate) fn response_as(&self, id: &str, simulated: bool) -> String {
+        self.with_warnings(receipt(id, simulated))
+    }
+
+    /// The 202 body replaying what a Hosted send stored: {id, status: "queued", simulated} with or without
+    /// screen: {status: "passed" | "skipped"}, and nothing else (routes.ts SingleReceipt: screen before warnings).
+    pub(crate) fn replayed_hosted(&self, stored: &Value) -> Option<String> {
+        if let Some((id, simulated)) = plain_receipt(stored) {
+            return Some(self.response_as(id, simulated));
+        }
+        let mut plain = stored.as_object()?.clone();
+        let screen = plain.remove("screen")?;
+        let screen = screen.as_object().filter(|screen| screen.len() == 1)?;
+        let status = screen.get("status")?.as_str()?;
+        if !["passed", "skipped"].contains(&status) {
+            return None;
+        }
+        let plain = Value::Object(plain);
+        let (id, simulated) = plain_receipt(&plain)?;
+        let mut out = receipt(id, simulated);
+        out.pop();
+        out.push_str(&format!(",\"screen\":{{\"status\":\"{status}\"}}}}"));
+        Some(self.with_warnings(out))
+    }
+
+    /// A receipt with this send's warnings, if any.
+    fn with_warnings(&self, mut out: String) -> String {
         let mut warnings = String::new();
         for email in self.recipients() {
             let Some((risk, suggestion)) = hygiene::classify(email) else {
@@ -443,7 +536,6 @@ impl Send {
             }
             warnings.push('}');
         }
-        let mut out = receipt(id, simulated);
         if !warnings.is_empty() {
             // Before the receipt's closing brace: SingleReceipt's keys in schema order, warnings last.
             out.pop();
@@ -591,7 +683,7 @@ impl Submission for Batch {
             if i > 0 {
                 out.push(',');
             }
-            item.policy_mail(&mut out);
+            item.policy_mail(&mut out, false);
         }
         out.push(']');
         out

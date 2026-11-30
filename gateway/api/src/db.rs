@@ -24,6 +24,8 @@ use crate::emails::{Found, MailRow, strings};
 use crate::health;
 use crate::respond::Failure;
 
+pub(crate) mod hosted;
+
 /// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -426,7 +428,18 @@ impl Database {
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Failure> {
         let connection = self.connection().await?;
-        let rows = match self.statements {
+        let rows = self.send(&connection, statement, values).await;
+        settled(connection, rows)
+    }
+
+    /// The statement on this connection, as NIGHTMAIL_DB_STATEMENTS says.
+    async fn send(
+        &self,
+        connection: &Object,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, Error> {
+        match self.statements {
             Statements::Unnamed => {
                 let typed: Vec<_> = values
                     .iter()
@@ -439,20 +452,12 @@ impl Database {
                 let prepared = connection
                     .prepare_typed_cached(statement.sql, statement.params)
                     .await;
-                let rows = match prepared {
+                match prepared {
                     Ok(prepared) => connection.query(&prepared, values).await,
                     Err(error) => Err(error),
-                };
-                // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
-                // every later use of the connection would fail the same way.
-                let unknown = rows.as_ref().err().and_then(Error::code);
-                if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-                    drop(Object::take(connection));
                 }
-                rows
             }
-        };
-        rows.map_err(|error| failure(&error))
+        }
     }
 
     pub async fn key_get_email(
@@ -579,10 +584,20 @@ impl Database {
 
     /// Has Postgres check every statement against its schema; the failing one's name and SQLSTATE.
     pub async fn check(&self) -> Result<(), String> {
+        self.check_each(&statements()).await
+    }
+
+    /// The same for the statements of the Hosted send.
+    pub async fn check_hosted(&self) -> Result<(), String> {
+        self.check_each(&hosted::statements()).await?;
+        self.check_each(&hosted::side_effects()).await
+    }
+
+    async fn check_each(&self, statements: &[&Statement]) -> Result<(), String> {
         let code = |failure: Failure| failure.database_code.unwrap_or_else(|| "-----".into());
         let connection = self.connection().await;
         let connection = connection.map_err(|failed| format!("connect {}", code(failed)))?;
-        for statement in statements() {
+        for statement in statements {
             let prepared = connection.prepare_typed(statement.sql, statement.params);
             prepared
                 .await
@@ -602,6 +617,16 @@ fn tls(roots: RootCertStore) -> Option<ClientConfig> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Some(config)
+}
+
+/// A statement's rows, its connection given back, or closed when the server no longer knows a statement this connection's
+/// cache holds (a pooler that does not track them): every later use of it would fail the same way.
+fn settled(connection: Object, rows: Result<Vec<Row>, Error>) -> Result<Vec<Row>, Failure> {
+    let unknown = rows.as_ref().err().and_then(Error::code);
+    if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
+        drop(Object::take(connection));
+    }
+    rows.map_err(|error| failure(&error))
 }
 
 fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {

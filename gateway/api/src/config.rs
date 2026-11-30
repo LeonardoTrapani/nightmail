@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use axum::http::uri::{Authority, Uri};
 use serde_json::Value;
+
+use crate::hosted;
 use tokio_postgres::config::{Host, SslMode, SslNegotiation};
 use tokio_rustls::rustls::pki_types::ServerName;
 
@@ -30,6 +32,8 @@ pub struct Owned {
     pub allowed_subjects: Vec<String>,
     /// NIGHTMAIL_RS_SENDS=self-hosted-simulated: this server answers the sends it owns (routes.rs).
     pub sends: bool,
+    /// NIGHTMAIL_RS_SENDS=hosted-screened: the same on a Hosted installation (hosted.rs).
+    pub hosted: Option<hosted::Settings>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -154,7 +158,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         }
     }
     let connection = Connection::load(&env)?;
-    let sends = sends(&env, connection.is_some())?;
+    let hosted = hosted::Settings::load(&env, connection.is_some())?;
+    let sends = hosted.is_none() && sends(&env, connection.is_some())?;
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -162,6 +167,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         multi_tenant,
         allowed_subjects,
         sends,
+        hosted,
     }))
 }
 

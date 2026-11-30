@@ -191,7 +191,7 @@ enum Read {
         result: Result<String, Failure>,
         wake: Vec<String>,
         /// A line to write: its code and the refusal code behind it.
-        note: Option<(&'static str, Option<String>)>,
+        note: Option<Note>,
     },
 }
 
@@ -295,7 +295,7 @@ pub async fn check_jit(db: &Database) -> Option<&'static str> {
 }
 
 /// JavaScript's truthiness of a JSON value (absent is undefined).
-fn truthy(value: Option<&Value>) -> bool {
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -320,15 +320,28 @@ fn replay(
     mails: &dyn Submission,
     now_ms: i64,
 ) -> Result<String, Failure> {
-    let conflict = StatusCode::CONFLICT;
-    if truthy(state.get("busy")) {
-        return Err(in_progress());
-    }
     // TypeScript compares with this request's hash, or null without a key.
     let hash = mails
         .key()
         .map_or(Value::Null, |_| mails.request_hash().into());
-    if state.get("hash") != Some(&hash) {
+    // A receipt as this route claims it (a send's, or a batch's list of exactly one per mail), and nothing else: any
+    // other stored result is not guessed at.
+    stored(state, &hash, now_ms)?
+        .and_then(|stored| mails.replayed(stored))
+        .ok_or_else(Failure::internal)
+}
+
+/// core/idempotency.ts replay: the result a finished request stored, or the refusal of every other state.
+pub(crate) fn stored<'s>(
+    state: &'s Map<String, Value>,
+    hash: &Value,
+    now_ms: i64,
+) -> Result<Option<&'s Value>, Failure> {
+    let conflict = StatusCode::CONFLICT;
+    if truthy(state.get("busy")) {
+        return Err(in_progress());
+    }
+    if state.get("hash") != Some(hash) {
         let message = "This Idempotency-Key was already used with a different request. Use a new key for a new request.";
         return Err(Failure::known(conflict, "IDEMPOTENCY_CONFLICT", message));
     }
@@ -371,16 +384,12 @@ fn replay(
         }
         return Err(in_progress());
     }
-    // A receipt as this route claims it (a send's, or a batch's list of exactly one per mail), and nothing else: any
-    // other stored result is not guessed at.
-    stored
-        .and_then(|stored| mails.replayed(stored))
-        .ok_or_else(Failure::internal)
+    Ok(stored)
 }
 
 /// The codes api/src/sending/admission.ts refusal answers. Those this mode reaches are reproduced below; the others
 /// cannot be reached here, and would be answered 500 if they were.
-const TYPESCRIPT_REFUSALS: [&str; 40] = [
+pub(crate) const TYPESCRIPT_REFUSALS: [&str; 40] = [
     "BALANCE_EXHAUSTED",
     "HOSTED_SENDING_PAUSED",
     "MARKETING_HELD",
@@ -423,15 +432,18 @@ const TYPESCRIPT_REFUSALS: [&str; 40] = [
     "CONTENT_TOO_LARGE_TO_SCREEN",
 ];
 
+/// A line a refusal writes: its code and the refusal code behind it.
+pub(crate) type Note = (&'static str, Option<String>);
+
 /// admission.ts refusal for a decision that refused, as the self-hosted simulated mode reaches them (spec 5.10). Nothing
 /// was admitted: send_admission deleted the claim it made, for every mail of a batch. In a batch, a refusal of one mail
 /// names it (refusal's item(): the field becomes emails.<item>.<field>); a batch-wide one (the pending cap, region
 /// settings) has no item and names none.
-fn refusal(
+pub(crate) fn refusal(
     decision: &Map<String, Value>,
     batch: bool,
     count: usize,
-) -> (Failure, Option<(&'static str, Option<String>)>) {
+) -> (Failure, Option<Note>) {
     let code = decision.get("code");
     // d.item as admission.ts reads it: absent, or the mail's index send_admission counts from 0. One that names no mail
     // of this request is never echoed (TypeScript does not check; send_admission never returns one).
@@ -532,7 +544,7 @@ fn refusal(
 }
 
 /// A refusal TypeScript knows that this mode does not reach: answered as an unexpected failure, and written down.
-fn unreproduced(code: &str) -> (Failure, Option<(&'static str, Option<String>)>) {
+pub(crate) fn unreproduced(code: &str) -> (Failure, Option<Note>) {
     // The code comes from the database: written only when it reads as a refusal code, as the unknown-code branch does.
     let note = (
         "ADMISSION_REFUSAL_UNREPRODUCED",
@@ -542,7 +554,7 @@ fn unreproduced(code: &str) -> (Failure, Option<(&'static str, Option<String>)>)
 }
 
 /// A code fit for a log line: upper-case letters, digits and underscores, as every refusal code is.
-fn plain_code(text: &str) -> bool {
+pub(crate) fn plain_code(text: &str) -> bool {
     (1..=64).contains(&text.len())
         && text
             .bytes()
@@ -551,7 +563,11 @@ fn plain_code(text: &str) -> bool {
 
 /// front-door.ts recipientIneligibleError: the first recipient named, every one in details in (item, position) order. In
 /// a batch the field names the first one's item (emails.<ord>.to) and each detail its index.
-fn recipient_ineligible(rows: &[Value], batch: bool, count: usize) -> Result<String, Failure> {
+pub(crate) fn recipient_ineligible(
+    rows: &[Value],
+    batch: bool,
+    count: usize,
+) -> Result<String, Failure> {
     let mut details = Vec::with_capacity(rows.len());
     for row in rows {
         let (Some(email), Some(reason)) = (
@@ -603,7 +619,7 @@ fn in_request(index: &Value, count: usize) -> Option<u16> {
 /// seen first; server.ts: pg_notify of dispatchWakeKey). The account is the connection of the last mail that has one
 /// (front-door.ts dispatchAccount); none on a self-hosted installation. A mail whose decision names no region is not
 /// woken for (the dispatcher's poll finds it).
-fn wake_keys(decision: &Map<String, Value>) -> Vec<String> {
+pub(crate) fn wake_keys(decision: &Map<String, Value>) -> Vec<String> {
     let mails = decision
         .get("mails")
         .and_then(Value::as_array)

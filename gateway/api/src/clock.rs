@@ -37,6 +37,23 @@ pub fn ms_from_json(text: &str) -> Option<i64> {
     ms_from_postgres(&bytes)
 }
 
+/// `new Date(ms).toISOString()` and `.toUTCString()`.
+pub fn iso_and_http_date(ms: i64) -> Option<(String, String)> {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let iso = iso(ms)?;
+    let days = ms.div_euclid(DAY_MS);
+    let (_, month, day) = civil_from_days(days);
+    // 1 January 1970 was a Thursday.
+    let weekday = DAYS.get(usize::try_from(days.rem_euclid(7)).ok()?)?;
+    let month = MONTHS.get(usize::try_from(month - 1).ok()?)?;
+    let (year, time) = (iso.get(..4)?, iso.get(11..19)?);
+    let http = format!("{weekday}, {day:02} {month} {year} {time} GMT");
+    Some((iso, http))
+}
+
 fn ms_from_postgres(bytes: &[u8]) -> Option<i64> {
     let number = |at: usize, length: usize| -> Option<i64> {
         let digits = bytes.get(at..at + length)?;

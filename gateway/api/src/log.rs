@@ -68,8 +68,8 @@ pub struct RequestLine<'a> {
     pub failure: Option<&'a Failure>,
     /// Once the key was accepted.
     pub workspace: Option<&'a str>,
-    /// What the request's statement took, by the name TypeScript times it under.
-    pub timing: Option<(&'static str, Duration)>,
+    /// What the request's steps took, by the names TypeScript times them under, in the order they first ran.
+    pub steps: &'a [(&'static str, Duration)],
 }
 
 const SLOW_MS: u128 = 2000;
@@ -120,9 +120,11 @@ impl RequestLine<'_> {
         }
         let principal = self.workspace.map_or("anonymous", |_| "apiKey");
         fields.push(("principal", principal.into()));
-        if let Some((name, took)) = self.timing {
+        if !self.steps.is_empty() {
             let mut timings = serde_json::Map::new();
-            timings.insert(name.to_owned(), millis(took));
+            for (name, took) in self.steps {
+                timings.insert((*name).to_owned(), millis(*took));
+            }
             fields.push(("timings", timings.into()));
         }
         if sampled {
@@ -245,7 +247,7 @@ mod tests {
             took: Duration::from_millis(ms),
             failure,
             workspace,
-            timing: Some(("budget-db", Duration::from_micros(timing_us))),
+            steps: &[("budget-db", Duration::from_micros(timing_us))],
         };
         let (level, fields) = request.fields()?;
         let text = line(level, Some("0123456789ab"), fields).unwrap();
@@ -288,7 +290,7 @@ mod tests {
             took: Duration::from_millis(3),
             failure: Some(&failure),
             workspace: Some("ws_1"),
-            timing: Some(("admit-db", Duration::from_micros(2_340))),
+            steps: &[("admit-db", Duration::from_micros(2_340))],
         };
         let (level, fields) = line.fields().unwrap();
         let text = line_text(level, fields);

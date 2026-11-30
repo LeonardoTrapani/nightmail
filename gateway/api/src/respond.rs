@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::http::header::{HeaderName, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -79,7 +79,7 @@ pub const SEND_EMAIL_ON: Required = Required {
     header: "send_email=on",
 };
 
-/// One refusal or failure (api/src/core/errors.ts ApiError).
+/// One refusal or failure (api/src/core/errors.ts ApiError). Kept under 128 bytes: what few of them have is in details.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
     pub status: StatusCode,
@@ -147,7 +147,11 @@ impl Failure {
                 request_id: request_id.to_string(),
                 retryable: self.retryable,
                 field: self.field_path(),
-                details: self.details.as_deref(),
+                reset_at: self.later().and_then(|later| later.reset_at.as_deref()),
+                details: self
+                    .details
+                    .as_deref()
+                    .filter(|_| self.later().is_none_or(|later| !later.details.is_empty())),
                 required: self.required.map(|required| Needs {
                     permission: required.permission,
                     level: required.level,
@@ -155,6 +159,13 @@ impl Failure {
             },
         };
         serde_json::to_string(&envelope).unwrap_or_default()
+    }
+
+    fn later(&self) -> Option<&Later> {
+        match self.details.as_deref() {
+            Some(Details::Later(later)) => Some(later),
+            _ => None,
+        }
     }
 
     /// The field as the answer names it: a batch item's is prefixed with emails.<item>.
@@ -180,6 +191,11 @@ impl Failure {
         if let Some(after) = self.retry_after {
             headers.insert(RETRY_AFTER, HeaderValue::from_static(after));
         }
+        if let Some(later) = self.later()
+            && let Ok(after) = HeaderValue::from_str(&later.after)
+        {
+            headers.insert(RETRY_AFTER, after);
+        }
         if let Some(required) = self.required {
             let needed = HeaderValue::from_static(required.header);
             headers.insert(REQUIRED_PERMISSION, needed);
@@ -203,6 +219,8 @@ struct ErrorBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     field: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reset_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<&'a Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required: Option<Needs>,
@@ -218,6 +236,43 @@ pub enum Details {
     Recipients(Vec<Recipient>),
     /// CONTENT_TOO_LARGE_TO_SCREEN's measure (classifier.ts tooLarge), keys in TypeScript's order.
     Screened(Vec<ScreenedSize>),
+    /// Objects whose keys keep the order given.
+    Ordered(Vec<Keys>),
+    /// When the refused capacity opens, with the details beside it, if any.
+    Later(Later),
+}
+
+/// When refused capacity opens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Later {
+    /// error.resetAt, ISO 8601.
+    pub reset_at: Option<String>,
+    /// Retry-After: resetAt as an HTTP date, else whole seconds (app.ts onError).
+    pub after: String,
+    pub details: Vec<Keys>,
+}
+
+impl Serialize for Later {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.details.serialize(serializer)
+    }
+}
+
+/// An object's keys and values, written in this order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keys(pub Vec<(&'static str, Member)>);
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Member {
+    Value(Value),
+    Object(Keys),
+}
+
+impl Serialize for Keys {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key, value)| (key, value)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -252,9 +307,14 @@ pub fn respond(status: StatusCode, request_id: &RequestId, body: String) -> Resp
     (status, SECURITY_HEADERS, headers, body).into_response()
 }
 
-/// What the request's statement took, for an authenticated caller: one Server-Timing entry named as TypeScript names it.
-pub fn add_timing(response: &mut Response, name: &str, took: Duration) {
-    if let Ok(value) = HeaderValue::from_str(&format!("{name};dur={}", tenths(took))) {
+/// What each of the request's steps took, for an authenticated caller: Server-Timing entries named as TypeScript names
+/// them, in the order they first ran.
+pub fn add_timings(response: &mut Response, steps: &[(&str, Duration)]) {
+    let entries: Vec<String> = steps
+        .iter()
+        .map(|(name, took)| format!("{name};dur={}", tenths(*took)))
+        .collect();
+    if let Ok(value) = HeaderValue::from_str(&entries.join(", ")) {
         response.headers_mut().insert(SERVER_TIMING, value);
     }
 }
@@ -317,7 +377,7 @@ mod tests {
         let mut failure = Failure::internal().retry("1");
         failure.required = Some(&SENT_MAIL_READ);
         let mut response = failure.response(&id);
-        add_timing(&mut response, "budget-db", Duration::from_micros(1950));
+        add_timings(&mut response, &[("budget-db", Duration::from_micros(1950))]);
         assert_eq!(header(&response, "retry-after").as_deref(), Some("1"));
         assert_eq!(
             header(&response, "nightmail-required-permission").as_deref(),
