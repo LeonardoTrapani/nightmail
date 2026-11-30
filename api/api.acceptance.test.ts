@@ -800,10 +800,16 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
     assert.deepEqual({ ...listed, annotations: undefined }, { ...tool, annotations: undefined }, tool.name);
   }
   for (const {name,action,operation} of resourceInventory()) {
-    const schema = plain.find(t=>t.name===name)!.inputSchema as Json;
-    // A resource with one action (sendFeedback) lists that action's arguments without a branch.
-    const branch = schema.oneOf ? schema.oneOf.find((v:Json)=>v.properties.action.const===action) : schema;
-    assert.ok(branch, `${name}.${action}`); assert.deepEqual(branch.required ?? [], catalog.get(operation)!.tool.inputSchema.required ?? []);
+    const schema = plain.find(t=>t.name===name)!.inputSchema as Json, required: string[] = catalog.get(operation)!.tool.inputSchema.required ?? [];
+    // A resource with one action (sendFeedback) lists that action's arguments, with their required list. Any other names each
+    // action's arguments in its action argument's description: every required one, as name or name.field, and confirm.
+    if (!schema.properties.action) assert.deepEqual(schema.required ?? [], required, `${name}.${action}`);
+    else {
+      assert.ok(schema.properties.action.enum.includes(action), `${name}.${action}`);
+      const listed = (schema.properties.action.description ?? '').split('; ').find((x: string) => x.startsWith(action + ': '))?.slice(action.length + 2).split(', ') ?? [];
+      for (const k of required) assert.ok(listed.some((x: string) => x === k || x.startsWith(k + '.')), `${name}.${action} lists ${k}`);
+      for (const k of required) if (k !== 'confirm') assert.ok(schema.properties[k], `${name}.${action}: ${k} is a property`);
+    }
     // Every required field and required array item in the plain summary keeps a concrete schema (never empty {}).
     const checkReq = (node: Json, at: string) => {
       for (const req of (node?.required ?? []) as string[]) {
@@ -814,11 +820,148 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
         checkReq(prop, `${at}.${req}`);
       }
     };
-    checkReq(branch, `${name}.${action}`);
+    checkReq({ properties: schema.properties, required: required.filter(k => k !== 'confirm') }, `${name}.${action}`);
   }
   for (const tool of [...plain, ...[...catalog.values()].map(op=>op.tool)]) assert.ok(tool.description && tool.description.length <= 400, tool.name);
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+});
+/**
+ * What a tool's input schema must be for the model APIs agents run on to accept it, as their documentation and error
+ * messages state it (checked November 2026). Every listing (root rules):
+ * - MCP: inputSchema is an object schema (type "object"). https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-11-25/schema.ts
+ * - Anthropic Messages API: input_schema has type "object"; a 400 "input_schema does not support oneOf, allOf, or anyOf at
+ *   the top level" refuses a union at the root. https://platform.claude.com/docs/en/api/messages/create (Tool.input_schema),
+ *   https://github.com/anthropics/claude-code/issues/4886
+ * - OpenAI: "Root objects must not be anyOf and must be an object" (https://platform.openai.com/docs/guides/structured-outputs);
+ *   function parameters are refused with 400 "schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/'enum'/'not'
+ *   at the top level" (https://github.com/langchain-ai/langchainjs/issues/9804, https://github.com/openai/codex/issues/27877).
+ * The grouped listing (/mcp) is for any client, so it also keeps to the strictest of them (subset rules): Gemini's
+ * FunctionDeclaration.parameters, a 22-field OpenAPI 3.0 subset (https://ai.google.dev/api/caching#Schema). Its fields
+ * only, so no const, oneOf, allOf, $ref, $defs or additionalProperties; one type, required, from its Type list (a schema
+ * that is only an anyOf goes without); enum on strings only; an object lists its properties ("should be non-empty for
+ * OBJECT type", https://discuss.ai.google.dev/t/gemini-api-2-0-flash-exp-requires-non-empty-properties-for-open-ended-object-parameters/64086); required names its properties; property names as Gemini's
+ * parameter names (https://googleapis.github.io/dotnet-genai/api/Google.GenAI.Types.FunctionDeclaration.html).
+ * Refused here too, though no provider documents them: an empty anyOf or enum, anyOf beside other keywords, anyOf more than
+ * one level inside another, an array without items, and an action description over 1,024 characters (the length OpenAI
+ * allows a function's description; a property's has no limit we found).
+ * openMaps names, by full path, the arguments that are open maps by design (metadata, a recipe's params, a flow
+ * definition) and the one object kept short on purpose (a segment rule's nested rules, whole in describe_tool): no
+ * property list can describe them, so they are objects without properties, a known limit for Gemini.
+ */
+const GEMINI_SCHEMA_FIELDS = new Set(['type', 'format', 'title', 'description', 'nullable', 'enum', 'items', 'maxItems', 'minItems', 'properties', 'required', 'minProperties', 'maxProperties', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'example', 'anyOf', 'propertyOrdering', 'default']);
+function portableSchemaIssues(root: Json, at: string, rules: 'root' | 'subset', openMaps: ReadonlySet<string> = new Set()): string[] {
+  const issues: string[] = [];
+  if (root?.type !== 'object') issues.push(`${at}: type is ${JSON.stringify(root?.type)}, not object`);
+  for (const k of ['oneOf', 'anyOf', 'allOf', 'not', 'enum', 'const', 'if', 'then', 'else']) if (root && k in root) issues.push(`${at}: ${k} at the root`);
+  if (rules === 'root') return issues;
+  if ((root.properties?.action?.description ?? '').length > 1024) issues.push(`${at}: action description over 1,024 characters`);
+  const walk = (s: Json, path: string, unions: number) => {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return void issues.push(`${path}: not a schema`);
+    for (const k of Object.keys(s)) if (!GEMINI_SCHEMA_FIELDS.has(k)) issues.push(`${path}: ${k}`);
+    if (s.type === undefined ? !s.anyOf : !['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'].includes(s.type)) issues.push(`${path}: type ${JSON.stringify(s.type)}`);
+    if (s.enum && (s.type !== 'string' || !s.enum.length || !s.enum.every((v: unknown) => typeof v === 'string'))) issues.push(`${path}: enum ${JSON.stringify(s.enum)} of ${s.type}`);
+    if (s.anyOf && (!s.anyOf.length || Object.keys(s).length > 1)) issues.push(`${path}: anyOf empty or beside other keywords`);
+    if (s.anyOf && unions >= 2) issues.push(`${path}: anyOf inside two other anyOfs`);
+    if (s.type === 'array' && !s.items) issues.push(`${path}: array without items`);
+    if (s.type === 'object' && path !== at && !Object.keys(s.properties ?? {}).length && !openMaps.has(path)) issues.push(`${path}: object without properties`);
+    if ('properties' in s && (!s.properties || typeof s.properties !== 'object')) issues.push(`${path}: properties is not an object`);
+    for (const k of s.required ?? []) if (!Object.hasOwn(s.properties ?? {}, k)) issues.push(`${path}: required ${k} is not a property`);
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) issues.push(`${path}: property name ${k}`);
+      walk(v, `${path}.${k}`, unions);
+    }
+    if (s.items) walk(s.items, `${path}[]`, unions);
+    (s.anyOf ?? []).forEach((v: Json, i: number) => walk(v, `${path}|${i}`, unions + 1));
+  };
+  walk(root, at, 0);
+  return issues;
+}
+// A JSON Schema's $ref (missing: anything) and allOf folded in, for the samples below.
+function foldSchema(s: Json, defs: Json): Json {
+  if (!s || typeof s !== 'object') return {};
+  if (s.$ref) return foldSchema(defs[String(s.$ref).slice('#/$defs/'.length)], defs);
+  if (!Array.isArray(s.allOf)) return s;
+  const { allOf, ...rest } = s;
+  return allOf.map((m: Json) => foldSchema(m, defs)).reduce((into: Json, m: Json) => ({ ...into, ...m, properties: { ...into.properties, ...m.properties }, required: [...into.required ?? [], ...m.required ?? []] }), rest);
+}
+const SAMPLE_STRINGS = ['a', 'a1', 'ab-c', 'abc', 'A', '1', '42', 'a@example.com', 'https://example.com/a', '2026-12-01T00:00:00Z', '2026-12-01', 'example.com', 'a.example.com', 'usr_42', 'mbx_a', '#a1b2c3', 'a b', 'us-east-1', 'aqp_' + '0'.repeat(32)];
+// One value of a schema: required properties only, unless all is set, which adds every optional one down to depth 2.
+function sampleValue(s: Json, defs: Json, all = false, depth = 0): unknown {
+  s = foldSchema(s, defs);
+  if (s.const !== undefined) return s.const;
+  if (Array.isArray(s.enum) && s.enum.length) return s.enum.find((v: unknown) => v !== null) ?? s.enum[0];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) return sampleValue(variants.find((v: Json) => foldSchema(v, defs).type !== 'null') ?? variants[0], defs, all, depth);
+  const type = Array.isArray(s.type) ? s.type.find((t: string) => t !== 'null') ?? 'null' : s.type ?? (s.properties ? 'object' : s.items ? 'array' : 'string');
+  if (type === 'string') {
+    const fits = (x: string) => x.length >= (s.minLength ?? 0) && x.length <= (s.maxLength ?? Infinity) && (!s.pattern || new RegExp(s.pattern, 'u').test(x));
+    return SAMPLE_STRINGS.find(fits) ?? 'a'.repeat(Math.max(1, s.minLength ?? 1));
+  }
+  if (type === 'integer' || type === 'number') return Math.min(s.maximum ?? Infinity, s.minimum ?? (s.exclusiveMinimum !== undefined ? Math.floor(s.exclusiveMinimum) + 1 : 1));
+  if (type === 'boolean') return true;
+  if (type === 'null') return null;
+  if (type === 'array') return s.maxItems === 0 ? [] : Array.from({ length: Math.max(1, s.minItems ?? 1) }, (_, i) => { const v = sampleValue(s.items ?? {}, defs, all, depth); return typeof v === 'string' && s.uniqueItems && i ? v + i : v; });
+  if (type === 'object') return Object.fromEntries(Object.entries<Json>(s.properties ?? {}).filter(([k]) => (s.required ?? []).includes(k) || (all && depth <= 2)).map(([k, v]) => [k, sampleValue(v, defs, all, depth + 1)]));
+  return 'a';
+}
+// Values of a schema to try: the required-only value, then that value with one more part each: every optional property
+// of the objects down to depth 2 (the arguments, body's fields and theirs), every variant of a union, at any depth.
+function sampleValues(s: Json, defs: Json, depth = 0): unknown[] {
+  s = foldSchema(s, defs);
+  const out: unknown[] = [sampleValue(s, defs)];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) for (const v of variants) out.push(...sampleValues(v, defs, depth));
+  const type = Array.isArray(s.type) ? null : s.type ?? (s.properties ? 'object' : s.items ? 'array' : null);
+  if (Array.isArray(s.type)) for (const t of s.type) out.push(...sampleValues({ ...s, type: t }, defs, depth));
+  if (type === 'array' && s.items) for (const v of sampleValues(s.items, defs, depth)) out.push([v]);
+  if (type === 'object' && depth <= 2) {
+    const base = out[0] as Json;
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) for (const value of sampleValues(v, defs, depth + 1)) out.push({ ...base, [k]: value });
+  }
+  return [...new Map(out.map(v => [JSON.stringify(v), v])).values()].slice(0, 4000);
+}
+test('MCP: every listed input schema is one the model APIs accept: plain listing in their common subset, Code Mode at the root', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js');
+  const { resourceTools } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js'), { supportTools } = await import('./src/mcp/support.js');
+  // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
+  const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools];
+  const openMaps = new Set(['addresses.body.metadata', 'addresses.body.split|0.params', 'domains.body.metadata', 'rules.body.params', 'rules.body.senderLists', 'rules.body.recipe|0.params',
+    'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
+  // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset; staff sign-ins add the support tools.
+  const plain = [...resourceTools(catalog), workspaceResource, ...supportTools];
+  assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
+  assert.deepEqual(codeMode.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'root')), []);
+  // Code Mode's complete schemas (constraints, $defs, additionalProperties: false) are outside the stricter subset; the
+  // clients that ask for it pass them on in their own way. Count them, so a change shows here.
+  const outside = codeMode.filter(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps).length);
+  t.diagnostic(`Code Mode tools outside the subset: ${outside.length} of ${codeMode.length}`);
+});
+test('MCP: a plain tool\'s listed schema admits every call its actions\' own schemas admit', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js'), { Validator } = await import('@cfworker/json-schema');
+  const { resourceTools, resourceInventory } = await import('./src/mcp/resources.js');
+  const catalog = buildMcpCatalog(await createOpenApiApp()), plain = new Map(resourceTools(catalog).map(tool => [tool.name, tool]));
+  const listed = new Map([...plain].map(([name, tool]) => [name, new Validator(structuredClone(tool.inputSchema) as Json, '2020-12', false)]));
+  const refused: string[] = [], unsampled: string[] = [];
+  let calls = 0;
+  for (const { name, action, operation } of resourceInventory()) {
+    const op = catalog.get(operation)!, input = op.tool.inputSchema as Json, defs = input.$defs ?? {};
+    // Calls the action's own schema (as dispatch validates it) admits: the required-only call, each optional part added
+    // in turn, and every optional part at once.
+    const samples = [...sampleValues(input, defs), sampleValue(input, defs, true)].filter(args => op.validate(args));
+    if (!op.validate(sampleValue(input, defs))) unsampled.push(`${name}.${action}`);
+    const named = !!plain.get(name)!.inputSchema.properties?.action;
+    // In a plain tool, action names the action: an operation's own argument of that name (listActivity's filter) can't
+    // be passed there.
+    for (const args of samples.filter(args => !named || !Object.hasOwn(args as Json, 'action'))) {
+      calls++;
+      const call = named ? { action, ...(args as Json) } : args;
+      if (!listed.get(name)!.validate(call).valid) refused.push(`${name}.${action} ${JSON.stringify(args).slice(0, 300)}`);
+    }
+  }
+  t.diagnostic(`${calls} calls the actions' own schemas admit, checked against the listed schemas`);
+  assert.deepEqual(refused.slice(0, 20), []);
+  assert.deepEqual(unsampled, [], 'Every action has a required-only call its schema admits');
 });
 // Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
 const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
@@ -7304,12 +7447,12 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await rpc(token, 'tools/list', {}, '/mcp?toolsets=all')).tools, catalog.tools);
     assert.ok(defaults.some((tool:Json)=>tool.name==='describe_tool') && defaults.some((tool:Json)=>tool.name==='workspaces'));
     // Every plain tool but describe_tool, workspaces and single-action tools (sendFeedback, connections) has actions.
-    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.oneOf?.length) && !tool.outputSchema));
+    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.properties.action?.enum?.length) && !tool.outputSchema));
     // Every workspace tool takes the workspace it acts in; the account service's token names a person, not a workspace.
     assert.ok(defaults.every((tool:Json)=>tool.name==='describe_tool' || tool.inputSchema.properties.workspace?.type==='string'));
     assert.ok(catalog.tools.every((tool:Json)=>tool.name==='workspaces' || tool.inputSchema.properties.workspace?.type==='string'));
-    const listContactsBranch = defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.oneOf.find((b:Json)=>b.properties.action.const==='list');
-    assert.equal(listContactsBranch.properties.email, undefined);
+    // listContacts' email filter is an option describe_tool shows, not a listed argument.
+    assert.equal(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.email, undefined);
     const tools = new Map<string, Json>(catalog.tools.map((tool: Json) => [tool.name, tool]));
     for (const name of ['search_tools', 'describe_tool']) assert.ok(!tools.has(name), name);
     // Receiving follows the role: the person owns the workspace and approved bane:manage, so the receiving tools are listed.
@@ -7939,7 +8082,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual([await offered(issued.token), await offered(grantKey.secret), await offered(agent.token)], [true, true, false]);
     // The plain listing offers it as keys · update to the person's sign-in too.
     const keysTool = (await rpc(issued.token, 'tools/list', {}, '/mcp')).tools.find((tool: Json) => tool.name === 'keys');
-    assert.ok(keysTool.inputSchema.oneOf.some((branch: Json) => branch.properties.action.const === 'update'), 'keys · update is listed');
+    assert.ok(keysTool.inputSchema.properties.action.enum.includes('update'), 'keys · update is listed');
     // Edits kept every tie: revoking the editing approval ends only the key it made and an ended key isn't changed;
     // revoking the approval that made the other agent's key ends that one, and the dashboard key keeps working.
     assert.equal(ok(await http('POST', `/v1/agents/${agentId}/revoke`, MANAGER)).scope, 'agent');
@@ -8333,7 +8476,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const send = (bearer: string, method: string, params: Json = {}, path = '/mcp?codemode=false') => request('POST', path, bearer, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders);
       const listed = async (bearer: string, codemode = true) => {
         const tools = ok(await send(bearer, 'tools/list', {}, codemode ? '/mcp?codemode=false' : '/mcp')).result.tools as Json[];
-        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? tool.inputSchema?.oneOf?.map((branch: Json) => branch.properties.action.const) ?? []) as string[];
+        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? []) as string[];
         return { tools, ops: new Set(codemode ? tools.map(x => x.name as string) : tools.flatMap(x => actionsOf(x).map(a => actions.get(`${x.name}.${a}`)!).filter(Boolean))) };
       };
       const call = async (bearer: string, name: string, args: Json = {}) => ok(await send(bearer, 'tools/call', { name, arguments: args })).result;
@@ -8523,7 +8666,7 @@ describe('Hosted MCP OAuth and tools', () => {
         }
         for (const tool of grouped) {
           if (tool.name === 'describe_tool') continue;
-          const action = tool.inputSchema.properties?.action?.enum?.[0] ?? tool.inputSchema.oneOf?.[0]?.properties?.action?.const;
+          const action = tool.inputSchema.properties?.action?.enum?.[0];
           const refused = await call(tool.name, { action: tool.name === 'workspaces' ? 'setDefault' : action, workspace: foreign }, '/mcp');
           assert.deepEqual(failure(refused), [true, 'WORKSPACE_ACCESS_DENIED', 403], `${tool.name}.${action}: ${redact(refused)}`);
         }
@@ -14906,7 +15049,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.equal(denied.structuredContent.error.code, 'TOOL_UNAVAILABLE', redact(denied));
     const plainTools = (await rpc(token, 'tools/list', {}, '/mcp')).tools;
     const contacts = plainTools.find((tool:Json) => tool.name === 'contacts');
-    const actions = contacts.inputSchema.oneOf.map((branch:Json) => branch.properties.action.const);
+    const actions = contacts.inputSchema.properties.action.enum as string[];
     assert.ok(actions.includes('get') && !actions.includes('create'));
     await t.test('L1: read-only descriptions omit contact writes, credential creation and inbound keys', () => {
       assert.match(contacts.description, /list contacts/i);
