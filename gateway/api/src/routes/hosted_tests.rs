@@ -2149,3 +2149,171 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
         assert_eq!(ended.server.owned.db.taken(), case.taken, "{title}");
     }
 }
+
+// ----- The bound on sends in flight ----------------------------------------------------------------------------------------
+
+/// A server with room for `most` hosted sends.
+async fn bounded(most: usize, replies: Vec<Reply>, script: Script, options: Options) -> Server {
+    let (postgres, statements) = stand_in(replies).await;
+    let hosted = Hosted::scripted(production(), script).bounded(most);
+    let options = Options {
+        sends: false,
+        hosted: Some(hosted),
+        ..options
+    };
+    serve_on(postgres, statements, options).await
+}
+fn room_left(server: &Server) -> usize {
+    server.owned.hosted.as_ref().unwrap().room_left()
+}
+async fn room_is(server: &Server, most: usize) {
+    let waited = timeout(WAIT * 4, async {
+        while room_left(server) != most {
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(
+        waited.await.is_ok(),
+        "room for {} of {most}",
+        room_left(server)
+    );
+}
+/// An admitted send's replies, its wake included.
+fn admitted_replies() -> Vec<Reply> {
+    vec![
+        working(),
+        claim(None),
+        precheck(&shared(), None),
+        nothing(),
+        limits(),
+        nothing(),
+        admission(&shared(), None),
+        nothing(),
+        nothing(),
+    ]
+}
+
+/// With no room a send reaches TypeScript as it came, and the database sees nothing of it. The one in its place goes on,
+/// its client gone or not, and gives its room back.
+#[tokio::test]
+async fn a_send_without_room_passes_through_before_any_statement() {
+    for stays in [true, false] {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let mut script = Script::new("reject", &["0.01"]);
+        script.hold = Some(Hold {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let mut server = bounded(1, admitted_replies(), script, Options::default()).await;
+        let address = server.address;
+        let first = tokio::spawn(async move { exchange(address, &post(BODY, Some("k"))).await });
+        timeout(WAIT, entered.notified()).await.unwrap();
+        assert_eq!(room_left(&server), 0);
+        if !stays {
+            first.abort();
+        }
+        let second = post(BODY, Some("other"));
+        let answer = exchange(address, &second).await;
+        assert!(answer.ends_with("upstream"), "{answer}");
+        let reached = timeout(WAIT, server.upstream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reached.ends_with(BODY));
+        assert_eq!(
+            values(reached.split("\r\n\r\n").next().unwrap(), "idempotency-key"),
+            ["other"]
+        );
+        // Only the first's.
+        let names = sequence(&mut server, 4).await;
+        assert_eq!(
+            names,
+            ["credential-key", "claim", "precheck", "eligibility"]
+        );
+        none_now(&mut server);
+        assert_eq!(room_left(&server), 0);
+        release.notify_one();
+        if stays {
+            assert_eq!(read(&first.await.unwrap()).0, 202);
+        }
+        let names = sequence(&mut server, 9).await;
+        assert_eq!(names.last().unwrap(), "wake");
+        room_is(&server, 1).await;
+        none_now(&mut server);
+    }
+}
+
+/// The room comes back after a refusal, a lost connection and a statement past its wait.
+#[tokio::test]
+async fn the_room_is_given_back_however_the_send_ends() {
+    let (_kept, held) = oneshot::channel();
+    let unable = row(vec![credential(WORKSPACE, r#"["read"]"#, Some(1), None)]);
+    for (reply, status) in [
+        (unable, 403),
+        (Reply::HangUp, 503),
+        (Reply::Held(held), 503),
+    ] {
+        let options = Options {
+            deadline: Duration::from_secs(1),
+            checkout: Duration::from_secs(1),
+            ..Options::default()
+        };
+        let script = Script::new("reject", &["0.01"]);
+        let server = bounded(1, vec![reply], script, options).await;
+        let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+        assert_eq!(read(&answer).0, status, "{answer}");
+        room_is(&server, 1).await;
+    }
+}
+
+/// A send's wake, after its answer, still takes its room: until it has ended.
+#[tokio::test]
+async fn a_wake_still_takes_its_sends_room() {
+    let (letgo, held) = oneshot::channel();
+    let mut replies = admitted_replies();
+    replies.pop();
+    replies.push(Reply::Held(held));
+    let script = Script::new("reject", &["0.01"]);
+    let mut server = bounded(1, replies, script, Options::default()).await;
+    let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+    assert_eq!(read(&answer).0, 202);
+    assert_eq!(sequence(&mut server, 13).await.last().unwrap(), "wake");
+    assert_eq!(room_left(&server), 0);
+    letgo.send(()).unwrap();
+    room_is(&server, 1).await;
+}
+
+/// Ten at once with room for three: three reach the database, seven TypeScript, and the room is whole again after.
+#[tokio::test]
+async fn no_more_than_the_bound_are_worked_on_at_once() {
+    let (letgo, held) = oneshot::channel();
+    let replies = vec![Reply::Held(held), nothing(), nothing()];
+    let script = Script::new("reject", &["0.01"]);
+    let mut server = bounded(3, replies, script, Options::default()).await;
+    let address = server.address;
+    let sends: Vec<_> = (0..10)
+        .map(|_| tokio::spawn(async move { exchange(address, &post(BODY, Some("k"))).await }))
+        .collect();
+    for _ in 0..7 {
+        timeout(WAIT, server.upstream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(room_left(&server), 0);
+    letgo.send(()).unwrap();
+    let mut upstream = 0;
+    for send in sends {
+        let answer = send.await.unwrap();
+        let passed = answer.ends_with("upstream");
+        assert!(
+            passed || code_is(read(&answer).2, "AUTH_INVALID"),
+            "{answer}"
+        );
+        upstream += usize::from(passed);
+    }
+    assert_eq!(upstream, 7);
+    assert_eq!(sequence(&mut server, 3).await, ["credential-key"; 3]);
+    none_now(&mut server);
+    room_is(&server, 3).await;
+}

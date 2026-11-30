@@ -71,6 +71,10 @@ and the daily limit's notice included: the minute budget is charged once. Its st
 - The call records of one request are written together, its own and no other request's; records not written within 2.5
   seconds are dropped with a line, as TypeScript drops them.
 - The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.
+- At most 64 such sends, with their wakes, are worked on at once in this process, whether or not their clients still wait.
+  Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
+  (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'
+  sends are TypeScript's to answer, as without this server.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |

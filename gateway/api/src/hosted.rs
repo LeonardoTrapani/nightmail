@@ -8,11 +8,19 @@
 //!
 //! What is stored as screened is the screen's own outcome for this mail ([screened_row], the one place it is read):
 //! there is no other way here to a row, a receipt, an answer or a wake.
+//!
+//! A request outlives its client (routes.rs send_hosted runs it in a task of its own), so the listener's connection cap
+//! does not bound this work: [IN_FLIGHT] does, for the whole process. One taken before the first statement is held until
+//! the request and its wake have ended, however they end; without one the send is not this server's and passes through,
+//! nothing charged or written. Nothing bounds one customer's share of them: one can take them all, and then the others'
+//! sends are TypeScript's to answer, as without this server.
 
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout};
 
 use crate::admit::{self, Note, truthy};
@@ -66,12 +74,20 @@ fn screening(limit_bytes: usize, fallback: bool) -> Duration {
     (each.saturating_mul(rounds) + SLACK).min(CAP)
 }
 
+/// Requests (with their wakes) at once in this process. Each asks at most four windows at once, so 64 of them are the 256
+/// exchanges classify.rs allows (EXCHANGES): none waits for room because of the others. Each runs at most 14 statements and
+/// commands, so 64 that all wait for the database at once ask it for 896: 224 on each of the default pool's four
+/// connections, which serves them within the 12 s a request's may wait in all at up to 53 ms each. The listener's cap
+/// (1,024 connections) is sixteen times it: past it a send is answered by TypeScript, not refused.
+const IN_FLIGHT: usize = 64;
+
 /// What the mode runs on: its settings and the classifier.
 pub struct Hosted {
     settings: Settings,
     screener: Screener,
     /// How long a screen is waited for; past it the mail is held.
     screening: Duration,
+    in_flight: Arc<Semaphore>,
 }
 
 /// Who screens: the classifier client, or a test's own answers.
@@ -238,7 +254,28 @@ impl Hosted {
             screening: screening(settings.limit_bytes, fallback.is_some()),
             settings,
             screener,
+            in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
         }
+    }
+
+    /// Room for one more request: held until it and its wake have ended. None when there is none now (never waited for).
+    pub(crate) fn room(&self) -> Option<OwnedSemaphorePermit> {
+        self.in_flight.clone().try_acquire_owned().ok()
+    }
+
+    /// The same with room for `most` requests.
+    #[cfg(test)]
+    pub(crate) fn bounded(self, most: usize) -> Self {
+        Self {
+            in_flight: Arc::new(Semaphore::new(most)),
+            ..self
+        }
+    }
+
+    /// How many more there is room for.
+    #[cfg(test)]
+    pub(crate) fn room_left(&self) -> usize {
+        self.in_flight.available_permits()
     }
 
     /// When the request is no longer worked on towards an admission: the classifier's worst case and the statements'

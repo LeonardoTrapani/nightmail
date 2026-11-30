@@ -426,15 +426,28 @@ async fn send_hosted(
     let Some(send) = send else {
         return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
     };
+    let request_id = RequestId::new();
+    // Before anything is counted, charged or written: without room the send is TypeScript's (hosted.rs IN_FLIGHT).
+    let Some(room) = owned.hosted.as_ref().and_then(Hosted::room) else {
+        if request_id.sampled() {
+            let fields = vec![
+                ("code", "HOSTED_SENDS_AT_BOUND".into()),
+                ("sampleRate", 0.1.into()),
+            ];
+            log::write("warn", fields);
+        }
+        return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
+    };
     let verdict = match guard.verdict(owned) {
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
     };
-    let request_id = RequestId::new();
-    // A task of its own: a client that goes away stops neither the send nor its answer's line, count and wake.
+    // A task of its own: a client that goes away stops neither the send nor its answer's line, count and wake. The room it
+    // takes is the task's, then the wake's: given back however either ends.
     let answer = {
         let (owned, guard, key_hash) = (owned.clone(), guard.clone(), head.key_hash);
         async move {
+            let room = room;
             let hosted = owned.hosted.as_ref()?;
             let answer = hosted
                 .send(&owned.db, &owned.settings, &key_hash, &send, &request_id)
@@ -452,7 +465,11 @@ async fn send_hosted(
                 &owned.health,
             );
             if let Some(wake) = answer.wake {
-                tokio::spawn(wake_dispatcher(owned.clone(), vec![wake], request_id));
+                let woken = wake_dispatcher(owned.clone(), vec![wake], request_id);
+                tokio::spawn(async move {
+                    woken.await;
+                    drop(room);
+                });
             }
             Some(response)
         }
@@ -898,6 +915,10 @@ and the daily limit's notice included: the minute budget is charged once. Its st
 - The call records of one request are written together, its own and no other request's; records not written within 2.5
   seconds are dropped with a line, as TypeScript drops them.
 - The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.
+- At most 64 such sends, with their wakes, are worked on at once in this process, whether or not their clients still wait.
+  Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
+  (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'
+  sends are TypeScript's to answer, as without this server.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
