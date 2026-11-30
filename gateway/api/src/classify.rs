@@ -1189,11 +1189,11 @@ impl Client {
         }
     }
 
-    /// Every window, by four workers as classifier.ts 538-548 has them: each takes the next window until there is none, or
-    /// until one of its own fails, and the others go on. The verdict once all answered, else why there is none, once every
-    /// worker has ended: what they asked is recorded, as in TypeScript (which answers at the first failure and lets them run
-    /// on). One window without room and the mail is not judged, whatever the others came to: a verdict needs them all, and
-    /// one that failed held the mail here for a reason this process may have made itself.
+    /// Every window, by four workers as classifier.ts 538-548 has them: each takes the next window until there is none. Once
+    /// one has no score no further window is begun (TypeScript's other workers go on): the mail's result no longer depends on
+    /// them, and so its windows never take more than [Settings::longest]. Those in flight end and are recorded. The verdict
+    /// once all answered, else why there is none. One window without room and the mail is not judged, whatever the others came
+    /// to: a verdict needs them all, and one that failed held the mail here for a reason this process may have made itself.
     async fn windows(&self, job: &Job<'_>) -> Flown {
         let windows = job.screen.windows();
         let next = AtomicUsize::new(0);
@@ -1208,6 +1208,7 @@ impl Client {
                 match self.window(job, window).await {
                     Ok(answer) => locked(&answers).push(answer),
                     Err(missed) => {
+                        next.store(windows, Ordering::Relaxed);
                         let mut failed = locked(&failed);
                         if failed.is_none() || matches!(missed, Missed::Busy) {
                             *failed = Some(missed);

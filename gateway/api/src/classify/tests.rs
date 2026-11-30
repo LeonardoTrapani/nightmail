@@ -1128,25 +1128,50 @@ async fn a_screen_waiting_on_a_dropped_one_asks_for_itself() {
     assert!(locked(&client.verdicts).flights.is_empty());
 }
 
+/// Nine windows, four in flight: after three fail, and after one gets no room, the one still in flight ends and is recorded,
+/// and no other is begun, so the fake has exactly the requests that were in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_window_ends_recorded_though_one_failed() {
-    let text = "x".repeat(60_000);
-    let mail = long_mail(&text);
-    // Jev alone: the first answer fails its mail; the other workers ask the remaining windows, as TypeScript's do.
+async fn no_window_is_begun_after_one_that_has_no_score() {
+    let text = "x".repeat(62_300);
+    assert_eq!(long_mail(&text).measure(65_536).windows(), 9);
     let jev = fake().await;
-    jev.push(Reply::Raw(answer("503 X", "", "")));
-    let alone = client(jev_alone(&jev));
-    let screened = alone.screen(&mail, &hosted(), &call("ws_1")).await;
+    let gate = Arc::new(Semaphore::new(0));
+    for _ in 0..3 {
+        jev.push(Reply::Raw(answer("503 X", "", "")));
+    }
+    jev.push(Reply::When(gate.clone(), score("0.01")));
+    let alone = Arc::new(client(jev_alone(&jev)));
+    let (screened, mail) = (alone.clone(), text.clone());
+    let screened = tokio::spawn(async move {
+        let mail = long_mail(&mail);
+        let screened = screened.screen(&mail, &hosted(), &call("ws_1")).await;
+        (result(&screened), screened.records.len())
+    });
+    asked(&jev, 4).await;
+    while alone.in_flight.load(Ordering::SeqCst) > 1 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    gate.add_permits(1);
+    assert_eq!(screened.await.unwrap(), ("held", 4));
     assert_eq!(
-        (result(&screened), screened.records.len(), jev.seen().len()),
-        ("held", 8, 8)
+        (jev.seen().len(), alone.in_flight.load(Ordering::SeqCst)),
+        (4, 0)
     );
-    let failed = screened
-        .records
-        .iter()
-        .filter(|r| r.outcome == "http_503")
-        .count();
-    assert_eq!((failed, alone.in_flight.load(Ordering::SeqCst)), (1, 0));
+
+    let jev = fake().await;
+    let gate = Arc::new(Semaphore::new(0));
+    jev.push(Reply::When(gate.clone(), score("0.01")));
+    let mut client = client(jev_alone(&jev));
+    client.permit_wait = Duration::from_millis(50);
+    let _taken = full_share(&client, "ws_1", SHARE - 1);
+    let client = Arc::new(client);
+    let mail = screening(&client, "ws_1", text);
+    asked(&jev, 1).await;
+    while locked(&client.shares)["ws_1"].0 > 2 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    gate.add_permits(1);
+    assert_eq!((mail.await.unwrap(), jev.seen().len()), ("busy", 1));
 }
 
 // ----- The bounds (K5) ---------------------------------------------------------------------------------------------
