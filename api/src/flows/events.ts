@@ -12,6 +12,7 @@ import { productName } from '../brand.js';
 import { FLOW_INPUT_LIMITS, FLOW_RESERVED_EVENT_PREFIX } from './limits.js';
 import { byExternalId, inputReceipt, withReceipt, type Contact } from './inputs.js';
 import { TrackIdempotencyHeaders, TrackInput, TrackReceipt } from './schemas.js';
+import { enrollContact } from './enroll.js';
 
 const DAY_MS = 86_400_000, PAST_MS = 7 * DAY_MS, AHEAD_MS = 5 * 60_000;
 const notIdentified = () => new ApiError(422, 'CONTACT_NOT_IDENTIFIED', 'No contact has this address or external ID. Create the contact first, for example with identifyContact.', 'contact');
@@ -21,10 +22,10 @@ export type AppEvent = { id: string; name: string; occurredAt: string; receivedA
 /**
  * What a new event starts: the flows it enrolls the contact in, and the ones it could have but did not, with why. Runs in
  * the event's transaction after the event is stored, the contact held FOR SHARE, so a refusal later in the request undoes
- * it with the event. No flow starts yet: enrollment comes with the flows themselves.
+ * it with the event (enroll.ts).
  */
-export async function enrollFromEvent(_tx: DbExecutor, _workspaceId: string, _contact: Contact, _event: AppEvent): Promise<Pick<TrackReceipt, 'enrollments' | 'skipped'>> {
-  return { enrollments: [], skipped: [] };
+export async function enrollFromEvent(tx: DbExecutor, workspaceId: string, contact: Contact, event: AppEvent): Promise<Pick<TrackReceipt, 'enrollments' | 'skipped'>> {
+  return enrollContact(tx, workspaceId, contact, event);
 }
 
 /** The contact an event names, held FOR SHARE until the event is stored: a deletion waits for it, then erases the event. */
@@ -82,6 +83,8 @@ export function registerAppEvents(app: App) {
         return { result: { eventId: id, receivedAt: event.receivedAt, ...started } satisfies TrackReceipt, contactId: contact.id };
       }));
       if (replayed) c.header('Idempotent-Replayed', 'true');
+      // An enrollment armed its workspace's tick with a raw job row, which the request's own wake does not see.
+      else if (result.enrollments.length) identity.wakeJobs = Math.max(identity.wakeJobs ?? 0, 1);
       return c.json(result, 202);
     } catch (err) {
       if (eventSizeViolation(err)) throw tooLarge();

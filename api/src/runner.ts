@@ -144,6 +144,8 @@ try {
         if (recover) try { await scheduleHoldRelease(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
         if (recover && runtime.config.multiTenant) try { await (await import('./billing/stripe/jobs.js')).billingMinute(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
         if (recover && runtime.config.multiTenant) try { await (await import('./domains/setup.js')).domainSetupTick(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
+        // Flows: a tick for each workspace with a due step and no live earlier one, before the drain below runs it. Off, never called.
+        if (recover && runtime.config.flows) try { await (await import('./flows/runner.js')).seedFlowTicks(runtime); } catch (error) { log('warn', { code: error instanceof ApiError ? error.code : 'FLOW_TICK_SEED_FAILED' }); }
         const count = await drain(runtime, concurrency * 10, splitWork ? concurrency-1 : concurrency, 5000, gates, recover, priorityWake,splitWork ? 'customerWork' : 'work');
         if (recover) lastRecovery = Date.now();
         if (!count) await setTimeout(1000);

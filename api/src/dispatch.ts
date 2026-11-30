@@ -57,6 +57,7 @@ export function resolveJobHandler(type: string): Promise<JobHandler | undefined>
     if (type === 'logs.facetFold') return (await import('./logs/fold.js')).logFacetJob;
     if (type.startsWith('signups.')) return (await import('./auth/signups.js')).signupJobs[type];
     if (type.startsWith('byo.')) return (await import('./ses/byo/regional.js')).regionalByoJobs[type];
+    if (type.startsWith('flow.')) return (await import('./flows/runner.js')).flowJobs[type];
     return undefined;
   });
 }
