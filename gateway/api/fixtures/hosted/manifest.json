@@ -2,702 +2,163 @@
   "configuration": "the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)",
   "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
   "notRecorded": [
-    "SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)",
+    "the jobs the SEND_LIMIT_REACHED side effects queue (account.notify, operator.alert) when they run; the side effects themselves are in recordedSideEffects",
     "a built-in sender's pre-queries before the claim (front-door.ts:572-575) are recorded but not owned (recordedNotOwned); not recorded: their refusals (OWN_DOMAIN_VERIFIED, BUILTIN_DOMAIN_RECIPIENT, BUILTIN_DOMAIN_UNSUPPORTED) and awaitBuiltinSetup's polling while the domain is set up",
     "the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself",
     "an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new",
-    "every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them"
+    "the decisions send_admission reaches by itself: the fake database answers the refusals it is told to (refusals.json has each one, and the ineligible recipient)"
   ],
   "prodDev": "identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)",
   "recorded": {
-    "admission throws, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "BEGIN",
-      "admission-counted",
-      "ROLLBACK",
-      "claim-release"
-    ],
-    "builtin sender, key": [
-      "credential-key",
-      "builtin-still-sends",
-      "builtin-recipients",
-      "builtin-setup",
-      "claim",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "BEGIN",
-      "admission-counted",
-      "claim-complete",
-      "COMMIT",
-      "wake"
-    ],
-    "byo screen: true oversize, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "claim-release"
-    ],
-    "byo unscreened, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "admission",
-      "claim-complete",
-      "COMMIT",
-      "wake"
-    ],
-    "cache hit, no key": [
-      "credential",
-      "precheck",
-      "eligibility",
-      "admission-counted",
-      "wake"
-    ],
-    "held, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "BEGIN",
-      "admission",
-      "claim-complete",
-      "COMMIT"
-    ],
-    "held, no key": [
-      "credential",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "admission"
-    ],
-    "pass, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "BEGIN",
-      "admission-counted",
-      "claim-complete",
-      "COMMIT",
-      "wake"
-    ],
-    "pass, no key": [
-      "credential",
-      "precheck",
-      "eligibility",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "admission-counted",
-      "wake"
-    ],
-    "reject, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "screen-rejected",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "claim-release"
-    ],
-    "trusted reject, key": [
-      "credential-key",
-      "claim",
-      "precheck",
-      "eligibility",
-      "screen-rejected",
-      "BEGIN",
-      "screen-calls-settings",
-      "screen-calls-insert",
-      "COMMIT",
-      "claim-release"
-    ]
+ "admission throws, key":["credential-key","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","ROLLBACK","claim-release"],
+ "builtin sender, key":["credential-key","builtin-still-sends","builtin-recipients","builtin-setup","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],
+ "byo screen: true oversize, key":["credential-key","claim","precheck","eligibility","claim-release"],
+ "byo unscreened, key":["credential-key","claim","precheck","eligibility","BEGIN","admission","claim-complete","COMMIT","wake"],
+ "cache hit, no key":["credential","precheck","eligibility","admission-counted","wake"],
+ "held, key":["credential-key","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission","claim-complete","COMMIT"],
+ "held, no key":["credential","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","admission"],
+ "pass, key":["credential-key","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],
+ "pass, no key":["credential","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","admission-counted","wake"],
+ "reject, key":["credential-key","claim","precheck","eligibility","screen-rejected","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","claim-release"],
+ "trusted reject, key":["credential-key","claim","precheck","eligibility","screen-rejected","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","claim-release"]
+},
+  "recordedGrant": {
+    "actor": "the actor is the key's own: keyId the key id, permissions and domains the key's (not the approval's), credential 'apiKey', plus grantId (without 'mcp_'), receivingConsent and userId, which no later statement of a send carries; an agent token's actor has keyId 'mcp_' + the grant key, credential 'agentToken' and the token's permissions and domains (later.differences, checked)",
+    "later": {
+      "differences": {
+ "admin, key":[],
+ "agent token, owner, key":[{"here":"mcp_fixture_approval","n":2,"ordinary":"key_hostedfixture","statement":"claim"},{"here":"{\"id\":\"mcp_fixture_approval\",\"domains\":[]}","n":2,"ordinary":"{\"id\":\"key_hostedfixture\",\"domains\":[]}","statement":"precheck"},{"here":"mcp_fixture_approval","n":1,"ordinary":"key_hostedfixture","statement":"admission-counted"},{"here":"mcp_fixture_approval","n":3,"ordinary":"key_hostedfixture","statement":"claim-complete"}],
+ "owner, key":[],
+ "owner, the key with manage, key":[{"here":"[\"read\",\"send\",\"manage\"]","n":3,"ordinary":"[\"send\"]","statement":"admission-counted"}],
+ "owner, the key with sender domains, key":[{"here":"{\"id\":\"key_hostedfixture\",\"domains\":[\"hosted.example\"]}","n":2,"ordinary":"{\"id\":\"key_hostedfixture\",\"domains\":[]}","statement":"precheck"},{"here":"[\"hosted.example\"]","n":4,"ordinary":"[]","statement":"admission-counted"}]
+},
+      "ordinary": [
+ {"name":"claim","params":["<workspace>","key_hostedfixture","/v1/emails/send","hosted-grant-key","f413348f0f7dddd635534aca1bfc9246c4274dfea2c7165be7f18f76cb3e714e"]},
+ {"name":"precheck","params":["<workspace>","{\"id\":\"key_hostedfixture\",\"domains\":[]}","<the policy, as precheck of any run>","<workspace>"]},
+ {"name":"eligibility","params":["[{\"ord\":0,\"marketing\":false,\"destinations\":[\"reader@example.net\"],\"reply_authors\":[],\"topic\":null}]","<workspace>"]},
+ {"name":"admission-counted","params":["key_hostedfixture","<workspace>","[\"send\"]","[]","[{\"ord\":0,\"id\":\"email_<ID>\",\"snapshot\":{\"testCampaignId\":null,\"untrustedContent\":false,\"from\":\"sender@hosted.example\",\"to\":[\"reader@example.net\"],\"cc\":[],\"bcc\":[],\"replyTo\":[],\"region\":\"\",\"kind\":\"transactional\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\",\"attachments\":[],\"tracking\":false,\"headers\":[],\"screenVerdict\":{\"status\":\"passed\",\"spam\":0.01,\"model\":\"jev-latest\",\"digest\":\"<digest>\",\"rules\":\"standard\"}},\"screened\":true,\"count_screened\":true,\"marketing\":false,\"destinations\":[\"reader@example.net\"],\"reply_authors\":[]}]","<the policy, as admission-counted of any run>",false,"queued",null]},
+ {"name":"claim-complete","params":["{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","<workspace>","key_hostedfixture","/v1/emails/send","hosted-grant-key"]},
+ {"name":"wake","params":["009882681002:us-east-2"]}
+]
+    },
+    "note": "an API key made by an MCP approval has a grant_id (the credential statement's mail_grant_objects join); bearerActor then runs grant, with the key id 'mcp_' + grant_id, and answers 401 AUTH_INVALID unless a row comes back for the key's workspace whose permissions, cut to the role's, include manage (so a member's approval never does). Such a key is never remembered for the one-statement path",
+    "order": "API key: credential (the minute budget is charged there, and stays charged when the grant refuses), grant, then the body, the claim and the rest; a refusal makes no claim and releases none. Agent token: grant-agent-token, then credential-agent-token (so a refusal by the grant charges nothing)",
+    "prodDev": "identical statement texts with the prod and dev vars (checked); the issuer parameter differs",
+    "rolePermissions": [
+ {"acts":null,"apiKeyWorks":false,"approval":[],"receivingConsent":null,"role":"owner"},
+ {"acts":["read"],"apiKeyWorks":false,"approval":["read"],"receivingConsent":true,"role":"owner"},
+ {"acts":["send"],"apiKeyWorks":false,"approval":["send"],"receivingConsent":true,"role":"owner"},
+ {"acts":["read","send"],"apiKeyWorks":false,"approval":["read","send"],"receivingConsent":true,"role":"owner"},
+ {"acts":["manage"],"apiKeyWorks":true,"approval":["manage"],"receivingConsent":true,"role":"owner"},
+ {"acts":["read","manage"],"apiKeyWorks":true,"approval":["read","manage"],"receivingConsent":true,"role":"owner"},
+ {"acts":["send","manage"],"apiKeyWorks":true,"approval":["send","manage"],"receivingConsent":true,"role":"owner"},
+ {"acts":["read","send","manage"],"apiKeyWorks":true,"approval":["read","send","manage"],"receivingConsent":true,"role":"owner"},
+ {"acts":null,"apiKeyWorks":false,"approval":[],"receivingConsent":null,"role":"admin"},
+ {"acts":["read"],"apiKeyWorks":false,"approval":["read"],"receivingConsent":true,"role":"admin"},
+ {"acts":["send"],"apiKeyWorks":false,"approval":["send"],"receivingConsent":true,"role":"admin"},
+ {"acts":["read","send"],"apiKeyWorks":false,"approval":["read","send"],"receivingConsent":true,"role":"admin"},
+ {"acts":["manage"],"apiKeyWorks":true,"approval":["manage"],"receivingConsent":true,"role":"admin"},
+ {"acts":["read","manage"],"apiKeyWorks":true,"approval":["read","manage"],"receivingConsent":true,"role":"admin"},
+ {"acts":["send","manage"],"apiKeyWorks":true,"approval":["send","manage"],"receivingConsent":true,"role":"admin"},
+ {"acts":["read","send","manage"],"apiKeyWorks":true,"approval":["read","send","manage"],"receivingConsent":true,"role":"admin"},
+ {"acts":null,"apiKeyWorks":false,"approval":[],"receivingConsent":null,"role":"member"},
+ {"acts":["read"],"apiKeyWorks":false,"approval":["read"],"receivingConsent":false,"role":"member"},
+ {"acts":["send"],"apiKeyWorks":false,"approval":["send"],"receivingConsent":false,"role":"member"},
+ {"acts":["read","send"],"apiKeyWorks":false,"approval":["read","send"],"receivingConsent":false,"role":"member"},
+ {"acts":null,"apiKeyWorks":false,"approval":["manage"],"receivingConsent":null,"role":"member"},
+ {"acts":["read"],"apiKeyWorks":false,"approval":["read","manage"],"receivingConsent":false,"role":"member"},
+ {"acts":["send"],"apiKeyWorks":false,"approval":["send","manage"],"receivingConsent":false,"role":"member"},
+ {"acts":["read","send"],"apiKeyWorks":false,"approval":["read","send","manage"],"receivingConsent":false,"role":"member"}
+],
+    "runs": {
+ "a row for another workspace, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"ws_00000000000000000000000000000000"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "admin, key":{"grantRow":{"permissions":["read","send","manage"],"role":"admin","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential-key","grant","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "admin, no key":{"grantRow":{"permissions":["read","send","manage"],"role":"admin","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":false,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential","grant","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","admission-counted","wake"],"status":202},
+ "agent token over the minute budget, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json","retry-after":"60"},"key":true,"requestLog":{"code":"REQUEST_RATE_LIMITED","level":"warn","principal":"anonymous","status":429},"response":"{\"error\":{\"code\":\"REQUEST_RATE_LIMITED\",\"message\":\"This key exceeded its 10000-request minute budget. Retry after the window resets.\",\"requestId\":\"req_<ID>\",\"retryable\":true}}","sequence":["grant-agent-token","credential-agent-token"],"status":429},
+ "agent token with manage, the approval without it, key":{"grantRow":{"permissions":["read","send","manage"],"role":"member","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The temporary API token is invalid, expired, or its originating approval was revoked.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["grant-agent-token"],"status":401},
+ "agent token without send, owner, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json","nightmail-required-permission":"send_email=on"},"key":true,"requestLog":{"code":"PERMISSION_DENIED","level":"warn","principal":"agentToken","status":403},"response":"{\"error\":{\"code\":\"PERMISSION_DENIED\",\"message\":\"This operation requires send permission. Needs Send email.\",\"requestId\":\"req_<ID>\",\"retryable\":false,\"required\":{\"permission\":\"sendEmail\",\"level\":\"on\"}}}","sequence":["grant-agent-token","credential-agent-token"],"status":403},
+ "agent token, its credential row gone (revoked or expired), key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The temporary API token is invalid, expired, or its originating approval was revoked.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["grant-agent-token","credential-agent-token"],"status":401},
+ "agent token, its credential row gone (revoked or expired), no key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":false,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The temporary API token is invalid, expired, or its originating approval was revoked.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["grant-agent-token","credential-agent-token"],"status":401},
+ "agent token, member, key":{"grantRow":{"permissions":["read","send","manage"],"role":"member","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["grant-agent-token","credential-agent-token","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "agent token, no row, key":{"grantRow":null,"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The temporary API token is invalid, expired, or its originating approval was revoked.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["grant-agent-token"],"status":401},
+ "agent token, owner, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["grant-agent-token","credential-agent-token","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "agent token, owner, no key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":false,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["grant-agent-token","credential-agent-token","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","admission-counted","wake"],"status":202},
+ "an ordinary key, key":{"grantRow":null,"headers":{"content-type":"application/json"},"key":true,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential-key","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "member, approval with manage only (nothing left after the role), key":{"grantRow":{"permissions":["manage"],"role":"member","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "member, key":{"grantRow":{"permissions":["read","send","manage"],"role":"member","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "member, no key":{"grantRow":{"permissions":["read","send","manage"],"role":"member","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":false,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential","grant"],"status":401},
+ "no row, a duplicate whose key is held (uncharged), key":{"grantRow":null,"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "no row, an invalid body, key":{"body":"{","grantRow":null,"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "no row, key":{"grantRow":null,"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "no row, no key":{"grantRow":null,"headers":{"content-type":"application/json"},"key":false,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential","grant"],"status":401},
+ "no row, over the minute budget, key":{"grantRow":null,"headers":{"content-type":"application/json","retry-after":"60"},"key":true,"requestLog":{"code":"REQUEST_RATE_LIMITED","level":"warn","principal":"anonymous","status":429},"response":"{\"error\":{\"code\":\"REQUEST_RATE_LIMITED\",\"message\":\"This key exceeded its 10000-request minute budget. Retry after the window resets.\",\"requestId\":\"req_<ID>\",\"retryable\":true}}","sequence":["credential-key"],"status":429},
+ "owner, approval with manage only, key":{"grantRow":{"permissions":["manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential-key","grant","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "owner, approval with no permissions, key":{"grantRow":{"permissions":[],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "owner, approval without manage, key":{"grantRow":{"permissions":["read","send"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"AUTH_INVALID","level":"warn","principal":"anonymous","status":401},"response":"{\"error\":{\"code\":\"AUTH_INVALID\",\"message\":\"The originating management approval is no longer active.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":401},
+ "owner, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential-key","grant","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "owner, no key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":false,"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential","grant","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","admission-counted","wake"],"status":202},
+ "owner, reject, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":true,"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","principal":"apiKey","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential-key","grant","claim","precheck","claim-release","limit-notice"],"status":429},
+ "owner, the key with manage, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"keyPermissions":["read","send","manage"],"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential-key","grant","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "owner, the key with sender domains, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"keyDomains":["hosted.example"],"response":"{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","sequence":["credential-key","grant","claim","precheck","eligibility","BEGIN","screen-calls-settings","screen-calls-insert","COMMIT","BEGIN","admission-counted","claim-complete","COMMIT","wake"],"status":202},
+ "owner, the key without send, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json","nightmail-required-permission":"send_email=on"},"key":true,"keyPermissions":["read"],"requestLog":{"code":"PERMISSION_DENIED","level":"warn","principal":"apiKey","status":403},"response":"{\"error\":{\"code\":\"PERMISSION_DENIED\",\"message\":\"This key can only read. Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.\",\"requestId\":\"req_<ID>\",\"retryable\":false,\"required\":{\"permission\":\"sendEmail\",\"level\":\"on\"}}}","sequence":["credential-key","grant"],"status":403},
+ "the grant statement fails, key":{"grantRow":{"permissions":["read","send","manage"],"role":"owner","user_id":"user_fixture","workspace_id":"<workspace>"},"headers":{"content-type":"application/json"},"key":true,"requestLog":{"code":"INTERNAL_ERROR","level":"error","principal":"anonymous","status":500},"response":"{\"error\":{\"code\":\"INTERNAL_ERROR\",\"message\":\"Unexpected server failure. Use the request ID to locate the server log.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","grant"],"status":500}
+},
+    "statements": [
+ {"file":"statements/grant.sql","name":"grant","placeholders":[{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":1},{"carries":"the approval: 'mcp_' and the grant key","cast":null,"from":"credential result: grant_id (an API key), or the agent token: grant","n":2},{"carries":"the account issuer","cast":null,"from":"configuration: ACCOUNT_ISSUER","n":3},{"carries":"multi-tenant (a boolean)","cast":null,"from":"configuration: MULTI_TENANT","n":4},{"carries":"the allowed subjects: a JSON array of strings ([] on Hosted)","cast":"jsonb","from":"configuration: AUTH_ALLOWED_SUBJECTS","n":5}],"returns":["workspace_id","role","permissions","user_id"],"when":"externalMcpGrant (auth/oidc-resource.ts) with use lasting and the workspace as a string: an API key whose credential row has a grant_id (bearerActor, auth/keys.ts), after the credential statement charged the minute budget and before the body is read, so before the claim; final WHERE active"},
+ {"file":"statements/grant-agent-token.sql","name":"grant-agent-token","placeholders":[{"carries":"the agent token id","cast":null,"from":"the agent token: id","n":1},{"carries":"the approval: 'mcp_' and the grant key","cast":null,"from":"the agent token: grant","n":2},{"carries":"the approval: 'mcp_' and the grant key","cast":null,"from":"the agent token: grant","n":3},{"carries":"the account issuer","cast":null,"from":"configuration: ACCOUNT_ISSUER","n":4},{"carries":"multi-tenant (a boolean)","cast":null,"from":"configuration: MULTI_TENANT","n":5},{"carries":"the allowed subjects: a JSON array of strings ([] on Hosted)","cast":"jsonb","from":"configuration: AUTH_ALLOWED_SUBJECTS","n":6}],"returns":["workspace_id","role","permissions","user_id"],"when":"externalMcpGrant with use request and the agent-token form of the workspace: an agent token (nm_agent_...), before its credential statement; final WHERE expires_at > clock_timestamp()"},
+ {"file":"statements/credential-agent-token.sql","name":"credential-agent-token","placeholders":[{"carries":"max_requests: the minute budget","cast":"int","from":"configuration API_RATE_LIMIT_PER_MINUTE","n":1},{"carries":"the agent token id","cast":null,"from":"the agent token: id","n":2},{"carries":"workspace id","cast":null,"from":"grant-agent-token result: workspace_id","n":3},{"carries":"the approval","cast":null,"from":"the agent token: grant","n":4},{"carries":"when the token expires, ISO 8601 with milliseconds","cast":"timestamptz","from":"the agent token: exp","n":5},{"carries":"the token permissions as JSON","cast":"jsonb","from":"the agent token: permissions","n":6},{"carries":"the token sender domains as JSON","cast":"jsonb","from":"the agent token: domains","n":7},{"carries":"last_used_at: the server clock as ISO 8601 with milliseconds","cast":"timestamptz","from":"server clock","n":8}],"when":"an agent token's credential and minute budget, after grant-agent-token"}
+]
   },
   "recordedNotOwned": {
     "note": "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)",
     "statements": [
-      {
-        "file": "statements/builtin-still-sends.sql",
-        "name": "builtin-still-sends",
-        "placeholders": [
-          {
-            "cast": null,
-            "n": 1
-          },
-          {
-            "cast": "text[]",
-            "n": 2
-          },
-          {
-            "cast": null,
-            "n": 3
-          }
-        ],
-        "when": "a sender at a subdomain of the built-in domain (isBuiltinHost): assertBuiltinStillSends; refuses 409 OWN_DOMAIN_VERIFIED once a domain of its own verifies"
-      },
-      {
-        "file": "statements/builtin-recipients.sql",
-        "name": "builtin-recipients",
-        "placeholders": [
-          {
-            "cast": null,
-            "n": 1
-          },
-          {
-            "cast": "text[]",
-            "n": 2
-          }
-        ],
-        "when": "as builtin-still-sends, while NIGHTMAIL_BUILTIN_SEND_SCOPE=members: assertBuiltinRecipients; a recipient who is not a member is 422 BUILTIN_DOMAIN_RECIPIENT"
-      },
-      {
-        "file": "statements/builtin-setup.sql",
-        "name": "builtin-setup",
-        "placeholders": [
-          {
-            "cast": null,
-            "n": 1
-          },
-          {
-            "cast": null,
-            "n": 2
-          },
-          {
-            "cast": null,
-            "n": 3
-          },
-          {
-            "cast": null,
-            "n": 4
-          },
-          {
-            "cast": null,
-            "n": 5
-          },
-          {
-            "cast": null,
-            "n": 6
-          }
-        ],
-        "when": "as builtin-still-sends: awaitBuiltinSetup; waits (polling) while the built-in domain is still being set up"
-      }
-    ]
+ {"file":"statements/builtin-still-sends.sql","name":"builtin-still-sends","placeholders":[{"cast":null,"n":1},{"cast":"text[]","n":2},{"cast":null,"n":3}],"when":"a sender at a subdomain of the built-in domain (isBuiltinHost): assertBuiltinStillSends; refuses 409 OWN_DOMAIN_VERIFIED once a domain of its own verifies"},
+ {"file":"statements/builtin-recipients.sql","name":"builtin-recipients","placeholders":[{"cast":null,"n":1},{"cast":"text[]","n":2}],"when":"as builtin-still-sends, while NIGHTMAIL_BUILTIN_SEND_SCOPE=members: assertBuiltinRecipients; a recipient who is not a member is 422 BUILTIN_DOMAIN_RECIPIENT"},
+ {"file":"statements/builtin-setup.sql","name":"builtin-setup","placeholders":[{"cast":null,"n":1},{"cast":null,"n":2},{"cast":null,"n":3},{"cast":null,"n":4},{"cast":null,"n":5},{"cast":null,"n":6}],"when":"as builtin-still-sends: awaitBuiltinSetup; waits (polling) while the built-in domain is still being set up"}
+]
+  },
+  "recordedSideEffects": {
+    "before": "checked: every statement of every run below had run when app.fetch answered, and none followed",
+    "failure": "a statement that fails is swallowed: the same 429 is answered, the other one still runs, and one warn line is logged (logs: NOTICE_NOT_QUEUED, OPERATOR_ALERT_NOT_QUEUED)",
+    "note": "a SEND_LIMIT_REACHED refusal of the day window (admission.ts admitted sets limitReachedFor; the hour window, marketing only, does not) runs these in app.onError (app.ts:490-493), awaited one after the other before the response is written, on the Worker and on Node alike; with a key the claim is released first",
+    "prodDev": "identical statement texts with the prod and dev vars (checked)",
+    "runs": {
+ "no webhook, key":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":true,"logs":[],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential-key","claim","precheck","claim-release","limit-notice"],"status":429,"webhook":false},
+ "no webhook, no key":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":false,"logs":[],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential","precheck","limit-notice"],"status":429,"webhook":false},
+ "no webhook, no key, limit-notice fails":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"failing":["limit-notice"],"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":false,"logs":[{"code":"NOTICE_NOT_QUEUED","kind":"limit_reached","level":"warn"}],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential","precheck","limit-notice"],"status":429,"webhook":false},
+ "webhook, key":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":true,"logs":[],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential-key","claim","precheck","claim-release","limit-notice","limit-operator-card"],"status":429,"webhook":true},
+ "webhook, key, both fail":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"failing":["limit-notice","limit-operator-card"],"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":true,"logs":[{"code":"NOTICE_NOT_QUEUED","kind":"limit_reached","level":"warn"},{"code":"OPERATOR_ALERT_NOT_QUEUED","kind":"daily_limit","level":"warn"}],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential-key","claim","precheck","claim-release","limit-notice","limit-operator-card"],"status":429,"webhook":true},
+ "webhook, key, limit-notice fails":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"failing":["limit-notice"],"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":true,"logs":[{"code":"NOTICE_NOT_QUEUED","kind":"limit_reached","level":"warn"}],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential-key","claim","precheck","claim-release","limit-notice","limit-operator-card"],"status":429,"webhook":true},
+ "webhook, key, limit-operator-card fails":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"failing":["limit-operator-card"],"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":true,"logs":[{"code":"OPERATOR_ALERT_NOT_QUEUED","kind":"daily_limit","level":"warn"}],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential-key","claim","precheck","claim-release","limit-notice","limit-operator-card"],"status":429,"webhook":true},
+ "webhook, key, more recipients than the limit":{"body":"{\"from\":\"sender@hosted.example\",\"to\":[\"a@example.net\",\"b@example.net\"],\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":1,"exemptHostedQuotas":false,"marketingCap":1,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":null,"step":"ok","used":0},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":2,"marketing":0,"reserved":false,"window":"day"},"headers":{"content-type":"application/json"},"key":true,"logs":[],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 1 recipients per rolling 24 hours; 0 are used. This submission exceeds the available limit.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequence":["credential-key","claim","precheck","claim-release","limit-notice","limit-operator-card"],"status":429,"webhook":true},
+ "webhook, no key":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":"2026-11-30T10:00:00+00:00","step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"headers":{"content-type":"application/json","retry-after":"Mon, 30 Nov 2026 10:00:00 GMT"},"key":false,"logs":[],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}","sequence":["credential","precheck","limit-notice","limit-operator-card"],"status":429,"webhook":true},
+ "webhook, no key, nothing expires (resetAt null)":{"body":"{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}","decision":{"allowance":{"cap":500,"exemptHostedQuotas":false,"marketingCap":450,"marketingDayCap":450,"marketingHeld":false,"marketingHoldReason":null,"marketingHourCap":125,"marketingHourResetAt":"2026-11-29T16:00:00+00:00","marketingHourUsed":0,"nextCap":null,"nextCapAt":null,"nextChangeAt":"2026-11-30T10:00:00+00:00","pauseReason":null,"pendingCapOverride":null,"resetAt":null,"step":"ok","used":500},"allowed":false,"billing":null,"code":"SEND_LIMIT_REACHED","incoming":1,"marketing":0,"reserved":false,"window":"day"},"headers":{"content-type":"application/json"},"key":false,"logs":[],"requestLog":{"code":"SEND_LIMIT_REACHED","level":"warn","status":429},"response":"{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used.\",\"requestId\":\"req_<ID>\",\"retryable\":true}}","sequence":["credential","precheck","limit-notice","limit-operator-card"],"status":429,"webhook":true}
+},
+    "statements": [
+ {"file":"statements/limit-notice.sql","name":"limit-notice","placeholders":[{"carries":"the notice id: 'ant_' and 32 lower-case hex digits (a random UUID without hyphens)","cast":null,"from":"random, per statement (core/http.ts id)","n":1},{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":2},{"carries":"kind","cast":null,"from":"constant: limit_reached","n":3},{"carries":"dedupe_key: 'limit:<workspace id>:<YYYY-MM-DD>', the server clock's UTC date","cast":null,"from":"credential result: workspace_id, and the server clock","n":4},{"carries":"data: {}","cast":"jsonb","from":"constant: {}","n":5},{"carries":"workspace id again (the condition: graded, a daily limit, not exempt, not paused)","cast":null,"from":"credential result: workspace_id","n":6},{"carries":"workspace id again (no such notice in 24 hours)","cast":null,"from":"credential result: workspace_id","n":7},{"carries":"kind again","cast":null,"from":"constant: limit_reached","n":8}],"when":"limitReached (auth/notices.ts): a SEND_LIMIT_REACHED refusal of the day window, MULTI_TENANT only; awaited, best effort"},
+ {"file":"statements/limit-operator-card.sql","name":"limit-operator-card","placeholders":[{"carries":"the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()","cast":null,"from":"constant: operator-alert:daily_limit:","n":1},{"carries":"an interval taken off the database's now() for the date in the job id","cast":"interval","from":"constant: 0","n":2},{"carries":"the job type","cast":null,"from":"constant: operator.alert","n":3},{"carries":"the card kind","cast":"text","from":"constant: daily_limit","n":4},{"carries":"hosted_allowance_read wid: workspace id","cast":null,"from":"credential result: workspace_id","n":5},{"carries":"hosted_allowance_read incoming: always 1, not the request's recipients","cast":null,"from":"constant 1","n":6},{"carries":"hosted_allowance_read marketing","cast":null,"from":"constant 0","n":7},{"carries":"hosted_allowance_read first_week: hostedSendCaps.firstWeek, the policy's caps.firstWeek","cast":null,"from":"configuration: the code constant EVALUATION.limit (src/standing-model.ts)","n":8},{"carries":"hosted_allowance_read headroom: dispatch.dailyHeadroomPercent, the policy's headroom","cast":null,"from":"configuration: DISPATCH_DAILY_HEADROOM_PERCENT","n":9},{"carries":"workspace id again","cast":"text","from":"credential result: workspace_id","n":10},{"carries":"the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()","cast":null,"from":"constant: operator-alert:daily_limit:","n":11},{"carries":"an interval taken off the database's now() for the date in the job id","cast":"interval","from":"constant: 0","n":12},{"carries":"the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()","cast":null,"from":"constant: operator-alert:daily_limit:","n":13},{"carries":"an interval taken off the database's now() for the date in the job id","cast":"interval","from":"constant: 1 day","n":14}],"when":"dailyLimitAlert (operator/alerts.ts): the same refusal, only with OPERATOR_SLACK_WEBHOOK_URL (and MULTI_TENANT); awaited after limit-notice, best effort"}
+],
+    "webhook": "OPERATOR_SLACK_WEBHOOK_URL only decides whether limit-operator-card runs: neither it nor anything derived from it is in a statement or a parameter (checked)"
   },
   "singleSendTail": {
     "admission": "equal to statement-nokey.sql's text after renumbering",
     "admission-counted": "the same plus the screen_counted CTE (INSERT INTO hosted_screen_hourly), same parameters"
   },
   "statements": [
-    {
-      "file": "statements/credential.sql",
-      "name": "credential",
-      "node": "before the response",
-      "order": 1,
-      "placeholders": [
-        {
-          "carries": "max_requests: the minute budget",
-          "cast": "int",
-          "from": "configuration API_RATE_LIMIT_PER_MINUTE (10000 in both vars files)",
-          "n": 1
-        },
-        {
-          "carries": "the key hash: sha256 hex of the bearer token",
-          "cast": null,
-          "from": "request: Authorization: Bearer <token>",
-          "n": 2
-        },
-        {
-          "carries": "last_used_at: the server clock as ISO 8601 with milliseconds",
-          "cast": "timestamptz",
-          "from": "server clock",
-          "n": 3
-        }
-      ],
-      "step": "budget-db",
-      "tx": null,
-      "when": "no Idempotency-Key (or an invalid one, which the handler then refuses with 422)",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/credential-key.sql",
-      "name": "credential-key",
-      "node": "before the response",
-      "order": 2,
-      "placeholders": [
-        {
-          "carries": "max_requests: the minute budget",
-          "cast": "int",
-          "from": "configuration API_RATE_LIMIT_PER_MINUTE (10000 in both vars files)",
-          "n": 1
-        },
-        {
-          "carries": "the key hash: sha256 hex of the bearer token",
-          "cast": null,
-          "from": "request: Authorization: Bearer <token>",
-          "n": 2
-        },
-        {
-          "carries": "the request path",
-          "cast": null,
-          "from": "request: /v1/emails/send",
-          "n": 3
-        },
-        {
-          "carries": "the Idempotency-Key",
-          "cast": null,
-          "from": "request header Idempotency-Key",
-          "n": 4
-        },
-        {
-          "carries": "last_used_at: the server clock as ISO 8601 with milliseconds",
-          "cast": "timestamptz",
-          "from": "server clock",
-          "n": 5
-        }
-      ],
-      "step": "budget-db",
-      "tx": null,
-      "when": "a valid Idempotency-Key: the gate variant (idempotency_admits)",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/claim.sql",
-      "name": "claim",
-      "node": "before the response",
-      "order": 3,
-      "placeholders": [
-        {
-          "carries": "workspace id",
-          "cast": null,
-          "from": "credential result: workspace_id",
-          "n": 1
-        },
-        {
-          "carries": "key id",
-          "cast": null,
-          "from": "credential result: id",
-          "n": 2
-        },
-        {
-          "carries": "the request path",
-          "cast": null,
-          "from": "request",
-          "n": 3
-        },
-        {
-          "carries": "the Idempotency-Key",
-          "cast": null,
-          "from": "request header",
-          "n": 4
-        },
-        {
-          "carries": "the request hash: sha256 hex of canonical(normalizeSender(schema output)) (vectors.json's hash)",
-          "cast": null,
-          "from": "request body",
-          "n": 5
-        }
-      ],
-      "step": "claim-db",
-      "tx": null,
-      "when": "a valid Idempotency-Key; commits the pending claim before the classifier. A non-null state replays or answers 409, and nothing below runs",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/precheck.sql",
-      "name": "precheck",
-      "node": "before the response",
-      "order": 4,
-      "placeholders": [
-        {
-          "carries": "workspace id",
-          "cast": null,
-          "from": "credential result: workspace_id",
-          "n": 1
-        },
-        {
-          "carries": "the actor: {\"id\": key id, \"domains\": key domains}",
-          "cast": "jsonb",
-          "from": "credential result: id, domains",
-          "n": 2
-        },
-        {
-          "carries": "the policy: policy-<stage>.json's policy with stage \"send\", locks \"none\", and the request's mails, cost, marketing, billable",
-          "cast": "jsonb",
-          "from": "configuration and request",
-          "n": 3
-        },
-        {
-          "carries": "workspace id again (the probation reason's sender_standing lookup)",
-          "cast": null,
-          "from": "credential result: workspace_id",
-          "n": 4
-        }
-      ],
-      "step": "precheck-db",
-      "tx": null,
-      "when": "always (screened mail: mayScreenAtAccept, front-door.ts:596-600); a refusal is thrown here (then claim-release with a key)",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/eligibility.sql",
-      "name": "eligibility",
-      "node": "before the response",
-      "order": 5,
-      "placeholders": [
-        {
-          "carries": "the recipients: [{ord, marketing false, destinations (to, cc, bcc lower-cased), reply_authors [], topic null}]",
-          "cast": "jsonb",
-          "from": "request",
-          "n": 1
-        },
-        {
-          "carries": "workspace id",
-          "cast": null,
-          "from": "credential result: workspace_id",
-          "n": 2
-        }
-      ],
-      "step": "eligible-db",
-      "tx": null,
-      "when": "always for an API key (skipped only for system notice keys); an ineligible recipient is thrown here",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/screen-rejected.sql",
-      "name": "screen-rejected",
-      "node": "before the response",
-      "order": 6,
-      "placeholders": [
-        {
-          "carries": "workspace id",
-          "cast": "text",
-          "from": "credential result: workspace_id",
-          "n": 1
-        },
-        {
-          "carries": "the judged mails: [{recipients: to, cc, bcc as sent, rejected: 1}]",
-          "cast": "jsonb",
-          "from": "request and the verdict",
-          "n": 2
-        }
-      ],
-      "step": "screen",
-      "tx": null,
-      "when": "a rejection (CONTENT_REJECTED_SPAM) of mail judged on a shared connection; errors swallowed",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/screen-calls-settings.sql",
-      "name": "screen-calls-settings",
-      "node": "inline, inside the screen step, before the admission",
-      "order": 7,
-      "placeholders": [
-        {
-          "carries": "statement_timeout for the write, in ms (calls.ts WRITE_MS)",
-          "cast": null,
-          "from": "constant 2000",
-          "n": 1
-        },
-        {
-          "carries": "lock_timeout for the write, in ms (calls.ts LOCK_MS)",
-          "cast": null,
-          "from": "constant 1500",
-          "n": 2
-        }
-      ],
-      "step": "screen",
-      "tx": "screen-calls",
-      "when": "every classifier request made (none on a verdict-cache hit)",
-      "worker": "after the response (deferNudge, a new connection)"
-    },
-    {
-      "file": "statements/screen-calls-insert.sql",
-      "name": "screen-calls-insert",
-      "node": "inline, inside the screen step",
-      "order": 8,
-      "placeholders": [
-        {
-          "carries": "the call records: one per classifier request (content_screen_calls columns)",
-          "cast": "jsonb",
-          "from": "the classifier requests",
-          "n": 1
-        },
-        {
-          "carries": "the statement_timeout to restore",
-          "cast": null,
-          "from": "screen-calls-settings result: statement",
-          "n": 2
-        },
-        {
-          "carries": "the lock_timeout to restore",
-          "cast": null,
-          "from": "screen-calls-settings result: lock",
-          "n": 3
-        }
-      ],
-      "step": "screen",
-      "tx": "screen-calls",
-      "when": "as screen-calls-settings",
-      "worker": "after the response"
-    },
-    {
-      "file": "statements/claim-release.sql",
-      "name": "claim-release",
-      "node": "before the response",
-      "order": 9,
-      "placeholders": [
-        {
-          "carries": "workspace id",
-          "cast": null,
-          "from": "credential result: workspace_id",
-          "n": 1
-        },
-        {
-          "carries": "key id",
-          "cast": null,
-          "from": "credential result: id",
-          "n": 2
-        },
-        {
-          "carries": "the request path",
-          "cast": null,
-          "from": "request",
-          "n": 3
-        },
-        {
-          "carries": "the Idempotency-Key",
-          "cast": null,
-          "from": "request header",
-          "n": 4
-        }
-      ],
-      "step": "release-db",
-      "tx": null,
-      "when": "a valid Idempotency-Key and any refusal or failure after the claim: a rejection, a precheck or eligibility refusal, CONTENT_TOO_LARGE_TO_SCREEN for bring-your-own mail with screen: true, and anything that throws inside the admit transaction, after its ROLLBACK (idempotency.ts:130-131)",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/admission-counted.sql",
-      "name": "admission-counted",
-      "node": "before the response",
-      "order": 10,
-      "placeholders": [
-        {
-          "carries": "key id",
-          "cast": "text",
-          "from": "credential result: id",
-          "n": 1
-        },
-        {
-          "carries": "workspace id",
-          "cast": "text",
-          "from": "credential result: workspace_id",
-          "n": 2
-        },
-        {
-          "carries": "the key permissions",
-          "cast": "jsonb",
-          "from": "credential result: permissions",
-          "n": 3
-        },
-        {
-          "carries": "the key sender domains",
-          "cast": "jsonb",
-          "from": "credential result: domains",
-          "n": 4
-        },
-        {
-          "carries": "the rows: [{ord, id, snapshot (with screenVerdict), screened, count_screened, marketing, destinations, reply_authors}] (vectors' rows)",
-          "cast": "jsonb",
-          "from": "request and the verdict",
-          "n": 5
-        },
-        {
-          "carries": "the policy: policy-<stage>.json's policy with stage \"send\", locks \"take\", and the request's mails, cost, marketing, billable",
-          "cast": "jsonb",
-          "from": "configuration and request",
-          "n": 6
-        },
-        {
-          "carries": "simulated (false: live SES with credentials)",
-          "cast": null,
-          "from": "configuration",
-          "n": 7
-        },
-        {
-          "carries": "status",
-          "cast": null,
-          "from": "constant: queued",
-          "n": 8
-        },
-        {
-          "carries": "scheduled_at (null: not scheduled)",
-          "cast": "timestamptz",
-          "from": "request",
-          "n": 9
-        }
-      ],
-      "step": "admit-db",
-      "tx": "admit (only with a valid Idempotency-Key; autocommit without one)",
-      "when": "a mail judged on a shared connection (count_screened): the screen_counted CTE",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/admission.sql",
-      "name": "admission",
-      "node": "before the response",
-      "order": 11,
-      "placeholders": [
-        {
-          "carries": "key id",
-          "cast": "text",
-          "from": "credential result: id",
-          "n": 1
-        },
-        {
-          "carries": "workspace id",
-          "cast": "text",
-          "from": "credential result: workspace_id",
-          "n": 2
-        },
-        {
-          "carries": "the key permissions",
-          "cast": "jsonb",
-          "from": "credential result: permissions",
-          "n": 3
-        },
-        {
-          "carries": "the key sender domains",
-          "cast": "jsonb",
-          "from": "credential result: domains",
-          "n": 4
-        },
-        {
-          "carries": "the rows: [{ord, id, snapshot (with screenVerdict), screened, count_screened, marketing, destinations, reply_authors}] (vectors' rows)",
-          "cast": "jsonb",
-          "from": "request and the verdict",
-          "n": 5
-        },
-        {
-          "carries": "the policy: policy-<stage>.json's policy with stage \"send\", locks \"take\", and the request's mails, cost, marketing, billable",
-          "cast": "jsonb",
-          "from": "configuration and request",
-          "n": 6
-        },
-        {
-          "carries": "simulated (false: live SES with credentials)",
-          "cast": null,
-          "from": "configuration",
-          "n": 7
-        },
-        {
-          "carries": "status",
-          "cast": null,
-          "from": "constant: queued",
-          "n": 8
-        },
-        {
-          "carries": "scheduled_at (null: not scheduled)",
-          "cast": "timestamptz",
-          "from": "request",
-          "n": 9
-        }
-      ],
-      "step": "admit-db",
-      "tx": "admit (only with a valid Idempotency-Key; autocommit without one)",
-      "when": "no mail judged on a shared connection: held mail, BYO",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/claim-complete.sql",
-      "name": "claim-complete",
-      "node": "before the response",
-      "order": 12,
-      "placeholders": [
-        {
-          "carries": "the receipt (the 202 body without warnings)",
-          "cast": "jsonb",
-          "from": "the admission",
-          "n": 1
-        },
-        {
-          "carries": "workspace id",
-          "cast": null,
-          "from": "credential result: workspace_id",
-          "n": 2
-        },
-        {
-          "carries": "key id",
-          "cast": null,
-          "from": "credential result: id",
-          "n": 3
-        },
-        {
-          "carries": "the request path",
-          "cast": null,
-          "from": "request",
-          "n": 4
-        },
-        {
-          "carries": "the Idempotency-Key",
-          "cast": null,
-          "from": "request header",
-          "n": 5
-        }
-      ],
-      "step": "admit-db",
-      "tx": "admit",
-      "when": "a valid Idempotency-Key, after the admission, in its transaction",
-      "worker": "before the response"
-    },
-    {
-      "file": "statements/wake.sql",
-      "name": "wake",
-      "node": "awaited after the handler, before the response is written (app.ts:352)",
-      "order": 13,
-      "placeholders": [
-        {
-          "carries": "dispatchWakeKey: '<aws account>:<region>' of the admitted mail's connection",
-          "cast": null,
-          "from": "admission result: s.mails[0].connection.aws_account_id and s.mails[0].region",
-          "n": 1
-        }
-      ],
-      "step": "after admit-db",
-      "tx": null,
-      "when": "a 202 with at least one transactional mail not held (Node only: the Worker wakes a Durable Object instead)",
-      "worker": "not run: a Durable Object fetch after the response"
-    }
-  ],
+ {"file":"statements/credential.sql","name":"credential","node":"before the response","order":1,"placeholders":[{"carries":"max_requests: the minute budget","cast":"int","from":"configuration API_RATE_LIMIT_PER_MINUTE (10000 in both vars files)","n":1},{"carries":"the key hash: sha256 hex of the bearer token","cast":null,"from":"request: Authorization: Bearer <token>","n":2},{"carries":"last_used_at: the server clock as ISO 8601 with milliseconds","cast":"timestamptz","from":"server clock","n":3}],"step":"budget-db","tx":null,"when":"no Idempotency-Key (or an invalid one, which the handler then refuses with 422)","worker":"before the response"},
+ {"file":"statements/credential-key.sql","name":"credential-key","node":"before the response","order":2,"placeholders":[{"carries":"max_requests: the minute budget","cast":"int","from":"configuration API_RATE_LIMIT_PER_MINUTE (10000 in both vars files)","n":1},{"carries":"the key hash: sha256 hex of the bearer token","cast":null,"from":"request: Authorization: Bearer <token>","n":2},{"carries":"the request path","cast":null,"from":"request: /v1/emails/send","n":3},{"carries":"the Idempotency-Key","cast":null,"from":"request header Idempotency-Key","n":4},{"carries":"last_used_at: the server clock as ISO 8601 with milliseconds","cast":"timestamptz","from":"server clock","n":5}],"step":"budget-db","tx":null,"when":"a valid Idempotency-Key: the gate variant (idempotency_admits)","worker":"before the response"},
+ {"file":"statements/claim.sql","name":"claim","node":"before the response","order":3,"placeholders":[{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":1},{"carries":"key id","cast":null,"from":"credential result: id","n":2},{"carries":"the request path","cast":null,"from":"request","n":3},{"carries":"the Idempotency-Key","cast":null,"from":"request header","n":4},{"carries":"the request hash: sha256 hex of canonical(normalizeSender(schema output)) (vectors.json's hash)","cast":null,"from":"request body","n":5}],"step":"claim-db","tx":null,"when":"a valid Idempotency-Key; commits the pending claim before the classifier. A non-null state replays or answers 409, and nothing below runs","worker":"before the response"},
+ {"file":"statements/precheck.sql","name":"precheck","node":"before the response","order":4,"placeholders":[{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":1},{"carries":"the actor: {\"id\": key id, \"domains\": key domains}","cast":"jsonb","from":"credential result: id, domains","n":2},{"carries":"the policy: policy-<stage>.json's policy with stage \"send\", locks \"none\", and the request's mails, cost, marketing, billable","cast":"jsonb","from":"configuration and request","n":3},{"carries":"workspace id again (the probation reason's sender_standing lookup)","cast":null,"from":"credential result: workspace_id","n":4}],"step":"precheck-db","tx":null,"when":"always (screened mail: mayScreenAtAccept, front-door.ts:596-600); a refusal is thrown here (then claim-release with a key)","worker":"before the response"},
+ {"file":"statements/eligibility.sql","name":"eligibility","node":"before the response","order":5,"placeholders":[{"carries":"the recipients: [{ord, marketing false, destinations (to, cc, bcc lower-cased), reply_authors [], topic null}]","cast":"jsonb","from":"request","n":1},{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":2}],"step":"eligible-db","tx":null,"when":"always for an API key (skipped only for system notice keys); an ineligible recipient is thrown here","worker":"before the response"},
+ {"file":"statements/screen-rejected.sql","name":"screen-rejected","node":"before the response","order":6,"placeholders":[{"carries":"workspace id","cast":"text","from":"credential result: workspace_id","n":1},{"carries":"the judged mails: [{recipients: to, cc, bcc as sent, rejected: 1}]","cast":"jsonb","from":"request and the verdict","n":2}],"step":"screen","tx":null,"when":"a rejection (CONTENT_REJECTED_SPAM) of mail judged on a shared connection; errors swallowed","worker":"before the response"},
+ {"file":"statements/screen-calls-settings.sql","name":"screen-calls-settings","node":"inline, inside the screen step, before the admission","order":7,"placeholders":[{"carries":"statement_timeout for the write, in ms (calls.ts WRITE_MS)","cast":null,"from":"constant 2000","n":1},{"carries":"lock_timeout for the write, in ms (calls.ts LOCK_MS)","cast":null,"from":"constant 1500","n":2}],"step":"screen","tx":"screen-calls","when":"every classifier request made (none on a verdict-cache hit)","worker":"after the response (deferNudge, a new connection)"},
+ {"file":"statements/screen-calls-insert.sql","name":"screen-calls-insert","node":"inline, inside the screen step","order":8,"placeholders":[{"carries":"the call records: one per classifier request (content_screen_calls columns)","cast":"jsonb","from":"the classifier requests","n":1},{"carries":"the statement_timeout to restore","cast":null,"from":"screen-calls-settings result: statement","n":2},{"carries":"the lock_timeout to restore","cast":null,"from":"screen-calls-settings result: lock","n":3}],"step":"screen","tx":"screen-calls","when":"as screen-calls-settings","worker":"after the response"},
+ {"file":"statements/claim-release.sql","name":"claim-release","node":"before the response","order":9,"placeholders":[{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":1},{"carries":"key id","cast":null,"from":"credential result: id","n":2},{"carries":"the request path","cast":null,"from":"request","n":3},{"carries":"the Idempotency-Key","cast":null,"from":"request header","n":4}],"step":"release-db","tx":null,"when":"a valid Idempotency-Key and any refusal or failure after the claim: a rejection, a precheck or eligibility refusal, CONTENT_TOO_LARGE_TO_SCREEN for bring-your-own mail with screen: true, and anything that throws inside the admit transaction, after its ROLLBACK (idempotency.ts:130-131)","worker":"before the response"},
+ {"file":"statements/admission-counted.sql","name":"admission-counted","node":"before the response","order":10,"placeholders":[{"carries":"key id","cast":"text","from":"credential result: id","n":1},{"carries":"workspace id","cast":"text","from":"credential result: workspace_id","n":2},{"carries":"the key permissions","cast":"jsonb","from":"credential result: permissions","n":3},{"carries":"the key sender domains","cast":"jsonb","from":"credential result: domains","n":4},{"carries":"the rows: [{ord, id, snapshot (with screenVerdict), screened, count_screened, marketing, destinations, reply_authors}] (vectors' rows)","cast":"jsonb","from":"request and the verdict","n":5},{"carries":"the policy: policy-<stage>.json's policy with stage \"send\", locks \"take\", and the request's mails, cost, marketing, billable","cast":"jsonb","from":"configuration and request","n":6},{"carries":"simulated (false: live SES with credentials)","cast":null,"from":"configuration","n":7},{"carries":"status","cast":null,"from":"constant: queued","n":8},{"carries":"scheduled_at (null: not scheduled)","cast":"timestamptz","from":"request","n":9}],"step":"admit-db","tx":"admit (only with a valid Idempotency-Key; autocommit without one)","when":"a mail judged on a shared connection (count_screened): the screen_counted CTE","worker":"before the response"},
+ {"file":"statements/admission.sql","name":"admission","node":"before the response","order":11,"placeholders":[{"carries":"key id","cast":"text","from":"credential result: id","n":1},{"carries":"workspace id","cast":"text","from":"credential result: workspace_id","n":2},{"carries":"the key permissions","cast":"jsonb","from":"credential result: permissions","n":3},{"carries":"the key sender domains","cast":"jsonb","from":"credential result: domains","n":4},{"carries":"the rows: [{ord, id, snapshot (with screenVerdict), screened, count_screened, marketing, destinations, reply_authors}] (vectors' rows)","cast":"jsonb","from":"request and the verdict","n":5},{"carries":"the policy: policy-<stage>.json's policy with stage \"send\", locks \"take\", and the request's mails, cost, marketing, billable","cast":"jsonb","from":"configuration and request","n":6},{"carries":"simulated (false: live SES with credentials)","cast":null,"from":"configuration","n":7},{"carries":"status","cast":null,"from":"constant: queued","n":8},{"carries":"scheduled_at (null: not scheduled)","cast":"timestamptz","from":"request","n":9}],"step":"admit-db","tx":"admit (only with a valid Idempotency-Key; autocommit without one)","when":"no mail judged on a shared connection: held mail, BYO","worker":"before the response"},
+ {"file":"statements/claim-complete.sql","name":"claim-complete","node":"before the response","order":12,"placeholders":[{"carries":"the receipt (the 202 body without warnings)","cast":"jsonb","from":"the admission","n":1},{"carries":"workspace id","cast":null,"from":"credential result: workspace_id","n":2},{"carries":"key id","cast":null,"from":"credential result: id","n":3},{"carries":"the request path","cast":null,"from":"request","n":4},{"carries":"the Idempotency-Key","cast":null,"from":"request header","n":5}],"step":"admit-db","tx":"admit","when":"a valid Idempotency-Key, after the admission, in its transaction","worker":"before the response"},
+ {"file":"statements/wake.sql","name":"wake","node":"awaited after the handler, before the response is written (app.ts:352)","order":13,"placeholders":[{"carries":"dispatchWakeKey: '<aws account>:<region>' of the admitted mail's connection","cast":null,"from":"admission result: s.mails[0].connection.aws_account_id and s.mails[0].region","n":1}],"step":"after admit-db","tx":null,"when":"a 202 with at least one transactional mail not held (Node only: the Worker wakes a Durable Object instead)","worker":"not run: a Durable Object fetch after the response"}
+],
   "transactions": {
     "admit": [
       "BEGIN",
