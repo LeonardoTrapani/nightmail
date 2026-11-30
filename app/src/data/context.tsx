@@ -199,7 +199,9 @@ function waitlistAddress() {
 }
 // What the refusal says (api/src/auth/account-login.ts). ?place=held (a place is held for the address) or ?place=ready (one is
 // open), but the sign-in didn't show the address is the person's (GitHub without it as its verified primary email, a
-// password, a Google account on another provider's address): one click emails it a sign-in link. Otherwise the address
+// password, a Google account on another provider's address): the next step, emailing it a sign-in link, as the title and
+// the one button, in words true whichever method signed in (the redirect doesn't say which), and the way out quieter, as
+// it only starts another sign-in that ends here again unless it proves the mailbox. Otherwise the address
 // waits, every place taken, and ?position=N says where in the order a raise lets the waitlist in (1 is next); someone
 // told they're in who signed in with another address asks for a link to that one. ?link=expired: the sign-in link it
 // followed was used or ran out.
@@ -208,14 +210,14 @@ function WaitlistPage({ busy, error, waitUntil, onSwitch }: { busy: boolean; err
   const place = search.get('place'), ready = (place === 'held' || place === 'ready') && email !== null, expired = search.get('link') === 'expired'
   const position = /^[1-9]\d{0,6}$/.test(search.get('position') ?? '') ? Number(search.get('position')) : null
   const who = email ? <bdi data-own-address="">{email}</bdi> : null
-  return <SignedOutPage title={ready ? `There’s a place for you in ${productName}` : `${productName} is full for now`}>
+  return <SignedOutPage title={ready ? 'Confirm your email' : `${productName} is full for now`}>
     {expired ? <Alert tone="info">That sign-in link was already used or has expired. Ask for a new one below.</Alert> : null}
-    {ready ? <p>This sign-in didn’t confirm {who} is yours. GitHub counts only a verified primary email. Get a sign-in link sent to it to take your place.</p>
+    {ready ? <p>We’ll email a sign-in link to {who}.</p>
       : <><p><strong>{position ? `You’re number ${position.toLocaleString('en-US')} on the waitlist.` : 'You’re on the waitlist.'}</strong> We’ll email {who ? <>you at {who}</> : 'you'} as soon as a place opens.</p>
         <p className="muted">Got an email saying you’re in? Sign in with that address, or get a sign-in link sent to it.</p></>}
     <SignInLinkForm to={ready ? email : null} />
     {error ? <Alert tone="danger">{errorText(error)}</Alert> : null}
-    <SignInButton variant={ready ? 'secondary' : 'primary'} loading={busy} waitUntil={waitUntil} onClick={onSwitch} data-analytics="sign-in/waitlist-switch">Use a different account</SignInButton>
+    <SignInButton variant={ready ? 'ghost' : 'primary'} loading={busy} waitUntil={waitUntil} onClick={onSwitch} data-analytics="sign-in/waitlist-switch">Use a different account</SignInButton>
     <nav className="signed-out__links" aria-label={productName}><Link to="/">Homepage</Link><Link to="/docs">Docs</Link></nav>
   </SignedOutPage>
 }
@@ -234,7 +236,8 @@ function SignInButton({ waitUntil, loading = false, children, onClick, ...props 
 }
 // A sign-in link to an address with a place (api/src/auth/signups.ts sendSigninLink): the refused sign-in's own address when a
 // place is held for it or open, in one click, else the address typed. The answer never says whether there is a place.
-// Asked, the form turns into what to do next: the address as typed (so a typo shows), and Send again after a minute.
+// Asked, the form turns into what to do next: the address as typed (so a typo shows; the page already names one it didn't
+// type), and Send again after a minute.
 // At the cap on pending sign-ins (429 AUTH_STATE_LIMIT) it says the earlier links are on their way and counts down the
 // wait the API gives (Retry-After). An address the API wouldn't take is caught here first (the same shape, lib/domain.ts),
 // and one press makes one request. Both views share one cell sized for the taller, and the lines under the button share
@@ -273,7 +276,7 @@ function SignInLinkForm({ to }: { to: string | null }) {
     </form>
     <div className="signed-out__link-sent" inert={!sent} aria-hidden={!sent || undefined}>
       <p className="signed-out__link-title" role="status">{sent ? 'Check your email' : null}</p>
-      <p className="signed-out__link-address"><bdi data-own-address="">{sent ? state.address : '\u00a0'}</bdi></p>
+      {to ? null : <p className="signed-out__link-address"><bdi data-own-address="">{sent ? state.address : '\u00a0'}</bdi></p>}
       <p className="signed-out__link-text">
         <span data-shown={!capped || undefined} aria-hidden={capped || undefined}>If there’s a place for this address, a link is on its way. Nothing after a few minutes? Look in spam{to ? '' : ', or check the address'}.</span>
         <span data-shown={capped || undefined} aria-hidden={!capped || undefined}>You’ve asked a few times. If there’s a place for this address, a link is already on its way.</span>

@@ -382,6 +382,8 @@ const pages = ids => [
   // link to it in one click; and the refusal after a used or expired link.
   ['Signed out · waitlist, place held', '/?auth=waitlist&place=held', { user: null, waitlist: 'ines.duarte@example.net' }],
   ['Signed out · waitlist, link expired', '/?auth=waitlist&link=expired', { user: null, waitlist: 'tomas.berg@example.net' }],
+  // A used or expired link followed by a sign-in that still didn't prove the mailbox, with the place still there.
+  ['Signed out · waitlist, place ready, link expired', '/?auth=waitlist&place=ready&link=expired', { user: null, waitlist: 'tomas.berg@example.net' }],
   // The emailed sign-in link opens Overview signed out, saying a place is held.
   ['Signed out · sign-in link', '/overview?link=AAAAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', { user: null }],
   // The public legal pages: signed out from the homepage and between documents, and signed in from the sidebar. Each
@@ -662,6 +664,7 @@ const phonePages = new Set([
   'Signed out · waitlist, place ready',
   'Signed out · waitlist, place held',
   'Signed out · waitlist, link expired',
+  'Signed out · waitlist, place ready, link expired',
   'Signed out · sign-in link',
   'Legal',
   'Legal · terms',
