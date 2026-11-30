@@ -1,66 +1,90 @@
 //! The hosted screen's classifier client (api/src/screening/classifier.ts screenSnapshot, evaluate, jevQuestions;
 //! api/src/config.ts 225-244, 305, 412-415, 483-484): the configuration, one HTTPS exchange, a mail's windows with
 //! failover under the breaker, the verdict cache, and the call records and log lines. Every decision is screen.rs's
-//! (requests, cache key, read_answer, Breaker, verdict, decide); this is configuration, I/O, concurrency and time.
-//! Its lines are CONTENT_SCREEN_CALL per request, then CONTENT_SCREEN_HELD or CONTENT_REJECTED_SPAM for the mail
-//! (front-door.ts:389, 402); the request's own line is the flow's.
-//! Not wired to any route.
+//! (requests, cache key, what an answer is, the breaker, the verdict, the outcome); this is configuration, I/O,
+//! concurrency and time. Not wired to any route.
+//!
+//! Its lines, written as they happen: CONTENT_SCREEN_CALL per request, then for the mail CONTENT_SCREEN_HELD,
+//! CONTENT_REJECTED_SPAM or CONTENT_SPAM_SUSPECTED (front-door.ts:389, 402, 406), from the cache too. The request's own
+//! line, and everything the statements log, is the flow's.
 //!
 //! Bounds. One exchange is one future: TCP, TLS and the HTTP/1.1 connection are driven inside it and nothing is
-//! spawned, so the deadline (or a caller that stops waiting) drops the socket with it. The one thing that can outlive
-//! it is the name lookup, which tokio runs on its blocking pool (getaddrinfo cannot be cancelled; the system resolver
-//! bounds it). At most 32,768 answer bytes are kept, and hyper's read buffer is capped at the same. A mail asks at most
-//! four windows at once, each one request at a time (the primary, then the fallback), and TypeScript has no cap on
-//! classifier requests per process for these configurations (JEVF_MAX_CONCURRENCY bounds JevF only as the fallback,
-//! which only the shadow configuration has, and that is not Rust's). So the worst case is sends in flight x 4 windows x
-//! 1 request: behind the listener's cap (NIGHTMAIL_MAX_CONNECTIONS, 1,024 by default) at most 4,096 classifier
-//! connections, each at most 500 ms. Connections are not reused (TypeScript's fetch may keep one alive): every request
-//! pays a TCP and TLS handshake inside its deadline.
+//! spawned, so the deadline (or a caller that stops waiting) drops the socket with it. At most 32,769 answer bytes are
+//! kept and hyper reads at most 32,768 ahead. A mail asks at most four windows at once, each one request at a time (the
+//! primary, then the fallback); connections are not reused (TypeScript's fetch may keep one alive), so every request
+//! pays a TCP and TLS handshake inside its deadline. TypeScript has no cap per process for these configurations
+//! (JEVF_MAX_CONCURRENCY bounds JevF only as the fallback, which only the shadow configuration has, and that is not
+//! Rust's); this has two, [EXCHANGES] and [LOOKUPS], each waited for before the deadline begins.
 //!
-//! What TypeScript's fetch sends or does that this does not: it adds accept, accept-language, accept-encoding,
-//! user-agent and sec-fetch-mode (undici; the Workers runtime adds its own), may decompress an answer, and may reuse
-//! a connection. This sends authorization and content-type exactly as TypeScript passes them (the vectors'
-//! headersAsSent), and host and content-length, which HTTP/1.1 needs and fetch sends too. Without accept-encoding the
-//! classifier answers uncompressed; an answer with a content-encoding all the same is [Unusable::Unreadable], held, as
-//! is any transport oddity this cannot map exactly to a TypeScript outcome. None of the missing headers is part of
-//! what the classifier reads: the question is the body.
+//! Where this differs from TypeScript, and in which direction. The rule: never in the permissive direction, and no quirk
+//! of this HTTP stack ever moves a mail to the other classifier. TypeScript here is Node 24.16.0's fetch (undici
+//! 7.25.0), which the fixtures were recorded on and against which each case below was run; the Worker's own runtime may
+//! answer some of them otherwise. A request that ends in one of these is *unmapped*: the mail is held, the fallback is
+//! not asked, and the breaker's claim is released as if never made (classifier.ts 484). Held is the strict direction:
+//! the mail waits, unscreened, for TypeScript's own held-mail job. The complete list:
+//! 1. fetch reads it, this does not: an answer with a content-encoding other than identity (fetch asked for and decodes
+//!    gzip, deflate and, on TLS, br; it passes an unknown one through); a transfer-encoding other than one chunked, or on
+//!    HTTP/1.0; a chunk extension or a trailer; a 1xx answer before the one that counts; more than 1,024 header lines or
+//!    32,768 bytes of head on the wire (fetch has only a limit of 16,383 bytes of names and values together, whatever
+//!    their number); a reason or status line hyper's parser refuses; a lost connection in a body that only its end
+//!    delimits; an answer whose model holds either classifier's key.
+//! 2. fetch refuses it, and fails over; this holds, rather than prove each refusal the same: names and values of 16,384
+//!    bytes or more; a bare LF in the head; content-length repeated, not plain digits, or beside transfer-encoding;
+//!    chunks in any form but hexadecimal digits, CRLF, the data, CRLF; a 100 or 101; a version other than 1.0 and 1.1;
+//!    whatever else hyper refuses in the head or the framing; a TLS error once the request is sent.
+//! 3. No room: no [EXCHANGES] or [LOOKUPS] permit within [PERMIT_WAIT]. No request is made, nothing is recorded.
 //!
-//! Not reproduced from classifier.ts: after one window fails, TypeScript's other workers keep asking the remaining
-//! windows (Promise.all has already failed) and record those requests later; Rust stops asking and drops the requests
-//! in flight, with the same outcome (held). The error type and message of a failed request are TypeScript's
-//! (TimeoutError, TypeError "fetch failed" as Node writes them), never Rust's own.
+//! Beyond these, TypeScript's own outcomes: a failure to look up, connect or shake hands, a reset or an end before a
+//! whole head, or inside a body with a length or chunks, is network; the deadline, over all of it, is timeout; any
+//! status outside 200 to 299 is that status, its body never read.
+//! Later than TypeScript, and the same decision: a mail one of whose windows failed is answered held once every worker
+//! has ended (TypeScript answers at the first failure), at most the remaining windows' own waits later.
+//! Also strict: a screen whose caller goes away stops asking (TypeScript's runs on), its claims released and its
+//! requests in flight dropped unrecorded; one that shares its request asks for itself instead.
+//! Not a difference in any direction: fetch adds connection, accept, accept-language, accept-encoding, user-agent and
+//! sec-fetch-mode. This sends authorization and content-type exactly as TypeScript passes them (the vectors'
+//! headersAsSent), and host and content-length, which HTTP/1.1 needs and fetch sends too. The question is the body.
+//! A build with lab-loopback-classifier (never a release: main.rs) also takes a classifier on this machine's loopback,
+//! over TLS with the lab's own root; nothing else differs.
+//! A failed request's error type and message are TypeScript's (TimeoutError, TypeError "fetch failed"), never Rust's.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
-use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use axum::http::{HeaderMap, Method};
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING,
+};
+use axum::http::{HeaderMap, Method, Version};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::ServerName;
+#[cfg(feature = "lab-loopback-classifier")]
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::clock;
 use crate::config::Invalid;
 use crate::respond::Failure;
 use crate::screen::{
-    ANSWER_BYTES, Answer, Ask, Breaker, Classifier, Classifiers, Mode, Name, Next, Outcome, Policy,
-    Score, Screen, Screenable, Screening, Threshold, Unusable, Verdict, Which, alone, read_answer,
+    ANSWER_BYTES, Ask, Breaker, Classifier, Classifiers, Kept, Mode, Name, Next, Outcome, Policy,
+    RowFlags, Screen, Screenable, Screening, Threshold, UNREACHED, Unanswered, Which, WindowAnswer,
 };
 
 /// Jev's deadline, alone or as the fallback, and JevF's as the primary at most (classifier.ts DEADLINE_MS; classifier.json
@@ -73,14 +97,28 @@ const WINDOW_CONCURRENCY: usize = 4;
 const CACHE_TTL_MS: u64 = 3_600_000;
 const CACHE_ENTRIES: usize = 5000;
 
-/// classifier.ts QUESTIONS as JSON.stringify writes it: classifier.json request.questionsJson, the bytes TypeScript sends.
-static QUESTIONS: LazyLock<Option<String>> = LazyLock::new(|| {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/hosted/classifier.json")).ok()?;
-    fixture["request"]["questionsJson"]
-        .as_str()
-        .map(str::to_owned)
-});
+/// Windows in an exchange at once, in this process. The listener serves at most 1,024 connections (its own cap), so at
+/// most 1,024 sends and, at four windows each, 4,096 exchanges would start at once; a quarter of the connections keeps the
+/// sockets of the worst case at 1,024 clients + 1,024 upstream + 256 here, under twice the listener's own, and still gives
+/// 256 windows a second when every classifier times out twice (500 ms each) and several thousand when they answer.
+const EXCHANGES: usize = 256;
+/// Names being looked up at once: getaddrinfo cannot be cancelled, so a lookup may outlive its request's deadline, and it
+/// holds its permit and its blocking thread until it ends. Nothing is cached (Node's fetch caches no lookup either).
+const LOOKUPS: usize = 16;
+/// How long a window waits for either, before its request's deadline begins.
+const PERMIT_WAIT: Duration = Duration::from_secs(1);
+/// How long one address of several is tried (node's autoSelectFamilyAttemptTimeout), so that an address nobody answers
+/// at does not take the whole deadline.
+const ATTEMPT: Duration = Duration::from_millis(250);
+/// The header lines read, and undici's limit on their names and values together (node's maxHeaderSize).
+const HEADERS: usize = 1024;
+const HEADER_BYTES: usize = 16_384;
+/// The outcome a record and its line name for an unmapped request (see the module doc): TypeScript has none such, and
+/// content_screen_calls.outcome is text without a constraint (migration 397).
+const UNMAPPED: &str = "unmapped";
+
+/// Whether this binary takes a loopback classifier: production refuses to start with it.
+pub(crate) const LAB_BUILD: bool = cfg!(feature = "lab-loopback-classifier");
 
 // ----- Configuration -----------------------------------------------------------------------------------------------
 
@@ -94,18 +132,22 @@ impl fmt::Debug for Key {
     }
 }
 
-/// An endpoint in the one form whose request fetch would send exactly as this does: https, a lowercase host name (not
-/// ending in a number, which WHATWG reads as IPv4), a port other than 443 or none, and a path of unreserved characters;
-/// no credentials, query or fragment.
+/// An endpoint in the one form whose request fetch sends exactly as this does: https, two or more labels of a-z, 0-9 and
+/// inner hyphens, none beginning xn--, the last of letters alone (so no number WHATWG reads as an IPv4 address), no port;
+/// and a path that is / or segments of unreserved characters, none empty, . or .. (which fetch resolves). No credentials,
+/// query or fragment.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Endpoint {
     host: String,
     port: u16,
     path: String,
+    /// A lab's stub: the literal loopback address it is at, the only one connected to.
+    #[cfg(feature = "lab-loopback-classifier")]
+    loopback: Option<SocketAddr>,
     /// A test's loopback fake: connected at this address instead of the host's, over TLS or (plain) not. Never outside
     /// tests.
     #[cfg(test)]
-    via: Option<std::net::SocketAddr>,
+    via: Option<SocketAddr>,
     #[cfg(test)]
     plain: bool,
 }
@@ -113,22 +155,9 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     fn parse(text: &str) -> Option<Self> {
         let rest = text.strip_prefix("https://")?;
-        let (authority, path) = match rest.find('/') {
+        let (host, path) = match rest.find('/') {
             Some(at) => rest.split_at(at),
             None => (rest, "/"),
-        };
-        let (host, port) = match authority.split_once(':') {
-            Some((host, port)) => {
-                let canonical = !port.is_empty()
-                    && !port.starts_with('0')
-                    && port.bytes().all(|b| b.is_ascii_digit());
-                let port: u16 = port
-                    .parse()
-                    .ok()
-                    .filter(|p| canonical && *p != 443 && *p != 0)?;
-                (host, port)
-            }
-            None => (authority, 443),
         };
         let label = |l: &str| {
             (1..=63).contains(&l.len())
@@ -136,34 +165,64 @@ impl Endpoint {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 && !l.starts_with('-')
                 && !l.ends_with('-')
+                && !l.starts_with("xn--")
         };
         let labels: Vec<&str> = host.split('.').collect();
-        let numeric = labels
+        let last_ok = labels
             .last()
-            .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()));
-        let path_ok = path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b));
-        (host.len() <= 253 && labels.iter().all(|l| label(l)) && !numeric && path_ok).then(|| {
-            Self {
-                host: host.to_owned(),
-                port,
-                path: path.to_owned(),
-                #[cfg(test)]
-                via: None,
-                #[cfg(test)]
-                plain: false,
-            }
+            .is_some_and(|l| l.bytes().all(|b| b.is_ascii_lowercase()));
+        let segment = |l: &str| {
+            !matches!(l, "" | "." | "..")
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        };
+        let path_ok = path == "/"
+            || path
+                .strip_prefix('/')
+                .is_some_and(|rest| rest.split('/').all(segment));
+        #[cfg(feature = "lab-loopback-classifier")]
+        if path_ok && let Some(endpoint) = Self::loopback(host, path) {
+            return Some(endpoint);
+        }
+        let host_ok =
+            host.len() <= 253 && labels.len() >= 2 && labels.iter().all(|l| label(l)) && last_ok;
+        (host_ok && path_ok).then(|| Self {
+            host: host.to_owned(),
+            port: 443,
+            path: path.to_owned(),
+            #[cfg(feature = "lab-loopback-classifier")]
+            loopback: None,
+            #[cfg(test)]
+            via: None,
+            #[cfg(test)]
+            plain: false,
         })
     }
 
-    /// The Host header: the port only when it is not 443.
-    fn authority(&self) -> String {
-        if self.port == 443 {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
+    /// Exactly 127.0.0.1:port or [::1]:port, the port in its canonical form.
+    #[cfg(feature = "lab-loopback-classifier")]
+    fn loopback(host: &str, path: &str) -> Option<Self> {
+        let (address, port) = host.rsplit_once(':')?;
+        let ip: std::net::IpAddr = match address {
+            "127.0.0.1" => std::net::Ipv4Addr::LOCALHOST.into(),
+            "[::1]" => std::net::Ipv6Addr::LOCALHOST.into(),
+            _ => return None,
+        };
+        let number: u16 = port.parse().ok()?;
+        // 443 is the scheme's own: fetch would send the host without it.
+        if number == 0 || number == 443 || number.to_string() != port {
+            return None;
         }
+        Some(Self {
+            host: host.to_owned(),
+            port: number,
+            path: path.to_owned(),
+            loopback: Some(SocketAddr::new(ip, number)),
+            #[cfg(test)]
+            via: None,
+            #[cfg(test)]
+            plain: false,
+        })
     }
 }
 
@@ -185,6 +244,9 @@ pub(crate) struct Settings {
     limit_bytes: usize,
     /// A JEVF_* setting was set but invalid: TypeScript turned JevF off (and said so, OPTIONAL_FEATURE_DISABLED).
     pub jevf_disabled: bool,
+    /// The root a loopback endpoint's certificate is verified against, and no other's.
+    #[cfg(feature = "lab-loopback-classifier")]
+    lab_root: Option<CertificateDer<'static>>,
 }
 
 impl Settings {
@@ -368,6 +430,8 @@ fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
     let wanted = choice(env, "JEV_SCREEN_PRIMARY", Name::JevF, &names);
     let jev_threshold = threshold(env, "JEV_SCREEN_THRESHOLD", 0.70);
     let limit_bytes = integer(env, "JEV_MESSAGE_LIMIT_BYTES", 65_536, 4096..=262_144);
+    // Not this path's, and TypeScript refuses to start on a bad one (config.ts 238).
+    let campaign_bytes = integer(env, "JEV_CAMPAIGN_LIMIT_BYTES", 131_072, 4096..=262_144);
     settled(&[
         jev_key.as_ref().err(),
         jev_endpoint.as_ref().err(),
@@ -376,6 +440,7 @@ fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
         wanted.as_ref().err(),
         jev_threshold.as_ref().err(),
         limit_bytes.as_ref().err(),
+        campaign_bytes.as_ref().err(),
     ])?;
     let (
         Ok(jev_key),
@@ -453,25 +518,17 @@ fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
             deadline,
         )
     });
-    let questions = QUESTIONS
-        .clone()
-        .ok_or(Problem::NotRusts("the questions fixture is unreadable"))?;
     let (classifiers, primary_transport, fallback, primary_deadline) = match (primary, jevf) {
         (Name::JevF, Some((jevf, transport, deadline))) => {
             let deadline = DEADLINE.min(Duration::from_millis(deadline.into()));
             (
-                Classifiers::new(jevf, Some(jev.0), questions, mode),
+                Classifiers::new(jevf, Some(jev.0), mode),
                 transport,
                 Some(jev.1),
                 deadline,
             )
         }
-        (Name::Jev, None) => (
-            Classifiers::new(jev.0, None, questions, mode),
-            jev.1,
-            None,
-            DEADLINE,
-        ),
+        (Name::Jev, None) => (Classifiers::new(jev.0, None, mode), jev.1, None, DEADLINE),
         // Primary jev with JevF configured: TypeScript's shadow (config.ts 483) asks JevF beside every Jev request.
         (Name::Jev, Some(_)) => {
             return Ok(Loaded::NotRusts(
@@ -480,8 +537,14 @@ fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
         }
         (Name::JevF, None) => return Err(Problem::NotRusts("JevF primary without JevF")),
     };
-    let classifiers =
-        classifiers.ok_or(Problem::NotRusts("the questions fixture is not an object"))?;
+    let classifiers = classifiers.ok_or(Problem::NotRusts("two classifiers of one name"))?;
+    #[cfg(feature = "lab-loopback-classifier")]
+    let lab_root = [Some(&primary_transport), fallback.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|transport| transport.endpoint.loopback.is_some())
+        .then(|| lab_root(env))
+        .transpose()?;
     Ok(Loaded::Rust(Box::new(Settings {
         classifiers,
         primary: primary_transport,
@@ -489,7 +552,23 @@ fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
         primary_deadline,
         limit_bytes: limit_bytes as usize,
         jevf_disabled,
+        #[cfg(feature = "lab-loopback-classifier")]
+        lab_root,
     })))
+}
+
+/// The one certificate in the PEM file NIGHTMAIL_LAB_CLASSIFIER_CA names.
+#[cfg(feature = "lab-loopback-classifier")]
+fn lab_root(env: &impl Fn(&str) -> Option<OsString>) -> Result<CertificateDer<'static>, Problem> {
+    const NAME: &str = "NIGHTMAIL_LAB_CLASSIFIER_CA";
+    let invalid = || Problem::Invalid(NAME);
+    let path = value(env, NAME)?.ok_or_else(invalid)?;
+    let pem = std::fs::read(path).map_err(|_| invalid())?;
+    let mut found = CertificateDer::pem_slice_iter(&pem);
+    match (found.next(), found.next()) {
+        (Some(Ok(root)), None) => Ok(root),
+        _ => Err(invalid()),
+    }
 }
 
 // ----- Records -----------------------------------------------------------------------------------------------------
@@ -536,10 +615,54 @@ pub(crate) struct Call<'a> {
 }
 
 /// A mail's screen: its outcome (or its refusal), and the records and lines its requests made, in the order they ended.
+#[must_use = "a mail is admitted only as its screen says"]
 pub(crate) struct Screened {
+    /// Ok is not "passed": a held and a rejected mail are Ok too. Err is the refusal of a mail too large to screen. What
+    /// may be stored and done is what [Screened::persist] says.
     pub result: Result<Outcome, Failure>,
     pub records: Vec<CallRecord>,
+    /// The lines, already written.
     pub logs: Vec<LogLine>,
+}
+
+/// What a screened mail may become. With a refusal nothing is admitted: no row, no wake.
+#[must_use]
+pub(crate) struct Persist<'s> {
+    /// The answer instead of a 202: too large to screen, or rejected.
+    pub refusal: Option<Failure>,
+    /// The admitted row's flags; None exactly when there is a refusal.
+    pub row_flags: Option<RowFlags>,
+    /// snapshot.screenVerdict, for a pass.
+    pub screen_verdict: Option<String>,
+    /// Whether the dispatcher is woken once the row is in.
+    pub wakes: bool,
+    /// The rows for content_screen_calls, whatever became of the mail.
+    pub records: &'s [CallRecord],
+}
+
+impl Screened {
+    fn of(result: Result<Outcome, Failure>) -> Self {
+        Self {
+            result,
+            records: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn persist(&self) -> Persist<'_> {
+        let outcome = self.result.as_ref().ok();
+        let refusal = match &self.result {
+            Ok(outcome) => outcome.refusal(),
+            Err(failure) => Some(failure.clone()),
+        };
+        Persist {
+            refusal,
+            row_flags: outcome.and_then(Outcome::row_flags),
+            screen_verdict: outcome.and_then(Outcome::screen_verdict),
+            wakes: outcome.is_some_and(Outcome::wakes),
+            records: &self.records,
+        }
+    }
 }
 
 /// calls.ts text(): at most n characters.
@@ -553,28 +676,24 @@ fn bounded(text: &str, n: usize) -> String {
 /// insertion order); an expired one is dropped when it is looked up. Failures are never kept.
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<String, (u64, Verdict)>,
+    entries: HashMap<String, (u64, Kept)>,
     order: VecDeque<String>,
 }
 
 impl Cache {
-    fn hit(&mut self, key: &str, now: u64) -> Option<Verdict> {
-        let (expires, verdict) = self.entries.get(key)?;
+    fn hit(&mut self, key: &str, now: u64) -> Option<Kept> {
+        let (expires, kept) = self.entries.get(key)?;
         if *expires > now {
-            return Some(verdict.clone());
+            return Some(kept.clone());
         }
         self.entries.remove(key);
         self.order.retain(|k| k != key);
         None
     }
 
-    fn keep(&mut self, key: String, verdict: Verdict, expires: u64) {
+    fn keep(&mut self, key: String, kept: Kept, expires: u64) {
         // Map.set on a key it holds keeps the key where it was.
-        if self
-            .entries
-            .insert(key.clone(), (expires, verdict))
-            .is_none()
-        {
+        if self.entries.insert(key.clone(), (expires, kept)).is_none() {
             self.order.push_back(key);
         }
         while self.entries.len() > CACHE_ENTRIES {
@@ -587,39 +706,184 @@ impl Cache {
 }
 
 /// What a screen in flight ends with: the verdict, or the message of the failure that held it.
-type Flown = Result<Verdict, String>;
+type Flown = Result<Kept, String>;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// ----- What may be logged ------------------------------------------------------------------------------------------
+
+/// api/src/log.ts scrubString: addresses as [email], runs of 40 or more letters, digits and _ with a lowercase letter and
+/// a digit as [redacted], the first 2,000 characters.
+fn scrub(text: &str) -> String {
+    let scrubbed = credentials(&emails(text));
+    bounded(&scrubbed, 2000)
+}
+
+/// /[A-Za-z0-9._%+-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})?/g, a match with a domain replaced.
+fn emails(text: &str) -> String {
+    let local = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(local) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let end = from.find(|c| !local(c)).unwrap_or(from.len());
+        let (run, after) = from.split_at(end);
+        match after.strip_prefix('@').and_then(domain) {
+            Some(length) => {
+                out.push_str("[email]");
+                rest = after.get(1 + length..).unwrap_or_default();
+            }
+            None => {
+                out.push_str(run);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The length of the longest domain at the start: labels, the last of which begins with at least two letters, cut after
+/// its leading letters.
+fn domain(text: &str) -> Option<usize> {
+    let (mut at, mut found) = (0, None);
+    for (i, label) in text.split('.').enumerate() {
+        let length = label
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        if length == 0 {
+            break;
+        }
+        let letters = label.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if i > 0 && letters >= 2 {
+            found = Some(at + letters);
+        }
+        if length < label.len() {
+            break;
+        }
+        at += length + 1;
+    }
+    found
+}
+
+fn credentials(text: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(word) {
+        let (before, from) = rest.split_at(at);
+        let (run, after) = from.split_at(from.find(|c| !word(c)).unwrap_or(from.len()));
+        out.push_str(before);
+        let like = run.len() >= 40
+            && run.bytes().any(|b| b.is_ascii_lowercase())
+            && run.bytes().any(|b| b.is_ascii_digit());
+        out.push_str(if like { "[redacted]" } else { run });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 // ----- The client --------------------------------------------------------------------------------------------------
 
+type Resolve = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
+
 /// One per process: the configuration, the TLS client, the primary's breaker, the verdict cache and the screens in
-/// flight (classifier.ts primaryBreakers, cache, flights).
+/// flight (classifier.ts primaryBreakers, cache, flights), and the bounds on what it does at once.
 pub(crate) struct Client {
     settings: Box<Settings>,
     tls: TlsConnector,
+    /// For a loopback endpoint alone: the lab's root, and none of the built-in ones.
+    #[cfg(feature = "lab-loopback-classifier")]
+    lab_tls: Option<TlsConnector>,
     breaker: Mutex<Breaker>,
     cache: Mutex<Cache>,
-    flights: Mutex<HashMap<String, watch::Receiver<Option<Flown>>>>,
+    flights: Mutex<Flights>,
     in_flight: AtomicUsize,
+    exchanges: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
+    permit_wait: Duration,
+    resolve: Arc<Resolve>,
     /// Milliseconds since 1970: the breaker's and the cache's time.
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The deadlines: the primary's, the fallback's.
     deadlines: (Duration, Duration),
 }
 
-/// Removes a screen from the ones in flight when its leader ends, however it ends: those waiting on it then hold.
+/// TLS verified against these roots, HTTP/1.1 only: fetch's request is one, and no server can choose another.
+fn connector(roots: RootCertStore) -> Option<TlsConnector> {
+    let provider = CryptoProvider::get_default()?.clone();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Some(TlsConnector::from(Arc::new(config)))
+}
+
+type Flights = HashMap<String, watch::Receiver<Option<Flown>>>;
+
+/// A screen in flight, led. However it ends it is taken out of the ones in flight first, and only then do those waiting
+/// on it learn that there is nothing to wait for.
 struct Leading<'c> {
-    flights: &'c Mutex<HashMap<String, watch::Receiver<Option<Flown>>>>,
+    flights: &'c Mutex<Flights>,
     key: String,
+    sender: watch::Sender<Option<Flown>>,
 }
 
 impl Drop for Leading<'_> {
     fn drop(&mut self) {
         locked(self.flights).remove(&self.key);
     }
+}
+
+/// A window's claim on the breaker: answered, or released when it is dropped.
+struct Claimed<'c> {
+    breaker: &'c Mutex<Breaker>,
+    ask: Option<Ask>,
+}
+
+impl Claimed<'_> {
+    fn primary(&self) -> bool {
+        matches!(self.ask, Some(Ask::Primary(_)))
+    }
+
+    fn answered(mut self, answer: &WindowAnswer, now: u64) -> Next {
+        match self.ask.take() {
+            Some(ask) => locked(self.breaker).answered(ask, answer, now),
+            None => Next::Last,
+        }
+    }
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        if let Some(ask) = self.ask.take() {
+            locked(self.breaker).release(ask);
+        }
+    }
+}
+
+/// A request in flight, counted until it ends or is dropped.
+struct InFlight<'c>(&'c AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One mail's screen as its windows see it.
+struct Job<'j> {
+    screen: &'j Screen<'j, 'j>,
+    call: &'j Call<'j>,
+    records: Mutex<Vec<CallRecord>>,
+    logs: Mutex<Vec<LogLine>>,
 }
 
 /// What one request ended with, for its record and line.
@@ -638,21 +902,13 @@ struct Timing {
     error: Option<(&'static str, Option<&'static str>)>,
 }
 
-const UNREACHED: &str = "The content classifier could not be reached.";
-
-/// The message TypeScript holds a mail with (classifier.ts jevQuestions and ask): CONTENT_SCREEN_HELD's message.
-fn held_message(answer: &Answer) -> String {
-    match answer {
-        Answer::Unusable(Unusable::Invalid | Unusable::Unreadable) => {
-            "The content classifier returned no valid harm score.".to_owned()
-        }
-        Answer::Unusable(Unusable::Http(status)) => {
-            format!("The content classifier failed with HTTP {status}.")
-        }
-        Answer::Unusable(Unusable::Network | Unusable::Timeout) | Answer::Scored(_) => {
-            UNREACHED.to_owned()
-        }
-    }
+/// How a request ended.
+enum Ended {
+    /// The status and the body, as [Screen::answer] takes them.
+    Answered(u16, Vec<u8>),
+    Unanswered(Unanswered),
+    /// Nothing TypeScript is known to make the same of (see the module doc).
+    Unmapped,
 }
 
 fn millis(since: Instant) -> u64 {
@@ -669,22 +925,29 @@ impl Client {
     }
 
     fn trusting(settings: Box<Settings>, roots: RootCertStore) -> Option<Self> {
-        let provider = CryptoProvider::get_default()?.clone();
-        let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        // HTTP/1.1 only: fetch's request is one, and no server can choose another.
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        #[cfg(feature = "lab-loopback-classifier")]
+        let lab_tls = match &settings.lab_root {
+            Some(root) => {
+                let mut only = RootCertStore::empty();
+                only.add(root.clone()).ok()?;
+                Some(connector(only)?)
+            }
+            None => None,
+        };
         let deadlines = (settings.primary_deadline, DEADLINE);
         Some(Self {
             settings,
-            tls: TlsConnector::from(Arc::new(config)),
+            tls: connector(roots)?,
+            #[cfg(feature = "lab-loopback-classifier")]
+            lab_tls,
             breaker: Mutex::new(Breaker::new()),
             cache: Mutex::new(Cache::default()),
             flights: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
+            exchanges: Arc::new(Semaphore::new(EXCHANGES)),
+            lookups: Arc::new(Semaphore::new(LOOKUPS)),
+            permit_wait: PERMIT_WAIT,
+            resolve: Arc::new(|host, port| Ok((host, port).to_socket_addrs()?.collect())),
             now: Arc::new(|| u64::try_from(clock::unix_ms()).unwrap_or(0)),
             deadlines,
         })
@@ -696,7 +959,6 @@ impl Client {
 
     /// Screens one mail under `policy` (classifier.ts screenSnapshot): refused or decided without asking when screen.rs
     /// says so; else from the verdict cache, from a screen of the same mail already in flight, or by asking its windows.
-    /// Its CONTENT_SCREEN_CALL lines are written as its requests end, and CONTENT_SCREEN_HELD when it is held.
     pub(crate) async fn screen(
         &self,
         mail: &Screenable<'_>,
@@ -709,346 +971,311 @@ impl Client {
             call.workspace,
             self.settings.limit_bytes,
         ) {
-            Screening::Decided(outcome) => {
-                return Screened {
-                    result: Ok(outcome),
-                    records: Vec::new(),
-                    logs: Vec::new(),
-                };
-            }
-            Screening::Refused(failure) => {
-                return Screened {
-                    result: Err(failure),
-                    records: Vec::new(),
-                    logs: Vec::new(),
-                };
-            }
+            Screening::Decided(outcome) => return Screened::of(Ok(outcome)),
+            Screening::Refused(failure) => return Screened::of(Err(failure)),
             Screening::Ask(screen) => screen,
         };
-        let key = screen.cache_key().to_owned();
-        let now = (self.now)();
-        if let Some(verdict) = locked(&self.cache).hit(&key, now) {
-            return Screened {
-                result: Ok(screen.decide(Some(&verdict))),
-                records: Vec::new(),
-                logs: Vec::new(),
-            };
-        }
-        let joined = {
-            let mut flights = locked(&self.flights);
-            match flights.get(&key) {
-                Some(waiting) => Err(waiting.clone()),
-                None => {
-                    let (sender, receiver) = watch::channel(None);
-                    flights.insert(key.clone(), receiver);
-                    Ok(sender)
-                }
-            }
+        let job = Job {
+            screen: &screen,
+            call,
+            records: Mutex::default(),
+            logs: Mutex::default(),
         };
-        let (flown, records, logs) = match joined {
-            Err(mut waiting) => {
-                let flown = match waiting.wait_for(Option::is_some).await {
-                    Ok(flown) => flown.clone().unwrap_or_else(|| Err(UNREACHED.to_owned())),
-                    Err(_) => Err(UNREACHED.to_owned()),
-                };
-                (flown, Vec::new(), Vec::new())
-            }
-            Ok(sender) => {
-                let leading = Leading {
-                    flights: &self.flights,
-                    key: key.clone(),
-                };
-                let made = Mutex::new((Vec::new(), Vec::new()));
-                let flown = self.windows(&screen, call, &made).await;
-                if let Ok(verdict) = &flown {
-                    locked(&self.cache).keep(
-                        key,
-                        verdict.clone(),
-                        now.saturating_add(CACHE_TTL_MS),
-                    );
-                }
-                sender.send_replace(Some(flown.clone()));
-                drop(leading);
-                let (records, logs) = made.into_inner().unwrap_or_else(PoisonError::into_inner);
-                (flown, records, logs)
-            }
-        };
-        let mut logs = logs;
-        let result = match flown {
-            Ok(verdict) => {
-                let outcome = screen.decide(Some(&verdict));
-                // front-door.ts:389: the rejection's own line (the request's line, with the 422, is the flow's).
-                if outcome == Outcome::Rejected {
-                    let score = verdict.score();
-                    let line = LogLine {
-                        level: "warn",
-                        fields: vec![
-                            ("code", json!("CONTENT_REJECTED_SPAM")),
-                            ("workspaceId", json!(call.workspace)),
-                            ("emailId", json!(call.email_id)),
-                            ("spam", json!(score.spam())),
-                            ("model", json!(score.model())),
-                            ("threshold", json!(score.threshold())),
-                        ],
-                    };
-                    crate::log::write(line.level, line.fields.clone());
-                    logs.push(line);
-                }
-                outcome
-            }
-            Err(message) => {
-                let line = LogLine {
-                    level: "warn",
-                    fields: vec![
-                        ("code", json!("CONTENT_SCREEN_HELD")),
-                        ("workspaceId", json!(call.workspace)),
-                        ("emailId", json!(call.email_id)),
-                        ("region", json!(call.region)),
-                        ("kind", json!("transactional")),
-                        ("required", json!(screen.required())),
-                        ("message", json!(message)),
-                    ],
-                };
-                crate::log::write(line.level, line.fields.clone());
-                logs.push(line);
-                screen.decide(None)
-            }
-        };
+        let outcome = self.decided(&job).await;
         Screened {
-            result: Ok(result),
-            records,
-            logs,
+            result: Ok(outcome),
+            records: job
+                .records
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+            logs: job
+                .logs
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
         }
     }
 
-    /// Every window, four at a time, in order (classifier.ts screenSnapshot's workers): the verdict once all answered,
-    /// or the first failure's message, at which the windows still in flight are dropped.
-    async fn windows(
-        &self,
-        screen: &Screen<'_, '_>,
-        call: &Call<'_>,
-        made: &Mutex<(Vec<CallRecord>, Vec<LogLine>)>,
-    ) -> Flown {
-        let windows = screen.windows();
-        let mut answers: Vec<Option<Score>> = vec![None; windows];
-        type Running<'f> =
-            Pin<Box<dyn Future<Output = (usize, Result<Score, String>)> + Send + 'f>>;
-        let mut running: Vec<Running<'_>> = Vec::new();
-        let mut next = 0;
+    /// The mail's outcome, with the line front-door.ts:388-407 writes for it.
+    async fn decided(&self, job: &Job<'_>) -> Outcome {
+        let (screen, call) = (job.screen, job.call);
+        let line = |code: &'static str| {
+            vec![
+                ("code", json!(code)),
+                ("workspaceId", json!(call.workspace)),
+                ("emailId", json!(call.email_id)),
+            ]
+        };
+        let flown = self.flown(job).await;
+        let message = match &flown {
+            Ok(kept) => match screen.cached(kept) {
+                Some(verdict) => {
+                    let outcome = screen.decide(verdict);
+                    let score = verdict.score();
+                    let rejected = outcome.refusal().is_some();
+                    if rejected || score.flagged() {
+                        let mut fields = line(if rejected {
+                            "CONTENT_REJECTED_SPAM"
+                        } else {
+                            "CONTENT_SPAM_SUSPECTED"
+                        });
+                        fields.extend([
+                            ("spam", json!(score.spam())),
+                            ("model", json!(score.model())),
+                        ]);
+                        if rejected {
+                            fields.push(("threshold", json!(score.threshold())));
+                        }
+                        self.log(job, "warn", fields);
+                    }
+                    return outcome;
+                }
+                // Never: kept under this screen's own key. Held.
+                None => UNREACHED,
+            },
+            Err(message) => message,
+        };
+        let mut fields = line("CONTENT_SCREEN_HELD");
+        fields.extend([
+            ("region", json!(call.region)),
+            ("kind", json!("transactional")),
+            ("required", json!(screen.required())),
+            ("message", json!(message)),
+        ]);
+        self.log(job, "warn", fields);
+        screen.held()
+    }
+
+    async fn flown(&self, job: &Job<'_>) -> Flown {
+        let key = job.screen.cache_key();
         loop {
-            while running.len() < WINDOW_CONCURRENCY && next < windows {
-                let window = next;
-                next += 1;
-                running.push(Box::pin(async move {
-                    (window, self.window(screen, window, call, made).await)
-                }));
+            let now = (self.now)();
+            if let Some(kept) = locked(&self.cache).hit(key, now) {
+                return Ok(kept);
             }
-            if running.is_empty() {
-                break;
-            }
-            let (at, (window, answered)) = poll_fn(|cx| {
-                for (at, future) in running.iter_mut().enumerate() {
-                    if let Poll::Ready(done) = future.as_mut().poll(cx) {
-                        return Poll::Ready((at, done));
+            let joined = {
+                let mut flights = locked(&self.flights);
+                match flights.get(key) {
+                    Some(waiting) => Err(waiting.clone()),
+                    None => {
+                        let (sender, receiver) = watch::channel(None);
+                        flights.insert(key.to_owned(), receiver);
+                        Ok(Leading {
+                            flights: &self.flights,
+                            key: key.to_owned(),
+                            sender,
+                        })
                     }
                 }
-                Poll::Pending
-            })
-            .await;
-            drop(running.swap_remove(at));
-            match answered {
-                Ok(score) => {
-                    if let Some(slot) = answers.get_mut(window) {
-                        *slot = Some(score);
+            };
+            match joined {
+                Err(mut waiting) => {
+                    let flown = waiting.wait_for(Option::is_some).await;
+                    if let Some(flown) = flown.ok().and_then(|flown| flown.clone()) {
+                        return flown;
                     }
+                    // Its leader's caller went away: this screen asks for itself.
                 }
-                Err(message) => return Err(message),
+                Ok(leading) => {
+                    let flown = self.windows(job).await;
+                    if let Ok(kept) = &flown {
+                        let expires = now.saturating_add(CACHE_TTL_MS);
+                        locked(&self.cache).keep(key.to_owned(), kept.clone(), expires);
+                    }
+                    leading.sender.send_replace(Some(flown.clone()));
+                    return flown;
+                }
             }
         }
-        screen.verdict(answers).ok_or_else(|| UNREACHED.to_owned())
+    }
+
+    /// Every window, by four workers as classifier.ts 538-548 has them: each takes the next window until there is none, or
+    /// until one of its own fails, and the others go on. The verdict once all answered, else the first failure's message,
+    /// once every worker has ended: what they asked is recorded and has reached the breaker, as in TypeScript (which
+    /// answers at the first failure and lets them run on).
+    async fn windows(&self, job: &Job<'_>) -> Flown {
+        let windows = job.screen.windows();
+        let next = AtomicUsize::new(0);
+        let answers = Mutex::new(Vec::new());
+        let failed = Mutex::new(None);
+        let worker = || async {
+            loop {
+                let window = next.fetch_add(1, Ordering::Relaxed);
+                if window >= windows {
+                    return;
+                }
+                match self.window(job, window).await {
+                    Ok(answer) => locked(&answers).push(answer),
+                    Err(message) => {
+                        locked(&failed).get_or_insert(message);
+                        return;
+                    }
+                }
+            }
+        };
+        let mut running: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
+        for _ in 0..windows.min(WINDOW_CONCURRENCY) {
+            running.push(Box::pin(worker()));
+        }
+        poll_fn(|cx| {
+            running.retain_mut(|worker| worker.as_mut().poll(cx).is_pending());
+            if running.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        drop(running);
+        if let Some(message) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(message);
+        }
+        let answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+        match job.screen.verdict(answers) {
+            Some(verdict) => Ok(verdict.keep()),
+            None => Err(UNREACHED.to_owned()),
+        }
     }
 
     /// One window (classifier.ts evaluate): the primary under the breaker, then the fallback when the primary's failure
-    /// fails over or the breaker is open; with one classifier, it alone.
-    async fn window(
-        &self,
-        screen: &Screen<'_, '_>,
-        window: usize,
-        call: &Call<'_>,
-        made: &Mutex<(Vec<CallRecord>, Vec<LogLine>)>,
-    ) -> Result<Score, String> {
-        let (primary_deadline, fallback_deadline) = self.deadlines;
-        if self.settings.fallback.is_none() {
-            let answer = self
-                .ask(
-                    screen,
-                    window,
-                    Which::Primary,
-                    primary_deadline,
-                    None,
-                    call,
-                    made,
-                )
-                .await;
-            return match alone(answer.clone()) {
-                Next::Scored(score) => Ok(score),
-                _ => Err(held_message(&answer)),
-            };
-        }
-        let first = locked(&self.breaker).first((self.now)());
-        let reason = match first {
-            Ask::Primary(_) => {
-                let answer = self
-                    .ask(
-                        screen,
-                        window,
-                        Which::Primary,
-                        primary_deadline,
-                        None,
-                        call,
-                        made,
-                    )
-                    .await;
-                let outcome = answer.outcome();
-                match locked(&self.breaker).answered(first, answer.clone(), (self.now)()) {
-                    Next::Scored(score) => return Ok(score),
-                    Next::Held => return Err(held_message(&answer)),
-                    Next::Ask(_) => outcome,
-                }
-            }
-            Ask::Fallback => "primary_breaker".to_owned(),
+    /// fails over or the breaker is open; with one classifier, it alone. Its answer when it has a score, else the message
+    /// the mail is held with.
+    async fn window(&self, job: &Job<'_>, window: usize) -> Result<WindowAnswer, String> {
+        // Before the breaker is asked: a window that gets no room claims nothing.
+        let Some(_room) = self.permit(&self.exchanges).await else {
+            return Err(UNREACHED.to_owned());
         };
-        let answer = self
-            .ask(
-                screen,
-                window,
-                Which::Fallback,
-                fallback_deadline,
-                Some(reason),
-                call,
-                made,
-            )
-            .await;
-        match alone(answer.clone()) {
-            Next::Scored(score) => Ok(score),
-            _ => Err(held_message(&answer)),
+        let last = |answer: Option<WindowAnswer>| match answer {
+            Some(answer) if answer.score().is_some() => Ok(answer),
+            Some(answer) => Err(answer.held_message()),
+            None => Err(UNREACHED.to_owned()),
+        };
+        if self.settings.fallback.is_none() {
+            return last(self.ask(job, window, Which::Primary, None).await);
         }
+        let claimed = Claimed {
+            breaker: &self.breaker,
+            ask: Some(locked(&self.breaker).first((self.now)())),
+        };
+        let reason = if claimed.primary() {
+            let Some(answer) = self.ask(job, window, Which::Primary, None).await else {
+                return last(None);
+            };
+            match claimed.answered(&answer, (self.now)()) {
+                Next::Last => return last(Some(answer)),
+                Next::Fallback => answer.outcome(),
+            }
+        } else {
+            "primary_breaker".to_owned()
+        };
+        last(self.ask(job, window, Which::Fallback, Some(reason)).await)
     }
 
-    /// One request (classifier.ts ask and jevQuestions), with its record and line.
-    #[allow(clippy::too_many_arguments)]
+    async fn permit(&self, of: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+        let permit = tokio::time::timeout(self.permit_wait, of.clone().acquire_owned()).await;
+        permit.ok()?.ok()
+    }
+
+    /// One request (classifier.ts ask and jevQuestions), with its record and line. None when it is unmapped.
     async fn ask(
         &self,
-        screen: &Screen<'_, '_>,
+        job: &Job<'_>,
         window: usize,
         which: Which,
-        deadline: Duration,
         failover_reason: Option<String>,
-        call: &Call<'_>,
-        made: &Mutex<(Vec<CallRecord>, Vec<LogLine>)>,
-    ) -> Answer {
+    ) -> Option<WindowAnswer> {
+        let (transport, deadline) = match which {
+            Which::Primary => (&self.settings.primary, self.deadlines.0),
+            Which::Fallback => (self.settings.fallback.as_ref()?, self.deadlines.1),
+        };
+        let classifier = job.screen.classifiers().get(which)?;
+        let body = job.screen.request(window, which)?;
+        let lookup = self.permit(&self.lookups).await?;
         let at = (self.now)();
         let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        let counted = InFlight(&self.in_flight);
         let started = Instant::now();
         let mut timing = Timing::default();
-        let classifier = screen.classifiers().get(which);
-        let transport = match which {
-            Which::Primary => Some(&self.settings.primary),
-            Which::Fallback => self.settings.fallback.as_ref(),
-        };
-        let body = screen.request(window, which);
-        let request_bytes = body.as_ref().map_or(0, String::len);
-        let answer = match (classifier, transport, body) {
-            (Some(classifier), Some(transport), Some(body)) => {
-                match tokio::time::timeout(
-                    deadline,
-                    exchange(&self.tls, transport, body, classifier, &mut timing),
-                )
-                .await
-                {
-                    Ok(answer) => answer,
-                    Err(_) => {
-                        // AbortSignal.timeout: before the headers, or while the body was read.
-                        if timing.http_status.is_some() {
-                            timing.phase = Some("body");
-                            timing.response_bytes = Some(timing.read);
-                        } else {
-                            timing.phase = Some("headers");
-                        }
-                        timing.error = Some((
-                            "TimeoutError",
-                            Some("The operation was aborted due to timeout"),
-                        ));
-                        Answer::Unusable(Unusable::Timeout)
-                    }
-                }
+        let request_bytes = body.len();
+        let exchange = self.exchange(transport, body, lookup, &mut timing, started);
+        let ended = tokio::time::timeout(deadline, exchange).await;
+        drop(counted);
+        let ended = ended.unwrap_or_else(|_| {
+            // AbortSignal.timeout: before the headers, or while the body was read.
+            if timing.http_status.is_some() {
+                timing.phase = Some("body");
+                timing.response_bytes = Some(timing.read);
+            } else {
+                timing.phase = Some("headers");
             }
-            // Never: the screen and the configuration are one. Held, never asked.
-            _ => Answer::Unusable(Unusable::Unreadable),
+            let message = "The operation was aborted due to timeout";
+            timing.error = Some(("TimeoutError", Some(message)));
+            Ended::Unanswered(Unanswered::Timeout)
+        });
+        let answer = match ended {
+            Ended::Answered(status, body) => job.screen.answer(window, which, status, &body),
+            Ended::Unanswered(why) => job.screen.unanswered(window, which, why),
+            Ended::Unmapped => None,
         };
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
-        let ms = millis(started);
-        let name = classifier.map_or(Name::Jev, Classifier::name);
-        self.recorded(
-            RecordOf {
-                at,
-                ms,
-                in_flight,
-                request_bytes,
-                window,
-                which: name,
-                failover_reason,
-                answer: &answer,
-                timing,
-            },
-            screen,
-            call,
-            made,
-        );
+        // A model that names a key would be stored with the verdict.
+        let named = answer
+            .as_ref()
+            .and_then(WindowAnswer::score)
+            .map(|s| s.model());
+        let answer = match named {
+            Some(model) if self.redacted(model) != model => None,
+            _ => answer,
+        };
+        let ended = Recorded {
+            at,
+            ms: millis(started),
+            in_flight,
+            request_bytes,
+            window,
+            classifier,
+            failover_reason,
+            answer: answer.as_ref(),
+            timing,
+        };
+        self.record(job, ended);
         answer
     }
 
     /// The request's record and its CONTENT_SCREEN_CALL line (classifier.ts logCall), level info when it scored.
-    fn recorded(
-        &self,
-        of: RecordOf<'_>,
-        screen: &Screen<'_, '_>,
-        call: &Call<'_>,
-        made: &Mutex<(Vec<CallRecord>, Vec<LogLine>)>,
-    ) {
-        let RecordOf {
-            at,
-            ms,
-            in_flight,
-            request_bytes,
-            window,
-            which,
-            failover_reason,
-            answer,
-            timing,
-        } = of;
-        let outcome = answer.outcome();
-        let record = CallRecord {
-            at,
-            workspace_id: bounded(call.workspace, 100),
-            email_id: bounded(call.email_id, 100),
+    fn record(&self, job: &Job<'_>, of: Recorded<'_>) {
+        let (screen, call, timing) = (job.screen, job.call, of.timing);
+        let outcome = match of.answer {
+            Some(answer) => answer.outcome(),
+            None => UNMAPPED.to_owned(),
+        };
+        // Both keys are taken out before anything is cut, so no cut leaves part of one.
+        // What the classifier supplied is scrubbed whole first (TypeScript cuts it to 80, 40, 300 or 40, then scrubs).
+        let own = |text: &str, max| bounded(&self.redacted(text), max);
+        let request_id = timing
+            .request_id
+            .as_deref()
+            .map(|id| own(&scrub(&self.redacted(id)), 80));
+        locked(&job.records).push(CallRecord {
+            at: of.at,
+            workspace_id: own(call.workspace, 100),
+            email_id: own(call.email_id, 100),
             kind: "transactional",
             required: screen.required(),
-            region: bounded(call.region, 100),
+            region: own(call.region, 100),
             outcome: outcome.clone(),
             phase: timing.phase,
             http_status: timing.http_status,
             headers_ms: timing.headers_ms,
-            ms,
-            request_bytes,
+            ms: of.ms,
+            request_bytes: of.request_bytes,
             response_bytes: timing.response_bytes,
-            in_flight,
+            in_flight: of.in_flight,
             ses_in_flight: 0,
-            window_index: window,
+            window_index: of.window,
             windows: screen.windows(),
-            request_id: timing.request_id.as_deref().map(|id| bounded(id, 80)),
+            // calls.ts text(): an empty one is null.
+            request_id: request_id.clone().filter(|id| !id.is_empty()),
             sample_rate: 1.0,
-        };
+        });
         let mut fields: Vec<(&'static str, Value)> = vec![
             ("code", json!("CONTENT_SCREEN_CALL")),
             ("emailId", json!(call.email_id)),
@@ -1056,27 +1283,29 @@ impl Client {
             ("region", json!(call.region)),
             ("kind", json!("transactional")),
             ("required", json!(screen.required())),
-            ("window", json!(window)),
+            ("window", json!(of.window)),
             ("windows", json!(screen.windows())),
-            ("classifier", json!(which.as_str())),
+            ("classifier", json!(of.classifier.name().as_str())),
         ];
-        if let Some(reason) = failover_reason {
+        if let Some(reason) = of.failover_reason {
             fields.push(("failoverReason", json!(reason)));
         }
         fields.extend([
-            ("inFlight", json!(in_flight)),
+            ("inFlight", json!(of.in_flight)),
             ("sesInFlight", json!(0)),
-            ("requestBytes", json!(request_bytes)),
+            ("requestBytes", json!(of.request_bytes)),
         ]);
+        let header =
+            |value: Option<String>, max| value.map(|v| json!(own(&scrub(&self.redacted(&v)), max)));
         let optional = [
             ("headersMs", timing.headers_ms.map(|v| json!(v))),
             ("httpStatus", timing.http_status.map(|v| json!(v))),
-            ("requestId", timing.request_id.map(|v| json!(v))),
-            ("cfRay", timing.cf_ray.map(|v| json!(v))),
-            ("serverTiming", timing.server_timing.map(|v| json!(v))),
-            ("retryAfter", timing.retry_after.map(|v| json!(v))),
+            ("requestId", request_id.map(|v| json!(v))),
+            ("cfRay", header(timing.cf_ray, 40)),
+            ("serverTiming", header(timing.server_timing, 300)),
+            ("retryAfter", header(timing.retry_after, 40)),
             ("responseBytes", timing.response_bytes.map(|v| json!(v))),
-            ("ms", Some(json!(ms))),
+            ("ms", Some(json!(of.ms))),
             ("outcome", Some(json!(outcome))),
             ("phase", timing.phase.map(|v| json!(v))),
             ("errorType", timing.error.map(|(t, _)| json!(t))),
@@ -1090,23 +1319,106 @@ impl Client {
                 .into_iter()
                 .filter_map(|(name, value)| value.map(|v| (name, v))),
         );
-        if let Answer::Scored(score) = answer {
+        let score = of.answer.and_then(WindowAnswer::score);
+        if let Some(score) = score {
             fields.extend([
                 ("score", json!(score.spam())),
                 ("threshold", json!(score.threshold())),
                 ("model", json!(score.model())),
             ]);
         }
-        let level = if matches!(answer, Answer::Scored(_)) {
-            "info"
-        } else {
-            "warn"
+        self.log(job, if score.is_some() { "info" } else { "warn" }, fields);
+    }
+
+    /// Writes a line, every string in it without either key and scrubbed as TypeScript's log does.
+    fn log(&self, job: &Job<'_>, level: &'static str, mut fields: Vec<(&'static str, Value)>) {
+        for (_, value) in &mut fields {
+            if let Value::String(text) = value {
+                *text = scrub(&self.redacted(text));
+            }
+        }
+        crate::log::write(level, fields.clone());
+        locked(&job.logs).push(LogLine { level, fields });
+    }
+
+    /// The text without either classifier's key.
+    fn redacted(&self, text: &str) -> String {
+        let transports = [
+            Some(&self.settings.primary),
+            self.settings.fallback.as_ref(),
+        ];
+        transports
+            .into_iter()
+            .flatten()
+            .fold(text.to_owned(), |text, transport| {
+                text.replace(&transport.key.0, "[redacted]")
+            })
+    }
+
+    /// One POST of `body` to `transport` and how it ended, as jevQuestions makes it: the lookup, TCP, TLS (the built-in
+    /// roots, the endpoint's name, HTTP/1.1), the request, the status, at most 32,768 body bytes and one more. The
+    /// caller's deadline covers all of it.
+    async fn exchange(
+        &self,
+        transport: &Transport,
+        body: String,
+        lookup: OwnedSemaphorePermit,
+        timing: &mut Timing,
+        started: Instant,
+    ) -> Ended {
+        let endpoint = &transport.endpoint;
+        let Some(addresses) = self.addresses(endpoint, lookup).await else {
+            return network(timing, "headers");
         };
-        let line = LogLine { level, fields };
-        crate::log::write(line.level, line.fields.clone());
-        let mut made = locked(made);
-        made.0.push(record);
-        made.1.push(line);
+        let Some(stream) = connected(addresses).await else {
+            return network(timing, "headers");
+        };
+        stream.set_nodelay(true).unwrap_or_default();
+        #[cfg(test)]
+        if endpoint.plain {
+            return http(stream, transport, body, timing, started).await;
+        }
+        #[cfg(feature = "lab-loopback-classifier")]
+        if let Some(address) = endpoint.loopback {
+            let name = ServerName::IpAddress(address.ip().into());
+            let Some(tls) = &self.lab_tls else {
+                return network(timing, "headers");
+            };
+            return match tls.connect(name, stream).await {
+                Ok(stream) => http(stream, transport, body, timing, started).await,
+                Err(_) => network(timing, "headers"),
+            };
+        }
+        let Ok(name) = ServerName::try_from(endpoint.host.clone()) else {
+            return network(timing, "headers");
+        };
+        match self.tls.connect(name, stream).await {
+            Ok(stream) => http(stream, transport, body, timing, started).await,
+            Err(_) => network(timing, "headers"),
+        }
+    }
+
+    /// The endpoint's addresses. The permit goes with the lookup, which nothing can stop.
+    async fn addresses(
+        &self,
+        endpoint: &Endpoint,
+        permit: OwnedSemaphorePermit,
+    ) -> Option<Vec<SocketAddr>> {
+        #[cfg(test)]
+        if let Some(address) = endpoint.via {
+            return Some(vec![address]);
+        }
+        #[cfg(feature = "lab-loopback-classifier")]
+        if let Some(address) = endpoint.loopback {
+            return Some(vec![address]);
+        }
+        let (resolve, host, port) = (self.resolve.clone(), endpoint.host.clone(), endpoint.port);
+        let found = tokio::task::spawn_blocking(move || {
+            let found = resolve(&host, port);
+            drop(permit);
+            found
+        });
+        found.await.ok()?.ok()
     }
 
     #[cfg(test)]
@@ -1123,84 +1435,245 @@ impl Client {
 }
 
 /// What a request's record is made of.
-struct RecordOf<'a> {
+struct Recorded<'a> {
     at: u64,
     ms: u64,
     in_flight: usize,
     request_bytes: usize,
     window: usize,
-    which: Name,
+    classifier: &'a Classifier,
     failover_reason: Option<String>,
-    answer: &'a Answer,
+    answer: Option<&'a WindowAnswer>,
     timing: Timing,
 }
 
 // ----- One exchange ------------------------------------------------------------------------------------------------
 
-/// One POST of `body` to `transport` and its answer, as jevQuestions makes it: TCP, TLS (the built-in roots, the
-/// endpoint's name, HTTP/1.1), the request, the status, at most 32,768 body bytes. A connection that fails before
-/// the answer's headers is Network; the caller's deadline covers all of it.
-async fn exchange(
-    tls: &TlsConnector,
-    transport: &Transport,
-    body: String,
-    classifier: &Classifier,
-    timing: &mut Timing,
-) -> Answer {
-    let started = Instant::now();
-    let endpoint = &transport.endpoint;
-    let connected = TcpStream::connect((endpoint.host.as_str(), endpoint.port));
-    #[cfg(test)]
-    let connected = async {
-        match endpoint.via {
-            Some(address) => TcpStream::connect(address).await,
-            None => connected.await,
+/// The first address that accepts, in node's order (the families in turn, the first address's first), each but the last
+/// tried for [ATTEMPT].
+async fn connected(addresses: Vec<SocketAddr>) -> Option<TcpStream> {
+    let first = addresses.first()?.is_ipv4();
+    let (mut one, mut other): (VecDeque<_>, VecDeque<_>) =
+        addresses.into_iter().partition(|a| a.is_ipv4() == first);
+    while let Some(address) = one.pop_front() {
+        let attempt = TcpStream::connect(address);
+        if one.is_empty() && other.is_empty() {
+            return attempt.await.ok();
         }
-    };
-    let Ok(stream) = connected.await else {
-        return network(timing, "headers");
-    };
-    #[cfg(test)]
-    if endpoint.plain {
-        return http(stream, transport, body, classifier, timing, started).await;
+        if let Ok(Ok(stream)) = tokio::time::timeout(ATTEMPT, attempt).await {
+            return Some(stream);
+        }
+        if !other.is_empty() {
+            std::mem::swap(&mut one, &mut other);
+        }
     }
-    stream.set_nodelay(true).unwrap_or_default();
-    let Ok(name) = ServerName::try_from(endpoint.host.clone()) else {
-        return network(timing, "headers");
-    };
-    match tls.connect(name, stream).await {
-        Ok(stream) => http(stream, transport, body, classifier, timing, started).await,
-        Err(_) => network(timing, "headers"),
-    }
+    None
 }
 
 /// A failed request, as fetch's TypeError says it.
-fn network(timing: &mut Timing, phase: &'static str) -> Answer {
+fn network(timing: &mut Timing, phase: &'static str) -> Ended {
     timing.phase = Some(phase);
     timing.error = Some(("TypeError", (phase == "headers").then_some("fetch failed")));
-    Answer::Unusable(Unusable::Network)
+    Ended::Unanswered(Unanswered::Network)
 }
 
-/// A response header for the record, cut as classifier.ts responded cuts it.
-fn header(headers: &HeaderMap, name: &str, max: usize) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| bounded(v, max))
+/// Whether the connection was lost, which is all that fetch and this are known to call alike: a reset, or an end where
+/// something had to come (`ends`: where an end of the connection is not itself the end of the body).
+fn lost(error: &hyper::Error, ends: bool) -> bool {
+    if error.is_parse() || error.is_user() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(cause) = cause.downcast_ref::<io::Error>() {
+            return match cause.kind() {
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected => ends,
+                io::ErrorKind::UnexpectedEof => ends,
+                _ => false,
+            };
+        }
+        source = cause.source();
+    }
+    ends && (error.is_incomplete_message() || error.is_closed() || error.is_canceled())
+}
+
+/// A response header for the record, as Headers.get gives it: every value, joined, its bytes as Latin-1.
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut values = headers.get_all(name).iter().peekable();
+    values.peek()?;
+    let values: Vec<String> = values
+        .map(|v| v.as_bytes().iter().copied().map(char::from).collect())
+        .collect();
+    Some(values.join(", "))
+}
+
+/// Whether undici frames and reads this head as hyper does (see the module doc).
+fn framed_alike(version: Version, headers: &HeaderMap) -> bool {
+    let size: usize = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum();
+    let lengths: Vec<_> = headers.get_all(CONTENT_LENGTH).iter().collect();
+    let encodings: Vec<_> = headers.get_all(TRANSFER_ENCODING).iter().collect();
+    let length_ok = match lengths.as_slice() {
+        [] => true,
+        [length] => {
+            encodings.is_empty()
+                && !length.is_empty()
+                && length.as_bytes().iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    };
+    let chunked = match encodings.as_slice() {
+        [] => true,
+        [encoding] => version == Version::HTTP_11 && encoding.as_bytes() == b"chunked",
+        _ => false,
+    };
+    matches!(version, Version::HTTP_10 | Version::HTTP_11)
+        && size < HEADER_BYTES
+        && length_ok
+        && chunked
+}
+
+/// What hyper takes and undici does not, as seen in the bytes: in the head, a line that ended in a bare LF; after it, were
+/// it chunked, anything but digits, CRLF, the data, CRLF and the empty last chunk (hyper lets extensions, spaces and
+/// trailers by; see the module doc).
+#[derive(Default)]
+struct Odd {
+    head: AtomicBool,
+    chunks: AtomicBool,
+}
+
+/// Where in a chunked body.
+#[derive(Clone, Copy)]
+enum Chunk {
+    /// The size so far; whether it has a digit.
+    Size(usize, bool),
+    SizeEnd(usize),
+    Data(usize),
+    DataCr(bool),
+    DataEnd(bool),
+    Over,
+}
+
+impl Chunk {
+    /// The next place, or None for a byte that has none in the strict form.
+    fn next(self, byte: u8) -> Option<Self> {
+        Some(match (self, byte) {
+            (Chunk::Size(size, true), b'\r') => Chunk::SizeEnd(size),
+            (Chunk::Size(size, _), _) => {
+                let digit = char::from(byte).to_digit(16)?;
+                let size = size
+                    .checked_mul(16)?
+                    .checked_add(usize::try_from(digit).ok()?)?;
+                Chunk::Size(size, true)
+            }
+            (Chunk::SizeEnd(0), b'\n') => Chunk::DataCr(true),
+            (Chunk::SizeEnd(size), b'\n') => Chunk::Data(size),
+            (Chunk::Data(1), _) => Chunk::DataCr(false),
+            (Chunk::Data(left), _) => Chunk::Data(left.checked_sub(1)?),
+            (Chunk::DataCr(last), b'\r') => Chunk::DataEnd(last),
+            (Chunk::DataEnd(false), b'\n') => Chunk::Size(0, false),
+            (Chunk::DataEnd(true), b'\n') | (Chunk::Over, _) => Chunk::Over,
+            _ => return None,
+        })
+    }
+}
+
+/// The bytes of a connection, watched for what is [Odd].
+struct Lines<T> {
+    io: T,
+    odd: Arc<Odd>,
+    /// The bytes of the line so far, its CR not counted; the last byte; whether a line has begun.
+    line: usize,
+    last: u8,
+    begun: bool,
+    /// Once the head is over.
+    chunk: Option<Chunk>,
+}
+
+impl<T> Lines<T> {
+    fn watch(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if let Some(chunk) = self.chunk {
+                self.chunk = Some(chunk.next(byte).unwrap_or_else(|| {
+                    self.odd.chunks.store(true, Ordering::Relaxed);
+                    Chunk::Over
+                }));
+                continue;
+            }
+            if byte == b'\n' {
+                if self.last != b'\r' {
+                    self.odd.head.store(true, Ordering::Relaxed);
+                }
+                // An empty line ends the head, or comes before it.
+                if self.begun && self.line == 0 {
+                    self.chunk = Some(Chunk::Size(0, false));
+                }
+                self.line = 0;
+            } else if byte != b'\r' {
+                self.begun = true;
+                self.line += 1;
+            }
+            self.last = byte;
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Lines<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        if let Some(bytes) = buf.filled().get(before..) {
+            self.watch(bytes);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Lines<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 async fn http<T: AsyncRead + AsyncWrite + Unpin + Send>(
     io: T,
     transport: &Transport,
     body: String,
-    classifier: &Classifier,
     timing: &mut Timing,
     started: Instant,
-) -> Answer {
+) -> Ended {
+    let odd = Arc::new(Odd::default());
+    let io = Lines {
+        io,
+        odd: odd.clone(),
+        line: 0,
+        last: 0,
+        begun: false,
+        chunk: None,
+    };
     let mut builder = http1::Builder::new();
-    builder.max_buf_size(ANSWER_BYTES);
+    builder.max_buf_size(ANSWER_BYTES).max_headers(HEADERS);
     let Ok((mut sender, connection)) = builder.handshake::<_, Body>(TokioIo::new(io)).await else {
-        return network(timing, "headers");
+        return Ended::Unmapped;
     };
     let length = body.len();
     let request = hyper::Request::builder()
@@ -1208,37 +1681,54 @@ async fn http<T: AsyncRead + AsyncWrite + Unpin + Send>(
         .uri(transport.endpoint.path.as_str())
         .header(AUTHORIZATION, format!("Bearer {}", transport.key.0))
         .header(CONTENT_TYPE, "application/json")
-        .header(HOST, transport.endpoint.authority())
+        .header(HOST, transport.endpoint.host.as_str())
         .header(CONTENT_LENGTH, length)
         .body(Body::from(body));
-    let Ok(request) = request else {
-        return network(timing, "headers");
+    let Ok(mut request) = request else {
+        return Ended::Unmapped;
     };
+    let informed = Arc::new(AtomicBool::new(false));
+    let seen = informed.clone();
+    hyper::ext::on_informational(&mut request, move |_| seen.store(true, Ordering::Relaxed));
     let exchange = async {
-        let Ok(response) = sender.send_request(request).await else {
-            return network(timing, "headers");
+        let response = match sender.send_request(request).await {
+            Ok(response) => response,
+            Err(error) if lost(&error, true) && !odd.head.load(Ordering::Relaxed) => {
+                return network(timing, "headers");
+            }
+            Err(_) => return Ended::Unmapped,
         };
         let status = response.status().as_u16();
         let headers = response.headers();
         timing.headers_ms = Some(millis(started));
         timing.http_status = Some(status);
-        timing.request_id = header(headers, "x-typesafe-request-id", 80)
-            .or_else(|| header(headers, "x-request-id", 80));
-        timing.cf_ray = header(headers, "cf-ray", 40);
-        timing.server_timing = header(headers, "server-timing", 300);
-        timing.retry_after = header(headers, "retry-after", 40);
+        timing.request_id =
+            header(headers, "x-typesafe-request-id").or_else(|| header(headers, "x-request-id"));
+        timing.cf_ray = header(headers, "cf-ray");
+        timing.server_timing = header(headers, "server-timing");
+        timing.retry_after = header(headers, "retry-after");
+        if status < 200
+            || informed.load(Ordering::Relaxed)
+            || odd.head.load(Ordering::Relaxed)
+            || !framed_alike(response.version(), headers)
+        {
+            return Ended::Unmapped;
+        }
         // Not ok: the body is never read (jevQuestions cancels it). A null body status: nothing to read either.
         if !(200..=299).contains(&status) || matches!(status, 204 | 205) {
-            return read_answer(status, b"", classifier);
+            return Ended::Answered(status, Vec::new());
         }
-        // An encoded answer fetch would have decoded: not one this can read as TypeScript did.
+        // An encoded answer, which fetch decodes.
         let encoded = headers
             .get_all(CONTENT_ENCODING)
             .iter()
             .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
         if encoded {
-            return Answer::Unusable(Unusable::Unreadable);
+            return Ended::Unmapped;
         }
+        let ends = headers.contains_key(CONTENT_LENGTH) || headers.contains_key(TRANSFER_ENCODING);
+        let chunked = headers.contains_key(TRANSFER_ENCODING);
+        let odd = || chunked && odd.chunks.load(Ordering::Relaxed);
         let mut body = response.into_body();
         let mut read = Vec::new();
         loop {
@@ -1249,21 +1739,28 @@ async fn http<T: AsyncRead + AsyncWrite + Unpin + Send>(
                         continue;
                     };
                     timing.read += data.len();
-                    // The chunk that passes the cap is counted, never kept (jevQuestions: bytes += value.length).
+                    // What passes the cap is counted, and kept only to one byte past it (jevQuestions: bytes +=
+                    // value.length).
+                    let room = (ANSWER_BYTES + 1).saturating_sub(read.len());
+                    read.extend_from_slice(data.get(..room).unwrap_or(&data));
                     if timing.read > ANSWER_BYTES {
-                        timing.response_bytes = Some(timing.read);
-                        return Answer::Unusable(Unusable::Invalid);
+                        break;
                     }
-                    read.extend_from_slice(&data);
                 }
-                Some(Err(_)) => {
-                    timing.response_bytes = Some(timing.read);
-                    return network(timing, "body");
+                Some(Err(error)) => {
+                    if lost(&error, ends) && !odd() {
+                        timing.response_bytes = Some(timing.read);
+                        return network(timing, "body");
+                    }
+                    return Ended::Unmapped;
                 }
             }
         }
-        timing.response_bytes = Some(read.len());
-        read_answer(status, &read, classifier)
+        timing.response_bytes = Some(timing.read);
+        if odd() {
+            return Ended::Unmapped;
+        }
+        Ended::Answered(status, read)
     };
     // The connection is driven here, in the same future: when this returns or is dropped, the socket goes with it.
     let mut connection = pin!(connection);

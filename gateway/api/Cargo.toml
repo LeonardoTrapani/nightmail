@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# Lab only: the classifier client also takes a stub on loopback (classify.rs). NEVER in a release or image build, and
+# never in a default list: without debug assertions it does not compile, and a test reads every build input for its name.
+lab-loopback-classifier = []
+
 [dependencies]
 axum = { version = "0.8", default-features = false }
 deadpool-postgres = "0.14"
