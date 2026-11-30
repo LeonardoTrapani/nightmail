@@ -537,10 +537,25 @@ pub(crate) enum Answer {
     Unusable(Unusable),
 }
 
+impl Answer {
+    /// The outcome the call's record and CONTENT_SCREEN_CALL line name (classifier.ts ask, failed, responded): ok for a
+    /// score, else [Unusable::outcome].
+    pub(crate) fn outcome(&self) -> String {
+        match self {
+            Answer::Scored(_) => "ok".to_owned(),
+            Answer::Unusable(unusable) => unusable.outcome(),
+        }
+    }
+}
+
 /// One classifier answer (classifier.ts jevQuestions and ask): the HTTP status and the body bytes read (at most one past
 /// [ANSWER_BYTES]). The body is decoded as Buffer.toString does (invalid UTF-8 as U+FFFD) and parsed as JSON; the score
 /// is answers.harm.noul when it is a number in [0, 1]; the verdict names the answer's model when it matches
 /// ^[a-zA-Z0-9._:/-]{1,100}$, else `model`, the one asked.
+///
+/// One known difference, in the safe direction: a number anywhere in the answer past f64's range (1e500) is Infinity to
+/// JSON.parse, so TypeScript reads a score beside it, while serde_json refuses the whole answer and Rust holds the mail.
+/// So do a lone surrogate escape and nesting past 128 levels. Rust never scores an answer TypeScript would not.
 pub(crate) fn read_answer(status: u16, body: &[u8], model: &str, threshold: f64) -> Answer {
     if !(200..=299).contains(&status) {
         return Answer::Unusable(Unusable::Http(status));
@@ -651,7 +666,7 @@ impl Breaker {
             Circuit::Open { .. } | Circuit::Probing { .. } => {
                 self.probes += 1;
                 self.circuit = Circuit::Probing {
-                    lease_until: now + COOLDOWN_MS,
+                    lease_until: now.saturating_add(COOLDOWN_MS),
                     probe: self.probes,
                 };
                 Ask::Primary(Claim {
@@ -718,7 +733,7 @@ impl Breaker {
             return;
         }
         let open = Circuit::Open {
-            retry_at: now + COOLDOWN_MS,
+            retry_at: now.saturating_add(COOLDOWN_MS),
         };
         self.circuit = match self.circuit {
             Circuit::Closed { failures }
@@ -886,16 +901,18 @@ impl Outcome {
     }
 
     /// The answer: the 202 body (`unscreened` is the send's own, send::Send::response_as(id, false), with screen added
-    /// after simulated for a pass), or the 422 refusal.
+    /// after simulated for a pass), or the 422 refusal; 500 INTERNAL_ERROR when a pass is given a body without
+    /// "simulated":false.
     pub(crate) fn answer(&self, unscreened: &str) -> Result<String, Failure> {
         const SIMULATED: &str = "\"simulated\":false";
         match self {
             Outcome::Held | Outcome::Unscreened => Ok(unscreened.to_owned()),
             Outcome::Passed { .. } => {
-                let at = unscreened
-                    .find(SIMULATED)
-                    .map_or(unscreened.len(), |at| at + SIMULATED.len());
-                let (receipt, rest) = unscreened.split_at(at);
+                // Not a live receipt's body: never patched into something else.
+                let Some(at) = unscreened.find(SIMULATED) else {
+                    return Err(Failure::internal());
+                };
+                let (receipt, rest) = unscreened.split_at(at + SIMULATED.len());
                 Ok(format!(
                     "{receipt},\"screen\":{{\"status\":\"passed\"}}{rest}"
                 ))

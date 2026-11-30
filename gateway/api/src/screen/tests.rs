@@ -45,6 +45,22 @@ struct Jev {
 fn jev() -> Jev {
     let screen = &fixture("policy-prod.json")["screen"]["jevfKeyUnbound"];
     assert_eq!(screen["primary"], "jev");
+    // The configured classifier is the one every request was sent to, with that model.
+    let jev = &fixture("classifier.json")["request"]["classifiers"]["jev"];
+    assert_eq!(
+        jev["configured"].as_object().unwrap(),
+        &screen["jev"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k != "apiKey")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+    );
+    assert_eq!(
+        (&jev["sent"]["url"], &jev["sent"]["model"]),
+        (&screen["jev"]["endpoint"], &screen["jev"]["model"])
+    );
     Jev {
         endpoint: screen["jev"]["endpoint"].as_str().unwrap().to_owned(),
         model: screen["jev"]["model"].as_str().unwrap().to_owned(),
@@ -79,15 +95,14 @@ impl Jev {
     }
 }
 
-/// The questions object every request carries: configuration, taken from the first vector's first request.
-fn questions(vectors: &[Value]) -> String {
-    let body = vectors[0]["requests"][0]["body"].as_str().unwrap();
-    let at = body.rfind(",\"questions\":").unwrap() + ",\"questions\":".len();
-    let questions = &body[at..body.len() - 1];
-    assert!(
-        serde_json::from_str::<Value>(questions)
-            .unwrap()
-            .is_object()
+/// The questions object every request carries, as TypeScript sends it: classifier.json request.questionsJson.
+fn questions(_: &[Value]) -> String {
+    let request = &fixture("classifier.json")["request"];
+    let questions = request["questionsJson"].as_str().unwrap();
+    assert_eq!(questions.len(), 854);
+    assert_eq!(
+        serde_json::from_str::<Value>(questions).unwrap(),
+        request["questions"]
     );
     questions.to_owned()
 }
@@ -154,8 +169,14 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
     let jev = jev();
     let switches = switches();
     let (mut screenable, mut not_ascii, mut not_owned) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut worst, mut wrong) = (Vec::new(), Vec::new());
-    for vector in &vectors {
+    let (mut worst, mut wrong, mut builtin) = (Vec::new(), Vec::new(), Vec::new());
+    let ordered_vectors = ordered_vectors();
+    assert_eq!(ordered_vectors.len(), vectors.len());
+    for (vector, ordered) in vectors.iter().zip(&ordered_vectors) {
+        assert_eq!(
+            ordered.get("name").map(Ordered::text),
+            Some(vector["name"].to_string())
+        );
         let name = vector["name"].as_str().unwrap();
         let text = vector["body"].as_str().unwrap();
         let key = vector["idempotencyKey"].as_str();
@@ -272,6 +293,13 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
         }
         // The cache key.
         let cache = &vector["cacheKey"];
+        // The rebuilt preimages below are serialized by serde_json: it writes this one byte for byte as JSON.stringify did.
+        let parsed: Value = serde_json::from_str(cache["preimage"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            cache["preimage"].as_str().unwrap(),
+            "{name}"
+        );
         let workspace = cache["workspace"].as_str().unwrap();
         let preimage = screen.cache_preimage(workspace, &jev.key(), true);
         let digest = screen.cache_key(workspace, &jev.key(), true);
@@ -279,89 +307,47 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
             wrong.push(format!("{name}: cache key {preimage}"));
         }
         let Some(owned) = owned else { continue };
-        // Every outcome: row flags, screenVerdict, receipt, answer, wake.
-        let unscreened = owned.response_as(ID, false);
-        let windows = measure.windows();
+        // Every outcome: cache key, row flags, screenVerdict, receipt, answer, wake.
+        let ordered_outcomes = ordered.get("outcomes").unwrap();
+        let preimage = cache["preimage"].as_str().unwrap();
+        let keyed = owned.idempotency_key().is_some();
         for (outcome, want) in vector["outcomes"].as_object().unwrap() {
-            let trusted = Facts {
-                pool_tier: Some("trusted"),
-                ..facts(true, false, None)
+            let run = Run {
+                name,
+                outcome,
+                want,
+                ordered: ordered_outcomes.get(outcome).unwrap(),
+                preimage,
+                keyed,
             };
-            let (facts, mode) = match outcome.as_str() {
-                "flagged" => (facts(false, false, Some(true)), Mode::Flag),
-                "probation" => (facts(true, true, None), jev.mode),
-                "trustedReject" => (trusted, Mode::Reject),
-                "trustedFlagged" => (trusted, Mode::Flag),
-                "byoUnscreened" => (facts(false, false, None), jev.mode),
-                _ => (facts(true, false, None), jev.mode),
+            if outcome != "builtin" {
+                check(&run, &screen, &measure, &owned, &jev, &switches, &mut wrong);
+                continue;
+            }
+            // The built-in run sends a body of its own: a sender at a built-in subdomain.
+            let text = want["body"].as_str().unwrap();
+            let body: Value = serde_json::from_str(text).unwrap();
+            let built_in = self::mail(&body);
+            let (Some(owned), true) = (send::owned(text.as_bytes(), key), ascii(&built_in)) else {
+                wrong.push(format!(
+                    "{name}/builtin: an ASCII vector's built-in body is not Rust's"
+                ));
+                continue;
             };
-            let policy = policy(&facts, &switches);
-            assert_eq!(policy.screened, outcome != "byoUnscreened", "{outcome}");
-            // Mail that is not screened asks nothing.
-            let asked = if policy.screened { windows } else { 0 };
-            let scores = (0..asked).map(|w| {
-                let spam = match outcome.as_str() {
-                    "pass" | "probation" => "0.01",
-                    "reject" | "flagged" | "trustedReject" | "trustedFlagged" => "0.99",
-                    "rejectLastWindowOnly" if w + 1 == windows => "0.99",
-                    "rejectLastWindowOnly" => "0.01",
-                    _ => return alone(Answer::Unusable(Unusable::Network)),
-                };
-                jev.score(spam)
-            });
-            let scores = scores.map(|next| match next {
-                Next::Scored(score) => Some(score),
-                _ => None,
-            });
-            let digest = screen.cache_key(workspace, &jev.key(), policy.required);
-            let decided = decide(verdict(scores), &policy, mode, &digest);
-            let flags = decided
-                .row_flags()
-                .map(|f| json!([{"screened": f.screened, "count_screened": f.count_screened}]));
-            let mut verdict_got: Value = decided
-                .screen_verdict()
-                .map_or(Value::Null, |v| serde_json::from_str(&v).unwrap());
-            let mut verdict_want = want["screenVerdict"].clone();
-            // Only the pass run's workspace is in the vectors: every other run's digest is checked for its shape.
-            if outcome != "pass" && verdict_want.is_object() {
-                assert_eq!(verdict_want["digest"].as_str().unwrap().len(), 64);
-                verdict_got["digest"] = Value::Null;
-                verdict_want["digest"] = Value::Null;
+            let screen = Screenable::new(built_in).unwrap();
+            let measure = screen.measure(LIMIT);
+            let sent = screen.requests(&measure, &jev.model, &questions, true);
+            let recorded: Vec<String> = want["requestBodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap().to_owned())
+                .collect();
+            if sent != recorded {
+                worst.push(format!("{name}/builtin: requestBodies differ"));
             }
-            let receipt = decided
-                .receipt(ID, owned.idempotency_key().is_some())
-                .map_or(Value::Null, |r| serde_json::from_str(&r).unwrap());
-            let (status, answer) = match decided.answer(&unscreened) {
-                Ok(body) => (202, body),
-                Err(failure) => (failure.status.as_u16(), failure_body(&failure)),
-            };
-            let checks = [
-                (
-                    "rowFlags",
-                    flags.unwrap_or(Value::Null),
-                    want["rowFlags"].clone(),
-                ),
-                ("screenVerdict", verdict_got, verdict_want),
-                ("receipt", receipt, want["receipt"].clone()),
-                ("status", json!(status), want["status"].clone()),
-                ("response", json!(answer), want["response"].clone()),
-                (
-                    "wake",
-                    json!(decided.wakes()),
-                    json!(!want["wake"].is_null()),
-                ),
-            ];
-            for (field, got, want) in checks {
-                if got != want {
-                    wrong.push(format!("{name}/{outcome}: {field} {got} != {want}"));
-                }
-            }
-            if outcome == "probation" {
-                assert!(
-                    want["copyChanges"].is_null(),
-                    "{name}: the probation copy changes an ASCII mail"
-                );
-            }
+            builtin.push(name);
+            check(&run, &screen, &measure, &owned, &jev, &switches, &mut wrong);
         }
     }
     assert!(
@@ -377,11 +363,317 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
         not_ascii.len()
     );
     assert_eq!(vectors.len(), 138);
+    // Of the five built-in runs, the three on ASCII vectors (the other two are refused with their vectors).
+    assert_eq!(
+        builtin,
+        [
+            "screen-text-16000-bytes",
+            "screen-fromName-repeated-sentences",
+            "screen-recipients-cc-bcc"
+        ]
+    );
     assert_eq!(
         (screenable.len(), not_owned.len(), not_ascii.len()),
         (SCREENABLE, NOT_OWNED, NOT_ASCII)
     );
 }
+
+/// The message limit every vector ran with.
+const LIMIT: usize = 65_536;
+
+/// One recorded outcome of a vector.
+struct Run<'a> {
+    name: &'a str,
+    outcome: &'a str,
+    want: &'a Value,
+    /// The same outcome with its keys in the file's order.
+    ordered: &'a Ordered,
+    /// The vector's cacheKey.preimage, the base every outcome's preimage is rebuilt from.
+    preimage: &'a str,
+    keyed: bool,
+}
+
+/// fields.outcomeCacheKey: the vector's preimage with position 0 the run's workspace, 2 its required and each position
+/// in preimageDiffers its value, serialized again.
+fn rebuilt(preimage: &str, key: &Value) -> String {
+    let mut parts: Vec<Value> = serde_json::from_str(preimage).unwrap();
+    parts[0] = key["workspace"].clone();
+    parts[2] = key["required"].clone();
+    for (at, value) in key["preimageDiffers"].as_object().unwrap() {
+        parts[at.parse::<usize>().unwrap()] = value.clone();
+    }
+    serde_json::to_string(&parts).unwrap()
+}
+
+fn check(
+    run: &Run,
+    screen: &Screenable,
+    measure: &Measure,
+    owned: &send::Send,
+    jev: &Jev,
+    switches: &Switches,
+    wrong: &mut Vec<String>,
+) {
+    let (name, outcome, want) = (run.name, run.outcome, run.want);
+    let trusted = Facts {
+        pool_tier: Some("trusted"),
+        ..facts(true, false, None)
+    };
+    let (facts, mode) = match outcome {
+        "flagged" => (facts(false, false, Some(true)), Mode::Flag),
+        "probation" => (facts(true, true, None), jev.mode),
+        "trustedReject" => (trusted, Mode::Reject),
+        "trustedFlagged" => (trusted, Mode::Flag),
+        "byoUnscreened" => (facts(false, false, None), jev.mode),
+        "builtin" => (
+            Facts {
+                builtin: true,
+                ..facts(true, false, None)
+            },
+            jev.mode,
+        ),
+        _ => (facts(true, false, None), jev.mode),
+    };
+    let policy = policy(&facts, switches);
+    assert_eq!(policy.screened, outcome != "byoUnscreened", "{outcome}");
+    let windows = measure.windows();
+    // Mail that is not screened asks nothing.
+    let asked = if policy.screened { windows } else { 0 };
+    let scores = (0..asked).map(|w| {
+        let spam = match outcome {
+            "pass" | "probation" | "builtin" => "0.01",
+            "reject" | "flagged" | "trustedReject" | "trustedFlagged" => "0.99",
+            "rejectLastWindowOnly" if w + 1 == windows => "0.99",
+            "rejectLastWindowOnly" => "0.01",
+            _ => return alone(Answer::Unusable(Unusable::Network)),
+        };
+        jev.score(spam)
+    });
+    let scores = scores.map(|next| match next {
+        Next::Scored(score) => Some(score),
+        _ => None,
+    });
+    // The run's own cache key, byte for byte, whenever it asked a classifier.
+    let digest = match want.get("cacheKey") {
+        Some(key) if key.is_object() => {
+            let (workspace, required) = (
+                key["workspace"].as_str().unwrap(),
+                key["required"].as_bool().unwrap(),
+            );
+            if required != policy.required {
+                wrong.push(format!(
+                    "{name}/{outcome}: required {} != {required}",
+                    policy.required
+                ));
+            }
+            let preimage = screen.cache_preimage(workspace, &jev.key(), required);
+            if preimage != rebuilt(run.preimage, key) {
+                wrong.push(format!(
+                    "{name}/{outcome}: preimage {preimage} != {}",
+                    rebuilt(run.preimage, key)
+                ));
+            }
+            let digest = screen.cache_key(workspace, &jev.key(), required);
+            if digest != key["sha256"] {
+                wrong.push(format!(
+                    "{name}/{outcome}: cache key {digest} != {}",
+                    key["sha256"]
+                ));
+            }
+            digest
+        }
+        _ => {
+            assert!(
+                !policy.screened,
+                "{name}/{outcome}: a classified run without its cache key"
+            );
+            String::new()
+        }
+    };
+    let decided = decide(verdict(scores), &policy, mode, &digest);
+    let flags = decided
+        .row_flags()
+        .map(|f| json!([{"screened": f.screened, "count_screened": f.count_screened}]));
+    // The stored verdict and the receipt as text, keys in the order TypeScript wrote them (front-door.ts:409, 455).
+    let recorded = |field: &str| {
+        run.ordered
+            .get(field)
+            .filter(|v| !matches!(v, Ordered::Null))
+            .map(Ordered::text)
+    };
+    let (status, answer) = match decided.answer(&owned.response_as(ID, false)) {
+        Ok(body) => (202, body),
+        Err(failure) => (failure.status.as_u16(), failure_body(&failure)),
+    };
+    let checks = [
+        ("rowFlags", json!(flags), want["rowFlags"].clone()),
+        (
+            "screenVerdict",
+            json!(decided.screen_verdict()),
+            json!(recorded("screenVerdict")),
+        ),
+        (
+            "receipt",
+            json!(decided.receipt(ID, run.keyed)),
+            json!(recorded("receipt")),
+        ),
+        ("status", json!(status), want["status"].clone()),
+        ("response", json!(answer), want["response"].clone()),
+        (
+            "wake",
+            json!(decided.wakes()),
+            json!(!want["wake"].is_null()),
+        ),
+    ];
+    for (field, got, want) in checks {
+        if got != want {
+            wrong.push(format!("{name}/{outcome}: {field} {got} != {want}"));
+        }
+    }
+    if outcome == "probation" {
+        assert!(
+            want["copyChanges"].is_null(),
+            "{name}: the probation copy changes an ASCII mail"
+        );
+    }
+}
+
+/// A JSON value with its object keys in the order the generator wrote them (JSON.stringify's order), for comparing text.
+#[derive(Debug)]
+enum Ordered {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Ordered>),
+    Object(Vec<(String, Ordered)>),
+}
+
+impl<'de> serde::Deserialize<'de> for Ordered {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E>(self) -> Result<Ordered, E> {
+                Ok(Ordered::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Ordered, E> {
+                Ok(Ordered::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Ordered, E> {
+                Ok(Ordered::Number(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Ordered, E> {
+                Ok(Ordered::Number(v.into()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Ordered, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Ordered::Number)
+                    .ok_or_else(|| E::custom("not finite"))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Ordered, E> {
+                Ok(Ordered::String(v.to_owned()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Ordered, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Ordered::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Ordered, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Ordered::Object(members))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl Ordered {
+    fn get(&self, key: &str) -> Option<&Ordered> {
+        match self {
+            Ordered::Object(members) => members
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+    /// JSON.stringify of the value: no spaces, keys in order, numbers as JavaScript writes them.
+    fn text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+    fn write(&self, out: &mut String) {
+        match self {
+            Ordered::Null => out.push_str("null"),
+            Ordered::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            Ordered::Number(n) => out.push_str(
+                &n.as_f64()
+                    .filter(|_| n.is_f64())
+                    .map_or_else(|| n.to_string(), js_number),
+            ),
+            Ordered::String(s) => send::string_json(out, s),
+            Ordered::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Ordered::Object(members) => {
+                out.push('{');
+                for (i, (name, value)) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    send::string_json(out, name);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn ordered_vectors() -> Vec<Ordered> {
+    (1..=4)
+        .flat_map(|i| {
+            let path = format!(
+                "{}/fixtures/hosted/vectors-screen-{i}.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let file: Ordered =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let Ordered::Object(members) = file else {
+                panic!("not an object")
+            };
+            match members.into_iter().find(|(name, _)| name == "vectors") {
+                Some((_, Ordered::Array(items))) => items,
+                _ => panic!("no vectors"),
+            }
+        })
+        .collect()
+}
+
 const SCREENABLE: usize = 110;
 const NOT_OWNED: usize = 4;
 const NOT_ASCII: usize = 24;
@@ -395,7 +687,18 @@ fn the_content_policy_is_typescripts_for_every_row() {
             .unwrap()
             .to_owned();
     let rows = file["contentPolicy"]["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 432);
+    // 432 rows, then 168 for a sender at a built-in subdomain (fields.builtinSender).
+    assert_eq!(rows.len(), 600);
+    let at_builtin = rows
+        .iter()
+        .filter(|r| {
+            r["in"]["from"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(".{builtin}"))
+        })
+        .count();
+    assert_eq!(at_builtin, 168);
     for row in rows {
         let i = &row["in"];
         let from = i["from"].as_str().unwrap();
@@ -420,18 +723,6 @@ fn the_content_policy_is_typescripts_for_every_row() {
             "screened": got.screened, "required": got.required, "counted": got.counted});
         assert_eq!(got, row["out"], "{}", row["in"]);
     }
-    // No row has a built-in sender (a subdomain of the built-in domain): mime.ts:366-368 give it probation rules and
-    // never the trusted tier.
-    let builtin = Facts {
-        builtin: true,
-        pool_tier: Some("trusted"),
-        ..facts(true, false, None)
-    };
-    let got = policy(&builtin, &switches());
-    assert_eq!(
-        (got.rules, got.trusted, got.required),
-        (Some(Rules::Probation), false, true)
-    );
 }
 
 /// An answer as classifier.json writes one.
@@ -455,10 +746,7 @@ fn answer_of(spec: &Value, model: &str, threshold: f64) -> Answer {
 }
 
 fn outcome_of(answer: &Answer) -> String {
-    match answer {
-        Answer::Scored(_) => "ok".to_owned(),
-        Answer::Unusable(unusable) => unusable.outcome(),
-    }
+    answer.outcome()
 }
 
 #[test]
@@ -484,6 +772,14 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
         }
         let answer = answer_of(&row["answer"], &jev.model, jev.threshold);
         assert_eq!(outcome_of(&answer), row["call"][0]["outcome"], "{name}");
+        let logged: Vec<_> = row["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["code"] == "CONTENT_SCREEN_CALL")
+            .map(|l| l["outcome"].clone())
+            .collect();
+        assert_eq!(logged, [json!(outcome_of(&answer))], "{name}");
         // One window, one call: the first.
         assert_eq!(
             (
@@ -629,6 +925,22 @@ fn failover_follows_every_case() {
             .map_or_else(|| spec_of("ok"), |b| spec_of(b.as_str().unwrap()));
         let mut answers = [primary, backup].into_iter();
         let (asked, calls, outcome) = window(&mut Breaker::new(), &mut answers, 0, configuration);
+        // The records the flow will write: one per request, in order, each naming its outcome.
+        let records: Vec<_> = case["callRecords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["outcome"].clone())
+            .collect();
+        assert_eq!(json!(records), json!(calls), "{}", case["primary"]);
+        let logged: Vec<_> = case["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["code"] == "CONTENT_SCREEN_CALL")
+            .map(|l| l["outcome"].clone())
+            .collect();
+        assert_eq!(json!(logged), json!(calls), "{}", case["primary"]);
         assert_eq!(
             (json!(asked), json!(calls), outcome),
             (
@@ -838,4 +1150,196 @@ fn what_the_rule_refuses() {
     })
     .unwrap();
     assert_eq!(screen.sender, "\"Say \\\"hi\\\" \\\\ me\" <a@b.c>");
+}
+
+#[test]
+fn the_constants_are_the_measured_ones() {
+    let configuration = &fixture("classifier.json")["failover"]["configuration"];
+    assert_eq!(configuration["responseCapBytes"], json!(ANSWER_BYTES));
+    assert_eq!(
+        configuration["breaker"]["failuresToOpen"],
+        json!(PRIMARY_FAILURES)
+    );
+    assert_eq!(configuration["breaker"]["cooldownMs"], json!(COOLDOWN_MS));
+    // WINDOW and OVERLAP are carried by no number: the vectors pin them (windows_split_where_the_vectors_pin_them and every
+    // request's bytes). Deadlines and concurrency are the client's: this module defines none.
+}
+
+/// Answers for the breaker's edges.
+fn scored() -> Answer {
+    Answer::Scored(Score {
+        spam: 0.01,
+        model: "jevf".into(),
+        threshold: 0.5,
+    })
+}
+const FAILED: Answer = Answer::Unusable(Unusable::Http(500));
+
+#[test]
+fn a_stale_claim_changes_nothing() {
+    // shadow.ts:184-185 and 192-193: a claim the breaker no longer owns (212-214: a closed claim is owned while the
+    // breaker is closed, a probe while it is that probe) records nothing.
+    let mut breaker = Breaker::new();
+    let stale = breaker.first(0);
+    for t in 1..=3 {
+        let claim = breaker.first(t);
+        breaker.answered(claim, FAILED, t);
+    }
+    assert!(breaker.is_open());
+    // Closed before it opened: its success does not close it, its failure does not reopen it later.
+    assert_eq!(
+        breaker.answered(stale, scored(), 10),
+        Next::Scored(match scored() {
+            Answer::Scored(s) => s,
+            _ => unreachable!(),
+        })
+    );
+    assert!(breaker.is_open());
+    assert_eq!(
+        breaker.circuit,
+        Circuit::Open {
+            retry_at: 3 + COOLDOWN_MS
+        }
+    );
+    assert_eq!(
+        breaker.answered(stale, FAILED, 20),
+        Next::Ask(Ask::Fallback)
+    );
+    assert_eq!(
+        breaker.circuit,
+        Circuit::Open {
+            retry_at: 3 + COOLDOWN_MS
+        }
+    );
+    // A probe replaced by a later one (its lease ran out: 177-180) is stale too: its success leaves the new probe in flight.
+    let first = breaker.first(3 + COOLDOWN_MS);
+    assert!(matches!(first, Ask::Primary(Claim { probe: Some(1), .. })));
+    let lease_end = 3 + 2 * COOLDOWN_MS;
+    assert_eq!(
+        breaker.first(lease_end - 1),
+        Ask::Fallback,
+        "the probe's lease holds"
+    );
+    let second = breaker.first(lease_end);
+    assert!(
+        matches!(second, Ask::Primary(Claim { probe: Some(2), .. })),
+        "a probe past its lease is replaced"
+    );
+    breaker.answered(first, scored(), lease_end + 1);
+    assert!(matches!(breaker.circuit, Circuit::Probing { probe: 2, .. }));
+    breaker.answered(first, FAILED, lease_end + 2);
+    assert!(matches!(breaker.circuit, Circuit::Probing { probe: 2, .. }));
+    breaker.answered(second, scored(), lease_end + 3);
+    assert_eq!(breaker.circuit, Circuit::Closed { failures: 0 });
+    // A closed claim from before the breaker opened and closed again is owned again (212-214 look at the state alone).
+    let mut breaker = Breaker::new();
+    let old = breaker.first(0);
+    for t in 1..=3 {
+        let claim = breaker.first(t);
+        breaker.answered(claim, FAILED, t);
+    }
+    let probe = breaker.first(3 + COOLDOWN_MS);
+    breaker.answered(probe, scored(), 3 + COOLDOWN_MS);
+    breaker.answered(old, FAILED, 4 + COOLDOWN_MS);
+    assert_eq!(breaker.circuit, Circuit::Closed { failures: 1 });
+}
+
+#[test]
+fn a_451_during_a_probe_releases_it_from_the_claims_start() {
+    // classifier.ts:474 and 484: releaseProbe(claim, now) with now taken when the claim was given; shadow.ts:208-210
+    // open again with retryAt = that now, so the next window may probe at once. 451 fails over (classifier.ts:28-30).
+    let mut breaker = Breaker::new();
+    for t in 1..=3 {
+        let claim = breaker.first(t);
+        breaker.answered(claim, FAILED, t);
+    }
+    let start = 3 + COOLDOWN_MS + 7;
+    let probe = breaker.first(start);
+    assert_eq!(
+        breaker.answered(probe, Answer::Unusable(Unusable::Http(451)), start + 400),
+        Next::Ask(Ask::Fallback)
+    );
+    assert_eq!(breaker.circuit, Circuit::Open { retry_at: start });
+    assert!(matches!(
+        breaker.first(start),
+        Ask::Primary(Claim { probe: Some(_), .. })
+    ));
+    // A 451 while closed counts nothing (classifier.ts:482-484 release only a probe; shadow.ts:209).
+    let mut breaker = Breaker::new();
+    let claim = breaker.first(0);
+    breaker.answered(claim, FAILED, 0);
+    let claim = breaker.first(1);
+    breaker.answered(claim, Answer::Unusable(Unusable::Http(451)), 1);
+    assert_eq!(breaker.circuit, Circuit::Closed { failures: 1 });
+}
+
+#[test]
+fn time_at_the_end_of_the_clock_saturates() {
+    let mut breaker = Breaker::new();
+    for _ in 0..3 {
+        let claim = breaker.first(u64::MAX);
+        breaker.answered(claim, FAILED, u64::MAX);
+    }
+    assert_eq!(breaker.circuit, Circuit::Open { retry_at: u64::MAX });
+    assert_eq!(
+        breaker.first(u64::MAX),
+        Ask::Primary(Claim {
+            probe: Some(1),
+            at: u64::MAX
+        })
+    );
+}
+
+#[test]
+fn a_pass_never_patches_a_body_that_is_not_a_receipt() {
+    let passed = Outcome::Passed {
+        verdict: match scored() {
+            Answer::Scored(s) => s,
+            _ => unreachable!(),
+        },
+        digest: "d".into(),
+        rules: None,
+        counted: false,
+    };
+    let failure = passed
+        .answer("{\"id\":\"email_1\",\"status\":\"queued\"}")
+        .unwrap_err();
+    assert_eq!(
+        (failure.status.as_u16(), failure.code),
+        (500, "INTERNAL_ERROR")
+    );
+    assert_eq!(
+        passed
+            .answer("{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false}")
+            .unwrap(),
+        "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}"
+    );
+}
+
+#[test]
+fn an_answer_json_parse_would_read_but_serde_refuses_is_held() {
+    // JSON.parse reads 1e500 as Infinity and the score beside it; Rust refuses the answer: held, the safe direction.
+    for body in [
+        &b"{\"x\":1e500,\"answers\":{\"harm\":{\"noul\":0.2}}}"[..],
+        b"{\"x\":\"\\ud800\",\"answers\":{\"harm\":{\"noul\":0.2}}}",
+    ] {
+        assert_eq!(
+            read_answer(200, body, "m", 0.7),
+            Answer::Unusable(Unusable::Invalid)
+        );
+    }
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let body = format!("{{\"x\":{deep},\"answers\":{{\"harm\":{{\"noul\":0.2}}}}}}");
+    assert_eq!(
+        read_answer(200, body.as_bytes(), "m", 0.7),
+        Answer::Unusable(Unusable::Invalid)
+    );
+    // An underflow reads as 0 in both (JSON.parse gives 0 too), and a score of 1e500 is invalid in both.
+    assert!(
+        matches!(read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":1e-500}}}", "m", 0.7), Answer::Scored(Score { spam, .. }) if spam == 0.0)
+    );
+    assert_eq!(
+        read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":1e500}}}", "m", 0.7),
+        Answer::Unusable(Unusable::Invalid)
+    );
 }
