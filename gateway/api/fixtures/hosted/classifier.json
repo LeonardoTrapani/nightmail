@@ -1491,7 +1491,7 @@
         "model": "jevf",
         "threshold": 0.5
       },
-      "measuredBy": "runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests in flight at once with every answer 5 ms late (a 60,000-byte mail); responseCapBytes the longest answer body still read (binary search); the breaker's failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache's shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones",
+      "measuredBy": "runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests held unanswered at once by a barrier that releases them only once no request has arrived for 50 event-loop turns (a 60,000-byte mail; no clock); responseCapBytes the longest answer body still read (binary search); the breaker's failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache's shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones",
       "mode": "reject",
       "primary": "jevf",
       "primaryDeadlineMs": {
@@ -1526,7 +1526,7 @@
             "content-type"
           ],
           "model": "jev-latest",
-          "requests": 13414,
+          "requests": 1215,
           "url": "https://api.typesafe.ai/v1/systemone"
         },
         "thresholdApplied": "flagged at configured.threshold, not just under it (checked)"
@@ -1543,7 +1543,7 @@
             "content-type"
           ],
           "model": "jevf",
-          "requests": 208,
+          "requests": 54,
           "url": "https://jevf-inference.opencode.ai/v1/systemone"
         },
         "thresholdApplied": "flagged at configured.threshold, not just under it (checked)"
