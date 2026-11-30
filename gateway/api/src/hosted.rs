@@ -29,14 +29,14 @@ use tokio::time::{Instant, timeout};
 
 use crate::admit::{self, Note, truthy};
 use crate::auth::{self, KeyRow};
-use crate::classify::{self, Call, CallRecord, Client, Loaded, Screened};
+use crate::classify::{self, Call, CallRecord, Client, Loaded, Screened, Unjudged};
 use crate::clock;
 use crate::config;
-use crate::db::Database;
 use crate::db::hosted::{Admitted, Admitting, Approval, Scope, Statements, Unwritten};
+use crate::db::{self, Database};
 use crate::log;
 use crate::respond::{Failure, RequestId};
-use crate::screen::{Facts, Mail, Outcome, Policy, Screenable, Screening, Switches, policy};
+use crate::screen::{Facts, Mail, Policy, Screenable, Switches, policy};
 use crate::send::{self, Send};
 
 mod refusal;
@@ -87,7 +87,7 @@ const _: () = assert!(IN_FLIGHT * classify::WINDOW_CONCURRENCY <= classify::EXCH
 pub struct Hosted {
     settings: Settings,
     screener: Screener,
-    /// How long a screen is waited for; past it the mail is held.
+    /// How long a screen is waited for; past it the request is answered 503 ([unjudged]).
     screening: Duration,
     in_flight: Arc<Semaphore>,
 }
@@ -128,26 +128,6 @@ impl Screener {
     fn panics(&self, at: &str) {
         if let Screener::Scripted(script) = self {
             script.panics(at);
-        }
-    }
-
-    /// The outcome of a screen no longer waited for: what the screen module makes of no verdict, so held.
-    fn held(
-        &self,
-        mail: &Screenable<'_>,
-        policy: &Policy,
-        call: &Call<'_>,
-        limit_bytes: usize,
-    ) -> Result<Outcome, Failure> {
-        match mail.screen(
-            policy,
-            self.classifier().judge(),
-            call.workspace,
-            limit_bytes,
-        ) {
-            Screening::Ask(screen) => Ok(screen.held()),
-            Screening::Decided(outcome) => Ok(outcome),
-            Screening::Refused(failure) => Err(failure),
         }
     }
 }
@@ -199,6 +179,18 @@ impl From<Failure> for Stop {
 fn unreadable(code: &'static str) -> Stop {
     Box::new(Stopped {
         failure: Failure::internal(),
+        note: Some((code, None)),
+        daily_limit: false,
+    })
+}
+
+/// A mail this process did not get judged, for want of room or of time of its own: nothing was admitted, 503, and written
+/// down. The classifier has not failed, so the mail is not held (TypeScript, with neither bound, would have had its verdict
+/// and may have refused it). TypeScript's own 503 for a screen (CONTENT_SCREEN_UNAVAILABLE) is only ever answered with no
+/// classifier configured, which is not this server's; this is the flow's answer when its time runs out before the admission.
+fn unjudged(code: &'static str) -> Stop {
+    Box::new(Stopped {
+        failure: db::unavailable(),
         note: Some((code, None)),
         daily_limit: false,
     })
@@ -510,13 +502,19 @@ struct Judged {
     wakes: bool,
 }
 
-/// The screen read once ([Judged]), or its refusal (too large, or CONTENT_REJECTED_SPAM).
-fn screened_row(screened: &Screened, send: &Send, id: &str) -> Result<Judged, Failure> {
-    let persist = screened.persist();
+/// The screen read once ([Judged]), or its refusal (too large, or CONTENT_REJECTED_SPAM), or that there was none.
+fn screened_row(screened: &Screened, send: &Send, id: &str) -> Result<Judged, Stop> {
+    let Ok(persist) = screened.persist() else {
+        return Err(unjudged("HOSTED_SCREEN_AT_BOUND"));
+    };
     if let Some(refusal) = persist.refusal {
-        return Err(refusal);
+        return Err(refusal.into());
     }
-    let outcome = screened.result.as_ref().map_err(Failure::clone)?;
+    let outcome = match &screened.result {
+        Ok(outcome) => outcome,
+        Err(Unjudged::Refused(failure)) => return Err(failure.clone().into()),
+        Err(Unjudged::Busy) => return Err(unjudged("HOSTED_SCREEN_AT_BOUND")),
+    };
     let flags = persist.row_flags.ok_or_else(Failure::internal)?;
     let verdict = persist.screen_verdict;
     let rows = send.judged_rows(
@@ -529,7 +527,7 @@ fn screened_row(screened: &Screened, send: &Send, id: &str) -> Result<Judged, Fa
     let keyed = send.idempotency_key().is_some();
     let receipt = outcome.receipt(id, keyed);
     if keyed && receipt.is_none() {
-        return Err(Failure::internal());
+        return Err(Failure::internal().into());
     }
     Ok(Judged {
         rows: parsed(&rows)?,
@@ -632,6 +630,9 @@ impl Request<'_> {
         let screened = steps
             .time("screen", self.screened(&content, route.region))
             .await;
+        let Some(screened) = screened else {
+            return Err(unjudged("HOSTED_SCREEN_DEADLINE"));
+        };
         let judged = screened_row(&screened, self.send, &self.email)?;
 
         let policy_parameter = self.policy("take", too_large.is_some())?;
@@ -669,9 +670,9 @@ impl Request<'_> {
     }
 
     /// front-door.ts screenOutgoingAtAccept: the classifier, then on a rejection on a shared connection its count, then
-    /// the call records, each best effort. The screen's lines are the client's; a screen no longer waited for, which its own
-    /// deadlines end sooner, has neither lines nor records, and its mail is held.
-    async fn screened(&self, content: &Policy, region: &str) -> Screened {
+    /// the call records, each best effort. The screen's lines are the client's. None for a screen no longer waited for, which
+    /// its own deadlines end sooner: it has neither lines nor records.
+    async fn screened(&self, content: &Policy, region: &str) -> Option<Screened> {
         let workspace = self.key.workspace_id.as_str();
         let call = Call {
             workspace,
@@ -680,17 +681,7 @@ impl Request<'_> {
         };
         let screener = &self.hosted.screener;
         let asked = screener.screen(&self.mail, content, &call);
-        let screened = match timeout(self.hosted.screening, asked).await {
-            Ok(screened) => screened,
-            Err(_) => {
-                let limit = self.hosted.settings.limit_bytes;
-                Screened {
-                    result: screener.held(&self.mail, content, &call, limit),
-                    records: Vec::new(),
-                    logs: Vec::new(),
-                }
-            }
-        };
+        let screened = timeout(self.hosted.screening, asked).await.ok()?;
         let rejected = matches!(&screened.result, Ok(outcome) if outcome.refusal().is_some());
         if rejected && content.hosted() {
             let judged = json!([{ "recipients": self.send.recipients_as_sent(), "rejected": 1 }]);
@@ -700,8 +691,8 @@ impl Request<'_> {
                 .unwrap_or_default();
         }
         // Too large for the screen has none: TypeScript throws it before anything is recorded.
-        self.record(screened.persist().records).await;
-        screened
+        self.record(&screened.records).await;
+        Some(screened)
     }
 
     /// screening/calls.ts flushScreenCalls: one transaction, never the request's failure.

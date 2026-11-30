@@ -902,8 +902,7 @@ and the daily limit's notice included: the minute budget is charged once. Its st
 - The whole flow ends within a bound of its own, after its body is read: the classifier's worst case (its waits for room in
   this process included) and 0.5 s, then 12 s
   for all its statements together, 2 s to free its claim and 1 s for a daily limit's notice: 20 s. TypeScript waits for as long as a statement runs. Past it: before the admission
-  has committed, 503 DATABASE_UNAVAILABLE (a classifier that did not answer holds the mail instead), and nothing is
-  admitted; inside its transaction, the connection is closed without COMMIT, never reused. A statement sent alone (a send
+  has committed, 503 DATABASE_UNAVAILABLE, for a screen not waited out too, and nothing is admitted; inside its transaction, the connection is closed without COMMIT, never reused. A statement sent alone (a send
   without Idempotency-Key) or a COMMIT already sent may still take effect, as when the connection is lost. A claim that
   cannot be freed in its 2 s stays pending, as when TypeScript's release fails: 409 IDEMPOTENCY_IN_PROGRESS for 10 minutes
   from its start, then IDEMPOTENCY_OUTCOME_UNKNOWN. What follows the admission never changes its 202.
@@ -916,8 +915,16 @@ and the daily limit's notice included: the minute budget is charged once. Its st
 - The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.
 - One classifier is asked, and never a second: where two are configured (JEVF_API_KEY beside TYPESAFE_API_KEY) this server
   answers no send, with one line at its start (HOSTED_SENDS_PASS_THROUGH), and every one passes through.
-- One workspace's mails hold at most 64 of the 256 classifier requests this process makes at once (sixteen mails of four
-  windows or more); past its share its own mails wait at most 1 s and are then held, where TypeScript asks without a bound.
+- One workspace's mails hold at most 64 of the 256 classifier requests this process makes at once. Stricter: where one of
+  a mail's windows gets no room within 1 s the mail is not judged; it is answered 503 DATABASE_UNAVAILABLE (Retry-After 1)
+  with a line (HOSTED_SCREEN_AT_BOUND), and nothing is admitted. TypeScript has no such bound: it would have asked. A
+  customer meets it when their own workspace has 64 classifier requests in flight in this process (sixteen mails of four
+  windows or more) and no room comes free within the second; the process's 256 are never short while it works on at most
+  64 sends. They meet the same answer (HOSTED_SCREEN_DEADLINE) when the request's own time for its screen runs out. A
+  classifier that fails or does not answer holds the mail, as in TypeScript.
+- A request so answered has been charged against its key's minute, as TypeScript charges before it screens, and its claim
+  is freed. A retry is a new request, charged once itself, as TypeScript's is after a rejection (its claim freed alike,
+  idempotency.ts:131): with the same Idempotency-Key it is screened as any other and admits at most once.
 - At most 64 such sends, with their wakes, are worked on at once in this process, whether or not their clients still wait.
   Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
   (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'

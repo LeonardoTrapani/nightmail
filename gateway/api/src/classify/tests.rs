@@ -90,6 +90,10 @@ impl Fake {
     fn seen(&self) -> Vec<Seen> {
         locked(&self.seen).clone()
     }
+    /// Its next request is answered with this score once the gate has a permit.
+    pub(crate) fn gated(&self, gate: &Arc<Semaphore>, spam: &str) {
+        locked(&self.replies).push_front(Reply::When(gate.clone(), score(spam)));
+    }
     /// How many requests it has had.
     pub(crate) fn asked(&self) -> usize {
         locked(&self.seen).len()
@@ -284,6 +288,28 @@ pub(crate) async fn answering(mode: &str, spam: Option<&str>) -> (Client, Fake) 
     (client(settings), fake)
 }
 
+/// So many of a workspace's share, taken until dropped.
+pub(crate) fn full_share(client: &Client, workspace: &str, most: usize) -> OwnedSemaphorePermit {
+    let mut shares = locked(&client.shares);
+    let (windows, permits) = shares
+        .entry(workspace.to_owned())
+        .or_insert_with(|| (0, Arc::new(Semaphore::new(SHARE))));
+    // The entry stays, as with a window that is waiting.
+    *windows += 1;
+    let most = u32::try_from(most).unwrap();
+    permits.clone().try_acquire_many_owned(most).unwrap()
+}
+
+/// All of it, for other modules' tests, at a client whose windows wait this long for room.
+pub(crate) fn no_room(
+    client: &mut Client,
+    workspace: &str,
+    wait: Duration,
+) -> OwnedSemaphorePermit {
+    client.permit_wait = wait;
+    full_share(client, workspace, SHARE)
+}
+
 /// The real deadline for a request the fake stalls, a long one otherwise.
 fn deadline_for(stalls: bool) -> Duration {
     if stalls { DEADLINE } else { LONG }
@@ -375,8 +401,10 @@ fn call(workspace: &str) -> Call<'_> {
 }
 
 fn result(screened: &Screened) -> &'static str {
-    let Ok(outcome) = &screened.result else {
-        return "refused";
+    let outcome = match &screened.result {
+        Ok(outcome) => outcome,
+        Err(Unjudged::Refused(_)) => return "refused",
+        Err(Unjudged::Busy) => return "busy",
     };
     if outcome.refusal().is_some() {
         "rejected"
@@ -1124,7 +1152,7 @@ async fn every_window_ends_recorded_though_one_failed() {
 // ----- The bounds (K5) ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_room_holds_without_a_request() {
+async fn without_room_nothing_is_asked_or_judged() {
     let jev = fake().await;
     let mut client = client(jev_alone(&jev));
     client.exchanges = Arc::new(Semaphore::new(1));
@@ -1133,13 +1161,10 @@ async fn no_room_holds_without_a_request() {
     let screened = client
         .screen(&recorded_mail(), &hosted(), &call("ws_1"))
         .await;
-    assert_eq!((result(&screened), screened.records.len()), ("held", 0));
-    assert_eq!(screened.logs.len(), 1);
-    let held = client_line(&screened, 0);
-    assert_eq!(
-        (&held["code"], &held["message"]),
-        (&json!("CONTENT_SCREEN_HELD"), &json!(UNREACHED))
-    );
+    assert_eq!((result(&screened), screened.records.len()), ("busy", 0));
+    // No line of a held mail, nothing that may be stored, and nothing kept.
+    assert!(screened.logs.is_empty() && screened.persist().is_err());
+    assert!(locked(&client.verdicts).cache.entries.is_empty());
     // The wait is before the request: nothing in flight, and the share given back.
     assert_eq!(
         (jev.seen().len(), client.in_flight.load(Ordering::SeqCst)),
@@ -1203,7 +1228,7 @@ async fn one_workspaces_burst_takes_its_share_and_no_more() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn over_its_share_a_workspace_is_held_and_leaves_nothing_behind() {
+async fn over_its_share_a_workspace_is_not_judged_and_leaves_nothing_behind() {
     let jev = fake().await;
     let mut client = client(jev_alone(&jev));
     client.permit_wait = Duration::from_millis(10);
@@ -1216,7 +1241,7 @@ async fn over_its_share_a_workspace_is_held_and_leaves_nothing_behind() {
     let screened = client
         .screen(&recorded_mail(), &hosted(), &call("ws_a"))
         .await;
-    assert_eq!((result(&screened), screened.records.len()), ("held", 0));
+    assert_eq!((result(&screened), screened.records.len()), ("busy", 0));
     // One that stops waiting leaves nothing either.
     {
         let mut waiting = Share::of(&client.shares, "ws_a");
@@ -1230,6 +1255,62 @@ async fn over_its_share_a_workspace_is_held_and_leaves_nothing_behind() {
     );
     drop(taken);
     nothing_held(&client);
+}
+
+/// Two windows, one free place in the workspace's share: the first is asked and flagged, the second gets no room. Not
+/// rejected on the one answer, not held, nothing kept; a screen of the same mail that waits on it ends the same, and once
+/// there is room the mail is judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_one_of_whose_windows_had_no_room_is_not_judged() {
+    let jev = fake().await;
+    let gate = Arc::new(Semaphore::new(0));
+    jev.push(Reply::When(gate.clone(), score("0.99")));
+    let mut client = client(jev_alone(&jev));
+    client.permit_wait = Duration::from_millis(50);
+    let taken = full_share(&client, "ws_1", SHARE - 1);
+    let client = Arc::new(client);
+    let text = "x".repeat(9000);
+    let first = screening(&client, "ws_1", text.clone());
+    asked(&jev, 1).await;
+    // Waiting on the first from its first poll.
+    let (mail, policy, who) = (long_mail(&text), hosted(), call("ws_1"));
+    let mut follower = pin!(client.screen(&mail, &policy, &who));
+    assert!(poll_fn(|cx| Poll::Ready(follower.as_mut().poll(cx).is_pending())).await);
+    // The second window has given up: this test's entry and the first window's are left.
+    while locked(&client.shares)["ws_1"].0 > 2 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    gate.add_permits(1);
+    assert_eq!(first.await.unwrap(), "busy");
+    assert_eq!(result(&follower.await), "busy");
+    assert_eq!(jev.seen().len(), 1);
+    let nothing = locked(&client.verdicts).cache.entries.is_empty();
+    assert!(nothing && locked(&client.verdicts).flights.is_empty());
+    drop(taken);
+    for _ in 0..2 {
+        jev.push(Reply::Raw(score("0.99")));
+    }
+    let screened = client.screen(&mail, &policy, &who).await;
+    assert_eq!((result(&screened), screened.records.len()), ("rejected", 2));
+}
+
+/// The same when the window that was asked failed: a verdict and a failure are the classifier's, want of room is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_without_room_outweighs_one_that_failed() {
+    let jev = fake().await;
+    let gate = Arc::new(Semaphore::new(0));
+    jev.push(Reply::When(gate.clone(), answer("503 X", "", "")));
+    let mut client = client(jev_alone(&jev));
+    client.permit_wait = Duration::from_millis(50);
+    let _taken = full_share(&client, "ws_1", SHARE - 1);
+    let client = Arc::new(client);
+    let first = screening(&client, "ws_1", "x".repeat(9000));
+    asked(&jev, 1).await;
+    while locked(&client.shares)["ws_1"].0 > 2 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    gate.add_permits(1);
+    assert_eq!(first.await.unwrap(), "busy");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1269,11 +1350,11 @@ async fn a_lookup_keeps_its_permit_until_it_ends() {
     while lookups.load(Ordering::SeqCst) == 0 {
         sleep(Duration::from_millis(1)).await;
     }
-    // No room for another: held, nothing asked or recorded.
+    // No room for another: not judged, nothing asked or recorded.
     let screened = client
         .screen(&recorded_mail(), &hosted(), &call("ws_2"))
         .await;
-    assert_eq!((result(&screened), screened.records.len()), ("held", 0));
+    assert_eq!((result(&screened), screened.records.len()), ("busy", 0));
     assert_eq!(
         (
             lookups.load(Ordering::SeqCst),
@@ -1430,14 +1511,14 @@ async fn every_rejection_and_every_suspicion_is_said_from_the_cache_too() {
             }
             assert_eq!(client_line(&screened, at), line);
             // What may be stored.
-            let persist = screened.persist();
+            let persist = screened.persist().unwrap();
             assert_eq!(persist.refusal.is_some(), want == "rejected");
             assert_eq!(persist.row_flags.is_some(), want == "passed");
             assert_eq!(
                 (persist.screen_verdict.is_some(), persist.wakes),
                 (want == "passed", want == "passed")
             );
-            assert_eq!(persist.records.len(), asked);
+            assert_eq!(screened.records.len(), asked);
         }
     }
     // A clean pass, asked and from the cache, says nothing of its own.
@@ -1448,7 +1529,7 @@ async fn every_rejection_and_every_suspicion_is_said_from_the_cache_too() {
     // Held: a row without a verdict, no wake.
     jev.push(Reply::Raw(answer("500 X", "", "")));
     let screened = client.screen(&mail, &hosted(), &call("ws_4")).await;
-    let persist = screened.persist();
+    let persist = screened.persist().unwrap();
     let flags = persist.row_flags.as_ref().unwrap();
     assert!(!flags.screened() && !flags.count_screened() && !persist.wakes);
     assert!(persist.refusal.is_none() && persist.screen_verdict.is_none());
@@ -1457,7 +1538,7 @@ async fn every_rejection_and_every_suspicion_is_said_from_the_cache_too() {
     let screened = client
         .screen(&long_mail(&text), &hosted(), &call("ws_5"))
         .await;
-    let persist = screened.persist();
+    let persist = screened.persist().unwrap();
     assert!(
         persist.refusal.is_some()
             && persist.row_flags.is_none()
@@ -1752,10 +1833,10 @@ fn a_key_is_looked_up_and_claimed_in_one_step() {
         panic!()
     };
     // Ended without a verdict: those waiting have the failure, and the next one asks.
-    assert!(leading.landed(Err("held".into())).is_err());
+    assert!(leading.landed(Err(Missed::Failed("held".into()))).is_err());
     assert_eq!(
         waiting.borrow().as_ref().and_then(|f| f.as_ref().err()),
-        Some(&"held".to_owned())
+        Some(&Missed::Failed("held".to_owned()))
     );
     let Found::Nothing(leading) = found(&verdicts, "k", 6) else {
         panic!()

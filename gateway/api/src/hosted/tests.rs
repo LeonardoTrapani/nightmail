@@ -35,6 +35,8 @@ pub(crate) struct Script {
     pub asked: AtomicBool,
     /// Held, once asked, until let go.
     pub hold: Option<Hold>,
+    /// A window had no room.
+    pub busy: bool,
     /// Where the request panics: while it is screened, in its transaction, or once admitted.
     pub panic: Option<&'static str>,
 }
@@ -57,6 +59,7 @@ impl Script {
             cached: false,
             asked: AtomicBool::new(false),
             hold: None,
+            busy: false,
             panic: None,
         }
     }
@@ -86,7 +89,7 @@ impl Script {
         let judge = self.classifier.judge();
         let result = match mail.screen(policy, judge, call.workspace, 65_536) {
             Screening::Decided(outcome) => Ok(outcome),
-            Screening::Refused(failure) => Err(failure),
+            Screening::Refused(failure) => Err(Unjudged::Refused(failure)),
             Screening::Ask(screen) => {
                 self.asked.store(true, Ordering::SeqCst);
                 let mut answers = Vec::new();
@@ -100,10 +103,11 @@ impl Script {
                         screen.answer(window, 200, body.as_bytes())
                     }));
                 }
-                Ok(match screen.verdict(answers) {
-                    Some(verdict) => screen.decide(&verdict),
-                    None => screen.held(),
-                })
+                match screen.verdict(answers) {
+                    _ if self.busy => Err(Unjudged::Busy),
+                    Some(verdict) => Ok(screen.decide(&verdict)),
+                    None => Ok(screen.held()),
+                }
             }
         };
         Screened {
@@ -1007,7 +1011,8 @@ fn what_is_stored_and_answered_is_the_outcomes_own() {
             let text = |value: &Value| value.as_str().unwrap().to_owned();
             let judged = match screened_row(&screened, send, ID) {
                 Ok(judged) => judged,
-                Err(failure) => {
+                Err(stopped) => {
+                    let failure = stopped.failure;
                     let id = RequestId::from_u128(1);
                     let answer = failure.body(&id).replace(&id.to_string(), "req_<ID>");
                     assert_eq!(answer, text(&expected["response"]), "{context}");

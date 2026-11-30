@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, advance, sleep, timeout};
 use tokio_postgres::types::Type;
 
@@ -1770,6 +1770,8 @@ enum Stall {
     /// The database never answers this statement or command, the how many-eth time it comes.
     At(&'static str, usize, Duration),
     Classifier(Duration),
+    /// The classifier answers after so long, within its wait.
+    Answered(Duration),
     /// The database answers this statement after so long, within its wait: no row.
     Late(&'static str, Duration, oneshot::Sender<()>),
 }
@@ -1807,11 +1809,11 @@ async fn held_up(
     let mut script = Script::new("reject", &["0.01"]);
     if stalls
         .iter()
-        .any(|stall| matches!(stall, Stall::Classifier(_)))
+        .any(|stall| matches!(stall, Stall::Classifier(_) | Stall::Answered(_)))
     {
         script.hold = Some(Hold {
             entered: entered.clone(),
-            release,
+            release: release.clone(),
         });
     }
     let options = Options {
@@ -1833,14 +1835,16 @@ async fn held_up(
     let mut names: Vec<String> = Vec::new();
     for stall in stalls {
         let wait = match &stall {
-            Stall::Classifier(wait) => {
+            Stall::Classifier(wait) | Stall::Answered(wait) => {
                 entered.notified().await;
                 *wait
             }
             Stall::At(at, ..) | Stall::Late(at, ..) => {
                 let (nth, wait) = match &stall {
                     Stall::At(_, nth, wait) => (*nth, wait),
-                    Stall::Late(_, wait, _) | Stall::Classifier(wait) => (1, wait),
+                    Stall::Late(_, wait, _) | Stall::Classifier(wait) | Stall::Answered(wait) => {
+                        (1, wait)
+                    }
                 };
                 while names.iter().filter(|name| name == at).count() < nth {
                     let next = server.statements.recv().await.expect("a statement");
@@ -1859,8 +1863,10 @@ async fn held_up(
         }
         assert!(!sent.is_finished(), "answered early");
         advance(Duration::from_millis(1)).await;
-        if let Stall::Late(_, _, letgo) = stall {
-            letgo.send(()).unwrap();
+        match stall {
+            Stall::Late(_, _, letgo) => letgo.send(()).unwrap(),
+            Stall::Answered(_) => release.notify_one(),
+            Stall::At(..) | Stall::Classifier(_) => {}
         }
     }
     let (answer, at) = sent.await.unwrap();
@@ -1891,6 +1897,7 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
     const CALLS: Duration = Duration::from_millis(2500);
     const RELEASE: Duration = Duration::from_secs(2);
     const NOTICE: Duration = Duration::from_secs(1);
+    const MOMENT: Duration = Duration::from_millis(1);
     const REFUSED: &str = r#"{"allowed":false,"code":"SENDER_DOMAIN_NOT_VERIFIED","item":0}"#;
     // A statement never answered, for as long as the sender is kept.
     let mut kept = Vec::new();
@@ -1946,7 +1953,6 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
         "COMMIT",
     ];
     const ADMITTED: [&str; 4] = ["BEGIN", "admission-counted", "claim-complete", "COMMIT"];
-    const HELD: [&str; 4] = ["BEGIN", "admission", "claim-complete", "COMMIT"];
     const FREED: [&str; 1] = ["claim-release"];
     let list = |parts: &[&[&str]]| -> Vec<String> {
         parts.concat().into_iter().map(str::to_owned).collect()
@@ -2000,23 +2006,27 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
             Stall::At("eligibility", 1, FLOW),
             list(&[&ELIGIBLE, &FREED]),
         ),
-        // Its mail is held: stored unscreened, answered 202, and nothing recorded of calls never finished.
+        // Out of this server's own time: nothing is admitted or recorded, and the claim is freed.
         Case {
             title: "the classifier",
-            connections: vec![on(vec![
-                working(),
-                claim(None),
-                precheck(&shared(), None),
-                nothing(),
-                admission(&shared(), None),
-                nothing(),
-            ])],
+            connections: vec![on(upto(5, None))],
             key: Some("k"),
             stalls: vec![Stall::Classifier(screen)],
             took: screen,
-            status: 202,
-            code: r#""status":"queued","simulated":false}"#,
-            names: list(&[&ELIGIBLE, &HELD]),
+            status: 503,
+            code: "DATABASE_UNAVAILABLE",
+            names: list(&[&ELIGIBLE, &FREED]),
+            taken: 0,
+        },
+        Case {
+            title: "the classifier without a key",
+            connections: vec![on(vec![working(), precheck(&shared(), None), nothing()])],
+            key: None,
+            stalls: vec![Stall::Classifier(screen)],
+            took: screen,
+            status: 503,
+            code: "DATABASE_UNAVAILABLE",
+            names: list(&[&["credential"], &ELIGIBLE[2..]]),
             taken: 0,
         },
         // The call records never change the answer.
@@ -2150,27 +2160,18 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
             taken: 1,
         },
         Case {
-            title: "everything: the classifier, the admission and the release",
-            connections: vec![
-                on(vec![
-                    working(),
-                    claim(None),
-                    precheck(&shared(), None),
-                    nothing(),
-                    held(),
-                ]),
-                on(vec![held()]),
-            ],
+            title: "everything: the classifier to the last, the admission and the release",
+            connections: vec![on(upto(6, Some(held()))), on(vec![held()])],
             key: Some("k"),
             stalls: vec![
-                Stall::Classifier(screen),
-                Stall::At("admission", 1, FLOW),
+                Stall::Answered(screen - MOMENT),
+                Stall::At("admission-counted", 1, FLOW),
                 Stall::At("claim-release", 1, RELEASE),
             ],
-            took: screen + FLOW + RELEASE,
+            took: screen - MOMENT + FLOW + RELEASE,
             status: 503,
             code: "DATABASE_UNAVAILABLE",
-            names: list(&[&ELIGIBLE, &HELD[..2], &FREED]),
+            names: list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..2], &FREED]),
             taken: 2,
         },
         // One budget: eleven seconds for the recipients leave the admission one.
@@ -2534,4 +2535,191 @@ async fn a_panic_after_the_claim_frees_it() {
         release.unwrap().sql,
         "DELETE FROM sending_idempotency WHERE workspace_id = $1 AND actor_key_id = $2 AND path = $3 AND request_key = $4 AND result IS NULL"
     );
+}
+
+// ----- No room to screen ---------------------------------------------------------------------------------------------
+
+const ELIGIBLE: [&str; 4] = ["credential-key", "claim", "precheck", "eligibility"];
+
+/// A request's replies up to its screen, keyed or not.
+fn to_the_screen(keyed: bool) -> Vec<Reply> {
+    let mut replies = vec![working()];
+    replies.extend(keyed.then(|| claim(None)));
+    replies.extend([precheck(&shared(), None), nothing()]);
+    replies
+}
+/// The 503 of a mail this server did not get judged.
+fn not_judged(answer: &str) {
+    let (status, head, body) = read(answer);
+    assert_eq!(status, 503, "{body}");
+    assert!(code_is(body, "DATABASE_UNAVAILABLE"), "{body}");
+    assert!(body.contains(r#""retryable":true"#), "{body}");
+    assert_eq!(values(head, "retry-after"), ["1"]);
+}
+
+/// A customer's own sequence: their share is full, and the mail's answer would be a rejection. The classifier is not asked,
+/// nothing is admitted or completed, the claim is freed and the answer is a 503. With room again the same key is judged: 422.
+#[tokio::test]
+async fn a_mail_without_room_is_not_admitted_and_its_key_is_judged_afterwards() {
+    let (mut client, fake) = classify::tests::answering("reject", Some("0.99")).await;
+    let wait = Duration::from_millis(10);
+    let full = classify::tests::no_room(&mut client, WORKSPACE, wait);
+    let mut replies = to_the_screen(true);
+    replies.push(nothing());
+    replies.extend(to_the_screen(true));
+    replies.extend([nothing(), limits(), nothing(), nothing()]);
+    let mut server = serving_as(replies, Hosted::asking(production(), client)).await;
+    let refused = exchange(server.address, &post(BODY, Some("k"))).await;
+    not_judged(&refused);
+    let mut timed = vec![
+        "budget-db",
+        "claim-db",
+        "precheck-db",
+        "eligible-db",
+        "screen",
+    ];
+    timed.push("release-db");
+    assert_eq!(steps(read(&refused).1), timed);
+    let first = seen(&mut server, 5).await;
+    let names: Vec<String> = first.iter().map(name).collect();
+    assert_eq!(names, [&ELIGIBLE[..], &["claim-release"]].concat());
+    refused_parameters(&first, BODY, Some("k"), "no room");
+    none_now(&mut server);
+    assert_eq!(fake.asked(), 0);
+    drop(full);
+    let judged = exchange(server.address, &post(BODY, Some("k"))).await;
+    let (status, _, body) = read(&judged);
+    assert_eq!(status, 422, "{body}");
+    assert!(code_is(body, "CONTENT_REJECTED_SPAM"));
+    let second = seen(&mut server, 10).await;
+    let names: Vec<String> = second.iter().map(name).collect();
+    assert_eq!(
+        json!(names),
+        fixture("manifest.json")["recorded"]["reject, key"]
+    );
+    // The same claim, made again.
+    for statement in ["claim", "claim-release"] {
+        assert_eq!(
+            parameters_of(&second, statement),
+            parameters_of(&first, statement)
+        );
+    }
+    none_now(&mut server);
+    assert_eq!(fake.asked(), 1);
+}
+
+/// What was asked of a mail that is not judged is recorded as ever, and nothing else is written.
+#[tokio::test]
+async fn the_records_of_a_mail_that_is_not_judged_are_written() {
+    for key in [Some("k"), None] {
+        let mut script = Script::new("reject", &["0.99"]);
+        script.busy = true;
+        let mut replies = to_the_screen(key.is_some());
+        replies.extend([limits(), nothing(), nothing()]);
+        let mut server = serving(replies, production(), script).await;
+        not_judged(&exchange(server.address, &post(BODY, key)).await);
+        let calls = [
+            "BEGIN",
+            "screen-calls-settings",
+            "screen-calls-insert",
+            "COMMIT",
+        ];
+        let expected = match key {
+            Some(_) => [&ELIGIBLE[..], &calls, &["claim-release"]].concat(),
+            None => [&["credential"], &ELIGIBLE[2..], &calls].concat(),
+        };
+        let all = seen(&mut server, expected.len()).await;
+        let names: Vec<String> = all.iter().map(name).collect();
+        assert_eq!(names, expected);
+        assert_eq!(
+            parameters_of(&all, "screen-calls-insert")[0]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        none_now(&mut server);
+    }
+}
+
+/// A retry after that 503 is a new request, charged once: with the same key it claims again, is screened and admitted, and
+/// the same key sent beside it is TypeScript's 409, so one is admitted.
+#[tokio::test]
+async fn a_retry_after_no_room_is_a_new_request_and_admits_once() {
+    let calls = [
+        "BEGIN",
+        "screen-calls-settings",
+        "screen-calls-insert",
+        "COMMIT",
+    ];
+    for key in [Some("k"), None] {
+        let keyed = key.is_some();
+        let (mut client, fake) = classify::tests::answering("reject", Some("0.01")).await;
+        let wait = Duration::from_millis(10);
+        let full = classify::tests::no_room(&mut client, WORKSPACE, wait);
+        let gate = Arc::new(Semaphore::new(0));
+        fake.gated(&gate, "0.01");
+        let hash = send::owned(BODY.as_bytes(), key).unwrap().hash();
+        let pending =
+            json!({ "previous": null, "hash": hash, "createdAt": crate::clock::now_iso() });
+        let mut replies = to_the_screen(keyed);
+        replies.extend(keyed.then(nothing));
+        replies.extend(to_the_screen(keyed));
+        if keyed {
+            replies.extend([working(), claim(Some(&pending.to_string()))]);
+        }
+        replies.extend([limits(), nothing(), admission(&shared(), None)]);
+        replies.extend(keyed.then(nothing));
+        replies.push(nothing());
+        let mut server = serving_as(replies, Hosted::asking(production(), client)).await;
+        let address = server.address;
+        not_judged(&exchange(address, &post(BODY, key)).await);
+        let credential = if keyed {
+            "credential-key"
+        } else {
+            "credential"
+        };
+        let mut to_the_screen = vec![credential];
+        to_the_screen.extend(keyed.then_some("claim"));
+        to_the_screen.extend(["precheck", "eligibility"]);
+        let mut expected = to_the_screen.clone();
+        expected.extend(keyed.then_some("claim-release"));
+        assert_eq!(sequence(&mut server, expected.len()).await, expected);
+        none_now(&mut server);
+        drop(full);
+        let retry = tokio::spawn(async move { exchange(address, &post(BODY, key)).await });
+        assert_eq!(
+            sequence(&mut server, to_the_screen.len()).await,
+            to_the_screen
+        );
+        timeout(WAIT, async {
+            while fake.asked() == 0 {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if keyed {
+            // It holds the key while it is screened.
+            let beside = exchange(address, &post(BODY, key)).await;
+            let (status, head, body) = read(&beside);
+            assert_eq!(status, 409, "{body}");
+            assert!(code_is(body, "IDEMPOTENCY_IN_PROGRESS"), "{body}");
+            assert_eq!(values(head, "retry-after"), ["1"]);
+            assert_eq!(sequence(&mut server, 2).await, ["credential-key", "claim"]);
+            none_now(&mut server);
+        }
+        gate.add_permits(1);
+        let answer = retry.await.unwrap();
+        assert_eq!(read(&answer).0, 202, "{answer}");
+        let mut expected = calls.to_vec();
+        match keyed {
+            true => expected.extend(["BEGIN", "admission-counted", "claim-complete", "COMMIT"]),
+            false => expected.push("admission-counted"),
+        }
+        expected.push("wake");
+        assert_eq!(sequence(&mut server, expected.len()).await, expected);
+        none_left(&mut server).await;
+        assert_eq!(fake.asked(), 1);
+    }
 }

@@ -35,8 +35,10 @@
 //!    chunks in any form but hexadecimal digits, CRLF, the data, CRLF; a 100 or 101; a version other than 1.0 and 1.1;
 //!    whatever else hyper refuses in the head or the framing; a TLS error once the request is sent.
 //!
-//! No room. Stricter: a window that does not get its workspace's share, an exchange and a lookup within [PERMIT_WAIT] is
-//! held. No request is made, nothing is recorded.
+//! No room. Stricter: where a window does not get its workspace's share, an exchange and a lookup within [PERMIT_WAIT],
+//! the mail is not judged at all ([Unjudged::Busy]; the flow answers 503 and admits nothing). TypeScript has no such bound
+//! and would have asked: want of room here is no failure of the classifier, so it never holds a mail. No request is made
+//! for that window and nothing recorded or kept; what the mail's other windows asked is recorded.
 //! The same otherwise: a failure to look up, connect or shake hands, a reset or an end before a whole head, or inside a
 //! body with a length or chunks, is network; the deadline, over all of it, is timeout; any status outside 200 to 299 is
 //! that status, its body never read.
@@ -639,20 +641,36 @@ pub(crate) struct Call<'a> {
     pub region: &'a str,
 }
 
-/// A mail's screen: its outcome (or its refusal), and the records and lines its requests made, in the order they ended.
+/// This process had no room to ask the classifier: nothing is known of the mail, so nothing may be stored of it.
+#[derive(Debug)]
+pub(crate) struct Busy;
+
+/// Why a mail has no outcome. Neither can be made one: an [Outcome] comes from a screen's answers alone (screen.rs), and the
+/// row's flags, its verdict and its receipt come from an [Outcome] alone.
+#[derive(Debug)]
+pub(crate) enum Unjudged {
+    /// Too large to screen: its refusal.
+    Refused(Failure),
+    /// No room in this process ([Busy]). TypeScript has no such bound: it would have asked, so this is no failure of the
+    /// classifier and never holds the mail.
+    Busy,
+}
+
+/// A mail's screen: its outcome, if it has one, and the records and lines its requests made, in the order they ended.
 #[must_use = "a mail is admitted only as its screen says"]
 pub(crate) struct Screened {
-    /// Ok is not "passed": a held and a rejected mail are Ok too. Err is the refusal of a mail too large to screen. What
-    /// may be stored and done is what [Screened::persist] says.
-    pub result: Result<Outcome, Failure>,
+    /// Ok is not "passed": a held and a rejected mail are Ok too. What may be stored and done is what [Screened::persist]
+    /// says.
+    pub result: Result<Outcome, Unjudged>,
     pub records: Vec<CallRecord>,
     /// The lines, already written.
     pub logs: Vec<LogLine>,
 }
 
-/// What a screened mail may become. With a refusal nothing is admitted: no row, no wake.
+/// What a screened mail may become. With a refusal nothing is admitted: no row, no wake. The rows for content_screen_calls
+/// are [Screened::records], whatever became of the mail.
 #[must_use]
-pub(crate) struct Persist<'s> {
+pub(crate) struct Persist {
     /// The answer instead of a 202: too large to screen, or rejected.
     pub refusal: Option<Failure>,
     /// The admitted row's flags; None exactly when there is a refusal.
@@ -661,12 +679,10 @@ pub(crate) struct Persist<'s> {
     pub screen_verdict: Option<String>,
     /// Whether the dispatcher is woken once the row is in.
     pub wakes: bool,
-    /// The rows for content_screen_calls, whatever became of the mail.
-    pub records: &'s [CallRecord],
 }
 
 impl Screened {
-    fn of(result: Result<Outcome, Failure>) -> Self {
+    fn of(result: Result<Outcome, Unjudged>) -> Self {
         Self {
             result,
             records: Vec::new(),
@@ -674,19 +690,19 @@ impl Screened {
         }
     }
 
-    pub(crate) fn persist(&self) -> Persist<'_> {
-        let outcome = self.result.as_ref().ok();
-        let refusal = match &self.result {
-            Ok(outcome) => outcome.refusal(),
-            Err(failure) => Some(failure.clone()),
+    /// What may be stored of the mail; nothing for one this process had no room to screen. Its records are kept either way.
+    pub(crate) fn persist(&self) -> Result<Persist, Busy> {
+        let (outcome, refusal) = match &self.result {
+            Ok(outcome) => (Some(outcome), outcome.refusal()),
+            Err(Unjudged::Refused(failure)) => (None, Some(failure.clone())),
+            Err(Unjudged::Busy) => return Err(Busy),
         };
-        Persist {
+        Ok(Persist {
             refusal,
             row_flags: outcome.and_then(Outcome::row_flags),
             screen_verdict: outcome.and_then(Outcome::screen_verdict),
             wakes: outcome.is_some_and(Outcome::wakes),
-            records: &self.records,
-        }
+        })
     }
 }
 
@@ -740,8 +756,17 @@ impl Cache {
     }
 }
 
-/// What a screen in flight ends with: the verdict, or the message of the failure that held it.
-type Flown = Result<Kept, String>;
+/// Why a window, or the mail it is of, has no score.
+#[derive(Clone, Debug, PartialEq)]
+enum Missed {
+    /// The classifier did not give one: the message the mail is held with.
+    Failed(String),
+    /// It was not asked: this process had no room.
+    Busy,
+}
+
+/// What a screen in flight ends with: the verdict, or why there is none.
+type Flown = Result<Kept, Missed>;
 
 /// The verdicts kept and the screens in flight, by cache key, under one lock: what a key has is looked up and a new screen
 /// of it begun in one step, as in classifier.ts, which awaits nothing between cache.get, pending.get and pending.set.
@@ -1070,7 +1095,7 @@ impl Client {
             self.settings.limit_bytes,
         ) {
             Screening::Decided(outcome) => return Screened::of(Ok(outcome)),
-            Screening::Refused(failure) => return Screened::of(Err(failure)),
+            Screening::Refused(failure) => return Screened::of(Err(Unjudged::Refused(failure))),
             Screening::Ask(screen) => screen,
         };
         let job = Job {
@@ -1079,9 +1104,9 @@ impl Client {
             records: Mutex::default(),
             logs: Mutex::default(),
         };
-        let outcome = self.decided(&job).await;
+        let result = self.decided(&job).await;
         Screened {
-            result: Ok(outcome),
+            result,
             records: job
                 .records
                 .into_inner()
@@ -1093,8 +1118,8 @@ impl Client {
         }
     }
 
-    /// The mail's outcome, with the line front-door.ts:388-407 writes for it.
-    async fn decided(&self, job: &Job<'_>) -> Outcome {
+    /// The mail's outcome, with the line front-door.ts:388-407 writes for it. None of either for want of room.
+    async fn decided(&self, job: &Job<'_>) -> Result<Outcome, Unjudged> {
         let (screen, call) = (job.screen, job.call);
         let line = |code: &'static str| {
             vec![
@@ -1125,12 +1150,13 @@ impl Client {
                         }
                         self.log(job, "warn", fields);
                     }
-                    return outcome;
+                    return Ok(outcome);
                 }
                 // Never: kept under this screen's own key. Held.
                 None => UNREACHED,
             },
-            Err(message) => message,
+            Err(Missed::Failed(message)) => message,
+            Err(Missed::Busy) => return Err(Unjudged::Busy),
         };
         let mut fields = line("CONTENT_SCREEN_HELD");
         fields.extend([
@@ -1140,7 +1166,7 @@ impl Client {
             ("message", json!(message)),
         ]);
         self.log(job, "warn", fields);
-        screen.held()
+        Ok(screen.held())
     }
 
     async fn flown(&self, job: &Job<'_>) -> Flown {
@@ -1164,9 +1190,10 @@ impl Client {
     }
 
     /// Every window, by four workers as classifier.ts 538-548 has them: each takes the next window until there is none, or
-    /// until one of its own fails, and the others go on. The verdict once all answered, else the first failure's message,
-    /// once every worker has ended: what they asked is recorded, as in TypeScript (which answers at the first failure and
-    /// lets them run on).
+    /// until one of its own fails, and the others go on. The verdict once all answered, else why there is none, once every
+    /// worker has ended: what they asked is recorded, as in TypeScript (which answers at the first failure and lets them run
+    /// on). One window without room and the mail is not judged, whatever the others came to: a verdict needs them all, and
+    /// one that failed held the mail here for a reason this process may have made itself.
     async fn windows(&self, job: &Job<'_>) -> Flown {
         let windows = job.screen.windows();
         let next = AtomicUsize::new(0);
@@ -1180,8 +1207,11 @@ impl Client {
                 }
                 match self.window(job, window).await {
                     Ok(answer) => locked(&answers).push(answer),
-                    Err(message) => {
-                        locked(&failed).get_or_insert(message);
+                    Err(missed) => {
+                        let mut failed = locked(&failed);
+                        if failed.is_none() || matches!(missed, Missed::Busy) {
+                            *failed = Some(missed);
+                        }
                         return;
                     }
                 }
@@ -1201,35 +1231,34 @@ impl Client {
         })
         .await;
         drop(running);
-        if let Some(message) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            return Err(message);
+        if let Some(missed) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(missed);
         }
         let answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
         match job.screen.verdict(answers) {
             Some(verdict) => Ok(verdict.keep()),
-            None => Err(UNREACHED.to_owned()),
+            None => Err(Missed::Failed(UNREACHED.to_owned())),
         }
     }
 
     /// One window (classifier.ts evaluate with one classifier): its answer when it has a score, else the message the mail is
-    /// held with.
-    async fn window(&self, job: &Job<'_>, window: usize) -> Result<WindowAnswer, String> {
-        let unreached = || UNREACHED.to_owned();
+    /// held with, or that there was no room to ask.
+    async fn window(&self, job: &Job<'_>, window: usize) -> Result<WindowAnswer, Missed> {
         let until = Instant::now() + self.permit_wait;
         // Its workspace's share first: over it, a window takes nothing the others could have.
         let mut share = Share::of(&self.shares, job.call.workspace);
         if !share.taken(until).await {
-            return Err(unreached());
+            return Err(Missed::Busy);
         }
         let room = permit(&self.exchanges, until).await;
         let lookup = permit(&self.lookups, until).await;
         let (Some(_room), Some(lookup)) = (room, lookup) else {
-            return Err(unreached());
+            return Err(Missed::Busy);
         };
         match self.ask(job, window, lookup).await {
             Some(answer) if answer.score().is_some() => Ok(answer),
-            Some(answer) => Err(answer.held_message()),
-            None => Err(unreached()),
+            Some(answer) => Err(Missed::Failed(answer.held_message())),
+            None => Err(Missed::Failed(UNREACHED.to_owned())),
         }
     }
 
