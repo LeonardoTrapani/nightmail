@@ -113,10 +113,11 @@ pub(crate) const EXCHANGES: usize = 256;
 /// Of those, the most one workspace holds at a time: a quarter, sixteen four-window mails. Over its share a workspace waits
 /// for itself, with nothing of the others', so no burst of one holds another's mail.
 const SHARE: usize = 64;
-/// Names being looked up at once: getaddrinfo cannot be cancelled, so a lookup may outlive its request's deadline, and it
-/// holds its permit and its blocking thread until it ends. Nothing is cached (Node's fetch caches no lookup either).
-const LOOKUPS: usize = 16;
-/// How long a window waits for its share, an exchange and a lookup, all three together, before its deadline begins.
+/// How long what the classifier's name resolved to is used again. There is nothing exact to mirror: Node resolves in a pool
+/// of its own, caches nothing and keeps connections. Long enough that a burst asks once, short enough that a changed address
+/// is seen at once by any measure of the mail's.
+const REUSE_MS: u64 = 5_000;
+/// How long a window waits for its share, an exchange and the address, all three together, before its deadline begins.
 const PERMIT_WAIT: Duration = Duration::from_secs(1);
 /// How long one address of several is tried (node's autoSelectFamilyAttemptTimeout), so that an address nobody answers
 /// at does not take the whole deadline.
@@ -826,6 +827,72 @@ fn found<'c>(verdicts: &'c Mutex<Verdicts>, key: &str, now: u64) -> Found<'c> {
     })
 }
 
+// ----- The classifier's name ---------------------------------------------------------------------------------------
+
+/// What the classifier's name resolved to.
+#[derive(Clone)]
+enum Looked {
+    Found(Vec<SocketAddr>),
+    /// The resolver said so: a failed request, as fetch's.
+    Failed,
+}
+
+/// The one name this process looks up: when it last resolved and to what, and the resolution in flight. One at most, since
+/// getaddrinfo cannot be cancelled and holds its thread until it ends.
+#[derive(Default)]
+struct Names {
+    kept: Option<(u64, Vec<SocketAddr>)>,
+    resolving: Option<watch::Receiver<Option<Looked>>>,
+}
+
+impl Names {
+    /// Not after a clock that went back, whose "less than" would last.
+    fn fresh(&self, now: u64) -> Option<Vec<SocketAddr>> {
+        let (at, addresses) = self.kept.as_ref()?;
+        let fresh = now.checked_sub(*at).is_some_and(|age| age < REUSE_MS);
+        fresh.then(|| addresses.clone())
+    }
+
+    fn forget(&mut self, addresses: &[SocketAddr]) {
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|(_, kept)| kept == addresses)
+        {
+            self.kept = None;
+        }
+    }
+}
+
+/// A resolution in flight, on its own thread. However it ends it is no longer the one in flight; addresses are kept, a
+/// failure is not, and those who wait are told.
+struct Resolving {
+    names: Arc<Mutex<Names>>,
+    sender: watch::Sender<Option<Looked>>,
+    ended: Option<(u64, Looked)>,
+}
+
+impl Resolving {
+    fn end(mut self, at: u64, looked: Looked) {
+        self.ended = Some((at, looked));
+    }
+}
+
+impl Drop for Resolving {
+    fn drop(&mut self) {
+        let mut names = locked(&self.names);
+        names.resolving = None;
+        if let Some((at, looked)) = self.ended.take() {
+            if let Looked::Found(addresses) = &looked
+                && !addresses.is_empty()
+            {
+                names.kept = Some((at, addresses.clone()));
+            }
+            self.sender.send_replace(Some(looked));
+        }
+    }
+}
+
 // ----- Each workspace's share --------------------------------------------------------------------------------------
 
 /// The workspaces with a window in an exchange or waiting for one, each with how many and its permits: as many entries as
@@ -976,7 +1043,7 @@ pub(crate) struct Client {
     in_flight: AtomicUsize,
     shares: Shares,
     exchanges: Arc<Semaphore>,
-    lookups: Arc<Semaphore>,
+    names: Arc<Mutex<Names>>,
     permit_wait: Duration,
     resolve: Arc<Resolve>,
     /// Milliseconds since 1970: the cache's time and the records'.
@@ -1069,7 +1136,7 @@ impl Client {
             in_flight: AtomicUsize::new(0),
             shares: Mutex::default(),
             exchanges: Arc::new(Semaphore::new(EXCHANGES)),
-            lookups: Arc::new(Semaphore::new(LOOKUPS)),
+            names: Arc::default(),
             permit_wait: PERMIT_WAIT,
             resolve: Arc::new(|host, port| Ok((host, port).to_socket_addrs()?.collect())),
             now: Arc::new(|| u64::try_from(clock::unix_ms()).unwrap_or(0)),
@@ -1251,12 +1318,14 @@ impl Client {
         if !share.taken(until).await {
             return Err(Missed::Busy);
         }
-        let room = permit(&self.exchanges, until).await;
-        let lookup = permit(&self.lookups, until).await;
-        let (Some(_room), Some(lookup)) = (room, lookup) else {
+        let Some(_room) = permit(&self.exchanges, until).await else {
             return Err(Missed::Busy);
         };
-        match self.ask(job, window, lookup).await {
+        // Not resolved in time is this process's (one that resolves to an error is the classifier's: network).
+        let Some(looked) = self.addresses(until).await else {
+            return Err(Missed::Busy);
+        };
+        match self.ask(job, window, looked).await {
             Some(answer) if answer.score().is_some() => Ok(answer),
             Some(answer) => Err(Missed::Failed(answer.held_message())),
             None => Err(Missed::Failed(UNREACHED.to_owned())),
@@ -1264,12 +1333,7 @@ impl Client {
     }
 
     /// One request (classifier.ts ask and jevQuestions), with its record and line. None when it is unmapped.
-    async fn ask(
-        &self,
-        job: &Job<'_>,
-        window: usize,
-        lookup: OwnedSemaphorePermit,
-    ) -> Option<WindowAnswer> {
+    async fn ask(&self, job: &Job<'_>, window: usize, looked: Looked) -> Option<WindowAnswer> {
         let body = job.screen.request(window)?;
         let at = (self.now)();
         let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1277,7 +1341,7 @@ impl Client {
         let started = Instant::now();
         let mut timing = Timing::default();
         let request_bytes = body.len();
-        let exchange = self.exchange(body, lookup, &mut timing, started);
+        let exchange = self.exchange(body, looked, &mut timing, started);
         let ended = tokio::time::timeout(self.settings.deadline, exchange).await;
         drop(counted);
         let ended = ended.unwrap_or_else(|_| {
@@ -1423,22 +1487,24 @@ impl Client {
         text.replace(&self.settings.transport.key.0, "[redacted]")
     }
 
-    /// One POST of `body` to the classifier and how it ended, as jevQuestions makes it: the lookup, TCP, TLS (the built-in
-    /// roots, the endpoint's name, HTTP/1.1), the request, the status, at most 32,768 body bytes and one more. The
-    /// caller's deadline covers all of it.
+    /// One POST of `body` to the classifier and how it ended, as jevQuestions makes it: what its name resolved to, TCP, TLS
+    /// (the built-in roots, the endpoint's name, HTTP/1.1), the request, the status, at most 32,768 body bytes and one more.
+    /// The caller's deadline covers all of it but the lookup, which came before ([Client::addresses]).
     async fn exchange(
         &self,
         body: String,
-        lookup: OwnedSemaphorePermit,
+        looked: Looked,
         timing: &mut Timing,
         started: Instant,
     ) -> Ended {
         let transport = &self.settings.transport;
         let endpoint = &transport.endpoint;
-        let Some(addresses) = self.addresses(endpoint, lookup).await else {
+        let Looked::Found(addresses) = looked else {
             return network(timing, "headers");
         };
-        let Some(stream) = connected(addresses).await else {
+        let Some(stream) = connected(addresses.clone()).await else {
+            // Looked up again by the next window, not used for the rest of its time.
+            locked(&self.names).forget(&addresses);
             return network(timing, "headers");
         };
         stream.set_nodelay(true).unwrap_or_default();
@@ -1466,27 +1532,49 @@ impl Client {
         }
     }
 
-    /// The endpoint's addresses. The permit goes with the lookup, which nothing can stop.
-    async fn addresses(
-        &self,
-        endpoint: &Endpoint,
-        permit: OwnedSemaphorePermit,
-    ) -> Option<Vec<SocketAddr>> {
+    /// What the classifier's name resolves to: what it did less than [REUSE_MS] ago, or what the one resolution in flight
+    /// ends with, begun here if there is none. None when that is not known by `until`; the resolution, which nothing can
+    /// stop, goes on for those who come after.
+    async fn addresses(&self, until: Instant) -> Option<Looked> {
+        let endpoint = &self.settings.transport.endpoint;
         #[cfg(test)]
         if let Some(address) = endpoint.via {
-            return Some(vec![address]);
+            return Some(Looked::Found(vec![address]));
         }
         #[cfg(feature = "lab-loopback-classifier")]
         if let Some(address) = endpoint.loopback {
-            return Some(vec![address]);
+            return Some(Looked::Found(vec![address]));
         }
-        let (resolve, host, port) = (self.resolve.clone(), endpoint.host.clone(), endpoint.port);
-        let found = tokio::task::spawn_blocking(move || {
-            let found = resolve(&host, port);
-            drop(permit);
-            found
-        });
-        found.await.ok()?.ok()
+        let (mut waiting, begun) = {
+            let mut names = locked(&self.names);
+            if let Some(addresses) = names.fresh((self.now)()) {
+                return Some(Looked::Found(addresses));
+            }
+            match &names.resolving {
+                Some(waiting) => (waiting.clone(), None),
+                None => {
+                    let (sender, waiting) = watch::channel(None);
+                    names.resolving = Some(waiting.clone());
+                    let begun = Resolving {
+                        names: self.names.clone(),
+                        sender,
+                        ended: None,
+                    };
+                    (waiting, Some(begun))
+                }
+            }
+        };
+        if let Some(begun) = begun {
+            let (resolve, now) = (self.resolve.clone(), self.now.clone());
+            let (host, port) = (endpoint.host.clone(), endpoint.port);
+            tokio::task::spawn_blocking(move || {
+                let looked = resolve(&host, port).map_or(Looked::Failed, Looked::Found);
+                begun.end(now(), looked);
+            });
+        }
+        let looked = tokio::time::timeout_at(until, waiting.wait_for(Option::is_some)).await;
+        // Not in time, or its resolver died.
+        looked.ok()?.ok()?.clone()
     }
 
     #[cfg(test)]

@@ -1338,64 +1338,141 @@ async fn a_window_without_room_outweighs_one_that_failed() {
     assert_eq!(first.await.unwrap(), "busy");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lookup_keeps_its_permit_until_it_ends() {
-    let jev = fake().await;
-    let address = jev.address;
+/// The recorded mail's screen.
+async fn screened(client: &Client, workspace: &str) -> Screened {
+    let mail = recorded_mail();
+    client.screen(&mail, &hosted(), &call(workspace)).await
+}
+
+/// A client whose classifier's name is resolved by `resolve`, counted, at a fake without TLS.
+fn resolving(
+    resolve: impl Fn() -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+) -> (Client, Arc<AtomicUsize>) {
     let mut settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
     settings.transport.endpoint.plain = true;
-    let mut client = client(settings).with_deadline(Duration::from_millis(50));
-    client.lookups = Arc::new(Semaphore::new(1));
-    client.permit_wait = Duration::from_millis(10);
-    let (release, stuck) = std::sync::mpsc::channel::<()>();
-    let (stuck, lookups) = (Mutex::new(stuck), Arc::new(AtomicUsize::new(0)));
-    let counted = lookups.clone();
+    let mut client = client(settings);
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    client.permit_wait = LONG;
     client.resolve = Arc::new(move |host, port| {
         assert_eq!((host, port), ("api.typesafe.ai", 443));
-        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            locked(&stuck).recv().ok();
-        }
+        counted.fetch_add(1, Ordering::SeqCst);
+        resolve()
+    });
+    (client, count)
+}
+
+/// Two workspaces' screens during one slow resolution: it is the only one, and once it ends all of them are judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_resolution_at_a_time_serves_every_screen() {
+    let jev = fake().await;
+    let address = jev.address;
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let stuck = Mutex::new(stuck);
+    let (client, resolved) = resolving(move || {
+        locked(&stuck).recv().ok();
         Ok(vec![address])
     });
-    // The lookup outlives its request, which times out; its permit stays with it.
-    let screened = client
-        .screen(&recorded_mail(), &hosted(), &call("ws_1"))
-        .await;
-    assert_eq!(
-        (result(&screened), screened.records[0].outcome.as_str()),
-        ("held", "timeout")
-    );
-    assert_eq!(
-        (
-            screened.records[0].phase,
-            client.lookups.available_permits()
-        ),
-        (Some("headers"), 0)
-    );
-    while lookups.load(Ordering::SeqCst) == 0 {
+    let client = Arc::new(client);
+    let a = (0..40).map(|n| screening(&client, "ws_a", format!("a {n}")));
+    let b = (0..3).map(|n| screening(&client, "ws_b", format!("b {n}")));
+    let mails: Vec<_> = a.chain(b).collect();
+    // Each has its share and its exchange, and waits.
+    while client.exchanges.available_permits() > EXCHANGES - 43
+        || resolved.load(Ordering::SeqCst) == 0
+    {
         sleep(Duration::from_millis(1)).await;
     }
-    // No room for another: not judged, nothing asked or recorded.
-    let screened = client
-        .screen(&recorded_mail(), &hosted(), &call("ws_2"))
-        .await;
-    assert_eq!((result(&screened), screened.records.len()), ("busy", 0));
-    assert_eq!(
-        (
-            lookups.load(Ordering::SeqCst),
-            client.in_flight.load(Ordering::SeqCst)
-        ),
-        (1, 0)
-    );
-    // It ends: there is room again.
+    assert_eq!((resolved.load(Ordering::SeqCst), jev.seen().len()), (1, 0));
+    release.send(()).unwrap();
+    for mail in mails {
+        assert_eq!(mail.await.unwrap(), "passed");
+    }
+    assert_eq!((resolved.load(Ordering::SeqCst), jev.seen().len()), (1, 43));
+    nothing_held(&client);
+}
+
+/// A resolution that does not come back in time: not judged, nothing asked or recorded, and no second one begun. It serves
+/// the screen that comes after it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_not_resolved_in_time_is_no_failure_of_the_classifier() {
+    let jev = fake().await;
+    let address = jev.address;
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let stuck = Mutex::new(stuck);
+    let (mut client, resolved) = resolving(move || {
+        locked(&stuck).recv().ok();
+        Ok(vec![address])
+    });
+    client.permit_wait = Duration::from_millis(10);
+    for workspace in ["ws_1", "ws_2"] {
+        let screened = screened(&client, workspace).await;
+        assert_eq!((result(&screened), screened.records.len()), ("busy", 0));
+    }
+    while resolved.load(Ordering::SeqCst) == 0 {
+        sleep(Duration::from_millis(1)).await;
+    }
     release.send(()).unwrap();
     client.permit_wait = LONG;
-    client.settings.deadline = LONG;
-    let screened = client
-        .screen(&recorded_mail(), &hosted(), &call("ws_3"))
-        .await;
-    assert_eq!((result(&screened), jev.seen().len()), ("passed", 1));
-    assert_eq!(client.lookups.available_permits(), 1);
+    let screened = screened(&client, "ws_3").await;
+    assert_eq!(result(&screened), "passed");
+    assert_eq!((resolved.load(Ordering::SeqCst), jev.seen().len()), (1, 1));
+    nothing_held(&client);
+}
+
+/// What it resolved to is used again for [REUSE_MS] by the client's clock, from when it ended; a clock that went back ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_name_resolved_to_is_used_again_for_a_while() {
+    let jev = fake().await;
+    let address = jev.address;
+    let (client, resolved) = resolving(move || Ok(vec![address]));
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let now = clock.clone();
+    let client = client.with_clock(Arc::new(move || now.load(Ordering::SeqCst)));
+    for (at, times) in [
+        (1_000_000, 1),
+        (1_000_000 + REUSE_MS - 1, 1),
+        (1_000_000 + REUSE_MS, 2),
+        (1_000_000 + 2 * REUSE_MS - 1, 2),
+        (999_999, 3),
+    ] {
+        clock.store(at, Ordering::SeqCst);
+        let text = format!("at {at}");
+        let mail = long_mail(&text);
+        let screened = client.screen(&mail, &hosted(), &call("ws_1")).await;
+        assert_eq!(result(&screened), "passed", "{at}");
+        assert_eq!(resolved.load(Ordering::SeqCst), times, "{at}");
+    }
+}
+
+/// A resolver that says the name does not resolve, or resolves to nothing: the classifier's failure, held and recorded, as
+/// fetch's, and asked again. So is an address that does not answer, which is not used again. One that dies is neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_resolution_holds_and_is_not_kept() {
+    let failed = || Err(io::Error::other("no such name"));
+    let (client, resolved) = resolving(failed);
+    let nowhere = || Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]);
+    let (empty, resolved_empty) = resolving(|| Ok(Vec::new()));
+    let (unanswered, resolved_unanswered) = resolving(nowhere);
+    for (client, resolved) in [
+        (&client, resolved),
+        (&empty, resolved_empty),
+        (&unanswered, resolved_unanswered),
+    ] {
+        for times in [1, 2] {
+            let screened = screened(client, "ws_1").await;
+            assert_eq!((result(&screened), screened.records.len()), ("held", 1));
+            assert_eq!(screened.records[0].outcome, "network");
+            assert_eq!(resolved.load(Ordering::SeqCst), times);
+        }
+        nothing_held(client);
+    }
+    let (client, resolved) = resolving(|| panic!("the resolver's own"));
+    for times in [1, 2] {
+        let screened = screened(&client, "ws_1").await;
+        assert_eq!((result(&screened), screened.records.len()), ("busy", 0));
+        assert_eq!(resolved.load(Ordering::SeqCst), times);
+    }
 }
 
 // ----- The lines (K4, K6) and what may be stored (K7) --------------------------------------------------------------
