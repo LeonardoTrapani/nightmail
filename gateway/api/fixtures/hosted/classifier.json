@@ -580,6 +580,7 @@
             "required": true,
             "response_bytes": 31,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -622,6 +623,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -664,6 +666,7 @@
             "required": true,
             "response_bytes": 36,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -706,6 +709,7 @@
             "required": true,
             "response_bytes": 33,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -742,6 +746,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -778,6 +783,7 @@
             "required": true,
             "response_bytes": 31,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -814,6 +820,7 @@
             "required": true,
             "response_bytes": 33,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -850,6 +857,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -886,6 +894,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -928,6 +937,7 @@
             "required": true,
             "response_bytes": 33,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -966,6 +976,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1004,6 +1015,7 @@
             "required": true,
             "response_bytes": 35,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1042,6 +1054,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1080,6 +1093,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1118,6 +1132,7 @@
             "required": true,
             "response_bytes": 35,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1156,6 +1171,7 @@
             "required": true,
             "response_bytes": 32,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1194,6 +1210,7 @@
             "required": true,
             "response_bytes": 55,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1236,6 +1253,7 @@
             "required": true,
             "response_bytes": 53,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1278,6 +1296,7 @@
             "required": true,
             "response_bytes": 71,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1320,6 +1339,7 @@
             "required": true,
             "response_bytes": 22,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1358,6 +1378,7 @@
             "required": true,
             "response_bytes": 34,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1396,6 +1417,7 @@
             "required": true,
             "response_bytes": 2,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1434,6 +1456,7 @@
             "required": true,
             "response_bytes": 0,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1472,6 +1495,7 @@
             "required": true,
             "response_bytes": 32810,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1510,6 +1534,7 @@
             "required": true,
             "response_bytes": 32768,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1552,6 +1577,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1591,6 +1617,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1630,6 +1657,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1669,6 +1697,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1708,6 +1737,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1747,6 +1777,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1786,6 +1817,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1825,6 +1857,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1864,6 +1897,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1903,6 +1937,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1942,6 +1977,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -1981,6 +2017,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2020,6 +2057,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2059,6 +2097,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2098,6 +2137,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2137,6 +2177,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2175,6 +2216,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2213,6 +2255,7 @@
             "required": true,
             "response_bytes": null,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],
@@ -2251,6 +2294,7 @@
             "required": true,
             "response_bytes": 0,
             "sample_rate": 1,
+            "window_index": 0,
             "windows": 1
           }
         ],

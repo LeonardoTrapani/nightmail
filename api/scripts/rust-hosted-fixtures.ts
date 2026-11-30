@@ -75,14 +75,18 @@ const GAPS = [
 
 // ----- A fake database for the Hosted path ---------------------------------------------------------------------------
 type Statement = { name: string; sql: string; params: unknown[] };
-type Scenario = { workspace: string; kind: 'shared' | 'byo'; poolTier: string | null; legacyNames: boolean; probation: string | null };
+// poolTier: as provider_pool_regions.pool_tier, 'probation', 'trusted' or NULL (067_regional_bindings.sql:4); with legacy_names
+// false, 'trusted' only in us-east-1 and 'probation' only in us-east-2 (its CHECK). region: the connection's (default: the first
+// configured, us-east-2 on prod). failAdmission: the admission statement throws, as a failure inside the admit transaction does.
+type Scenario = { workspace: string; kind: 'shared' | 'byo'; poolTier: string | null; legacyNames: boolean; probation: string | null; region?: string; failAdmission?: boolean };
 const KEY_ID = 'key_hostedfixture', PERMISSIONS = ['send'], DOMAINS: string[] = [];
 const ACCOUNT = (config: Config) => config.platformAccount ?? '000000000000';
 function connectionOf(config: Config, s: Scenario) {
-  const region = config.regions[0]!;
-  return { id: s.workspace, workspace_id: s.workspace, kind: s.kind, region, aws_account_id: s.kind === 'shared' ? ACCOUNT(config) : '444455556666', tenant_state: 'ready',
+  const region = s.region ?? config.regions[0]!, account = s.kind === 'shared' ? ACCOUNT(config) : '444455556666';
+  // regional_sender (110_platform_sender.sql:29) admits a connection only when its topic is in its own region and account.
+  return { id: s.workspace, workspace_id: s.workspace, kind: s.kind, region, aws_account_id: account, tenant_state: 'ready',
     pool_tier: s.kind === 'shared' ? s.poolTier : null, legacy_names: s.legacyNames, pause_reason: null, paused_at: null,
-    feedback_topic_arn: 'arn:aws:sns:' + region + ':' + ACCOUNT(config) + ':nightmail-feedback' };
+    feedback_topic_arn: 'arn:aws:sns:' + region + ':' + account + ':nightmail-feedback' };
 }
 /** What every statement of the path is, by its text. */
 function nameOf(text: string): string {
@@ -106,12 +110,14 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
     async execute(query: SQL) {
       const q = dialect.sqlToQuery(query), name = nameOf(q.sql);
       record(name, q.sql, q.params);
+      if (s.failAdmission && name.startsWith('admission')) throw new Error('fixture: the admission statement fails');
       const connection = connectionOf(config, s), region = connection.region;
       const decided = (policy: J) => {
         // send_admission refuses an oversize mail on a shared connection after every other rule (501:483-485).
         const item = (policy.mails ?? []).findIndex((m: J) => m.oversize);
         if (item >= 0 && s.kind === 'shared') return { allowed: false, code: 'CONTENT_TOO_LARGE_TO_SCREEN', item, billing: null };
-        return { allowed: true, mails: (policy.mails ?? []).map(() => ({ region, binding: s.kind === 'shared' ? { domain: 'dom_fixture', connection: s.workspace, generation: 1, account: ACCOUNT(config), topic: connection.feedback_topic_arn } : null, connection })),
+        // The binding as regional_sender builds it (110_platform_sender.sql:29), for a shared and a bring-your-own connection alike.
+        return { allowed: true, mails: (policy.mails ?? []).map(() => ({ region, binding: { domain: 'dom_fixture', connection: s.workspace, generation: 1, account: connection.aws_account_id, topic: connection.feedback_topic_arn }, connection })),
           billing: null, assets: [], shared: s.kind === 'shared' };
       };
       const policy = () => JSON.parse(q.params.find((p): p is string => typeof p === 'string' && p.startsWith('{"limits":')) ?? '{}');
@@ -134,12 +140,16 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
 }
 // ----- A fake classifier ---------------------------------------------------------------------------------------------
 type Answer = { score: number } | { status: number; body?: string } | { fail: 'network' | 'timeout' | 'body-timeout' } | { raw: string };
-type Request = { method: string; url: string; headers: Record<string, string>; body: string };
+// headers: names lower-cased; headerEntries: [name, value] in the order and casing TypeScript passed them.
+type Request = { method: string; url: string; headers: Record<string, string>; headerEntries: [string, string][]; body: string };
 let answering: (request: Request, index: number) => Answer = () => ({ score: 0.01 });
 const seen: Request[] = [];
 async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> {
-  const headers = Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]));
-  const request: Request = { method: init?.method ?? 'GET', url: String(input), headers, body: String(init?.body ?? '') };
+  const given = init?.headers ?? {};
+  const headerEntries: [string, string][] = given instanceof Headers ? [...given.entries()] : Array.isArray(given) ? given.map(([k, v]) => [String(k), String(v)])
+    : Object.entries(given as Record<string, string>).map(([k, v]) => [k, String(v)]);
+  const headers = Object.fromEntries(headerEntries.map(([k, v]) => [k.toLowerCase(), v]));
+  const request: Request = { method: init?.method ?? 'GET', url: String(input), headers, headerEntries, body: String(init?.body ?? '') };
   seen.push(request);
   const answer = answering(request, seen.length - 1);
   if ('fail' in answer) {
@@ -173,7 +183,9 @@ async function send(config: Config, scenario: Scenario, body: string, key: strin
     return { status: response.status, body: await response.text(), statements, requests: [...seen], timing: response.headers.get('server-timing') };
   } finally { globalThis.fetch = previous; }
 }
-const scenario = (workspace: string, more: Partial<Scenario> = {}): Scenario => ({ workspace, kind: 'shared', poolTier: 'standard', legacyNames: false, probation: null, ...more });
+const scenario = (workspace: string, more: Partial<Scenario> = {}): Scenario => ({ workspace, kind: 'shared', poolTier: 'probation', legacyNames: false, probation: null, ...more });
+// Hosted trusted-pool mail: shared, pool tier trusted, new names, in us-east-1 (067's CHECK); not required when transactional.
+const TRUSTED: Partial<Scenario> = { poolTier: 'trusted', legacyNames: false, region: 'us-east-1' }, BYO: Partial<Scenario> = { kind: 'byo', poolTier: null };
 const ws = (...parts: string[]) => 'ws_' + createHash('md5').update(parts.join('\n')).digest('hex');
 const score = (value: number) => () => ({ score: value });
 
@@ -230,7 +242,7 @@ const MANIFEST: { name: string; step: string; when: string; tx: string | null; w
   { name: 'screen-rejected', step: 'screen', when: 'a rejection (CONTENT_REJECTED_SPAM) of mail judged on a shared connection; errors swallowed', tx: null, worker: 'before the response', node: 'before the response' },
   { name: 'screen-calls-settings', step: 'screen', when: 'every classifier request made (none on a verdict-cache hit)', tx: 'screen-calls', worker: 'after the response (deferNudge, a new connection)', node: 'inline, inside the screen step, before the admission' },
   { name: 'screen-calls-insert', step: 'screen', when: 'as screen-calls-settings', tx: 'screen-calls', worker: 'after the response', node: 'inline, inside the screen step' },
-  { name: 'claim-release', step: 'release-db', when: 'a valid Idempotency-Key and any refusal after the claim (rejection, precheck or eligibility refusal)', tx: null, worker: 'before the response', node: 'before the response' },
+  { name: 'claim-release', step: 'release-db', when: 'a valid Idempotency-Key and any refusal or failure after the claim: a rejection, a precheck or eligibility refusal, CONTENT_TOO_LARGE_TO_SCREEN for bring-your-own mail with screen: true, and anything that throws inside the admit transaction, after its ROLLBACK (idempotency.ts:130-131)', tx: null, worker: 'before the response', node: 'before the response' },
   { name: 'admission-counted', step: 'admit-db', when: 'a mail judged on a shared connection (count_screened): the screen_counted CTE', tx: 'admit (only with a valid Idempotency-Key; autocommit without one)', worker: 'before the response', node: 'before the response' },
   { name: 'admission', step: 'admit-db', when: 'no mail judged on a shared connection: held mail, BYO', tx: 'admit (only with a valid Idempotency-Key; autocommit without one)', worker: 'before the response', node: 'before the response' },
   { name: 'claim-complete', step: 'admit-db', when: 'a valid Idempotency-Key, after the admission, in its transaction', tx: 'admit', worker: 'before the response', node: 'before the response' },
@@ -267,6 +279,10 @@ async function stageStatements(stage: Stage) {
   await record('held, key', scenario(ws(stage, 'd')), 'hosted-key-d', () => ({ fail: 'network' }));
   await record('held, no key', scenario(ws(stage, 'e')), null, () => ({ fail: 'network' }));
   await record('cache hit, no key', scenario(ws(stage, 'a')), null, score(0.01)); // workspace a's verdict, an hour old at most
+  await record('trusted reject, key', scenario(ws(stage, 'f'), TRUSTED), 'hosted-key-f', score(0.99));
+  await record('byo unscreened, key', scenario(ws(stage, 'g'), BYO), 'hosted-key-g', score(0.01));
+  await record('byo screen: true oversize, key', scenario(ws(stage, 'h'), BYO), 'hosted-key-h', score(0.01), JSON.stringify({ ...JSON.parse(BODY), screen: true, text: 'x'.repeat(65_537) }));
+  await record('admission throws, key', scenario(ws(stage, 'i'), { failAdmission: true }), 'hosted-key-i', score(0.01));
   return { config, texts, runs };
 }
 async function statementFiles(singleNoKey: string) {
@@ -300,6 +316,13 @@ async function statementFiles(singleNoKey: string) {
     recorded: Object.fromEntries(Object.entries(prod.runs).map(([k, v]) => [k, v])),
     singleSendTail: { admission: "equal to statement-nokey.sql's text after renumbering", 'admission-counted': 'the same plus the screen_counted CTE (INSERT INTO hosted_screen_hourly), same parameters' },
     prodDev: 'identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)',
+    notRecorded: [
+      'SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)',
+      'a built-in sender\'s pre-queries before the claim (front-door.ts:572-575): assertBuiltinStillSends, assertBuiltinRecipients and awaitBuiltinSetup; every sender here is outside the built-in domain',
+      'the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself',
+      'an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new',
+      'every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them',
+    ],
   });
   return { files, prod: prod.config, dev: dev.config };
 }
@@ -352,6 +375,10 @@ function screenCorpus(): Vector[] {
   add('nfkc-subject', { ...B, subject: 'Ｙｏｕｒ ｒｅｃｅｉｐｔ ①' });
   add('combining-marks', { ...B, text: 'café vs café, ño, ä̈' });
   add('format-controls', { ...B, text: 'zero​width soft­hyphen bom﻿in text rtl‮mark lrm‎' });
+  // Bidi and format controls in the sender's name and the subject: what probation's copy keeps of them.
+  add('format-controls-subject', { ...B, subject: 'Your rtl\u202Eorder\u202C, isolate\u2067x\u2069, zero\u200Bwidth, lrm\u200E rlm\u200F bom\uFEFF' });
+  // (The schema refuses bidi embeddings and isolates in a sender's name, schemas.ts: the marks and format controls it accepts.)
+  add('format-controls-fromName', { ...B, fromName: 'Acme zero\u200Bwidth soft\u00ADhyphen lrm\u200E rlm\u200F bom\uFEFF' });
   add('default-ignorable', { ...B, text: 'hangulㅤfiller variation️ selector ⁠joiner \u{E0041}tag' });
   add('emoji-sequences', { ...B, text: 'thumbs 👍🏽 flag 🇺🇸 family 👨‍👩‍👧 keycap 1️⃣' });
   add('whitespace-kinds', { ...B, text: '  leading\ttab\r\nCRLF\n\n\nblank lines nbsp em-space　ideographic  trailing  ' });
@@ -389,6 +416,25 @@ function summary(run: Run, ids: string[]) {
   return { status: run.status, response: placeheld(run.body, ids), sequence: sequence(run), rowFlags: rows ? rows.map(r => ({ screened: r.screened, count_screened: r.count_screened })) : null,
     screenVerdict: rows ? rows[0].snapshot.screenVerdict ?? null : null, receipt: receipt ? JSON.parse(placeheld(receipt, ids)) : null, wake: wake ? String(wake.params[0]) : null };
 }
+/** Whether a passing verdict counts the mail toward the Hosted screen counts (count_screened): the contentPolicy table's counted. */
+const countedOf = (p: Pick<ReturnType<typeof resolveHostedContentPolicy>, 'hosted' | 'screened'>) => p.hosted && p.screened;
+/** The content policy one run was decided under: its connection, sender and the body's screen field. */
+function policyOf(config: Config, s: Scenario, body: string) {
+  const parsed = SingleSendInput.parse(JSON.parse(body)), mail = normalizeSender(parsed);
+  return resolveHostedContentPolicy(config, { shared: s.kind === 'shared', poolTier: s.kind === 'shared' ? s.poolTier : null, legacyNames: s.legacyNames, from: mail.from,
+    probation: s.probation !== null, simulated: false, kind: mail.kind, screen: !!parsed.screen && mail.kind === 'transactional' });
+}
+/** TypeScript's rule for the stored flags (front-door.ts:456 screened = !heldForScreen; :397-401 held when no classifier answered;
+ *  :403-408 a passed verdict, count_screened only when hosted): screened = true with a passed verdict, or with no verdict when
+ *  the mail is not screened at all; false when held. */
+function rowsMatchPolicy(label: string, run: Run, policy: ReturnType<typeof resolveHostedContentPolicy>) {
+  for (const row of rowsOf(run) ?? []) {
+    const v = row.snapshot.screenVerdict, passed = v?.status === 'passed';
+    if (!policy.screened && (v || run.requests.length)) throw new Error(label + ': mail that is not screened was asked about or has a verdict.');
+    if (row.screened !== (passed || !policy.screened)) throw new Error(label + ': screened=' + row.screened + ' against the rule.');
+    if (row.count_screened !== (passed && countedOf(policy))) throw new Error(label + ': count_screened=' + row.count_screened + ' is not the contentPolicy table\'s counted.');
+  }
+}
 const without = (row: J) => { const { screened: _a, count_screened: _b, id: _c, ...rest } = row; const { screenVerdict: _d, ...snapshot } = rest.snapshot; return { ...rest, snapshot }; };
 async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) => string | null) {
   if (peekHygieneLists()) forgetHygieneLists();
@@ -402,7 +448,17 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     if (excluded === null && mail.html !== undefined) throw new Error(vector.name + ': owned by the single-send grammar but not text-only.');
     const measure = await measureScreen({ text: mail.text, html: mail.html }), oversize = measure.screenedBytes > limit;
     if (measure.signals.length) throw new Error(vector.name + ': text mail with link signals.');
-    const key = vector.idempotencyKey, runOf = (_outcome: string, s: Scenario, answer: typeof answering, config = prod, body = vector.body) => send(config, s, body, key, answer);
+    const key = vector.idempotencyKey, runOf = async (outcome: string, s: Scenario, answer: typeof answering, config = prod, body = vector.body) => {
+      const run = await send(config, s, body, key, answer);
+      rowsMatchPolicy(vector.name + ': ' + outcome, run, policyOf(config, s, body));
+      return run;
+    };
+    const withScreen = JSON.stringify({ ...JSON.parse(vector.body), screen: true }), { screen: _screen, ...unscreenedBody } = JSON.parse(vector.body), unscreened = JSON.stringify(unscreenedBody);
+    const byoOutcomes = async () => {
+      const plain = await runOf('byoUnscreened', scenario(ws(vector.name, 'byo-unscreened'), BYO), score(0.99), prod, unscreened);
+      if (plain.requests.length) throw new Error(vector.name + ': bring-your-own mail without screen: true was sent to the classifier.');
+      return { ...(unscreened === vector.body ? {} : { body: unscreened }), ...summary(plain, (rowsOf(plain) ?? []).map(r => r.id as string)) };
+    };
     const pass = await runOf('pass', scenario(ws(vector.name, 'pass')), score(0.01));
     const ids = (rowsOf(pass) ?? []).map(r => r.id as string);
     const entry: J = { name: vector.name, body: vector.body, idempotencyKey: key, owned: excluded === null, ...(excluded ? { excluded } : {}),
@@ -410,13 +466,19 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     if (oversize) {
       if (pass.status !== 422 || pass.requests.length) throw new Error(vector.name + ': an oversize mail was not refused before the classifier.');
       entry.oversize = { status: pass.status, response: placeheld(pass.body, ids), sequence: sequence(pass) };
+      // Bring-your-own with screen: true: send_admission refuses oversize only on a shared connection, so the precheck and
+      // eligibility pass and the screen refuses it (then claim-release with a key). Without screen: true it is admitted.
+      const byo = await runOf('oversizeByo', scenario(ws(vector.name, 'oversize-byo'), BYO), score(0.01), prod, withScreen);
+      if (byo.status !== 422 || byo.requests.length) throw new Error(vector.name + ': oversize bring-your-own mail with screen: true was not refused before the classifier.');
+      entry.oversizeByo = { adds: { screen: true }, status: byo.status, response: placeheld(byo.body, []), sequence: sequence(byo) };
+      entry.oversizeByoUnscreened = await byoOutcomes();
       out.push(entry); continue;
     }
     if (pass.status !== 202 || !pass.requests.length) throw new Error(vector.name + ': the pass run answered ' + pass.status + ': ' + pass.body);
     // The requests, as sent: one per window, in window order.
     entry.requests = pass.requests.map(r => {
       if (JSON.stringify(JSON.parse(r.body)) !== r.body) throw new Error(vector.name + ': a classifier request body does not re-serialise byte-identically.');
-      return { method: r.method, path: new URL(r.url).pathname, url: r.url, headers: r.headers, body: r.body };
+      return { method: r.method, path: new URL(r.url).pathname, url: r.url, headers: r.headers, headersAsSent: r.headerEntries, body: r.body };
     });
     // The verdict cache key: sha256 of this JSON array (classifier.ts screenSnapshot), stored as the verdict's digest.
     const pv = rowsOf(pass)![0].snapshot.screenVerdict, s = prod.screen!;
@@ -434,12 +496,30 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     for (const [name, start] of others) { const run = await start(), rids = (rowsOf(run) ?? []).map(r => r.id as string); outcomes[name] = summary(run, rids);
       const rows = rowsOf(run);
       if (rows && JSON.stringify(rows.map(without)) !== JSON.stringify(rowsOf(pass)!.map(without))) throw new Error(vector.name + ': the ' + name + ' rows differ from pass beyond the verdict and flags.'); }
-    // Flagged but not rejected: only mail that is not required (BYO with screen: true) under JEV_SCREEN_MODE=flag.
-    const asked = JSON.stringify({ ...JSON.parse(vector.body), screen: true });
-    const flagged = await runOf('flagged', scenario(ws(vector.name, 'flagged'), { kind: 'byo', poolTier: null }), score(0.99), flag, asked);
+    // Flagged but not rejected: mail that is not required under JEV_SCREEN_MODE=flag, which is bring-your-own mail with
+    // screen: true and Hosted trusted-pool transactional mail (mime.ts:367-370). TypeScript stores screened = true with a passed
+    // verdict (front-door.ts:403-408, 456), so with a high score in flag mode for mail that is not required; with no verdict for
+    // mail that is not screened (bring-your-own without screen: true: no task, :305, so never held); false only when held (:397-401).
+    const asked = withScreen;
+    const flagged = await runOf('flagged', scenario(ws(vector.name, 'flagged'), BYO), score(0.99), flag, asked);
     outcomes.flagged = { body: asked, ...summary(flagged, (rowsOf(flagged) ?? []).map(r => r.id as string)) };
     entry.requestsByo = flagged.requests.length === pass.requests.length && flagged.requests.every((r, i) => r.body === pass.requests[i]!.body) ? 'same as requests'
       : flagged.requests.map(r => r.body);
+    // Hosted trusted-pool mail: not required, so cut as bring-your-own mail is; rejected in reject mode, passed and counted in flag mode.
+    if (!policyOf(prod, scenario('', TRUSTED), vector.body).trusted) throw new Error(vector.name + ': the trusted scenario is not trusted.');
+    const trustedReject = await runOf('trustedReject', scenario(ws(vector.name, 'trusted-reject'), TRUSTED), score(0.99));
+    const trustedFlagged = await runOf('trustedFlagged', scenario(ws(vector.name, 'trusted-flagged'), TRUSTED), score(0.99), flag);
+    entry.requestsTrusted = trustedFlagged.requests.length === flagged.requests.length && trustedFlagged.requests.every((r, i) => r.body === flagged.requests[i]!.body) ? 'same as requestsByo'
+      : trustedFlagged.requests.map(r => r.body);
+    if (trustedReject.requests.some((r, i) => r.body !== trustedFlagged.requests[i]?.body)) throw new Error(vector.name + ': the trusted requests differ between reject and flag mode.');
+    outcomes.trustedReject = summary(trustedReject, []);
+    outcomes.trustedFlagged = summary(trustedFlagged, (rowsOf(trustedFlagged) ?? []).map(r => r.id as string));
+    outcomes.byoUnscreened = await byoOutcomes();
+    // The stored rows are pass's but for the verdict and flags (and the region of the trusted pool's connection).
+    for (const [name, run] of [['trustedFlagged', trustedFlagged]] as const) {
+      const rows = rowsOf(run)!.map(without), same = rowsOf(pass)!.map(without);
+      if (JSON.stringify(rows) !== JSON.stringify(same)) throw new Error(vector.name + ': the ' + name + ' rows differ from pass beyond the verdict and flags: ' + JSON.stringify(rows).slice(0, 400) + ' / ' + JSON.stringify(same).slice(0, 400));
+    }
     if (pass.requests.length > 1) {
       const last = pass.requests.length - 1, run = await runOf('reject-last', scenario(ws(vector.name, 'reject-last')), (_r, i) => ({ score: i === last ? 0.99 : 0.01 }));
       outcomes.rejectLastWindowOnly = { ...summary(run, []), note: 'every window clean but the last: the flagged window decides' };
@@ -450,9 +530,7 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     for (const field of ['subject', 'text', 'fromName']) if (ps[field] !== plain[field]) changed[field] = ps[field];
     outcomes.probation = { ...summary(probation, (rowsOf(probation) ?? []).map(r => r.id as string)), copyChanges: Object.keys(changed).length ? changed : null };
     for (const [name, o] of Object.entries<J>(outcomes)) {
-      const screenedTrue = (o.rowFlags ?? []).some((f: J) => f.screened);
-      if (screenedTrue && o.screenVerdict?.status !== 'passed') throw new Error(vector.name + ': ' + name + ' wrote screened=true without a passing verdict.');
-      if (['reject', 'rejectLastWindowOnly'].includes(name) && (o.rowFlags || o.status !== 422)) throw new Error(vector.name + ': ' + name + ' wrote a row or did not refuse: ' + JSON.stringify(o).slice(0, 1500));
+      if (['reject', 'rejectLastWindowOnly', 'trustedReject'].includes(name) && (o.rowFlags || o.status !== 422)) throw new Error(vector.name + ': ' + name + ' wrote a row or did not refuse: ' + JSON.stringify(o).slice(0, 1500));
     }
     if (outcomes.held.rowFlags.some((f: J) => f.screened) || outcomes.held.wake !== null) throw new Error(vector.name + ': the held mail is screened or woken.');
     entry.outcomes = outcomes;
@@ -462,7 +540,7 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
 }
 
 // ----- 4. Classifier responses, failures and failover ---------------------------------------------------------------------
-const CALL_KEYS = ['outcome', 'phase', 'http_status', 'request_bytes', 'response_bytes', 'window', 'windows', 'kind', 'required', 'region', 'sample_rate'];
+const CALL_KEYS = ['outcome', 'phase', 'http_status', 'request_bytes', 'response_bytes', 'window_index', 'windows', 'kind', 'required', 'region', 'sample_rate'];
 const callsOf = (run: Run) => { const raw = paramOf(run, 'screen-calls-insert', '[{'); return raw ? (JSON.parse(raw) as J[]).map(c => Object.fromEntries(CALL_KEYS.filter(k => k in c).map(k => [k, c[k]]))) : []; };
 const outcomeOf = (run: Run) => { const v = rowsOf(run)?.[0]?.snapshot.screenVerdict; return run.status === 422 ? 'rejected' : v?.status === 'passed' ? 'passed' : 'held'; };
 const harm = (noul: string, extra = '') => '{' + extra + '"answers":{"harm":{"noul":' + noul + '}}}';
@@ -516,9 +594,10 @@ async function failoverTable() {
   await reset();
   cases.push({ primary: 'HTTP 500', backup: 'timeout', ...(await run({ status: 500 }, { fail: 'timeout' })) });
   // The breaker: three tripping failures in a row open it for 60 s; then one probe.
-  const realNow = Date.now;
+  // The clock is frozen at one instant plus the skew, so how long the steps take on this machine never changes what they see.
+  const realNow = Date.now, base = realNow();
   let skew = 0;
-  Date.now = () => realNow() + skew;
+  Date.now = () => base + skew;
   const steps: J[] = [];
   try {
     const step = async (label: string, primary: Answer) => steps.push({ step: label, ...(await run(primary)) });
@@ -569,9 +648,9 @@ function contentPolicyTable(prod: Config) {
         for (const from of ['sender@hosted.example', ...(prod.builtinDomain ? ['sender@' + prod.builtinDomain] : [])]) {
           const p = resolveHostedContentPolicy(prod, { shared, poolTier, legacyNames, from, probation: probation !== null, simulated, kind, screen });
           rows.push({ in: { shared, poolTier, legacyNames, probation, screen: screen ?? 'absent', simulated, from }, out: { hosted: p.hosted, trusted: p.trusted, rules: p.rules, screened: p.screened, required: p.required,
-            counted: p.hosted && p.screened } });
+            counted: countedOf(p) } });
         }
-  return { rule: "resolveHostedContentPolicy (mime.ts:364-370) on the prod vars; probation is the precheck's probation reason not null; counted: a passing verdict sets count_screened (the screen_counted CTE) only for Hosted (shared) mail", rows };
+  return { rule: "resolveHostedContentPolicy (mime.ts:364-370) on the prod vars; probation is the precheck's probation reason not null; counted: a passing verdict sets count_screened (the screen_counted CTE) only for Hosted (shared) mail; every vector run checks its rows against it (rowsMatchPolicy)", rows };
 }
 
 // ----- Everything -----------------------------------------------------------------------------------------------------
@@ -586,9 +665,13 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
     fields: {
       body: 'the exact request body', idempotencyKey: 'the Idempotency-Key every outcome sends (null: none), each outcome in a workspace of its own', owned: 'inside the single-send grammar (vectors.json): excluded null',
       measure: 'screenedBytes: the UTF-8 bytes measureScreen counts (NFKC-folded text, whitespace collapsed); oversize: over limitBytes; linkSignals: always [] for text mail; windows: the classifier requests',
-      oversize: 'present for oversize mail: refused before the classifier', requests: 'every classifier request of the pass run in window order: exact bytes', requestsByo: 'the flagged run\'s requests (not required: sender cut at 100, subject at 200)',
+      oversize: 'present for oversize mail: refused before the classifier', requests: 'every classifier request of the pass run in window order: exact bytes (headers: names lower-cased; headersAsSent: [name, value] as TypeScript passed them)', requestsByo: 'the flagged run\'s requests (not required: sender cut at 100, subject at 200)',
+      requestsTrusted: 'the trusted-pool runs\' requests (not required, cut as requestsByo; the same in reject and flag mode)',
+      oversizeByo: 'oversize mail, bring-your-own, the body with adds (screen: true): passes the precheck and eligibility, refused by the screen before the classifier', oversizeByoUnscreened: 'oversize mail, bring-your-own without screen: true: admitted unscreened (as outcomes.byoUnscreened)',
       cacheKey: 'preimage and its sha256: the verdict digest; the workspace is the sender\'s (front-door.ts scopes the configuration to it)',
       outcomes: 'pass 0.01, reject 0.99, held (network failure), flagged (BYO, screen: true, JEV_SCREEN_MODE=flag, 0.99), rejectLastWindowOnly, probation (evaluation): status, response, sequence (manifest names), rowFlags, screenVerdict, receipt, wake',
+      outcomesAdded: 'trustedReject (Hosted trusted pool: shared, pool tier trusted, legacy_names false, us-east-1; 0.99, reject mode), trustedFlagged (the same in JEV_SCREEN_MODE=flag: passed, screened and counted), byoUnscreened (bring-your-own without screen: true, body when it differs: never asked, screened=true, count_screened=false, no screen field)',
+      screenedRule: 'TypeScript stores screened = true with a passed verdict, or with no verdict for mail that is not screened (bring-your-own without screen: true); false only when held (front-door.ts:397-408, 456). A high score passes only in flag mode for mail that is not required (bring-your-own with screen: true, Hosted trusted-pool transactional). count_screened = passed and contentPolicy counted.',
     },
     contentPolicy: contentPolicyTable(prod),
   };

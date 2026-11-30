@@ -1,8 +1,47 @@
 {
   "configuration": "the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)",
   "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
+  "notRecorded": [
+    "SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)",
+    "a built-in sender's pre-queries before the claim (front-door.ts:572-575): assertBuiltinStillSends, assertBuiltinRecipients and awaitBuiltinSetup; every sender here is outside the built-in domain",
+    "the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself",
+    "an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new",
+    "every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them"
+  ],
   "prodDev": "identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)",
   "recorded": {
+    "admission throws, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "BEGIN",
+      "admission-counted",
+      "ROLLBACK",
+      "claim-release"
+    ],
+    "byo screen: true oversize, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "claim-release"
+    ],
+    "byo unscreened, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "admission",
+      "claim-complete",
+      "COMMIT",
+      "wake"
+    ],
     "cache hit, no key": [
       "credential",
       "precheck",
@@ -61,6 +100,18 @@
       "wake"
     ],
     "reject, key": [
+      "credential-key",
+      "claim",
+      "precheck",
+      "eligibility",
+      "screen-rejected",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "claim-release"
+    ],
+    "trusted reject, key": [
       "credential-key",
       "claim",
       "precheck",
@@ -363,7 +414,7 @@
       ],
       "step": "release-db",
       "tx": null,
-      "when": "a valid Idempotency-Key and any refusal after the claim (rejection, precheck or eligibility refusal)",
+      "when": "a valid Idempotency-Key and any refusal or failure after the claim: a rejection, a precheck or eligibility refusal, CONTENT_TOO_LARGE_TO_SCREEN for bring-your-own mail with screen: true, and anything that throws inside the admit transaction, after its ROLLBACK (idempotency.ts:130-131)",
       "worker": "before the response"
     },
     {
