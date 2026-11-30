@@ -75,6 +75,8 @@ and the daily limit's notice included: the minute budget is charged once. Its st
   Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
   (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'
   sends are TypeScript's to answer, as without this server.
+- Reproduced as TypeScript has it, deliberately: a request that was not charged because another held its Idempotency-Key's
+  lock goes on to its own claim, so it is admitted uncharged if the other has released its claim by then.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
