@@ -253,6 +253,10 @@ impl Settings {
     pub(crate) fn classifiers(&self) -> &Classifiers {
         &self.classifiers
     }
+
+    pub(crate) fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
 }
 
 /// What the configuration means for Rust.
@@ -1783,4 +1787,4 @@ async fn http<T: AsyncRead + AsyncWrite + Unpin + Send>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

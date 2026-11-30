@@ -72,7 +72,7 @@ struct Seen {
     body: String,
 }
 
-struct Fake {
+pub(crate) struct Fake {
     address: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     replies: Arc<Mutex<VecDeque<Reply>>>,
@@ -87,6 +87,10 @@ impl Fake {
     }
     fn seen(&self) -> Vec<Seen> {
         locked(&self.seen).clone()
+    }
+    /// How many requests it has had.
+    pub(crate) fn asked(&self) -> usize {
+        locked(&self.seen).len()
     }
 }
 
@@ -267,6 +271,22 @@ fn jevf_first(jevf: &Fake, jev: &Fake) -> Box<Settings> {
 fn client(settings: Box<Settings>) -> Client {
     crypto();
     Client::new(settings).unwrap().with_deadlines(LONG, LONG)
+}
+
+/// For other modules' tests: Jev alone under this JEV_SCREEN_MODE, at a fake that answers every request of one mail with
+/// this score, or closes every one.
+pub(crate) async fn answering(mode: &str, spam: Option<&str>) -> (Client, Fake) {
+    let fake = fake().await;
+    for _ in 0..64 {
+        fake.push(match spam {
+            Some(spam) => Reply::Raw(score(spam)),
+            None => Reply::Close,
+        });
+    }
+    let mut settings = configured(&[("TYPESAFE_API_KEY", KEY), ("JEV_SCREEN_MODE", mode)]);
+    settings.primary.endpoint.via = Some(fake.address);
+    settings.primary.endpoint.plain = true;
+    (client(settings), fake)
 }
 
 /// The real deadline for a request the fake stalls, a long one otherwise.
