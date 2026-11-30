@@ -157,10 +157,11 @@ type Answer = { score: number } | { status: number; body?: string } | { fail: 'n
 // headers: names lower-cased; headerEntries: [name, value] in the order and casing TypeScript passed them.
 // deadlineMs: the AbortSignal.timeout the request was made with (send() wraps it).
 type Request = { method: string; url: string; headers: Record<string, string>; headerEntries: [string, string][]; body: string; deadlineMs: number | null };
-// Every request of the generation (the self-checks of classifier.json's request), the last AbortSignal.timeout asked for (the
-// fetch that follows it in the same tick is its request), and, with delayMs, the most requests in flight at once by URL.
-const everyRequest: Request[] = [], maxInFlight = new Map<string, number>(), inFlightNow = new Map<string, number>();
-let lastDeadline: number | null = null, delayMs = 0;
+// Every request of the generation (the self-checks of classifier.json's request; measuring marks measureClassifier's probes,
+// which are checked but not counted), every fetch at all (fetches), the last AbortSignal.timeout asked for (the fetch that follows
+// it in the same synchronous expression is its request), and the barrier: while holdUrl is set, answers for it wait in held.
+const everyRequest: (Request & { measuring: boolean })[] = [], held: (() => void)[] = [];
+let lastDeadline: number | null = null, holdUrl: string | null = null, arrivals = 0, fetches = 0, measuring = false;
 let answering: (request: Request, index: number) => Answer = () => ({ score: 0.01 });
 const seen: Request[] = [];
 async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> {
@@ -169,14 +170,10 @@ async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> 
     : Object.entries(given as Record<string, string>).map(([k, v]) => [k, String(v)]);
   const headers = Object.fromEntries(headerEntries.map(([k, v]) => [k.toLowerCase(), v]));
   const request: Request = { method: init?.method ?? 'GET', url: String(input), headers, headerEntries, body: String(init?.body ?? ''), deadlineMs: lastDeadline };
-  seen.push(request); everyRequest.push(request);
+  seen.push(request); fetches++;
+  everyRequest.push({ ...request, measuring });
   const answer = answering(request, seen.length - 1);
-  if (delayMs) {
-    const now = (inFlightNow.get(request.url) ?? 0) + 1;
-    inFlightNow.set(request.url, now); maxInFlight.set(request.url, Math.max(now, maxInFlight.get(request.url) ?? 0));
-    await new Promise(resolve => setTimeout(resolve, delayMs));
-    inFlightNow.set(request.url, inFlightNow.get(request.url)! - 1);
-  }
+  if (request.url === holdUrl) { arrivals++; await new Promise<void>(resolve => held.push(resolve)); }
   if ('fail' in answer) {
     if (answer.fail === 'network') throw new TypeError('fetch failed');
     if (answer.fail === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
@@ -717,6 +714,10 @@ async function failoverTable() {
 /** The classifier client's numbers, read through behaviour (classifier.ts exports none of its constants: DEADLINE_MS,
  *  WINDOW_CONCURRENCY, the 32768-byte cap, PRIMARY_FAILURES, PRIMARY_COOLDOWN_MS, TTL_MS, MAX_ENTRIES), each asserted by a run. */
 async function measureClassifier(prod: Config) {
+  measuring = true;
+  try { return await measureClassifierRuns(prod); } finally { measuring = false; }
+}
+async function measureClassifierRuns(prod: Config) {
   const withJevf = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key' })), jevPrimary = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key', JEV_SCREEN_PRIMARY: 'jev' }));
   const jevUrl = withJevf.screen!.jev.endpoint, jevfUrl = withJevf.screen!.jevf!.endpoint, ok: Answer = { raw: harm('0.01') }, fail: Answer = { status: 500 };
   const per = (jevf: Answer, jev: Answer) => (r: Request) => r.url === jevfUrl ? jevf : jev;
@@ -729,12 +730,29 @@ async function measureClassifier(prod: Config) {
   const jevAfter = one('Jev as fallback', deadlines(await go(withJevf, per(fail, ok)), jevUrl));
   const jevFirst = one('Jev as primary', deadlines(await go(jevPrimary, () => ok), jevUrl));
   const jevfAfter = one('JevF as fallback', deadlines(await go(jevPrimary, per(ok, fail)), jevfUrl));
-  // Concurrency: a long mail, every answer 5 ms late, the most requests in flight at once at each endpoint.
+  // Concurrency, by a barrier, not a clock: every answer for the measured URL is held (the other classifier answers at once)
+  // until no request has arrived for SETTLE event-loop turns, counted, then all released; the most held at once over the
+  // run is the number in flight together. While all are held nothing can finish, so none can free a slot: the count cannot
+  // be low because one finished early, and it is the requests actually unanswered at once, so it cannot be high. The window
+  // path between requests is JavaScript only (no timer or thread-pool step: the cache key is hashed before the first
+  // window), so SETTLE turns with no arrival mean none is coming; the fake ignores the AbortSignal deadlines, so a slow
+  // machine cannot time a held request out. Checked: every window arrived and was held, and the count is below the windows.
+  const SETTLE = 50, turn = () => new Promise<void>(resolve => setImmediate(resolve));
   const long = JSON.stringify({ ...JSON.parse(BODY), text: 'x'.repeat(60_000) }), most = async (config: Config, answer: typeof answering, url: string) => {
-    maxInFlight.clear(); delayMs = 5;
-    try { const r = await go(config, answer, long), m = maxInFlight.get(url)!, windows = r.requests.filter(x => x.url === url).length;
-      if (!(m >= 1 && m < windows)) throw new Error('concurrency at ' + url + ': ' + m + ' of ' + windows + ' windows'); return m; }
-    finally { delayMs = 0; }
+    holdUrl = url; arrivals = 0; held.length = 0;
+    let done = false, most = 0;
+    const running = go(config, answer, long).finally(() => { done = true; });
+    try {
+      while (!done) {
+        for (let quiet = 0; quiet < SETTLE && !done; quiet++) { const before = arrivals; await turn(); if (arrivals !== before) quiet = -1; }
+        most = Math.max(most, held.length);
+        for (const release of held.splice(0)) release();
+        await turn();
+      }
+      const r = await running, windows = r.requests.filter(x => x.url === url).length;
+      if (arrivals !== windows || !(most >= 1 && most < windows)) throw new Error('concurrency at ' + url + ': ' + most + ' of ' + windows + ' windows, ' + arrivals + ' held');
+      return most;
+    } finally { holdUrl = null; for (const release of held.splice(0)) release(); }
   };
   const windowConcurrency = await most(prod, () => ok, jevUrl), jevAsFallback = await most(withJevf, per(fail, ok), jevUrl), jevfAsFallback = await most(jevPrimary, per(ok, fail), jevfUrl);
   // The response cap: the longest answer body read as an answer (binary search on the body's byte length).
@@ -780,14 +798,14 @@ async function measureClassifier(prod: Config) {
     try {
       answering = () => ok;
       for (let i = 0; i < CAP; i++) await screenSnapshot(runtime, snap(i), true);
-      for (let i = CAP - 1; i >= 0; i--) { const before = everyRequest.length; await screenSnapshot(runtime, snap(i), true); if (everyRequest.length > before) break; entries++; }
+      for (let i = CAP - 1; i >= 0; i--) { const before = fetches; await screenSnapshot(runtime, snap(i), true); if (fetches > before) break; entries++; }
     } finally { restore(); }
     if (entries < 1 || entries >= CAP) throw new Error('the verdict cache size is not under ' + CAP + ': ' + entries);
     return { jevUrl, jevfUrl, withJevf, numbers: {
       primaryDeadlineMs: { jevAlone, jevfFirst, jevFirst }, fallbackDeadlineMs: { jev: jevAfter, jevf: jevfAfter },
       windowConcurrency, failoverConcurrency: { jevAsFallback, jevfAsFallback }, responseCapBytes,
       breaker: { failuresToOpen, cooldownMs }, verdictCache: { ttlMs, entries },
-      measuredBy: 'runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests in flight at once with every answer 5 ms late (a 60,000-byte mail); responseCapBytes the longest answer body still read (binary search); the breaker\'s failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache\'s shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones',
+      measuredBy: 'runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests held unanswered at once by a barrier that releases them only once no request has arrived for 50 event-loop turns (a 60,000-byte mail; no clock); responseCapBytes the longest answer body still read (binary search); the breaker\'s failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache\'s shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones',
     } };
   } finally { Date.now = realNow; }
 }
@@ -804,7 +822,7 @@ function requestFacts(m: Awaited<ReturnType<typeof measureClassifier>>) {
     if (body.model !== configured[which].model) throw new Error('a ' + which + ' request with model ' + body.model);
     if (typeof r.deadlineMs !== 'number') throw new Error('a request without a deadline');
     const t = sent[which] ??= { urls: new Set(), models: new Set(), headerNames: new Set(), requests: 0 };
-    t.urls.add(r.url); t.models.add(body.model); t.headerNames.add(JSON.stringify(r.headerEntries.map(([k]) => k))); t.requests++;
+    t.urls.add(r.url); t.models.add(body.model); t.headerNames.add(JSON.stringify(r.headerEntries.map(([k]) => k))); if (!r.measuring) t.requests++;
   }
   const classifiers = Object.fromEntries((['jev', 'jevf'] as const).map(c => {
     const t = sent[c]!;
@@ -886,7 +904,7 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
       outcomes: 'pass 0.01, reject 0.99, held (network failure), flagged (BYO, screen: true, JEV_SCREEN_MODE=flag, 0.99), rejectLastWindowOnly, probation (evaluation): status, response, sequence (manifest names), rowFlags, screenVerdict, receipt, wake',
       outcomesAdded: 'trustedReject (Hosted trusted pool: shared, pool tier trusted, legacy_names false, us-east-1; 0.99, reject mode), trustedFlagged (the same in JEV_SCREEN_MODE=flag: passed, screened and counted), byoUnscreened (bring-your-own without screen: true, body when it differs: never asked, screened=true, count_screened=false, no screen field)',
       screenedRule: 'TypeScript stores screened = true with a passed verdict, or with no verdict for mail that is not screened (bring-your-own without screen: true); false only when held (front-door.ts:397-408, 456). A high score passes only in flag mode for mail that is not required (bring-your-own with screen: true, Hosted trusted-pool transactional). count_screened = passed and contentPolicy counted.',
-      outcomeCacheKey: 'outcomes.<name>.cacheKey on every outcome whose run asked a classifier: workspace, required, sha256 and preimageDiffers. The preimage is the vector\'s cacheKey.preimage parsed as a JSON array with position 0 set to workspace, position 2 to required and each position named in preimageDiffers (a decimal index; {} when none) to its value, then JSON.stringify: exactly the text screenSnapshot hashed (captured from the running code; the generator rebuilds every one and checks it, and sha256 against the stored verdict digest where the run stored one). Position 0 is the workspace and 2 required (false for flagged, trustedFlagged and bring-your-own); the probation run hashes its probation copy and the built-in run its own sender',
+      outcomeCacheKey: 'outcomes.<name>.cacheKey on every outcome whose run asked a classifier: workspace, required, sha256 and preimageDiffers. The preimage is the vector\'s cacheKey.preimage parsed as a JSON array with position 0 set to workspace, position 2 to required and each position named in preimageDiffers (a decimal index; {} when none) to its value, then JSON.stringify: exactly the text screenSnapshot hashed (captured from the running code; the generator rebuilds every one and checks it, and sha256 against the stored verdict digest where the run stored one). Position 0 is the workspace and 2 required (false for flagged, trustedReject, trustedFlagged and bring-your-own); the probation run hashes its probation copy and the built-in run its own sender',
       builtinSender: 'a sender at a subdomain of the built-in domain (isBuiltinHost: the host ends in .<NIGHTMAIL_BUILTIN_DOMAIN>, here acme.nightmail.email); the apex itself is not built-in. Its mail is never trusted, always under the probation rules, and its send first runs three pre-queries (manifest recordedNotOwned)',
       outcomesBuiltin: 'outcomes.builtin on ' + BUILTIN_VECTORS.length + ' vectors: the body from sender@acme.<built-in domain> (body), its classifier request bodies (requestBodies) and the outcome at 0.01; the fake database answers its pre-queries as a set-up built-in domain whose recipients are members',
     },
