@@ -216,6 +216,15 @@ pub enum Details {
     Json(Value),
     /// RECIPIENT_INELIGIBLE's recipients (front-door.ts recipientIneligibleError), keys in TypeScript's order.
     Recipients(Vec<Recipient>),
+    /// CONTENT_TOO_LARGE_TO_SCREEN's measure (classifier.ts tooLarge), keys in TypeScript's order.
+    Screened(Vec<ScreenedSize>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenedSize {
+    pub screened_bytes: usize,
+    pub limit_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

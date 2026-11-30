@@ -979,7 +979,7 @@ fn strings_json(out: &mut String, values: &[String]) {
 
 /// A string as JSON.stringify writes it (serde_json writes the same): " and \ escaped, \b \f \n \r \t short, other
 /// controls as lower-case \u00xx, everything else (/, U+007F, U+2028, non-ASCII) as it is.
-fn string_json(out: &mut String, value: &str) {
+pub(crate) fn string_json(out: &mut String, value: &str) {
     out.push('"');
     for c in value.chars() {
         match c {

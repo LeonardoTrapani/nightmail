@@ -13,6 +13,12 @@ mod log;
 mod proxy;
 mod respond;
 mod routes;
+// The hosted screened send's pure part: the classifier client, the statements and the route that use it come next.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the hosted screened route, a later step")
+)]
+mod screen;
 mod send;
 mod server;
 
