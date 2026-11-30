@@ -273,12 +273,12 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   // from Hosted's own domain (src/domains/link-domains.ts never gives it one); without an origin they stay attached. An email sent
   // through the API keeps the parts its caller attached.
   const imageOrigin = s.linkOrigin && !(runtime.config.multiTenant && servedDomains.includes(new URL(s.linkOrigin).hostname)) ? s.linkOrigin : undefined;
-  if (runtime.config.linkedImages && imageOrigin && s.html && !s.mime && !s.raw && (mail.campaignId || s.testCampaignId) && rows.some(row => row.disposition === 'inline')) {
+  if (runtime.config.linkedImages && imageOrigin && s.html && !s.mime && !s.raw && (mail.campaignId || s.testCampaignId || s.testFlowId) && rows.some(row => row.disposition === 'inline')) {
     const { html, linked } = linkInlineImages(imageOrigin, s.html, files);
     if (linked.size) {
       // A test's pictures on the link domain: its use lets the link domain serve them (a campaign's release records its own).
       const host = new URL(imageOrigin).hostname;
-      if (s.testCampaignId && host === runtime.config.linkHost) await (await import('../domains/link-domains.js')).recordLinkUse(runtime.db, a.workspaceId, host, 0);
+      if ((s.testCampaignId || s.testFlowId) && host === runtime.config.linkHost) await (await import('../domains/link-domains.js')).recordLinkUse(runtime.db, a.workspaceId, host, 0);
       s = { ...s, html };
       parts = parts.filter((_, i) => !linked.has(files[i]!.row.id));
       rows = rows.filter(row => !linked.has(row.id));

@@ -8,8 +8,11 @@ import { boolean, doublePrecision, index, integer, jsonb, pgTable, primaryKey, s
 export type EmailStatus = 'scheduled' | 'queued' | 'attempting' | 'accepted' | 'sent' | 'delivered' | 'bounced' | 'complained' | 'rejected' | 'rendering_failed' | 'delayed' | 'suppressed' | 'canceled' | 'acceptance_unknown' | 'simulated';
 export type CampaignEditor = { format: 'react-email'; version: 1; document: Record<string, unknown> };
 export type EmailSnapshot = {
-  /** Null: known non-test send. A campaign ID: test of that campaign. Missing: legacy/unknown. */
+  /** Null: known non-test send. A campaign ID: test of that campaign. Missing: legacy/unknown, or a flow's test (testFlowId). */
   testCampaignId?: string | null;
+  /** A flow ID: test of one of that flow's emails (src/flows/test-email.ts). Everywhere a campaign test is told apart
+   *  (testCampaignId), a flow test is too; it leaves testCampaignId out, so it is never direct delivery either. */
+  testFlowId?: string;
   binding?: SendingBinding;
   from: string; fromName?: string; previewText?: string; to: string[]; cc: string[]; bcc: string[]; replyTo: string[]; region: string;
   kind: 'transactional' | 'marketing'; subject: string; html?: string; text?: string;

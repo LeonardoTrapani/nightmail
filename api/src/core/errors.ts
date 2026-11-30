@@ -94,7 +94,7 @@ export const requiredHeaderValue = (r: Required) => [r.permission ? (r.level ? `
 // Which permission a route belongs to, by method and path (a concrete path or an OpenAPI template); the first match wins.
 const PERMISSION_ROUTES: [PermissionName, RegExp][] = [
   ['configuration', /^\w+ \/v1\/inboxes\/[^/]+\/app-passwords(?:\/|$)/],
-  ['sendEmail', /^POST \/v1\/(?:emails\/(?:send|batch|check|preview|[^/]+\/(?:cancel|reschedule))|attachments|campaigns\/[^/]+\/(?:test|send|schedule|unschedule|reschedule|pause|resume|pacing|cancel)|domains\/[^/]+\/test-send|inbound\/threads(?:\/[^/]+\/reply)?)$|^DELETE \/v1\/attachments\/[^/]+$/],
+  ['sendEmail', /^POST \/v1\/(?:emails\/(?:send|batch|check|preview|[^/]+\/(?:cancel|reschedule))|attachments|campaigns\/[^/]+\/(?:test|send|schedule|unschedule|reschedule|pause|resume|pacing|cancel)|flows\/[^/]+\/test-email|domains\/[^/]+\/test-send|inbound\/threads(?:\/[^/]+\/reply)?)$|^DELETE \/v1\/attachments\/[^/]+$/],
   ['sentMail', /^\w+ \/v1\/(?:emails|events|logs|metrics|sender-score|usage|overview|attachments)(?:\/|$)|^\w+ \/v1\/campaigns\/[^/]+\/stats$/],
   ['receivedMail', /^\w+ \/v1\/(?:inbound\/(?:messages|threads|events)|inboxes\/[^/]+\/(?:messages|folders|changes|simulate))(?:\/|$)/],
   ['inboxes', /^\w+ \/v1\/(?:inboxes|inbound\/(?:addresses|retired))(?:\/|$)/],

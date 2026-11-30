@@ -1587,6 +1587,44 @@ export type FlowVersion = {
     }>;
 };
 
+export type FlowTestEmailQueued = {
+    emailId: string;
+    test: true;
+    simulated: boolean;
+};
+
+export type FlowTestEmailInput = {
+    /**
+     * The draft revision you read (409 VERSION_CONFLICT otherwise).
+     */
+    revision: number;
+    /**
+     * The send step whose email to send.
+     */
+    node: string;
+    /**
+     * One address this workspace owns: a member’s verified email, an address at one of its verified domains, or the SES mailbox simulator.
+     */
+    to: string;
+    /**
+     * A made-up person and event to fill the step’s variables; each variable without a value here takes its fallback.
+     */
+    sample?: {
+        name?: string;
+        /**
+         * Up to 50 key/value pairs, at most 16 KiB of JSON total.
+         */
+        properties?: {
+            [key: string]: string | number | boolean | null;
+        };
+        event?: {
+            properties?: {
+                [key: string]: string | number | boolean | null;
+            };
+        };
+    };
+};
+
 export type AudienceQueryResult = {
     columns: Array<string>;
     rows: Array<{
@@ -12742,6 +12780,79 @@ export type GetFlowVersionEmailResponses = {
 };
 
 export type GetFlowVersionEmailResponse = GetFlowVersionEmailResponses[keyof GetFlowVersionEmailResponses];
+
+export type SendFlowTestEmailData = {
+    body: FlowTestEmailInput;
+    headers?: {
+        /**
+         * Optional. Makes retries safe. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. This route's keys do not expire: a repeat with the same key replays the original result at any later time. Without a key, every request is processed, so a retried send can deliver twice.
+         */
+        'Idempotency-Key'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/test-email';
+};
+
+export type SendFlowTestEmailErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type SendFlowTestEmailError = SendFlowTestEmailErrors[keyof SendFlowTestEmailErrors];
+
+export type SendFlowTestEmailResponses = {
+    /**
+     * Queued
+     */
+    202: FlowTestEmailQueued;
+};
+
+export type SendFlowTestEmailResponse = SendFlowTestEmailResponses[keyof SendFlowTestEmailResponses];
 
 export type QueryAudienceData = {
     body: {

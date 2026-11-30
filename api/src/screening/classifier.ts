@@ -525,7 +525,7 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
   const recipients=snapshot.to.length+snapshot.cc.length+snapshot.bcc.length;
   const key = await digest(JSON.stringify([runtime.config.workspaceId,policyKey(settings),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients]));
   const now = Date.now();
-  const shadow: ShadowRef | undefined = runtime.config.shadow && { kind: snapshot.testCampaignId ? 'campaign_test' : 'email', digest: key, threshold: settings.jev.threshold, jevfThreshold: runtime.config.shadow.threshold,
+  const shadow: ShadowRef | undefined = runtime.config.shadow && { kind: snapshot.testCampaignId || snapshot.testFlowId ? 'campaign_test' : 'email', digest: key, threshold: settings.jev.threshold, jevfThreshold: runtime.config.shadow.threshold,
     workspaceId: call?.workspaceId ?? runtime.config.workspaceId, emailId: call?.emailId, campaignId: snapshot.testCampaignId ?? call?.campaignId };
   if (shadow && call) call.digest = key.slice(0, 32);
   const hit = cache.get(key);
@@ -534,7 +534,7 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
   // Concurrent copies share one request; failures are not cached so the next copy retries.
   let pending=flights.get(runtime.storage);if(!pending){pending=new Map();flights.set(runtime.storage,pending);}
   const existing=pending.get(key);if(existing)return existing;
-  const limits=runtime.config.screenLimits, test=!!snapshot.testCampaignId;
+  const limits=runtime.config.screenLimits, test=!!(snapshot.testCampaignId || snapshot.testFlowId);
   const lookup=body(snapshot,test ? limits.campaignBytes : limits.messageBytes,test ? 'campaign' : 'message').then(async ({bodies,textHtmlOverlap})=>{
     const state=classifierState(snapshot,required,textHtmlOverlap);
     // Screen all windows of a long email in parallel (bounded to WINDOW_CONCURRENCY so Worker sockets stay bounded).

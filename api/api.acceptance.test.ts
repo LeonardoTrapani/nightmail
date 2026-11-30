@@ -4329,7 +4329,7 @@ describe('Public contract and authentication', () => {
     // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
     assert.deepEqual(unreleased, new Set(unreleasedOperations));
     const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt',
-      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion'];
+      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued'];
     for (const schema of theirs) {
       assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
     }
@@ -16693,7 +16693,7 @@ describe('Flows activation', () => {
   });
 
   test('switched on, only a signed-in owner or admin in the dashboard, from its own origin, reads a review or confirms one', async t => {
-    await activationOn(t, async ({ ask, confirm, local, request, flow, facts, db, wid, runtime }) => {
+    await activationOn(t, async ({ ask, confirm, local, request, flow, facts, db, wid, runtime, ids, definition }) => {
       const asked = ok(await ask(), 202), confirmPath = `/v1/flows/${flow.id}/approvals/${asked.reviewId}/confirm`, readPath = `/v1/flows/${flow.id}/approvals/${asked.reviewId}`, body = { digest: asked.digest };
       const key = ok(await local('POST', '/v1/api-keys', { name: unique('flows-manage'), permissions: ['read', 'send', 'manage'] }), 201); secrets.add(key.secret);
       const { getMcpGrantActor } = await import('./src/mcp/auth.js'), { dispatchAsActor } = await import('./src/auth/keys.js'), { createApp } = await import('./src/app.js');
@@ -16742,6 +16742,8 @@ describe('Flows activation', () => {
       const shown = ok(await request('GET', readPath, undefined, undefined, { cookie: admin.cookie, origin: PUBLIC_ORIGIN }));
       assert.deepEqual([shown.state, shown.kind, shown.digest, shown.flowName, shown.from, shown.trigger, shown.requestedBy.credential, shown.enrolledNow], ['open', 'activate', asked.digest, 'Welcome to Acme', 'team@flows.invalid', { type: 'event', name: 'user.signed_up' }, 'dashboard', 0]);
       assert.deepEqual(shown.steps.map((s: Json) => [s.node, s.type, s.subject ?? s.duration ?? null]), [['welcome', 'send', 'Welcome, {{firstName}}'], ['waitTwo', 'wait', 'P2D'], ['upgrade', 'send', 'Ready to upgrade?'], ['waitThree', 'wait', 'P3D'], ['tip', 'send', 'One useful shortcut'], ['done', 'exit', null]]);
+      // Each email names its template and the published revision the review covers, as a version's emails do.
+      assert.deepEqual(shown.steps.filter((s: Json) => s.type === 'send').map((s: Json) => [s.node, s.templateId, s.templateRevision]), ['welcome', 'upgrade', 'tip'].map(node => [node, ids[node as 'welcome'], definition().steps[node].template.revision]));
       // An admin confirms it.
       const done = ok(await request('POST', confirmPath, undefined, body, { cookie: admin.cookie, origin: PUBLIC_ORIGIN }));
       assert.deepEqual([done.activeVersion, done.digest], [1, asked.digest]);
@@ -17061,7 +17063,7 @@ describe('Flows activation', () => {
       'GET /v1/flows listFlows', 'GET /v1/flows/schema getFlowSchema', 'GET /v1/flows/{id} getFlow', 'GET /v1/flows/{id}/approvals/{reviewId} getFlowActivationReview',
       'GET /v1/flows/{id}/approvals/{reviewId}/emails/{node} getFlowActivationReviewEmail', 'GET /v1/flows/{id}/versions/{version} getFlowVersion', 'GET /v1/flows/{id}/versions/{version}/emails/{node} getFlowVersionEmail',
       'POST /v1/flows createFlow', 'POST /v1/flows/validate validateFlow', 'POST /v1/flows/{id}/activate requestFlowActivation', 'POST /v1/flows/{id}/approvals/{reviewId}/confirm approveFlowActivation',
-      'POST /v1/flows/{id}/pause pauseFlow', 'POST /v1/flows/{id}/simulate simulateFlow', 'PUT /v1/flows/{id}/draft updateFlowDraft'].sort());
+      'POST /v1/flows/{id}/pause pauseFlow', 'POST /v1/flows/{id}/simulate simulateFlow', 'POST /v1/flows/{id}/test-email sendFlowTestEmail', 'PUT /v1/flows/{id}/draft updateFlowDraft'].sort());
     assert.deepEqual(all.filter(op => /flow/i.test(op.id) && /^(delete|remove|erase|archive|purge)/i.test(op.id)).map(op => op.id), []);
   });
 
@@ -17422,6 +17424,107 @@ describe('Flows activation', () => {
     await assert.rejects(db.query('DELETE FROM flow_versions WHERE workspace_id=$1', [spaces[1].w]), /never changed or deleted/);
     await assert.rejects(db.query('DELETE FROM flows WHERE workspace_id=$1', [spaces[1].w]), /foreign key/);
     assert.deepEqual(await counts(spaces[1].w), kept);
+  });
+});
+
+// ---- Flows test email (src/flows/test-email.ts): one step's email to an address the workspace owns, as a campaign test ----
+describe('Flows test email', () => {
+  type Fixture = Parameters<Parameters<typeof flowsFixture>[1]>[0];
+  async function testOn(t: TestContext, scenario: (fixture: Fixture & { flow: Json; send: (body: Json, headers?: Record<string, string>, flowId?: string) => Promise<Reply>; mail: (id: string) => Promise<Json>; counts: () => Promise<Json> }) => Promise<void>) {
+    await flowsFixture(t, async fixture => {
+      const { local, db, wid, runtime, definition } = fixture;
+      runtime.config.flows = true;
+      cleanup(t, async () => { runtime.config.flows = false; });
+      const flow = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      const counts = async () => Object.fromEntries(await Promise.all(['sending_emails', 'audience_contacts', 'audience_consent_audit', 'audience_contact_tags', 'flow_events', 'flow_input_usage', 'flow_versions', 'flow_reviews']
+        .map(async table => [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].count)])));
+      await scenario({ ...fixture, flow, counts,
+        send: (body, headers = {}, flowId = flow.id) => local('POST', `/v1/flows/${flowId}/test-email`, body, undefined, headers),
+        mail: async id => (await db.query("SELECT snapshot->>'kind' AS kind, subject, to_addresses, snapshot FROM sending_emails WHERE workspace_id=$1 AND id=$2", [wid, id])).rows[0] });
+    });
+  }
+
+  test('switched off, the test email route answers as a path no route answers', async t => {
+    const key = await keyFixture(t), body = { revision: 1, node: 'welcome', to: address() };
+    for (const credential of [key.secret, undefined]) {
+      const [flows, other] = [await http('POST', '/v1/flows/flw_1/test-email', credential, body), await http('POST', '/v1/flowsx/flw_1/test-email', credential, body)];
+      assert.equal(flows.status, credential ? 404 : 401);
+      assert.deepEqual([flows.body.error.code, flows.body.error.message], [other.body.error.code, other.body.error.message]);
+    }
+  });
+
+  test('switched on, a test goes to a member\'s verified address or one at a verified domain, rendered from the published copy with the sample or the fallbacks, as a transactional test with the footer and no List-Unsubscribe, and touches no contact', async t => {
+    await testOn(t, async ({ send, mail, counts, db, wid, flow }) => {
+      const member = `flows-member-${randomUUID().slice(0, 8)}@example.com`, memberId = unique('flows-member');
+      await db.query('INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,$1,$2,true)', [memberId, member]);
+      await db.query("INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,'member')", [randomUUID(), memberId, wid]);
+      const before = await counts(), used = async () => Number((await db.query("SELECT used FROM api_request_budgets WHERE workspace_id=$1 AND key_id='campaign-test'", [wid])).rows[0]?.used ?? 0);
+      const toMember = ok(await send({ revision: 1, node: 'welcome', to: member, sample: { properties: { firstName: 'Ada' } } }), 202);
+      assert.deepEqual([toMember.test, typeof toMember.simulated, typeof toMember.emailId], [true, 'boolean', 'string']);
+      const sent = await mail(toMember.emailId);
+      assert.deepEqual([sent.kind, sent.subject, sent.to_addresses, sent.snapshot.subject, sent.snapshot.tracking, sent.snapshot.testFlowId, Object.hasOwn(sent.snapshot, 'testCampaignId')], ['transactional', 'Welcome, Ada', [member], 'Welcome, Ada', false, flow.id, false]);
+      assert.ok(!(sent.snapshot.headers ?? []).some((h: Json) => /^list-unsubscribe/i.test(h.Name)), 'no List-Unsubscribe');
+      assert.match(sent.snapshot.text, /Hello Ada, and welcome\./);
+      assert.match(sent.snapshot.text, /Unsubscribe: \S+\/unsubscribe\/u_0{64}/);
+      for (const line of FIXTURE_POSTAL_ADDRESS.split('\n')) assert.ok(sent.snapshot.text.includes(line), 'the postal address is in the footer');
+      // An address at the verified domain, with no sample: the step's fallback.
+      const toDomain = ok(await send({ revision: 1, node: 'welcome', to: 'team@flows.invalid' }), 202);
+      assert.equal((await mail(toDomain.emailId)).subject, 'Welcome, there');
+      // The upgrade step, by name; each test takes one of the hour's campaign tests.
+      assert.equal((await mail(ok(await send({ revision: 1, node: 'upgrade', to: 'team@flows.invalid' }), 202).emailId)).subject, 'Ready to upgrade?');
+      assert.equal(await used(), 3);
+      assert.deepEqual(await counts(), { ...before, sending_emails: before.sending_emails + 3 }, 'no contact, consent, tag, event or flow row');
+    });
+  });
+
+  test('switched on, an address the workspace does not own is refused and nothing is queued; the hour\'s budget is the campaign tests\'', async t => {
+    await testOn(t, async ({ send, counts, db, wid }) => {
+      const before = await counts();
+      error(await send({ revision: 1, node: 'welcome', to: 'someone@elsewhere.invalid' }), 422, 'TEST_RECIPIENT_NOT_OWNED');
+      assert.deepEqual(await counts(), before);
+      assert.equal((await db.query("SELECT count(*) FROM api_request_budgets WHERE workspace_id=$1 AND key_id='campaign-test'", [wid])).rows[0].count, '0', 'a refused address takes nothing from the hour');
+      // The campaign tests' counter (admitCampaignTest), at its 20 for this hour: no room for a flow's test either.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,'campaign-test',date_trunc('hour',now()),20)", [wid]);
+      const refused = error(await send({ revision: 1, node: 'welcome', to: 'team@flows.invalid' }), 429, 'CAMPAIGN_TEST_LIMIT');
+      assert.deepEqual([refused.retryable, refused.resetAt.endsWith(':00:00.000Z')], [true, true]);
+      assert.equal(Number((await db.query("SELECT used FROM api_request_budgets WHERE workspace_id=$1 AND key_id='campaign-test'", [wid])).rows[0].used), 20);
+    });
+  });
+
+  test('switched on, the request is checked: send permission and an unrestricted key, the draft\'s revision, a valid draft, a send step, no extra fields, a bounded body, and this workspace\'s flow', async t => {
+    await testOn(t, async ({ send, local, request, counts, flow, db, definition }) => {
+      const key = async (body: Json) => { const made = ok(await local('POST', '/v1/api-keys', { name: unique('flows-test'), ...body }), 201); secrets.add(made.secret); return made.secret as string; };
+      const body = { revision: 1, node: 'welcome', to: 'team@flows.invalid' }, path = `/v1/flows/${flow.id}/test-email`;
+      const [reader, sender, limited] = [await key({ permissions: ['read'] }), await key({ permissions: ['read', 'send'] }), await key({ permissions: ['read', 'send', 'manage'], domains: ['flows.invalid'] })];
+      assert.deepEqual(error(await request('POST', path, reader, body), 403, 'PERMISSION_DENIED').required.permission, 'sendEmail');
+      error(await request('POST', path, limited, body), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      ok(await request('POST', path, sender, body), 202);
+      const before = await counts();
+      error(await send({ ...body, revision: 2 }), 409, 'VERSION_CONFLICT');
+      error(await send({ ...body, node: 'waitTwo' }), 422, 'FLOW_STEP_NOT_SEND');
+      error(await send({ ...body, node: 'nowhere' }), 422, 'FLOW_STEP_NOT_SEND');
+      assert.equal(error(await send({ ...body, cc: ['team@flows.invalid'] }), 422, 'VALIDATION_FAILED').field, 'cc');
+      // Every request under /v1/flows is bounded at 256 KiB before it is read as JSON (app.ts BODY_LIMITS).
+      error(await send({ ...body, sample: { properties: { big: 'x'.repeat(270_000) } } }), 413, 'REQUEST_TOO_LARGE');
+      ok(await local('PUT', path.replace('/test-email', '/draft'), { definition: { ...definition(), from: 'not-an-address' } }, undefined, { 'if-match': '1' }));
+      assert.ok(error(await send({ ...body, revision: 2 }), 422, 'FLOW_INVALID').details.length);
+      assert.deepEqual(await counts(), before, 'a refused test queues nothing');
+      // Another workspace's flow is not found.
+      const other = unique('flows-other'), theirs = 'flw_' + randomUUID().replaceAll('-', '');
+      await db.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [other]);
+      await db.query("INSERT INTO flows(workspace_id,id,name,draft,created_by) VALUES ($1,$2,'Theirs',$3,'k')", [other, theirs, JSON.stringify(definition())]);
+      error(await send(body, {}, theirs), 404, 'NOT_FOUND');
+    });
+  });
+
+  test('switched on, a repeat with one Idempotency-Key replays the one email it sent', async t => {
+    await testOn(t, async ({ send, counts }) => {
+      const key = { 'Idempotency-Key': unique('flows-test-key') }, body = { revision: 1, node: 'tip', to: 'team@flows.invalid' }, before = await counts();
+      const first = ok(await send(body, key), 202), again = ok(await send(body, key), 202);
+      assert.equal(again.emailId, first.emailId);
+      assert.equal((await counts()).sending_emails, before.sending_emails + 1);
+      error(await send({ ...body, node: 'welcome' }, key), 409, 'IDEMPOTENCY_CONFLICT');
+    });
   });
 });
 
@@ -19400,7 +19503,9 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         // A create the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
         'createFlow',
         // A request for a review: its key replays the same review (flows/activation.ts).
-        'requestFlowActivation'];
+        'requestFlowActivation',
+        // A flow's test email keeps its key: SEND_PATH's partial indexes (migration 390) name only the routes they did.
+        'sendFlowTestEmail'];
       assert.deepEqual([...routes.keys()].sort(), [...expires, ...kept].sort(), 'every route that takes an Idempotency-Key is classified');
       // Paths one step off a send route.
       const near = ['/v1/campaigns/id1/id2/test', '/v1/campaigns/test', '/v1/domains/id1/id2/test-send', '/v1/inbound/threads/id1', '/v1/inbound/threads/id1/id2/reply',

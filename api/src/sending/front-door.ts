@@ -90,8 +90,8 @@ export function screenedAtDispatch(runtime: Runtime, shared: boolean) {
 /** The screen's refusal of one message, or undefined when it fits the per-message limit. */
 async function screenRefusal(runtime: Runtime, snapshot: EmailSnapshot, index?: number) {
   const screen = await loadScreen();
-  // A campaign test is a campaign's copy: it has the campaign limit.
-  const limits = runtime.config.screenLimits, test = !!snapshot.testCampaignId;
+  // A campaign test is a campaign's copy, and a flow test a flow email's: each has the campaign limit.
+  const limits = runtime.config.screenLimits, test = !!(snapshot.testCampaignId || snapshot.testFlowId);
   try { screen.assertScreenable(await screen.measureScreen(snapshot), test ? limits.campaignBytes : limits.messageBytes, test ? 'campaign' : 'message', index); }
   catch (error) { if (error instanceof ApiError && error.code === 'CONTENT_TOO_LARGE_TO_SCREEN') return error; throw error; }
 }

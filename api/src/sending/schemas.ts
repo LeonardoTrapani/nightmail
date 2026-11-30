@@ -395,7 +395,7 @@ export function senderDomainWhere(column: AnyPgColumn | SQL, allowed: readonly s
   return or(...allowed.map(value => { const prefix = [...value.toLowerCase()].reverse().join(''); return sql`(${domain} >= ${prefix+'.'} AND ${domain} < ${prefix+'/'})`; }));
 }
 // Tests are transactional for dispatch and have no campaign_id. Require an explicit JSON null:
-// a missing key (SQL NULL) is an old snapshot that might have been a campaign test.
+// a missing key (SQL NULL) is an old snapshot that might have been a campaign test, or a flow test (testFlowId).
 const directDelivery = sql`sending_emails.campaign_id IS NULL AND sending_emails.snapshot->'testCampaignId' = 'null'::jsonb`;
 export const mailWhere = (a: Actor, emailId?: string) => and(scope(emails, a), emailId === undefined ? undefined : eq(emails.id, emailId), senderDomainWhere(emails.from, a.domains), a.domains.length ? directDelivery : undefined,
   actorMailAccess(a) ? undefined : sql`NOT ${mailboxMail}`);

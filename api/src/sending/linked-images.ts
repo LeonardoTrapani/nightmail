@@ -132,7 +132,7 @@ export function registerLinkedImages(app: App) {
     if (new URL(c.req.url).hostname.toLowerCase() === c.env.config.linkHost) {
       const { rows: [allowed] } = await c.env.db.execute<{ ok: boolean }>(sql`SELECT ${mayLink(row.workspace_id)} AND EXISTS (SELECT 1 FROM sending_attachment_links l
         WHERE l.workspace_id=${row.workspace_id} AND l.attachment_id=${`attachment_${id}`} AND (l.owner_type='review' OR l.owner_type='email' AND EXISTS (SELECT 1 FROM sending_emails e
-          WHERE e.workspace_id=l.workspace_id AND e.id=l.owner_id AND (e.campaign_id IS NOT NULL OR e.snapshot->>'testCampaignId' IS NOT NULL)))) AS ok`);
+          WHERE e.workspace_id=l.workspace_id AND e.id=l.owner_id AND (e.campaign_id IS NOT NULL OR e.snapshot->>'testCampaignId' IS NOT NULL OR e.snapshot->>'testFlowId' IS NOT NULL)))) AS ok`);
       if (!allowed?.ok) throw missing();
     }
     const etag = `"${row.checksum}"`, headers: Record<string, string> = {

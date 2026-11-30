@@ -50,10 +50,12 @@ export async function flowViews(db: DbExecutor, publicUrl: string, workspaceId: 
 
 /**
  * The origin of the links in a flow email from `from`, as the marketing send path would choose it now (linkChoice, as
- * admitEmails asks it), or null when that path would refuse to choose one. Reads only: a marketing choice records nothing.
+ * admitEmails asks it), refused as that path would refuse it. Reads only: a marketing choice records nothing.
  */
+export const linkOriginFor = async (runtime: Runtime, workspaceId: string, from: string) => (await linkChoice(runtime, runtime.db, workspaceId, from, 'marketing')).origin;
+/** linkOriginFor, or null when the send path would refuse to choose one now. */
 export async function linkOriginNow(runtime: Runtime, workspaceId: string, from: string): Promise<string | null> {
-  try { return (await linkChoice(runtime, runtime.db, workspaceId, from, 'marketing')).origin; }
+  try { return await linkOriginFor(runtime, workspaceId, from); }
   catch (error) { if (error instanceof ApiError) return null; throw error; }
 }
 /**

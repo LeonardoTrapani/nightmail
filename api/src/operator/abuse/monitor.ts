@@ -578,10 +578,10 @@ const hostedAccepted = (mail: SQL) => sql`NOT ${mail}.simulated AND ${mail}.prov
   AND EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=${mail}.feedback_topic_arn AND h.kind='shared')`;
 // Mail that reaches no one outside the workspace, much of it the same for every new workspace, says nothing about what
 // the workspace sends and is never fingerprinted: Nightmail's own words (the dashboard's test email, and onboarding's
-// setup email sent unchanged: screened as 'platform'), a campaign test, and anything addressed only to the members' own
+// setup email sent unchanged: screened as 'platform'), a campaign or flow test, and anything addressed only to the members' own
 // verified sign-in addresses (onboarding's setup email as edited, every send from the built-in domain while it sends to
 // members only). The members rule is the built-in domain's (send_admission).
-const ownMail = (mail: SQL) => sql`(${mail}.snapshot @> '{"screenVerdict":{"status":"platform"}}'::jsonb OR ${mail}.snapshot->>'testCampaignId' IS NOT NULL
+const ownMail = (mail: SQL) => sql`(${mail}.snapshot @> '{"screenVerdict":{"status":"platform"}}'::jsonb OR ${mail}.snapshot->>'testCampaignId' IS NOT NULL OR ${mail}.snapshot->>'testFlowId' IS NOT NULL
   OR NOT EXISTS (SELECT FROM jsonb_array_elements_text(${mail}.to_addresses||${mail}.cc_addresses||${mail}.bcc_addresses) r(address) WHERE NOT EXISTS (
     SELECT FROM workspace_members m JOIN nightmail_users u ON u.id=m.user_id WHERE m.workspace_id=${mail}.workspace_id AND u.email_verified AND lower(u.email)=lower(r.address))))`;
 /** How long after its stamp an accepted event may become visible, as far as the sample's mark assumes (settledThrough). */

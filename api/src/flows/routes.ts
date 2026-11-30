@@ -15,6 +15,7 @@ import { FLOW_LIMITS } from './limits.js';
 import { Flow, FlowDraftInput, FlowSchemaResult, FlowSummary, FlowValidation, SimulateInput, SimulationResult } from './schemas.js';
 import { findFlow, flowViews, manage, scoped, versionConflict, type FlowRow } from './store.js';
 import { registerFlowActivation } from './activation.js';
+import { registerFlowTestEmail } from './test-email.js';
 
 const tags = ['Flows'];
 const body = async (db: Parameters<typeof flowViews>[0], publicUrl: string, row: FlowRow) => ({ ...(await flowViews(db, publicUrl, row.workspaceId, [row]))[0]!, definition: row.draft });
@@ -144,4 +145,5 @@ export function registerFlows(app: App) {
     return c.json({ digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress, checked.topics), timeline, truncated }, 200);
   });
   registerFlowActivation(app);
+  registerFlowTestEmail(app);
 }

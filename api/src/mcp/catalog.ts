@@ -82,7 +82,7 @@ export const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule',
 // Writes whose calls need no confirm argument. Access to every operation is decided by its
 // REST permission below, never by the HTTP method; confirm=true marks only state changes.
 const NO_CONFIRM = new Set(['planAudienceMutation', 'sendFeedback']);
-const EMAIL_SEND_TOOLS = new Set(['sendEmail', 'sendEmailBatch', 'testCampaign', 'sendCampaign', 'scheduleCampaign']);
+const EMAIL_SEND_TOOLS = new Set(['sendEmail', 'sendEmailBatch', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign']);
 export const EMAIL_SEND_ROUTING = 'Use sendEmail for one-off sends to 50 or fewer people total across the requested send. Use campaigns for shared announcements or outreach to more than 50 people; do not split the audience into transactional batches or repeated sends to bypass this rule. Individual receipts, password resets and other event-triggered emails remain transactional regardless of total volume.';
 /** The server instructions' paragraph on sendFeedback (mcp.ts), for every connection that lists it. */
 export const FEEDBACK_INSTRUCTIONS = `If something in ${productName} gets in your way while you do a task, tell us with sendFeedback: what happened and what would have made it easier. Include the request ID if you have one. One report per distinct problem, then carry on: a question is answered by email to a person, never through the tool.`;
@@ -92,7 +92,7 @@ const METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
 // they differ from the method default (reads need read, writes need manage): actor(c, 'send')
 // for email, attachment and campaign work, read-only delegation (a read grant may mint a read
 // agent token; it still needs confirm=true), and manageKeys() reads.
-const SEND_LEVEL = new Set(['sendEmail', 'sendEmailBatch', 'cancelEmail', 'rescheduleEmail', 'uploadAttachment', 'deleteAttachment', 'createCampaign', 'updateCampaign', 'setCampaignArchived', 'deleteCampaign', 'testCampaign', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'renderCampaignPreviewImage', 'renderCampaignTemplatePreviewImage']);
+const SEND_LEVEL = new Set(['sendEmail', 'sendEmailBatch', 'cancelEmail', 'rescheduleEmail', 'uploadAttachment', 'deleteAttachment', 'createCampaign', 'updateCampaign', 'setCampaignArchived', 'deleteCampaign', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'renderCampaignPreviewImage', 'renderCampaignTemplatePreviewImage']);
 const READ_LEVEL_WRITES = new Set(['createAgentToken', 'sendFeedback']);
 /** Listed for every connection that may call them, whatever toolsets it asked for: an agent reports friction wherever it is. */
 export const ALWAYS_LISTED = new Set(['sendFeedback']);
