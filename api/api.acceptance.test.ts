@@ -1414,6 +1414,42 @@ async function fixtureDatabase(t: TestContext): Promise<pg.Client> {
   cleanup(t, async () => { await db.end(); });
   return db;
 }
+/**
+ * The integration shard's runner dispatches whatever mail a test leaves queued. Deleting it meanwhile locks its rows in
+ * one order while the claim locks them in another, a deadlock the suite's guard fails on, so a cleanup waits here first:
+ * until the runner has nothing of the workspace's left to claim or send, nor any simulated feedback on it (queued in the
+ * statement that accepts it; without its mail it retries for minutes), or says what is left.
+ */
+async function mailSettled(db: Pick<pg.Client, 'query'>, workspaceId: string) {
+  for (const until = performance.now() + 30_000; ;) {
+    const { rows } = await db.query(`SELECT status AS what,count(*)::int AS n FROM sending_emails WHERE workspace_id=$1
+        AND (status='attempting' OR status='queued' AND (scheduled_at IS NULL OR scheduled_at<now()+interval '1 hour')) GROUP BY status
+      UNION ALL SELECT type||' '||status,count(*)::int FROM jobs WHERE workspace_id=$1 AND type IN ('operation.simulatedFeedback','operation.simulatedFeedbackRecovery')
+        AND status IN ('pending','running') GROUP BY type,status ORDER BY 1`, [workspaceId]);
+    if (!rows.length) return;
+    if (performance.now() >= until) throw new Error(`The runner did not settle the mail of ${workspaceId} within 30 s: ${rows.map(r => `${r.n} ${r.what}`).join(', ')}.`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+/**
+ * Changes a real job's row between runs. The integration shard's runner may be in that job, and what it writes as it ends
+ * (a deferral to the time it read) replaces whatever was set meanwhile, so `change` matches only a job that isn't running
+ * and is repeated until it does.
+ */
+async function betweenRuns(db: Pick<pg.Client, 'query'>, jobId: string, change: () => Promise<pg.QueryResult>) {
+  for (const until = performance.now() + 15_000; !(await change()).rowCount;) {
+    if (performance.now() >= until) {
+      const { rows: [job] } = await db.query('SELECT status,attempts,available_at,lease_until,last_error FROM jobs WHERE id=$1', [jobId]);
+      throw new Error(`${jobId} could not be moved between runs within 15 s: ${JSON.stringify(job ?? 'no such job')}.`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+/** A scheduled campaign's time comes now: its schedule and its waiting run move together, as the reschedule route moves them. */
+const startSchedule = (db: Pick<pg.Client, 'query'>, campaignId: string) => betweenRuns(db, `campaign.run:${campaignId}`, () => db.query(`WITH due AS (
+    SELECT id FROM sending_campaigns WHERE id=$1 AND state='scheduled' FOR UPDATE
+  ), run AS (UPDATE jobs SET available_at=now() WHERE id='campaign.run:'||$1 AND status='pending' AND EXISTS(SELECT FROM due) RETURNING 1)
+  UPDATE sending_campaigns SET scheduled_at=now() WHERE id=$1 AND EXISTS(SELECT FROM run)`, [campaignId]));
 type SessionFixture = { userId: string; sessionId: string; token: string; cookie: string; email: string };
 let authDb: pg.Client | undefined;
 let manager: SessionFixture | undefined;
@@ -5851,7 +5887,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           identity.DkimAttributes={...dkim,Status:'PENDING'}; answer=proof.value;
           await assert.rejects(check(40),JobDeferred); assert.equal(lookups,0,'Even a real poll must not ask for ownership TXT before DKIM succeeds.');
 
-          const park=()=>pool.query("UPDATE jobs SET created_at=now()-interval '21 seconds',available_at=now()+interval '16 minutes',payload=payload||'{\"poll\":40}'::jsonb WHERE id=$1",[job.id]);
+          const park=()=>betweenRuns(pool,job.id,()=>pool.query("UPDATE jobs SET created_at=now()-interval '21 seconds',available_at=now()+interval '16 minutes',payload=payload||'{\"poll\":40}'::jsonb WHERE id=$1 AND status<>'running'",[job.id]));
           await park(); const firstWake=wakes;
           ok(await local('GET',detail,undefined,undefined,{authorization:`Bearer ${key}`})); assert.equal(wakes,firstWake,'API-key reads must not nudge the runner.');
           const {getDashboardActor}=await import('./src/auth/dashboard-session.js');
@@ -20240,6 +20276,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       await whileInFlight(hosted, post('in-flight-isolate'), elsewhere(post('in-flight-isolate')));
     } finally {
       await instance.close();
+      await mailSettled(db, hosted);
       for (const table of ['sending_email_events', 'operation_events', 'sending_emails', 'sending_idempotency', 'api_request_budgets', 'job_schedule', 'sending_stream_depth', 'domain_claims', 'provider_connections', 'api_keys', 'ses_installation_settings']) await db.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [hosted]);
       await db.query('DELETE FROM provider_pool_regions WHERE aws_account_id=$1', [acct]); await db.query('DELETE FROM workspaces WHERE id=$1', [hosted]);
     }
@@ -21991,6 +22028,7 @@ describe('Billing: metering, gate and settlement', () => {
     let insertedPoolRegion = false;
     cleanup(t, async () => {
       try {
+        await mailSettled(pool, wid);
         await pool.query('DELETE FROM provider_connection_regions WHERE connection_id = $1', [wid]);
         for (const table of ['sending_emails', 'sending_idempotency', 'sending_stream_depth', 'hosted_usage_hourly',
           'billing_open', 'billing_usage_hourly', 'billing_months', 'billing_accounts', 'billing_mode_changes',
@@ -22049,8 +22087,9 @@ describe('Billing: metering, gate and settlement', () => {
       await lockSendScope(tx, wid);
       const gate = (await tx.execute<{ g: { ok: boolean } }>(sql`SELECT billing_gate(${wid}, 5, false) AS g`)).rows[0]!.g;
       if (!gate.ok) return false;
-      await tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated)
-        SELECT ${unique('sc-' + n) + '-'} || i, ${wid}, ${REGION}, ${keyId}, ${from}, '["scope@example.net"]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Scope', '{}'::jsonb, false
+      // Charged as any queued mail, but due tomorrow: the runner could never send these (an empty snapshot), so it isn't to try.
+      await tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,scheduled_at)
+        SELECT ${unique('sc-' + n) + '-'} || i, ${wid}, ${REGION}, ${keyId}, ${from}, '["scope@example.net"]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Scope', '{}'::jsonb, false, now()+interval '1 day'
         FROM generate_series(1, 5) i`);
       return true;
     })));
@@ -27325,8 +27364,7 @@ describe('Campaign authorization and dispatch credentials', () => {
     assert.deepEqual(page(await http('GET', `/v1/emails?campaignId=${campaign.id}`, reader.secret)), []);
     ok(await http('POST', `/v1/api-keys/${origin.id}/revoke`, MANAGER), [200, 204]);
     // Advance just this fixture's durable deadlines, after revocation.
-    await authDb!.query('UPDATE sending_campaigns SET scheduled_at=now() WHERE id=$1',[campaign.id]);
-    await authDb!.query('UPDATE jobs SET available_at=now() WHERE id=$1',[`campaign.run:${campaign.id}`]);
+    await startSchedule(authDb!, campaign.id);
     const blocked = await poll(`/v1/campaigns/${campaign.id}`, reader.secret, body => body.state === 'canceled');
     assert.equal(blocked.delivery.error.code, 'ORIGIN_KEY_REVOKED');
     assert.equal(blocked.delivery.canceled, 1);
@@ -28475,8 +28513,7 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
       assert.deepEqual([probe.status, probe.headers.get('content-type'), probe.body], [page.status, page.headers.get('content-type'), '']);
     }
     error(await http('GET', path.slice(0, -9)), 422, 'VALIDATION_FAILED');
-    await authDb!.query('UPDATE sending_campaigns SET scheduled_at=now() WHERE id=$1',[campaign.id]);
-    await authDb!.query('UPDATE jobs SET available_at=now() WHERE id=$1',[`campaign.run:${campaign.id}`]);
+    await startSchedule(authDb!, campaign.id);
     await poll(`/v1/campaigns/${campaign.id}`, key.secret, body => body.counts?.byStatus?.suppressed === 1);
     const [blocked] = page(await http('GET', `/v1/emails?campaignId=${campaign.id}`, key.secret));
     assert.equal(blocked.status, 'suppressed');
@@ -28592,8 +28629,7 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     // Ben leaves the topic after the capture, and the topic is archived: the dispatcher still skips him, as unsubscribed from it.
     ok(await consent(key.secret, ben.id, 'unsubscribed', { topicId: news.id }));
     ok(await http('PATCH', `/v1/topics/${news.id}`, key.secret, { archived: true }));
-    await db.query('UPDATE sending_campaigns SET scheduled_at = now() WHERE id = $1', [campaign.id]);
-    await db.query('UPDATE jobs SET available_at = now() WHERE id = $1', [`campaign.run:${campaign.id}`]);
+    await startSchedule(db, campaign.id);
     await poll(`/v1/campaigns/${campaign.id}`, key.secret, row => row.state === 'done' && row.counts.byStatus.delivered === 1 && row.counts.byStatus.suppressed === 1);
     const sent = page(await http('GET', `/v1/emails?campaignId=${campaign.id}`, key.secret));
     const skipped = sent.find(row => row.to[0].toLowerCase() === ben.email.toLowerCase()), reached = sent.find(row => row.to[0].toLowerCase() === dee.email.toLowerCase());
@@ -28827,8 +28863,7 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     const second = await campaignFixture(t, key.secret, { listId: ben.list.id }, { unsubscribePageUrl: own });
     ok(await http('POST', `/v1/campaigns/${second.id}/schedule`, key.secret, { revision: second.revision, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 202);
     assert.equal((await db.query(`UPDATE sending_campaign_reviews SET draft = jsonb_set(draft, '{unsubscribePageUrl}', to_jsonb($2::text)) WHERE campaign_id = $1`, [second.id, copied])).rowCount, 1);
-    await db.query('UPDATE sending_campaigns SET scheduled_at = now() WHERE id = $1', [second.id]);
-    await db.query('UPDATE jobs SET available_at = now() WHERE id = $1', [`campaign.run:${second.id}`]);
+    await startSchedule(db, second.id);
     await poll(`/v1/campaigns/${second.id}`, key.secret, row => row.state === 'done' && row.counts.byStatus.delivered === 1);
     const { message, token: bens } = await sentToken(second.id);
     const link = new URL(ok(await http('GET', `/v1/emails/${message.id}/content`, key.secret)).text.split('Unsubscribe: ').at(-1).split('\n')[0]);
@@ -54204,8 +54239,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const resetSummary=()=>db.query("UPDATE health_state SET generated_at='2001-01-01'; DELETE FROM health_alerts WHERE key='dead-letters:feedback-dlq'");
       const assertStopped=async()=>{
         assert.equal(pool.totalCount,0,'overdue connection removed');
-        await db.query('SELECT pg_stat_clear_snapshot()');
-        assert.equal((await db.query("SELECT FROM pg_stat_activity WHERE application_name=$1 AND xact_start IS NOT NULL",[name])).rowCount,0);
+        // Postgres ends the closed session on its own time, so ask until it has. The bound is far past that, and well under
+        // the sixty seconds the SQL probe below would run by itself.
+        let running:Json[]=[];
+        for (const until=performance.now()+15_000;;) {
+          await db.query('SELECT pg_stat_clear_snapshot()');
+          running=(await db.query("SELECT state,wait_event,left(query,80) AS query FROM pg_stat_activity WHERE application_name=$1 AND xact_start IS NOT NULL",[name])).rows;
+          if (!running.length || performance.now()>=until) break;
+        }
+        assert.deepEqual(running,[],'still running 15 s after the deadline');
       };
       try {
         for (const delay of [30,60,300,300]) {
@@ -54256,7 +54298,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // A query still executing on the server must stop too, not just lose its Promise.race.
         const client=await pool.connect();
         await client.query(`CREATE TEMP VIEW provider_pool_regions AS SELECT 'us-east-2'::text AS region,
-          '111122223333'::text AS aws_account_id,'ready'::text AS sending_state FROM pg_sleep(10)`);
+          '111122223333'::text AS aws_account_id,'ready'::text AS sending_state FROM pg_sleep(60)`);
         client.release();
         await resetSummary();
         await db.query("DELETE FROM health_alerts WHERE key='ses-unread:section'");
@@ -54264,7 +54306,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await assertSummary(); await assertStopped();
         const last=warn.mock.calls.map(c=>JSON.parse(String(c.arguments[0]))).filter(l=>l.code==='SES_HEALTH_UNREADABLE').at(-1);
         assert.equal(last?.cause,'Deadline'); assert.ok(done.ms<1800);
-        t.diagnostic(`SES capacity: ten-second SQL probe stopped, full tick ${done.ms} ms`);
+        t.diagnostic(`SES capacity: sixty-second SQL probe stopped, full tick ${done.ms} ms`);
       } finally { await pool.end(); }
     });
   });
