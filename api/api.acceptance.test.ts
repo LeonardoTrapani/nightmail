@@ -55,6 +55,40 @@ async function byoTemplates() {
 // The role's identity policy statements: inline policies, conditional ones (!If) included.
 const byoRoleStatements=(cfn:Json)=>cfn.Resources.Role.Properties.Policies.map((p:Json)=>Array.isArray(p)?p[1]:p).flatMap((p:Json)=>p.PolicyDocument.Statement) as IamStatement[];
 
+// Our own notices go through the content screen like any Hosted sender's mail (held-screen.ts sendSystemEmail), so one the
+// screen would refuse is one no customer ever gets. A new kind fails the type check here until it is listed.
+test('every customer notice passes the content screen it is sent through, on probation and off', async () => {
+  const [{ customerNotice }, { hostedCopy }, { gradeOf }] = await Promise.all([import('./src/auth/customer-notices.js'), import('./src/screening/screened-html.js'), import('./src/standing-model.js')]);
+  const at = new Date('2026-11-25T14:20:00Z'), domain = { id: 'dom_fixture', name: 'a.example' }, record = { type: 'CNAME', name: 'k._domainkey', value: 'k.dkim.amazonses.com' };
+  const card = (score: number, daily: number | null) => ({ score, grade: gradeOf(score), daily, at });
+  const notices = (workspace: string): Record<import('./src/auth/customer-notices.js').NoticeKind, import('./src/auth/customer-notices.js').NoticeInput[]> => ({
+    paused: [{ kind: 'paused', workspace }], restricted: [{ kind: 'restricted', workspace }], warned: [{ kind: 'warned', workspace }], limit_reached: [{ kind: 'limit_reached', workspace }],
+    resumed: [undefined, false, true].flatMap(limit => [false, true].map(marketingHeld => ({ kind: 'resumed' as const, workspace, limit, marketingHeld }))),
+    campaign_paused: ['', 'Autumn catalogue'].map(name => ({ kind: 'campaign_paused' as const, workspace, campaign: { id: 'cmp_fixture', name } })),
+    domain_unverified: [{ kind: 'domain_unverified', workspace, domain }], domain_released: [{ kind: 'domain_released', workspace, domain }],
+    domain_setup: [{ kind: 'domain_setup', workspace, domain, noDns: true, missing: [], total: 0, wrong: false, host: null, releasesAt: at },
+      ...[null, { name: 'Cloudflare', url: 'https://dash.cloudflare.com/' }].map(host => ({ kind: 'domain_setup' as const, workspace, domain, missing: [record], total: 4, wrong: true, host, releasesAt: at }))],
+    no_domain: [{ kind: 'no_domain', workspace }, { kind: 'no_domain', workspace, builtin: { name: 'w.example', scope: 'members', perDay: 100 } }],
+    // Without a card, and every card there is: each score at each daily limit that has a picture, and one that has none.
+    evaluation_finished: [...[true, false].map(limited => ({ kind: 'evaluation_finished' as const, workspace, limited })),
+      ...Array.from({ length: 101 }, (_, score) => [null, 100, 200, 500, 350].map(daily => ({ kind: 'evaluation_finished' as const, workspace, limited: daily !== null, score: card(score, daily) }))).flat()],
+    low_balance: [{ kind: 'low_balance', workspace, balance: '$4.20', emails: 12 }], out_of_credit: [null, at].map(receivingUntil => ({ kind: 'out_of_credit' as const, workspace, receivingUntil })),
+    recharge_failed: [{ kind: 'recharge_failed', workspace, last4: null, decline: 'declined', balance: '$1.00' }, { kind: 'recharge_failed', workspace, last4: '4242', decline: 'declined', taxLocation: true, balance: '$1.00' }],
+    receive_hold_soon: [null, at].map(holdAt => ({ kind: 'receive_hold_soon' as const, workspace, owed: '$1.84', since: holdAt, holdAt })), receive_held: [{ kind: 'receive_held', workspace, owed: '$1.84', since: null }],
+    credit_expiring: [null, at].map(expiresAt => ({ kind: 'credit_expiring' as const, workspace, amount: '$12.00', expiresAt })),
+    invitation: [{ kind: 'invitation', inviter: { email: 'a@a.example' }, role: 'member', expiresAt: at, acceptUrl: 'https://app.example/overview?invitation=x' }],
+    waitlist_admitted: [{ kind: 'waitlist_admitted' }], signin_link: [false, true].map(support => ({ kind: 'signin_link' as const, url: 'https://app.example/overview?link=x', minutes: 30, support })),
+  });
+  const refused: string[] = [];
+  for (const workspace of ['A', '', 'Northwind Trading Company of the Islands']) for (const [kind, inputs] of Object.entries(notices(workspace))) for (const input of inputs) {
+    assert.equal(input.kind, kind);
+    const notice = customerNotice('https://app.example', input);
+    for (const probation of [false, true]) try { hostedCopy(notice, probation); } catch (error) { refused.push(`${kind} (${probation ? 'probation' : 'off probation'}): ${(error as Error).message}`); }
+  }
+  assert.deepEqual([...new Set(refused)], []);
+  // The score card keeps both its pictures: the one for light mail clients and the one for dark.
+  assert.equal(customerNotice('https://app.example', { kind: 'evaluation_finished', workspace: 'A', limited: false, score: card(88, null) }).html.match(/<img /g)?.length, 2);
+});
 test('SES feedback forwarding backfill is read-only by default, tag scoped, paginated and idempotent', async t => {
   const { SESv2Client } = await import('@aws-sdk/client-sesv2'), { backfillFeedbackForwarding } = await import('./scripts/backfill-feedback-forwarding.js');
   const ses = new SESv2Client({ region:'us-east-2', credentials:{accessKeyId:'fixture',secretAccessKey:'fixture'} });

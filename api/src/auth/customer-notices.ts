@@ -1,6 +1,6 @@
 import { addresses, productName } from '../brand.js';
 import { wildcardMessage } from '../domains/dns-messages.js';
-import { SCORE_CARD, scoreCardPath, scoreTones } from '../standing/score-card.js';
+import { scoreCardPath, scoreTones } from '../standing/score-card.js';
 
 // Every email Nightmail sends a customer about their account, in one template. A notice is three short plain
 // paragraphs (what happened, what it means for their mail right now, what to do next), one link and one line saying
@@ -117,12 +117,17 @@ const DARK = '.nm-page{background-color:#181818!important;color:#ededed!importan
 // line says when they were read, which the picture can't carry (its address names only score, grade and state).
 const stateLine = (c: ScoreCard) => c.daily === null ? 'No daily limit' : `Daily limit of ${count(c.daily)} for now`;
 const limitNow = (c: ScoreCard) => c.daily === null ? 'No daily limit' : `A daily limit of ${count(c.daily)} recipients for now`;
+// The size the email shows the picture at (drawn larger, src/standing/score-card.ts SCORE_CARD, in the same shape): declared on each
+// picture and set nowhere in CSS. Our own mail goes through the content screen like any sender's, and a picture a style
+// can resize counts there as a full-width one (src/screening/screened-html.ts), which this email's few words can't carry.
+// 280 is the column of a 320 px screen (renderNotice's 20 px on each side): a picture that can't shrink must fit the narrowest.
+const CARD = { width: 280, height: 152 } as const;
 /** The card's words as the text part says them. */
 const cardText = (c: ScoreCard) => `Sender score: ${c.score} (grade ${c.grade}), ${limitNow(c).replace(/^./, x => x.toLowerCase())}\nAs of ${moment(c.at)}`;
 function cardHtml(c: ScoreCard, origin: string) {
   const light = scoreTones(c.score, 'light'), alt = escapeHtml(`Sender score ${c.score}, grade ${c.grade}. ${stateLine(c)}.`);
-  const lightPath = scoreCardPath(c.score, c.daily, 'light'), darkPath = scoreCardPath(c.score, c.daily, 'dark'), { width, height } = SCORE_CARD;
-  const img = (path: string, cls: string, hidden: boolean) => `<img class="${cls}" src="${escapeHtml(origin + path)}" width="${width}" height="${height}" alt="${alt}" style="${hidden ? 'display:none;mso-hide:all;' : 'display:block;'}width:100%;max-width:${width}px;height:auto;border:0;outline:none;text-decoration:none;border-radius:16px;font-family:${FONT};font-size:16px;line-height:24px;font-weight:600;color:${light.ink}">`;
+  const lightPath = scoreCardPath(c.score, c.daily, 'light'), darkPath = scoreCardPath(c.score, c.daily, 'dark'), { width, height } = CARD;
+  const img = (path: string, cls: string, hidden: boolean) => `<img class="${cls}" src="${escapeHtml(origin + path)}" width="${width}" height="${height}" alt="${alt}" style="${hidden ? 'display:none;mso-hide:all;' : 'display:block;'}border:0;outline:none;text-decoration:none;border-radius:16px;font-family:${FONT};font-size:16px;line-height:24px;font-weight:600;color:${light.ink}">`;
   // No picture for a limit no band sets (an operator's own): the cell says the facts in live text instead.
   const inside = lightPath && darkPath ? img(lightPath, 'nm-card-light', false) + img(darkPath, 'nm-card-dark', true)
     : `<p class="nm-card-ink" style="margin:0;padding:22px;font-size:16px;line-height:24px;font-weight:600;color:${light.ink}">${alt}</p>`;
