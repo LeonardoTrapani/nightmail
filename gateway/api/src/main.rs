@@ -1,6 +1,11 @@
 //! Nightmail's Rust API server. It answers the requests its route table owns; every other one passes through to the
 //! TypeScript API (api/src/server.ts).
 
+#[cfg(all(feature = "lab-loopback-classifier", not(debug_assertions)))]
+compile_error!(
+    "lab-loopback-classifier accepts a loopback classifier and must never be in a release build: use --profile lab"
+);
+
 mod admit;
 mod auth;
 // Some of both modules' accessors are read only by their tests.
@@ -40,6 +45,18 @@ const DRAIN: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     log::init(env::var("DEPLOY_SHA").ok().as_deref());
+    #[cfg(feature = "lab-loopback-classifier")]
+    {
+        let message = "this binary accepts a loopback classifier and must never run in production";
+        eprintln!("LAB_LOOPBACK_CLASSIFIER_BUILD: {message}");
+        log::write(
+            "error",
+            vec![
+                ("code", "LAB_LOOPBACK_CLASSIFIER_BUILD".into()),
+                ("message", message.into()),
+            ],
+        );
+    }
     // Once for the process: the database's TLS (db.rs) runs on it.
     tokio_rustls::rustls::crypto::ring::default_provider()
         .install_default()

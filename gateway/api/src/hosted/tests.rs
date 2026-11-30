@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::config::Invalid;
-use crate::screen::{Mail, Screening, Which, read_answer};
+use crate::screen::{Mail, Screening, Which};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -82,22 +82,21 @@ impl Script {
             Screening::Refused(failure) => Err(failure),
             Screening::Ask(screen) => {
                 self.asked.store(true, Ordering::SeqCst);
-                let classifier = classifiers.get(Which::Primary).unwrap();
                 let mut answers = Vec::new();
                 for window in 0..screen.windows() {
                     let score = self.scores.get(window).or(self.scores.last());
                     if !self.cached {
                         records.push(record(call, window, screen.windows(), score.is_some()));
                     }
-                    answers.push(score.and_then(|score| {
+                    answers.extend(score.and_then(|score| {
                         let body = format!("{{\"answers\":{{\"harm\":{{\"noul\":{score}}}}}}}");
-                        match read_answer(200, body.as_bytes(), classifier) {
-                            crate::screen::Answer::Scored(score) => Some(score),
-                            crate::screen::Answer::Unusable(_) => None,
-                        }
+                        screen.answer(window, Which::Primary, 200, body.as_bytes())
                     }));
                 }
-                Ok(screen.decide(screen.verdict(answers).as_ref()))
+                Ok(match screen.verdict(answers) {
+                    Some(verdict) => screen.decide(&verdict),
+                    None => screen.held(),
+                })
             }
         };
         Screened {
@@ -482,14 +481,14 @@ fn the_hosted_accounts_are_the_deployments() {
 fn the_flows_bound_is_the_classifiers_worst_case_and_the_statements_budget() {
     let seconds = |tenths: u64| Duration::from_millis(tenths * 100);
     for (limit, fallback, screening_tenths, whole) in [
-        (65_536, true, 35, 185),
-        (65_536, false, 20, 170),
+        (65_536, true, 125, 275),
+        (65_536, false, 80, 230),
         // The largest limit: a body is never over 64 KiB, so nine windows again.
-        (262_144, true, 35, 185),
-        (262_144, false, 20, 170),
+        (262_144, true, 125, 275),
+        (262_144, false, 80, 230),
         // The smallest: one window.
-        (4096, true, 15, 165),
-        (4096, false, 10, 160),
+        (4096, true, 45, 195),
+        (4096, false, 30, 180),
     ] {
         let screened = screening(limit, fallback);
         assert_eq!(screened, seconds(screening_tenths), "{limit} {fallback}");
@@ -643,20 +642,27 @@ fn a_sender_under_the_built_in_domain_or_mail_that_is_not_ascii_is_not_owned() {
 
 // ----- Refusals ------------------------------------------------------------------------------------------------------
 
-/// Every refusal TypeScript answers (refusals.json: 78 decisions and the two it does not know), byte for byte: status,
+/// Every refusal TypeScript answers (refusals.json: 164 decisions and the two it does not know), byte for byte: status,
 /// body and headers. No row is skipped: those whose request is not owned are rendered from their decision all the same.
 #[test]
 fn every_refusal_is_typescripts_own_answer() {
     let file = fixture("refusals.json");
     let settings = production();
     let rows = ["rows", "unknown"].map(|key| file[key].as_array().unwrap().clone());
-    assert_eq!((rows[0].len(), rows[1].len()), (78, 2));
+    assert_eq!((rows[0].len(), rows[1].len()), (164, 2));
     for row in rows.iter().flatten() {
         let name = format!("{} {}", row["code"], row["variant"]);
         let decision = row["decision"].as_object().unwrap();
         // The oversize rows' bodies are over 64 KiB: measured as they would be.
         let too_large = row["body"]["times"].as_u64().and_then(|times| {
-            let text = row["body"]["text"].as_str().unwrap().repeat(times as usize);
+            let text = row["body"]["text"].as_str().unwrap();
+            // Text this server screens none of (not ASCII) is measured as as many bytes that it does.
+            let text = if text.is_ascii() {
+                text.to_owned()
+            } else {
+                "x".repeat(text.len())
+            };
+            let text = text.repeat(times as usize);
             let mail = Mail {
                 from: "sender@hosted.example",
                 from_name: None,
@@ -666,7 +672,13 @@ fn every_refusal_is_typescripts_own_answer() {
             };
             Screenable::new(mail).unwrap().measure(65_536).too_large()
         });
-        let refused = refusal::refusal(decision, &settings, too_large);
+        let settings = match row["scope"].as_str() {
+            Some(scope) => &with(&[("NIGHTMAIL_BUILTIN_SEND_SCOPE", Some(scope))])
+                .unwrap()
+                .unwrap(),
+            None => &settings,
+        };
+        let refused = refusal::refusal(decision, settings, too_large);
         let id = RequestId::from_u128(1);
         let body = refused
             .failure
@@ -880,7 +892,7 @@ fn what_is_stored_and_answered_is_the_outcomes_own() {
                 region: "us-east-2",
             };
             let mail = Screenable::new(send.screened_mail()).unwrap();
-            let screened = script.screen(&mail, &content(&case), &call).result.unwrap();
+            let screened = script.screen(&mail, &content(&case), &call);
             let text = |value: &Value| value.as_str().unwrap().to_owned();
             let judged = match screened_row(&screened, send, ID) {
                 Ok(judged) => judged,

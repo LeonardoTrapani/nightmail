@@ -16,3 +16,11 @@ let_underscore_must_use = "deny"
 panic = "deny"
 todo = "deny"
 unwrap_used = "deny"
+
+# The only optimised build lab-loopback-classifier compiles in (api/Cargo.toml): main.rs refuses it without debug
+# assertions, which release builds never have. Overflow checks stay as release has them.
+[profile.lab]
+inherits = "release"
+debug-assertions = true
+overflow-checks = false
+strip = true

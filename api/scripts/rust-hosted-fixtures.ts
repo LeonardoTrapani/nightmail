@@ -8,6 +8,7 @@
 // As for the single send: the real createApp() answers each request with app.fetch over a fake db that records every
 // statement and returns crafted rows (send_admission's answers are the fake's, not Postgres's), and the classifier is a fake
 // globalThis.fetch. No database, no network. Configuration: the checked-in vars with made-up secrets (gaps, policy files).
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,8 @@ import { SingleSendInput, normalizeSender } from '../src/sending/schemas.js';
 import { RISKS, peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
 import { isBuiltinHost } from '../src/domains/builtin-domain.js';
 import { screenSnapshot } from '../src/screening/classifier.js';
+import { externalMcpGrant } from '../src/auth/oidc-resource.js';
+import { createAgentToken } from '../src/agent/token.js';
 import type { EmailSnapshot } from '../src/db/sending.js';
 
 type J = any; // eslint-disable-line @typescript-eslint/no-explicit-any -- generated data, checked by the generator's own assertions
@@ -38,6 +41,15 @@ function sortKeys(value: unknown): unknown {
   return value;
 }
 const stable = (value: unknown) => JSON.stringify(sortKeys(value), null, 2) + '\n';
+/** A list, or an object, marked for stableLined to write with one compact element (or key) a line. */
+class Lined { constructor(readonly value: J) {} }
+const lined = (value: J): J => new Lined(value);
+function stableLined(value: J) {
+  const marks: string[] = [], one = (x: J) => JSON.stringify(sortKeys(x));
+  const written = (v: J) => Array.isArray(v) ? '[\n' + v.map(x => ' ' + one(x)).join(',\n') + '\n]' : '{\n' + Object.keys(v).sort().map(k => ' ' + JSON.stringify(k) + ':' + one(v[k])).join(',\n') + '\n}';
+  const marked = (v: J): J => v instanceof Lined ? '\u0000' + (marks.push(written(v.value)) - 1) + '\u0000' : Array.isArray(v) ? v.map(marked) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, marked(x)])) : v;
+  return stable(marked(value)).replace(/"\\u0000(\d+)\\u0000"/g, (_, i: string) => marks[Number(i)]!);
+}
 // The head as JSON with one-space indents, but a contentPolicy table's rows one per line (as the vectors are).
 const ROWS = '"<rows, one per line>"';
 const prettyHead = (head: Record<string, J>) => !head.contentPolicy ? JSON.stringify(head, null, 1)
@@ -87,7 +99,10 @@ type Statement = { name: string; sql: string; params: unknown[] };
 // configured, us-east-2 on prod). failAdmission: the admission statement throws, as a failure inside the admit transaction does.
 type Scenario = { workspace: string; kind: 'shared' | 'byo'; poolTier: string | null; legacyNames: boolean; probation: string | null; region?: string; failAdmission?: boolean;
   /** The refusal send_admission answers, in the precheck or only in the admission; the eligibility statement's rows; statements that throw. */
-  decision?: { at: 'precheck' | 'admission'; value: J }; ineligible?: { at: 'eligibility' | 'admission'; rows: J[] }; failOn?: string[] };
+  decision?: { at: 'precheck' | 'admission'; value: J }; ineligible?: { at: 'eligibility' | 'admission'; rows: J[] }; failOn?: string[];
+  /** An approval-backed key (the credential's grant_id) or an agent token (token): the grant statement's row, or null for none. */
+  grant?: { id: string | null; row: J | null }; token?: string; permissions?: string[]; domains?: string[]; used?: number };
+const AGENT_TOKEN_ID = 'agt_' + 'f1'.repeat(16), GRANT_KEY = 'fixture_approval';
 const KEY_ID = 'key_hostedfixture', PERMISSIONS = ['send'], DOMAINS: string[] = [];
 const ACCOUNT = (config: Config) => config.platformAccount ?? '000000000000';
 function connectionOf(config: Config, s: Scenario) {
@@ -114,6 +129,8 @@ function nameOf(text: string): string {
   if (text.includes('FROM builtin_domains b WHERE b.workspace_id=') && text.includes('AS own')) return 'builtin-still-sends';
   if (text.includes('FROM workspace_members wm JOIN nightmail_users u')) return 'builtin-recipients';
   if (text.includes('builtin_parent p') && text.includes('AS waiting')) return 'builtin-setup';
+  if (text.includes('FROM nightmail_resource_grants g') && text.includes('FOR SHARE OF g, i, m, u')) return text.includes('FROM agent_tokens WHERE id') ? 'grant-agent-token' : 'grant';
+  if (text.includes('grant_id AS key_id') && text.includes('FROM agent_tokens')) return 'credential-agent-token';
   if (text.includes('INSERT INTO account_notices')) return 'limit-notice';
   if (text.includes('INSERT INTO jobs(id,type,workspace_id,payload)') && text.includes('hosted_allowance_read')) return 'limit-operator-card';
   throw new Error('A statement of the Hosted send that rust-hosted-fixtures.ts does not know: ' + text.slice(0, 120));
@@ -138,8 +155,10 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
       };
       const policy = () => JSON.parse(q.params.find((p): p is string => typeof p === 'string' && p.startsWith('{"limits":')) ?? '{}');
       switch (name) {
-        case 'credential': case 'credential-key': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, key_id: KEY_ID, permissions: PERMISSIONS, domains: DOMAINS, grant_id: null, agent_setup: false,
-          expires_at: null, revoked_at: null, revoked_via: null, ended: false, max_requests: config.apiRateLimitPerMinute, used: 1 }] };
+        case 'credential': case 'credential-key': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, key_id: KEY_ID, permissions: s.permissions ?? PERMISSIONS, domains: s.domains ?? DOMAINS, grant_id: s.grant?.id ?? null, agent_setup: false,
+          expires_at: null, revoked_at: null, revoked_via: null, ended: false, max_requests: config.apiRateLimitPerMinute, used: s.used ?? 1 }] };
+        case 'grant': case 'grant-agent-token': return { rows: s.grant?.row ? [s.grant.row] : [] };
+        case 'credential-agent-token': return { rows: [{ id: AGENT_TOKEN_ID, workspace_id: s.workspace, key_id: 'mcp_' + GRANT_KEY, max_requests: config.apiRateLimitPerMinute, used: s.used ?? 1 }] };
         case 'claim': return { rows: [{ state: null }] };
         case 'precheck': return { rows: [{ s: decided(policy()), probation: s.probation }] };
         case 'admission': case 'admission-counted': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, permissions: PERMISSIONS, domains: DOMAINS, used: 0, max_requests: 0, s: decided(policy()), ineligible: s.ineligible?.at === 'admission' ? s.ineligible.rows : null, max_send_rate: 14 }] };
@@ -213,7 +232,7 @@ async function send(config: Config, scenario: Scenario, body: string, key: strin
   const logs: J[] = [], hashed: string[] = [], lines: J[] = [];
   const restore = instrument(logs, hashed, lines);
   try {
-    const headers: Record<string, string> = { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key }) };
+    const headers: Record<string, string> = { authorization: 'Bearer ' + (scenario.token ?? TOKEN), 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key }) };
     const response = await app.fetch(new Request(config.publicUrl + PATH, { method: 'POST', headers, body }), runtime);
     const statementsAtResponse = statements.length;
     return { status: response.status, body: await response.text(), statements, requests: [...seen], timing: response.headers.get('server-timing'), logs, hashed, lines, headers: Object.fromEntries(response.headers), statementsAtResponse };
@@ -361,6 +380,76 @@ async function stageStatements(stage: Stage) {
   if (config.builtinDomain) await record('builtin sender, key', scenario(ws(stage, 'j')), 'hosted-key-j', score(0.01), JSON.stringify({ ...JSON.parse(BODY), from: 'sender@acme.' + config.builtinDomain }));
   return { config, texts, runs };
 }
+// The approval behind a credential: externalMcpGrant's statement on a send. c.key: the configuration's issuer; c.hash: the allowed
+// subjects as JSON; c.limit: the multi-tenant flag, 1 or 0.
+const grantTail = (c: Context): Place[] => [
+  { carries: "the approval: 'mcp_' and the grant key", from: 'credential result: grant_id (an API key), or the agent token: grant', check: is('mcp_' + GRANT_KEY) }, { carries: 'the account issuer', from: 'configuration: ACCOUNT_ISSUER', check: is(c.key) },
+  { carries: 'multi-tenant (a boolean)', from: 'configuration: MULTI_TENANT', check: is(c.limit === 1) }, { carries: 'the allowed subjects: a JSON array of strings ([] on Hosted)', from: 'configuration: AUTH_ALLOWED_SUBJECTS', check: is(c.hash) }];
+PLACES.grant = c => [{ carries: 'workspace id', from: 'credential result: workspace_id', check: is(c.workspace) }, ...grantTail(c)];
+PLACES['grant-agent-token'] = c => [{ carries: 'the agent token id', from: 'the agent token: id', check: is(AGENT_TOKEN_ID) }, { ...grantTail(c)[0]!, from: 'the agent token: grant' }, { ...grantTail(c)[0]!, from: 'the agent token: grant' }, ...grantTail(c).slice(1)];
+PLACES['credential-agent-token'] = () => [{ carries: 'max_requests: the minute budget', from: 'configuration API_RATE_LIMIT_PER_MINUTE', check: v => typeof v === 'number' }, { carries: 'the agent token id', from: 'the agent token: id', check: is(AGENT_TOKEN_ID) }, { carries: 'workspace id', from: 'grant-agent-token result: workspace_id', check: v => typeof v === 'string' && v.startsWith('ws_') },
+  { carries: 'the approval', from: 'the agent token: grant', check: is('mcp_' + GRANT_KEY) }, { carries: 'when the token expires, ISO 8601 with milliseconds', from: 'the agent token: exp', check: v => typeof v === 'string' && /Z$/.test(v) }, { carries: 'the token permissions as JSON', from: 'the agent token: permissions', check: json(v => Array.isArray(v)) }, { carries: 'the token sender domains as JSON', from: 'the agent token: domains', check: json(v => Array.isArray(v)) },
+  { carries: 'last_used_at: the server clock as ISO 8601 with milliseconds', from: 'server clock', check: v => typeof v === 'string' && /Z$/.test(v) }];
+const GRANT_STATEMENTS: Record<string, string> = {
+  grant: "externalMcpGrant (auth/oidc-resource.ts) with use lasting and the workspace as a string: an API key whose credential row has a grant_id (bearerActor, auth/keys.ts), after the credential statement charged the minute budget and before the body is read, so before the claim; final WHERE active",
+  'grant-agent-token': 'externalMcpGrant with use request and the agent-token form of the workspace: an agent token (nm_agent_...), before its credential statement; final WHERE expires_at > clock_timestamp()',
+  'credential-agent-token': "an agent token's credential and minute budget, after grant-agent-token",
+};
+async function grantRuns(stage: Stage) {
+  const config = loadConfig(stageEnv(stage)), texts = new Map<string, Statement>(), runs: Record<string, J> = {}, params: Record<string, Statement[]> = {};
+  let n = 0;
+  const row = (workspace: string, role: string, permissions: string[]) => ({ workspace_id: workspace, role, permissions, user_id: 'user_fixture' });
+  const record = async (label: string, key: boolean, more: (workspace: string) => Partial<Scenario>, body = BODY) => {
+    const workspace = ws(stage, 'grant', String(n++)), s = scenario(workspace, more(workspace)), run = await send(config, s, body, key ? 'hosted-grant-key' : null, score(0.01)), grantRow = s.grant?.row ?? null;
+    for (const st of run.statements) if (GRANT_STATEMENTS[st.name]) {
+      const before = texts.get(st.name), places = PLACES[st.name]!({ workspace, key: config.accountIssuer ?? null, hash: JSON.stringify(config.allowedSubjects), account: '', region: '', limit: config.multiTenant ? 1 : 0 });
+      if (before && before.sql !== st.sql) throw new Error(st.name + ' has two texts.');
+      if (places.length !== st.params.length) throw new Error(st.name + ' has ' + st.params.length + ' parameters, described ' + places.length + ': ' + JSON.stringify(st.params));
+      places.forEach((x, i) => { if (!x.check!(st.params[i])) throw new Error(st.name + ' $' + (i + 1) + ' is not ' + x.carries + ': ' + JSON.stringify(st.params[i])); });
+      texts.set(st.name, st);
+    }
+    const clean = (v: J) => JSON.parse(JSON.stringify(v).replaceAll(workspace, '<workspace>'));
+    params[label] = run.statements; const request = run.lines.find(l => l.event === 'request');
+    runs[label] = { key, grantRow: clean(grantRow), status: run.status, response: placeheld(run.body, (rowsOf(run) ?? []).map(r => r.id as string)), headers: statusHeaders(run), sequence: sequence(run), ...(body === BODY ? {} : { body }), ...(s.permissions ? { keyPermissions: s.permissions } : {}), ...(s.domains ? { keyDomains: s.domains } : {}), ...(request && run.status >= 400 ? { requestLog: { ...requestLine(run), principal: request.principal } } : {}) };
+    return { run, workspace };
+  };
+  const all = ['read', 'send', 'manage'], approval = (role: string, permissions: string[], more: Partial<Scenario> = {}) => (workspace: string) => ({ grant: { id: GRANT_KEY, row: row(workspace, role, permissions) }, ...more });
+  const none = (more: Partial<Scenario> = {}) => () => ({ grant: { id: GRANT_KEY, row: null }, ...more });
+  for (const key of [false, true]) {
+    const k = key ? ', key' : ', no key';
+    await record('owner' + k, key, approval('owner', all)); await record('admin' + k, key, approval('admin', all)); await record('member' + k, key, approval('member', all));
+    await record('no row' + k, key, none());
+  }
+  await record('owner, approval with manage only, key', true, approval('owner', ['manage'])); await record('owner, approval without manage, key', true, approval('owner', ['read', 'send'])); await record('owner, approval with no permissions, key', true, approval('owner', []));
+  await record('member, approval with manage only (nothing left after the role), key', true, approval('member', ['manage'])); await record('a row for another workspace, key', true, () => ({ grant: { id: GRANT_KEY, row: row('ws_' + '0'.repeat(32), 'owner', all) } }));
+  await record('owner, the key without send, key', true, approval('owner', all, { permissions: ['read'] })); await record('owner, the key with sender domains, key', true, approval('owner', all, { domains: ['hosted.example'] })); await record('owner, the key with manage, key', true, approval('owner', all, { permissions: ['read', 'send', 'manage'] }));
+  await record('no row, an invalid body, key', true, none(), '{'); await record('no row, over the minute budget, key', true, none({ used: config.apiRateLimitPerMinute + 1 })); await record('no row, a duplicate whose key is held (uncharged), key', true, none({ used: null as unknown as number }));
+  await record('the grant statement fails, key', true, approval('owner', all, { failOn: ['grant'] })); await record('owner, reject, key', true, approval('owner', all, { decision: { at: 'precheck', value: dayLimit() } }));
+  const ordinary = await record('an ordinary key, key', true, () => ({}));
+  const token = (permissions: string[], domains: string[] = []) => createAgentToken(config, { id: AGENT_TOKEN_ID, grant: 'mcp_' + GRANT_KEY, permissions: permissions as ('read' | 'send' | 'manage')[], domains, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const sendToken = await token(['send']), readToken = await token(['read']), manageToken = await token(['manage']), agent = (value: string, role: string, permissions: string[] | null) => (workspace: string) => ({ token: value, grant: { id: null, row: permissions && row(workspace, role, permissions) } });
+  await record('agent token, owner, no key', false, agent(sendToken, 'owner', all)); await record('agent token, owner, key', true, agent(sendToken, 'owner', all)); await record('agent token, member, key', true, agent(sendToken, 'member', all)); await record('agent token, no row, key', true, agent(sendToken, 'owner', null));
+  await record('agent token without send, owner, key', true, agent(readToken, 'owner', all)); await record('agent token with manage, the approval without it, key', true, agent(manageToken, 'member', all)); await record('agent token over the minute budget, key', true, w2 => ({ ...agent(sendToken, 'owner', all)(w2), used: config.apiRateLimitPerMinute + 1 }));
+  // What later statements carry, with the run's own values held: the same as an ordinary key's but for the agent token's actor.
+  const later = (label: string, workspace: string) => {
+    const digest = /"digest":"[0-9a-f]{64}"/g, at = params[label]!.findIndex(s => s.name === 'claim');
+    return params[label]!.slice(at).filter(s => s.params.length && !s.name.startsWith('screen-calls')).map(s => ({ name: s.name, params: s.params.map(v => typeof v !== 'string' ? v : v.startsWith('{"limits":') ? '<the policy, as ' + s.name + ' of any run>' : v.replaceAll(workspace, '<workspace>').replace(/email_[0-9a-f]{32}/g, 'email_<ID>').replace(digest, '"digest":"<digest>"')) }));
+  };
+  const places: Record<string, string> = {}; Object.keys(runs).forEach((label, i) => { places[label] = ws(stage, 'grant', String(i)); });
+  const of = (label: string) => later(label, places[label]!), base = of('an ordinary key, key'), differ = (label: string) => of(label).flatMap((s, i) => s.params.flatMap((v, j) => JSON.stringify(v) === JSON.stringify(base[i]?.params[j]) ? [] : [{ statement: s.name, n: j + 1, ordinary: base[i]?.params[j], here: v }]));
+  if (ordinary.workspace !== places['an ordinary key, key']) throw new Error('the grant runs are not numbered as recorded.');
+  if (differ('owner, key').length || differ('admin, key').length) throw new Error('an approval-backed key sends other parameters than an ordinary key: ' + JSON.stringify(differ('owner, key')));
+  return { texts, runs, later: { ordinary: base, differences: Object.fromEntries(['owner, key', 'admin, key', 'owner, the key with sender domains, key', 'owner, the key with manage, key', 'agent token, owner, key'].map(label => [label, differ(label)])) } };
+}
+/** rolePermissions through externalMcpGrant itself: what an approval's permissions come to for each role. */
+async function rolePermissionsTable(config: Config) {
+  const out: J[] = [], all = ['read', 'send', 'manage'];
+  for (const role of ['owner', 'admin', 'member']) for (let mask = 0; mask < 8; mask++) {
+    const permissions = all.filter((_, i) => mask & (1 << i)), runtime = { config, db: { execute: async () => ({ rows: [{ workspace_id: 'ws_1', role, permissions, user_id: 'user_fixture' }] }) } } as unknown as Runtime, actor = await externalMcpGrant(runtime, 'mcp_' + GRANT_KEY, 'ws_1', undefined, 'lasting');
+    out.push({ role, approval: permissions, acts: actor && actor.permissions, receivingConsent: actor && actor.receivingConsent, apiKeyWorks: !!actor?.permissions.includes('manage') });
+  }
+  return out;
+}
 const HOOK = 'https://hooks.slack.com/made-up-fixture-webhook';
 /** A daily limit as hosted_allowance answers it (400_new_sender_start.sql hosted_allowance_read's keys): 500 recipients, all used. */
 const allowance = (more: J = {}) => ({ cap: 500, marketingCap: 450, marketingDayCap: 450, used: 500, resetAt: '2026-11-30T10:00:00+00:00', nextChangeAt: '2026-11-30T10:00:00+00:00', marketingHourCap: 125, marketingHourUsed: 0, marketingHourResetAt: '2026-11-29T16:00:00+00:00',
@@ -442,20 +531,39 @@ async function statementFiles(singleNoKey: string) {
       ...placeholders.map(x => '-- $' + x.n + ' ' + (x.cast ? '::' + x.cast : '(no cast: sent as text)') + ': ' + x.carries + ' (from ' + x.from + ')'), st.sql].join('\n') + '\n';
     return { name, when, file: 'statements/' + name + '.sql', placeholders };
   });
-  files[DIR + '/manifest.json'] = stable({
+  measuring = true; // checked, not counted in classifier.json's request.classifiers.*.sent.requests
+  const grants = await grantRuns('prod'), grantsDev = await grantRuns('dev');
+  measuring = false;
+  const grantEntries = Object.entries(GRANT_STATEMENTS).map(([name, when]) => {
+    const st = grants.texts.get(name)!, places = PLACES[name]!({ workspace: '', key: null, hash: '', account: '', region: '', limit: 0 });
+    if (grantsDev.texts.get(name)?.sql !== st.sql) throw new Error(name + ' differs between the prod and dev vars.');
+    const placeholders = places.map((x, i) => ({ n: i + 1, cast: castOf(st.sql, i + 1), carries: x.carries, from: x.from })), returns = /SELECT ([a-z_]+(?:, [a-z_]+)*) FROM locked/.exec(st.sql)?.[1]?.split(', ');
+    if (name !== 'credential-agent-token' && !returns) throw new Error(name + ': the returned columns are not readable.');
+    files[DIR + '/statements/' + name + '.sql'] = ['-- Generated by \'' + COMMAND + "' (in api/) from TypeScript's Hosted send by an approval-backed credential on the production vars; do not edit.",
+      '-- ' + name + ': ' + when + '. Transaction: none (autocommit).', ...(returns ? ['-- returns: ' + returns.join(', ') + ' (at most one row)'] : []),
+      ...placeholders.map(x => '-- $' + x.n + ' ' + (x.cast ? '::' + x.cast : '(no cast: sent as text)') + ': ' + x.carries + ' (from ' + x.from + ')'), st.sql].join('\n') + '\n';
+    return { name, when, file: 'statements/' + name + '.sql', ...(returns ? { returns } : {}), placeholders };
+  });
+  files[DIR + '/manifest.json'] = stableLined({
+    recordedGrant: {
+      note: "an API key made by an MCP approval has a grant_id (the credential statement's mail_grant_objects join); bearerActor then runs grant, with the key id 'mcp_' + grant_id, and answers 401 AUTH_INVALID unless a row comes back for the key's workspace whose permissions, cut to the role's, include manage (so a member's approval never does). Such a key is never remembered for the one-statement path",
+      order: 'API key: credential (the minute budget is charged there, and stays charged when the grant refuses), grant, then the body, the claim and the rest; a refusal makes no claim and releases none. Agent token: grant-agent-token, then credential-agent-token (so a refusal by the grant charges nothing)',
+      actor: "the actor is the key's own: keyId the key id, permissions and domains the key's (not the approval's), credential 'apiKey', plus grantId (without 'mcp_'), receivingConsent and userId, which no later statement of a send carries; an agent token's actor has keyId 'mcp_' + the grant key, credential 'agentToken' and the token's permissions and domains (later.differences, checked)",
+      prodDev: 'identical statement texts with the prod and dev vars (checked); the issuer parameter differs', statements: lined(grantEntries), runs: lined(grants.runs), later: { ordinary: lined(grants.later.ordinary), differences: lined(grants.later.differences) }, rolePermissions: lined(await rolePermissionsTable(prod.config)),
+    },
     recordedSideEffects: {
       note: 'a SEND_LIMIT_REACHED refusal of the day window (admission.ts admitted sets limitReachedFor; the hour window, marketing only, does not) runs these in app.onError (app.ts:490-493), awaited one after the other before the response is written, on the Worker and on Node alike; with a key the claim is released first',
       before: 'checked: every statement of every run below had run when app.fetch answered, and none followed',
       failure: 'a statement that fails is swallowed: the same 429 is answered, the other one still runs, and one warn line is logged (logs: NOTICE_NOT_QUEUED, OPERATOR_ALERT_NOT_QUEUED)',
       webhook: 'OPERATOR_SLACK_WEBHOOK_URL only decides whether limit-operator-card runs: neither it nor anything derived from it is in a statement or a parameter (checked)',
-      prodDev: 'identical statement texts with the prod and dev vars (checked)', statements: sideEffects, runs: limits.runs,
+      prodDev: 'identical statement texts with the prod and dev vars (checked)', statements: lined(sideEffects), runs: lined(limits.runs),
     },
-    recordedNotOwned: { note: "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)", statements: notOwned },
+    recordedNotOwned: { note: "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)", statements: lined(notOwned) },
     generated: COMMAND + ' (in api/); do not edit',
     configuration: 'the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)',
-    statements: entries,
+    statements: lined(entries),
     transactions: { admit: ['BEGIN', 'admission | admission-counted', 'claim-complete', 'COMMIT'], 'screen-calls': ['BEGIN', 'screen-calls-settings', 'screen-calls-insert', 'COMMIT'] },
-    recorded: Object.fromEntries(Object.entries(prod.runs).map(([k, v]) => [k, v])),
+    recorded: lined(prod.runs),
     singleSendTail: { admission: "equal to statement-nokey.sql's text after renumbering", 'admission-counted': 'the same plus the screen_counted CTE (INSERT INTO hosted_screen_hourly), same parameters' },
     prodDev: 'identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)',
     notRecorded: [
@@ -486,9 +594,9 @@ async function policyFiles(settings: J) {
         : { vars: Object.fromEntries(names.filter(n => n in vars).sort().map(n => [n, vars[n]])), secrets: names.filter(n => n in SECRETS).sort(), unset: names.filter(n => !(n in vars) && !(n in SECRETS)).sort() };
     }
     const withJevf = loadConfig(stageEnv(stage, { JEVF_API_KEY: 'fixture-jevf-key' }));
-    files[DIR + '/policy-' + stage + '.json'] = stable({
+    files[DIR + '/policy-' + stage + '.json'] = stableLined({
       generated: COMMAND + ' (in api/); do not edit', vars: STAGES[stage],
-      policy, sources, note: "sources: for each key, the settings policy.json's settings name for it that this vars file sets (with their values), the secrets among them and the ones it leaves unset",
+      policy: lined(policy), sources: lined(sources), note: "sources: for each key, the settings policy.json's settings name for it that this vars file sets (with their values), the secrets among them and the ones it leaves unset",
       screen: { jevfKeyUnbound: redactScreen(config.screen), jevfKeyBound: redactScreen(withJevf.screen) },
       secrets: Object.fromEntries(Object.entries(SECRETS).map(([k, v]) => [k, v.decides])), gaps: GAPS,
     });
@@ -947,13 +1055,17 @@ function requestFacts(m: Awaited<ReturnType<typeof measureClassifier>>) {
 // Each body is the HTTP 200 answer of a real run (Jev alone). A body is text (its UTF-8 bytes), bytes, or a recipe (pieces, each
 // text repeated), which every body over 2 KiB must be.
 type Piece = [text: string, times: number];
-type ParseRow = { name: string; body: string | Buffer | Piece[] };
+// appended: a row of the second half of parseRows, written without text (its hex is the body).
+type ParseRow = { name: string; body: string | Buffer | Piece[]; appended?: boolean };
 const bytesOf = (body: ParseRow['body']) => typeof body === 'string' ? Buffer.from(body) : Array.isArray(body) ? Buffer.concat(body.map(([text, times]) => Buffer.from(text.repeat(times)))) : body;
 /** The exact decimal digits of k / 2^e, for 0 <= k / 2^e < 10 (the rounding rows' halfway points). */
 function exactDecimal(k: bigint, e: number) { const digits = (k * 5n ** BigInt(e)).toString().padStart(e + 1, '0'); return digits.slice(0, digits.length - e) + '.' + digits.slice(digits.length - e); }
+const parseAliases: Record<string, string> = {};
 function parseRows(): ParseRow[] {
-  // Two groups may reach the same bytes: the first name stays.
-  const rows: ParseRow[] = [], had = new Set<string>(), add = (name: string, body: ParseRow['body']) => { const hex = bytesOf(body).toString('hex'); if (!had.has(hex)) { had.add(hex); rows.push({ name, body }); } };
+  // Two groups may reach the same bytes: the first name stays and the other is listed as its alias.
+  const rows: ParseRow[] = [], had = new Map<string, string>(), add = (name: string, body: ParseRow['body']) => { const hex = bytesOf(body).toString('hex'), first = had.get(hex); if (first === undefined) { had.set(hex, name); rows.push({ name, body, appended }); } else if (first !== name) parseAliases[name] = first; };
+  for (const k of Object.keys(parseAliases)) delete parseAliases[k];
+  let appended = false;
   const raw = (...parts: (string | number[])[]) => Buffer.concat(parts.map(x => typeof x === 'string' ? Buffer.from(x) : Buffer.from(x)));
   const V = harm('0.1'), K = '"answers":{"harm":{"noul":0.1}}', beside = (x: string) => '{' + x + ',' + K + '}', value = (s: string) => beside('"x":' + s);
   // Whitespace: space, tab, LF and CR only.
@@ -1088,6 +1200,64 @@ function parseRows(): ParseRow[] {
   const fill = (extra: number) => CAP - Buffer.byteLength(K) - Buffer.byteLength('{"x":"",}') - extra;
   add('size: exactly the cap, one long string', [['{"x":"', 1], ['p', fill(0)], ['",' + K + '}', 1]]); add('size: one byte under the cap', [['{"x":"', 1], ['p', fill(1)], ['",' + K + '}', 1]]); add('size: exactly the cap, trailing spaces', [[V, 1], [' ', CAP - V.length]]); add('size: exactly the cap, leading spaces', [[' ', CAP - V.length], [V, 1]]);
   add('size: exactly the cap, escapes', [['{"x":"', 1], ['\\n', Math.floor(fill(0) / 2)], ['p', fill(0) % 2], ['",' + K + '}', 1]]); add('size: exactly the cap, the score last and cut', [['{"x":"', 1], ['p', fill(-1)], ['",' + K, 1]]); add('size: one byte over the cap', [['{"x":"', 1], ['p', fill(-1)], ['",' + K + '}', 1]]); add('size: 2,000 digits in the score', [['{"answers":{"harm":{"noul":0.', 1], ['1', 2000], ['}}}', 1]]);
+  // ----- More rows, appended: what a hand-written reader gets wrong (numbers, strings and escapes first) -----
+  appended = true;
+  const twice = (n: string) => { add('number: ' + n, harm(n)); add('number beside: ' + n, value(n)); };
+  // Exponents past 32 and 64 bits (a wrapping or saturating exponent reads some of these as a score).
+  for (const n of ['1e2147483647', '1e2147483648', '1e4294967295', '1e4294967296', '1e9223372036854775808', '1e18446744073709551616', '1e-2147483648', '1e-2147483649', '1e-4294967296', '1e-18446744073709551616', '-1e4294967296', '-1e-4294967296', '0.1e4294967297', '7e4294967295', '7e-4294967297', '7e18446744073709551615', '0e4294967296', '0e-4294967296', '0e99999999999999999999', '-0.0e99999999999999999999', '-0e-99999999999999999999', '0.000e-99999999999999999999']) twice(n);
+  for (const n of ['0E+00', '0e-00', '0.00e+00', '-0E-0', '-0.000e+5', '0.000', '1e00000000000000000000000001', '1e-00000000000000000000000001', '10e-0000000001', '70000e-00005', '1e-323', '-1e-323', '-4.9e-324', '-2.4703282292062327e-324', '-2.4703282292062328e-324', '2.5e-324', '7.4e-324', '7.5e-324', '0.1e-322', '4.9406564584124654e-324', '1.0e-0', '0.07E+01', '0.00000000000000000000000000000000000000007e40', '7000000000000000000000000000000000000000e-40',
+    '0.1e', '0.1E+', '0.1e-', '0.1-', '0.1+', '1-', '1+1', '0.1.', '1e5e5', '1e+-1', '1e-+1', '1e++1', '-0.', '-.', '-.1', '-e1', 'e1', 'E1', '-1e', '0e', '0e+', '0E-', '00e1', '0x', '0X1p-1', '0.1\\u0031', '"0.1', '0.1"', '0b', "0'1", '1,0', '−0.1', '0．1', '۰.1', '0.1​', '0­.1', '0.1L', '0.1d', '0.1F', '1e1e', '1.2.3', '.', '+', 'e', '- ', '-\t0.1', '0 .1', '0.\n1', '1e\t0', '1_000', '0.1_0', '1e1_0', '$0.1', '10%', '1/2', 'inf', 'nan', '-inf', '+Infinity', 'Infinity0', '1#INF', '0.1;', '(0.1)', '0.1]', '0.1,', ',0.1', ':0.1']) add('number: ' + JSON.stringify(n).slice(1, -1), harm(n));
+  for (const n of ['0.1e', '1e+', '0.', '-.5', '00', '-00', '1e5e5', '0x1F', '.5', 'Infinity', '1_0', '1e400000000000000000000', '-0.0', '0e-0', '1E+2', '1e-2', '[1,2.5e3,-0]', '[01]', '[1.]', '[-]', '[+1]']) add('number beside: ' + n, value(n));
+  // Halfway points written long: a reader that keeps only some digits rounds these the other way. Zeros and nines are pieces.
+  const S0 = '{"answers":{"harm":{"noul":', S1 = '}}}';
+  const longHalf = (name: string, t: string, sign = '') => { for (const digits of [800, 1000, 2000]) {
+    const fill = digits - (t.length - t.indexOf('.') - 1), head = S0 + sign;
+    add('number: ' + name + ', ' + digits + ' digits, exactly', [[head + t, 1], ['0', fill], [S1, 1]]); add('number: ' + name + ', ' + digits + ' digits, one above', [[head + t, 1], ['0', fill - 1], ['1' + S1, 1]]);
+    add('number: ' + name + ', ' + digits + ' digits, one below', [[head + t.slice(0, -1) + String(Number(t.at(-1)) - 1), 1], ['9', fill], [S1, 1]]);
+  } };
+  const m07 = BigInt(0.7 * 2 ** 53), m05 = BigInt(0.5 * 2 ** 54);
+  longHalf('halfway below 0.7 again', exactDecimal(2n * m07 - 1n, 54)); longHalf('halfway above 0.7 again', exactDecimal(2n * m07 + 1n, 54)); longHalf('halfway below 0.5 again', exactDecimal(2n * m05 - 1n, 55)); longHalf('halfway above 0.5 again', exactDecimal(2n * BigInt(0.5 * 2 ** 53) + 1n, 54)); longHalf('halfway above 1 again', exactDecimal((1n << 53n) + 1n, 53));
+  // The same as an integer and an exponent.
+  for (const [n, t] of [['below 0.7', exactDecimal(2n * m07 - 1n, 54)], ['below 0.5', exactDecimal(2n * m05 - 1n, 55)]] as const) { const d = t.slice(2), fill = 800 - d.length;
+    add('number: halfway ' + n + ' as an integer and e-800, exactly', [[S0 + d, 1], ['0', fill], ['e-800' + S1, 1]]); add('number: halfway ' + n + ' as an integer and e-800, one above', [[S0 + d, 1], ['0', fill - 1], ['1e-800' + S1, 1]]); add('number: halfway ' + n + ' as an integer and e-800, one below', [[S0 + d.slice(0, -1) + '4', 1], ['9', fill], ['e-800' + S1, 1]]); }
+  // The subnormal halfway points in full: 2^-1075 (between 0 and 5e-324) and 3 * 2^-1075 (between 5e-324 and 1e-323).
+  for (const [n, k] of [['2^-1075', 1n], ['3 * 2^-1075', 3n]] as const) for (const sign of ['', '-']) {
+    const t = exactDecimal(k, 1075).slice(2), zeros = /^0*/.exec(t)![0].length, d = t.slice(zeros), head: Piece[] = [[S0 + sign + '0.', 1], ['0', zeros]], name = 'number: ' + sign + n + ' in full';
+    add(name + ', exactly', [...head, [d + S1, 1]]); add(name + ', a digit above', [...head, [d + '1' + S1, 1]]); add(name + ', a digit below', [...head, [d.slice(0, -1) + '49' + S1, 1]]);
+    if (!sign) { add(name + ', as a mantissa and an exponent', harm(d[0] + '.' + d.slice(1) + 'e-' + (zeros + 1))); add(name + ', as a mantissa and an exponent, a digit above', harm(d[0] + '.' + d.slice(1) + '1e-' + (zeros + 1))); }
+  }
+  // The answer's look-alikes in strings, objects and arrays.
+  const FAKE = '{"answers":{"harm":{"noul":0.9}}}', fakeText = JSON.stringify(FAKE), A = '"answers":{"harm":{"noul":0.1}}';
+  for (const [n, t] of [['in a string before', '{"x":' + fakeText + ',' + A + '}'], ['in a string after', '{' + A + ',"x":' + fakeText + '}'], ['in a key before', '{' + fakeText + ':1,' + A + '}'], ['in a key after', '{' + A + ',' + fakeText + ':1}'], ['in an object before', '{"x":' + FAKE + ',' + A + '}'], ['in an object after', '{' + A + ',"x":' + FAKE + '}'], ['in an array before', '{"x":[' + FAKE + '],' + A + '}'], ['in an array after', '{' + A + ',"x":[' + FAKE + ']}'],
+    ['in an object, the real one missing', '{"x":' + FAKE + '}'], ['in an array, the real one missing', '{"x":[' + FAKE + ']}'], ['in a string, the real one missing', '{"x":' + fakeText + '}'], ['an object named answers in answers', '{"answers":{"answers":{"harm":{"noul":0.9}},"harm":{"noul":0.1}}}'], ['harm in an object beside harm', '{"answers":{"x":{"harm":{"noul":0.9}},"harm":{"noul":0.1}}}'], ['harm in an object after harm', '{"answers":{"harm":{"noul":0.1},"x":{"harm":{"noul":0.9}}}}'], ['noul in an object beside noul', '{"answers":{"harm":{"x":{"noul":0.9},"noul":0.1}}}'], ['noul in an object after noul', '{"answers":{"harm":{"noul":0.1,"x":{"noul":0.9}}}}'], ['noul in an array beside noul', '{"answers":{"harm":{"x":[{"noul":0.9}],"noul":0.1}}}'],
+    ['harm beside answers', '{"harm":{"noul":0.9},' + A + '}'], ['noul beside harm', '{"answers":{"noul":0.9,"harm":{"noul":0.1}}}'], ['model in an object', '{"x":{"model":"inner"},' + A + '}'], ['model in a string', '{"x":"\\"model\\":\\"inner\\"",' + A + '}'], ['braces and quotes in a string', '{"x":"}{][,:\\"",' + A + '}'], ['the key in a value', '{"x":"answers","y":"harm","z":"noul",' + A + '}']] as const) add('look-alike: ' + n, t);
+  for (const [n, t] of [['the second key escaped', '{"model":"first","mod\\u0065l":"second",' + K + '}'], ['the first key escaped', '{"mod\\u0065l":"first","model":"second",' + K + '}'], ['valid, then one outside the pattern', '{"model":"first","model":"jev 2",' + K + '}'], ['valid, then null', '{"model":"first","model":null,' + K + '}'], ['valid, then 101 characters', '{"model":"first","model":"' + 'm'.repeat(101) + '",' + K + '}'], ['valid, then an object', '{"model":"first","model":{},' + K + '}'], ['one outside the pattern, then valid', '{"model":"jev 2","model":"second",' + K + '}'], ['around the answers', '{"model":"first",' + K + ',"model":"second"}']] as const) add('duplicate key: model: ' + n, t);
+  add('duplicate key: answers: 1 two thousand times, then valid', [['{', 1], ['"answers":1,', 2000], [K + '}', 1]]); add('duplicate key: answers: valid, then 1 two thousand times', [['{' + K, 1], [',"answers":1', 2000], ['}', 1]]);
+  // Backslashes and quotes.
+  for (const n of [1, 2, 3, 4, 5, 6, 7]) { const b = '\\'.repeat(n); add('backslashes: ' + n + ' in a value', value('"' + b + '"')); add('backslashes: ' + n + ' in a key', beside('"' + b + '":1')); add('backslashes: a and ' + n + ' in a value', value('"a' + b + '"')); add('backslashes: ' + n + ' and an escaped quote in a value', value('"' + b + '\\""')); add('backslashes: ' + n + ' in model', beside('"model":"jev' + b + '"')); }
+  for (const n of [1000, 1001]) add('backslashes: ' + n + ' in a value', [['{"x":"', 1], ['\\', n], ['",' + K + '}', 1]]);
+  for (const [n, s] of [['an escaped quote', 'a\\"b'], ['an escaped quote first', '\\"a'], ['an escaped quote last', 'a\\"'], ['only an escaped quote', '\\"'], ['an escaped backslash', 'a\\\\b'], ['an escaped backslash last', 'a\\\\'], ['an escaped backslash and quote', '\\\\\\"'], ['\\u0022', '\\u0022'], ['\\u005c', '\\u005c'], ['\\u005c and a letter', '\\u005cn'], ['\\u005cu0061', '\\u005cu0061'], ['\\u005C\\u0022', '\\u005C\\u0022'], ['a colon', 'a:b'], ['a comma', 'a,b'], ['braces', '{}[]'], ['an escaped newline', '\\n'], ['\\u002c\\u0022answers\\u0022\\u003a1', '\\u002c\\u0022answers\\u0022\\u003a1']] as const) { add('escape in a key: ' + n, beside('"' + s + '":1')); add('escape in a value: ' + n, value('"' + s + '"')); }
+  add('escape in a key: answers and \\u0022', '{"answers\\u0022":{"harm":{"noul":0.1}}}'); add('escape in a key: \\u0000 and answers', '{"\\u0000answers":{"harm":{"noul":0.1}}}'); add('escape in a key: \\a for answers', '{"\\answers":{"harm":{"noul":0.1}}}'); add('escape in a key: \\x61 for a', '{"\\x61nswers":{"harm":{"noul":0.1}}}'); add('escape in a key: \\n for n in noul', '{"answers":{"harm":{"\\noul":0.1}}}'); add('escape in a key: \\u0061 doubled backslash', '{"\\\\u0061nswers":{"harm":{"noul":0.1}}}');
+  for (const [n, t] of [['after a backslash', '{"x":"\\'], ['after \\u', '{"x":"\\u'], ['after \\u0', '{"x":"\\u0'], ['after \\u004', '{"x":"\\u004'], ['after \\u0041', '{"x":"\\u0041'], ['after a high and a backslash', '{"x":"\\ud83d\\'], ['after a high and \\u', '{"x":"\\ud83d\\u'], ['after a high and \\ude0', '{"x":"\\ud83d\\ude0'], ['after the opening quote of a key', '{"'], ['after a key', '{"x"'], ['after the comma', '{"x":1,'], ['after a minus', '{"x":-'], ['after a point', '{"x":0.'], ['after an e', '{"x":1e'], ['after tru', '{"x":tru'], ['after an opening bracket', '{"x":['], ['after a comma in an array', '{"x":[1,'], ['after all but the last brace', V.slice(0, -1) + ' ']] as const) add('cut: ' + n, t);
+  const badBytes: [string, number[]][] = [['0x80', [0x80]], ['0xFF', [0xff]], ['0xC3', [0xc3]], ['a valid e acute', [0xc3, 0xa9]], ['a truncated three-byte sequence', [0xe2, 0x82]], ['a CESU-8 surrogate', [0xed, 0xa0, 0xbd]], ['past U+10FFFF', [0xf4, 0x90, 0x80, 0x80]], ['an overlong n (0xC1 0xAE)', [0xc1, 0xae]], ['an overlong quote', [0xc0, 0xa2]]];
+  for (const [n, b] of badBytes) { add('UTF-8: ' + n + ' right after a backslash in a value', raw('{"x":"\\', b, '",' + K + '}')); add('UTF-8: ' + n + ' right after a backslash in a key', raw('{"\\', b, '":1,' + K + '}')); add('UTF-8: ' + n + ' right after two backslashes', raw('{"x":"\\\\', b, '",' + K + '}')); add('UTF-8: ' + n + ' inside \\u', raw('{"x":"\\u00', b, '1",' + K + '}')); add('UTF-8: ' + n + ' right after an opening quote', raw('{"x":"', b, '",' + K + '}')); }
+  // Literals.
+  for (const n of ['truee', 'falsee', 'fals', 'null0', 'nulll', 'tru', 'true1', 'true"x"', 'true[', 'nullnull', '-null', '-true', '0null', 't', 'f', 'n', 'null.', 'n ull', 'tr\\u0075e', 'True', 'TRUE', 'Null', 'NULL', 'False', 'nan', 'NaN', 'none', 'None', 'undefined', 'true false', 'null-', 'nulĺ', 'ｔrue', '"true', 'true"', 'yes', '[true,fals]', '[nul]', '{"a":tru}', '{"a":nulll}']) add('literal: ' + JSON.stringify(n).slice(1, -1), value(n));
+  for (const n of ['truee', 'nulll', 'tru', 'nul', '0.1true', '0.1null', 'null0.1']) add('literal as noul: ' + n, harm(n));
+  // Every control character raw in a string and in a key.
+  for (let c = 0; c <= 0x20; c++) { const h = '0x' + (c < 0x20 ? c : 0x7f).toString(16).padStart(2, '0').toUpperCase(), ch = String.fromCharCode(c < 0x20 ? c : 0x7f); add('control: raw ' + h + ' in a string', value('"' + ch + '"')); if (c < 4 || c > 0x1d) add('control: raw ' + h + ' in a key', beside('"' + ch + '":1')); if (c < 4 || c === 9 || c === 10 || c === 0x20) add('control: raw ' + h + ' after a backslash', value('"\\' + ch + '"')); }
+  for (const [n, t] of [['first in the answers key', '{"﻿answers":{"harm":{"noul":0.1}}}'], ['inside the answers key', '{"ans﻿wers":{"harm":{"noul":0.1}}}'], ['last in the answers key', '{"answers﻿":{"harm":{"noul":0.1}}}'], ['first in the noul key', '{"answers":{"harm":{"﻿noul":0.1}}}'], ['before the score', harm('﻿0.1')], ['inside the score', harm('0.﻿1')], ['after the score', harm('0.1﻿')], ['in model', beside('"model":"﻿jev"')], ['after the colon', '{"answers":﻿{"harm":{"noul":0.1}}}'], ['between two texts of whitespace', ' ﻿ ' + V], ['after the text and a space', V + ' ﻿']] as const) add('BOM: ' + n, t);
+  // Whitespace in empty containers and in each gap between two tokens.
+  for (const [n, c] of [['a space', ' '], ['a tab', '\t'], ['LF', '\n'], ['CR', '\r'], ['all four', ' \t\n\r'], ['FF', '\f'], ['NBSP', ' ']] as const) { add('whitespace: ' + n + ' in an empty object', value('{' + c + '}')); add('whitespace: ' + n + ' in an empty array', value('[' + c + ']')); add('whitespace: ' + n + ' in answers as an empty object', '{"answers":{' + c + '}}'); }
+  const tokens = ['{', '"answers"', ':', '{', '"harm"', ':', '{', '"noul"', ':', '0.1', '}', '}', ',', '"a"', ':', '[', '1', ',', 'null', ']', '}'];
+  for (let i = 1; i < tokens.length; i++) for (const [n, c] of [['the four', ' \t\n\r'], ['FF', '\f']] as const) add('whitespace: ' + n + ' in gap ' + i + ', after ' + tokens[i - 1], tokens.slice(0, i).join('') + c + tokens.slice(i).join(''));
+  for (const [n, t] of [['a trailing comma in answers', '{"answers":{"harm":{"noul":0.1},}}'], ['a leading comma in answers', '{"answers":{,"harm":{"noul":0.1}}}'], ['a leading comma in harm', '{"answers":{"harm":{,"noul":0.1}}}'], ['two commas in answers', '{"answers":{"x":1,,"harm":{"noul":0.1}}}'], ['a trailing comma and a space in answers', '{"answers":{"harm":{"noul":0.1}, }}'], ['nul for null beside the answer', value('nul')], ['a missing value in answers', '{"answers":{"x":,"harm":{"noul":0.1}}}'], ['a missing colon in harm', '{"answers":{"harm":{"noul" 0.1}}}'], ['a comma for the colon', '{"answers",{"harm":{"noul":0.1}}}'], ['a colon for the comma', '{"x":1:"answers":{"harm":{"noul":0.1}}}'], ['a bare string in an object', '{"x"}'], ['a number and a colon in an object', '{0:' + V + '}'], ['a string after the score', '{"answers":{"harm":{"noul":0.1""}}}'], ['an object after the score', '{"answers":{"harm":{"noul":0.1{}}}}'], ['a trailing comma in the empty array', value('[,]')], ['nested empty containers', value('[[],{},[{}],{"a":[]}]')], ['a trailing comma in a nested array', value('[[1,],2]')], ['a trailing comma in a nested object', value('{"a":{"b":1,}}')], ['an extra closing bracket', value('[1]]')], ['an extra closing brace', value('{}}')]] as const) add('structure: ' + n, t);
+  // UTF-8 at its edges, in strings.
+  for (const [n, b] of [['overlong U+0000 in three bytes', [0xe0, 0x80, 0x80]], ['overlong U+07FF in three bytes', [0xe0, 0x9f, 0xbf]], ['overlong U+0000 in four bytes', [0xf0, 0x80, 0x80, 0x80]], ['overlong U+FFFF in four bytes', [0xf0, 0x8f, 0xbf, 0xbf]], ['overlong U+007F (0xC1 0xBF)', [0xc1, 0xbf]], ['U+D800 as CESU-8', [0xed, 0xa0, 0x80]], ['U+DBFF as CESU-8', [0xed, 0xaf, 0xbf]], ['U+DC00 as CESU-8', [0xed, 0xb0, 0x80]], ['U+DFFF as CESU-8', [0xed, 0xbf, 0xbf]], ['U+0080, valid', [0xc2, 0x80]], ['U+07FF, valid', [0xdf, 0xbf]], ['U+0800, valid', [0xe0, 0xa0, 0x80]], ['U+D7FF, valid', [0xed, 0x9f, 0xbf]], ['U+E000, valid', [0xee, 0x80, 0x80]], ['U+FFFF, valid', [0xef, 0xbf, 0xbf]], ['U+10000, valid', [0xf0, 0x90, 0x80, 0x80]], ['U+10FFFF, valid', [0xf4, 0x8f, 0xbf, 0xbf]], ['U+110000', [0xf4, 0x90, 0x80, 0x80]], ['a six-byte sequence', [0xfc, 0x84, 0x80, 0x80, 0x80, 0x80]], ['0xC0 alone', [0xc0]], ['0xC1 alone', [0xc1]], ['0xE0 alone', [0xe0]], ['0xF0 0x90 alone', [0xf0, 0x90]], ['0xF0 0x90 0x80 alone', [0xf0, 0x90, 0x80]], ['a lead byte and an ASCII letter', [0xe2, 0x41]], ['a lead byte and another lead byte', [0xc3, 0xc3]], ['four continuation bytes', [0x80, 0x81, 0xbe, 0xbf]]] as [string, number[]][])
+    { add('UTF-8 edge: ' + n, raw('{"x":"a', b, 'b",' + K + '}')); add('UTF-8 edge: ' + n + ', then the closing quote', raw('{"x":"', b, '",' + K + '}')); }
+  for (let b = 0xf5; b <= 0xff; b++) { const h = '0x' + b.toString(16).toUpperCase(); add('UTF-8 edge: lead byte ' + h + ' alone', raw('{"x":"a', [b], 'b",' + K + '}')); add('UTF-8 edge: lead byte ' + h + ' and three continuation bytes', raw('{"x":"a', [b, 0x80, 0x80, 0x80], 'b",' + K + '}')); }
+  // Whole texts cut short or run on, at the top level.
+  for (const t of ['-0', '1.', '1e', '1e+', '0.1x', '-', '"\\', '"\\u00', '"a', '"a"b', '"a" "b"', 'truefalse', 'null ', ' null', '[1,]', '[,1]', '[1 2]', '{"a"}', '{"a":}', '{a:1}', '{"a":1,}', '{"a":1 "b":2}', '[[[]]', '[]]', '{}}', '\\u007b\\u007d', '[1]x', '{}null', '0{}', '""0']) add('top level: ' + t, t);
   return rows;
 }
 /** What the text holds that some JSON parsers refuse: container depth, a number literal past the double range, a lone surrogate. */
@@ -1103,6 +1273,12 @@ function parseTraits(text: string) {
   return { depth: deepest, overflow, loneSurrogate };
 }
 const PARSE_ROWS_MARK = '"<parse rows, one per line>"';
+/** Every row read by JSON.parse in a Node of its own with a JavaScript stack of that many KB: which parse, and how deep a plain
+ *  recursion gets there (so a limit that is not in force shows). */
+function parsedUnder(stackKb: number, bodies: Buffer[]) {
+  const child = "const list=JSON.parse(require('fs').readFileSync(0,'utf8'));let d=0;try{(function r(){d++;r()})()}catch{}const parses=list.map(b=>{try{JSON.parse(Buffer.from(b,'base64').toString());return 1}catch(e){if(!(e instanceof SyntaxError))throw e;return 0}});process.stdout.write(JSON.stringify({d,parses}))";
+  return JSON.parse(execFileSync(process.execPath, ['--stack-size=' + stackKb, '-e', child], { input: JSON.stringify(bodies.map(b => Buffer.from(b).toString('base64'))), maxBuffer: 1 << 26 }).toString()) as { d: number; parses: number[] };
+}
 async function parseTable(prod: Config) {
   const specs = parseRows(), rows: J[] = [], names = new Set<string>(), hexes = new Map<string, string>(), jev = prod.screen!.jev;
   measuring = true; // these requests are checked like any other, not counted in request.classifiers.*.sent.requests
@@ -1125,7 +1301,7 @@ async function parseTable(prod: Config) {
       const line = run.logs.find(l => l.code === 'CONTENT_SCREEN_CALL'), verdict = rowsOf(run)?.[0]?.snapshot.screenVerdict, mail = outcomeOf(run);
       if (mail !== (!ok ? 'held' : noul >= jev.threshold ? 'rejected' : 'passed')) throw new Error(label + ': the mail is ' + mail);
       const row: J = { name: spec.name, outcome: call!.outcome, parses };
-      if (recipe) Object.assign(row, { recipe, sha256: createHash('sha256').update(body).digest('hex'), length: body.length }); else { row.hex = hex; if (Buffer.from(text).equals(body)) row.text = text; }
+      if (recipe) Object.assign(row, { recipe, sha256: createHash('sha256').update(body).digest('hex'), length: body.length }); else { row.hex = hex; if (!spec.appended && Buffer.from(text).equals(body)) row.text = text; }
       const validUtf8 = Buffer.from(text).equals(body);
       if (!validUtf8) row.invalidUtf8 = true;
       if (parses) { const t = parseTraits(text); if (t.depth >= 100) row.depth = t.depth; if (t.overflow) row.overflow = true; if (t.loneSurrogate) row.loneSurrogate = true; }
@@ -1139,27 +1315,32 @@ async function parseTable(prod: Config) {
       rows.push(row);
     }
   } finally { measuring = false; }
+  const bodies = specs.map(x => bytesOf(x.body)), small = parsedUnder(200, bodies), usual = parsedUnder(984, bodies);
+  if (small.d >= usual.d / 2) throw new Error('responses.parse: --stack-size=200 did not shorten the stack: ' + small.d + ' and ' + usual.d + ' calls.');
+  rows.forEach((r, i) => { if (!!small.parses[i] !== r.parses || !!usual.parses[i] !== r.parses) throw new Error('responses.parse ' + JSON.stringify(r.name) + ': JSON.parse answers differently under another stack size.'); });
   if (rows.length < 300) throw new Error('responses.parse has ' + rows.length + ' rows.');
   const strict = rows.filter(r => r.parses && !r.invalidUtf8), count = (test: (r: J) => boolean) => strict.filter(test).length;
   const deep = (r: J) => r.depth > 127, at = (r: J) => r.depth > 128;
   return { rows, table: {
     fields: {
       about: 'how TypeScript reads a classifier answer: each row is the body of an HTTP 200 answer, sent through the real code path with Jev alone (the send of responses.requestBody, no Idempotency-Key); outcome is the call record\'s. The generator works out JSON.parse(Buffer.from(hex, "hex").toString()), parsed?.answers?.harm?.noul and parsed?.model apart from the run and checks that the run agrees. These runs\' requests are checked but not counted in request.classifiers.*.sent.requests',
-      hex: 'the body\'s bytes; absent with a recipe', text: 'the body as text, when it is valid UTF-8 (a leading BOM is kept in it) and there is no recipe', recipe: 'for bodies over 2 KiB and the nesting rows: [[text, times], ...], the body being each text repeated times times, in order, as UTF-8; sha256 (of the bytes) and length (bytes) come with it and the generator checks that the recipe rebuilds the bytes',
+      hex: 'the body\'s bytes; absent with a recipe', text: 'the body as text, when it is valid UTF-8 (a leading BOM is kept in it) and there is no recipe; left out, to keep the file small, on every row after "size: 2,000 digits in the score", whose hex is the body', recipe: 'for bodies over 2 KiB and the nesting rows: [[text, times], ...], the body being each text repeated times times, in order, as UTF-8; sha256 (of the bytes) and length (bytes) come with it and the generator checks that the recipe rebuilds the bytes',
       outcome: 'ok or invalid; an invalid answer holds the mail', parses: 'whether JSON.parse accepts the decoded text (from the expression; the run cannot tell a text that does not parse from one that parses without a score)',
       score: 'ok rows: the score as the run stored it, a JSON number, and scoreText the shortest string that reads back to it; a score of -0 is valid and stored as 0 (JSON.stringify), so both are 0', model: 'ok rows: the model the verdict names (the answer\'s, or the configured one)', mail: 'ok rows: passed, or rejected when score >= the Jev threshold (0.7, reject mode)',
       traits: 'on rows that parse: depth (nested containers, from 100 up), overflow (a number literal past the double range), loneSurrogate (a string or key with one after unescaping); invalidUtf8 (any row: the bytes are not valid UTF-8, which TypeScript reads as U+FFFD)',
-      nesting: 'depth is no limit within the cap: JSON.parse answered every row alike (the deepest is counts.deepest) with node --stack-size=200 and 984 on Node 24.16.0, the version CI pins (checked by hand when these rows were added, reading each row back from this file)',
+      nesting: 'depth is no limit within the cap (the deepest row that parses is counts.deepest): every generation reads every row with JSON.parse in a Node started with --stack-size=200 and in one with --stack-size=984, and fails unless both agree with parses, no error but a SyntaxError appears, and a plain recursion in the first gets less than half as deep (so the smaller stack is in force)',
+      aliases: 'names whose bytes another row already has, and that row\'s name',
       over: 'the one row over 32,768 bytes is invalid because reading stops, whatever JSON.parse would say',
     },
     counts: { rows: rows.length, ok: rows.filter(r => r.outcome === 'ok').length, invalid: rows.filter(r => r.outcome === 'invalid').length, parses: rows.filter(r => r.parses).length, parsesAsStrictJson: strict.length, deepest: Math.max(...rows.map(r => r.depth ?? 0)),
       strictJsonRefusedBy: { note: 'rows whose bytes are strict RFC 8259 JSON that JSON.parse accepts, refused by a parser with the named limit', nestingOver127: count(deep), nestingOver128: count(at), loneSurrogates: count(r => !!r.loneSurrogate), overflowingNumbers: count(r => !!r.overflow), anyWithNestingOver127: count(r => deep(r) || r.loneSurrogate || r.overflow), anyWithNestingOver128: count(r => at(r) || r.loneSurrogate || r.overflow), anyWithNestingOver128AndOk: count(r => (at(r) || r.loneSurrogate || r.overflow) && r.outcome === 'ok') } },
+    aliases: parseAliases,
     rows: PARSE_ROWS_MARK.slice(1, -1),
   } };
 }
 async function classifierFile(prod: Config) {
   const table = await responseTable(prod), failover = await failoverTable(), parse = await parseTable(prod), measured = await measureClassifier(prod), facts = requestFacts(measured);
-  return stable({
+  return stableLined({
     generated: COMMAND + ' (in api/); do not edit',
     request: {
       method: 'POST', url: 'the classifier endpoint (Jev: JEV_ENDPOINT, default https://api.typesafe.ai/v1/systemone; JevF: JEVF_ENDPOINT)', redirect: 'manual: a 3xx is a failure, never followed',
@@ -1170,30 +1351,32 @@ async function classifierFile(prod: Config) {
       ...facts,
     },
     score: 'answers.harm.noul: a finite JSON number in [0, 1]; anything else is invalid. The verdict model is the answer\'s model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the configured model. Flagged when score >= threshold (Jev 0.70, JevF 0.50 by default); rejected when flagged and (required or JEV_SCREEN_MODE=reject)',
-    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table, parse: parse.table, requestBody: requestBody(),
+    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table: lined(table), parse: parse.table, requestBody: requestBody(),
       logs: 'table[].logs and failover cases[].logs: the CONTENT_* lines TypeScript logged, in order, with their deterministic fields: one CONTENT_SCREEN_CALL per request (warn unless ok) and, for held mail, CONTENT_SCREEN_HELD with the last failure\'s message; table[].call and failover cases[].callRecords: the content_screen_calls row each request still writes, failed ones included, with its outcome (ok, timeout, network, invalid, http_<status>)' },
     failover: {
       rule: 'with a JevF key, a JevF failure fails over to Jev (the same request body but for model) when it is a timeout, a network failure, an invalid answer, or HTTP 401, 402, 403, 429, 451 or >= 500; any other failure (other 3xx and 4xx) holds the mail without asking Jev. Each window fails over on its own.',
       breakerRule: 'one breaker per (primary, endpoint, model) per process: 3 tripping failures in a row (every failover failure but HTTP 451) open it; while open (60 s) windows go straight to Jev; then one probe: success closes it, failure opens it for 60 s more. A non-failover failure counts as a success (resets the count); HTTP 451 leaves the count as it was.',
       concurrency: 'JevF as primary: Jev as the fallback keeps the window concurrency (4 per message); with Jev primary and JevF fallback, at most min(2, JEVF_MAX_CONCURRENCY) failover requests at once per runtime',
-      ...failover, configuration: { ...failover.configuration, ...measured.numbers },
+      ...failover, cases: lined(failover.cases), breaker: lined(failover.breaker), configuration: { ...failover.configuration, ...measured.numbers },
     },
     outOfScope: 'batch sends: after 4 unavailable answers in a row (BATCH_SCREEN_CONCURRENCY) the rest of the batch is held without asking (front-door.ts); a single send makes one task, so it never applies',
   }).replace(PARSE_ROWS_MARK, () => '[\n' + parse.rows.map(r => '        ' + JSON.stringify(sortKeys(r))).join(',\n') + '\n      ]');
 }
 
 // ----- 6. Refusals (refusals.json) ---------------------------------------------------------------------------------------
-type Decision = { code: string; variant: string; value: J; body?: J; byoAtAdmission?: boolean };
+type Decision = { code: string; variant: string; value: J; body?: J; byoAtAdmission?: boolean; scope?: 'anyone'; defensive?: string };
 const billingGate = (availableUc: string, requiredUc: string, more: J = {}) => ({ mode: 'prepaid', enforcement: 'enforce', balanceUc: availableUc, promoUc: '0', openUc: '0', availableUc, freeSentLeft: 0, freeReceivedLeft: 0, monthCostUc: '0', monthWouldBeUc: '0', unpaidSince: null,
   receiveHold: false, receiveHeld: false, canRecharge: false, thresholdUc: '0', ok: false, enforced: true, requiredUc, ...more });
 /** Every decision send_admission can return refused that refusal() handles, with realistic detail fields. */
-function decisions(builtinHost: string): Decision[] {
+function decisions(builtinHost: string, caps: Record<'members' | 'anyone', { perMinute: number; perDay: number }>): Decision[] {
   const out: Decision[] = [], add = (code: string, variant: string, more: J = {}, rest: Partial<Decision> = {}) => out.push({ code, variant, value: { billing: null, ...more, allowed: false, code }, ...rest });
   const own = { from: 'sender@' + builtinHost }, at = '2026-11-30T10:00:00.123456+00:00', item = { item: 0 }, host = { item: 0, host: builtinHost };
   for (const [n, a, r] of [['empty', '0', '40000'], ['negative', '-1234567890', '40000'], ['a fraction of a cent left', '39999', '40000'], ['a large requirement', '250000000', '98765432100'], ['one micro-cent', '1', '2'], ['a negative fraction', '-1', '40000'], ['minus a whole dollar', '-100000000', '100000000'], ['thousands', '-123456789012345', '123456789012345']] as const) add('BALANCE_EXHAUSTED', n, { billing: billingGate(a, r) });
   const why = ['Hosted sending is paused while we review this workspace.', 'Too many bounces: 5.2% of 1,000.', 'Quote " backslash \\ slash / <b>and &, é, 😀\nline   tab\t', ''];
-  add('HOSTED_SENDING_PAUSED', 'no reason', { reason: null }); for (const [i, reason] of why.entries()) add('HOSTED_SENDING_PAUSED', 'reason ' + (i + 1), { reason }); add('HOSTED_SENDING_PAUSED', 'the connection is paused', { ...item, reason: why[0] });
-  add('HOSTED_SENDING_PAUSED', 'shadow billing would refuse too', { reason: null, billing: billingGate('-5', '40000', { enforcement: 'shadow', enforced: false }) });
+  const NO_REASON = { defensive: 'the SQL answers this code only with a reason (501_marketing_ramp.sql:363, 444: IS NOT NULL)' };
+  add('HOSTED_SENDING_PAUSED', 'no reason', { reason: null }, NO_REASON); for (const [i, reason] of why.entries()) add('HOSTED_SENDING_PAUSED', 'reason ' + (i + 1), { reason }); add('HOSTED_SENDING_PAUSED', 'the connection is paused', { ...item, reason: why[0] });
+  add('HOSTED_SENDING_PAUSED', 'shadow billing would refuse too', { reason: null, billing: billingGate('-5', '40000', { enforcement: 'shadow', enforced: false }) }, NO_REASON);
+  add('HOSTED_SENDING_PAUSED', 'a reason, shadow billing would refuse too', { reason: why[0], billing: billingGate('-5', '40000', { enforcement: 'shadow', enforced: false }) });
   add('MARKETING_HELD', 'no reason', { reason: null }); add('MARKETING_HELD', 'a reason', { reason: 'A campaign bounced at 6%.' });
   const ten = { to: Array.from({ length: 10 }, (_, i) => 'reader' + i + '@example.net') };
   add('SEND_LIMIT_REACHED', 'day', { window: 'day', reserved: false, allowance: allowance(), incoming: 1, marketing: 0 }); add('SEND_LIMIT_REACHED', 'day, nothing expires', { window: 'day', reserved: false, allowance: allowance({ resetAt: null }), incoming: 1, marketing: 0 });
@@ -1209,9 +1392,40 @@ function decisions(builtinHost: string): Decision[] {
   add('SENDER_REGION_MISMATCH', 'only', item, { body: { region: 'us-west-2' } }); add('CONNECTION_REQUIRED', 'regional', { ...item, regional: true }); add('CONNECTION_REQUIRED', 'not regional', { ...item, regional: false });
   add('TENANT_NOT_READY', 'being set up', { ...item, failed: false }); add('TENANT_NOT_READY', 'failed', { ...item, failed: true }); add('TENANT_NOT_READY', 'no state', { ...item, failed: null }); add('BULK_DMARC_REQUIRED', 'only', { ...item, host: 'sub.hosted.example' });
   for (const c of ['HOSTED_AUTO_PAUSE_REQUIRED', 'CAMPAIGN_PENDING_LIMIT_EXCEEDED', 'SENDER_BINDING_CHANGED', 'NOT_FOUND', 'CAMPAIGN_ARCHIVED', 'CAMPAIGN_LOCKED']) add(c, 'only');
-  add('BUILTIN_DOMAIN_RECIPIENT', 'only', host, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'minute', { ...host, window: 'minute', cap: 10, resetAt: at }, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'day', { ...host, window: 'day', cap: 100, resetAt: at }, { body: own });
+  add('BUILTIN_DOMAIN_RECIPIENT', 'only', host, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'minute', { ...host, window: 'minute', cap: caps.members.perMinute, resetAt: at }, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'day', { ...host, window: 'day', cap: caps.members.perDay, resetAt: at }, { body: own });
   for (const field of ['from', 'campaign', 'scheduledAt', 'kind', 'attachments']) add('BUILTIN_DOMAIN_UNSUPPORTED', field, { ...host, field }, { body: own });
   add('BUILTIN_DOMAIN_UNAVAILABLE', 'only', host, { body: own }); add('BUILTIN_DOMAIN_REVOKED', 'only', host, { body: own }); add('OWN_DOMAIN_VERIFIED', 'only', { item: 0, host: 'own.example', builtin: builtinHost }, { body: own });
+  // The rows from here on only vary what the formatters read, so their allowance and billing hold just those keys (fields.brief).
+  const briefGate = (availableUc: string, requiredUc: string) => ({ mode: 'prepaid', enforcement: 'enforce', enforced: true, ok: false, availableUc, requiredUc });
+  const briefAllowance = (more: J = {}) => ({ cap: 500, marketingCap: 450, used: 500, resetAt: '2026-11-30T10:00:00+00:00', ...more }), hourly = (more: J = {}) => briefAllowance({ used: 0, marketingHourCap: 125, marketingHourUsed: 0, marketingHourResetAt: '2026-11-29T16:00:00+00:00', ...more });
+  // Every branch of the formatters. formatUsd: 4 decimals when 0 < |v| < 1,000,000 micro-cents, else 2, rounded half up, grouped.
+  for (const v of ['4999', '5000', '14999', '15000', '994999', '995000', '999999', '1000000', '1499999', '1500000', '99499999', '99500000', '99999499999', '99999500000', '99999999499999', '99999999500000', '9223372036854775807']) add('BALANCE_EXHAUSTED', 'required ' + v + ', available minus that', { billing: briefGate('-' + v, v) });
+  for (const v of ['999999', '1000000', '995000', '1500000', '99999500000']) add('BALANCE_EXHAUSTED', 'available ' + v, { billing: briefGate(v, '9000000000000') });
+  add('BALANCE_EXHAUSTED', 'nothing required, in debt', { billing: briefGate('-1000000', '0') });
+  // Counts: used is grouped, the limits are not; a whole-hour reset in each month (and on each weekday), another year, a leap day.
+  for (const used of [0, 1, 999, 1000, 999999, 1000000, 1234567890]) add('SEND_LIMIT_REACHED', 'day, used ' + used, { window: 'day', reserved: false, allowance: briefAllowance({ cap: used, marketingCap: used, used, resetAt: null }), incoming: 1, marketing: 0 });
+  for (const cap of [999, 1000, 1000000]) { add('SEND_LIMIT_REACHED', 'day, the reserve at ' + cap, { window: 'day', reserved: true, allowance: briefAllowance({ cap: 2000000, marketingCap: cap, used: cap }), incoming: 10, marketing: 10 }, { body: ten }); add('SEND_LIMIT_REACHED', 'hour, a limit of ' + cap, { window: 'hour', allowance: hourly({ marketingHourUsed: cap, marketingHourCap: cap }), incoming: 10, marketing: 10 }, { body: ten }); }
+  add('SEND_LIMIT_REACHED', 'hour, some used', { window: 'hour', allowance: hourly({ marketingHourUsed: 1241, marketingHourCap: 1250 }), incoming: 10, marketing: 10 }, { body: ten }); add('SEND_LIMIT_REACHED', 'hour, exactly the limit', { window: 'hour', allowance: hourly({ marketingHourUsed: 25, marketingHourCap: 25 }), incoming: 25, marketing: 25 }, { body: { to: Array.from({ length: 25 }, (_, i) => 'reader' + i + '@example.net') } });
+  add('SEND_LIMIT_REACHED', 'day, exactly the limit', { window: 'day', reserved: false, allowance: briefAllowance({ cap: 10, marketingCap: 10, used: 1, resetAt: null }), incoming: 10, marketing: 0 }, { body: ten });
+  const times = ['2026-12-31T23:00:00+00:00', '2027-01-01T00:00:00+00:00', '2027-02-03T04:00:00+00:00', '2028-02-29T12:00:00+00:00', '2027-06-14T13:00:00+00:00'];
+  // Times with a fraction, as the database's clock has them.
+  const fractions = ['2027-03-09T09:00:00.5+00:00', '2027-04-30T10:00:00.1+00:00', '2027-05-01T01:00:00.0004+00:00', '2027-07-04T22:00:59.9995+00:00', '2027-08-11T11:00:00.000999+00:00', '2027-09-30T20:59:59.999999+00:00', '2027-10-05T05:00:00.12+00:00', '2027-11-11T18:00:00+00:00', '2026-12-31T23:59:59.999999+00:00', '2027-01-01T00:00:00.000001+00:00'];
+  const everyTime = [...times, ...fractions].map(x => new Date(x));
+  if (new Set(everyTime.map(x => x.getUTCMonth())).size !== 12 || new Set(everyTime.map(x => x.getUTCDay())).size !== 7) throw new Error('refusals: the reset times miss a month or a weekday.');
+  for (const resetAt of times) add('SEND_LIMIT_REACHED', 'day, resets ' + resetAt, { window: 'day', reserved: false, allowance: briefAllowance({ resetAt }), incoming: 1, marketing: 0 });
+  add('SEND_LIMIT_REACHED', 'hour, resets in another year', { window: 'hour', allowance: hourly({ marketingHourUsed: 125, marketingHourResetAt: '2027-01-01T00:00:00+00:00' }), incoming: 10, marketing: 10 }, { body: ten });
+  for (const x of fractions) add('BUILTIN_DOMAIN_LIMIT', 'minute, resets ' + x, { ...host, window: 'minute', cap: caps.members.perMinute, resetAt: x }, { body: own });
+  for (const x of ['2027-07-04T22:00:59.9995+00:00', '2026-12-31T23:59:59.999999+00:00', '2027-01-01T00:05:00+00:00']) add('RAMP_LIMIT_REACHED', 'now, opens ' + x, { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: x, retryAfter: 59 });
+  add('BUILTIN_DOMAIN_LIMIT', 'day, resets in another year', { ...host, window: 'day', cap: caps.members.perDay, resetAt: '2027-01-01T00:00:00.25+00:00' }, { body: own });
+  for (const k of [999, 1000, 1000000]) { add('RAMP_LIMIT_REACHED', 'now, ' + k + ' fit', { scheduled: false, step: 5, steps: 5, cap: k, used: 0, fits: k, marketing: k + 1, backlog: null, budget: null, resetAt: at, retryAfter: 3600 }); add('RAMP_LIMIT_REACHED', 'scheduled, over the step of ' + k, { scheduled: true, step: 3, steps: 5, cap: k, used: 0, fits: k, marketing: k + 1, backlog: 0, budget: 24 * k, resetAt: at, retryAfter: 60 });
+    if (k !== 1000000) add('RAMP_LIMIT_REACHED', 'scheduled, a backlog of ' + k, { scheduled: true, step: 3, steps: 5, cap: k, used: 0, fits: k, marketing: 1, backlog: k, budget: k, resetAt: at, retryAfter: 60 }); add('SCHEDULED_EMAIL_LIMIT_EXCEEDED', 'a limit of ' + k, { cap: k }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'an override of ' + k, { cap: k }); }
+  add('RAMP_LIMIT_REACHED', 'now, what is asked fits', { scheduled: false, step: 1, steps: 5, cap: 250, used: 0, fits: 250, marketing: 250, backlog: null, budget: null, resetAt: at, retryAfter: 60 }, { defensive: 'the SQL answers it only when more is asked than fits' });
+  for (const [n, retryAfter] of [['0', 0], ['a fraction', 0.2], ['negative', -5]] as const) add('RAMP_LIMIT_REACHED', 'now, retry after ' + n, { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: at, retryAfter }, { defensive: 'the SQL answers a whole number of at least 1' });
+  add('RAMP_LIMIT_REACHED', 'now, retry after a day', { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: at, retryAfter: 86400 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'an override of none', { cap: 0 });
+  // The other send scope, whose numbers and words the built-in refusals take from the configuration.
+  for (const window of ['minute', 'day'] as const) add('BUILTIN_DOMAIN_LIMIT', window + ', anyone scope', { ...host, window, cap: window === 'minute' ? caps.anyone.perMinute : caps.anyone.perDay, resetAt: at }, { body: own, scope: 'anyone' });
+  add('BUILTIN_DOMAIN_UNSUPPORTED', 'from, anyone scope', { ...host, field: 'from' }, { body: own, scope: 'anyone' });
+  for (const [n, text] of [['999 bytes over', 'x'.repeat(65_536 + 999)], ['1,000 bytes over', 'x'.repeat(65_536 + 1000)], ['1,200,000 bytes', '€'.repeat(400_000)]] as const) add('CONTENT_TOO_LARGE_TO_SCREEN', n, item, { body: { text }, byoAtAdmission: true });
   // Content TypeScript found itself: the error it kept is thrown as found.
   add('INVALID_CONTENT', 'too many headers', item, { body: { headers: Array.from({ length: 15 }, (_, i) => ({ name: 'X-Fixture-' + i, value: String(i) })), unsubscribe: { url: 'https://example.com/u' } } });
   add('CONTENT_TOO_LARGE_TO_SCREEN', 'one byte over', item, { body: { text: 'x'.repeat(65_537) }, byoAtAdmission: true }); add('CONTENT_TOO_LARGE_TO_SCREEN', 'well over', item, { body: { text: 'y'.repeat(99_999) }, byoAtAdmission: true });
@@ -1237,11 +1451,13 @@ function casesOf(file: string, from: string, to: string) {
 /** The codes the latest definition of a SQL function returns. */
 function sqlCodes(fn: string) {
   const starts = new RegExp('CREATE (OR REPLACE )?FUNCTION ' + fn + '\\('), read = (f: string) => readFileSync(API + 'migrations/' + f, 'utf8');
-  const file = readdirSync(API + 'migrations').filter(f => f.endsWith('.sql')).sort().filter(f => starts.test(read(f))).at(-1)!, source = read(file), a = source.search(starts), body = source.slice(a, source.indexOf('END $$;', a));
+  const file = readdirSync(API + 'migrations').filter(f => /^\d+_.*\.sql$/.test(f)).sort((a, b) => parseInt(a, 10) - parseInt(b, 10) || (a < b ? -1 : 1)).filter(f => starts.test(read(f))).at(-1)!, source = read(file), a = source.search(starts), body = source.slice(a, source.indexOf('END $$;', a));
   return { file, codes: [...new Set([...body.matchAll(/'code','([A-Z_]+)'/g)].map(m => m[1]!))].sort() };
 }
 async function refusalsFile(prod: Config) {
-  const builtinHost = 'acme.' + prod.builtinDomain, all = decisions(builtinHost), cases = casesOf('src/sending/admission.ts', 'export function refusal(', 'Unknown admission refusal');
+  const anyone = loadConfig(stageEnv('prod', { NIGHTMAIL_BUILTIN_SEND_SCOPE: 'anyone' })), caps = { members: (await policyFor(prod)).builtin, anyone: (await policyFor(anyone)).builtin };
+  if (caps.members?.scope !== 'members' || caps.anyone?.scope !== 'anyone') throw new Error('refusals: the built-in policies are not members and anyone.');
+  const builtinHost = 'acme.' + prod.builtinDomain, all = decisions(builtinHost, caps), cases = casesOf('src/sending/admission.ts', 'export function refusal(', 'Unknown admission refusal');
   const builtinCases = casesOf('src/domains/builtin-domain.ts', 'export function builtinRefusal(', 'default: return new ApiError'), admissionSql = sqlCodes('send_admission'), rampSql = sqlCodes('ramp_refusal');
   const missing = (a: string[], b: string[]) => [...new Set(a)].filter(c => !b.includes(c)), covered = all.map(d => d.code), sqlAll = [...admissionSql.codes, ...rampSql.codes];
   const problems: [string, string[]][] = [['no decision for', missing(cases, covered)], ['not handled by refusal()', missing(covered, cases)], ['no reachability for', missing(cases, Object.keys(REACH))], ['reachability for an unknown code', missing(Object.keys(REACH), cases)],
@@ -1251,10 +1467,10 @@ async function refusalsFile(prod: Config) {
   const setOf = (value: J) => { const k = JSON.stringify(value); let id = sets.get(k); if (!id) { id = 'S' + (sets.size + 1); sets.set(k, id); sequences[id] = value; } return id; };
   let n = 0;
   /** Runs one case in each of its places, with and without a key: one row, its answer the same in every run or per run. */
-  const record = async (head: J, places: readonly string[], of: (place: string) => Partial<Scenario>, body: string, requests: (place: string) => boolean) => {
+  const record = async (head: J, places: readonly string[], of: (place: string) => Partial<Scenario>, body: string, requests: (place: string) => boolean, config = prod) => {
     const answers: Record<string, J> = {}, seqs: Record<string, string[]> = {};
     for (const place of places) for (const key of [false, true]) {
-      const label = place + ', ' + (key ? 'key' : 'no key'), run = await send(prod, scenario(ws('refusal', String(n++)), of(place)), body, key ? 'hosted-refusal-' + n : null, score(0.01));
+      const label = place + ', ' + (key ? 'key' : 'no key'), run = await send(config, scenario(ws('refusal', String(n++)), of(place)), body, key ? 'hosted-refusal-' + n : null, score(0.01));
       if (run.status < 400) throw new Error(JSON.stringify(head) + ' ' + label + ': answered ' + run.status);
       if (run.requests.length > 0 !== requests(place)) throw new Error(JSON.stringify(head) + ' ' + label + ': ' + run.requests.length + ' classifier requests.');
       const seq = sequence(run);
@@ -1267,14 +1483,15 @@ async function refusalsFile(prod: Config) {
     rows.push({ ...head, ...(body === BODY ? {} : { body: body.length > 2048 ? { text: text[0], times: text.length } : body }), ...(one ? list[0] : { answers }), sequences: setOf(seqs) });
     return list;
   };
-  for (const d of all) {
+  const decide = async (list: Decision[]) => { for (const d of list) {
     const name = d.code + ': ' + d.variant;
     if (names.has(name)) throw new Error('refusals: two rows named ' + name);
     names.add(name);
-    const body = d.body ? JSON.stringify({ ...JSON.parse(BODY), ...d.body }) : BODY, list = await record({ code: d.code, variant: d.variant, decision: d.value }, ['precheck', 'admission'],
-      place => ({ decision: { at: place as 'precheck' | 'admission', value: d.value }, ...(d.byoAtAdmission && place === 'admission' ? BYO : {}) }), body, place => place === 'admission' && !d.byoAtAdmission);
+    const body = d.body ? JSON.stringify({ ...JSON.parse(BODY), ...d.body }) : BODY, list = await record({ code: d.code, variant: d.variant, decision: d.value, ...(d.scope ? { scope: d.scope } : {}), ...(d.defensive ? { defensive: d.defensive } : {}) }, ['precheck', 'admission'],
+      place => ({ decision: { at: place as 'precheck' | 'admission', value: d.value }, ...(d.byoAtAdmission && place === 'admission' ? BYO : {}) }), body, place => place === 'admission' && !d.byoAtAdmission, d.scope ? anyone : prod);
     for (const a of list) (answered[d.code] ??= new Set()).add(JSON.parse(a.response).error.code);
-  }
+  } };
+  await decide(all.filter(d => !d.scope));
   const decided = rows.splice(0);
   for (const [variant, value] of [['a code refusal() does not know', { allowed: false, code: 'SOMETHING_NEW', item: 0, billing: null }], ['no code', { allowed: false, billing: null }]] as const)
     await record({ variant, decision: value }, ['precheck', 'admission'], place => ({ decision: { at: place as 'precheck' | 'admission', value } }), BODY, place => place === 'admission');
@@ -1291,6 +1508,8 @@ async function refusalsFile(prod: Config) {
   ineligibles.push(['two recipients', 'reachable', [reason('b@example.net', 'hard_bounce'), reason('c@example.net', 'complaint')], two], ['a free-text reason', 'reachable', [reason(reader, 'quote " and é')], BODY]);
   for (const [variant, reach, list, body] of ineligibles) await record({ variant, reach, rows: list }, ['eligibility', 'admission'], place => ({ ineligible: { at: place as 'eligibility' | 'admission', rows: list } }), body, place => place === 'admission');
   const ineligible = rows.splice(0);
+  await decide(all.filter(d => d.scope)); // last, so the sequence names above stay
+  decided.push(...rows.splice(0));
   // Bulk evidence: what the precheck's policy charges as marketing for transactional mail.
   const bulkEvidence: J[] = [], many = (k: number) => ({ to: Array.from({ length: k }, (_, i) => 'r' + i + '@example.net') });
   for (const [what, more] of [['1 recipient', {}], ['9 recipients', many(9)], ['10 recipients', many(10)], ['a List-Id header', { headers: [{ name: 'List-Id', value: '<x.example.com>' }] }], ['Precedence: bulk', { headers: [{ name: 'Precedence', value: 'bulk' }] }]] as [string, J][]) {
@@ -1309,6 +1528,7 @@ async function refusalsFile(prod: Config) {
       reach: 'codes[].reach: whether a single text-only transactional Hosted send can be answered it (read from the SQL in sqlFiles and the prod vars, not run)', answers: 'codes[].answers: the codes the responses carried', item: 'a single send ignores item', attachments: 'the attachment rows ran without attachments (with them, refusedAttachments reads the stored files first and answers every problem)',
       invalidContent: "INVALID_CONTENT and CONTENT_TOO_LARGE_TO_SCREEN throw the error TypeScript kept for the mail: the rows' bodies make it; in the admission the oversize mail ran on a bring-your-own connection without screen: true, the only way past the precheck",
       builtin: 'the built-in rows send from ' + builtinHost + ', so their sequences start with the built-in pre-queries', codes: "codes is read from refusal()'s switch (src/sending/admission.ts): generation fails when a case has no row or no reach, or when the SQL returns a code refusal() does not handle",
+      scope: 'rows with scope anyone ran on the prod vars with NIGHTMAIL_BUILTIN_SEND_SCOPE=anyone; every other row on the prod vars (scope members), whose built-in caps in the decisions are the rendered policy\'s', brief: "rows that only vary a formatter's input carry an allowance or billing with just the keys the answer reads; the other rows carry every key the SQL returns", defensive: 'rows with defensive: a decision refusal() handles that the SQL cannot return, and why',
       limit: 'SEND_LIMIT_REACHED of the day window also runs limit-notice (manifest recordedSideEffects)', ineligible: "RECIPIENT_INELIGIBLE: rows are what the eligibility statement, or the admission statement's ineligible column, returned; suppression reasons are the contact's stored text",
     },
     send: BODY, sqlFiles: { send_admission: 'api/migrations/' + admissionSql.file, ramp_refusal: 'api/migrations/' + rampSql.file }, builtinRefusalCodes: builtinCases, counts: { codes: codes.length, rows: decided.length, unknown: unknown.length, ineligible: ineligible.length, runs: n }, sequences,

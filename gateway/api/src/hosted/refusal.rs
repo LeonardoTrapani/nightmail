@@ -520,11 +520,18 @@ fn ramp_limit(d: &Map<String, Value>) -> Option<Failure> {
         retryable: true,
         details: Some(Box::new(Details::Later(Later {
             reset_at: None,
-            after: whole("retryAfter")?.max(1).to_string(),
+            after: seconds(d.get("retryAfter")?)?,
             details: vec![Keys(details)],
         }))),
         ..Failure::known(StatusCode::TOO_MANY_REQUESTS, "RAMP_LIMIT_REACHED", message)
     })
+}
+
+/// Retry-After of error.retryAfterSeconds (core/http.ts): whole seconds, rounded up, at least one.
+fn seconds(value: &Value) -> Option<String> {
+    let seconds = value.as_f64()?.ceil().max(1.0);
+    // Past this a whole f64 no longer says which number it was.
+    (seconds <= 9_007_199_254_740_991.0).then(|| seconds.to_string())
 }
 
 /// SEND_LIMIT_REACHED: the marketing hour's, or the rolling day's.

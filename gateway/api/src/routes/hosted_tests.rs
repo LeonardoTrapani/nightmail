@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, advance, sleep, timeout};
 use tokio_postgres::types::Type;
@@ -558,19 +558,6 @@ async fn a_probation_senders_verdict_names_the_probation_rules() {
 /// verdict, answered 202 without a screen, and no one is woken; its call is recorded.
 #[tokio::test]
 async fn a_classifier_that_cannot_be_reached_holds_the_mail() {
-    tokio_rustls::rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    tokio::spawn(async move { while closed.accept().await.is_ok() {} });
-    let mut vars = deployed("policy-prod.json");
-    vars.insert(
-        "JEV_ENDPOINT".into(),
-        format!("https://localhost:{port}/v1"),
-    );
-    let settings = loaded(&vars).unwrap().unwrap();
-    let hosted = Hosted::start(settings, |name| vars.get(name).map(Into::into));
     let replies = vec![
         working(),
         claim(None),
@@ -581,7 +568,7 @@ async fn a_classifier_that_cannot_be_reached_holds_the_mail() {
         admission(&shared(), None),
         nothing(),
     ];
-    let mut server = serving_as(replies, hosted.unwrap().unwrap()).await;
+    let mut server = serving(replies, production(), Script::new("reject", &[])).await;
     let answer = exchange(server.address, &post(BODY, Some("k"))).await;
     let (status, _, body) = read(&answer);
     assert_eq!(status, 202);
@@ -700,9 +687,9 @@ async fn every_refusal_is_finished_here_wherever_it_comes() {
             runs += 1;
         }
     }
-    // The built-in senders' rows (11), the one with too many headers and the two over 64 KiB are not owned: their answers
+    // The built-in senders' rows (25), the one with too many headers and the five over 64 KiB are not owned: their answers
     // are hosted/tests.rs's.
-    assert_eq!((runs, unowned), ((80 - 14) * 4, 14));
+    assert_eq!((runs, unowned), ((166 - 31) * 4, 31));
 }
 
 #[tokio::test]
@@ -1634,7 +1621,7 @@ async fn held_up(
 #[tokio::test(start_paused = true)]
 async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
     const FLOW: Duration = Duration::from_secs(12);
-    const SCREEN: Duration = Duration::from_secs(2);
+    const SCREEN: Duration = Duration::from_secs(8);
     const CALLS: Duration = Duration::from_millis(2500);
     const RELEASE: Duration = Duration::from_secs(2);
     const NOTICE: Duration = Duration::from_secs(1);
@@ -1983,7 +1970,7 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
         assert_eq!(ended.status, case.status, "{title}: {}", ended.body);
         assert!(ended.body.contains(case.code), "{title}: {}", ended.body);
         assert_eq!(ended.took, case.took, "{title}");
-        // The flow's 14 s here (the classifier's 2 and the statements' 12), the release's 2 and the notice's 1.
+        // The flow's 20 s here (the classifier's 8 and the statements' 12), the release's 2 and the notice's 1.
         assert!(ended.took <= SCREEN + FLOW + RELEASE + NOTICE, "{title}");
         let names: Vec<_> = ended.names.into_iter().filter(|n| n != "wake").collect();
         assert_eq!(names, case.names, "{title}");

@@ -46,18 +46,23 @@ const CAP: Duration = Duration::from_secs(30);
 const SLACK: Duration = Duration::from_millis(500);
 /// The longest one classifier waits: classify.rs's DEADLINE, which also caps the primary's.
 const CLASSIFIER: Duration = Duration::from_millis(500);
+/// The longest a window waits for room, and each of its requests for a lookup, before its deadline begins (classify.rs
+/// PERMIT_WAIT).
+const ROOM: Duration = Duration::from_secs(1);
 /// Windows asked at once (classify.rs WINDOW_CONCURRENCY), the bytes of a window, and those a later one adds (screen.rs).
 const AT_ONCE: usize = 4;
 const WINDOW: usize = 8000;
 const FURTHER: usize = 8000 - 256;
 
-/// The classifier's worst case for one mail: every window of the longest text that is screened, four at a time, each the
-/// primary's wait and then the fallback's when there is one.
+/// The classifier's worst case for one mail: every window of the longest text that is screened, four at a time (one that
+/// fails ends the mail's screen no sooner than the others end), each waiting for room, then for the primary and, when there
+/// is one, the fallback.
 fn screening(limit_bytes: usize, fallback: bool) -> Duration {
     let bytes = limit_bytes.min(send::MAX_BODY);
     let windows = 1 + bytes.saturating_sub(WINDOW).div_ceil(FURTHER);
     let rounds = u32::try_from(windows.div_ceil(AT_ONCE)).unwrap_or(u32::MAX);
-    let each = if fallback { CLASSIFIER * 2 } else { CLASSIFIER };
+    let requests = if fallback { 2 } else { 1 };
+    let each = ROOM + (ROOM + CLASSIFIER) * requests;
     (each.saturating_mul(rounds) + SLACK).min(CAP)
 }
 
@@ -109,7 +114,7 @@ impl Screener {
     ) -> Result<Outcome, Failure> {
         let classifiers = self.classifier().classifiers();
         match mail.screen(policy, classifiers, call.workspace, limit_bytes) {
-            Screening::Ask(screen) => Ok(screen.decide(None)),
+            Screening::Ask(screen) => Ok(screen.held()),
             Screening::Decided(outcome) => Ok(outcome),
             Screening::Refused(failure) => Err(failure),
         }
@@ -425,12 +430,21 @@ struct Judged {
     wakes: bool,
 }
 
-/// The outcome read once ([Judged]), or its refusal (CONTENT_REJECTED_SPAM).
-fn screened_row(outcome: &Outcome, send: &Send, id: &str) -> Result<Judged, Failure> {
-    let answer = outcome.answer(id, &send.response_as(id, false))?;
-    let flags = outcome.row_flags().ok_or_else(Failure::internal)?;
-    let verdict = outcome.screen_verdict();
-    let rows = send.judged_rows(id, flags.screened, flags.count_screened, verdict.as_deref());
+/// The screen read once ([Judged]), or its refusal (too large, or CONTENT_REJECTED_SPAM).
+fn screened_row(screened: &Screened, send: &Send, id: &str) -> Result<Judged, Failure> {
+    let persist = screened.persist();
+    if let Some(refusal) = persist.refusal {
+        return Err(refusal);
+    }
+    let outcome = screened.result.as_ref().map_err(Failure::clone)?;
+    let flags = persist.row_flags.ok_or_else(Failure::internal)?;
+    let verdict = persist.screen_verdict;
+    let rows = send.judged_rows(
+        id,
+        flags.screened(),
+        flags.count_screened(),
+        verdict.as_deref(),
+    );
     let parsed = |text: &str| serde_json::from_str(text).map_err(|_| Failure::internal());
     let keyed = send.idempotency_key().is_some();
     let receipt = outcome.receipt(id, keyed);
@@ -439,10 +453,10 @@ fn screened_row(outcome: &Outcome, send: &Send, id: &str) -> Result<Judged, Fail
     }
     Ok(Judged {
         rows: parsed(&rows)?,
-        counted: flags.count_screened,
+        counted: flags.count_screened(),
         receipt: receipt.as_deref().map(parsed).transpose()?,
-        answer,
-        wakes: outcome.wakes(),
+        answer: outcome.answer(send, id)?,
+        wakes: persist.wakes,
     })
 }
 
@@ -525,10 +539,10 @@ impl Request<'_> {
             trusted_pool: settings.trusted_pool,
         };
         let content = policy(&facts, &switches);
-        let outcome = steps
+        let screened = steps
             .time("screen", self.screened(&content, route.region))
-            .await?;
-        let judged = screened_row(&outcome, self.send, &self.email)?;
+            .await;
+        let judged = screened_row(&screened, self.send, &self.email)?;
 
         let policy_parameter = self.policy("take", too_large.is_some())?;
         let admitting = Admitting {
@@ -565,7 +579,7 @@ impl Request<'_> {
     /// front-door.ts screenOutgoingAtAccept: the classifier, then on a rejection on a shared connection its count, then
     /// the call records, each best effort. The screen's lines are the client's; a screen no longer waited for, which its own
     /// deadlines end sooner, has neither lines nor records, and its mail is held.
-    async fn screened(&self, content: &Policy, region: &str) -> Result<Outcome, Failure> {
+    async fn screened(&self, content: &Policy, region: &str) -> Screened {
         let workspace = self.key.workspace_id.as_str();
         let call = Call {
             workspace,
@@ -585,18 +599,17 @@ impl Request<'_> {
                 }
             }
         };
-        // Too large for the screen: TypeScript throws it before anything is recorded.
-        let outcome = screened.result?;
-        let rejected = outcome.row_flags().is_none();
-        if rejected && content.hosted {
+        let rejected = matches!(&screened.result, Ok(outcome) if outcome.refusal().is_some());
+        if rejected && content.hosted() {
             let judged = json!([{ "recipients": self.send.recipients_as_sent(), "rejected": 1 }]);
             self.db
                 .hosted_rejected(workspace, &judged)
                 .await
                 .unwrap_or_default();
         }
-        self.record(&screened.records).await;
-        Ok(outcome)
+        // Too large for the screen has none: TypeScript throws it before anything is recorded.
+        self.record(screened.persist().records).await;
+        screened
     }
 
     /// screening/calls.ts flushScreenCalls: one transaction, never the request's failure.

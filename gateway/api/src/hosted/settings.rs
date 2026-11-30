@@ -78,10 +78,6 @@ pub(crate) const IGNORED: [&str; 1] = ["SES_FEEDBACK_URL"];
 /// The Hosted screen's earlier names (brand.ts legacySettingPrefixes): TypeScript reads them, this does not.
 const LEGACY_SCREEN: [&str; 2] = ["BANE_HOSTED_SCREEN", "MX_HOSTED_SCREEN"];
 
-/// Whether this build takes a classifier on loopback (a lab's, never a release's).
-/// classify.rs LAB_BUILD replaces it when that is merged: cfg!(feature = "lab-loopback-classifier").
-const LAB_BUILD: bool = false;
-
 /// The platform AWS accounts of the Hosted installations (api/wrangler.prod.jsonc and wrangler.dev.jsonc
 /// NIGHTMAIL_PLATFORM_AWS_ACCOUNT; a test compares): a lab build never starts with one.
 pub(crate) const HOSTED_ACCOUNTS: [&str; 2] = ["009882681002", "905840579680"];
@@ -117,7 +113,12 @@ impl Settings {
         env: &impl Fn(&str) -> Option<OsString>,
         database: Option<&tokio_postgres::Config>,
     ) -> Result<Option<Self>, Invalid> {
-        Self::load_as(env, database, db::hosted::APPROVAL.is_some(), LAB_BUILD)
+        Self::load_as(
+            env,
+            database,
+            db::hosted::APPROVAL.is_some(),
+            classify::LAB_BUILD,
+        )
     }
 
     /// The same in a build that embeds the approval's statement or not, and is a lab's or not.

@@ -882,9 +882,10 @@ and the daily limit's notice included: the minute budget is charged once. Its st
   that its answer names more recipients as disposable than this one: those whose domain, or a domain it is under, is in
   the larger list and not itself one of the 60. The field is added to the response as it is written: never stored, hashed,
   part of the idempotency receipt or read by a decision.
-- The whole flow ends within a bound of its own, after its body is read: the classifier's worst case and 0.5 s, then 12 s
-  for all its statements together, 2 s to free its claim and 1 s for a daily limit's notice; 18.5 s with a fallback
-  classifier, 17 s without, 30 s at most. TypeScript waits for as long as a statement runs. Past it: before the admission
+- The whole flow ends within a bound of its own, after its body is read: the classifier's worst case (its waits for room in
+  this process included) and 0.5 s, then 12 s
+  for all its statements together, 2 s to free its claim and 1 s for a daily limit's notice; 27.5 s with a fallback
+  classifier, 23 s without, 30 s at most. TypeScript waits for as long as a statement runs. Past it: before the admission
   has committed, 503 DATABASE_UNAVAILABLE (a classifier that did not answer holds the mail instead), and nothing is
   admitted; inside its transaction, the connection is closed without COMMIT, never reused. A statement sent alone (a send
   without Idempotency-Key) or a COMMIT already sent may still take effect, as when the connection is lost. A claim that
