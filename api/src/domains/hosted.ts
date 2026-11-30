@@ -59,12 +59,23 @@ export const DomainPage = z.object({ data: z.array(domainSchema), nextCursor: z.
 // The refusal names the domain only when the caller sent its name (`named`): a domain loaded by ID stays unnamed to a key
 // whose scope doesn't cover it.
 export function allowedDomain(a: Actor, name: string, named = false) { if (!senderDomainAllowed(a.domains, name)) throw denied('DOMAIN_NOT_ALLOWED', 'The API key is not authorized for this domain or its parent domain.', { permission: 'configuration', ...(named ? { scope: `domain:${name}` as const } : {}) }); }
-/** creatingIdentity: the call is a CreateEmailIdentity (a full regional quota is its own answer). region, workspaceId: for the log line.
- * hostedPool: the call runs in the platform's own account for a Hosted workspace, whose people can't change its IAM. */
-type SesCallOptions = { creatingIdentity?: boolean; region?: string; workspaceId?: string; hostedPool?: boolean };
-// A denial in the Hosted pool is ours to look into, never the customer's: they are told to try again (the denials seen
-// so far passed within about a minute), and the log line says which call AWS refused and why.
-export const hostedSetupUnavailable = () => Object.assign(new ApiError(503, 'DOMAIN_SETUP_UNAVAILABLE', 'Couldn’t set up this domain just now. Try again in a minute.', undefined, true), { retryAfterSeconds: 60 });
+/** Whose call it is, for a denial's log line. hostedPool: it runs in the platform's own account for a Hosted workspace. */
+export type SesCallContext = { region?: string; workspaceId?: string; hostedPool?: boolean };
+export const sesContext = (runtime: Runtime, workspaceId: string, region: string, connection?: { kind: string }): Required<SesCallContext> => ({ region, workspaceId, hostedPool: !!runtime.config.multiTenant && connection?.kind === 'shared' });
+/** creatingIdentity: the call is a CreateEmailIdentity (a full regional quota is its own answer). */
+type SesCallOptions = SesCallContext & { creatingIdentity?: boolean };
+const HOSTED_REFUSALS = {
+  setup: ['DOMAIN_SETUP_UNAVAILABLE', 'set up this domain'], remove: ['DOMAIN_REMOVAL_UNAVAILABLE', 'remove this domain'],
+  mailFrom: ['MAIL_FROM_UNAVAILABLE', 'change this domain’s MAIL FROM'], disconnect: ['DISCONNECT_UNAVAILABLE', 'disconnect sending'],
+} as const;
+// What a request answers when AWS denied its call. In the Hosted pool that is ours to look into, never the customer's: they
+// are told to try again, and sesCall's log line says what AWS refused. Any other error, and a denial in an account its
+// owner runs (self-hosted, a connected AWS account), is answered as it is.
+export function hostedRefusal(error: unknown, hostedPool: boolean, action: keyof typeof HOSTED_REFUSALS) {
+  if (!hostedPool || !(error instanceof ApiError) || error.code !== 'SES_ACCESS_DENIED') return error;
+  const [code, what] = HOSTED_REFUSALS[action];
+  return Object.assign(new ApiError(503, code, `Couldn’t ${what} just now. Try again in a minute.`, undefined, true), { retryAfterSeconds: 60 });
+}
 export async function sesCall<T>(operation: (sesv2: Sesv2Mod) => Promise<T>, { creatingIdentity = false, region, workspaceId, hostedPool = false }: SesCallOptions = {}): Promise<T> {
   const sesv2 = await loadOperationsSesv2();
   // The command the operation picks from the module is the AWS operation the log line names.
@@ -82,7 +93,6 @@ export async function sesCall<T>(operation: (sesv2: Sesv2Mod) => Promise<T>, { c
       // The denied IAM action can differ from the operation (CreateEmailIdentity with tags is also authorized as TagResource).
       // Never the resource or AWS's message: they name the domain.
       log('warn', { code: 'SES_ACCESS_DENIED', operation: command, awsError: name || undefined, httpStatus: status, region, workspaceId, hostedPool, ...awsDenialFacts(provider) });
-      if (hostedPool) throw hostedSetupUnavailable();
       throw new ApiError(403, 'SES_ACCESS_DENIED', 'AWS denied the SES operation. Check deployment credentials and IAM permissions.');
     }
     if (status === 429 || /TooManyRequests|Throttl|LimitExceeded/.test(name)) throw new ApiError(429, 'SES_RATE_LIMITED', 'The SES control-plane quota was exceeded. Retry after a short delay.', undefined, true);
@@ -347,7 +357,7 @@ const receivingHostConflict=(error:unknown)=>{
 const receivingMx=(db:DbExecutor,row:HostedDomain,wid:string):Promise<DomainObservation>=>observeReceiving(db,row,wid,dnsUnavailable);
 export const sesFacts = (identity: Partial<GetEmailIdentityCommandOutput>): IdentityFacts['ses'] => ({ VerificationStatus: identity.VerificationStatus, VerifiedForSendingStatus: identity.VerifiedForSendingStatus, DkimAttributes: identity.DkimAttributes, MailFromAttributes: identity.MailFromAttributes });
 // Creates this claim's tagged identity, or adopts the one an earlier lost response left behind. Never adopts by name.
-async function ensureIdentity(client: Awaited<ReturnType<typeof getSes>>, name: string, token: string,installation:string|undefined,regionalByo:boolean,context:{region:string;workspaceId:string;hostedPool:boolean}) {
+async function ensureIdentity(client: Awaited<ReturnType<typeof getSes>>, name: string, token: string,installation:string|undefined,regionalByo:boolean,context:SesCallContext) {
   try {
     return await sesCall(({ CreateEmailIdentityCommand })=>client.send(new CreateEmailIdentityCommand({EmailIdentity:name,DkimSigningAttributes:{NextSigningKeyLength:'RSA_2048_BIT'},Tags:[{Key:claimTag,Value:token},...(installation?[mxOwnerTag,{Key:tagKey('installation-id'),Value:installation}]:[]),...(regionalByo?[{Key:tagKey('purpose'),Value:'domain-identity'}]:[])]})),{...context,creatingIdentity:true});
   } catch(e) {
@@ -370,12 +380,12 @@ export function recoverIdentity(runtime:Runtime,wid:string,domainId:string,token
       if (current.dns_first && !current.ever_proven) return null;
       const regionalByo=current.connection.kind==='byo' && current.connection.legacy===false;
       const pooled=current.connection.kind==='shared' && runtime.config.trustedPool;
-      const identity=await ensureIdentity(client,current.name,token,pooled?POOL_INSTALLATION:current.connection.legacy===false || (runtime.config.regionalSending && current.connection.kind==='shared')?current.connection.id:undefined,regionalByo || !!pooled,
-        {region:current.region,workspaceId:wid,hostedPool:runtime.config.multiTenant && current.connection.kind==='shared'});
+      const context=sesContext(runtime,wid,current.region,current.connection);
+      const identity=await ensureIdentity(client,current.name,token,pooled?POOL_INSTALLATION:current.connection.legacy===false || (runtime.config.regionalSending && current.connection.kind==='shared')?current.connection.id:undefined,regionalByo || !!pooled,context);
       // A configuration-set SNS destination already receives feedback. Do this only after create or a
       // tag-checked recovery, never on a customer import or an operator-adopted identity.
       if (!('FeedbackForwardingStatus' in identity) || identity.FeedbackForwardingStatus !== false) {
-        try { await sesCall(({PutEmailIdentityFeedbackAttributesCommand}) => client.send(new PutEmailIdentityFeedbackAttributesCommand({EmailIdentity:current.name,EmailForwardingEnabled:false}))); }
+        try { await sesCall(({PutEmailIdentityFeedbackAttributesCommand}) => client.send(new PutEmailIdentityFeedbackAttributesCommand({EmailIdentity:current.name,EmailForwardingEnabled:false})),context); }
         catch (error) {
           if (!(error instanceof ApiError)) throw error;
           log('warn',{code:'SES_FEEDBACK_FORWARDING_NOT_DISABLED',workspaceId:wid,domain:current.name,region:current.region,reason:error.code});
@@ -392,8 +402,8 @@ export function recoverIdentity(runtime:Runtime,wid:string,domainId:string,token
 // Removes only this claim's tagged identity (and, in the shared pool, its tenant association). Used by
 // domain deletion and by disconnecting a shared connection, so a later reconnect never meets its own ghost.
 export async function deleteClaimIdentity(runtime:Runtime,wid:string,row:Pick<HostedDomain,'name'|'region'|'token'|'connection'>,held?:()=>Promise<void>) {
-  const client=await getSes({...runtime,config:{...runtime.config,regions:[row.region]}},row.region,{...row.connection,identitySession:{name:row.name,purpose:'delete'}});
-  const ignoreMissing=async <T>(fn:(sesv2: Sesv2Mod)=>Promise<T>)=>{ try {return await sesCall(fn);} catch(e){if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND') throw e;} };
+  const client=await getSes({...runtime,config:{...runtime.config,regions:[row.region]}},row.region,{...row.connection,identitySession:{name:row.name,purpose:'delete'}}), context=sesContext(runtime,wid,row.region,row.connection);
+  const ignoreMissing=async <T>(fn:(sesv2: Sesv2Mod)=>Promise<T>)=>{ try {return await sesCall(fn,context);} catch(e){if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND') throw e;} };
   const identity=await ignoreMissing(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})));
   if (!identity || !ownsIdentity(identity,row.token)) return;
   // Read actual SES membership, not readiness: DNS can regress, or the association acknowledgement can be lost.
@@ -403,7 +413,7 @@ export async function deleteClaimIdentity(runtime:Runtime,wid:string,row:Pick<Ho
   if (row.connection.kind==='shared' && row.connection.aws_account_id) {
     const binding=identityBinding(row,wid); let next: string | undefined;
     do {
-      const page=await sesCall(({ ListResourceTenantsCommand })=>client.send(new ListResourceTenantsCommand({ResourceArn:binding.ResourceArn,NextToken:next})));
+      const page=await sesCall(({ ListResourceTenantsCommand })=>client.send(new ListResourceTenantsCommand({ResourceArn:binding.ResourceArn,NextToken:next})),context);
       if (page.ResourceTenants?.some(t=>t.TenantName===binding.TenantName)) {
         await held?.();
         await ignoreMissing(({ DeleteTenantResourceAssociationCommand })=>client.send(new DeleteTenantResourceAssociationCommand(binding))); break;
@@ -462,7 +472,7 @@ export async function expireDomainClaims(runtime:Runtime,deadline:number) {
               const scoped = {...runtime, config: {...runtime.config, workspaceId: row.workspace_id, regions: [connection.region]}};
               const client = await getSes(scoped, connection.region, {...connection, identitySession: {name: row.name, purpose: row.imported ? 'read' : 'verify'}});
               try {
-                const identity = await sesCall(({GetEmailIdentityCommand}) => client.send(new GetEmailIdentityCommand({EmailIdentity: row.name})));
+                const identity = await sesCall(({GetEmailIdentityCommand}) => client.send(new GetEmailIdentityCommand({EmailIdentity: row.name})), sesContext(runtime, row.workspace_id, connection.region, connection));
                 if (identity.VerificationStatus === 'TEMPORARY_FAILURE') throw dnsUnavailable(); // SES could not read DNS: no answer either way.
                 return identity.VerificationStatus === 'SUCCESS' && (row.imported || ownsIdentity(identity, row.token));
               } catch (e) {
@@ -509,14 +519,24 @@ export const FOLLOW_MX = [30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 90
 export const followMxJob = (wid: string, source: SQL) => sql`INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.mx:'||r.token,'domain.mx',${wid},
   jsonb_build_object('domainId',r.id,'token',r.token,'follow',0) FROM (${source}) r
   ON CONFLICT(id) DO UPDATE SET status='pending',available_at=now(),attempts=0,payload=excluded.payload,lease_until=NULL,last_error=NULL,created_at=now() WHERE jobs.status<>'running' RETURNING id`;
+// A Hosted create AWS keeps denying (domainVerify below). deniedSince: when its first denial was, kept through manual
+// rechecks of a pending job so they can't extend the window; a manual recheck of a failed one starts afresh. deniedRestart:
+// when a dashboard read last started a failed one again, which it does at most once an hour (a page left open reads every
+// few seconds). Both end with the first check that has an identity.
+const DENIED_CREATE_MS=10*60_000, DENIED_CREATE_RETRY_MS=30_000, DENIED_RESTART_MS=3600_000;
+const deniedFailure=sql`(jobs.status='failed' AND jobs.payload ? 'deniedSince')`, nowMs=sql`(extract(epoch FROM clock_timestamp())*1000)::bigint`;
 export function recheckJob(wid: string, source: SQL, mode:'manual'|'dashboard'|'supersede'='manual') {
   // A recovered creation or MAIL FROM change supersedes even a running poll based on an older SES read.
   // Dashboard reads only advance the due time. Preserve the background poll count and use the job's
   // existing enqueue timestamp as an atomic per-claim cooldown, shared by every tab and isolate.
   return sql`INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.verify:'||r.token,'domain.verify',${wid},
     jsonb_build_object('domainId',r.id,'token',r.token${mode==='dashboard' ? sql`,'dashboard',true` : sql``}) FROM (${source}) r ON CONFLICT(id) DO UPDATE SET status='pending',available_at=now(),lease_until=NULL,last_error=NULL,
-    payload=${mode==='dashboard' ? sql`CASE WHEN jobs.status='pending' AND jobs.available_at<=now() THEN jobs.payload ELSE jobs.payload||'{"dashboard":true}'::jsonb END` : sql`excluded.payload`},created_at=clock_timestamp() ${mode==='supersede' ? sql`` : sql`WHERE jobs.status<>'running'`}
-    ${mode==='dashboard' ? sql`AND jobs.created_at<=clock_timestamp()-interval '20 seconds'` : sql``} RETURNING id`;
+    payload=${mode==='dashboard' ? sql`CASE WHEN jobs.status='pending' AND jobs.available_at<=now() THEN jobs.payload WHEN jobs.status='pending' THEN jobs.payload||'{"dashboard":true}'::jsonb
+      ELSE (jobs.payload-'deniedSince'-'deniedRestart')||'{"dashboard":true}'::jsonb||CASE WHEN ${deniedFailure} THEN jsonb_build_object('deniedRestart',${nowMs}) ELSE '{}'::jsonb END END`
+      : mode==='manual' ? sql`excluded.payload||CASE WHEN jobs.status='pending' THEN jsonb_strip_nulls(jsonb_build_object('deniedSince',jobs.payload->'deniedSince','deniedRestart',jobs.payload->'deniedRestart')) ELSE '{}'::jsonb END`
+      : sql`excluded.payload`},created_at=clock_timestamp() ${mode==='supersede' ? sql`` : sql`WHERE jobs.status<>'running'`}
+    ${mode==='dashboard' ? sql`AND jobs.created_at<=clock_timestamp()-interval '20 seconds'
+      AND NOT (${deniedFailure} AND coalesce((jobs.payload->>'deniedRestart')::bigint,0)>${nowMs}-${DENIED_RESTART_MS}::bigint)` : sql``} RETURNING id`;
 }
 export const domainVerify: JobHandler = async (runtime,payload,job) => {
   if (!runtime.config.multiTenant || typeof payload.domainId!=='string') return;
@@ -528,7 +548,9 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
   assertSharedAccount(runtime,row.connection);
   // Only previously proven claims keep polling beyond 72 hours (including recovery after lost proof).
   const poll=Number(payload.poll ?? 0);
-  const {dashboard,...background}=payload, nextPoll=dashboard===true && !row.ever_proven ? poll : poll+1;
+  const {dashboard,deniedSince,deniedRestart,...background}=payload;
+  let denial:{deniedSince?:number;deniedRestart?:number}={...(typeof deniedSince==='number' ? {deniedSince} : {}),...(typeof deniedRestart==='number' ? {deniedRestart} : {})};
+  const nextPoll=dashboard===true && !row.ever_proven ? poll : poll+1;
   const backoff=(n:number)=>n<5 ? [15000,30000,120000,600000,1800000][n]! : n<72 ? 3600_000 : n<84 ? 6*3600_000 : 24*3600_000;
   const defer=(ms:number,next?:number) => {
     const now=Date.now();
@@ -538,7 +560,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       if (remaining>60_000 && ms>=remaining) ms=remaining-30_000;
     }
     // Lane contention isn't an observation. Consume the dashboard nudge only after an actual check.
-    throw new JobDeferred(new Date(now+ms).toISOString(),next===undefined ? payload : {...background,poll:next});
+    throw new JobDeferred(new Date(now+ms).toISOString(),next===undefined ? payload : {...background,...denial,poll:next});
   };
   const scoped={...runtime,config:{...runtime.config,workspaceId:job.workspaceId,regions:[row.region]}};
   try {
@@ -569,8 +591,9 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       defer(1000+Math.random()*1000);
     }
     const client=await getSes(scoped,row.region,{...row.connection,identitySession:{name:row.name,purpose:row.identity?.imported?'read':'verify'}});
+    const context=sesContext(runtime,job.workspaceId,row.region,row.connection);
     let identity: GetEmailIdentityCommandOutput | undefined;
-    try { identity=await sesCall(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name}))); }
+    try { identity=await sesCall(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})),context); }
     catch (e) {
       const ses=row.identity?.ses,reset=row.connection.kind==='shared' && !row.identity?.adopted && !row.identity?.imported && !ses?.VerifiedForSendingStatus &&
         (!ses?.VerificationStatus || ['PENDING','NOT_STARTED'].includes(ses.VerificationStatus)) && (!ses?.DkimAttributes?.Status || ses.DkimAttributes.Status==='NOT_STARTED');
@@ -578,7 +601,17 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
     }
     // Recover an interrupted create, including a lost create acknowledgement before feedback forwarding was disabled.
     if (!identity || (!row.identity && identity.FeedbackForwardingStatus === true && ownsIdentity(identity,row.token))) {
-      const recovered=await recoverIdentity(runtime,job.workspaceId,row.id,row.token,client);
+      let recovered: Awaited<ReturnType<typeof recoverIdentity>>;
+      try { recovered=await recoverIdentity(runtime,job.workspaceId,row.id,row.token,client); }
+      catch (e) {
+        // AWS can refuse a name for about a minute after its identity was deleted: try again for DENIED_CREATE_MS from the
+        // first denial. One that lasts is a broken permission, and fails the job as any denial does.
+        if (!context.hostedPool || !(e instanceof ApiError) || e.code!=='SES_ACCESS_DENIED') throw e;
+        const since=typeof deniedSince==='number' ? deniedSince : Date.now();
+        if (Date.now()-since>=DENIED_CREATE_MS) throw e;
+        denial={...denial,deniedSince:since};
+        defer(DENIED_CREATE_RETRY_MS,poll);
+      }
       if (!recovered) return;
       identity??={...recovered,VerificationStatus:'PENDING',$metadata:{}};
     }
@@ -608,6 +641,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       return;
     }
     else if (!(row.connection.kind==='byo' && row.identity?.imported) && !ownsIdentity(identity,row.token)) throw unavailableDomain();
+    denial={}; // This check has its identity, whoever created it: a denial from before says nothing about a later one.
     const shared=row.connection.kind==='shared';
     const identityVerified=identity.VerificationStatus==='SUCCESS';
     const scopedImport=row.claim_scope==='account';
@@ -639,13 +673,13 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       if (shared && report.ready && !sends(current)) {
         const binding=identityBinding(current,job.workspaceId);
         const exclusive=async()=>{
-          const page=await sesCall(({ ListResourceTenantsCommand })=>client.send(new ListResourceTenantsCommand({ResourceArn:binding.ResourceArn,PageSize:2})));
+          const page=await sesCall(({ ListResourceTenantsCommand })=>client.send(new ListResourceTenantsCommand({ResourceArn:binding.ResourceArn,PageSize:2})),context);
           if (!page.ResourceTenants || page.NextToken || page.ResourceTenants.length>1 || page.ResourceTenants.some(t=>t.ResourceArn!==binding.ResourceArn || t.TenantName!==binding.TenantName)) throw unavailableDomain();
           return page.ResourceTenants.length===1;
         };
         const trusted=!!current.connection.pool_tenant_name && current.region==='us-east-1';
         if (!trusted || !await exclusive()) {
-          try { await sesCall(({ CreateTenantResourceAssociationCommand })=>client.send(new CreateTenantResourceAssociationCommand(binding))); }
+          try { await sesCall(({ CreateTenantResourceAssociationCommand })=>client.send(new CreateTenantResourceAssociationCommand(binding)),context); }
           catch (e) { if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_EXISTS') throw e; }
           if (trusted && !await exclusive()) defer(5000);
         }
@@ -699,7 +733,7 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
     if(due.rowCount){
       if(!(await runtime.db.execute(sql`INSERT INTO job_schedule(workspace_id,wake_not_before) VALUES('domain.verify:platform',clock_timestamp()+interval '1 second') ON CONFLICT(workspace_id) DO UPDATE SET wake_not_before=excluded.wake_not_before WHERE job_schedule.wake_not_before<=clock_timestamp() RETURNING 1`)).rowCount)throw new JobDeferred(new Date(Date.now()+1500).toISOString());
       const client=await getSes({...runtime,config:{...runtime.config,regions:['us-east-2']}},'us-east-2',{...row.connection,identitySession:{name:row.name,purpose:'verify'}});
-      try{const identity=await sesCall(({GetEmailIdentityCommand})=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})));retainedIdentity=identity.VerificationStatus==='SUCCESS' && !!ownsIdentity(identity,row.token);}
+      try{const identity=await sesCall(({GetEmailIdentityCommand})=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})),sesContext(runtime,job.workspaceId,'us-east-2',row.connection));retainedIdentity=identity.VerificationStatus==='SUCCESS' && !!ownsIdentity(identity,row.token);}
       catch(e){if(!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND')throw e;retainedIdentity=false;}
     }
   }
@@ -729,7 +763,7 @@ export async function account(runtime: Runtime, wid: string, requested?: string)
   if (connection?.kind==='shared') throw new ApiError(403,'SHARED_ACCOUNT_PRIVATE','Account-wide SES settings are not available on hosted mail.');
   const selectedRegion=connection?.template_version==='v5' && !requested ? (await getRegionSettings(runtime.db,wid)).defaultRegion : connection?.region ?? requested ?? runtime.config.regions[0]!;
   if (connection) runtime={...runtime,config:{...runtime.config,workspaceId:wid,regions:[selectedRegion]}};
-  const a = await sesCall(async ({ GetAccountCommand }) => (await getSes(runtime, selectedRegion,forDelivery(connection,{purpose:'quota'}))).send(new GetAccountCommand({}))); return { region: selectedRegion, productionAccess: a.ProductionAccessEnabled === true, sendingEnabled: a.SendingEnabled === true, enforcementStatus: a.EnforcementStatus ?? 'UNKNOWN', quota: { max24HourSend: a.SendQuota?.Max24HourSend ?? 0, maxSendRate: a.SendQuota?.MaxSendRate ?? 0, sentLast24Hours: a.SendQuota?.SentLast24Hours ?? 0 } }; }
+  const a = await sesCall(async ({ GetAccountCommand }) => (await getSes(runtime, selectedRegion,forDelivery(connection,{purpose:'quota'}))).send(new GetAccountCommand({})), sesContext(runtime, wid, selectedRegion, connection)); return { region: selectedRegion, productionAccess: a.ProductionAccessEnabled === true, sendingEnabled: a.SendingEnabled === true, enforcementStatus: a.EnforcementStatus ?? 'UNKNOWN', quota: { max24HourSend: a.SendQuota?.Max24HourSend ?? 0, maxSendRate: a.SendQuota?.MaxSendRate ?? 0, sentLast24Hours: a.SendQuota?.SentLast24Hours ?? 0 } }; }
 
 /** listDomains' own checks (the notMember path guard runs first): read permission and, self-hosted, a configured region with live SES. */
 export function domainReader(c: Ctx, requested?: string) {
@@ -768,7 +802,7 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
   const data: z.infer<typeof domainSchema>[] = [];
   for (const {row,mx,status} of rows.slice(0, q.limit)) {
     if (data.length) await new Promise(resolve => setTimeout(resolve, 1000));
-    const identity=await sesCall(async ({ GetEmailIdentityCommand })=>(await getSes(c.env,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })));
+    const identity=await sesCall(async ({ GetEmailIdentityCommand })=>(await getSes(c.env,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })),{region:row.region});
     const report=readiness(row,identity,undefined,mx,undefined,await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain));if(status!=='active')report.receiving='pending';data.push(report);
   }
   return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };

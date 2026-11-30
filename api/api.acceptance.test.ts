@@ -5160,7 +5160,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             default:throw Error(cmd.constructor.name);
           }
         });
-        let denyForwarding = false, loseCreateResponse = false, failTenantOnce = false, dropCreate = false,quotaFull=false,denyDelete=false,denyCreate=0,pauseOnDelete:string|undefined,holdGet:{gate:Promise<void>;entered:()=>void}|undefined;
+        let denyForwarding = false, loseCreateResponse = false, failTenantOnce = false, dropCreate = false,quotaFull=false,denyDelete=false,denyCreate=0,denyMailFrom=false,denyRead=false,pauseOnDelete:string|undefined,holdGet:{gate:Promise<void>;entered:()=>void}|undefined;
         const root = `${unique('claims')}.invalid`, domain = `mail.${root}`, foreign = `existing.${unique('ses')}.invalid`;
         const importParent=`${unique('import')}.invalid`,imported=`mail.${importParent}`, reserved=`${unique('reserved')}.invalid`;
         const verifiedIdentity = { VerificationStatus:'SUCCESS', VerifiedForSendingStatus:true, DkimAttributes:{ SigningEnabled:true, Status:'SUCCESS', Tokens:['fixture1','fixture2','fixture3'], SigningHostedZone:'dkim.amazonses.com' } };
@@ -5172,7 +5172,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const region = await this.config.region(), name = command.constructor.name, i = command.input, topic = topics.get(i.TopicArn ?? i.ResourceArn ?? i.SubscriptionArn?.split(':').slice(0, 6).join(':'));
           calls.push(name);
           switch (name) {
-            case 'GetEmailIdentityCommand': if (holdGet) { const held=holdGet; holdGet=undefined; held.entered(); await held.gate; }
+            case 'GetEmailIdentityCommand': if (denyRead) { denyRead=false; throw Object.assign(new Error('Synthetic read denied'),{name:'AccessDeniedException',$metadata:{httpStatusCode:403}}); }
+              if (holdGet) { const held=holdGet; holdGet=undefined; held.entered(); await held.gate; }
               return identities.get(`${account}:${i.EmailIdentity}`) ?? missing();
             case 'CreateEmailIdentityCommand': {
               if(quotaFull)throw Object.assign(Error('fixture regional identity quota'),{name:'LimitExceededException',$metadata:{httpStatusCode:429}});
@@ -5204,7 +5205,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
               return {};
             }
             case 'PutEmailIdentityMailFromAttributesCommand': {
-              const identity=identities.get(`${account}:${i.EmailIdentity}`)!; mailFromWrites.push(i);
+              const identity=identities.get(`${account}:${i.EmailIdentity}`)!; if (denyMailFrom) { denyMailFrom=false; throw Object.assign(new Error('Synthetic MAIL FROM denied'),{name:'AccessDeniedException',$metadata:{httpStatusCode:403}}); }
+              mailFromWrites.push(i);
               if (i.MailFromDomain) identity.MailFromAttributes = { MailFromDomain:i.MailFromDomain, MailFromDomainStatus:'SUCCESS' }; else delete identity.MailFromAttributes;
               return {};
             }
@@ -5330,6 +5332,63 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const deliver=()=>reputationAlertJobs['reputation.alert']!({...runtime,config:{...runtime.config,reputationAlertUrl:'https://fixture.invalid/alerts'}},{code:'SES_IDENTITY_QUOTA_EXHAUSTED',region},{id:'quota',workspaceId:b.org.id,attempts:1});
           await assert.rejects(deliver(),{code:'REPUTATION_ALERT_FAILED',retryable:true});status=204;await deliver();
         }finally{quotaFull=false;}});
+        const denials=(logs:string[]):Json[]=>logs.flatMap(l=>{try{return [JSON.parse(l)];}catch{return [];}}).filter(l=>l.code==='SES_ACCESS_DENIED' && l.operation);
+        await providerTest.test('a denial while a person deletes a Hosted domain or changes its MAIL FROM asks to try again, and changes nothing',async dt=>{
+          const name=unique('denied-change')+'.invalid', created=ok(await add(b.cookie,name),201), detail=`/v1/domains/${created.id}`, logs:string[]=[];
+          dt.mock.method(console,'warn',(line:string)=>logs.push(line));
+          const refused=(r:Reply,code:string,message:string)=>{error(r,503,code);assert.deepEqual([r.body.error.message,r.body.error.retryable,r.headers.get('retry-after')],[message,true,'60']);};
+          const mailFrom='Couldn’t change this domain’s MAIL FROM just now. Try again in a minute.';
+          try {
+            denyRead=true; refused(await local('POST',detail+'/mail-from',{mailFromDomain:`bounce.${name}`},b.cookie),'MAIL_FROM_UNAVAILABLE',mailFrom);
+            denyMailFrom=true; refused(await local('POST',detail+'/mail-from',{mailFromDomain:`bounce.${name}`},b.cookie),'MAIL_FROM_UNAVAILABLE',mailFrom);
+            assert.equal(ok(await local('GET',detail,undefined,b.cookie)).mailFromDomain,null);
+            assert.equal(ok(await local('POST',detail+'/mail-from',{mailFromDomain:`bounce.${name}`},b.cookie)).mailFromDomain,`bounce.${name}`);
+            denyMailFrom=true; refused(await local('DELETE',detail+'/mail-from',undefined,b.cookie),'MAIL_FROM_UNAVAILABLE',mailFrom);
+            assert.equal(ok(await local('GET',detail,undefined,b.cookie)).mailFromDomain,`bounce.${name}`);
+            denyDelete=true; refused(await local('DELETE',detail,undefined,b.cookie),'DOMAIN_REMOVAL_UNAVAILABLE','Couldn’t remove this domain just now. Try again in a minute.');
+            assert.equal(ok(await local('GET',detail,undefined,b.cookie)).id,created.id); assert.ok(identities.has(`${platform}:${name}`));
+            assert.deepEqual(denials(logs).map(l=>[l.operation,l.region,l.workspaceId,l.hostedPool]),['GetEmailIdentity','PutEmailIdentityMailFromAttributes','PutEmailIdentityMailFromAttributes','DeleteEmailIdentity'].map(op=>[op,region,b.org.id,true]));
+            assert.ok(!logs.some(l=>l.includes(name)),'No log line names the domain.');
+          } finally {denyRead=denyMailFrom=denyDelete=false;}
+          ok(await local('DELETE',detail,undefined,b.cookie)); assert.ok(!identities.has(`${platform}:${name}`));
+        });
+        await providerTest.test('the verify job retries a denied Hosted create for ten minutes from the first denial; its own read fails at once',async vt=>{
+          const {operationJobs}=await import('./src/webhooks/operations.js'),{JobDeferred}=await import('./src/core/jobs.js');
+          const name=unique('denied-verify')+'.invalid', logs:string[]=[];
+          dropCreate=true; error(await add(b.cookie,name),503,'SES_UNAVAILABLE');
+          const {rows:[job]}=await pool.query("SELECT j.* FROM jobs j JOIN domain_claims dc ON j.id='domain.verify:'||dc.token WHERE dc.name=$1",[name]);
+          vt.mock.method(console,'warn',(line:string)=>logs.push(line));
+          vt.mock.method(globalThis,'fetch',async()=>Response.json({Status:3})); // No DNS published yet.
+          const run=async(payload:Json)=>{await pool.query("UPDATE job_schedule SET wake_not_before=now() WHERE workspace_id='domain.verify:platform'");return operationJobs['domain.verify']!(runtime,payload,{id:job.id,attempts:1,workspaceId:b.org.id});};
+          const deferred=async(payload:Json):Promise<{payload:Json;ms:number}>=>{const e=await run(payload).then(()=>undefined,e=>e);assert.ok(e instanceof JobDeferred,String(e));return {payload:e.payload as Json,ms:Date.parse(e.availableAt)-Date.now()};};
+          const denied={code:'SES_ACCESS_DENIED',status:403,retryable:false};
+          try {
+            denyCreate=2;
+            const first=await deferred({...job.payload,poll:3}), since=first.payload.deniedSince as number;
+            assert.ok(Math.abs(Date.now()-since)<10_000 && first.ms>25_000 && first.ms<=30_000,JSON.stringify(first));
+            assert.equal(first.payload.poll,3,'A denied create is not an observation: the poll count stays.');
+            const second=await deferred(first.payload); assert.equal(second.payload.deniedSince,since,'The window runs from the first denial.');
+            // Past the window with the create still denied: the old failure, which the job runner does not retry.
+            denyCreate=1; await assert.rejects(run({...second.payload,deniedSince:Date.now()-10*60_000}),denied);
+            // Just inside it: still retried.
+            denyCreate=1; assert.equal((await deferred({...second.payload,deniedSince:Date.now()-9*60_000})).payload.poll,3);
+            assert.ok(!identities.has(`${platform}:${name}`));
+            const made=await deferred(second.payload); assert.ok(identities.has(`${platform}:${name}`));
+            assert.ok(!('deniedSince' in made.payload),'A create that went through ends the window.'); assert.equal(made.payload.poll,4);
+            assert.deepEqual(denials(logs).map(l=>[l.operation,l.region,l.workspaceId,l.hostedPool]),Array(4).fill(['CreateEmailIdentity',region,b.org.id,true]),'One line per denial.');
+            // A check that finds the identity ends a window an earlier run left in the payload, whoever made the identity.
+            const stale=await deferred({...made.payload,deniedSince:Date.now()-3600_000,deniedRestart:Date.now()-3600_000});
+            assert.ok(!('deniedSince' in stale.payload) && !('deniedRestart' in stale.payload),JSON.stringify(stale.payload));
+            identities.delete(`${platform}:${name}`); await deferred(stale.payload); // The check that sees it gone; the next one creates.
+            denyCreate=1;
+            assert.ok(Math.abs(Date.now()-((await deferred(stale.payload)).payload.deniedSince as number))<10_000,'A much later denial opens its own window.');
+            await deferred(stale.payload); assert.ok(identities.has(`${platform}:${name}`));
+            logs.length=0; denyRead=true; await assert.rejects(run(made.payload),denied);
+            assert.deepEqual(denials(logs).map(l=>[l.operation,l.region,l.workspaceId,l.hostedPool]),[['GetEmailIdentity',region,b.org.id,true]]);
+          } finally {denyCreate=0;denyRead=false;}
+          ok(await local('DELETE',`/v1/domains/${job.payload.domainId}`,undefined,b.cookie));
+          await pool.query("UPDATE job_schedule SET wake_not_before=now() WHERE workspace_id='domain.verify:platform'");
+        });
         await providerTest.test('a denied identity create in the Hosted pool asks to try again, logs what AWS refused and frees the name',async dt=>{
           const name=unique('denied-create')+'.invalid', logs:string[]=[];
           dt.mock.method(console,'warn',(line:string)=>logs.push(line));
@@ -5366,6 +5425,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const domain=ok(await add(b.cookie,name),201);
             assert.equal(identities.get(`${platform}:${name}`)!.FeedbackForwardingStatus,true);
             assert.ok(logs.some(line=>line.includes('SES_FEEDBACK_FORWARDING_NOT_DISABLED')&&line.includes('SES_ACCESS_DENIED')));
+            assert.deepEqual(denials(logs).map(l=>[l.operation,l.region,l.workspaceId,l.hostedPool]),[['PutEmailIdentityFeedbackAttributes',region,b.org.id,true]]);
             ok(await local('DELETE',`/v1/domains/${domain.id}`,undefined,b.cookie));
           } finally {denyForwarding=false;}
         });
@@ -6318,7 +6378,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         // Disconnecting a shared connection removes its tagged pool identities so a later reconnect never meets its own ghost.
         associations.add(`bane-${a.org.id}:arn:aws:ses:${region}:${platform}:identity/${domain}`); const sharedCalls=calls.length;
         // AWS work runs after the fence commits: a failure leaves the connection disconnecting with its claims, and DELETE again resumes.
-        denyDelete=true; error(await local('DELETE', path, undefined, a.cookie), 403, 'SES_ACCESS_DENIED');
+        denyDelete=true; const refusedDisconnect=await local('DELETE', path, undefined, a.cookie); error(refusedDisconnect,503,'DISCONNECT_UNAVAILABLE');
+        assert.deepEqual([refusedDisconnect.body.error.message,refusedDisconnect.body.error.retryable,refusedDisconnect.headers.get('retry-after')],['Couldn’t disconnect sending just now. Try again in a minute.',true,'60']);
         assert.equal(ok(await local('GET', path, undefined, a.cookie)).connection.state,'disconnecting'); assert.equal((await released())[0].connection_id,reconnected.id);
         error(await choose('shared', a.cookie),409,'CONNECTION_DISCONNECTING');
         // One request at a time cleans up, under a lease. A second DELETE while the first is still at AWS is refused and
@@ -33360,7 +33421,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     const topics=new Map<string,Json>(),sets=new Map<string,Json>(),trace:{region:string;op:string}[]=[], policies:string[]=[], sessionNames:string[]=[], mailFromWrites:Json[]=[];
     const denied=()=>Object.assign(new Error('fixture denial'),{name:'AccessDenied'}), missing=()=>Object.assign(new Error('fixture missing'),{name:'NotFoundException'});
     const granted=new Set([va,west]),reviews=new Map<string,Json>(),accountRequests:Json[]=[];let denyAccountRequests=false;
-    let external='',failOnce=true,revoked:boolean|string=false,loseSubscribe=true,throttlePoll=false,failDelete=true,createdIdentity:Json|undefined,denyCleanup=false,loseSetDelete=false,denyProvision=false;
+    let external='',failOnce=true,revoked:boolean|string=false,loseSubscribe=true,throttlePoll=false,failDelete=true,denyMailFrom=false,createdIdentity:Json|undefined,denyCleanup=false,loseSetDelete=false,denyProvision=false;
     t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL)=>{const u=new URL(String(input));assert.match(u.hostname,/^sns\.us-east-[12]\.amazonaws\.com$/);if(u.pathname.endsWith('.pem'))return new Response(pem);const topic=topics.get(u.searchParams.get('TopicArn')!)!;topic.confirmed=true;return new Response(null);});
     t.mock.method(STSClient.prototype,'send',async function(this:InstanceType<typeof STSClient>,cmd:any){
       if(cmd.constructor.name==='GetCallerIdentityCommand')return {Account:account,Arn:`arn:aws:sts::${account}:assumed-role/Nightmail-${v5.id.slice(-20)}/nightmail-cleanup`};
@@ -33395,7 +33456,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         case 'GetEmailIdentityCommand':{assert.ok(!i.EmailIdentity.includes('@'));if(i.EmailIdentity==='new.example'){if(!createdIdentity)throw missing();return createdIdentity;}const invalid=revoked===true || revoked===i.EmailIdentity;return {VerificationStatus:invalid?'FAILED':'SUCCESS',VerifiedForSendingStatus:!invalid,DkimAttributes:{Status:'SUCCESS',SigningEnabled:true},ConfigurationSetName:'existing'};}
         case 'PutEmailIdentityFeedbackAttributesCommand':assert.deepEqual(i,{EmailIdentity:'new.example',EmailForwardingEnabled:false});throw denied(); // The shipped 6.0 role does not grant the optional write.
         case 'CreateEmailIdentityCommand':assert.equal(i.EmailIdentity,'new.example');assert.match(i.Tags.find((t:Json)=>t.Key==='bane:domain-claim').Value,/^[a-f0-9-]{36}$/);assert.deepEqual(i.Tags.slice(1),[{Key:'bane:owner',Value:'bane'},{Key:'bane:installation-id',Value:v5.id},{Key:'bane:purpose',Value:'domain-identity'}]);createdIdentity={Tags:i.Tags,FeedbackForwardingStatus:true,DkimAttributes:{Status:'PENDING',Tokens:['a','b','c']}};return createdIdentity;
-        case 'PutEmailIdentityMailFromAttributesCommand':{assert.equal(i.EmailIdentity,'new.example');assert.ok(createdIdentity);const [s]=JSON.parse((await this.config.credentials()).sessionToken!).Statement;
+        case 'PutEmailIdentityMailFromAttributesCommand':{if(denyMailFrom){denyMailFrom=false;throw denied();}assert.equal(i.EmailIdentity,'new.example');assert.ok(createdIdentity);const [s]=JSON.parse((await this.config.credentials()).sessionToken!).Statement;
           assert.deepEqual(s.Action,['ses:GetEmailIdentity','ses:PutEmailIdentityMailFromAttributes']);assert.equal(s.Resource,`arn:aws:ses:${region}:${account}:identity/new.example`);mailFromWrites.push(i);
           if(i.MailFromDomain)createdIdentity.MailFromAttributes={MailFromDomain:i.MailFromDomain,MailFromDomainStatus:'PENDING',BehaviorOnMxFailure:i.BehaviorOnMxFailure};else delete createdIdentity.MailFromAttributes;return {};}
         case 'DeleteEmailIdentityCommand':assert.equal(i.EmailIdentity,'new.example');assert.ok(createdIdentity);if(failDelete){failDelete=false;throw Object.assign(Error('synthetic delete denied'),{name:'AccessDenied'});}createdIdentity=undefined;return {};
@@ -33605,6 +33666,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     });
     await t.test('a managed identity sets and removes its custom MAIL FROM with the mailfrom-scoped session only',async()=>{
       const path='/v1/domains/'+verify.payload.domainId+'/mail-from',sessions=sessionNames.length;
+      denyMailFrom=true;assert.equal(error(await api('POST',path,{mailFromDomain:'bounce.new.example'}),403,'SES_ACCESS_DENIED').message,'AWS denied the SES operation. Check deployment credentials and IAM permissions.');
       assert.equal(ok(await api('POST',path,{mailFromDomain:'bounce.new.example'})).mailFromDomain,'bounce.new.example');
       const removed=ok(await api('DELETE',path));
       assert.deepEqual(mailFromWrites.map(w=>w.MailFromDomain),['bounce.new.example',undefined]);assert.equal(createdIdentity!.MailFromAttributes,undefined);
@@ -33617,7 +33679,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const owned=(await journal()).find(e=>e.kind==='identity' && e.resource.endsWith('/new.example'))!;assert.equal(owned.claim,verify.payload.token);
       await db.query('UPDATE provider_connection_regions SET ownership_journal=ownership_journal||$1::jsonb WHERE connection_id=$2 AND region=$3',[JSON.stringify([{...owned,claim:randomUUID()}]),v5.id,oh]);
       const before=await journal(),path='/v1/domains/'+verify.payload.domainId;
-      error(await api('DELETE',path),403,'SES_ACCESS_DENIED');assert.deepEqual(await journal(),before);assert.ok(createdIdentity);
+      assert.equal(error(await api('DELETE',path),403,'SES_ACCESS_DENIED').message,'AWS denied the SES operation. Check deployment credentials and IAM permissions.');assert.deepEqual(await journal(),before);assert.ok(createdIdentity);
       ok(await api('DELETE',path));assert.equal(createdIdentity,undefined);assert.deepEqual(await journal(),before.filter(e=>e.claim!==owned.claim));
       assert.equal((await db.query('SELECT FROM domain_sending_bindings WHERE domain_id=$1',[verify.payload.domainId])).rowCount,0);
     });
@@ -34981,11 +35043,18 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         // The check reads SES (mocked below), so it needs SES on: synthetic credentials, no network.
         const { aws, liveEnabled } = runtime.config; Object.assign(runtime.config, { aws: { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' }, liveEnabled: true });
         st.after(() => { Object.assign(runtime.config, { aws, liveEnabled }); });
-        const claims = new Map<string, Claim>(); let denied = false;
+        const claims = new Map<string, Claim>(), missing = new Set<string>(); let denied = false, denyCreate = false;
         // An earlier case selected the BYO workspace for this user: name this one.
         const api = (method: string, path: string, body?: Json) => local(method, path, body, 'live', { 'x-bane-workspace': wid });
         st.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+          if (cmd.constructor.name === 'CreateEmailIdentityCommand') {
+            assert.ok(missing.has(cmd.input.EmailIdentity));
+            if (denyCreate) throw Object.assign(new Error('fixture: create denied'), { name: 'AccessDeniedException', $metadata: { httpStatusCode: 403 } });
+            missing.delete(cmd.input.EmailIdentity); return { FeedbackForwardingStatus: false };
+          }
+          if (cmd.constructor.name === 'PutEmailIdentityFeedbackAttributesCommand') return {};
           assert.equal(cmd.constructor.name, 'GetEmailIdentityCommand');
+          if (missing.has(cmd.input.EmailIdentity)) throw Object.assign(new Error('fixture: missing'), { name: 'NotFoundException', $metadata: { httpStatusCode: 404 } });
           if (denied) throw Object.assign(new Error('fixture: denied'), { name: 'AccessDeniedException', $metadata: { httpStatusCode: 403 } });
           return { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, Tags: [{ Key: tagKey('domain-claim'), Value: claims.get(cmd.input.EmailIdentity)!.token }],
             DkimAttributes: { SigningEnabled: true, Status: 'SUCCESS', Tokens: tokens, SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' } };
@@ -35039,6 +35108,60 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         assert.equal((await enable(f)).status, 'provisioning');
         await runCheck(f);
         assert.deepEqual((await views(f)).hosts, [[otherHost, 'active']]);
+
+        // 3. SES has no identity and denies its create: retried for ten minutes, then failed as above, and enabling again starts afresh.
+        const lost = `${unique('rx-create-denied')}.example`, g = await claim(lost), lostHost = `reply.${lost}`; claims.set(lost, g); missing.add(lost);
+        await db.query("UPDATE domain_claims SET sending_state='pending',identity=jsonb_set(identity,'{ses}','{\"VerificationStatus\":\"PENDING\"}') WHERE name=$1", [lost]);
+        const row = async () => (await db.query('SELECT status,last_error,payload FROM jobs WHERE id=$1', [job(g)])).rows[0];
+        assert.equal((await enable(g)).status, 'provisioning');
+        denyCreate = true; await runCheck(g);
+        assert.deepEqual([(await row()).status, (await views(g)).status], ['pending', 'provisioning']);
+        await db.query("UPDATE jobs SET available_at=now(),payload=jsonb_set(payload,'{deniedSince}',to_jsonb($2::bigint)) WHERE id=$1", [job(g), Date.now() - 600_000]);
+        await runCheck(g);
+        assert.deepEqual([(await row()).status, (await row()).last_error], ['failed', 'SES_ACCESS_DENIED']);
+        const failed = await views(g);
+        assert.deepEqual([failed.status, failed.lastError, failed.hosts], ['failed', message, [[lostHost, 'failed']]]);
+        assert.equal((await enable(g)).status, 'provisioning');
+        await runCheck(g);
+        assert.equal((await row()).status, 'pending', 'Enabling again opens a new window.');
+
+        const setJob = (status: string, extra: Json, error: string | null = null) => db.query("UPDATE jobs SET status=$2,last_error=$3,lease_until=NULL,available_at=now(),payload=(payload-'deniedSince'-'deniedRestart')||$4::jsonb,created_at=clock_timestamp()-interval '1 minute' WHERE id=$1", [job(g), status, error, JSON.stringify(extra)]);
+        const marks = async () => { const { status, payload } = await row(); return { status, deniedSince: payload.deniedSince, deniedRestart: payload.deniedRestart }; };
+        const near = (at: number) => assert.ok(Math.abs(Date.now() - at) < 10_000, String(at));
+        const checkNow = async () => ok(await api('POST', `/v1/domains/${g.id}/verify`));
+        const visit = async () => { await db.query("UPDATE jobs SET created_at=clock_timestamp()-interval '1 minute' WHERE id=$1", [job(g)]); ok(await api('GET', `/v1/domains/${g.id}`)); return marks(); };
+        const fresh = { status: 'pending', deniedSince: undefined, deniedRestart: undefined }, since = Date.now() - 300_000, restarted = Date.now() - 400_000;
+        await st.test('a manual recheck keeps the window of a pending check and starts a failed one afresh', async () => {
+          await setJob('pending', { deniedSince: since, deniedRestart: restarted }); await checkNow();
+          assert.deepEqual(await marks(), { status: 'pending', deniedSince: since, deniedRestart: restarted });
+          await setJob('failed', { deniedSince: since, deniedRestart: restarted }, 'SES_ACCESS_DENIED'); await checkNow();
+          assert.deepEqual(await marks(), fresh);
+        });
+        await st.test('a dashboard read after a failure opens one new window, kept through it', async () => {
+          await setJob('failed', { deniedSince: Date.now() - 700_000 }, 'SES_ACCESS_DENIED');
+          const revived = await visit();
+          assert.deepEqual([revived.status, revived.deniedSince], ['pending', undefined]); near(revived.deniedRestart);
+          await db.query('UPDATE jobs SET available_at=now() WHERE id=$1', [job(g)]); await runCheck(g);
+          const again = await marks();
+          assert.deepEqual([again.status, again.deniedRestart], ['pending', revived.deniedRestart]); near(again.deniedSince);
+          await setJob('pending', { deniedSince: Date.now() - 600_000, deniedRestart: revived.deniedRestart }); await runCheck(g);
+          assert.equal((await marks()).status, 'failed');
+        });
+        await st.test('a page left open restarts a failed check at most once an hour', async () => {
+          await setJob('failed', { deniedSince: since, deniedRestart: Date.now() - 3_500_000 }, 'SES_ACCESS_DENIED');
+          for (let read = 0; read < 3; read++) assert.equal((await visit()).status, 'failed');
+          await setJob('failed', { deniedSince: since, deniedRestart: Date.now() - 3_700_000 }, 'SES_ACCESS_DENIED');
+          const later = await visit();
+          assert.deepEqual([later.status, later.deniedSince], ['pending', undefined]); near(later.deniedRestart);
+        });
+        await st.test('a failure that was no denied create is revived as ever, and a finished check leaves no window behind', async () => {
+          await setJob('failed', {}, 'SES_UNAVAILABLE'); assert.deepEqual(await visit(), fresh);
+          await setJob('completed', { deniedSince: since, deniedRestart: restarted }); assert.deepEqual(await visit(), fresh);
+        });
+        await setJob('pending', {});
+        denyCreate = false; await db.query('UPDATE jobs SET available_at=now() WHERE id=$1', [job(g)]); await runCheck(g);
+        assert.ok(!missing.has(lost), 'The create went through.');
+        assert.equal((await row()).payload?.deniedSince, undefined);
       });
     });
   });
@@ -58977,25 +59100,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 });
 
-test('Self-hosted: AWS denying a domain create keeps the operator advice and logs what it refused', async t => {
-  await simulatedSesFixture(t, async ({ runtime, local }) => {
+test('Self-hosted: AWS denying a domain create or MAIL FROM change keeps the operator advice and logs what it refused', async t => {
+  await simulatedSesFixture(t, async ({ runtime, db, local }) => {
     const before = { liveEnabled: runtime.config.liveEnabled, aws: runtime.config.aws };
     t.after(() => Object.assign(runtime.config, before));
     runtime.config.liveEnabled = true; runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' };
     const { SESv2Client } = await import('@aws-sdk/client-sesv2');
     t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
       if (cmd.constructor.name === 'GetEmailIdentityCommand') throw Object.assign(new Error('missing'), { name: 'NotFoundException', $metadata: { httpStatusCode: 404 } });
-      assert.equal(cmd.constructor.name, 'CreateEmailIdentityCommand');
-      throw Object.assign(new Error(`User: arn:aws:iam::111122223333:user/fixture is not authorized to perform: ses:CreateEmailIdentity on resource: arn:aws:ses:${REGION}:111122223333:identity/${cmd.input.EmailIdentity}`), { name: 'AccessDeniedException', $metadata: { httpStatusCode: 403, requestId: 'fixture-self-hosted' } });
+      assert.ok(['CreateEmailIdentityCommand', 'PutEmailIdentityMailFromAttributesCommand'].includes(cmd.constructor.name));
+      throw Object.assign(new Error(`User: arn:aws:iam::111122223333:user/fixture is not authorized to perform: ses:${cmd.constructor.name.slice(0, -'Command'.length)} on resource: arn:aws:ses:${REGION}:111122223333:identity/${cmd.input.EmailIdentity}`), { name: 'AccessDeniedException', $metadata: { httpStatusCode: 403, requestId: 'fixture-self-hosted' } });
     });
     const logs: string[] = []; t.mock.method(console, 'warn', (line: string) => logs.push(line));
-    const name = `${unique('denied')}.example.com`, r = await local('POST', '/v1/domains', { name, region: REGION }, 'live');
+    const name = `${unique('denied')}.example.com`, existing = unique('dom'), existingName = `${unique('denied-from')}.example.com`, r = await local('POST', '/v1/domains', { name, region: REGION }, 'live');
     error(r, 403, 'SES_ACCESS_DENIED');
     assert.deepEqual([r.body.error.message, r.body.error.retryable], ['AWS denied the SES operation. Check deployment credentials and IAM permissions.', false], 'The operator runs the account: the advice stays.');
     const denial = logs.flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } }).find(l => l.code === 'SES_ACCESS_DENIED' && l.operation);
     assert.deepEqual([denial?.operation, denial?.awsError, denial?.httpStatus, denial?.region, denial?.hostedPool, denial?.deniedAction, denial?.awsRequestId],
       ['CreateEmailIdentity', 'AccessDeniedException', 403, REGION, false, 'ses:CreateEmailIdentity', 'fixture-self-hosted']);
-    assert.ok(!logs.some(l => l.includes(name)), 'No log line names the domain.');
+    await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [existing, runtime.config.workspaceId, existingName, REGION]);
+    const changed = await local('POST', `/v1/domains/${existing}/mail-from`, { mailFromDomain: `bounce.${existingName}` }, 'live');
+    error(changed, 403, 'SES_ACCESS_DENIED');
+    assert.deepEqual([changed.body.error.message, changed.body.error.retryable], ['AWS denied the SES operation. Check deployment credentials and IAM permissions.', false]);
+    const from = logs.flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } }).find(l => l.operation === 'PutEmailIdentityMailFromAttributes');
+    assert.deepEqual([from?.region, from?.hostedPool], [REGION, false]);
+    assert.ok(!logs.some(l => l.includes(name) || l.includes(existingName)), 'No log line names the domain.');
   });
 });
 

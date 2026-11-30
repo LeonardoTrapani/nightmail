@@ -25,7 +25,7 @@ import { domains } from '../db/operations.js';
 import { productName, requestHeaderNames } from '../brand.js';
 import { PostalAddress, postalAddressText } from '../sending/outbound-content.js';
 import { withLinkRecords, checkLinkHost, forgetLinkHost } from './link-domains.js';
-import { type DomainRef, sesCall, readiness, domainLinkRecords, account, DomainPage, domainPage, domainReader, domainSchema, allowedDomain, type Readiness, noDnsIssue, loadOperationsSesv2, derivedReadiness, recoverIdentity, identityQuotaAlert, releaseClaim, sesFacts, recheckJob, hostedDomain, ownsIdentity, unavailableDomain, dnsUnavailable, hostedDomainSelect, verifyHostedDomain, deleteClaimIdentity, identityJournalEntry } from './hosted.js';
+import { type DomainRef, sesCall, readiness, domainLinkRecords, account, DomainPage, domainPage, domainReader, domainSchema, allowedDomain, type Readiness, noDnsIssue, loadOperationsSesv2, derivedReadiness, recoverIdentity, identityQuotaAlert, releaseClaim, sesFacts, recheckJob, hostedDomain, ownsIdentity, unavailableDomain, dnsUnavailable, hostedDomainSelect, verifyHostedDomain, deleteClaimIdentity, identityJournalEntry, hostedRefusal, sesContext, type SesCallContext } from './hosted.js';
 import { workspaceActor, scoped } from '../webhooks/crypto.js';
 
 const RegionalAccepted = z.object({ operationId: z.string(), regions: z.array(z.string()) });
@@ -41,7 +41,7 @@ const regionQuery = z.object({ region: z.string().optional() }).openapi('RegionQ
 const builtinDomainFixed = () => new ApiError(409, 'BUILTIN_DOMAIN', `This is the workspace\u2019s built-in domain. ${productName} manages it, so it can\u2019t be deleted or changed; add a domain of your own instead.`);
 async function domainReadiness(runtime: Runtime, row: DomainRef, identity?: GetEmailIdentityCommandOutput, mode:'create'|'read'|'verify'='read') {
   const [stored]=await runtime.db.select({mx:mailboxDomains.mx,status:mailboxDomains.status}).from(mailboxDomains).where(and(eq(mailboxDomains.domainId,row.id),isNull(mailboxDomains.parentId)));
-  identity??=await sesCall(async ({ GetEmailIdentityCommand }) => (await getSes(runtime,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })));
+  identity??=await sesCall(async ({ GetEmailIdentityCommand }) => (await getSes(runtime,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })),{region:row.region});
   const report=readiness(row,identity,undefined,stored?.mx,undefined,mode==='create' ? null : await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain,mode==='verify'));
   if (stored?.status!=='active') report.receiving='pending';
   return report;
@@ -125,10 +125,9 @@ export function registerDomainsAndSettings(app: App) {
       catch(e) {
         if (e instanceof ModuleLoadError) throw e;
         await identityQuotaAlert(runtime,row.region,claim.connection.aws_account_id,e);
-        // A Hosted-pool denial (DOMAIN_SETUP_UNAVAILABLE) is retryable but, like the 403 it replaces, made no identity:
-        // a fresh claim is released so the name is free when the person tries again.
-        if (e instanceof ApiError && (e.code==='DOMAIN_UNAVAILABLE' || (claim.fresh && ((!e.retryable && e.status<500) || e.code==='DOMAIN_SETUP_UNAVAILABLE')))) await releaseClaim(c.env.db,a.workspaceId,claim);
-        throw e;
+        if (e instanceof ApiError && (e.code==='DOMAIN_UNAVAILABLE' || (claim.fresh && !e.retryable && e.status<500))) await releaseClaim(c.env.db,a.workspaceId,claim);
+        // After the release: a denied create made no identity, so a fresh claim's name is free when the person tries again.
+        throw hostedRefusal(e,claim.connection.kind==='shared','setup');
       }
       if (identity===null) return created(derivedReadiness({...row,...claim.claim,token:claim.token,connection:claim.connection,dns_first:true}),claim.token);
       if (!identity) throw new ApiError(409,'DOMAIN_CLAIM_EXPIRED',`${row.name} was released while it was being set up (its 72-hour ownership window ended, or it was removed). Add it again with POST /v1/domains.`);
@@ -165,8 +164,9 @@ export function registerDomainsAndSettings(app: App) {
     if (!row) return notFound('Domain'); allowedDomain(a, row.name);
     if (mailFromDomain !== null && (mailFromDomain === row.name || !mailFromDomain.endsWith(`.${row.name}`))) throw new ApiError(422, 'MAIL_FROM_DOMAIN_INVALID', `Use a subdomain of ${row.name}.`, 'mailFromDomain');
     const mailFromAudit = { action: mailFromDomain ? 'domain.mail_from' : 'domain.mail_from_remove', workspaceId: a.workspaceId, target: { type: 'domain', id: row.id }, after: { name: row.name, mailFromDomain } };
-    const put = (client: Awaited<ReturnType<typeof getSes>>) => sesCall(({ PutEmailIdentityMailFromAttributesCommand }) => client.send(new PutEmailIdentityMailFromAttributesCommand(mailFromDomain ? { EmailIdentity: row.name, MailFromDomain: mailFromDomain, BehaviorOnMxFailure: 'USE_DEFAULT_VALUE' } : { EmailIdentity: row.name })));
+    const put = (client: Awaited<ReturnType<typeof getSes>>, context: SesCallContext) => sesCall(({ PutEmailIdentityMailFromAttributesCommand }) => client.send(new PutEmailIdentityMailFromAttributesCommand(mailFromDomain ? { EmailIdentity: row.name, MailFromDomain: mailFromDomain, BehaviorOnMxFailure: 'USE_DEFAULT_VALUE' } : { EmailIdentity: row.name })), context);
     if (c.env.config.multiTenant) {
+      let hostedPool=false;
       const report=await c.env.db.transaction(async db=>{
         const current=await hostedDomain(db,a.workspaceId,row.id,true) ?? notFound('Domain');
         if (current.identity?.builtin) throw builtinDomainFixed();
@@ -175,11 +175,12 @@ export function registerDomainsAndSettings(app: App) {
         if (mailFromDomain && receivingHosts.has(mailFromDomain)) throw new ApiError(409,'MAIL_FROM_RECEIVING_CONFLICT',`${mailFromDomain} is one of ${row.name}’s receiving hosts, so its MX points to inbound-smtp.${row.region}.amazonaws.com. A custom MAIL FROM subdomain needs its own MX to feedback-smtp.${row.region}.amazonses.com. Use another subdomain, such as email.${row.name}.`);
         const client=await getSes({...c.env,config:{...c.env.config,workspaceId:a.workspaceId,regions:[row.region]}},row.region,{...current.connection,identitySession:{name:row.name,purpose:'mailFrom'}});
         if (current.identity?.imported) throw new ApiError(409,'IMPORTED_IDENTITY_READ_ONLY','Manage this imported identity’s MAIL FROM settings in AWS.');
-        const identity=await sesCall(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})));
+        const context=sesContext(c.env,a.workspaceId,row.region,current.connection); hostedPool=context.hostedPool;
+        const identity=await sesCall(({ GetEmailIdentityCommand })=>client.send(new GetEmailIdentityCommand({EmailIdentity:row.name})),context);
         if (!ownsIdentity(identity,current.token)) throw unavailableDomain();
         const known=current.identity ?? identityOnly(sesFacts(identity)), ses={...(current.identity?.ses ?? sesFacts(identity))};
         if (!mailFromDomain && !identity.MailFromAttributes?.MailFromDomain && !ses.MailFromAttributes?.MailFromDomain) return derivedReadiness(current);
-        await put(client);
+        await put(client,context);
         // Changing MAIL FROM is a new fact, not a state change: ownership, sending and routing stay as they are.
         if (mailFromDomain) ses.MailFromAttributes={MailFromDomain:mailFromDomain,MailFromDomainStatus:'PENDING',BehaviorOnMxFailure:'USE_DEFAULT_VALUE'};
         else delete ses.MailFromAttributes;
@@ -188,18 +189,18 @@ export function registerDomainsAndSettings(app: App) {
           ${recheckJob(a.workspaceId,sql`SELECT id,token FROM saved`,'supersede')}`);
         await recordAudit(db,c,mailFromAudit);
         return derivedReadiness({...current,identity:facts});
-      }); a.wakeJobs=1; return report;
+      }).catch(e=>{throw hostedRefusal(e,hostedPool,'mailFrom');}); a.wakeJobs=1; return report;
     }
     const client = await getSes(c.env, row.region);
     if (!mailFromDomain) {
-      const identity = await sesCall(({ GetEmailIdentityCommand }) => client.send(new GetEmailIdentityCommand({ EmailIdentity: row.name })));
+      const identity = await sesCall(({ GetEmailIdentityCommand }) => client.send(new GetEmailIdentityCommand({ EmailIdentity: row.name })), { region: row.region });
       if (!identity.MailFromAttributes?.MailFromDomain) return domainReadiness(c.env, row, identity);
     }
     // The change is in SES, not in a database row. Fail closed: the audit row is written first and committed only once SES
     // accepted the change, so a change without its row needs a lost commit (the client then sees 500 and retries).
     await c.env.db.transaction(async tx => {
       await recordAudit(tx, c, mailFromAudit);
-      await put(client);
+      await put(client,{region:row.region});
     });
     return domainReadiness(c.env, row);
   }
@@ -350,7 +351,8 @@ export function registerDomainsAndSettings(app: App) {
       allowedDomain(a,row.name);
       if (row.identity?.builtin) throw builtinDomainFixed();
       if (!row.identity?.imported) {
-        await deleteClaimIdentity(c.env,a.workspaceId,row);
+        try { await deleteClaimIdentity(c.env,a.workspaceId,row); }
+        catch (e) { throw hostedRefusal(e,row.connection.kind==='shared','remove'); }
         if (row.connection.kind==='byo' && row.connection.legacy===false) await db.execute(sql`UPDATE provider_connection_regions SET ownership_journal=(
           SELECT coalesce(jsonb_agg(e ORDER BY n),'[]') FROM jsonb_array_elements(ownership_journal) WITH ORDINALITY entries(e,n) WHERE NOT e @> ${JSON.stringify(identityJournalEntry(row))}::jsonb)
           WHERE connection_id=${row.connection.id} AND region=${row.region} AND NOT legacy`);
