@@ -301,9 +301,9 @@ impl Hosted {
             Err(failure) => return ended(steps, None, Err(failure)),
         };
         if let Some(grant) = &key.grant_id {
-            let approval = statements.hosted_approval(owned, &key.workspace_id, grant);
+            let approval = statements.hosted_grant(owned, &key.workspace_id, grant);
             match approval.await {
-                Ok(Some(approval)) if manages(&approval, &key) => {}
+                Ok(Some(approval)) if manages(&approval, &key.workspace_id) => {}
                 Ok(_) => return ended(steps, None, Err(auth::approval_ended())),
                 Err(failure) => return ended(steps, None, Err(failure)),
             }
@@ -404,10 +404,11 @@ fn unqueued(code: &str, kind: &str, workspace: &str) {
     log::write("warn", fields);
 }
 
-/// auth/keys.ts bearerActor of a key an approval made: the approval acts in the key's workspace, and its person's role
-/// leaves it manage (oidc-resource.ts rolePermissions: an owner or admin every permission, a member read and send).
-fn manages(approval: &Approval, key: &KeyRow) -> bool {
-    approval.workspace == key.workspace_id
+/// auth/keys.ts bearerActor of a key an approval made: the approval acts in the key's workspace, and its permissions, cut
+/// to its person's role (oidc-resource.ts: an owner's or admin's are all, a member's never manage), include manage. What
+/// the key itself may do is its own (auth.rs may_send).
+fn manages(approval: &Approval, workspace: &str) -> bool {
+    approval.workspace == workspace
         && matches!(approval.role.as_str(), "owner" | "admin")
         && approval.permissions.iter().any(|held| held == "manage")
 }

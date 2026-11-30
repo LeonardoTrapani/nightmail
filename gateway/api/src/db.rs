@@ -685,7 +685,7 @@ impl Database {
     pub async fn check_hosted(&self) -> Result<(), String> {
         self.check_each(&hosted::statements()).await?;
         self.check_each(&hosted::side_effects()).await?;
-        self.check_each(hosted::approval().as_slice()).await
+        self.check_each(&hosted::grants()).await
     }
 
     async fn check_each(&self, statements: &[&Statement]) -> Result<(), String> {

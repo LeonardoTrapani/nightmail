@@ -11,7 +11,6 @@ use serde_json::{Map, Value};
 
 use crate::classify;
 use crate::config::Invalid;
-use crate::db;
 use std::net::IpAddr;
 use tokio_postgres::config::Host;
 
@@ -113,19 +112,13 @@ impl Settings {
         env: &impl Fn(&str) -> Option<OsString>,
         database: Option<&tokio_postgres::Config>,
     ) -> Result<Option<Self>, Invalid> {
-        Self::load_as(
-            env,
-            database,
-            db::hosted::APPROVAL.is_some(),
-            classify::LAB_BUILD,
-        )
+        Self::load_as(env, database, classify::LAB_BUILD)
     }
 
-    /// The same in a build that embeds the approval's statement or not, and is a lab's or not.
+    /// The same in a build that is a lab's or not.
     pub(super) fn load_as(
         env: &impl Fn(&str) -> Option<OsString>,
         database: Option<&tokio_postgres::Config>,
-        approval: bool,
         lab_build: bool,
     ) -> Result<Option<Self>, Invalid> {
         if env(SENDS).is_none_or(|value| value != MODE) {
@@ -136,8 +129,7 @@ impl Settings {
         let Some(database) = database else {
             return Err(Invalid(SENDS));
         };
-        // Without its statement a key an approval made could only be answered wrongly.
-        if !approval || !names.known() {
+        if !names.known() {
             return Err(Invalid(SENDS));
         }
         let Some(mut policy) = file["policy"].as_object().cloned() else {

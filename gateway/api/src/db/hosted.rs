@@ -118,6 +118,11 @@ hosted!(
 );
 hosted!(WAKE, "wake", &[Type::TEXT]);
 hosted!(
+    GRANT,
+    "grant",
+    &[Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL, Type::JSONB]
+);
+hosted!(
     LIMIT_NOTICE,
     "limit-notice",
     &[
@@ -177,27 +182,9 @@ pub(crate) fn side_effects() -> [&'static Statement; 2] {
     [&LIMIT_NOTICE, &LIMIT_OPERATOR_CARD]
 }
 
-/// statements/approval.sql, once the fixtures record it: None until then, and the mode does not start
-/// (hosted/settings.rs load). Set to Some(include_str!(...)); its parameters are externalMcpGrant's, in its text's order.
-pub(crate) const APPROVAL: Option<&str> = None;
-
-/// What the tests run in its place until then: the same parameters, and no text of TypeScript's.
-#[cfg(test)]
-const AWAITED: Option<&str> = Some("SELECT approval, $1, $2, $3, $4, $5");
-#[cfg(not(test))]
-const AWAITED: Option<&str> = None;
-
-static APPROVAL_STATEMENT: LazyLock<Option<Statement>> = LazyLock::new(|| {
-    APPROVAL.or(AWAITED).map(|file| Statement {
-        name: "approval",
-        sql: text(file),
-        params: &[Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL, Type::JSONB],
-    })
-});
-
-/// The approval's statement, when there is one.
-pub(crate) fn approval() -> Option<&'static Statement> {
-    APPROVAL_STATEMENT.as_ref()
+/// The statements of the manifest's recordedGrant this mode runs: a key an approval made, not an agent token.
+pub(crate) fn grants() -> [&'static Statement; 1] {
+    [&GRANT]
 }
 
 /// An approval's row.
@@ -370,16 +357,13 @@ impl Statements<'_> {
     }
 
     /// The approval behind a key, when it is active for the key's workspace (oidc-resource.ts externalMcpGrant for lasting
-    /// use). [APPROVAL]'s statement: without it the mode does not start, and nothing is answered as approved.
-    pub(crate) async fn hosted_approval(
+    /// use).
+    pub(crate) async fn hosted_grant(
         &self,
         settings: &config::Owned,
         workspace: &str,
         grant: &str,
     ) -> Result<Option<Approval>, Failure> {
-        let Some(statement) = approval() else {
-            return Err(Failure::internal());
-        };
         let values: [&(dyn ToSql + Sync); 5] = [
             &workspace,
             &format!("mcp_{grant}"),
@@ -387,7 +371,7 @@ impl Statements<'_> {
             &settings.multi_tenant,
             &Json(&settings.allowed_subjects),
         ];
-        let rows = self.query(statement, &values).await?;
+        let rows = self.query(&GRANT, &values).await?;
         let approval = |row: &Row| {
             Ok(Approval {
                 workspace: column(row, "workspace_id")?,

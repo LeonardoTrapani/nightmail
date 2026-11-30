@@ -169,19 +169,14 @@ pub(crate) fn deployed(file: &str) -> Vars {
 }
 
 pub(crate) fn loaded(vars: &Vars) -> Result<Option<Settings>, Invalid> {
-    load_in(vars, "postgres://localhost/db", true, false)
+    load_in(vars, "postgres://localhost/db", false)
 }
 
-/// In a build that embeds the approval's statement or not, and is a lab's or not.
-fn load_in(
-    vars: &Vars,
-    database: &str,
-    approval: bool,
-    lab_build: bool,
-) -> Result<Option<Settings>, Invalid> {
+/// In a build that is a lab's or not.
+fn load_in(vars: &Vars, database: &str, lab_build: bool) -> Result<Option<Settings>, Invalid> {
     let env = |name: &str| vars.get(name).map(OsString::from);
     let database = database.parse().unwrap();
-    Settings::load_as(&env, Some(&database), approval, lab_build)
+    Settings::load_as(&env, Some(&database), lab_build)
 }
 
 pub(crate) fn production() -> Settings {
@@ -365,25 +360,8 @@ fn each_rule_that_stops_the_start_names_its_variable() {
         }
     }
     let vars = env(&[("NIGHTMAIL_RS_SENDS", settings::MODE)]);
-    let database = Settings::load_as(&vars, None, true, false);
+    let database = Settings::load_as(&vars, None, false);
     assert_eq!(database.unwrap_err().0, "NIGHTMAIL_RS_SENDS");
-}
-
-/// The mode starts only with the approval's statement embedded, and it is embedded once the fixtures hold it.
-#[test]
-fn without_the_approvals_statement_the_mode_does_not_start() {
-    let path = format!(
-        "{}/fixtures/hosted/statements/approval.sql",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let recorded = std::fs::read_to_string(path).ok();
-    assert_eq!(crate::db::hosted::APPROVAL, recorded.as_deref());
-    let vars = deployed("policy-prod.json");
-    let without = load_in(&vars, "postgres://localhost/db", false, false);
-    assert_eq!(without.unwrap_err().0, "NIGHTMAIL_RS_SENDS");
-    let env = |name: &str| vars.get(name).map(OsString::from);
-    let started = Settings::load(&env, Some(&"postgres://localhost/db".parse().unwrap()));
-    assert_eq!(started.is_ok(), recorded.is_some());
 }
 
 /// A lab build starts on this machine alone, and never with a Hosted installation's account.
@@ -405,10 +383,8 @@ fn a_lab_build_starts_only_on_this_machine() {
             };
         }
         // Not a lab build: none of it is asked.
-        assert!(load_in(&vars, database, true, false).is_ok(), "{change:?}");
-        load_in(&vars, database, true, true)
-            .err()
-            .map(|error| error.0)
+        assert!(load_in(&vars, database, false).is_ok(), "{change:?}");
+        load_in(&vars, database, true).err().map(|error| error.0)
     };
     for database in [LOCAL, "postgres://127.0.0.1:5432/db", "postgres://[::1]/db"] {
         assert_eq!(lab(&[], database), None, "{database}");
@@ -1065,4 +1041,25 @@ fn a_call_record_has_the_insert_statements_columns() {
     assert_eq!(row["outcome"], "network");
     assert_eq!(row["phase"], "headers");
     assert_eq!(row["sample_rate"], 1.0);
+}
+
+/// Which approvals a key still works by: every role with every set of permissions (manifest recordedGrant).
+#[test]
+fn an_approval_lets_its_key_work_as_typescript_has_it() {
+    let table = fixture("manifest.json")["recordedGrant"]["rolePermissions"].clone();
+    let table = table.as_array().unwrap();
+    assert_eq!(table.len(), 24);
+    for row in table {
+        let approval = |workspace: &str| Approval {
+            workspace: workspace.into(),
+            role: row["role"].as_str().unwrap().into(),
+            permissions: serde_json::from_value(row["approval"].clone()).unwrap(),
+        };
+        assert_eq!(
+            manages(&approval("ws_1"), "ws_1"),
+            row["apiKeyWorks"],
+            "{row}"
+        );
+        assert!(!manages(&approval("ws_2"), "ws_1"), "{row}");
+    }
 }

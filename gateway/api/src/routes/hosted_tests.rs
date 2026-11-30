@@ -18,7 +18,7 @@ use tokio_postgres::types::Type;
 use super::tests::{Cells, Options, Server, jsonb, nothing, read, row, sent_as, serve_on, text};
 use crate::auth::digest;
 use crate::db::Statement;
-use crate::db::hosted::{approval, side_effects, statements};
+use crate::db::hosted::{grants, side_effects, statements};
 use crate::db::tests::{Connected, Reply, Seen, stand_in, stand_in_each};
 use crate::hosted::tests::{Hold, Script, case, deployed, fixture, loaded, production, vectors};
 use crate::hosted::{Hosted, Settings};
@@ -135,7 +135,7 @@ fn name(seen: &Seen) -> String {
         return String::from_utf8(text.to_vec()).unwrap();
     }
     let every = statements().into_iter().chain(side_effects());
-    for statement in every.chain(approval()) {
+    for statement in every.chain(grants()) {
         if seen
             .parse
             .starts_with(format!("\0{}\0", statement.sql).as_bytes())
@@ -208,7 +208,10 @@ fn parameters(seen: &Seen, statement: &Statement) -> Vec<Value> {
 }
 fn parameters_of(all: &[Seen], wanted: &str) -> Vec<Value> {
     let seen = all.iter().find(|seen| name(seen) == wanted).unwrap();
-    let mut every = statements().into_iter().chain(side_effects());
+    let mut every = statements()
+        .into_iter()
+        .chain(side_effects())
+        .chain(grants());
     parameters(
         seen,
         every.find(|statement| statement.name == wanted).unwrap(),
@@ -948,96 +951,228 @@ async fn a_key_that_may_not_send_is_refused_after_one_charge() {
     }
 }
 
-/// A key an approval made: checked against its approval, then sent like any other; without an active one, 401. Never
-/// handed on: its charge is made.
-#[tokio::test]
-async fn a_key_an_approval_made_is_finished_here() {
-    let granted = || {
-        row(vec![credential(
-            WORKSPACE,
-            r#"["manage"]"#,
-            Some(1),
-            Some("g1"),
-        )])
-    };
-    // A text[] as Postgres sends one: one dimension, no null, its elements' type, how many from 1.
-    let list = |held: &[&str]| {
-        let mut array = Vec::new();
-        for n in [1, 0, 25, i32::try_from(held.len()).unwrap(), 1] {
-            array.extend(i32::to_be_bytes(n));
-        }
-        for item in held {
-            array.extend(i32::try_from(item.len()).unwrap().to_be_bytes());
-            array.extend(item.as_bytes());
-        }
-        Some(array)
-    };
-    let approved = |workspace: &str, role: &str, held: &[&str]| {
-        row(vec![vec![
-            ("workspace_id", Type::TEXT, text(workspace)),
-            ("role", Type::TEXT, text(role)),
-            ("permissions", Type::TEXT_ARRAY, list(held)),
-            ("user_id", Type::TEXT, text("usr_1")),
-        ]])
-    };
-    let active = || approved(WORKSPACE, "owner", &["read", "send", "manage"]);
-    let replies = vec![
-        granted(),
-        active(),
-        precheck(&shared(), None),
-        nothing(),
-        limits(),
-        nothing(),
-        admission(&shared(), None),
-        nothing(),
-    ];
-    let mut server = serving(replies, production(), Script::new("reject", &["0.01"])).await;
-    assert_eq!(
-        read(&exchange(server.address, &post(BODY, None)).await).0,
-        202
-    );
-    let all = seen(&mut server, 10).await;
-    let names: Vec<String> = all.iter().map(name).collect();
-    assert_eq!(&names[..3], ["credential", "approval", "precheck"]);
-    assert_eq!(
-        parameters(&all[1], approval().unwrap()),
-        [
-            json!(WORKSPACE),
-            json!("mcp_g1"),
-            json!("https://account.example"),
-            json!(false),
-            json!(["s"]),
-        ]
-    );
-    // None active, another workspace's, a role that does not keep manage, or an approval without it.
-    for reply in [
-        nothing(),
-        approved("ws_2", "owner", &["manage"]),
-        approved(WORKSPACE, "member", &["read", "send", "manage"]),
-        approved(WORKSPACE, "", &["manage"]),
-        approved(WORKSPACE, "admin", &["read", "send"]),
-        Reply::Error("57P01", "x"),
-    ] {
-        let inactive = matches!(reply, Reply::Rows(..));
-        let mut server = serving(
-            vec![granted(), reply],
-            production(),
-            Script::new("reject", &["0.01"]),
-        )
-        .await;
-        let answer = exchange(server.address, &post(BODY, Some("k"))).await;
-        let (status, head, body) = read(&answer);
-        assert_eq!(status, if inactive { 401 } else { 503 });
-        if inactive {
-            assert!(body.contains("The originating management approval is no longer active."));
-        }
-        assert!(steps(head).is_empty());
-        assert_eq!(
-            sequence(&mut server, 2).await,
-            ["credential-key", "approval"]
-        );
-        none_now(&mut server);
+/// A text[] as Postgres sends one: one dimension (none when empty), no null, its elements' type, how many from 1.
+fn text_array(held: &[String]) -> Option<Vec<u8>> {
+    let mut array = Vec::new();
+    let dimensions = i32::from(!held.is_empty());
+    for n in [dimensions, 0, 25] {
+        array.extend(i32::to_be_bytes(n));
     }
+    if dimensions > 0 {
+        array.extend(i32::try_from(held.len()).unwrap().to_be_bytes());
+        array.extend(1_i32.to_be_bytes());
+    }
+    for item in held {
+        array.extend(i32::try_from(item.len()).unwrap().to_be_bytes());
+        array.extend(item.as_bytes());
+    }
+    Some(array)
+}
+
+/// The grant statement's row as the manifest writes it.
+fn approved(grant: &Value) -> Reply {
+    let Some(grant) = grant.as_object() else {
+        return nothing();
+    };
+    let held: Vec<String> = serde_json::from_value(grant["permissions"].clone()).unwrap();
+    let workspace = grant["workspace_id"].as_str().unwrap();
+    let workspace = workspace.replace("<workspace>", WORKSPACE);
+    row(vec![vec![
+        ("workspace_id", Type::TEXT, text(&workspace)),
+        ("role", Type::TEXT, text(grant["role"].as_str().unwrap())),
+        ("permissions", Type::TEXT_ARRAY, text_array(&held)),
+        (
+            "user_id",
+            Type::TEXT,
+            text(grant["user_id"].as_str().unwrap()),
+        ),
+    ]])
+}
+
+/// Every run TypeScript recorded of a key an approval made (manifest recordedGrant): the statements in their order, the
+/// grant's parameters, the answer, and every later parameter an ordinary key's. A body this server does not own and an
+/// agent token (another credential, whose grant is asked first) reach TypeScript before any statement.
+#[tokio::test]
+async fn every_recorded_run_by_an_approval_is_reproduced() {
+    let manifest = fixture("manifest.json");
+    let runs = manifest["recordedGrant"]["runs"].as_object().unwrap();
+    assert_eq!(runs.len(), 29);
+    let limited =
+        manifest["recordedSideEffects"]["runs"]["no webhook, key"]["decision"].to_string();
+    let (mut finished, mut passed, mut ordinary) = (0, 0, None::<Vec<(String, Vec<Value>)>>);
+    // The ordinary key's run first: its parameters are what the others' are compared with.
+    let mut titles: Vec<_> = runs.keys().collect();
+    titles.sort_by_key(|title| *title != "an ordinary key, key");
+    for title in titles {
+        let run = &runs[title];
+        let key = (run["key"] == true).then_some("k");
+        let agent = title.starts_with("agent token");
+        if agent || run["body"].is_string() {
+            let script = Script::new("reject", &["0.01"]);
+            let mut server = serving(Vec::new(), production(), script).await;
+            let mut request = post(run["body"].as_str().unwrap_or(BODY), key);
+            if agent {
+                request = request.replace(KEY, "nm_agent_eyJpZCI6ImF0XzEifQ.c2ln");
+            }
+            let answer = exchange(server.address, &request).await;
+            assert!(answer.ends_with("upstream"), "{title}");
+            let reached = timeout(WAIT, server.upstream.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                reached.ends_with(request.rsplit("\r\n").next().unwrap()),
+                "{title}"
+            );
+            assert!(server.statements.try_recv().is_err(), "{title}");
+            passed += 1;
+            continue;
+        }
+        let permissions = &run["keyPermissions"];
+        let permissions = match permissions.is_array() {
+            true => permissions.to_string(),
+            false => r#"["send"]"#.to_owned(),
+        };
+        let used = match title.as_str() {
+            title if title.contains("over the minute budget") => Some(10_001),
+            title if title.contains("uncharged") => None,
+            _ => Some(1),
+        };
+        let grant = (title != "an ordinary key, key").then_some("fixture_approval");
+        let mut cells = credential(WORKSPACE, &permissions, used, grant);
+        for cell in &mut cells {
+            match cell.0 {
+                "max_requests" => cell.2 = Some(10_000_i32.to_be_bytes().into()),
+                "domains" if run["keyDomains"].is_array() => {
+                    cell.2 = jsonb(&run["keyDomains"].to_string());
+                }
+                _ => {}
+            }
+        }
+        let decision = if run["status"] == 429 {
+            limited.clone()
+        } else {
+            shared()
+        };
+        let mut cells = Some(cells);
+        let replies = run["sequence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|name| {
+                Some(match name.as_str().unwrap() {
+                    "BEGIN" | "COMMIT" => return None,
+                    "credential" | "credential-key" => row(vec![cells.take().unwrap()]),
+                    "grant" if title.contains("statement fails") => Reply::Error("XX000", "x"),
+                    "grant" => approved(&run["grantRow"]),
+                    "claim" => claim(None),
+                    "precheck" => precheck(&decision, None),
+                    "screen-calls-settings" => limits(),
+                    "admission" | "admission-counted" => admission(&decision, None),
+                    _ => nothing(),
+                })
+            })
+            .collect();
+        let mut server = serving(replies, production(), Script::new("reject", &["0.01"])).await;
+        let answer = exchange(server.address, &post(BODY, key)).await;
+        let (status, head, answered) = read(&answer);
+        assert_eq!(status, run["status"], "{title}: {answered}");
+        let all = seen(&mut server, run["sequence"].as_array().unwrap().len()).await;
+        let names: Vec<String> = all.iter().map(name).collect();
+        assert_eq!(json!(names), run["sequence"], "{title}");
+        none_now(&mut server);
+        let id = names
+            .iter()
+            .position(|name| name.starts_with("admission"))
+            .map(|_| {
+                let name = if names.iter().any(|name| name == "admission") {
+                    "admission"
+                } else {
+                    "admission-counted"
+                };
+                parameters_of(&all, name)[4][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            });
+        let request = values(head, "x-request-id")[0];
+        let mut mine = answered.replace(request, "req_<ID>");
+        if let Some(id) = &id {
+            mine = mine.replace(id.as_str(), "email_<ID>");
+        }
+        assert_eq!(mine, run["response"].as_str().unwrap(), "{title}");
+        for header in ["retry-after", "nightmail-required-permission"] {
+            let sent = values(head, header)
+                .first()
+                .map(|value| (*value).to_owned());
+            assert_eq!(sent.as_deref(), run["headers"][header].as_str(), "{title}");
+        }
+        if names.contains(&"grant".to_owned()) {
+            assert_eq!(
+                parameters_of(&all, "grant"),
+                [
+                    json!(WORKSPACE),
+                    json!("mcp_fixture_approval"),
+                    json!("https://account.example"),
+                    json!(false),
+                    json!(["s"]),
+                ],
+                "{title}"
+            );
+        }
+        // Every later parameter but this mail's ID and the records' times.
+        let later: Vec<(String, Vec<Value>)> = all
+            .iter()
+            .zip(&names)
+            .filter(|(_, name)| {
+                let apart = [
+                    "grant",
+                    "wake",
+                    "screen-calls-insert",
+                    "screen-calls-settings",
+                ];
+                !name.starts_with("credential")
+                    && !apart.contains(&name.as_str())
+                    && **name != name.to_uppercase()
+            })
+            .map(|(_, name)| {
+                let parameters = json!(parameters_of(&all, name)).to_string();
+                let parameters = match &id {
+                    Some(id) => parameters.replace(id.as_str(), "email_<ID>"),
+                    None => parameters,
+                };
+                (name.clone(), serde_json::from_str(&parameters).unwrap())
+            })
+            .collect();
+        finished += 1;
+        let Some(ordinary) = &ordinary else {
+            ordinary = Some(later);
+            continue;
+        };
+        let expected = manifest["recordedGrant"]["later"]["differences"][title].clone();
+        if key.is_some() && status == 202 {
+            let mut different = Vec::new();
+            for ((name, mine), (same, theirs)) in later.iter().zip(ordinary) {
+                assert_eq!(name, same, "{title}");
+                for (n, (mine, theirs)) in mine.iter().zip(theirs).enumerate() {
+                    if mine != theirs {
+                        different.push((name.clone(), n + 1));
+                    }
+                }
+            }
+            let expected: Vec<(String, usize)> = expected
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|one| {
+                    let n = one["n"].as_u64().unwrap() as usize;
+                    (one["statement"].as_str().unwrap().to_owned(), n)
+                })
+                .collect();
+            assert_eq!(different, expected, "{title}");
+        }
+    }
+    assert_eq!((finished, passed), (21, 8));
 }
 
 // ----- The claim -----------------------------------------------------------------------------------------------------
