@@ -17,6 +17,7 @@ import { ReceivingPageSkeleton, ReceivingRouteSkeleton } from './features/inboun
 import { isReceivedId } from './features/logs/rows'
 import { EmailDetailSkeleton, LogsRouteSkeleton } from './features/logs/skeletons'
 import { NewsletterRouteSkeleton } from './features/newsletters/skeletons'
+import { FlowsRouteSkeleton } from './features/flows/skeletons'
 import { OverviewRouteSkeleton } from './features/overview/skeletons'
 import { SettingsRouteSkeleton, SmtpImapRouteSkeleton } from './features/settings/skeletons'
 const onboarding = chunk(() => import('./features/onboarding'))
@@ -25,6 +26,7 @@ const logs = chunk(() => import('./features/logs'))
 const campaigns = chunk(() => import('./features/campaigns'))
 const newsletters = chunk(() => import('./features/newsletters'))
 const audience = chunk(() => import('./features/audience'))
+const flows = chunk(() => import('./features/flows'))
 const settings = chunk(() => import('./features/settings'))
 const docs = chunk(() => import('./features/docs'))
 const inbound = chunk(() => import('./features/inbound'))
@@ -52,6 +54,9 @@ const TemplateEditorPage = campaigns.page(m => m.TemplateEditorPage)
 const NewsletterPage = newsletters.page(m => m.NewsletterPage)
 const NewNewsletterPage = newsletters.page(m => m.NewNewsletterPage)
 const NewslettersPage = newsletters.page(m => m.NewslettersPage)
+const FlowsPage = flows.page(m => m.FlowsPage)
+const FlowPage = flows.page(m => m.FlowPage)
+const FlowReviewPage = flows.page(m => m.FlowReviewPage)
 const ContactsPage = audience.page(m => m.ContactsPage)
 const ContactDetailPage = audience.page(m => m.ContactDetailPage)
 const ListsPage = audience.page(m => m.ListsPage)
@@ -220,6 +225,11 @@ const routes = <>
       <Route path="contacts" element={<Moved to={() => '/audience'} />} /><Route path="contacts/:id" element={<Moved to={params => `/audience/contacts/${id(params)}`} />} />
       <Route path="lists" element={<Moved to={() => '/audience/lists'} />} /><Route path="lists/:id" element={<Moved to={params => `/audience/lists/${id(params)}`} />} />
       <Route path="segments" element={<Moved to={() => '/audience/segments'} />} /><Route path="segments/:id" element={<Moved to={params => `/audience/segments/${id(params)}`} />} />
+    </Route>
+    {/* Registered always; each page answers Page not found where flows are off (GET /v1/me flows). */}
+    <Route handle={{ preload: flows.preload }}>
+      <Route handle={{ skeleton: <FlowsRouteSkeleton kind="list" /> }} path="flows" element={<FlowsPage />} /><Route handle={{ skeleton: <FlowsRouteSkeleton kind="flow" /> }} path="flows/:id" element={<FlowPage />} />
+      <Route handle={{ skeleton: <FlowsRouteSkeleton kind="review" /> }} path="flows/:id/review/:reviewId" element={<FlowReviewPage />} />
     </Route>
     <Route handle={{ preload: settings.preload }}>
       <Route handle={{ skeleton: <SettingsRouteSkeleton kind="keys" /> }} path="api-keys" element={<ApiKeysPage />} /><Route handle={{ skeleton: <SmtpImapRouteSkeleton /> }} path="smtp-imap" element={<SmtpImapPage />} />

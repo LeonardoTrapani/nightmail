@@ -154,6 +154,8 @@ export async function start(repo, { dist = 'app/dist', log = () => {}, servers =
       BANE_PLATFORM_AWS_ACCOUNT: '111122223333', BANE_BYO_V2: 'true', BYO_V5_TEMPLATE_URL: 'https://nightmail-byo-templates-111122223333.s3.us-east-2.amazonaws.com/byo/6.0.yaml', BYO_EVENTS_ORIGIN: 'https://events.nightmail.dev',
       // The link domain, as production has it (own link hosts off): no link record on any domain's page.
       NIGHTMAIL_LINK_HOST: 'links.edge.northwind.example',
+      // Flows (automations): on, so their pages and the activation review are measured; off they are unknown addresses.
+      NIGHTMAIL_FLOWS: 'on',
     });
     execFileSync('node', ['--import', 'tsx', 'src/migrate.ts'], { cwd: api, env: envFor(0), stdio: ['ignore', 'ignore', 'inherit'] });
     log('postgres: migrated');
@@ -309,8 +311,8 @@ export async function start(repo, { dist = 'app/dist', log = () => {}, servers =
       await db.query('INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ($1,$2,$3,$4)', ['wm_' + key, workspace.id, userId, workspace.role ?? 'owner']);
       await db.query("INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,expires_at) VALUES($1,$2,'https://account.anoma.ly',$2,now()+interval '2 hours')",[createHash('sha256').update(token).digest('hex'),userId]);
       const cookie = token;
-      const call = async (method, path, body, status) => {
-        const r = await fetch(apiOrigin + path, { method, headers: { origin, cookie: `nightmail.session_token=${encodeURIComponent(cookie)}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      const call = async (method, path, body, status, extra = {}) => {
+        const r = await fetch(apiOrigin + path, { method, headers: { ...extra, origin, cookie: `nightmail.session_token=${encodeURIComponent(cookie)}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
         const text = await r.text();
         if (status ? r.status !== status : !r.ok) throw new Error(`CLS seed: ${method} ${path} → ${r.status} ${text.slice(0, 400)}`);
         return text ? JSON.parse(text) : null;
@@ -792,6 +794,136 @@ async function newsletters(fx) {
   return { issueSent, newsletter: tide.id, newsletterDraft: trade.id, newsletterNew: wren.id, newsletterSecond: weekly.id };
 }
 
+// Flows: the welcome flow over three published templates, active on version 1 with a new activation waiting for review,
+// a second flow whose review expired, and a third that was never activated. Made through the API (the review's
+// confirmation is the dashboard session's own); the expiry is SQL, as no API moves time. Returns the ids the pages use.
+async function flows(fx, dana, people) {
+  const { db } = fx;
+  await db.query("UPDATE workspaces SET postal_address=$2 WHERE id=$1", ['ws_northwind', 'Northwind Trading Co.\n120 Harbour Street\nPortland, OR 97201']);
+  // Each email's sender name, reply-to and preview text are its template's own; the review lists them with each email.
+  const template = async (name, subject, html, extra = {}) => {
+    const made = await dana.api('POST', '/v1/templates', { name });
+    const saved = await dana.api('PATCH', `/v1/templates/${made.id}`, { revision: made.revision, draft: { ...made.draft, fromName: 'Northwind', subject, html, ...extra } });
+    const published = await dana.api('POST', `/v1/templates/${made.id}/publish`, { revision: saved.revision });
+    return { id: made.id, revision: published.publishedRevision };
+  };
+  const welcome = await template('Welcome', 'Welcome, {{firstName}}', '<p>Hi {{firstName}}, thanks for joining Northwind.</p>', { replyTo: ['support@northwind.example'], previewText: 'Three things to try this week' });
+  const upgrade = await template('Upgrade', 'Ready for {{plan}}?', '<p>Teams on {{plan}} get shared inboxes and audit logs.</p>');
+  const tip = await template('Tip', 'One useful shortcut', '<p>Press K anywhere to search.</p>');
+  // The last email goes out under a topic (made in seed), so the review says who it reaches.
+  const topic = (await dana.api('GET', '/v1/topics')).data.find(t => t.name === 'Product updates').id;
+  const definition = (name, event = 'user.signed_up', firstWait = 'P2D') => ({ schemaVersion: 1, name, from: 'hello@mail.northwind.example', trigger: { type: 'event', name: event }, reentry: 'once', caps: { perContact24h: 1, perFlow24h: 30 }, start: 'welcome',
+    steps: {
+      welcome: { type: 'send', kind: 'marketing', template: welcome, variables: { firstName: { ref: 'contact.properties.firstName', fallback: 'there' } }, next: 'waitTwo' },
+      waitTwo: { type: 'wait', duration: firstWait, next: 'upgrade' },
+      upgrade: { type: 'send', kind: 'marketing', template: upgrade, variables: { plan: { literal: 'Pro' } }, skipIf: { tag: 'upgraded' }, next: 'waitThree' },
+      waitThree: { type: 'wait', duration: 'P3D', next: 'tip' },
+      tip: { type: 'send', kind: 'marketing', template: tip, variables: {}, topicId: topic, next: 'done' },
+      done: { type: 'exit', reason: 'completed' },
+    } });
+  // The live version: two emails, each skipped for a tag. An email sends nothing yet, so only a skipped one is passed.
+  const liveDefinition = definition('Welcome series');
+  liveDefinition.steps = { welcome: { ...liveDefinition.steps.welcome, skipIf: { tag: 'customer' } }, waitTwo: liveDefinition.steps.waitTwo, upgrade: { ...liveDefinition.steps.upgrade, next: 'done' }, done: liveDefinition.steps.done };
+  const flow = await dana.api('POST', '/v1/flows', { definition: liveDefinition }, 201);
+  const first = await dana.api('POST', `/v1/flows/${flow.id}/activate`, { revision: 1 }, 202);
+  await dana.api('POST', `/v1/flows/${flow.id}/approvals/${first.reviewId}/confirm`, { digest: first.digest }, 200);
+  // Its draft changed since (a third email, and the first wait is one day): the new version waits for a review.
+  const edited = await dana.api('PUT', `/v1/flows/${flow.id}/draft`, { definition: definition('Welcome series', 'user.signed_up', 'P1D') }, 200, { 'if-match': '"1"' });
+  // An API key asked for it, as an agent would: the review names the key.
+  const agentKey = (await dana.api('POST', '/v1/api-keys', { name: 'Onboarding agent', permissions: ['read', 'send', 'manage'], domains: [] }, 201)).secret;
+  const asking = await fetch(`${fx.apiOrigin}/v1/flows/${flow.id}/activate`, { method: 'POST', headers: { authorization: `Bearer ${agentKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ revision: edited.revision }) });
+  if (asking.status !== 202) throw new Error(`CLS seed: activate with an API key → ${asking.status} ${(await asking.text()).slice(0, 400)}`);
+  const flowReview = (await asking.json()).reviewId;
+  // People in it, in each state the runner leaves (api/src/flows/runner.ts), as SQL: no API enrolls without the runner.
+  // A send step that isn't skipped parks: pending, decided again every hour.
+  const ago = (days, plus = 0) => new Date(Date.now() - days * 86_400_000 + plus * 1000).toISOString();
+  const parked = [-1 / 36, { parked: 'send' }];
+  const runs = [
+    // [person, state, reason, [node, step state, days ago (negative: due ahead), decision]...]
+    [people[0], 'completed', 'completed', [['welcome', 'skipped', 9, { reason: 'tag:customer' }], ['waitTwo', 'done', 7], ['upgrade', 'skipped', 7, { reason: 'tag:upgraded' }], ['done', 'done', 7]]],
+    [people[1], 'active', null, [['welcome', 'skipped', 4, { reason: 'tag:customer' }], ['waitTwo', 'done', 2], ['upgrade', 'pending', ...parked]]],
+    [people[5], 'active', null, [['welcome', 'skipped', 1, { reason: 'tag:customer' }], ['waitTwo', 'pending', -1]]],
+    [people[2], 'exited', 'unsubscribed', [['welcome', 'skipped', 6, { reason: 'tag:customer' }], ['waitTwo', 'done', 4], ['upgrade', 'cancelled', 4, { reason: 'unsubscribed' }]]],
+    [people[3], 'active', null, [['welcome', 'pending', ...parked]], 3],
+    [people[4], 'active', null, [['welcome', 'pending', ...parked]], 1],
+  ];
+  const enrolled = [];
+  const enroll = async (flowId, runs) => { for (const [contact, state, reason, steps, entered = steps[0][2]] of runs) {
+    const enrollment = rid('fen'), started = ago(entered), ended = state === 'active' ? null : ago(steps.at(-1)[2], steps.length);
+    enrolled.push(enrollment);
+    await db.query(`INSERT INTO flow_people(workspace_id,flow_id,contact_id,first_entry_at) VALUES ('ws_northwind',$1,$2,$3)`, [flowId, contact.id, started]);
+    await db.query(`INSERT INTO flow_enrollments(workspace_id,id,flow_id,version,contact_id,entry_key,trigger_context,state,reason,started_at,ended_at) VALUES ('ws_northwind',$1,$2,1,$3,$4,'{}',$5,$6,$7,$8)`,
+      [enrollment, flowId, contact.id, `evt_cls_${enrolled.length}`, state, reason, started, ended]);
+    for (const [i, [node, stepState, days, decision]] of steps.entries()) {
+      // A step is due after the one before it settled.
+      const at = ago(days, i);
+      await db.query(`INSERT INTO flow_step_runs(workspace_id,enrollment_id,node,flow_id,contact_id,state,due_at,settled_at,decision) VALUES ('ws_northwind',$1,$2,$3,$4,$5,$6,$7,$8)`,
+        [enrollment, node, flowId, contact.id, stepState, at, stepState === 'pending' ? null : at, decision ? JSON.stringify(decision) : null]);
+    }
+  } };
+  await enroll(flow.id, runs);
+  const [, flowPerson, , flowLeft] = enrolled;
+  // A live flow whose email has everything a node can say: a long subject, its as-written line, a topic, counts.
+  const wordy = await template('Trial reminder', 'Your Northwind trial ends on Friday, {{firstName}}: here is what stays, what pauses and how to keep it', '<p>Hi {{firstName}}, your trial ends on Friday.</p>');
+  const wordyDefinition = definition('Trial reminder', 'trial.ending');
+  wordyDefinition.steps.welcome = { ...wordyDefinition.steps.welcome, template: wordy, topicId: topic };
+  const wordyFlow = await dana.api('POST', '/v1/flows', { definition: wordyDefinition }, 201);
+  const wordyAsk = await dana.api('POST', `/v1/flows/${wordyFlow.id}/activate`, { revision: 1 }, 202);
+  await dana.api('POST', `/v1/flows/${wordyFlow.id}/approvals/${wordyAsk.reviewId}/confirm`, { digest: wordyAsk.digest }, 200);
+  await enroll(wordyFlow.id, [[people[0], 'active', null, [['welcome', 'pending', ...parked]], 2], [people[1], 'active', null, [['welcome', 'pending', ...parked]], 1]]);
+  // An active flow with nothing waiting.
+  const steady = await dana.api('POST', '/v1/flows', { definition: definition('Onboarding tips', 'workspace.created') }, 201);
+  const steadyAsk = await dana.api('POST', `/v1/flows/${steady.id}/activate`, { revision: 1 }, 202);
+  await dana.api('POST', `/v1/flows/${steady.id}/approvals/${steadyAsk.reviewId}/confirm`, { digest: steadyAsk.digest }, 200);
+  // A long event name, read in full at 320 px.
+  const trial = await dana.api('POST', '/v1/flows', { definition: definition('Trial ending', 'billing.subscription.trial_period.ending_soon_reminder_requested') }, 201);
+  const expiredReview = (await dana.api('POST', `/v1/flows/${trial.id}/activate`, { revision: 1 }, 202)).reviewId;
+  await db.query("UPDATE flow_reviews SET created_at=now()-interval '2 days', expires_at=now()-interval '1 day' WHERE id=$1", [expiredReview]);
+  await dana.api('POST', '/v1/flows', { definition: definition('Win back') }, 201);
+  // A flow that ran and was paused: its page offers no Pause, and resuming needs a new review.
+  const paused = await dana.api('POST', '/v1/flows', { definition: definition('Order follow-up') }, 201);
+  const asked = await dana.api('POST', `/v1/flows/${paused.id}/activate`, { revision: 1 }, 202);
+  await dana.api('POST', `/v1/flows/${paused.id}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }, 200);
+  await dana.api('POST', `/v1/flows/${paused.id}/pause`, undefined, 200);
+  await enroll(paused.id, [[people[0], 'active', null, [['welcome', 'pending', ...parked]], 5], [people[1], 'active', null, [['welcome', 'pending', ...parked]], 2], [people[2], 'exited', 'unsubscribed', [['welcome', 'cancelled', 2, { reason: 'unsubscribed' }]], 3]]);
+  await db.query("INSERT INTO flow_workspace_usage(workspace_id,pilot_enrollments) VALUES ('ws_northwind',$1) ON CONFLICT (workspace_id) DO UPDATE SET pilot_enrollments=EXCLUDED.pilot_enrollments", [enrolled.length]);
+  // A paused flow whose resume waits for a review: the review shows the version it would resume.
+  const resumed = await dana.api('POST', '/v1/flows', { definition: definition('Re-engage', 'user.went_quiet') }, 201);
+  const resumedAsk = await dana.api('POST', `/v1/flows/${resumed.id}/activate`, { revision: 1 }, 202);
+  await dana.api('POST', `/v1/flows/${resumed.id}/approvals/${resumedAsk.reviewId}/confirm`, { digest: resumedAsk.digest }, 200);
+  await dana.api('POST', `/v1/flows/${resumed.id}/pause`, undefined, 200);
+  const resumeReview = (await dana.api('POST', `/v1/flows/${resumed.id}/activate`, { revision: 1, resumeVersion: 1 }, 202)).reviewId;
+  // A review whose draft changed after it was asked for.
+  const changed = await dana.api('POST', '/v1/flows', { definition: definition('Price change', 'billing.plan.changed') }, 201);
+  const staleReview = (await dana.api('POST', `/v1/flows/${changed.id}/activate`, { revision: 1 }, 202)).reviewId;
+  await dana.api('PUT', `/v1/flows/${changed.id}/draft`, { definition: definition('Price change', 'billing.plan.changed', 'P1D') }, 200, { 'if-match': '"1"' });
+  // A draft as an agent builds it, at three moments (the flowchart draws whatever is saved, valid or not): the trigger
+  // alone; the welcome email and a wait whose next names a step not written yet (one issue, on the wait); the whole flow.
+  const base = definition('Trial welcome', 'trial.started');
+  const built = async steps => (await dana.api('POST', '/v1/flows', { definition: { ...base, ...steps } }, 201)).id;
+  const buildTrigger = await built({ start: undefined, steps: {} });
+  const buildPartial = await built({ start: 'welcome', steps: { welcome: base.steps.welcome, waitTwo: { ...base.steps.waitTwo, next: 'upgrade' } } });
+  const buildComplete = await built({});
+  // Room for later: two conditional emails in a row, and a flow of eight steps (drafts are stored as sent).
+  const { waitThree: _unused, ...twinSteps } = base.steps;
+  const twinDraft = await built({ name: 'Two conditions', steps: { ...twinSteps, upgrade: { ...base.steps.upgrade, next: 'tip' }, tip: { ...base.steps.tip, skipIf: { tag: 'power_user' } } } });
+  const eightDraft = await built({ name: 'Eight steps', steps: { welcome: { ...base.steps.welcome, next: 'waitOne' }, waitOne: { type: 'wait', duration: 'P1D', next: 'upgrade' },
+    upgrade: { ...base.steps.upgrade, next: 'waitTwo' }, waitTwo: { type: 'wait', duration: 'P2D', next: 'tip' }, tip: { ...base.steps.tip, next: 'waitThree' },
+    waitThree: { type: 'wait', duration: 'P3D', next: 'again' }, again: { ...base.steps.tip, next: 'done' }, done: base.steps.done } });
+  // A hostile draft: a loop, a step nothing reaches, a step that isn't one, no trigger. It must draw, never throw.
+  const oddDraft = (await dana.api('POST', '/v1/flows', { definition: { schemaVersion: 1, name: 'Odd draft', trigger: 5, start: 'a',
+    steps: { a: { type: 'send', next: 'b' }, b: { type: 'wait', duration: 'P1D', next: 'a' }, lost: { type: 'exit' }, weird: 'x' } } }, 201)).id;
+  // A draft whose fields are nothing a flow's can be: a sender that isn't text, steps named as the drawing's own items might
+  // be (the trigger, the title, a condition) and as what every object has, and a template id that is a path's dots.
+  const hostileDraft = (await dana.api('POST', '/v1/flows', { definition: { schemaVersion: 1, name: 'Hostile draft', from: 42, trigger: { type: 'event', name: 'user.signed_up' }, start: ':trigger', steps: {
+    ':trigger': { type: 'wait', duration: 'P1D', next: 'upgrade' }, upgrade: { ...base.steps.upgrade, template: { id: '..', revision: 1 }, next: '?upgrade' }, '?upgrade': { type: 'wait', duration: 'P2D', next: 'constructor' },
+    constructor: { ...base.steps.tip, next: 'done' }, done: base.steps.done, ':loose': { type: 'exit', reason: 'completed' } } } }, 201)).id;
+  // A member of Northwind, who reads flows but neither pauses nor confirms one.
+  await fx.signIn('flo', 'flo@northwind.example', 'Flo Ito', { id: 'ws_northwind', name: 'Northwind', role: 'member' });
+  return { flow: flow.id, flowPerson, flowLeft, flowReview, expiredFlow: trial.id, expiredReview, pausedFlow: paused.id, steadyFlow: steady.id, consumedReview: steadyAsk.reviewId,
+    resumeFlow: resumed.id, resumeReview, staleFlow: changed.id, staleReview, buildTrigger, buildPartial, buildComplete, oddDraft, hostileDraft, twinDraft, eightDraft, wordyFlow: wordyFlow.id };
+}
+
 export async function seed(fx) {
   const { db } = fx;
   const dana = await fx.signIn('dana', 'dana@northwind.example', 'Dana Rivera', { id: 'ws_northwind', name: 'Northwind' });
@@ -923,6 +1055,7 @@ export async function seed(fx) {
   await dana.api('POST', '/v1/topics', { name: 'Product updates', description: 'New features and changes, about once a month.' });
   await dana.api('POST', '/v1/topics', { name: 'Events', description: 'Invitations to talks and meetups.', subscribedByDefault: false });
   const template = await dana.api('POST', '/v1/templates', { name: 'Receipt' });
+  const flowIds = await flows(fx, dana, [...contacts, risky]);
   const campaign = await dana.api('POST', '/v1/campaigns', { name: 'November product update', subject: 'What shipped in November', from: 'news@mail.northwind.example', html: '<p>Hello</p>' });
   // Review's Send stage (Campaign review · send, · ramp): a campaign to 40 subscribers, which the send review finds ready,
   // and one to 12,000 from a domain added today, which it recommends sending in two daily batches.
@@ -1161,7 +1294,7 @@ export async function seed(fx) {
   await db.query("INSERT INTO nightmail_resource_grants(id,issuer,subject,user_id,client_id,workspace_id,permissions,expires_at,issued_at,profile,receiving) VALUES('mcp_at_cls_live','https://account.anoma.ly','user_kai','user_kai','opencode','ws_live','{read,send,manage}',now()+interval '1 day',floor(extract(epoch FROM now()))::bigint,'work',true)");
   fx.liveKey = agent.secret;
   return {
-    ...newsletterIds, mcp, deviceCode: 'BCDF-GHJK', abuseCluster, restricted: 'ws_harbor', email, junkEmail, imageEmail, bouncedEmail: failed.bounced, delayedEmail: failed.delayed, receivedEmail: 'msg_northwind_invoice', threadEmail: thread.email, threadReceived: thread.received, supportThread: thread.thread, domain: nw.id, sendingDomain: sendingDomain.id, stuckDomain: stuckDomain.id, correctDomain: correctDomain.id, noDnsDomain: noDnsDomain.id, wildcardDomain: wildcardDomain.id, parkedDomain: parkedDomain.id, builtinDomain: builtinDomain.id, address: A.support.id, inbox, inboundWebhook: crmId,
+    ...newsletterIds, ...flowIds, mcp, deviceCode: 'BCDF-GHJK', abuseCluster, restricted: 'ws_harbor', email, junkEmail, imageEmail, bouncedEmail: failed.bounced, delayedEmail: failed.delayed, receivedEmail: 'msg_northwind_invoice', threadEmail: thread.email, threadReceived: thread.received, supportThread: thread.thread, domain: nw.id, sendingDomain: sendingDomain.id, stuckDomain: stuckDomain.id, correctDomain: correctDomain.id, noDnsDomain: noDnsDomain.id, wildcardDomain: wildcardDomain.id, parkedDomain: parkedDomain.id, builtinDomain: builtinDomain.id, address: A.support.id, inbox, inboundWebhook: crmId,
     webhook: hook.webhook?.id ?? hook.id, list: list.id, contact: contact.id, campaign: campaign.id, readyCampaign: readyCampaign.id, rampCampaign: rampCampaign.id, template: template.id ?? template.template?.id, segment: segment.id, propertySegment: propertySegment.id, supportConversation, supportEmail, supportAction, supportFeedback, continueConversation, continueMessage, linkConversation, linkMessage, answerConversation, answerMessage, outConversation, outMessage,
   };
 }

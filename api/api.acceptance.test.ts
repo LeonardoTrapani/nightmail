@@ -816,6 +816,50 @@ test('dashboard in-flight writes: one per workspace, operation, target and input
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(attempt('updateThread', ['thr_a', 'mbx_1'], { starred: false }).duplicate, false, 'sent again after it succeeded');
 });
+// The dashboard's reading of a flow draft (app/src/features/flows): a draft is any JSON, so no name or id in one may be
+// taken for the page's own. Loaded by paths the API's type check doesn't follow.
+test('Flows dashboard: a step may be named as anything the drawing has, and the trigger’s problems stay its own', async () => {
+  const load = (name: string): Promise<Json> => import(`../app/src/features/flows/${name}.ts`);
+  const [{ readGraph, graphItems }, { placeIssues }, { own }] = await Promise.all([load('graph'), load('issues'), load('words')]);
+  const definition = (extra: Json = {}) => ({ trigger: { name: 'user.signed_up' }, start: ':trigger', steps: { ':trigger': { type: 'wait', next: 'a' }, a: { type: 'send', skipIf: { tag: 'x' }, next: '?a' }, '?a': { type: 'wait', next: 'condition:a' }, 'condition:a': { type: 'wait', next: 'trigger' },
+    trigger: { type: 'wait', next: 'title' }, title: { type: 'wait', next: 'end' }, end: { type: 'send', skipIf: { tag: 'y' } }, ':loose': { type: 'exit' }, 'step:a': { type: 'exit' }, constructor: { type: 'exit' }, ...extra } });
+  const items = (def: Json) => {
+    const graph = readGraph(def), view = (step: Json) => ({ name: step.node, kind: step.kind, skip: step.skipTag });
+    return graphItems([{ name: '', kind: 'trigger' }, ...graph.path.map(view)], graph.detached.map(view)) as Json[];
+  };
+  const drawn = items(definition()), keys = drawn.map(item => item.key);
+  assert.equal(drawn.filter(item => item.kind === 'node').length, 11, 'The trigger and ten steps.');
+  assert.deepEqual(drawn.filter(item => item.kind !== 'node').map(item => item.tag ?? item.text), ['x', 'y', 'Not connected']);
+  assert.equal(new Set(keys).size, keys.length, keys.join(' '));
+  // A step keeps its key when another is written before it: the drawing glides it instead of drawing it anew.
+  const keyOf = (list: Json[], name: string) => list.find(item => item.kind === 'node' && item.node.kind !== 'trigger' && item.node.name === name)!.key;
+  const next = items(definition({ first: { type: 'wait', next: ':trigger' } }));
+  for (const name of Object.keys(definition().steps)) assert.equal(keyOf(next, name), keyOf(drawn, name));
+  const issue = (pointer: string, node?: string) => ({ pointer, ...node === undefined ? {} : { node }, code: 'SCHEMA_INVALID', message: '' });
+  const placed = placeIssues([issue('/trigger/name'), issue('/steps/:trigger/duration', ':trigger'), issue('/steps/trigger/next'), issue('/name'), issue('/steps/gone/next', 'gone')], readGraph(definition()), definition());
+  assert.deepEqual(placed.trigger, ['This flow needs an event that starts it.']);
+  assert.deepEqual([...placed.byNode], [[':trigger', ['This wait needs a length.']], ['trigger', ['This wait doesn’t lead anywhere yet.']]]);
+  assert.deepEqual(placed.general, ['This flow needs a name.', 'This step doesn’t lead anywhere yet.']);
+  // A word for a key the API wrote is the table's own.
+  assert.deepEqual([own({ a: 1 }, 'a'), own({ a: 1 }, 'constructor'), own({ a: 1 }, 'toString')], [1, undefined, undefined]);
+});
+test('Flows dashboard: a draft’s templates are read at most as many as a flow has steps, and only ids a template could have', async () => {
+  const { readGraph, draftTemplates } = await import(`../app/src/features/flows/${'graph'}.ts`) as Json, { FLOW_LIMITS } = await import('./src/flows/limits.js');
+  const draft = (ids: unknown[]) => readGraph({ start: 's0', steps: Object.fromEntries(ids.map((id, i) => ['s' + i, { type: 'send', template: { id }, next: 's' + (i + 1) }])) });
+  assert.equal(draftTemplates(draft(Array.from({ length: 500 }, (_, i) => 'tpl_' + i))).length, FLOW_LIMITS.steps);
+  assert.deepEqual(draftTemplates(draft(['.', '..', '', 7, null, 'x'.repeat(129), 'tpl_a', 'tpl_a', 'x'.repeat(128)])), ['tpl_a', 'x'.repeat(128)]);
+});
+test('dashboard workspace switch: a cut-off check of a draft flow is a read, not a save that may have landed', async t => {
+  const live = await import(`../app/src/data/${'live'}.ts`) as Json;
+  t.mock.method(globalThis, 'fetch', (_: unknown, init: RequestInit) => new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason))));
+  for (const [path, save] of [['/v1/flows/validate', false], ['/v1/flows', true]] as const) {
+    live.selectWorkspace('ws_first');
+    const sent = live.request(path, { method: 'POST', body: {} });
+    live.selectWorkspace('ws_second');
+    await assert.rejects(sent, { name: 'AbortError' });
+    assert.equal(live.takeInterruptedWrite(null, 'ws_first'), save, path);
+  }
+});
 test('ritual compile limits: maximum-size comments remain valid; identifiers, tokens and depth have bounded diagnostics',async()=>{
   const {compileRitual,RitualError}=await import('./src/rituals/engine.js');
   const prefix='export default function route(email){', source=(s:string)=>prefix+s+'}';
@@ -16475,6 +16519,19 @@ describe('Flows inputs', () => {
       assert.equal(await receipts(), 1, 'Only the receipt that has not expired is kept.');
       assert.equal(ok(await identify({ email: address() }, { 'Idempotency-Key': pruned })).created, true);
       error(await identify({ email: address() }, { 'Idempotency-Key': kept }), 409, 'IDEMPOTENCY_CONFLICT');
+    });
+  });
+
+  test('GET /v1/me says flows: true only where flows are on, and is the same answer otherwise', async t => {
+    await flowsOn(t, async ({ local, runtime }) => {
+      const on = ok(await local('GET', '/v1/me'));
+      runtime.config.flows = false;
+      const off = ok(await local('GET', '/v1/me'));
+      runtime.config.flows = true;
+      assert.equal(on.flows, true);
+      assert.equal(Object.hasOwn(off, 'flows'), false);
+      const { flows: _, ...rest } = on;
+      assert.deepEqual(rest, off);
     });
   });
 

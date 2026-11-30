@@ -10,18 +10,19 @@ import { openApiQuery } from '../features/docs/openapi'
 import { latestRequest } from '../features/overview/latest'
 import { keptRangeStart } from '../features/logs/range'
 import { issuesRequest, useNewsletters } from '../features/newsletters/shared'
+import { flowQueries } from './flows'
 
 // A warmed result stays fresh this long, so repeated hovers and the idle sweep never refetch it.
 const FRESH = 30_000
-export const sidebarPaths = ['/overview', '/logs', '/receiving', '/campaigns', '/audience', '/domains', '/api-keys', '/smtp-imap', '/settings'] as const
+export const sidebarPaths = ['/overview', '/logs', '/receiving', '/campaigns', '/audience', '/flows', '/domains', '/api-keys', '/smtp-imap', '/settings'] as const
 
 // newsletters: whether the workspace has any (Campaigns then leaves their issues out).
-type Scope = { regionId: string; multiTenant: boolean; canAdminister: boolean; newsletters: boolean; logsVisibility: string | null; mailGateway: boolean }
+type Scope = { regionId: string; multiTenant: boolean; canAdminister: boolean; newsletters: boolean; logsVisibility: string | null; mailGateway: boolean; flows: boolean }
 /** Preloads only the JS chunk for a route (no API requests): used by the idle sweep so opening one page never scans every other page's data. */
 export const preloadRouteChunk = (path: string) => routeHandle(path).handle.preload?.().catch(() => {}) ?? Promise.resolve()
 
 // The first screen of the page currently opening (cold load). Never runs multi-page loops.
-function firstScreen(path: string, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway }: Scope): QueryDef<unknown>[] {
+function firstScreen(path: string, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows }: Scope): QueryDef<unknown>[] {
   const scoped = multiTenant || Boolean(regionId)
   // One newsletter's page: the newsletter with its readers, and its newest issues.
   const newsletter = /^\/newsletters\/(?!new$)([^/]+)$/.exec(path)?.[1]
@@ -39,6 +40,8 @@ function firstScreen(path: string, { regionId, multiTenant, canAdminister, newsl
     case '/api-keys': return canAdminister ? [queries.keys(undefined, false), queries.agents(false), queries.appPasswords()] : []
     // SMTP & IMAP: the app passwords under its IMAP settings (the settings themselves come with the session).
     case '/smtp-imap': return canAdminister && mailGateway ? [queries.appPasswords()] : []
+    // Flows: the list's first page, only where the installation has flows on.
+    case '/flows': return flows ? [flowQueries.list() as QueryDef<unknown>] : []
     // Self-hosted settings load their own region and workspace data; hosted memberships come with the session (/v1/me).
     case '/settings': return !multiTenant || !canAdminister ? [] : [queries.connection(), queries.webhooks(), queries.workspaceMembers(), queries.workspaceInvitations()]
     default: return []
@@ -82,15 +85,15 @@ export function usePrefetchRoute(mode: 'active' | 'hover' = 'active') {
   const { multiTenant, canAdminister } = useWorkspaceAccess()
   const logsVisibility = useLogsVisibility()
   const newsletters = useNewsletters().length > 0
-  const mailGateway = Boolean(useSession()?.identity?.mailServers)
+  const identity = useSession()?.identity, mailGateway = Boolean(identity?.mailServers), flows = identity?.flows === true
   return useCallback(async (path: string) => {
     const chunk = preloadRouteChunk(path)
-    const defs = (mode === 'hover' ? hoverQueries : firstScreen)(path, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway })
+    const defs = (mode === 'hover' ? hoverQueries : firstScreen)(path, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows })
     const data = defs.length ? prefetchQueries(cache, api, defs) : undefined
     // The docs read the public API definition, not the workspace's API.
     const docs = path === '/docs' ? cache.prefetchQuery(openApiQuery) : undefined
     await Promise.all([chunk, data, docs])
-  }, [cache, api, mode, regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway])
+  }, [cache, api, mode, regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows])
 }
 
 // Hover intent: a pointer that rests on a link for a moment (not one crossing it) or focuses/presses it warms the chunk

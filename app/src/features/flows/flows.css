@@ -1,0 +1,88 @@
+/* Flows (features/flows): a person's steps (people.tsx), one card, in the order they met them. */
+.flow-steps { display: flex; flex-direction: column; margin: 0; padding: var(--space-4); list-style: none; border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.flow-step { display: flex; align-items: flex-start; gap: var(--space-12); min-width: 0; padding: var(--space-12); }
+/* An icon sits on its row's first line. */
+.flow-step__icon { display: inline-flex; flex: none; align-items: center; height: var(--leading-md); }
+.flow-step__main { display: flex; flex: 1; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.flow-step__subject { font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
+.flow-step__note { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; }
+.flow-page__line { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
+.flow-email { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; }
+/* What decides an opened email reads as prose (an address, a sentence); only a variable's name is code. */
+.ui-kv.flow-email__facts dd { font-family: var(--font-body); }
+.flow-email__waiting { display: block; flex: none; border-radius: var(--radius-sm); }
+.ui-kv.flow-email__facts code { font-family: var(--font-mono); }
+/* An event name is read in full: it wraps rather than being cut. A phone gives each fact (an address too) its own row. */
+/* The facts are followed by the page's own gap, not the row's extra space. */
+.ui-facts-row.flow-facts { padding-bottom: 0; }
+.ui-facts-row.flow-facts dd { height: auto; white-space: normal; text-overflow: clip; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .ui-facts-row.flow-facts { grid-template-columns: minmax(0, 1fr); gap: var(--space-12); } }
+/* A confirm's sentence (Activate, Resume, Pause) never ends on one word. */
+.flow-confirm .ui-dialog__description { text-wrap: balance; }
+/* A person's steps (people.tsx): one quiet line, then the steps card. */
+.flow-person { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; }
+/* A phone's status line under the title: the status, then the version and its date (or a draft's edit). */
+.flow-header__status { display: inline-flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-6); color: var(--color-muted); font-size: var(--text-sm); }
+
+/* The flowchart (FlowGraph.tsx): items are placed by transform on one axis (centred; on a phone the column left of the
+   lane), so a node that moves when a step is inserted glides and nothing shifts. Shapes say the kind: the start and the
+   end are rounded terminals, an email a box of one width (8 × --space-40), a wait a small box, a condition a diamond the
+   SVG draws with its question beside it. Edges are the SVG in the faint ink. The lane on the right carries "yes". */
+.flow-graph { --flow-lane: var(--space-40); --flow-node: calc(8 * var(--space-40)); position: relative; margin-bottom: var(--space-12); }
+.flow-graph__edges { position: absolute; top: 0; left: 0; color: var(--color-faint); pointer-events: none; overflow: visible; }
+.flow-graph__diamond { fill: var(--color-layer-1); }
+.flow-graph__label { fill: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); }
+.flow-graph__items { position: relative; margin: 0; padding: 0; list-style: none; }
+.flow-gnode { position: absolute; top: 0; left: 0; display: flex; max-width: var(--flow-node); }
+.flow-gnode--send, .flow-gnode--condition, .flow-gnode--unknown, .flow-gnode--wide { width: var(--flow-node); }
+.flow-gnode--title { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
+.flow-gnode__box { display: flex; align-items: flex-start; gap: var(--space-12); width: 100%; min-width: 0; padding: var(--space-12); border: 0; border-radius: var(--radius-lg); background: var(--color-layer-1); color: inherit; font: inherit; text-align: left; outline: none; }
+button.flow-gnode__box { cursor: pointer; }
+@media (hover: hover) and (pointer: fine) { button.flow-gnode__box:hover { background: var(--color-hover); } }
+.flow-gnode__box:focus-visible { background: var(--color-active-bg); }
+button.flow-gnode__box:active { background: var(--color-pressed); }
+/* The start and the end: rounded terminals, one text line high; the end smaller. A wait: a small box. */
+.flow-gnode--trigger:not(.flow-gnode--wide) > .flow-gnode__box { gap: var(--space-8); padding: var(--space-4) var(--space-12); border-radius: var(--radius-sheet); font-size: var(--text-sm); line-height: var(--leading-sm); }
+.flow-gnode--exit:not(.flow-gnode--wide) > .flow-gnode__box { gap: var(--space-6); padding: var(--space-2) var(--space-12); border-radius: var(--radius-sheet); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
+.flow-gnode--wait:not(.flow-gnode--wide) > .flow-gnode__box { gap: var(--space-8); padding: var(--space-4) var(--space-12); border-radius: var(--radius-md); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
+.flow-gnode__icon { display: inline-flex; flex: none; align-items: center; height: var(--leading-md); }
+:is(.flow-gnode--trigger, .flow-gnode--wait):not(.flow-gnode--wide) .flow-gnode__icon { height: var(--leading-sm); }
+.flow-gnode--exit:not(.flow-gnode--wide) .flow-gnode__icon { height: var(--leading-xs); }
+.flow-gnode__chevron { margin-left: auto; }
+.flow-gnode__main { display: flex; flex: 1; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.flow-gnode__title { font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
+:is(.flow-gnode--trigger, .flow-gnode--wait, .flow-gnode--exit):not(.flow-gnode--wide) .flow-gnode__title { font-size: inherit; line-height: inherit; }
+/* In a subject as written, a placeholder reads as what it is: quieter, in mono. The event in "When <event>" too. */
+.flow-gnode__code { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-sm); }
+.flow-gnode__line { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; text-wrap: pretty; }
+.flow-gnode__issue { display: flex; align-items: flex-start; gap: var(--space-4); color: var(--color-warning); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; text-wrap: pretty; }
+.flow-gnode__issue > svg { flex: none; margin-top: var(--space-2); }
+.flow-gnode__box--changed { animation: flow-gnode-changed 1200ms ease-out; }
+@keyframes flow-gnode-changed { from { background: var(--color-active-bg); } }
+/* Its question is left of the diamond (the axis); the box stops short of it, so its focus fill covers no edge. */
+.flow-gnode__condition { display: flex; align-items: center; justify-content: flex-end; width: calc(50% - var(--space-12)); min-height: var(--space-32); padding-inline: var(--space-4); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); text-align: right; overflow-wrap: anywhere; outline: none; }
+.flow-gnode__condition:focus-visible { background: var(--color-hover); }
+@media (prefers-reduced-motion: reduce) { .flow-gnode__box--changed { animation: none; } }
+@media (max-width: 640px) { .flow-graph { --flow-lane: var(--space-32); --flow-node: calc(100% - var(--flow-lane)); } }
+.flow-graph__problems { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.flow-graph__problems > li { display: flex; align-items: flex-start; gap: var(--space-4); color: var(--color-warning); font-size: var(--text-sm); line-height: var(--leading-sm); }
+.flow-graph__problems > li > svg { flex: none; margin-top: var(--space-2); }
+/* The flowchart while it loads: the welcome flow's shape. */
+.flow-graph-skeleton { display: flex; flex-direction: column; align-items: center; gap: var(--space-32); }
+@media (max-width: 640px) { .flow-graph-skeleton { padding-right: var(--space-32); } }
+/* Wider than a phone, what a flow is sits on the graph's axis: two quiet lines above it; a review's limits and its
+   decision under it. */
+.flow-summary { display: flex; flex-direction: column; align-items: center; gap: var(--space-4); padding-bottom: var(--space-12); text-align: center; }
+.flow-summary .ui-facts-row.flow-facts { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-4) var(--space-24); }
+.flow-summary .ui-facts-row__item { flex-direction: row; align-items: baseline; gap: var(--space-8); }
+.flow-summary .ui-facts-row.flow-facts dd { font-size: var(--text-sm); line-height: var(--leading-sm); }
+@media (min-width: 641px) {
+  .flow-graph__problems { align-items: center; }
+  .flow-page__lines { text-align: center; }
+  .flow-page > .form-actions { justify-content: center; }
+}
+/* Parts with a dot between them: each part's dot hangs in the space before it, clipped where the part starts a line. */
+.flow-dotted { overflow: clip; }
+.flow-dotted > span { display: flex; flex-wrap: wrap; margin-left: calc(-1 * var(--space-12)); }
+.flow-dotted > span > span { position: relative; min-width: 0; padding-left: var(--space-12); }
+.flow-dotted > span > span::before { content: '·'; position: absolute; left: 0; width: var(--space-12); text-align: center; }

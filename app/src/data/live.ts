@@ -64,7 +64,7 @@ const interruptedWrites = new Set<string>()
 const isMutatingRequest = (method: string, path: string) =>
   method !== 'GET' && method !== 'HEAD' &&
   !path.startsWith('/api/auth/') &&
-  !/^\/v1\/(?:rules\/(?:test|check)|routing\/test|emails\/(?:check|preview)|audience-query\/plan|segments\/[^/]+\/preview)$/.test(path)
+  !/^\/v1\/(?:rules\/(?:test|check)|routing\/test|emails\/(?:check|preview)|audience-query\/plan|segments\/[^/]+\/preview|flows\/validate)$/.test(path)
 export function takeInterruptedWrite(account: string | null, workspace: string | null): boolean {
   const key = scopeId(account, workspace)
   if (!interruptedWrites.has(key)) return false

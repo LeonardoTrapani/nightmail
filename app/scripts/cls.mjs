@@ -192,6 +192,36 @@ const pages = ids => [
   // made a moment ago; the form that makes one; the composer as "New issue" opens it; Campaigns beside two newsletters,
   // without their issues; and the list a workspace with more than three gets in place of their names.
   ['Newsletter', `/newsletters/${ids.newsletter}`, { user: 'mara', from: '/campaigns' }],
+  // Flows (features/flows): the list, a live flow, its pending review and one in each other state, a paused flow and one with nothing waiting.
+  ['Flows', '/flows', { from: '/audience' }],
+  // guard: a contact that can't be read is "—"; only a deleted one says so.
+  ['Flow', `/flows/${ids.flow}`, { from: '/flows', guard: 'flow-people' }],
+  // One person's steps, waiting at an email.
+  ['Flow · person', `/flows/${ids.flow}?person=${ids.flowPerson}`, { from: '/flows' }],
+  // A person's id that is a path's dots: not found, over the flow's page.
+  ['Flow · person not found', `/flows/${ids.flow}?person=..`, { from: '/flows' }],
+  // guard: a confirm opened on one review never stays open over another (other).
+  ['Flow · review', `/flows/${ids.flow}/review/${ids.flowReview}`, { from: `/flows/${ids.flow}`, guard: 'flow-reviews', other: `/flows/${ids.resumeFlow}/review/${ids.resumeReview}` }],
+  ['Flow · review expired', `/flows/${ids.expiredFlow}/review/${ids.expiredReview}`, { from: '/flows' }],
+  ['Flow · review resume', `/flows/${ids.resumeFlow}/review/${ids.resumeReview}`, { from: `/flows/${ids.resumeFlow}` }],
+  ['Flow · review stale', `/flows/${ids.staleFlow}/review/${ids.staleReview}`, { from: '/flows' }],
+  ['Flow · review consumed', `/flows/${ids.steadyFlow}/review/${ids.consumedReview}`, { from: '/flows' }],
+  ['Flow · paused', `/flows/${ids.pausedFlow}`, { from: '/flows' }],
+  // A draft's flowchart as an agent builds it (trigger alone, partial with an issue on a node, complete) and a hostile draft.
+  // The gate measures each state on its own; an edit arriving mid-measure is drawn the same way (FlowGraph).
+  ['Flow · draft trigger only', `/flows/${ids.buildTrigger}`, { from: '/flows' }],
+  // guard: a draft that couldn't be checked says so, until it can be.
+  ['Flow · draft partial', `/flows/${ids.buildPartial}`, { from: '/flows', guard: 'flow-unchecked' }],
+  ['Flow · draft complete', `/flows/${ids.buildComplete}`, { from: '/flows' }],
+  ['Flow · draft odd', `/flows/${ids.oddDraft}`, { from: '/flows' }],
+  ['Flow · draft hostile', `/flows/${ids.hostileDraft}`, { from: '/flows' }],
+  ['Flow · draft two conditions', `/flows/${ids.twinDraft}`, { from: '/flows' }],
+  ['Flow · draft eight steps', `/flows/${ids.eightDraft}`, { from: '/flows' }],
+  ['Flow · long words', `/flows/${ids.wordyFlow}`, { from: '/flows' }],
+  ['Flow · nothing waiting', `/flows/${ids.steadyFlow}`, { from: '/flows' }],
+  ['Flow · member', `/flows/${ids.flow}`, { user: 'flo', from: '/flows' }],
+  ['Flow · review · member', `/flows/${ids.flow}/review/${ids.flowReview}`, { user: 'flo', from: `/flows/${ids.flow}` }],
+  ['Flows · none', '/flows', { user: 'ash', from: '/audience' }],
   ['Newsletter · one draft', `/newsletters/${ids.newsletterDraft}`, { user: 'lou', from: `/newsletters/${ids.newsletterSecond}` }],
   ['Newsletter · new', `/newsletters/${ids.newsletterNew}`, { user: 'sol', from: '/campaigns' }],
   ['New newsletter', '/newsletters/new', { user: 'mara', from: '/campaigns', click: 'New newsletter' }],
@@ -529,6 +559,7 @@ const televisionPages = [
 ];
 // The phone pass: the pages someone opens on a phone (every list as cards, the details they open, Settings), light only.
 const phonePages = new Set([
+  'Flows', 'Flow', 'Flow · person', 'Flow · person not found', 'Flow · review', 'Flow · review expired', 'Flow · review resume', 'Flow · review stale', 'Flow · review consumed', 'Flow · paused', 'Flow · draft trigger only', 'Flow · draft partial', 'Flow · draft complete', 'Flow · draft odd', 'Flow · draft hostile', 'Flow · draft two conditions', 'Flow · draft eight steps', 'Flow · long words', 'Flow · nothing waiting', 'Flow · member', 'Flow · review · member', 'Flows · none',
   'Segment · property rules',
   'Newsletter',
   'Newsletter · one draft',
@@ -1080,6 +1111,59 @@ async function signInPressGuard(page, job, problems) {
   await page.unroute('**/api/auth/sign-in/account');
 }
 
+// A page with a flowchart (features/flows): each item is drawn once, in its own place down the one column, and what the
+// drawing says at an open end is in the list too, where the drawing is hidden from a screen reader. In the page.
+const flowchartProblems = () => [...document.querySelectorAll('.flow-graph')].flatMap(graph => {
+  const items = [...graph.querySelectorAll('[data-graph-item]')].map(el => ({ key: el.dataset.graphItem, box: el.getBoundingClientRect() })), problems = [];
+  if (new Set(items.map(item => item.key)).size < items.length) problems.push('two of the flowchart\'s items share a key');
+  items.sort((a, b) => a.box.top - b.box.top).forEach((item, i) => { if (i && item.box.top < items[i - 1].box.bottom - 1) problems.push(`the flowchart draws "${item.key}" over "${items[i - 1].key}"`); });
+  const said = [...graph.querySelectorAll('.flow-graph__items > li.sr-only')].map(el => el.textContent);
+  for (const text of [...graph.querySelectorAll('.flow-graph__label')].map(el => el.textContent)) if (!['yes', 'no'].includes(text) && !said.includes(text)) problems.push(`the flowchart's "${text}" is not in its list`);
+  return problems;
+});
+const failing = status => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: { code: status === 404 ? 'NOT_FOUND' : 'INTERNAL_ERROR', message: 'Made to fail by the layout gate.' } }) });
+// The flow-people guard: a contact that is gone (404) is a deleted one; one that couldn't be read is "—".
+async function flowPeopleGuard(page, problems, expect500) {
+  const person = page.locator('.flow-page table tbody tr:first-child td:first-child');
+  for (const [status, text] of [[500, '—'], [404, 'Deleted contact']]) {
+    expect500(r => /\/v1\/contacts\/[^/]+$/.test(r.url()));
+    await page.route('**/v1/contacts/*', failing(status));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await person.filter({ hasText: text }).waitFor({ timeout: 20_000 }).catch(async () => problems.push(`a contact that answers ${status} reads "${await person.innerText({ timeout: 1000 }).catch(() => '')}", expected "${text}"`));
+    await page.unroute('**/v1/contacts/*');
+  }
+  expect500(null);
+}
+// The flow-reviews guard: Back to a review just seen, its confirm opened, then Forward to the other, both still in memory.
+async function flowReviewsGuard(page, job, problems) {
+  const open = () => page.locator('[role=dialog][data-state=open]'), title = () => page.locator('h1').innerText(), first = await title();
+  const reads = (what, want) => page.waitForFunction(([first, want]) => { const h1 = document.querySelector('h1'); return Boolean(h1?.textContent && document.querySelector('.flow-page .form-actions')) && (h1.textContent === first) === want; }, [first, want], { timeout: 20_000 }).catch(() => problems.push(`${what}: the review never showed`));
+  await page.evaluate(path => { history.pushState(null, '', path); dispatchEvent(new PopStateEvent('popstate')); }, job.other);
+  await reads('the other review', false);
+  await page.evaluate(() => history.back());
+  await reads('Back', true);
+  await page.locator('.flow-page .form-actions .ui-button--primary').click();
+  await open().waitFor({ timeout: 10_000 }).catch(() => problems.push('the review\'s confirm never opened'));
+  await page.evaluate(() => history.forward());
+  await reads('Forward', false);
+  await page.waitForTimeout(500);
+  if (await open().count()) problems.push(`a confirm opened on one review stayed open over another: "${(await open().innerText()).split('\n')[0]}"`);
+}
+// The flow-unchecked guard: a draft whose check fails is drawn without its issues and says so; the page tries again by
+// itself, and then the same draft shows its issues and the line is gone.
+async function flowUncheckedGuard(page, problems, expect500) {
+  const line = page.getByText('This draft couldn’t be checked.', { exact: true }), issues = page.locator('.flow-gnode__issue');
+  expect500(r => r.url().endsWith('/v1/flows/validate'));
+  await page.route('**/v1/flows/validate', failing(500));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await line.waitFor({ timeout: 20_000 }).catch(() => problems.push('a draft whose check failed doesn\'t say so'));
+  if (!await page.locator('.flow-graph').count() || await issues.count()) problems.push('a draft whose check failed isn\'t drawn, without issues');
+  await page.unroute('**/v1/flows/validate');
+  await issues.first().waitFor({ timeout: 30_000 }).catch(() => problems.push('a draft checked after a failure doesn\'t show its issues'));
+  if (await line.count()) problems.push('a draft that was checked still says it couldn\'t be');
+  expect500(null);
+}
+
 // The receiving-edit guard: the address builder writes only what it was told to.
 async function receivingEditGuard(page, origin, problems) {
   // Saving through the address builder never changes an address's routes or rules it wasn't told to: New address
@@ -1282,6 +1366,8 @@ async function measure(browser, job, fx) {
     page.on('request', request => {
       const url = request.url();
       if (/^https?:\/\//i.test(url) && !url.startsWith(origin)) problems.push(`external request ${url}`);
+      // A path's dots sent as an id (data/flows.ts) are gone by now: what is left is the address above it.
+      if (/^\/v1\/(?:flows\/.*\/|templates\/|)$/.test(new URL(url).pathname)) problems.push(`a request whose id was a path's dots: ${url.slice(origin.length)}`);
       // Every public page, as public/theme.js and data/live.ts read them (api/src/docs/site-index.ts, PUBLIC_PAGE).
       if (!job.user && url === origin + '/v1/me' && isPublicPage(new URL(page.url()).pathname))
         problems.push('Public page asked for /v1/me without a sign-in hint');
@@ -1541,8 +1627,9 @@ async function measure(browser, job, fx) {
     // A page that isn't there can say so a chunk later than the page settles (a lazy route behind the shell, as
     // /pricing/<unknown> is): wait for it, up to 10 s, and say what was there instead.
     if (job.notFound) await page.waitForFunction(() => [...document.querySelectorAll('h1,h2')].some(h => h.textContent === 'Page not found'), null, { timeout: 10_000 }).catch(() => {});
-    const broken = await page.evaluate(() => document.querySelector('.fatal-error') ? 'the error boundary rendered' : [...document.querySelectorAll('h1,h2')].some(h => h.textContent === 'Page not found') ? 'Page not found' : null);
+    const broken = await page.evaluate(() => document.querySelector('.fatal-error') ? 'the error boundary rendered' : [...document.querySelectorAll('h1')].some(h => h.textContent === 'This page couldn’t load') ? 'the page fell into its error boundary' : [...document.querySelectorAll('h1,h2')].some(h => h.textContent === 'Page not found') ? 'Page not found' : null);
     if (job.notFound ? broken !== 'Page not found' : broken) problems.push(broken ?? `expected "Page not found", found ${JSON.stringify(await page.evaluate(() => ({ headings: [...document.querySelectorAll('h1,h2')].map(h => h.textContent.slice(0, 60)), text: document.body.innerText.slice(0, 120) })))}`);
+    problems.push(...await page.evaluate(flowchartProblems));
     problems.push(...await masking(page, job.mode === 'load' && job.device === 'desktop', job.user !== null));
     // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
     // the list must end less than a row above it and never past it. In one column the list keeps room below it for Help's
@@ -1562,6 +1649,9 @@ async function measure(browser, job, fx) {
       await page.screenshot({ path: join(out, result.screenshot) });
     }
     if (job.guard === 'sign-in-press' && job.mode === 'load') await signInPressGuard(page, job, problems);
+    if (job.guard === 'flow-people') await flowPeopleGuard(page, problems, test => { expected500 = test; });
+    if (job.guard === 'flow-reviews') await flowReviewsGuard(page, job, problems);
+    if (job.guard === 'flow-unchecked') await flowUncheckedGuard(page, problems, test => { expected500 = test; });
     if (job.guard === 'receiving-edit') await receivingEditGuard(page, origin, problems);
     if (job.guard === 'receiving-splits') await receivingSplitsGuard(page, origin, fx, problems, test => { expected500 = test; });
   })();
@@ -1660,14 +1750,14 @@ try {
   console.log(`${elapsed()} seeded`);
   const jobs = [];
   const passes = [['desktop', 'light'], ['desktop', 'dark'], ...process.env.CLS_PHONE === '0' ? [] : [['phone', 'light']]];
-  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, policyNotice, skipped, step, start, wide, firstTouch, lands }] of television ? televisionPages : pages(ids)) {
+  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, policyNotice, skipped, step, start, wide, firstTouch, lands, other }] of television ? televisionPages : pages(ids)) {
     if (only && !only.test(name) || pass === 'phone' && !television && !phonePages.has(name) || phoneOnly && pass !== 'phone') continue;
     // `wide` pages take the desktop passes at 3440 × 1440.
     const device = wide && pass === 'desktop' ? 'wide' : pass;
     const slug = `${name}-${device === 'phone' ? 'phone' : scheme}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
     // What both ways of reaching a page share; a load adds what only a cold load checks, an in-app visit how it gets there.
     const base = { name, path, user, scheme, device, support, notes, panel, policyNotice, skipped, step, start, still, alone };
-    jobs.push({ ...base, live, leave: leave && device === 'desktop' && scheme === 'light', disclose, dialog, tab, menu, notFound, waitlist, guard: guard && device === 'desktop' && scheme === 'light' || guard === 'sign-in-press' && device === 'phone' ? guard : undefined, firstTouch, lands, mode: 'load', slug: slug + '-load' });
+    jobs.push({ ...base, live, leave: leave && device === 'desktop' && scheme === 'light', disclose, dialog, tab, menu, notFound, waitlist, guard: guard && device === 'desktop' && scheme === 'light' || guard === 'sign-in-press' && device === 'phone' ? guard : undefined, firstTouch, lands, other, mode: 'load', slug: slug + '-load' });
     if (from) jobs.push({ ...base, from, click, row, switchTo, mode: 'in-app', slug: slug + '-in-app' });
   }
   // Multi-step jobs (Support chat, live rules, Overview's full warm-up) start first so none trails alone at the end.
