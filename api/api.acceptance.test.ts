@@ -21025,7 +21025,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     const before = (await rows(key)).length;
     // Refused, writing nothing.
     await status(mail({ attachments: [unique('att')] }), 404, 'ATTACHMENT_NOT_FOUND');
-    assert.equal((await status(mail(), 422, 'INVALID_IDEMPOTENCY_KEY', idem('has space'))).error.message, 'Idempotency-Key must contain 1–200 printable ASCII characters.');
+    assert.equal((await status(mail(), 422, 'INVALID_IDEMPOTENCY_KEY', idem('has space'))).error.message, 'Idempotency-Key must be 1–200 visible ASCII characters, with no spaces.');
     assert.equal((await status('{"from":', 400, 'INVALID_JSON')).error.message, 'Request body is not valid JSON.');
     await status(mail({ extra: 'x' }), 422, 'VALIDATION_FAILED');
     assert.equal((await rows(key)).length, before);
@@ -33895,6 +33895,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       ok(await api('DELETE',path));assert.equal(createdIdentity,undefined);assert.deepEqual(await journal(),before.filter(e=>e.claim!==owned.claim));
       assert.equal((await db.query('SELECT FROM domain_sending_bindings WHERE domain_id=$1',[verify.payload.domainId])).rowCount,0);
     });
+    const spaced=await api('POST',path+'/imports',{revision:rev,candidateIds:[ohId],confirm:true},'has space');error(spaced,422,'INVALID_IDEMPOTENCY_KEY');assert.equal(spaced.body.error.message,'Idempotency-Key must be 1–200 visible ASCII characters, with no spaces.');
     const selection={revision:rev,candidateIds:[ohId],confirm:true}, receipt=ok(await api('POST',path+'/imports',selection,'retry-selected'),202);
     ok(await api('POST','/v1/domains',{name:'pending.example',region:west}),202);assert.equal(await run('byo.provision',west),false);
     assert.equal((await regionStatus(west)).error,'SNS_CONFIRMATION_PENDING'); // Disconnect before this region ever receives the signed callback.

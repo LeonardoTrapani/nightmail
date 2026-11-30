@@ -26,7 +26,7 @@ import { SEND_LIMITS } from '../sending/limits.js';
 const keyHeader = (lifetime: string) => z.object({
   'Idempotency-Key': z.string().optional().openapi({
     minLength: 1, maxLength: 200, pattern: '^[\\x21-\\x7E]+$', example: 'order-4821-receipt',
-    description: `Optional. Makes retries safe. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. ${lifetime} Without a key, every request is processed, so a retried send can deliver twice.`,
+    description: `Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. ${lifetime} Without a key, every request is processed, so a retried send can deliver twice.`,
   }),
 });
 /** Not a send route: retention never deletes these keys (maintenance.ts SEND_PATH lists the routes whose keys expire). */
@@ -37,7 +37,7 @@ export const SendIdempotencyHeaders = keyHeader(`A send's key is kept at least 3
 // INVALID_IDEMPOTENCY_KEY rather than a generic validation error.
 export const validIdempotencyKey = (key: string) => key.length <= 200 && /^[\x21-\x7e]+$/.test(key);
 export function idempotencyKey(key: string | undefined) {
-  if (key !== undefined && !validIdempotencyKey(key)) throw new ApiError(422, 'INVALID_IDEMPOTENCY_KEY', 'Idempotency-Key must contain 1–200 printable ASCII characters.');
+  if (key !== undefined && !validIdempotencyKey(key)) throw new ApiError(422, 'INVALID_IDEMPOTENCY_KEY', 'Idempotency-Key must be 1–200 visible ASCII characters, with no spaces.');
   return key;
 }
 /** A request's identity, without the Hono context: internal senders pass their own path and key. */

@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import { z } from '@hono/zod-openapi';
 import { createHash } from 'node:crypto';
 import { ApiError, denied, lazyModule, ModuleLoadError, notFound } from '../../core/errors.js';
+import { idempotencyKey } from '../../core/idempotency.js';
 import { id } from '../../core/http.js';
 import { log } from '../../log.js';
 import type { Runtime, DbExecutor, JobHandler } from '../../core/types.js';
@@ -44,7 +45,7 @@ const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 type Op={operationId:string;regions:string[]};
 type ScanOp={operationId:string;revision:number};
 function receipt<T extends Op|ScanOp>(c:V5Connection,operation:string,key:string|undefined,body:string) {
-  if (key!==undefined && !/^[\x21-\x7e]{1,200}$/.test(key)) throw new ApiError(422,'INVALID_IDEMPOTENCY_KEY','Use 1–200 printable ASCII characters.');
+  idempotencyKey(key);
   const request=hash(body), keyHash=key?hash(key):null;
   return {read:async(db:DbExecutor)=>{
     if (!keyHash) return;
