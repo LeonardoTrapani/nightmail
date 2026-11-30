@@ -5419,9 +5419,15 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const cf='https://api.cloudflare.com/client/v4/dns/domainconnect';
           let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, supportBody:string|null=null, alias=false, existingMx=false;
           let listed:string[]=[...domainConnectProviderIds];
-          const requests:string[]=[];
+          // Every fetch in this process lands in this mock, including ones this test didn't start: createDomain looks up the name's
+          // NS records beside the claim, so one that is refused (the domain-limit test before this) answers without waiting for
+          // it, and when Cloudflare's resolver fails the lookup's fallback to dns.google arrives here, in any window below. So
+          // the counts are of Domain Connect's own requests: discovery's TXT lookup at _domainconnect.<name> and the provider's
+          // v2 API (settings, template support). The message of a failed count lists every request in its window.
+          const requests:string[]=[], connect:string[]=[], seen=(from:number)=>`\nRequests since the window opened:\n${requests.slice(from).join('\n')}`;
           dc.mock.method(globalThis,'fetch',async (input:RequestInfo|URL,init?:RequestInit)=>{
             const url=new URL(String(input)); requests.push(url.href);
+            if(url.searchParams.get('name')?.startsWith('_domainconnect.') || url.pathname.includes('/v2/')) connect.push(url.href);
             if(url.origin==='https://cloudflare-dns.com') {
               const q=url.searchParams.get('name'), type=url.searchParams.get('type');
               if(type==='MX') return Response.json({Status:0,Answer:existingMx && q===name?[{name:q,type:15,data:'10 existing.invalid.'}]:[]});
@@ -5447,11 +5453,12 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const keyRefusal=error(await http('GET',setup,keyed.secret,undefined,{origin},5000,origin,r=>app.fetch(r,runtime)),403,'PERMISSION_DENIED');
           assert.ok(keyRefusal.message.startsWith(`One-click DNS setup is for an owner or admin signed in to the dashboard: it returns a link a person approves at their DNS provider. Every record to publish is in GET /v1/domains/${created.id} (dns: each record's name, type, value and status). Publish them at the DNS provider, then call POST /v1/domains/${created.id}/verify`),keyRefusal.message);
           assert.ok(ok(await http('GET',detail,keyed.secret,undefined,{origin},5000,origin,r=>app.fetch(r,runtime))).dns.length>0,'The same key reads the records.');
-          // Creation asks DNS one thing, whether anyone serves the name (its NS records); never the provider.
-          assert.deepEqual(requests.map(u=>new URL(u).searchParams.get('type')),['NS'],'Domain creation does not discover the provider.'); requests.length=0;
+          // Creation asks DNS one thing about the name, whether anyone serves it (its NS records); never the provider.
+          assert.deepEqual(requests.filter(u=>u.includes(zone)).map(u=>new URL(u).searchParams.get('type')),['NS'],'Domain creation does not discover the provider.'+seen(0));
+          assert.deepEqual(connect,[],'Domain creation does not discover the provider.'); requests.length=0;
           const expectedProvider={id:providerId,name:providerName};
           assert.deepEqual(await getSetup(),{provider:expectedProvider,groups:['sending','ownership'],applyUrl:null},'Supported provider with signing disabled.');
-          assert.equal(requests.length,4,'Cold GET walks two labels, fetches settings, and checks template support inline.');
+          assert.equal(connect.length,4,'Cold GET walks two labels, fetches settings, and checks template support inline.'+seen(0));
           const accountIdentity=identities.get(`${platform}:${name}`)!;
           accountIdentity.DkimAttributes={...accountIdentity.DkimAttributes,Status:'PENDING',SigningHostedZone:`dkim.${region}.amazonses.com`};
           const {rows:[vjob]}=await pool.query("SELECT * FROM jobs WHERE type='domain.verify' AND payload->>'domainId'=$1",[created.id]);
@@ -5482,7 +5489,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           const {getDashboardActor}=await import('./src/auth/dashboard-session.js');
           const authStart=queries.mock.callCount(); await getDashboardActor(runtime,new Headers({cookie:b.cookie}));
           const authQueries=queries.mock.callCount()-authStart, setupStart=queries.mock.callCount();
-          const before=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
+          const before=connect.length, beforeRequests=requests.length, offered=await getSetup(), url=new URL(offered.applyUrl), params=url.searchParams;
           const total=queries.mock.callCount()-setupStart; assert.equal(total-authQueries,1); dc.diagnostic(`GET dns-setup: ${total-authQueries} domain statement; ${total} pg round trips including dashboard auth.`);
           assert.deepEqual(offered.provider,expectedProvider); assert.deepEqual(offered.groups,['sending','ownership','receivingReply','mailfrom']);
           assert.ok(!params.has('receivingHost') && !params.has('bounceHost'),'The signed apply does not accept receiving or MAIL FROM host variables.');
@@ -5501,7 +5508,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const same=(shown:string)=>record.groupId==='ownership' ? shown.replace(/^_(?:nightmail|bane|opensend)\./,'')===target.replace(/^_(?:nightmail|bane)\./,'') : shown===target;
             assert.ok(manual.dns.some((r:Json)=>same(r.name) && r.type===type && r.value===value && r.priority===record.priority),`Signed ${type} at ${target} must match the manual DNS record`);
           }
-          assert.deepEqual((await getSetup('?groups=ownership')).groups,['ownership']); assert.equal(requests.length,before,'Cached consent URL generation makes no outbound calls.');
+          assert.deepEqual((await getSetup('?groups=ownership')).groups,['ownership']); assert.equal(connect.length,before,'Cached consent URL generation makes no outbound calls.'+seen(beforeRequests));
           const ret=new URL(params.get('redirect_uri')!); assert.equal(ret.origin,origin); const token=params.get('state')!; assert.equal(ret.pathname.split('/').at(-1),token);
           await pool.query("UPDATE jobs SET status='completed',available_at=now()+interval '1 day' WHERE id=$1",[vjob.id]);
           error(await local('GET',setup,undefined,guest),403); assert.equal((await local('GET',ret.pathname,undefined,a.cookie)).status,303,'Invalid returns land on the domain page and change nothing.');
@@ -5532,8 +5539,8 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(ok(await local('GET',detail,undefined,b.cookie)).verified,false,'Approval never promotes sending or receiving.');
           let clock=Date.now()+601_000; dc.mock.method(Date,'now',()=>clock);
           assert.equal((await local('GET',ret.pathname,undefined,b.cookie)).status,303,'Invalid returns land on the domain page and change nothing.');
-          supportStatus=503; assert.equal((await getSetup()).provider,null); const after503=requests.length;
-          supportStatus=200; clock+=29_000; assert.equal((await getSetup()).applyUrl,null); assert.equal(requests.length,after503);
+          supportStatus=503; assert.equal((await getSetup()).provider,null); const after503=connect.length, after503Requests=requests.length;
+          supportStatus=200; clock+=29_000; assert.equal((await getSetup()).applyUrl,null); assert.equal(connect.length,after503,'A 503 is cached for 30 seconds: no discovery in between.'+seen(after503Requests));
           clock+=2000; assert.deepEqual((await getSetup()).provider,expectedProvider,'503 recovers after 30 seconds, not five minutes.');
           clock+=301_000; supportStatus=404; const unsupported=await getSetup(); assert.equal(unsupported.provider,null); assert.equal(unsupported.applyUrl,null);
           supportStatus=200; clock+=31_000; assert.equal((await getSetup()).provider,null,'404 is a definitive negative for five minutes.');
@@ -5566,7 +5573,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(v1.version,1,'The version is cached with the rest of the discovery.');
           assert.deepEqual(v1.groups,['sending','ownership','receivingReply','mailfrom'],'A v1 provider is not asked for the group a later template added.');
           assert.ok(!v1.parameters.has('linkTarget') && !v1.parameters.get('groupId')!.includes('links')); assert.ok(v1.valid,'The signature covers exactly what is sent.');
-          const hits=requests.length; assert.equal((await discover(name))?.version,1); assert.equal(requests.length,hits,'A cached discovery answers with its version and makes no request.');
+          const hits=connect.length, hitsRequests=requests.length; assert.equal((await discover(name))?.version,1); assert.equal(connect.length,hits,'A cached discovery answers with its version and makes no request.'+seen(hitsRequests));
           const v2=await applyFor(2);
           assert.deepEqual(v2.groups,['sending','links','ownership','receivingReply','mailfrom']); assert.equal(v2.parameters.get('linkTarget'),null); assert.ok(v2.valid);
           const unknown=await applyFor(null);
