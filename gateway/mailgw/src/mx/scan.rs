@@ -5,7 +5,7 @@ use super::{
     spool::Stored,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use reqwest::{
     Body, Client, ClientBuilder, Response, StatusCode, Url, header::CONTENT_LENGTH,
     redirect::Policy,
@@ -23,6 +23,8 @@ const CONNECT: Duration = Duration::from_secs(2);
 /// How long a scanner may take nothing of a message, or send nothing of its answer.
 const STALL: Duration = Duration::from_secs(10);
 const PROBE: Duration = Duration::from_secs(3);
+/// What a probe has them scan.
+const SMALL: &[u8] = b"Subject: probe\r\n\r\nprobe\r\n";
 /// The most data in one INSTREAM chunk.
 const CHUNK: usize = 64 << 10;
 /// The most of an answer that is read.
@@ -35,7 +37,8 @@ const HELO: usize = 255;
 
 /// What rspamd is told about a message besides its bytes.
 pub struct Meta<'a> {
-    pub peer: IpAddr,
+    /// Nobody's for a probe, so that rspamd looks up nothing about it.
+    pub peer: Option<IpAddr>,
     pub helo: &'a str,
     /// Empty for the null sender.
     pub mail_from: &'a str,
@@ -99,24 +102,29 @@ impl Scanner {
             }
         }
     }
-    /// Whether both scanners answer.
+    /// Whether both scanners scan: one that answers a ping may still fail every message.
     pub async fn probe(&self) -> bool {
+        let chunks = || stream::iter([Ok(SMALL.to_vec())]);
+        // Nothing for rspamd to look up: a resolver or a list that is slow is no scanner that doesn't work.
+        let meta = Meta {
+            peer: None,
+            helo: "[192.0.2.1]",
+            mail_from: "",
+            recipients: &[],
+            id: "probe",
+        };
         let clamd = async {
-            let mut clamd = self.connect().await?;
-            clamd.write_all(b"zPING\0").await?;
-            ensure!(clamd_answer(clamd).await? == "PONG", "unexpected answer");
+            let virus = self.instream(chunks(), meta.id).await?;
+            ensure!(virus == Virus::Clean, "{virus:?}");
             Ok(())
         };
         let rspamd = async {
-            let url = format!("{}/ping", self.rspamd);
-            let response = self.client.get(url).send().await?;
-            ensure!(response.status() == StatusCode::OK, "unexpected status");
-            let answer = rspamd_answer(response).await?;
-            ensure!(answer.trim_ascii() == b"pong", "unexpected answer");
+            let action = self.checkv2(chunks(), SMALL.len() as u64, &meta).await?;
+            ensure!(action.is_some(), "not scanned");
             Ok(())
         };
         let both = timeout(PROBE, async { tokio::try_join!(clamd, rspamd) });
-        both.await.is_ok_and(|answers| answers.is_ok())
+        both.await.is_ok_and(|scanned| scanned.is_ok())
     }
 
     async fn connect(&self) -> Result<TcpStream> {
@@ -134,10 +142,6 @@ impl Scanner {
         exchange(read, write, chunks, id).await
     }
 
-    async fn spam(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
-        let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
-        scan.context("rspamd")
-    }
     /// rspamd's action, in SES's meanings. It doesn't refuse a message during SMTP by itself, but the API drops mail for
     /// some hosts by it (`Api::drops`), which does.
     ///
@@ -146,21 +150,42 @@ impl Scanner {
     /// | `no action` | PASS |
     /// | `greylist` | GRAY |
     /// | `add header`, `rewrite subject`, `reject` | FAIL |
-    /// | `soft reject`, which is about now; another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
+    /// | `soft reject`, which is about now; another action, an unreadable answer, one that says it failed or skipped the message with `no action`, 413 | PROCESSING_FAILED |
+    ///
+    /// Any other status is an rspamd that isn't working, as one that can't be reached is: it is no answer about this message.
     ///
     /// A deployment must set rspamd's `max_message`, and clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, to at
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
     /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
     /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
+    async fn spam(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
+        let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
+        let action = scan.context("rspamd")?;
+        Ok(match action.as_deref() {
+            Some("no action") => Verdict::Pass,
+            Some("greylist") => Verdict::Gray,
+            Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
+            Some(action) => {
+                tracing::warn!(id = meta.id, action, "MX_SPAM_SCAN_UNFINISHED");
+                Verdict::ProcessingFailed
+            }
+            // checkv2 has said why.
+            None => Verdict::ProcessingFailed,
+        })
+    }
+    /// The action for a message that rspamd scanned.
     async fn checkv2(
         &self,
         chunks: impl Chunks + 'static,
         size: u64,
         meta: &Meta<'_>,
-    ) -> Result<Verdict> {
+    ) -> Result<Option<String>> {
         #[derive(Deserialize)]
         struct Answer {
             action: String,
+            #[serde(default)]
+            is_skipped: bool,
+            error: Option<String>,
         }
         let mail_from = match meta.mail_from {
             "" => "<>",
@@ -170,10 +195,12 @@ impl Scanner {
             .client
             .post(format!("{}/checkv2", self.rspamd))
             .header(CONTENT_LENGTH, size)
-            .header("Ip", meta.peer.to_canonical().to_string())
             .header("Helo", value(meta.helo, HELO))
             .header("From", value(mail_from, usize::MAX))
             .header("Queue-Id", value(meta.id, usize::MAX));
+        if let Some(peer) = meta.peer {
+            request = request.header("Ip", peer.to_canonical().to_string());
+        }
         for recipient in meta.recipients {
             request = request.header("Rcpt", value(recipient, usize::MAX));
         }
@@ -186,20 +213,30 @@ impl Scanner {
             () = stalled(taken) => bail!("stalled"),
         };
         let status = response.status();
-        ensure!(!status.is_server_error(), "{status}");
         let answer = match status {
             StatusCode::OK => serde_json::from_slice(&rspamd_answer(response).await?).ok(),
-            _ => None,
+            // Over rspamd's limit.
+            StatusCode::PAYLOAD_TOO_LARGE => None,
+            _ => bail!("{status}"),
         };
-        let action = answer.map(|answer: Answer| answer.action);
-        Ok(match action.as_deref() {
-            Some("no action") => Verdict::Pass,
-            Some("greylist") => Verdict::Gray,
-            Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
-            action => {
-                let (id, status) = (meta.id, status.as_u16());
-                tracing::warn!(id, status, action, "MX_SPAM_SCAN_UNFINISHED");
-                Verdict::ProcessingFailed
+        let (id, status) = (meta.id, status.as_u16());
+        Ok(match answer {
+            // Skipped with an action: a rule decided before the others ran (GTUBE is one). Skipped with none: nobody did.
+            Some(Answer {
+                action,
+                is_skipped,
+                error: None,
+            }) if !is_skipped || action != "no action" => Some(action),
+            Some(Answer {
+                is_skipped, error, ..
+            }) => {
+                let failed = error.is_some();
+                tracing::warn!(id, status, is_skipped, failed, "MX_SPAM_NOT_SCANNED");
+                None
+            }
+            None => {
+                tracing::warn!(id, status, "MX_SPAM_NOT_SCANNED");
+                None
             }
         })
     }
@@ -663,7 +700,7 @@ pub mod tests {
     }
     fn meta(recipients: &[String]) -> Meta<'_> {
         Meta {
-            peer: "203.0.113.9".parse().unwrap(),
+            peer: Some("203.0.113.9".parse().unwrap()),
             helo: "mail.example.org",
             mail_from: "sender@example.org",
             recipients,
@@ -904,7 +941,7 @@ pub mod tests {
                 } else {
                     let size = (CHUNKS * CHUNK) as u64;
                     let spam = scanner.checkv2(chunks, size, &meta(&recipients)).await;
-                    assert_eq!(name(spam.unwrap()), "Pass");
+                    assert_eq!(spam.unwrap().as_deref(), Some("no action"));
                 }
             };
             let release = async {
@@ -1118,12 +1155,48 @@ pub mod tests {
                 "ProcessingFailed",
             ),
             (rspamd_says("200 OK", &long), "ProcessingFailed"),
+            // It says that it didn't scan the message, whatever the action.
             (
-                rspamd_says("403 Forbidden", r#"{"action":"no action"}"#),
+                rspamd_says(
+                    "200 OK",
+                    r#"{"is_skipped":true,"score":0.0,"action":"no action","symbols":{}}"#,
+                ),
+                "ProcessingFailed",
+            ),
+            // A rule decided before the others ran: rspamd 4.3's answer for GTUBE.
+            (
+                rspamd_says(
+                    "200 OK",
+                    r#"{"is_skipped":true,"score":15.0,"action":"reject","symbols":{"GTUBE":{}}}"#,
+                ),
+                "Fail",
+            ),
+            (
+                rspamd_says("200 OK", r#"{"is_skipped":true,"action":"add header"}"#),
+                "Fail",
+            ),
+            (
+                rspamd_says(
+                    "200 OK",
+                    r#"{"is_skipped":false,"action":"no action","error":"cannot parse"}"#,
+                ),
                 "ProcessingFailed",
             ),
             (
-                rspamd_says("302 Found", r#"{"action":"no action"}"#),
+                rspamd_says("200 OK", r#"{"error":"invalid command"}"#),
+                "ProcessingFailed",
+            ),
+            (
+                rspamd_says("200 OK", r#"{"is_skipped":false,"action":"no action"}"#),
+                "Pass",
+            ),
+            (
+                rspamd_says("200 OK", r#"{"action":"no action","error":null}"#),
+                "Pass",
+            ),
+            // About this message: it is over rspamd's limit.
+            (
+                rspamd_says("413 Payload Too Large", r#"{"action":"no action"}"#),
                 "ProcessingFailed",
             ),
         ] {
@@ -1143,6 +1216,14 @@ pub mod tests {
         for act in [
             rspamd_says("500 Internal Server Error", r#"{"action":"no action"}"#),
             rspamd_says("503 Service Unavailable", ""),
+            // About every message: a password, a proxy, another program at its address.
+            rspamd_says("302 Found", r#"{"action":"no action"}"#),
+            rspamd_says("400 Bad Request", r#"{"action":"no action"}"#),
+            rspamd_says("401 Unauthorized", r#"{"action":"no action"}"#),
+            rspamd_says("403 Forbidden", r#"{"action":"no action"}"#),
+            rspamd_says("404 Not Found", r#"{"action":"no action"}"#),
+            rspamd_says("407 Proxy Authentication Required", ""),
+            rspamd_says("204 No Content", ""),
             Early(300_000, vec![]),
             Say(vec![]),
             Say(cut[..cut.len() - 5].to_vec()),
@@ -1168,7 +1249,7 @@ pub mod tests {
         let scanner = fakes.scanner();
         scanner.scan(&stored, &meta(&recipients)).await.unwrap();
         let null = Meta {
-            peer: "::ffff:203.0.113.9".parse().unwrap(),
+            peer: Some("::ffff:203.0.113.9".parse().unwrap()),
             mail_from: "",
             ..meta(&recipients[..1])
         };
@@ -1310,33 +1391,71 @@ pub mod tests {
         assert!(!ready.ready());
     }
     #[tokio::test]
-    async fn the_probe_wants_both_scanners() {
+    async fn the_probe_has_both_scanners_scan_a_small_message() {
         let fakes = Fakes::start().await;
         let scanner = fakes.scanner();
-        let (pong, ping) = (clamd_says("PONG"), rspamd_says("200 OK", "pong\r\n"));
+        let (clean, scanned) = (clamd_says("stream: OK"), action("no action"));
         for (clamd, rspamd, works) in [
-            (pong.clone(), ping.clone(), true),
-            (clamd_says("UNKNOWN COMMAND"), ping.clone(), false),
-            (Say(vec![]), ping.clone(), false),
-            (Say(b"PONG".to_vec()), ping.clone(), false),
+            (clean.clone(), scanned.clone(), true),
+            // Whatever rspamd makes of a message without much in it.
+            (clean.clone(), action("reject"), true),
+            (clean.clone(), action("soft reject"), true),
+            // They answer, and scan nothing.
+            (clamd_says("PONG"), scanned.clone(), false),
+            (clamd_says("UNKNOWN COMMAND"), scanned.clone(), false),
             (
-                pong.clone(),
-                rspamd_says("503 Service Unavailable", "pong\r\n"),
+                clamd_says("INSTREAM size limit exceeded. ERROR"),
+                scanned.clone(),
                 false,
             ),
-            (pong.clone(), rspamd_says("200 OK", "hello"), false),
-            (pong.clone(), Say(vec![]), false),
+            (
+                clamd_says("stream: Heuristics.Limits.Exceeded.MaxScanTime FOUND"),
+                scanned.clone(),
+                false,
+            ),
+            (
+                clamd_says("Can't allocate memory ERROR"),
+                scanned.clone(),
+                false,
+            ),
+            (Say(vec![]), scanned.clone(), false),
+            (Say(b"stream: OK".to_vec()), scanned.clone(), false),
+            (clean.clone(), rspamd_says("200 OK", "pong\r\n"), false),
+            (clean.clone(), rspamd_says("403 Forbidden", ""), false),
+            (
+                clean.clone(),
+                rspamd_says("413 Payload Too Large", ""),
+                false,
+            ),
+            (
+                clean.clone(),
+                rspamd_says("200 OK", r#"{"is_skipped":true,"action":"no action"}"#),
+                false,
+            ),
+            (
+                clean.clone(),
+                rspamd_says("503 Service Unavailable", ""),
+                false,
+            ),
+            (clean.clone(), Say(vec![]), false),
         ] {
-            fakes.clamd.script([clamd]);
-            fakes.rspamd.script([rspamd]);
-            assert_eq!(scanner.probe().await, works);
+            // Not scripted: when one fails, the other may not have been called yet.
+            fakes.clamd.always(clamd.clone());
+            fakes.rspamd.always(rspamd.clone());
+            let said = [clamd, rspamd].map(|act| match act {
+                Say(answer) => String::from_utf8(answer).unwrap(),
+                _ => panic!(),
+            });
+            assert_eq!(scanner.probe().await, works, "{said:?}");
         }
-        assert_eq!(fakes.clamd.calls()[0].line, "zPING\0");
-        assert_eq!(fakes.rspamd.calls()[0].line, "GET /ping HTTP/1.1");
+        let (clamd, rspamd) = (&fakes.clamd.calls()[0], &fakes.rspamd.calls()[0]);
+        assert_eq!(rspamd.header("ip"), [""; 0]);
+        assert_eq!(clamd.line, "zINSTREAM\0");
+        assert_eq!(rspamd.line, "POST /checkv2 HTTP/1.1");
+        assert!(clamd.end && clamd.body == rspamd.body && clamd.body.ends_with(b"\r\n"));
+        assert!(clamd.body.len() < 100);
         for clamd_down in [true, false] {
             let mut fakes = Fakes::start().await;
-            fakes.clamd.script([pong.clone()]);
-            fakes.rspamd.script([ping.clone()]);
             let (refused, _held) = refusing().await;
             if clamd_down {
                 fakes.clamd_addr = refused;
@@ -1352,8 +1471,6 @@ pub mod tests {
             let fakes = Fakes::start().await;
             let script = if clamd { &fakes.clamd } else { &fakes.rspamd };
             script.script([Hang]);
-            fakes.clamd.script([clamd_says("PONG")]);
-            fakes.rspamd.script([rspamd_says("200 OK", "pong\r\n")]);
             let start = Instant::now();
             assert!(!fast(fakes.scanner().probe()).await);
             let took = start.elapsed();
@@ -1372,8 +1489,6 @@ pub mod tests {
             advance(30).await;
         }
         assert!(!ready.ready());
-        fakes.clamd.script([clamd_says("PONG")]);
-        fakes.rspamd.script([rspamd_says("200 OK", "pong\r\n")]);
         let watch = ready.watch(Dependency::Scanner, || scanner.probe());
         assert!(timeout(Duration::from_secs(1), watch).await.is_err());
         assert!(ready.ready());

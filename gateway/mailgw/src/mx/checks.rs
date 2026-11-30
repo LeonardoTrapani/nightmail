@@ -52,7 +52,7 @@ impl Mail<'_> {
     }
     fn meta(&self) -> Meta<'_> {
         Meta {
-            peer: self.peer,
+            peer: Some(self.peer),
             helo: self.helo,
             mail_from: self.mail_from,
             recipients: self.recipients,
@@ -89,7 +89,7 @@ impl Checks {
             Self::Scripted(scripted) => both(mail, scripted.verify(), scripted.scan(mail)).await,
         }
     }
-    /// Whether the scanners answer again.
+    /// Whether the scanners scan again.
     pub async fn probe(&self) -> bool {
         match self {
             Self::Real(_, scanner) => scanner.probe().await,
@@ -527,21 +527,54 @@ pub mod tests {
         fast(checking.lab.healthy("503")).await;
         assert_eq!(checking.lab.connect().await.reply().await, REFUSED);
         checking.nothing_kept();
-        // Listening isn't enough: both have to answer the probe.
-        let Fakes { clamd, rspamd, .. } = &checking.scanners;
-        rspamd.always(rspamd_says("200 OK", "pong\r\n"));
-        clamd.always(clamd_says("UNKNOWN COMMAND"));
-        checking.scanners.start_clamd().await;
-        fast(sleep(Duration::from_secs(11))).await;
-        assert_eq!(checking.lab.connect().await.reply().await, REFUSED);
-        let Fakes { clamd, rspamd, .. } = &checking.scanners;
-        clamd.always(clamd_says("PONG"));
+        // Listening isn't enough, nor is answering: both have to scan.
+        for answer in ["UNKNOWN COMMAND", "PONG"] {
+            checking.scanners.clamd.always(clamd_says(answer));
+            checking.scanners.start_clamd().await;
+            fast(sleep(Duration::from_secs(11))).await;
+            assert_eq!(checking.lab.connect().await.reply().await, REFUSED);
+        }
+        checking.scanners.clamd.always(clamd_says("stream: OK"));
         fast(checking.lab.healthy("200")).await;
-        clamd.always(clamd_says("stream: OK"));
-        rspamd.always(action("no action"));
         let expected = ["PASS", "GRAY", "GRAY", "PASS", "PASS"];
         assert_eq!(checking.verdicts(BODY).await, expected);
         checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_server_whose_scanner_scans_nothing_stays_out_of_service() {
+        // clamd answers a ping, and everything else as one; rspamd likewise, or refuses every message.
+        let pong = || rspamd_says("200 OK", "pong\r\n");
+        for (clamd, rspamd) in [
+            (clamd_says("PONG"), action("no action")),
+            (clamd_says("PONG"), pong()),
+            (
+                clamd_says("stream: OK"),
+                rspamd_says("401 Unauthorized", ""),
+            ),
+            (clamd_says("stream: OK"), rspamd_says("403 Forbidden", "")),
+            (clamd_says("stream: OK"), rspamd_says("404 Not Found", "")),
+        ] {
+            let checking = Checking::start(&[SPF]).await;
+            checking.scanners.clamd.always(clamd);
+            checking.scanners.rspamd.always(rspamd);
+            assert_eq!(checking.lab.deliver(BODY).await, LATER);
+            pass(Duration::from_secs(30)).await;
+            assert_eq!(checking.lab.deliver(BODY).await, LATER);
+            // For as long as that is so, at every look.
+            for _ in 0..8 {
+                fast(sleep(Duration::from_secs(4))).await;
+                assert!(!checking.lab.server.ready.ready());
+                assert_eq!(checking.lab.connect().await.reply().await, REFUSED);
+            }
+            fast(checking.lab.healthy("503")).await;
+            checking.nothing_kept();
+            checking.scanners.clamd.always(clamd_says("stream: OK"));
+            checking.scanners.rspamd.always(action("no action"));
+            fast(checking.lab.healthy("200")).await;
+            let expected = ["PASS", "GRAY", "GRAY", "PASS", "PASS"];
+            assert_eq!(checking.verdicts(BODY).await, expected);
+            checking.lab.holds(&[]);
+        }
     }
     #[tokio::test]
     async fn the_half_that_is_too_slow_is_cut_off_and_the_other_kept() {

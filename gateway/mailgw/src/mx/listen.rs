@@ -224,7 +224,7 @@ mod tests {
     use super::super::{
         fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast},
         ready,
-        scan::tests::{Fakes, action, clamd_says, rspamd_says},
+        scan::tests::Fakes,
         session::tests::{
             Client, HOST, LATER, Lab, REFUSED, Settings, TO, accepted, health, healthy, pass, sent,
         },
@@ -323,15 +323,6 @@ mod tests {
         }
     }
     const MESSAGE: &[u8] = b"Subject: x\r\n\r\nhi\r\n";
-    /// The scanners answering their probes, and then messages.
-    fn answering(scanners: &Fakes) {
-        scanners.clamd.always(clamd_says("PONG"));
-        scanners.rspamd.always(rspamd_says("200 OK", "pong\r\n"));
-    }
-    fn scanning(scanners: &Fakes) {
-        scanners.clamd.always(clamd_says("stream: OK"));
-        scanners.rspamd.always(action("no action"));
-    }
     /// The whole configuration on these fakes, without one variable.
     fn complete(
         api: &FakeApi,
@@ -380,12 +371,10 @@ mod tests {
     #[tokio::test]
     async fn the_server_as_run_builds_it_goes_out_of_service_and_back() {
         let scanners = Fakes::start().await;
-        answering(&scanners);
         let mut started = Started::start(scanners).await;
         // Everything answered its first probe: in service at once.
         assert!(started.greeting().await.starts_with("220 "));
         assert_eq!(health(started.health).await, "200");
-        scanning(&started.scanners);
         let reply = started.deliver().await;
         started.arrived(&reply);
         // clamd goes away: each message is 451, and after half a minute of that the server is out of service.
@@ -398,11 +387,9 @@ mod tests {
         assert_eq!(started.greeting().await, REFUSED);
         assert_eq!(started.api.commits().len(), 1);
         // It comes back and answers the probe.
-        answering(&started.scanners);
         started.scanners.start_clamd().await;
         fast(healthy(started.health, "200")).await;
         assert!(started.greeting().await.starts_with("220 "));
-        scanning(&started.scanners);
         let reply = started.deliver().await;
         started.arrived(&reply);
         assert_eq!(started.api.commits().len(), 2);
@@ -411,7 +398,6 @@ mod tests {
     #[tokio::test]
     async fn a_server_whose_scanner_is_not_up_yet_starts_out_of_service() {
         let mut scanners = Fakes::start().await;
-        answering(&scanners);
         scanners.stop_clamd().await;
         let mut started = Started::start(scanners).await;
         assert_eq!(started.greeting().await, REFUSED);
@@ -423,7 +409,6 @@ mod tests {
         let took = start.elapsed();
         assert!(took <= ready::PROBE + Duration::from_secs(1), "{took:?}");
         assert!(started.greeting().await.starts_with("220 "));
-        scanning(&started.scanners);
         let reply = started.deliver().await;
         started.arrived(&reply);
         started.stop().await;
