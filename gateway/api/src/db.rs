@@ -865,7 +865,7 @@ fn read_only_cluster(message: &str) -> bool {
         })
 }
 
-pub(crate) fn unavailable() -> Failure {
+fn unavailable() -> Failure {
     Failure::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "DATABASE_UNAVAILABLE",

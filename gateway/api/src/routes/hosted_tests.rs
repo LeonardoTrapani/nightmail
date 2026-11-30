@@ -2014,7 +2014,7 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
             stalls: vec![Stall::Classifier(screen)],
             took: screen,
             status: 503,
-            code: "DATABASE_UNAVAILABLE",
+            code: "CONTENT_SCREEN_UNAVAILABLE",
             names: list(&[&ELIGIBLE, &FREED]),
             taken: 0,
         },
@@ -2025,7 +2025,7 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
             stalls: vec![Stall::Classifier(screen)],
             took: screen,
             status: 503,
-            code: "DATABASE_UNAVAILABLE",
+            code: "CONTENT_SCREEN_UNAVAILABLE",
             names: list(&[&["credential"], &ELIGIBLE[2..]]),
             taken: 0,
         },
@@ -2552,8 +2552,11 @@ fn to_the_screen(keyed: bool) -> Vec<Reply> {
 fn not_judged(answer: &str) {
     let (status, head, body) = read(answer);
     assert_eq!(status, 503, "{body}");
-    assert!(code_is(body, "DATABASE_UNAVAILABLE"), "{body}");
-    assert!(body.contains(r#""retryable":true"#), "{body}");
+    let request = values(head, "x-request-id")[0];
+    assert_eq!(
+        body.replace(request, "req_<ID>"),
+        r#"{"error":{"code":"CONTENT_SCREEN_UNAVAILABLE","message":"The content screen could not be consulted in time. Retry shortly.","requestId":"req_<ID>","retryable":true}}"#
+    );
     assert_eq!(values(head, "retry-after"), ["1"]);
 }
 
@@ -2580,6 +2583,12 @@ async fn a_mail_without_room_is_not_admitted_and_its_key_is_judged_afterwards() 
     ];
     timed.push("release-db");
     assert_eq!(steps(read(&refused).1), timed);
+    // A failed request of the route's, and no error of the database's or any other's.
+    let counted = server.owned.health.counted();
+    assert!(
+        counted.iter().all(|(kind, ..)| kind != "error"),
+        "{counted:?}"
+    );
     let first = seen(&mut server, 5).await;
     let names: Vec<String> = first.iter().map(name).collect();
     assert_eq!(names, [&ELIGIBLE[..], &["claim-release"]].concat());

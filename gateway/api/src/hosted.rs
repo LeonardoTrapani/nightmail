@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout};
@@ -32,8 +33,8 @@ use crate::auth::{self, KeyRow};
 use crate::classify::{self, Call, CallRecord, Client, Loaded, Screened, Unjudged};
 use crate::clock;
 use crate::config;
+use crate::db::Database;
 use crate::db::hosted::{Admitted, Admitting, Approval, Scope, Statements, Unwritten};
-use crate::db::{self, Database};
 use crate::log;
 use crate::respond::{Failure, RequestId};
 use crate::screen::{Facts, Mail, Policy, Screenable, Switches, policy};
@@ -186,11 +187,17 @@ fn unreadable(code: &'static str) -> Stop {
 
 /// A mail this process did not get judged, for want of room or of time of its own: nothing was admitted, 503, and written
 /// down. The classifier has not failed, so the mail is not held (TypeScript, with neither bound, would have had its verdict
-/// and may have refused it). TypeScript's own 503 for a screen (CONTENT_SCREEN_UNAVAILABLE) is only ever answered with no
-/// classifier configured, which is not this server's; this is the flow's answer when its time runs out before the admission.
+/// and may have refused it). The code is TypeScript's for a content screen that cannot be had, which on this path it only
+/// answers with no classifier configured (front-door.ts unavailableScreenError, to be retried in 30 s); the answer is this
+/// server's own, and room frees within about a second.
 fn unjudged(code: &'static str) -> Stop {
+    let failure = Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CONTENT_SCREEN_UNAVAILABLE",
+        "The content screen could not be consulted in time. Retry shortly.",
+    );
     Box::new(Stopped {
-        failure: db::unavailable(),
+        failure: failure.retry("1"),
         note: Some((code, None)),
         daily_limit: false,
     })
