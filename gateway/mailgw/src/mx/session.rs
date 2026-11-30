@@ -1603,7 +1603,14 @@ pub mod tests {
             assert_eq!(client.reply().await, "");
         }
         lab.healthy("503").await;
-        assert!(TcpStream::connect(lab.addr).await.is_err());
+        // No connection is taken any more. Its port is free, so another test may have bound it: a connection that
+        // succeeds must not be one of this server's.
+        let slots = Arc::strong_count(&lab.server.connections);
+        if let Ok(other) = TcpStream::connect(lab.addr).await {
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(Arc::strong_count(&lab.server.connections), slots);
+            drop(other);
+        }
         let reply = committing.reply().await;
         lab.arrived(&reply, BODY);
         // A command sent along with the end of the message is not begun any more.
