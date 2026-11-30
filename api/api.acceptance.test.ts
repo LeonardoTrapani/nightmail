@@ -46988,7 +46988,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const staged = new Map<string, Buffer>(), stored = new Map<string, Buffer>();
     runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: { put: async (k: string, b: Uint8Array) => { stored.set(k, Buffer.from(b)); } } } as unknown as typeof runtime.mailR2;
     // onCheck answers the commit's own check of an object instead; unsummed objects were stored without a SHA-256.
-    const s3: { onCheck?: (signal: AbortSignal) => unknown } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
+    // onDelete runs while a removal is on its way to S3, before the object goes.
+    const s3: { onCheck?: (signal: AbortSignal) => unknown; onDelete?: () => Promise<unknown> } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
     // When each staged object was written, and every command S3 was sent, to assert the conditions it carried.
     const modified = new Map<string, Date>(), sent: { name: string; input: Json }[] = [];
     const precondition = () => Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } });
@@ -47013,6 +47014,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       if (name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
       // A copy lands as a new object, written now.
       if (name === 'CopyObjectCommand' && staged.has(source)) { staged.set(cmd.input.Key, staged.get(source)!); modified.set(cmd.input.Key, new Date()); }
+      if (name === 'DeleteObjectCommand') { await s3.onDelete?.(); staged.delete(cmd.input.Key); modified.delete(cmd.input.Key); }
       return {};
     });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,$2,'ready','ready',$3,$4)
@@ -47322,6 +47324,119 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await f.rpc(read)).body, { recorded: 1, queued: 1 });
       await f.ingest(read.id);
       assert.deepEqual(commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(c => (c.input.IfUnmodifiedSince ?? c.input.CopySourceIfUnmodifiedSince)?.getTime()), commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(() => bound(read.id).getTime()));
+    });
+  });
+  // Two workspaces, each with a receiving domain of its own, both owing money past the grace under an enforced receive hold.
+  async function heldPair(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
+    const { mailboxIngestJobs } = await import('./src/mailbox/ingest/pipeline.js');
+    const f = await mxFixture(t, runtime, db, fetch), other = unique('ws-held'), elsewhere = `${unique('mx-held')}.example`;
+    const ours = `inbox@${f.host}`, theirs = `inbox@${elsewhere}`;
+    ok(await local('POST', '/v1/inbound/addresses', { address: ours }), 201);
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+    await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+    await f.domain(elsewhere, true, other);
+    for (const wid of [f.wid, other]) {
+      await db.query("SELECT billing_post($1,'adjustment','adjustment:held-copy',-100000,0,'{}','operator:fixture')", [wid]);
+      await db.query("UPDATE billing_accounts SET mode='prepaid',unpaid_since=now()-interval '8 days' WHERE workspace_id=$1", [wid]);
+    }
+    await db.query("UPDATE billing_config SET mode='enforce',receive_hold=true");
+    const ingest = async (wid: string, id: string) => {
+      const { rows: [job] } = await db.query("UPDATE jobs SET status='running',attempts=attempts+1 WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending' RETURNING id", [wid, id]);
+      await mailboxIngestJobs['mailbox.ingest']!(runtime, { sesMessageId: id }, { id: job.id, workspaceId: wid, attempts: 1 });
+      await db.query("UPDATE jobs SET status='completed' WHERE id=$1", [job.id]);
+    };
+    const state = async (id: string) => (await f.receipts(id)).sort((a, b) => (a.workspace_id === f.wid ? -1 : 1) - (b.workspace_id === f.wid ? -1 : 1)).map(r => [r.status, r.error, r.object_key]);
+    const pay = async (wid: string) => {
+      await db.query("SELECT billing_post($1,'topup',$2,2000000,0,'{}','stripe')", [wid, 'attempt:held-copy-' + wid]);
+      assert.equal((await db.query('SELECT billing_release_receive_holds($1,500) AS n', [wid])).rows[0].n, 1);
+    };
+    const raw = async (wid: string, id: string) => { const { rows } = await db.query('SELECT raw_key FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2', [wid, id]); return rows.map(r => f.stored.get(r.raw_key)); };
+    // An SES notification for a staged message, as SES sends it.
+    const notify = async (p: Json) => (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+      mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+      receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(Object.entries(p.verdicts as Record<string, string>).map(([k, v]) => [k + 'Verdict', { status: v }])),
+        action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+    return { f, other, ours, theirs, ingest, state, pay, raw, notify };
+  }
+  test('own MX: a held message\'s stored copy belongs to its own workspace; releasing one workspace\'s hold leaves another workspace\'s copy in place', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw: rawOf } = await heldPair(t, runtime, db, local, fetch);
+      // One message to both workspaces: a receipt in each, both parked.
+      const p = f.stage(mxMessage(ours), [ours, theirs]), raw = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 2, queued: 2 });
+      await ingest(f.wid, p.id); await ingest(other, p.id);
+      assert.deepEqual(await state(p.id), [['held', 'BILLING_HOLD', 'held/' + p.id], ['held', 'BILLING_HOLD', 'held/' + p.id]]);
+      // The first workspace pays: its message is stored, and the parked copy stays for the workspace still held.
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      assert.deepEqual([(await f.messages(p.id)).length, (await state(p.id)).map(r => r[0])], [1, ['processed', 'held']]);
+      // Days later the staged object has expired; the parked copy is the only one. The second workspace pays: its message
+      // is stored with the same bytes.
+      f.staged.delete('staging/' + p.id);
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual(await rawOf(other, p.id), [raw]);
+      // The parked copy went with the last receipt that named it, and no stored receipt names it any more.
+      assert.equal(f.staged.has('held/' + p.id), false);
+      assert.deepEqual((await state(p.id)).map(r => r[2]), [`workspaces/${f.wid}/raw/${p.id}.eml`, `workspaces/${other}/raw/${p.id}.eml`]);
+    });
+  });
+  test('receive hold: a held receipt released without storing anything gives up the parked copy, so a later recipient of the message reads the staged message', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw, notify } = await heldPair(t, runtime, db, local, fetch);
+      const p = f.stage(mxMessage(ours), [ours, theirs], unique('ses')), bytes = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.equal(await notify(p), 2);
+      await ingest(f.wid, p.id); await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r[0]), ['held', 'held']);
+      // While held, our only recipient gets a route that drops its mail: released, our receipt stores nothing.
+      ok(await local('POST', '/v1/routing/routes', { match: ours, to: 'drop' }), 201);
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      assert.deepEqual([(await state(p.id)).map(r => r.slice(0, 2)), await f.messages(p.id)], [[['processed', null], ['held', 'BILLING_HOLD']], []]);
+      // The other workspace pays and stores; the parked copy goes with it.
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual([(await state(p.id)).map(r => r[0]), f.staged.has('held/' + p.id)], [['processed', 'processed'], false]);
+      // The message is delivered again with one more recipient of ours: our receipt reopens, reads the staged message and
+      // stores it.
+      assert.equal(await notify({ ...p, recipients: [ours, `second@${f.host}`] }), 1);
+      await ingest(f.wid, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual([(await f.messages(p.id)).length, await raw(f.wid, p.id)], [1, [bytes]]);
+    });
+  });
+  test('own MX: a parked copy stays while another workspace\'s receipt for the message waits on its receive limit, and that receipt is parked and released intact', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { f, other, ours, theirs, ingest, state, pay, raw } = await heldPair(t, runtime, db, local, fetch);
+      // The other workspace has used its message limit: its receipt for the message waits, not yet parked.
+      assert.deepEqual((await f.rpc(f.stage(mxMessage(theirs), [theirs]))).body, { recorded: 1, queued: 1 });
+      await db.query('INSERT INTO mail_receive_limits(workspace_id,message_limit,backlog_limit) VALUES($1,1,1000) ON CONFLICT(workspace_id) DO UPDATE SET message_limit=1', [other]);
+      const p = f.stage(mxMessage(ours), [ours, theirs]), bytes = Buffer.from(f.staged.get('staging/' + p.id)!);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 2, queued: 1 });
+      await ingest(f.wid, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r[0] + ':' + r[2]), ['held:held/' + p.id, `held:workspaces/${other}/raw/${p.id}.eml`]);
+      // Its limit comes back and its receipt is parked, at the latest while a removal of the copy is still on its way.
+      let parked = false;
+      const park = async () => {
+        if (parked) return; parked = true;
+        await db.query('UPDATE mail_receive_limits SET message_limit=1000 WHERE workspace_id=$1', [other]);
+        await db.query("UPDATE mail_receipts SET budget_retry_at=now()-interval '1 second' WHERE workspace_id=$1 AND ses_message_id=$2", [other, p.id]);
+        await db.query('SELECT release_receive_holds($1,true)', [other]);
+        await ingest(other, p.id);
+      };
+      f.s3.onDelete = park;
+      await pay(f.wid);
+      await ingest(f.wid, p.id);
+      f.s3.onDelete = undefined;
+      await park();
+      assert.deepEqual(await state(p.id), [['processed', null, `workspaces/${f.wid}/raw/${p.id}.eml`], ['held', 'BILLING_HOLD', 'held/' + p.id]]);
+      // Days later the staged object has expired; the other workspace pays and its message is stored with the same bytes.
+      f.staged.delete('staging/' + p.id);
+      await pay(other);
+      await ingest(other, p.id);
+      assert.deepEqual((await state(p.id)).map(r => r.slice(0, 2)), [['processed', null], ['processed', null]]);
+      assert.deepEqual([await raw(other, p.id), f.staged.has('held/' + p.id)], [[bytes], false]);
     });
   });
   test('own MX: a stored message is recorded only for the envelope it was stored with, also after it was recorded', async t => {
