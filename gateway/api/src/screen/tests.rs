@@ -1,5 +1,5 @@
 //! screen.rs against the TypeScript-generated fixtures (gateway/api/fixtures/hosted): every vector, the content policy
-//! table, the classifier's answer table, the failover cases and the breaker's steps.
+//! table, and the classifier's answer table and recorded parses.
 
 use super::*;
 use crate::respond::RequestId;
@@ -39,8 +39,8 @@ fn failure_body(failure: &Failure) -> String {
 struct Jev {
     endpoint: String,
     mode: Mode,
-    reject: Classifiers,
-    flag: Classifiers,
+    reject: Judge,
+    flag: Judge,
 }
 fn jev() -> Jev {
     let screen = &fixture("policy-prod.json")["screen"]["jevfKeyUnbound"];
@@ -61,8 +61,7 @@ fn jev() -> Jev {
         (&jev["sent"]["url"], &jev["sent"]["model"]),
         (&screen["jev"]["endpoint"], &screen["jev"]["model"])
     );
-    let configured =
-        |mode| Classifiers::new(classifier(Name::Jev, &screen["jev"]), None, mode).unwrap();
+    let configured = |mode| Judge::new(classifier(Name::Jev, &screen["jev"]), mode);
     Jev {
         endpoint: screen["jev"]["endpoint"].as_str().unwrap().to_owned(),
         mode: if screen["mode"] == "reject" {
@@ -95,8 +94,8 @@ fn m() -> Classifier {
 }
 
 /// A test's configuration: m alone, the questions {}.
-fn plain() -> Classifiers {
-    Classifiers::new(m(), None, Mode::Reject).unwrap()
+fn plain() -> Judge {
+    Judge::new(m(), Mode::Reject)
 }
 
 /// The screen a screening asks for (the test knows it asks).
@@ -285,7 +284,7 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
         let workspace = vector["cacheKey"]["workspace"].as_str().unwrap();
         let bodies = |required: bool| {
             let policy = if required { &hosted } else { &byo };
-            ask(screen.screen(policy, &jev.reject, workspace, limit)).requests(Which::Primary)
+            ask(screen.screen(policy, &jev.reject, workspace, limit)).requests()
         };
         let want = |field: &str| -> Vec<String> {
             // "same as <another field>", followed until the field holds the requests.
@@ -366,8 +365,7 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
                 continue;
             };
             let screen = Screenable::new(built_in).unwrap();
-            let sent =
-                ask(screen.screen(&hosted, &jev.reject, "ws", LIMIT)).requests(Which::Primary);
+            let sent = ask(screen.screen(&hosted, &jev.reject, "ws", LIMIT)).requests();
             let recorded: Vec<String> = want["requestBodies"]
                 .as_array()
                 .unwrap()
@@ -484,14 +482,14 @@ fn check(
     };
     let policy = policy(&facts, switches);
     assert_eq!(policy.screened, outcome != "byoUnscreened", "{outcome}");
-    let classifiers = if mode == Mode::Flag {
+    let judge = if mode == Mode::Flag {
         &jev.flag
     } else {
         &jev.reject
     };
     let key = want.get("cacheKey").filter(|key| key.is_object());
     let workspace = key.map_or("ws", |key| key["workspace"].as_str().unwrap());
-    let decided = match screen.screen(&policy, classifiers, workspace, LIMIT) {
+    let decided = match screen.screen(&policy, judge, workspace, LIMIT) {
         Screening::Refused(_) => panic!("{name}/{outcome}: refused"),
         // Mail that is not screened asks nothing, and has no cache key.
         Screening::Decided(decided) => {
@@ -535,14 +533,10 @@ fn check(
                         "rejectLastWindowOnly" if w + 1 == windows => "0.99",
                         "rejectLastWindowOnly" => "0.01",
                         _ => {
-                            return screened
-                                .unanswered(w, Which::Primary, Unanswered::Network)
-                                .unwrap();
+                            return screened.unanswered(w, Unanswered::Network).unwrap();
                         }
                     };
-                    screened
-                        .answer(w, Which::Primary, 200, &scoring(spam))
-                        .unwrap()
+                    screened.answer(w, 200, &scoring(spam)).unwrap()
                 })
                 .collect();
             decided_by(&screened, answers)
@@ -783,14 +777,14 @@ fn the_content_policy_is_typescripts_for_every_row() {
 }
 
 /// An answer as classifier.json writes one, to window 0 of a screen.
-fn answer_of(screen: &Screen, which: Which, spec: &Value) -> WindowAnswer {
+fn answer_of(screen: &Screen, spec: &Value) -> WindowAnswer {
     if let Some(fail) = spec.get("fail") {
         let why = if fail == "network" {
             Unanswered::Network
         } else {
             Unanswered::Timeout
         };
-        return screen.unanswered(0, which, why).unwrap();
+        return screen.unanswered(0, why).unwrap();
     }
     let status = spec
         .get("status")
@@ -800,7 +794,7 @@ fn answer_of(screen: &Screen, which: Which, spec: &Value) -> WindowAnswer {
         .or(spec.get("body"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    screen.answer(0, which, status, body.as_bytes()).unwrap()
+    screen.answer(0, status, body.as_bytes()).unwrap()
 }
 
 /// The outcomes a fixture's CONTENT_SCREEN_CALL lines name.
@@ -846,8 +840,15 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
                 "{name}"
             );
         }
-        let answer = answer_of(&screened, Which::Primary, &row["answer"]);
-        // Every record and every line of the row: one window, one request.
+        let answer = answer_of(&screened, &row["answer"]);
+        // Every record and every line of the row: one window, one request, of the one classifier.
+        assert!(
+            row["logs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["code"] != "CONTENT_SCREEN_CALL" || l["classifier"] == "jev")
+        );
         let records: Vec<_> = row["call"]
             .as_array()
             .unwrap()
@@ -974,7 +975,7 @@ fn every_recorded_parse_is_typescripts() {
     let (mut ok, mut wrong) = (0, Vec::new());
     for row in rows {
         let body = recorded(row);
-        let answer = screen.answer(0, Which::Primary, 200, &body).unwrap();
+        let answer = screen.answer(0, 200, &body).unwrap();
         let outcome = answer.outcome();
         // The score to the bit (but for -0, which JSON writes as 0) and as JavaScript writes it, and the model named.
         let score = answer
@@ -1024,34 +1025,6 @@ fn parse_accepts(body: &[u8]) -> bool {
     super::parse(body).is_some()
 }
 
-fn spec_of(text: &str) -> Value {
-    match text {
-        "timeout" => json!({"fail": "timeout"}),
-        "network" => json!({"fail": "network"}),
-        "ok" => json!({"raw": "{\"answers\":{\"harm\":{\"noul\":0.01}}}"}),
-        http => {
-            let status: u64 = http
-                .trim_start_matches("HTTP ")
-                .trim_start_matches("http_")
-                .parse()
-                .unwrap();
-            json!({"status": status, "body": "upstream"})
-        }
-    }
-}
-
-/// classifier.json failover.configuration: JevF first, Jev as the fallback.
-fn jevf_first() -> Classifiers {
-    let configuration = &fixture("classifier.json")["failover"]["configuration"];
-    assert_eq!(configuration["primary"], "jevf");
-    Classifiers::new(
-        classifier(Name::JevF, &configuration["jevf"]),
-        Some(classifier(Name::Jev, &configuration["jev"])),
-        Mode::Reject,
-    )
-    .unwrap()
-}
-
 fn one_window() -> Screenable<'static> {
     Screenable::new(Mail {
         from: "a@b.c",
@@ -1061,113 +1034,6 @@ fn one_window() -> Screenable<'static> {
         recipients: 1,
     })
     .unwrap()
-}
-
-/// One window through the failover: the answers in order, whom it asked, what each said, and how it ended.
-fn window(
-    screen: &Screen,
-    breaker: &mut Breaker,
-    answers: &mut dyn Iterator<Item = Value>,
-    now: u64,
-) -> (Vec<String>, Vec<String>, Outcome) {
-    let (mut asked, mut calls) = (Vec::new(), Vec::new());
-    let mut ask = breaker.first(now);
-    loop {
-        let which = match ask {
-            Ask::Primary(_) => Which::Primary,
-            Ask::Fallback => Which::Fallback,
-        };
-        let name = screen.classifiers().get(which).unwrap().name();
-        let answer = answer_of(screen, which, &answers.next().unwrap());
-        asked.push(name.as_str().to_owned());
-        calls.push(answer.outcome());
-        match breaker.answered(ask, &answer, now) {
-            Next::Fallback => ask = Ask::Fallback,
-            Next::Last => return (asked, calls, decided_by(screen, vec![answer])),
-        }
-    }
-}
-
-#[test]
-fn failover_follows_every_case() {
-    let failover = fixture("classifier.json")["failover"].clone();
-    let cases = failover["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 19);
-    let (classifiers, hosted) = (jevf_first(), policy(&facts(true, false, None), &switches()));
-    let mail = one_window();
-    let screen = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
-    for case in cases {
-        let label = case["primary"].as_str().unwrap();
-        let primary = case
-            .get("answer")
-            .cloned()
-            .unwrap_or_else(|| spec_of(label));
-        let backup = case
-            .get("backup")
-            .map_or_else(|| spec_of("ok"), |b| spec_of(b.as_str().unwrap()));
-        let mut answers = [primary, backup].into_iter();
-        let (asked, calls, outcome) = window(&screen, &mut Breaker::new(), &mut answers, 0);
-        assert_eq!(
-            (json!(asked), json!(calls), named(&outcome)),
-            (
-                case["classifiers"].clone(),
-                case["calls"].clone(),
-                case["outcome"].as_str().unwrap()
-            ),
-            "{label}"
-        );
-        // The records and lines the flow will write: every one of the case's, in order.
-        let records: Vec<_> = case["callRecords"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["outcome"].clone())
-            .collect();
-        assert_eq!(json!(records), json!(calls), "{label}");
-        assert_eq!(json!(logged(&case["logs"])), json!(calls), "{label}");
-    }
-}
-
-#[test]
-fn the_breaker_takes_every_step() {
-    let failover = fixture("classifier.json")["failover"].clone();
-    let (classifiers, hosted) = (jevf_first(), policy(&facts(true, false, None), &switches()));
-    let mail = one_window();
-    let screen = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
-    let steps = failover["breaker"].as_array().unwrap();
-    assert_eq!(steps.len(), 18);
-    let mut breaker = Breaker::new();
-    let (mut now, mut opened) = (0, 0);
-    for step in steps {
-        let text = step["step"].as_str().unwrap();
-        // "59 s later", "61 s after that": seconds since the breaker last opened; any other step a second after the last.
-        let seconds = text
-            .split_once(" s ")
-            .filter(|(_, rest)| rest.starts_with("later") || rest.starts_with("after that"));
-        now = match seconds {
-            Some((n, _)) => opened + n.parse::<u64>().unwrap() * 1000,
-            None => now + 1000,
-        };
-        let mut answers = step["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| spec_of(c.as_str().unwrap()));
-        let (asked, calls, outcome) = window(&screen, &mut breaker, &mut answers, now);
-        assert_eq!(json!(calls), step["calls"], "{text}");
-        assert_eq!(
-            (json!(asked), named(&outcome)),
-            (
-                step["classifiers"].clone(),
-                step["outcome"].as_str().unwrap()
-            ),
-            "{text}"
-        );
-        if breaker.is_open() && asked.first().is_some_and(|a| a == "jevf") {
-            opened = now;
-        }
-    }
-    assert!(!breaker.is_open());
 }
 
 #[test]
@@ -1269,9 +1135,9 @@ fn hostile_text_costs_one_pass() {
             recipients: 50,
         })
         .unwrap();
-        let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
-        let screened = ask(screen.screen(&hosted, &classifiers, "ws", 65_536));
-        let requests = screened.requests(Which::Primary);
+        let (judge, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+        let screened = ask(screen.screen(&hosted, &judge, "ws", 65_536));
+        let requests = screened.requests();
         let measure = screen.measure(65_536);
         assert!(requests.len() <= 9 && requests.len() == measure.windows().max(1));
         assert!(copy(text).len() <= text.len());
@@ -1289,9 +1155,9 @@ fn hostile_text_costs_one_pass() {
     .unwrap();
     let measure = screen.measure(65_536);
     assert_eq!((measure.screened_bytes, measure.windows()), (0, 1));
-    let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
-    let screened = ask(screen.screen(&hosted, &classifiers, "ws", 65_536));
-    assert!(screened.requests(Which::Primary)[0].contains("\"body\":\"\""));
+    let (judge, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+    let screened = ask(screen.screen(&hosted, &judge, "ws", 65_536));
+    assert!(screened.requests()[0].contains("\"body\":\"\""));
 }
 
 #[test]
@@ -1337,219 +1203,22 @@ fn what_the_rule_refuses() {
 fn the_constants_are_the_measured_ones() {
     let configuration = &fixture("classifier.json")["failover"]["configuration"];
     assert_eq!(configuration["responseCapBytes"], json!(ANSWER_BYTES));
-    assert_eq!(
-        configuration["breaker"]["failuresToOpen"],
-        json!(PRIMARY_FAILURES)
-    );
-    assert_eq!(configuration["breaker"]["cooldownMs"], json!(COOLDOWN_MS));
     assert_eq!(configuration["windowBytes"], json!(WINDOW));
     assert_eq!(configuration["overlapBytes"], json!(OVERLAP));
     // Deadlines and concurrency are the client's: this module defines none.
 }
 
-/// Answers for the breaker's edges.
-fn scored() -> WindowAnswer {
-    edge(read_answer(200, &scoring("0.01"), &m()))
-}
-fn failed() -> WindowAnswer {
-    edge(Answer::Unusable(Unusable::Http(500)))
-}
-fn edge(answer: Answer) -> WindowAnswer {
-    WindowAnswer {
-        digest: String::new(),
-        window: 0,
-        answer,
-    }
-}
-
-#[test]
-fn a_stale_claim_changes_nothing() {
-    // shadow.ts:184-185 and 192-193: a claim the breaker no longer owns (212-214: a closed claim is owned while the
-    // breaker is closed, a probe while it is that probe) records nothing.
-    let mut breaker = Breaker::new();
-    let (stale, stale_too) = (breaker.first(0), breaker.first(0));
-    for t in 1..=3 {
-        let claim = breaker.first(t);
-        breaker.answered(claim, &failed(), t);
-    }
-    let open = Circuit::Open {
-        retry_at: 3 + COOLDOWN_MS,
-    };
-    // Closed before it opened: its success does not close it, its failure does not reopen it later.
-    assert_eq!(breaker.answered(stale, &scored(), 10), Next::Last);
-    assert!(breaker.is_open() && breaker.circuit == open);
-    assert_eq!(breaker.answered(stale_too, &failed(), 20), Next::Fallback);
-    assert_eq!(breaker.circuit, open);
-    // A probe replaced by a later one (its lease ran out: 177-180) is stale too: its success leaves the new probe in flight.
-    let first = breaker.first(3 + COOLDOWN_MS);
-    assert!(matches!(first, Ask::Primary(Claim { probe: Some(1), .. })));
-    let lease_end = 3 + 2 * COOLDOWN_MS;
-    assert_eq!(
-        breaker.first(lease_end - 1),
-        Ask::Fallback,
-        "the probe's lease holds"
-    );
-    let second = breaker.first(lease_end);
-    assert!(
-        matches!(second, Ask::Primary(Claim { probe: Some(2), .. })),
-        "a probe past its lease is replaced"
-    );
-    breaker.answered(first, &failed(), lease_end + 1);
-    assert!(matches!(breaker.circuit, Circuit::Probing { probe: 2, .. }));
-    breaker.answered(second, &scored(), lease_end + 3);
-    assert_eq!(breaker.circuit, Circuit::Closed { failures: 0 });
-    // A closed claim from before the breaker opened and closed again is owned again (212-214 look at the state alone).
-    let mut breaker = Breaker::new();
-    let old = breaker.first(0);
-    for t in 1..=3 {
-        let claim = breaker.first(t);
-        breaker.answered(claim, &failed(), t);
-    }
-    let probe = breaker.first(3 + COOLDOWN_MS);
-    breaker.answered(probe, &scored(), 3 + COOLDOWN_MS);
-    breaker.answered(old, &failed(), 4 + COOLDOWN_MS);
-    assert_eq!(breaker.circuit, Circuit::Closed { failures: 1 });
-}
-
-#[test]
-fn a_451_during_a_probe_releases_it_from_the_claims_start() {
-    // classifier.ts:474 and 484: releaseProbe(claim, now) with now taken when the claim was given; shadow.ts:208-210
-    // open again with retryAt = that now, so the next window may probe at once. 451 fails over (classifier.ts:28-30).
-    let mut breaker = Breaker::new();
-    for t in 1..=3 {
-        let claim = breaker.first(t);
-        breaker.answered(claim, &failed(), t);
-    }
-    let start = 3 + COOLDOWN_MS + 7;
-    let probe = breaker.first(start);
-    assert_eq!(
-        breaker.answered(
-            probe,
-            &edge(Answer::Unusable(Unusable::Http(451))),
-            start + 400
-        ),
-        Next::Fallback
-    );
-    assert_eq!(breaker.circuit, Circuit::Open { retry_at: start });
-    assert!(matches!(
-        breaker.first(start),
-        Ask::Primary(Claim { probe: Some(_), .. })
-    ));
-    // A 451 while closed counts nothing (classifier.ts:482-484 release only a probe; shadow.ts:209).
-    let mut breaker = Breaker::new();
-    let claim = breaker.first(0);
-    breaker.answered(claim, &failed(), 0);
-    let claim = breaker.first(1);
-    breaker.answered(claim, &edge(Answer::Unusable(Unusable::Http(451))), 1);
-    assert_eq!(breaker.circuit, Circuit::Closed { failures: 1 });
-}
-
-#[test]
-fn time_at_the_end_of_the_clock_saturates() {
-    let mut breaker = Breaker::new();
-    for _ in 0..3 {
-        let claim = breaker.first(u64::MAX);
-        breaker.answered(claim, &failed(), u64::MAX);
-    }
-    assert_eq!(breaker.circuit, Circuit::Open { retry_at: u64::MAX });
-    assert_eq!(
-        breaker.first(u64::MAX),
-        Ask::Primary(Claim {
-            probe: Some(1),
-            at: u64::MAX
-        })
-    );
-}
-
-#[test]
-fn a_request_that_never_ended_is_neither_a_success_nor_a_failure() {
-    // classifier.ts:484 and shadow.ts:208-210: a probe is available again from the time it was given; a closed breaker's
-    // claim holds nothing.
-    let mut breaker = Breaker::new();
-    let claim = breaker.first(0);
-    breaker.answered(claim, &failed(), 0);
-    let claim = breaker.first(1);
-    breaker.release(claim);
-    assert_eq!(breaker.circuit, Circuit::Closed { failures: 1 });
-    for t in 2..=3 {
-        let claim = breaker.first(t);
-        breaker.answered(claim, &failed(), t);
-    }
-    let start = 3 + COOLDOWN_MS;
-    let probe = breaker.first(start);
-    assert_eq!(breaker.first(start + 1), Ask::Fallback);
-    breaker.release(probe);
-    assert_eq!(breaker.circuit, Circuit::Open { retry_at: start });
-    let again = breaker.first(start + 1);
-    assert!(matches!(again, Ask::Primary(Claim { probe: Some(2), .. })));
-    // A fallback request, or a probe already replaced, releases nothing.
-    breaker.release(Ask::Fallback);
-    breaker.release(Ask::Primary(Claim {
-        probe: Some(1),
-        at: start,
-    }));
-    assert!(matches!(breaker.circuit, Circuit::Probing { probe: 2, .. }));
-}
-
-#[test]
-fn three_answers_typescript_calls_invalid_open_the_breaker_whatever_they_hold() {
-    // A body JSON.parse refuses is a failure like any other, and one it reads is a score like any other.
-    let (classifiers, hosted) = (jevf_first(), policy(&facts(true, false, None), &switches()));
-    let mail = one_window();
-    let screen = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
-    for body in [
-        "ok",
-        "",
-        "{\"answers\":{\"harm\":{\"noul\":0.6",
-        "\u{feff}{}",
-    ] {
-        let mut breaker = Breaker::new();
-        for now in 0..3 {
-            let asked = breaker.first(now);
-            let answer = screen
-                .answer(0, Which::Primary, 200, body.as_bytes())
-                .unwrap();
-            assert_eq!(
-                breaker.answered(asked, &answer, now),
-                Next::Fallback,
-                "{body}"
-            );
-        }
-        assert_eq!(breaker.first(3), Ask::Fallback, "{body}");
-    }
-    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
-    for beside in ["1e500", "\"\\ud800\"", &deep] {
-        let body = format!("{{\"x\":{beside},\"answers\":{{\"harm\":{{\"noul\":0.6}}}}}}");
-        let mut breaker = Breaker::new();
-        let asked = breaker.first(0);
-        let answer = screen
-            .answer(0, Which::Primary, 200, body.as_bytes())
-            .unwrap();
-        assert_eq!(breaker.answered(asked, &answer, 0), Next::Last);
-        // 0.6 rejects at JevF's 0.5; at Jev's 0.7 it would have passed.
-        assert_eq!(named(&decided_by(&screen, vec![answer])), "rejected");
-        let fallback = screen
-            .answer(0, Which::Fallback, 200, body.as_bytes())
-            .unwrap();
-        assert_eq!(named(&decided_by(&screen, vec![fallback])), "passed");
-    }
-}
-
 #[test]
 fn the_answer_is_the_sends_own_with_the_screen_in_it() {
-    let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+    let (judge, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
     let body = r#"{"from":"sender@example.com","to":"noreply@acme.com","subject":"\"simulated\":false","text":"t"}"#;
     let send = send::owned(body.as_bytes(), None).unwrap();
     let mail = one_window();
-    let screen = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
+    let screen = ask(mail.screen(&hosted, &judge, "ws", LIMIT));
     let answered = |spam: &str| {
         decided_by(
             &screen,
-            vec![
-                screen
-                    .answer(0, Which::Primary, 200, &scoring(spam))
-                    .unwrap(),
-            ],
+            vec![screen.answer(0, 200, &scoring(spam)).unwrap()],
         )
     };
     let warned = r#""warnings":[{"email":"noreply@acme.com","risk":"role","suggestion":null}]}"#;
@@ -1582,7 +1251,7 @@ fn the_answer_is_the_sends_own_with_the_screen_in_it() {
 
 #[test]
 fn a_verdict_needs_one_answer_per_window_of_its_own_mail_and_settings() {
-    let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+    let (judge, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
     let text = "x".repeat(16_000);
     let long = |from| {
         Screenable::new(Mail {
@@ -1595,13 +1264,9 @@ fn a_verdict_needs_one_answer_per_window_of_its_own_mail_and_settings() {
         .unwrap()
     };
     let mail = long("a@b.c");
-    let screened = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
+    let screened = ask(mail.screen(&hosted, &judge, "ws", LIMIT));
     assert_eq!(screened.windows(), 3);
-    let clean = |screen: &Screen, w| {
-        screen
-            .answer(w, Which::Primary, 200, &scoring("0.01"))
-            .unwrap()
-    };
+    let clean = |screen: &Screen, w| screen.answer(w, 200, &scoring("0.01")).unwrap();
     // Too few, too many, one twice, one with no score, another mail's: no verdict, so held, never passed.
     let of = |windows: &[usize]| {
         screened.verdict(windows.iter().map(|w| clean(&screened, *w)).collect())
@@ -1616,16 +1281,14 @@ fn a_verdict_needs_one_answer_per_window_of_its_own_mail_and_settings() {
     ] {
         assert!(of(windows).is_none(), "{windows:?}");
     }
-    let unanswered = screened
-        .unanswered(2, Which::Primary, Unanswered::Timeout)
-        .unwrap();
+    let unanswered = screened.unanswered(2, Unanswered::Timeout).unwrap();
     assert!(
         screened
             .verdict(vec![clean(&screened, 0), clean(&screened, 1), unanswered])
             .is_none()
     );
     let another = long("z@b.c");
-    let other = ask(another.screen(&hosted, &classifiers, "ws", LIMIT));
+    let other = ask(another.screen(&hosted, &judge, "ws", LIMIT));
     assert!(
         screened
             .verdict(vec![
@@ -1639,9 +1302,7 @@ fn a_verdict_needs_one_answer_per_window_of_its_own_mail_and_settings() {
     // In any order; the windows decide, not when they answered: equal scores keep the earlier window's model.
     let model = |w: usize, model: &str| {
         let body = format!("{{\"model\":\"{model}\",\"answers\":{{\"harm\":{{\"noul\":0.2}}}}}}");
-        screened
-            .answer(w, Which::Primary, 200, body.as_bytes())
-            .unwrap()
+        screened.answer(w, 200, body.as_bytes()).unwrap()
     };
     let verdict = screened
         .verdict(vec![model(2, "c"), model(0, "a"), model(1, "b")])
@@ -1657,65 +1318,55 @@ fn a_verdict_needs_one_answer_per_window_of_its_own_mail_and_settings() {
         ),
         (0.2, 0.7, false)
     );
-    let primary = screened.classifiers().get(Which::Primary).unwrap();
+    let classifier = screened.judge().classifier();
     assert_eq!(
         (
-            primary.name(),
-            primary.endpoint(),
-            primary.model(),
-            primary.threshold().get(),
-            screened.classifiers().mode()
+            classifier.name(),
+            classifier.endpoint(),
+            classifier.model(),
+            classifier.threshold().get(),
+            screened.judge().mode()
         ),
         (Name::Jev, "https://e", "m", 0.7, Mode::Reject)
     );
     assert_eq!(named(&screened.decide(&verdict)), "passed");
     // The verdict of this mail is no other's, kept or not: another mail, another workspace, other settings, not required.
     let kept = verdict.keep();
-    let stricter = Classifiers::new(
+    let stricter = Judge::new(
         Classifier::new(
             Name::Jev,
             "https://e".into(),
             "m".into(),
             Threshold::new(0.5).unwrap(),
         ),
-        None,
         Mode::Reject,
-    )
-    .unwrap();
+    );
     let byo = policy(&facts(false, false, Some(true)), &switches());
     for screen in [
-        ask(another.screen(&hosted, &classifiers, "ws", LIMIT)),
-        ask(mail.screen(&hosted, &classifiers, "ws2", LIMIT)),
+        ask(another.screen(&hosted, &judge, "ws", LIMIT)),
+        ask(mail.screen(&hosted, &judge, "ws2", LIMIT)),
         ask(mail.screen(&hosted, &stricter, "ws", LIMIT)),
-        ask(mail.screen(&byo, &classifiers, "ws", LIMIT)),
+        ask(mail.screen(&byo, &judge, "ws", LIMIT)),
     ] {
         assert!(screen.cached(&kept).is_none());
         assert_eq!(named(&screen.decide(&kept.0)), "held");
     }
-    let again = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
+    let again = ask(mail.screen(&hosted, &judge, "ws", LIMIT));
     let verdict = again.cached(&kept).unwrap();
     assert_eq!(named(&again.decide(verdict)), "passed");
-    // No window past the last, no fallback the configuration does not have.
-    assert!(screened.request(3, Which::Primary).is_none());
-    assert!(screened.request(0, Which::Fallback).is_none());
-    assert!(screened.answer(3, Which::Primary, 200, b"").is_none());
-    assert!(screened.answer(0, Which::Fallback, 200, b"").is_none());
-    assert!(
-        screened
-            .unanswered(3, Which::Primary, Unanswered::Network)
-            .is_none()
-    );
+    // No window past the last.
+    assert!(screened.request(3).is_none());
+    assert!(screened.answer(3, 200, b"").is_none());
+    assert!(screened.unanswered(3, Unanswered::Network).is_none());
 }
 
 #[test]
-fn thresholds_and_configurations_are_checked() {
+fn thresholds_are_checked() {
     for bad in [f64::NAN, f64::INFINITY, -0.1, 1.000_001] {
         assert_eq!(Threshold::new(bad), None, "{bad}");
     }
     assert_eq!(Threshold::new(0.0).map(Threshold::get), Some(0.0));
     assert_eq!(Threshold::new(1.0).map(Threshold::get), Some(1.0));
-    // The fallback is the other classifier.
-    assert!(Classifiers::new(m(), Some(m()), Mode::Reject).is_none());
 }
 
 /// The few answers classifier.json responses.parse has none of their kind of: a key past 100 characters that begins as one

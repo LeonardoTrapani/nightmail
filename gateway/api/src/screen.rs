@@ -1,7 +1,11 @@
 //! The hosted screened send's pure part (api/src/screening/classifier.ts, api/src/sending/front-door.ts
 //! screenOutgoingAtAccept, api/src/sending/mime.ts resolveHostedContentPolicy): which text mails Rust can screen, the
-//! classifier requests it sends for them, how it reads an answer, the failover and its breaker, and what a verdict
-//! becomes. No I/O: the classifier client, the statements and the route are built on this.
+//! classifier requests it sends for them, how it reads an answer, and what a verdict becomes. No I/O: the classifier
+//! client, the statements and the route are built on this.
+//!
+//! One classifier. There is no failover here and no breaker: every request, cache key and verdict is the one configured
+//! classifier's, and without its score a mail is held. Stricter: where TypeScript asks its second classifier, this server
+//! never has one.
 //!
 //! Screening is a positive grammar, as owning is (send.rs): Rust stores screened = true only with a passing verdict it
 //! obtained itself for classifier input byte-identical to TypeScript's. [Screenable::new] answers None for every mail
@@ -25,18 +29,19 @@
 //! What can be made by hand: nothing that says screened. An [Outcome] comes only from a [Screen]'s decision (or from a
 //! [Policy] that does not screen the mail), a [Policy] only from [policy], a [WindowAnswer] only from a [Screen] given
 //! what one classifier answered for one window, a [Verdict] only from one such answer per window, and the question, its
-//! name in the cache key, the thresholds and the models from one [Classifiers]. What goes in is still the caller's word:
+//! name in the cache key, the threshold and the model from one [Judge]. What goes in is still the caller's word:
 //!
 //! The flow must (what this module cannot enforce for it):
 //! - give [Screenable::new] only a send that send::owned accepted: that is what caps the body at 64 KiB (send.rs
 //!   MAX_BODY) and the text, subject and name at their schema lengths; this module bounds nothing itself.
 //! - treat an installation without a classifier configured as not Rust's: TypeScript answers required mail 503
 //!   CONTENT_SCREEN_UNAVAILABLE and records a skipped verdict for the rest (front-door.ts:316-329), which this module
-//!   does not do. A [Classifiers] exists only when one is configured.
+//!   does not do. A [Judge] exists only when one is configured.
+//! - treat an installation with two classifiers as not Rust's (classify.rs asked).
 //! - derive the policy's [Facts], the workspace and the recipient count from the admission data the database returned for
 //!   this mail, never from the request.
-//! - give [Screen::answer] one complete HTTP exchange for one window and the classifier it actually asked, the status and
-//!   the body as they came; never a substitute for a score, and never another window's or another mail's.
+//! - give [Screen::answer] one complete HTTP exchange for one window with the configured classifier, the status and the
+//!   body as they came; never a substitute for a score, and never another window's or another mail's.
 //! - persist only the outcome that belongs to the admitted mail: its [Outcome::row_flags] as they are, waking the
 //!   dispatcher only when [Outcome::wakes] says so. send.rs's own row writer (send.rs rows) writes "screened":true for
 //!   simulated mail and must not be reused for held mail.
@@ -58,9 +63,6 @@ const OVERLAP: usize = 256;
 /// The most answer bytes read (classifier.ts jevQuestions): past them the answer is no score. The client reads one more
 /// than this, at most, and gives what it read to [Screen::answer].
 pub(crate) const ANSWER_BYTES: usize = 32_768;
-/// The primary's breaker (classifier.ts PRIMARY_FAILURES, PRIMARY_COOLDOWN_MS; classifier.json failover.breakerRule).
-const PRIMARY_FAILURES: u32 = 3;
-const COOLDOWN_MS: u64 = 60_000;
 /// The question every request asks (classifier.ts QUESTIONS), as JSON.stringify writes it, and the name the cache key
 /// knows it by (policyKey): they change together. classifier.json request.questionsJson, which a test compares.
 const QUESTIONS: &str = r#"{"harm":{"type":"noul","instructions":"You screen outgoing email for a sending platform. Flag only mail that would deceive or harm the person receiving it. Cold sales emails and promotions are allowed. Sign-in links, verification codes and account notices from the service the recipient uses are allowed. A notification that merely quotes someone else's message is allowed.","criteria":{"true":"The sender pretends to be a company, bank, courier, government body or news outlet that it is not; asks for passwords, card details, fees or payments under false pretences; promises money, prizes, investment returns or miracle cures that are not real; or sells something illegal such as stolen personal data","false":"The sender is honest about who it is and what it wants, including unsolicited sales pitches, marketing, receipts, codes and notifications"}}}"#;
@@ -235,7 +237,7 @@ impl<'a> Screenable<'a> {
     pub(crate) fn screen<'s>(
         &'s self,
         policy: &'s Policy,
-        classifiers: &'s Classifiers,
+        judge: &'s Judge,
         workspace: &'s str,
         limit_bytes: usize,
     ) -> Screening<'s, 'a> {
@@ -250,7 +252,7 @@ impl<'a> Screenable<'a> {
             mail: self,
             windows: measure.windows,
             policy,
-            classifiers,
+            judge,
             workspace,
             digest: String::new(),
         };
@@ -282,7 +284,7 @@ pub(crate) struct Screen<'s, 'a> {
     /// Each window's byte range in the screen text.
     windows: Vec<(usize, usize)>,
     policy: &'s Policy,
-    classifiers: &'s Classifiers,
+    judge: &'s Judge,
     workspace: &'s str,
     /// The cache key.
     digest: String,
@@ -293,8 +295,8 @@ impl Screen<'_, '_> {
         self.windows.len()
     }
 
-    pub(crate) fn classifiers(&self) -> &Classifiers {
-        self.classifiers
+    pub(crate) fn judge(&self) -> &Judge {
+        self.judge
     }
 
     pub(crate) fn required(&self) -> bool {
@@ -306,12 +308,10 @@ impl Screen<'_, '_> {
         &self.digest
     }
 
-    /// Window `window`'s request body for the configuration's classifier `which`, exactly as
-    /// JSON.stringify({model, state, questions}) writes it (classifier.ts jevQuestions, classifierState): required mail
-    /// names its sender and subject whole, other mail cuts them at 100 and 200 characters. None past the last window or
-    /// for a fallback the configuration does not have.
-    pub(crate) fn request(&self, window: usize, which: Which) -> Option<String> {
-        let classifier = self.classifiers.get(which)?;
+    /// Window `window`'s request body, exactly as JSON.stringify({model, state, questions}) writes it (classifier.ts
+    /// jevQuestions, classifierState): required mail names its sender and subject whole, other mail cuts them at 100 and
+    /// 200 characters. None past the last window.
+    pub(crate) fn request(&self, window: usize) -> Option<String> {
         let (start, end) = *self.windows.get(window)?;
         let mail = self.mail;
         let (from, subject) = if self.policy.required {
@@ -321,7 +321,7 @@ impl Screen<'_, '_> {
         };
         let body = mail.content.get(start..end)?;
         let mut out = String::from("{\"model\":");
-        string_json(&mut out, &classifier.model);
+        string_json(&mut out, &self.judge.classifier.model);
         out.push_str(",\"state\":{\"email\":{\"from\":");
         string_json(&mut out, from);
         out.push_str(",\"kind\":\"transactional\",\"subject\":");
@@ -337,16 +337,16 @@ impl Screen<'_, '_> {
         Some(out)
     }
 
-    /// Every window's request for `which`, in order.
-    pub(crate) fn requests(&self, which: Which) -> Vec<String> {
+    /// Every window's request, in order.
+    pub(crate) fn requests(&self) -> Vec<String> {
         (0..self.windows())
-            .filter_map(|w| self.request(w, which))
+            .filter_map(|w| self.request(w))
             .collect()
     }
 
     /// The cache key's preimage: JSON.stringify([workspace, policyKey, required, sender, kind, subject, text, html, raw,
-    /// recipients]), the subject and text as sent; policyKey (classifier.ts policyKey) the question, the primary's name
-    /// and each classifier's endpoint, model and threshold, JevF's first.
+    /// recipients]), the subject and text as sent; policyKey (classifier.ts policyKey) the question, the first
+    /// classifier's name, then JevF's and Jev's endpoint, model and threshold, null for the one not configured.
     pub(crate) fn cache_preimage(&self) -> String {
         let mail = self.mail;
         let mut out = String::from("[");
@@ -354,20 +354,20 @@ impl Screen<'_, '_> {
         out.push_str(",[");
         string_json(&mut out, QUESTIONS_NAME);
         out.push(',');
-        string_json(&mut out, self.classifiers.primary.name.as_str());
+        let classifier = &self.judge.classifier;
+        string_json(&mut out, classifier.name.as_str());
         for name in [Name::JevF, Name::Jev] {
             out.push(',');
-            match self.classifiers.named(name) {
-                Some(c) => {
-                    out.push('[');
-                    string_json(&mut out, &c.endpoint);
-                    out.push(',');
-                    string_json(&mut out, &c.model);
-                    out.push(',');
-                    out.push_str(&js_number(c.threshold.0));
-                    out.push(']');
-                }
-                None => out.push_str("null"),
+            if name == classifier.name {
+                out.push('[');
+                string_json(&mut out, &classifier.endpoint);
+                out.push(',');
+                string_json(&mut out, &classifier.model);
+                out.push(',');
+                out.push_str(&js_number(classifier.threshold.0));
+                out.push(']');
+            } else {
+                out.push_str("null");
             }
         }
         out.push_str(if self.policy.required {
@@ -384,36 +384,22 @@ impl Screen<'_, '_> {
         out
     }
 
-    /// What the classifier `which` answered for window `window`: the status, and the body bytes read (at most one past
-    /// [ANSWER_BYTES]; the body of a status that is not 2xx is not read). None past the last window or for a fallback
-    /// the configuration does not have.
-    pub(crate) fn answer(
-        &self,
-        window: usize,
-        which: Which,
-        status: u16,
-        body: &[u8],
-    ) -> Option<WindowAnswer> {
-        let read = read_answer(status, body, self.classifiers.get(which)?);
-        self.stamped(window, which, read)
+    /// What the classifier answered for window `window`: the status, and the body bytes read (at most one past
+    /// [ANSWER_BYTES]; the body of a status that is not 2xx is not read). None past the last window.
+    pub(crate) fn answer(&self, window: usize, status: u16, body: &[u8]) -> Option<WindowAnswer> {
+        self.stamped(window, read_answer(status, body, &self.judge.classifier))
     }
 
     /// The same for a request that got no answer.
-    pub(crate) fn unanswered(
-        &self,
-        window: usize,
-        which: Which,
-        why: Unanswered,
-    ) -> Option<WindowAnswer> {
+    pub(crate) fn unanswered(&self, window: usize, why: Unanswered) -> Option<WindowAnswer> {
         let unusable = match why {
             Unanswered::Network => Unusable::Network,
             Unanswered::Timeout => Unusable::Timeout,
         };
-        self.stamped(window, which, Answer::Unusable(unusable))
+        self.stamped(window, Answer::Unusable(unusable))
     }
 
-    fn stamped(&self, window: usize, which: Which, answer: Answer) -> Option<WindowAnswer> {
-        self.classifiers.get(which)?;
+    fn stamped(&self, window: usize, answer: Answer) -> Option<WindowAnswer> {
         (window < self.windows()).then(|| WindowAnswer {
             digest: self.digest.clone(),
             window,
@@ -473,7 +459,7 @@ impl Screen<'_, '_> {
             return self.held();
         }
         let score = &verdict.score;
-        if score.flagged() && (self.policy.required || self.classifiers.mode == Mode::Reject) {
+        if score.flagged() && (self.policy.required || self.judge.mode == Mode::Reject) {
             return Outcome(Decision::Rejected);
         }
         Outcome(Decision::Passed {
@@ -491,8 +477,8 @@ impl Screen<'_, '_> {
     }
 }
 
-/// What one classifier answered for one window of one screen. Made only by [Screen::answer] and [Screen::unanswered],
-/// so its threshold and its fallback model are that screen's own configuration's.
+/// What the classifier answered for one window of one screen. Made only by [Screen::answer] and [Screen::unanswered], so
+/// its threshold, and its model when the answer names none, are that screen's own configuration's.
 #[derive(Debug)]
 pub(crate) struct WindowAnswer {
     digest: String,
@@ -520,8 +506,7 @@ impl WindowAnswer {
         }
     }
 
-    /// The message TypeScript holds the mail with when this is its window's last answer (classifier.ts jevQuestions and
-    /// ask): CONTENT_SCREEN_HELD's message.
+    /// The message TypeScript holds the mail with (classifier.ts jevQuestions and ask): CONTENT_SCREEN_HELD's message.
     pub(crate) fn held_message(&self) -> String {
         match &self.answer {
             Answer::Unusable(Unusable::Invalid) => {
@@ -571,7 +556,7 @@ impl Verdict {
 #[derive(Clone, Debug)]
 pub(crate) struct Kept(Arc<Verdict>);
 
-// ----- The classifiers ---------------------------------------------------------------------------------------------
+// ----- The classifier ----------------------------------------------------------------------------------------------
 
 /// A threshold as config.ts 232-233 accept one: a finite number from 0 to 1. Only [Threshold::new] makes one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -633,47 +618,20 @@ impl Classifier {
     }
 }
 
-/// Which of a configuration's classifiers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Which {
-    Primary,
-    Fallback,
-}
-
-/// The one screening configuration (config.ts screen): the primary, the fallback if any (the other classifier), and the
-/// mode. Requests, cache keys and verdicts are all made from it, and from the one question ([QUESTIONS]).
+/// The one screening configuration (config.ts screen, with one classifier): the classifier and the mode. Requests, cache
+/// keys and verdicts are all made from it, and from the one question ([QUESTIONS]).
 #[derive(Debug, PartialEq)]
-pub(crate) struct Classifiers {
-    primary: Classifier,
-    fallback: Option<Classifier>,
+pub(crate) struct Judge {
+    classifier: Classifier,
     mode: Mode,
 }
 
-impl Classifiers {
-    /// None when the fallback is not the other classifier.
-    pub(crate) fn new(
-        primary: Classifier,
-        fallback: Option<Classifier>,
-        mode: Mode,
-    ) -> Option<Self> {
-        let other = fallback.as_ref().is_none_or(|f| f.name != primary.name);
-        other.then_some(Self {
-            primary,
-            fallback,
-            mode,
-        })
+impl Judge {
+    pub(crate) fn new(classifier: Classifier, mode: Mode) -> Self {
+        Self { classifier, mode }
     }
-    pub(crate) fn get(&self, which: Which) -> Option<&Classifier> {
-        match which {
-            Which::Primary => Some(&self.primary),
-            Which::Fallback => self.fallback.as_ref(),
-        }
-    }
-    fn named(&self, name: Name) -> Option<&Classifier> {
-        [Some(&self.primary), self.fallback.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|c| c.name == name)
+    pub(crate) fn classifier(&self) -> &Classifier {
+        &self.classifier
     }
     pub(crate) fn mode(&self) -> Mode {
         self.mode
@@ -891,23 +849,6 @@ enum Unusable {
     Network,
     /// The deadline passed, before the headers or while reading the body.
     Timeout,
-}
-
-impl Unusable {
-    /// classifier.ts failoverEligible: the fallback is asked after a timeout, a network failure, an invalid answer, or
-    /// HTTP 401, 402, 403, 429, 451 or 500 and up. Anything else (another 3xx or 4xx) holds the mail.
-    fn fails_over(self) -> bool {
-        match self {
-            Unusable::Invalid | Unusable::Network | Unusable::Timeout => true,
-            Unusable::Http(status) => {
-                matches!(status, 401 | 402 | 403 | 429 | 451) || status >= 500
-            }
-        }
-    }
-    /// tripsPrimaryBreaker: every failure that fails over but HTTP 451 (one country's edge, not an outage).
-    fn trips(self) -> bool {
-        self.fails_over() && self != Unusable::Http(451)
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1223,166 +1164,6 @@ impl Reader<'_> {
         }
         self.digits();
         Some(())
-    }
-}
-
-// ----- Failover and the breaker ------------------------------------------------------------------------------------
-
-/// Whom a window asks. Given back to the breaker once: with the answer, or released.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Ask {
-    /// The primary, under the breaker's claim.
-    Primary(Claim),
-    /// The fallback: the same request but for its model.
-    Fallback,
-}
-
-/// What follows an answer: the fallback is asked, or it is the window's last (a score, or the mail is held). With one
-/// classifier every answer is the last.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Next {
-    Fallback,
-    Last,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Circuit {
-    /// Primary failures in a row.
-    Closed {
-        failures: u32,
-    },
-    Open {
-        retry_at: u64,
-    },
-    /// One probe in flight until its lease ends; `probe` names it.
-    Probing {
-        lease_until: u64,
-        probe: u64,
-    },
-}
-
-/// The primary's breaker, one per (primary, endpoint, model) per process (shadow.ts CircuitBreaker as classifier.ts
-/// evaluate uses it): three tripping failures in a row open it for 60 s, during which windows ask the fallback; then one
-/// probe, whose success closes it and whose failure opens it for 60 s more. Times are milliseconds the caller gives.
-pub(crate) struct Breaker {
-    circuit: Circuit,
-    probes: u64,
-}
-
-/// The breaker's permission for one primary request: a closed breaker's, or one probe's. `at` is when it was given.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Claim {
-    probe: Option<u64>,
-    at: u64,
-}
-
-impl Breaker {
-    pub(crate) fn new() -> Self {
-        Self {
-            circuit: Circuit::Closed { failures: 0 },
-            probes: 0,
-        }
-    }
-
-    /// A window's first request: the primary when the breaker admits it (tryAcquire), else the fallback.
-    pub(crate) fn first(&mut self, now: u64) -> Ask {
-        match self.circuit {
-            Circuit::Closed { .. } => Ask::Primary(Claim {
-                probe: None,
-                at: now,
-            }),
-            Circuit::Open { retry_at } if now < retry_at => Ask::Fallback,
-            Circuit::Probing { lease_until, .. } if now < lease_until => Ask::Fallback,
-            Circuit::Open { .. } | Circuit::Probing { .. } => {
-                self.probes += 1;
-                self.circuit = Circuit::Probing {
-                    lease_until: now.saturating_add(COOLDOWN_MS),
-                    probe: self.probes,
-                };
-                Ask::Primary(Claim {
-                    probe: Some(self.probes),
-                    at: now,
-                })
-            }
-        }
-    }
-
-    /// What follows the answer to `asked`, received at `now`.
-    pub(crate) fn answered(&mut self, asked: Ask, answer: &WindowAnswer, now: u64) -> Next {
-        let Ask::Primary(claim) = asked else {
-            return Next::Last;
-        };
-        let Answer::Unusable(failure) = &answer.answer else {
-            self.succeeded(&claim);
-            return Next::Last;
-        };
-        // classifier.ts 479-485.
-        if failure.trips() {
-            self.failed(&claim, now);
-        } else if failure.fails_over() {
-            self.release_probe(&claim);
-        } else {
-            self.succeeded(&claim);
-        }
-        if failure.fails_over() {
-            Next::Fallback
-        } else {
-            Next::Last
-        }
-    }
-
-    /// A request that ended without anything TypeScript would count (it was dropped, or never made): neither a success
-    /// nor a failure, as classifier.ts 484 for an inconclusive answer.
-    pub(crate) fn release(&mut self, asked: Ask) {
-        if let Ask::Primary(claim) = asked {
-            self.release_probe(&claim);
-        }
-    }
-
-    /// shadow.ts releaseProbe, with the time the claim was given: the next window may probe at once. A closed breaker's
-    /// claim holds nothing.
-    fn release_probe(&mut self, claim: &Claim) {
-        if claim.probe.is_some() && self.owns(claim) {
-            self.circuit = Circuit::Open { retry_at: claim.at };
-        }
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        !matches!(self.circuit, Circuit::Closed { .. })
-    }
-
-    /// Whether the claim is still the breaker's (a stale one, from before it opened or re-probed, changes nothing).
-    fn owns(&self, claim: &Claim) -> bool {
-        match (claim.probe, self.circuit) {
-            (Some(probe), Circuit::Probing { probe: current, .. }) => probe == current,
-            (None, Circuit::Closed { .. }) => true,
-            _ => false,
-        }
-    }
-
-    fn succeeded(&mut self, claim: &Claim) {
-        if self.owns(claim) {
-            self.circuit = Circuit::Closed { failures: 0 };
-        }
-    }
-
-    fn failed(&mut self, claim: &Claim, now: u64) {
-        if !self.owns(claim) {
-            return;
-        }
-        let open = Circuit::Open {
-            retry_at: now.saturating_add(COOLDOWN_MS),
-        };
-        self.circuit = match self.circuit {
-            Circuit::Closed { failures }
-                if claim.probe.is_none() && failures + 1 < PRIMARY_FAILURES =>
-            {
-                Circuit::Closed {
-                    failures: failures + 1,
-                }
-            }
-            _ => open,
-        };
     }
 }
 
