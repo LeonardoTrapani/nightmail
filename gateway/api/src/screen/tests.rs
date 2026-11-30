@@ -35,12 +35,12 @@ fn failure_body(failure: &Failure) -> String {
     failure.body(&id).replace(&text, "req_<ID>")
 }
 
-/// The policy-prod.json classifier the vectors ran with: Jev alone.
+/// The policy-prod.json classifier the vectors ran with: Jev alone, in reject and in flag mode.
 struct Jev {
     endpoint: String,
-    model: String,
-    threshold: f64,
     mode: Mode,
+    reject: Classifiers,
+    flag: Classifiers,
 }
 fn jev() -> Jev {
     let screen = &fixture("policy-prod.json")["screen"]["jevfKeyUnbound"];
@@ -61,37 +61,68 @@ fn jev() -> Jev {
         (&jev["sent"]["url"], &jev["sent"]["model"]),
         (&screen["jev"]["endpoint"], &screen["jev"]["model"])
     );
+    let configured = |mode| {
+        Classifiers::new(
+            classifier(Name::Jev, &screen["jev"]),
+            None,
+            questions(&[]),
+            mode,
+        )
+        .unwrap()
+    };
     Jev {
         endpoint: screen["jev"]["endpoint"].as_str().unwrap().to_owned(),
-        model: screen["jev"]["model"].as_str().unwrap().to_owned(),
-        threshold: screen["jev"]["threshold"].as_f64().unwrap(),
         mode: if screen["mode"] == "reject" {
             Mode::Reject
         } else {
             Mode::Flag
         },
+        reject: configured(Mode::Reject),
+        flag: configured(Mode::Flag),
     }
 }
 impl Jev {
-    fn key(&self) -> PolicyKey<'_> {
-        PolicyKey {
-            primary: "jev",
-            jevf: None,
-            jev: Some(Provider {
-                endpoint: &self.endpoint,
-                model: &self.model,
-                threshold: self.threshold,
-            }),
-        }
-    }
     fn score(&self, spam: &str) -> Next {
         let body = format!("{{\"answers\":{{\"harm\":{{\"noul\":{spam}}}}}}}");
         alone(read_answer(
             200,
             body.as_bytes(),
-            &self.model,
-            self.threshold,
+            self.reject.get(Which::Primary).unwrap(),
         ))
+    }
+}
+
+/// A classifier as a fixture configures one (endpoint, model, threshold).
+fn classifier(name: Name, settings: &Value) -> Classifier {
+    Classifier::new(
+        name,
+        settings["endpoint"].as_str().unwrap().to_owned(),
+        settings["model"].as_str().unwrap().to_owned(),
+        Threshold::new(settings["threshold"].as_f64().unwrap()).unwrap(),
+    )
+}
+
+/// A test's classifier: model "m", threshold 0.7.
+fn m() -> Classifier {
+    Classifier::new(
+        Name::Jev,
+        "https://e".into(),
+        "m".into(),
+        Threshold::new(0.7).unwrap(),
+    )
+}
+
+/// A test's configuration: m alone, the questions {}.
+fn plain() -> Classifiers {
+    Classifiers::new(m(), None, "{}".into(), Mode::Reject).unwrap()
+}
+
+/// The screen a screening asks for (the test knows it asks).
+fn ask<'s, 'a>(screening: Screening<'s, 'a>) -> Screen<'s, 'a> {
+    match screening {
+        Screening::Ask(screen) => screen,
+        Screening::Decided(_) => panic!("decided"),
+        Screening::Refused(_) => panic!("refused"),
     }
 }
 
@@ -165,9 +196,10 @@ fn switches() -> Switches {
 #[test]
 fn every_ascii_vector_is_reproduced_and_every_other_refused() {
     let vectors = vectors();
-    let questions = questions(&vectors);
     let jev = jev();
     let switches = switches();
+    let hosted = policy(&facts(true, false, None), &switches);
+    let byo = policy(&facts(false, false, Some(true)), &switches);
     let (mut screenable, mut not_ascii, mut not_owned) = (Vec::new(), Vec::new(), Vec::new());
     let (mut worst, mut wrong, mut builtin) = (Vec::new(), Vec::new(), Vec::new());
     let ordered_vectors = ordered_vectors();
@@ -201,7 +233,8 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
         }
         // Measured whether owned or not: the vectors past 64 KiB of body pin the window count and the limit.
         let measured = &vector["measure"];
-        let measure = screen.measure(measured["limitBytes"].as_u64().unwrap() as usize);
+        let limit = measured["limitBytes"].as_u64().unwrap() as usize;
+        let measure = screen.measure(limit);
         let got = json!({"screenedBytes": measure.screened_bytes, "windows": measure.windows(), "oversize": measure.too_large().is_some()});
         let want = json!({"screenedBytes": measured["screenedBytes"], "windows": measured["windows"], "oversize": measured["oversize"]});
         if got != want {
@@ -217,22 +250,27 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
             ] {
                 let want = &vector[case];
                 let policy = policy(&facts, &switches);
-                let (status, answer, flags, receipt, wake) = match measure.refusal(&policy) {
-                    Some(failure) => (
+                let (status, answer, flags, receipt, wake) = match screen.screen(
+                    &policy,
+                    &jev.reject,
+                    "ws",
+                    limit,
+                ) {
+                    Screening::Ask(_) => panic!("{name}/{case}: asked"),
+                    Screening::Refused(failure) => (
                         failure.status.as_u16(),
                         failure_body(&failure),
                         Value::Null,
                         Value::Null,
                         false,
                     ),
-                    None => {
-                        let decided = decide(None, &policy, jev.mode, "");
+                    Screening::Decided(decided) => {
                         let receipt = decided.receipt(ID, key.is_some()).unwrap();
                         let flags = decided.row_flags().map(|f| json!([{"screened": f.screened, "count_screened": f.count_screened}]));
                         // No warnings: the receipt is the whole 202.
                         (
                             202,
-                            decided.answer(&receipt).unwrap(),
+                            decided.answer(ID, &receipt).unwrap(),
                             flags.unwrap(),
                             serde_json::from_str(&receipt).unwrap(),
                             decided.wakes(),
@@ -254,7 +292,11 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
             continue;
         }
         // Requests, byte for byte: required (Hosted shared) and not required (the flagged run's).
-        let bodies = |required| screen.requests(&measure, &jev.model, &questions, required);
+        let workspace = vector["cacheKey"]["workspace"].as_str().unwrap();
+        let bodies = |required: bool| {
+            let policy = if required { &hosted } else { &byo };
+            ask(screen.screen(policy, &jev.reject, workspace, limit)).requests(Which::Primary)
+        };
         let want = |field: &str| -> Vec<String> {
             // "same as <another field>", followed until the field holds the requests.
             let mut requests = &vector[field];
@@ -300,9 +342,8 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
             cache["preimage"].as_str().unwrap(),
             "{name}"
         );
-        let workspace = cache["workspace"].as_str().unwrap();
-        let preimage = screen.cache_preimage(workspace, &jev.key(), true);
-        let digest = screen.cache_key(workspace, &jev.key(), true);
+        let screened = ask(screen.screen(&hosted, &jev.reject, workspace, limit));
+        let (preimage, digest) = (screened.cache_preimage(), screened.cache_key());
         if preimage != cache["preimage"] || digest != cache["sha256"] {
             wrong.push(format!("{name}: cache key {preimage}"));
         }
@@ -321,7 +362,7 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
                 keyed,
             };
             if outcome != "builtin" {
-                check(&run, &screen, &measure, &owned, &jev, &switches, &mut wrong);
+                check(&run, &screen, &owned, &jev, &switches, &mut wrong);
                 continue;
             }
             // The built-in run sends a body of its own: a sender at a built-in subdomain.
@@ -335,8 +376,8 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
                 continue;
             };
             let screen = Screenable::new(built_in).unwrap();
-            let measure = screen.measure(LIMIT);
-            let sent = screen.requests(&measure, &jev.model, &questions, true);
+            let sent =
+                ask(screen.screen(&hosted, &jev.reject, "ws", LIMIT)).requests(Which::Primary);
             let recorded: Vec<String> = want["requestBodies"]
                 .as_array()
                 .unwrap()
@@ -347,7 +388,7 @@ fn every_ascii_vector_is_reproduced_and_every_other_refused() {
                 worst.push(format!("{name}/builtin: requestBodies differ"));
             }
             builtin.push(name);
-            check(&run, &screen, &measure, &owned, &jev, &switches, &mut wrong);
+            check(&run, &screen, &owned, &jev, &switches, &mut wrong);
         }
     }
     assert!(
@@ -408,7 +449,6 @@ fn rebuilt(preimage: &str, key: &Value) -> String {
 fn check(
     run: &Run,
     screen: &Screenable,
-    measure: &Measure,
     owned: &send::Send,
     jev: &Jev,
     switches: &Switches,
@@ -436,61 +476,68 @@ fn check(
     };
     let policy = policy(&facts, switches);
     assert_eq!(policy.screened, outcome != "byoUnscreened", "{outcome}");
-    let windows = measure.windows();
-    // Mail that is not screened asks nothing.
-    let asked = if policy.screened { windows } else { 0 };
-    let scores = (0..asked).map(|w| {
-        let spam = match outcome {
-            "pass" | "probation" | "builtin" => "0.01",
-            "reject" | "flagged" | "trustedReject" | "trustedFlagged" => "0.99",
-            "rejectLastWindowOnly" if w + 1 == windows => "0.99",
-            "rejectLastWindowOnly" => "0.01",
-            _ => return alone(Answer::Unusable(Unusable::Network)),
-        };
-        jev.score(spam)
-    });
-    let scores = scores.map(|next| match next {
-        Next::Scored(score) => Some(score),
-        _ => None,
-    });
-    // The run's own cache key, byte for byte, whenever it asked a classifier.
-    let digest = match want.get("cacheKey") {
-        Some(key) if key.is_object() => {
-            let (workspace, required) = (
-                key["workspace"].as_str().unwrap(),
-                key["required"].as_bool().unwrap(),
+    let classifiers = if mode == Mode::Flag {
+        &jev.flag
+    } else {
+        &jev.reject
+    };
+    let key = want.get("cacheKey").filter(|key| key.is_object());
+    let workspace = key.map_or("ws", |key| key["workspace"].as_str().unwrap());
+    let decided = match screen.screen(&policy, classifiers, workspace, LIMIT) {
+        Screening::Refused(_) => panic!("{name}/{outcome}: refused"),
+        // Mail that is not screened asks nothing, and has no cache key.
+        Screening::Decided(decided) => {
+            assert!(
+                key.is_none(),
+                "{name}/{outcome}: a cache key for a run that asked nothing"
             );
-            if required != policy.required {
+            decided
+        }
+        Screening::Ask(screened) => {
+            let key = key.unwrap_or_else(|| {
+                panic!("{name}/{outcome}: a classified run without its cache key")
+            });
+            // The run's own cache key, byte for byte.
+            if key["required"] != policy.required {
                 wrong.push(format!(
-                    "{name}/{outcome}: required {} != {required}",
-                    policy.required
+                    "{name}/{outcome}: required {} != {}",
+                    policy.required, key["required"]
                 ));
             }
-            let preimage = screen.cache_preimage(workspace, &jev.key(), required);
+            let preimage = screened.cache_preimage();
             if preimage != rebuilt(run.preimage, key) {
                 wrong.push(format!(
                     "{name}/{outcome}: preimage {preimage} != {}",
                     rebuilt(run.preimage, key)
                 ));
             }
-            let digest = screen.cache_key(workspace, &jev.key(), required);
-            if digest != key["sha256"] {
+            if screened.cache_key() != key["sha256"] {
                 wrong.push(format!(
-                    "{name}/{outcome}: cache key {digest} != {}",
+                    "{name}/{outcome}: cache key {} != {}",
+                    screened.cache_key(),
                     key["sha256"]
                 ));
             }
-            digest
-        }
-        _ => {
-            assert!(
-                !policy.screened,
-                "{name}/{outcome}: a classified run without its cache key"
-            );
-            String::new()
+            let windows = screened.windows();
+            let answers = (0..windows)
+                .map(|w| {
+                    let spam = match outcome {
+                        "pass" | "probation" | "builtin" => "0.01",
+                        "reject" | "flagged" | "trustedReject" | "trustedFlagged" => "0.99",
+                        "rejectLastWindowOnly" if w + 1 == windows => "0.99",
+                        "rejectLastWindowOnly" => "0.01",
+                        _ => return alone(Answer::Unusable(Unusable::Network)),
+                    };
+                    jev.score(spam)
+                })
+                .map(|next| match next {
+                    Next::Scored(score) => Some(score),
+                    _ => None,
+                })
+                .collect();
+            screened.decide(screened.verdict(answers).as_ref())
         }
     };
-    let decided = decide(verdict(scores), &policy, mode, &digest);
     let flags = decided
         .row_flags()
         .map(|f| json!([{"screened": f.screened, "count_screened": f.count_screened}]));
@@ -501,7 +548,7 @@ fn check(
             .filter(|v| !matches!(v, Ordered::Null))
             .map(Ordered::text)
     };
-    let (status, answer) = match decided.answer(&owned.response_as(ID, false)) {
+    let (status, answer) = match decided.answer(ID, &owned.response_as(ID, false)) {
         Ok(body) => (202, body),
         Err(failure) => (failure.status.as_u16(), failure_body(&failure)),
     };
@@ -726,7 +773,7 @@ fn the_content_policy_is_typescripts_for_every_row() {
 }
 
 /// An answer as classifier.json writes one.
-fn answer_of(spec: &Value, model: &str, threshold: f64) -> Answer {
+fn answer_of(spec: &Value, classifier: &Classifier) -> Answer {
     if let Some(fail) = spec.get("fail") {
         return Answer::Unusable(if fail == "network" {
             Unusable::Network
@@ -742,7 +789,7 @@ fn answer_of(spec: &Value, model: &str, threshold: f64) -> Answer {
         .or(spec.get("body"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    read_answer(status, body.as_bytes(), model, threshold)
+    read_answer(status, body.as_bytes(), classifier)
 }
 
 fn outcome_of(answer: &Answer) -> String {
@@ -761,6 +808,11 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
         .unwrap();
     let send = send::owned(minimal["body"].as_str().unwrap().as_bytes(), None).unwrap();
     let hosted = policy(&facts(true, false, None), &switches());
+    let body: Value = serde_json::from_str(minimal["body"].as_str().unwrap()).unwrap();
+    let mail = Screenable::new(mail(&body)).unwrap();
+    let screened = ask(mail.screen(&hosted, &jev.reject, "ws", LIMIT));
+    let classifier = jev.reject.get(Which::Primary).unwrap();
+    let mut unreadable = Vec::new();
     for row in table {
         let name = row["name"].as_str().unwrap();
         if let Some(raw) = row["answer"].get("raw") {
@@ -770,7 +822,10 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
                 "{name}"
             );
         }
-        let answer = answer_of(&row["answer"], &jev.model, jev.threshold);
+        let answer = answer_of(&row["answer"], classifier);
+        if answer == Answer::Unusable(Unusable::Unreadable) {
+            unreadable.push(name);
+        }
         assert_eq!(outcome_of(&answer), row["call"][0]["outcome"], "{name}");
         let logged: Vec<_> = row["logs"]
             .as_array()
@@ -793,8 +848,8 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
             Next::Scored(score) => Some(score),
             _ => None,
         };
-        let verdict_seen = score.as_ref().map(|s| (s.model.clone(), s.spam));
-        let decided = decide(score, &hosted, jev.mode, "d");
+        let verdict_seen = score.as_ref().map(|s| (s.model().to_owned(), s.spam()));
+        let decided = screened.decide(screened.verdict(vec![score]).as_ref());
         let outcome = match decided {
             Outcome::Passed { .. } => "passed",
             Outcome::Rejected => "rejected",
@@ -809,7 +864,7 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
             );
             assert_eq!(verdict_seen, Some(want), "{name}");
         }
-        let (status, body) = match decided.answer(&send.response_as(ID, false)) {
+        let (status, body) = match decided.answer(ID, &send.response_as(ID, false)) {
             Ok(body) => (202, body),
             Err(failure) => (422, failure_body(&failure)),
         };
@@ -819,17 +874,20 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
             "{name}"
         );
     }
+    // The bodies serde_json does not parse. TypeScript fails over from them (JSON.parse fails too, so "invalid"); Rust
+    // holds the mail. With Jev alone, this table's configuration, both hold: the rows' outcomes are the same.
+    assert_eq!(unreadable, ["not JSON", "empty body"]);
     // The cap itself: 32,768 bytes are read, one more is no score.
     let pad = |n: usize| {
         let head = "{\"answers\":{\"harm\":{\"noul\":0.1}},\"pad\":\"";
         format!("{head}{}\"}}", "p".repeat(n - head.len() - 2))
     };
     assert!(matches!(
-        read_answer(200, pad(ANSWER_BYTES).as_bytes(), "m", 0.7),
+        read_answer(200, pad(ANSWER_BYTES).as_bytes(), &m()),
         Answer::Scored(_)
     ));
     assert_eq!(
-        read_answer(200, pad(ANSWER_BYTES + 1).as_bytes(), "m", 0.7),
+        read_answer(200, pad(ANSWER_BYTES + 1).as_bytes(), &m()),
         Answer::Unusable(Unusable::Invalid)
     );
     // Bytes that are not UTF-8 read as U+FFFD, as Buffer.toString reads them: inside a string they change nothing.
@@ -837,8 +895,7 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
         read_answer(
             200,
             b"{\"x\":\"\xff\",\"answers\":{\"harm\":{\"noul\":0.2}}}",
-            "m",
-            0.7
+            &m()
         ),
         Answer::Scored(_)
     ));
@@ -853,12 +910,11 @@ fn every_answer_in_the_table_reads_as_typescript_reads_it() {
         let Answer::Scored(score) = read_answer(
             200,
             format!("{{\"answers\":{{\"harm\":{{\"noul\":{spelling}}}}}}}").as_bytes(),
-            "m",
-            0.7,
+            &m(),
         ) else {
             panic!()
         };
-        assert_eq!(score.spam, 0.7, "{spelling}");
+        assert_eq!(score.spam(), 0.7, "{spelling}");
     }
 }
 
@@ -892,11 +948,14 @@ fn window(
             Ask::Primary(_) => "jevf",
             Ask::Fallback => "jev",
         };
-        let settings = &configuration[name];
+        let named = if name == "jevf" {
+            Name::JevF
+        } else {
+            Name::Jev
+        };
         let answer = answer_of(
             &answers.next().unwrap(),
-            settings["model"].as_str().unwrap(),
-            settings["threshold"].as_f64().unwrap(),
+            &classifier(named, &configuration[name]),
         );
         asked.push(name.to_owned());
         calls.push(outcome_of(&answer));
@@ -915,6 +974,7 @@ fn failover_follows_every_case() {
     assert_eq!(configuration["primary"], "jevf");
     let cases = failover["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 19);
+    let mut held_instead = Vec::new();
     for case in cases {
         let primary = case
             .get("answer")
@@ -923,6 +983,12 @@ fn failover_follows_every_case() {
         let backup = case
             .get("backup")
             .map_or_else(|| spec_of("ok"), |b| spec_of(b.as_str().unwrap()));
+        // An answer serde_json cannot parse holds the mail: TypeScript fails over from it, Rust never does.
+        let unreadable = answer_of(&primary, &classifier(Name::JevF, &configuration["jevf"]))
+            == Answer::Unusable(Unusable::Unreadable);
+        if unreadable {
+            held_instead.push(case["primary"].as_str().unwrap());
+        }
         let mut answers = [primary, backup].into_iter();
         let (asked, calls, outcome) = window(&mut Breaker::new(), &mut answers, 0, configuration);
         // The records the flow will write: one per request, in order, each naming its outcome.
@@ -931,6 +997,7 @@ fn failover_follows_every_case() {
             .unwrap()
             .iter()
             .map(|r| r["outcome"].clone())
+            .take(calls.len())
             .collect();
         assert_eq!(json!(records), json!(calls), "{}", case["primary"]);
         let logged: Vec<_> = case["logs"]
@@ -939,19 +1006,27 @@ fn failover_follows_every_case() {
             .iter()
             .filter(|l| l["code"] == "CONTENT_SCREEN_CALL")
             .map(|l| l["outcome"].clone())
+            .take(calls.len())
             .collect();
         assert_eq!(json!(logged), json!(calls), "{}", case["primary"]);
-        assert_eq!(
-            (json!(asked), json!(calls), outcome),
+        let expected = if unreadable {
+            (json!(["jevf"]), json!(["invalid"]), "held")
+        } else {
             (
                 case["classifiers"].clone(),
                 case["calls"].clone(),
-                case["outcome"].as_str().unwrap()
-            ),
+                case["outcome"].as_str().unwrap(),
+            )
+        };
+        assert_eq!(
+            (json!(asked), json!(calls), outcome),
+            expected,
             "{}",
             case["primary"]
         );
     }
+    // TypeScript fails over; Rust holds.
+    assert_eq!(held_instead, ["not JSON"]);
 }
 
 #[test]
@@ -1092,8 +1167,10 @@ fn hostile_text_costs_one_pass() {
             recipients: 50,
         })
         .unwrap();
+        let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+        let screened = ask(screen.screen(&hosted, &classifiers, "ws", 65_536));
+        let requests = screened.requests(Which::Primary);
         let measure = screen.measure(65_536);
-        let requests = screen.requests(&measure, "m", "{}", true);
         assert!(requests.len() <= 9 && requests.len() == measure.windows().max(1));
         assert!(copy(text).len() <= text.len());
         assert!(started.elapsed().as_secs() < 1, "linear in the text");
@@ -1110,7 +1187,9 @@ fn hostile_text_costs_one_pass() {
     .unwrap();
     let measure = screen.measure(65_536);
     assert_eq!((measure.screened_bytes, measure.windows()), (0, 1));
-    assert!(screen.requests(&measure, "m", "{}", true)[0].contains("\"body\":\"\""));
+    let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+    let screened = ask(screen.screen(&hosted, &classifiers, "ws", 65_536));
+    assert!(screened.requests(Which::Primary)[0].contains("\"body\":\"\""));
 }
 
 #[test]
@@ -1170,7 +1249,7 @@ fn scored() -> Answer {
     Answer::Scored(Score {
         spam: 0.01,
         model: "jevf".into(),
-        threshold: 0.5,
+        threshold: Threshold(0.5),
     })
 }
 const FAILED: Answer = Answer::Unusable(Unusable::Http(500));
@@ -1301,45 +1380,265 @@ fn a_pass_never_patches_a_body_that_is_not_a_receipt() {
         rules: None,
         counted: false,
     };
-    let failure = passed
-        .answer("{\"id\":\"email_1\",\"status\":\"queued\"}")
-        .unwrap_err();
-    assert_eq!(
-        (failure.status.as_u16(), failure.code),
-        (500, "INTERNAL_ERROR")
-    );
+    // Not this mail's receipt: no simulated, another id, trailing text, a warnings list that does not close.
+    for (id, body) in [
+        ("e", "{\"id\":\"e\",\"status\":\"queued\"}"),
+        (
+            "f",
+            "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false}",
+        ),
+        (
+            "e",
+            "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false}x",
+        ),
+        (
+            "e",
+            "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false,\"warnings\":[",
+        ),
+    ] {
+        let failure = passed.answer(id, body).unwrap_err();
+        assert_eq!(
+            (failure.status.as_u16(), failure.code),
+            (500, "INTERNAL_ERROR"),
+            "{body}"
+        );
+        assert_eq!(
+            Outcome::Held.answer(id, body).unwrap_err().code,
+            "INTERNAL_ERROR",
+            "{body}"
+        );
+    }
     assert_eq!(
         passed
-            .answer("{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false}")
+            .answer(
+                "e",
+                "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false}"
+            )
             .unwrap(),
         "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}"
+    );
+    // The insertion point is the receipt's end, whatever the warnings say.
+    let warned = "{\"id\":\"e\",\"status\":\"queued\",\"simulated\":false,\"warnings\":[{\"email\":\"x\\\"simulated\\\":false@y\",\"risk\":\"role\",\"suggestion\":null}]}";
+    assert_eq!(
+        passed.answer("e", warned).unwrap(),
+        warned.replacen(
+            "\"simulated\":false,",
+            "\"simulated\":false,\"screen\":{\"status\":\"passed\"},",
+            1
+        )
+    );
+}
+
+/// Answers serde_json refuses and JSON.parse may read (or refuses as well): the finding's six.
+fn unreadable_bodies() -> Vec<Vec<u8>> {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    vec![
+        // The finding's own: JSON.parse reads 0.6, which rejects at JevF's 0.5, and Infinity beside it.
+        b"{\"answers\":{\"harm\":{\"noul\":0.6}},\"ignored\":1e500}".to_vec(),
+        b"{\"x\":\"\\ud800\",\"answers\":{\"harm\":{\"noul\":0.6}}}".to_vec(),
+        format!("{{\"x\":{deep},\"answers\":{{\"harm\":{{\"noul\":0.6}}}}}}").into_bytes(),
+        b"{\"answers\":{\"harm\":{\"noul\":0.6".to_vec(),
+        Vec::new(),
+        b"\xef\xbb\xbf{\"answers\":{\"harm\":{\"noul\":0.6}}}".to_vec(),
+    ]
+}
+
+#[test]
+fn an_answer_serde_cannot_parse_is_unreadable() {
+    for body in unreadable_bodies() {
+        let answer = read_answer(200, &body, &m());
+        assert_eq!(
+            answer,
+            Answer::Unusable(Unusable::Unreadable),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        // Recorded as invalid (TypeScript may have recorded ok), and never a reason to ask the fallback.
+        assert_eq!(answer.outcome(), "invalid");
+    }
+    assert!(!Unusable::Unreadable.fails_over());
+    // What both read alike: an underflow is 0 to JSON.parse too; a parsed body without a valid score is invalid in both.
+    assert!(
+        matches!(read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":1e-500}}}", &m()), Answer::Scored(s) if s.spam() == 0.0)
+    );
+    assert_eq!(
+        read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":1.5}}}", &m()),
+        Answer::Unusable(Unusable::Invalid)
+    );
+    // A null body (204, 205): jevQuestions returns null, which TypeScript calls invalid and fails over from.
+    for status in [204, 205] {
+        assert_eq!(
+            read_answer(status, b"", &m()),
+            Answer::Unusable(Unusable::Invalid)
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_primary_answer_holds_and_never_reaches_the_fallback() {
+    let configuration = &fixture("classifier.json")["failover"]["configuration"];
+    let jevf = classifier(Name::JevF, &configuration["jevf"]);
+    let jev = classifier(Name::Jev, &configuration["jev"]);
+    let classifiers =
+        Classifiers::new(jevf.clone(), Some(jev), questions(&[]), Mode::Reject).unwrap();
+    // The mail-level composition: every window gets the primary's unreadable answer; the fallback would pass (0.6 < 0.7).
+    let text = "x".repeat(16_000);
+    let mail = Screenable::new(Mail {
+        from: "a@b.c",
+        from_name: None,
+        subject: "s",
+        text: &text,
+        recipients: 1,
+    })
+    .unwrap();
+    let hosted = policy(&facts(true, false, None), &switches());
+    let screened = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
+    let mut breaker = Breaker::new();
+    let mut fallback_asked = 0;
+    for round in 0..10u64 {
+        for body in unreadable_bodies() {
+            let answers: Vec<Option<Score>> = (0..screened.windows())
+                .map(|_| {
+                    let ask = breaker.first(round);
+                    assert!(matches!(ask, Ask::Primary(_)), "the breaker never opens");
+                    match breaker.answered(ask, read_answer(200, &body, &jevf), round) {
+                        Next::Held => None,
+                        Next::Ask(_) => {
+                            fallback_asked += 1;
+                            None
+                        }
+                        Next::Scored(score) => Some(score),
+                    }
+                })
+                .collect();
+            assert_eq!(
+                screened.decide(screened.verdict(answers).as_ref()),
+                Outcome::Held
+            );
+        }
+    }
+    assert_eq!(fallback_asked, 0);
+    assert_eq!(breaker.circuit, Circuit::Closed { failures: 0 });
+    // Read, the same score rejects at the primary: what TypeScript did with the finding's answer.
+    let read = read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":0.6}}}", &jevf);
+    let ask = breaker.first(99);
+    let Next::Scored(score) = breaker.answered(ask, read, 99) else {
+        panic!()
+    };
+    let answers = vec![Some(score); screened.windows()];
+    assert_eq!(
+        screened.decide(screened.verdict(answers).as_ref()),
+        Outcome::Rejected
     );
 }
 
 #[test]
-fn an_answer_json_parse_would_read_but_serde_refuses_is_held() {
-    // JSON.parse reads 1e500 as Infinity and the score beside it; Rust refuses the answer: held, the safe direction.
-    for body in [
-        &b"{\"x\":1e500,\"answers\":{\"harm\":{\"noul\":0.2}}}"[..],
-        b"{\"x\":\"\\ud800\",\"answers\":{\"harm\":{\"noul\":0.2}}}",
-    ] {
-        assert_eq!(
-            read_answer(200, body, "m", 0.7),
-            Answer::Unusable(Unusable::Invalid)
+fn a_verdict_needs_one_answer_per_window_of_its_own_mail_and_settings() {
+    let (classifiers, hosted) = (plain(), policy(&facts(true, false, None), &switches()));
+    let text = "x".repeat(16_000);
+    let mail = Screenable::new(Mail {
+        from: "a@b.c",
+        from_name: None,
+        subject: "s",
+        text: &text,
+        recipients: 1,
+    })
+    .unwrap();
+    let screened = ask(mail.screen(&hosted, &classifiers, "ws", LIMIT));
+    assert_eq!(screened.windows(), 3);
+    let clean = || match read_answer(
+        200,
+        b"{\"answers\":{\"harm\":{\"noul\":0.01}}}",
+        classifiers.get(Which::Primary).unwrap(),
+    ) {
+        Answer::Scored(score) => Some(score),
+        _ => unreachable!(),
+    };
+    // One clean window of three, or four answers: held, never passed.
+    assert_eq!(screened.verdict(vec![clean()]), None);
+    assert_eq!(
+        screened.verdict(vec![clean(), clean(), clean(), clean()]),
+        None
+    );
+    assert_eq!(screened.decide(None), Outcome::Held);
+    let verdict = screened.verdict(vec![clean(), clean(), clean()]).unwrap();
+    // What the client reads: the configuration, the policy's required, the verdict's own key and score.
+    assert!(screened.required());
+    assert_eq!(screened.classifiers().mode(), Mode::Reject);
+    assert_eq!(verdict.digest(), screened.cache_key());
+    assert_eq!(
+        (
+            verdict.score().spam(),
+            verdict.score().model(),
+            verdict.score().threshold()
+        ),
+        (0.01, "m", 0.7)
+    );
+    let primary = screened.classifiers().get(Which::Primary).unwrap();
+    assert_eq!(
+        (
+            primary.name(),
+            primary.endpoint(),
+            primary.model(),
+            primary.threshold().get()
+        ),
+        (Name::Jev, "https://e", "m", 0.7)
+    );
+    assert!(matches!(
+        screened.decide(Some(&verdict)),
+        Outcome::Passed { .. }
+    ));
+    // The verdict of this mail is no other's: another mail, another workspace, other settings.
+    let short = Screenable::new(Mail {
+        from: "a@b.c",
+        from_name: None,
+        subject: "s",
+        text: "x",
+        recipients: 1,
+    })
+    .unwrap();
+    assert_eq!(
+        ask(short.screen(&hosted, &classifiers, "ws", LIMIT)).decide(Some(&verdict)),
+        Outcome::Held
+    );
+    assert_eq!(
+        ask(mail.screen(&hosted, &classifiers, "ws2", LIMIT)).decide(Some(&verdict)),
+        Outcome::Held
+    );
+    let stricter = Classifiers::new(
+        Classifier::new(
+            Name::Jev,
+            "https://e".into(),
+            "m".into(),
+            Threshold::new(0.5).unwrap(),
+        ),
+        None,
+        "{}".into(),
+        Mode::Reject,
+    )
+    .unwrap();
+    assert_eq!(
+        ask(mail.screen(&hosted, &stricter, "ws", LIMIT)).decide(Some(&verdict)),
+        Outcome::Held
+    );
+    // No window past the last, no fallback the configuration does not have.
+    assert!(screened.request(3, Which::Primary).is_none());
+    assert!(screened.request(0, Which::Fallback).is_none());
+}
+
+#[test]
+fn thresholds_and_configurations_are_checked() {
+    for bad in [f64::NAN, f64::INFINITY, -0.1, 1.000_001] {
+        assert_eq!(Threshold::new(bad), None, "{bad}");
+    }
+    assert_eq!(Threshold::new(0.0).map(Threshold::get), Some(0.0));
+    assert_eq!(Threshold::new(1.0).map(Threshold::get), Some(1.0));
+    // The fallback is the other classifier; the questions are an object.
+    assert!(Classifiers::new(m(), Some(m()), "{}".into(), Mode::Reject).is_none());
+    for questions in ["[]", "x", "", "\"q\""] {
+        assert!(
+            Classifiers::new(m(), None, questions.into(), Mode::Reject).is_none(),
+            "{questions}"
         );
     }
-    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
-    let body = format!("{{\"x\":{deep},\"answers\":{{\"harm\":{{\"noul\":0.2}}}}}}");
-    assert_eq!(
-        read_answer(200, body.as_bytes(), "m", 0.7),
-        Answer::Unusable(Unusable::Invalid)
-    );
-    // An underflow reads as 0 in both (JSON.parse gives 0 too), and a score of 1e500 is invalid in both.
-    assert!(
-        matches!(read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":1e-500}}}", "m", 0.7), Answer::Scored(Score { spam, .. }) if spam == 0.0)
-    );
-    assert_eq!(
-        read_answer(200, b"{\"answers\":{\"harm\":{\"noul\":1e500}}}", "m", 0.7),
-        Answer::Unusable(Unusable::Invalid)
-    );
 }

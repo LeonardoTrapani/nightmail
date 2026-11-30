@@ -21,6 +21,18 @@
 //! - probationCopy (screened-html.ts:735) removes only bidi controls (U+202A to U+202E, U+2066 to U+2069): a probation
 //!   sender's ASCII text mail goes out as written, so the probation copy is the mail itself.
 //! - JSON.stringify writes ", \ and the C0 controls escaped (send::string_json) and every other character as it is.
+//!
+//! The flow must (what this module cannot enforce for it):
+//! - give [Screenable::new] only a send that send::owned accepted: that is what caps the body at 64 KiB (send.rs
+//!   MAX_BODY) and the text, subject and name at their schema lengths; this module bounds nothing itself.
+//! - treat an installation without a classifier configured as not Rust's: TypeScript answers required mail 503
+//!   CONTENT_SCREEN_UNAVAILABLE and records a skipped verdict for the rest (front-door.ts:316-329), which this module
+//!   does not do. A [Classifiers] exists only when one is configured.
+//! - give [Outcome::answer] the mail's id and the body send::Send::response_as(id, false) wrote for it, and nothing else.
+//! - persist [Outcome::row_flags] as they are and wake the dispatcher only when [Outcome::wakes] says so: send.rs's own
+//!   row writer (send.rs rows) writes "screened":true for simulated mail and must not be reused for held mail.
+//! - treat every transport oddity it cannot map exactly to a TypeScript outcome as [Unusable::Unreadable]: held, never a
+//!   reason to ask the fallback.
 
 use std::collections::HashSet;
 
@@ -206,105 +218,336 @@ impl<'a> Screenable<'a> {
         }
     }
 
-    /// Each window's request body, exactly as JSON.stringify({model, state, questions}) writes it (classifier.ts
-    /// jevQuestions, classifierState): required mail names its sender and subject whole, other mail cuts them at 100 and
-    /// 200 characters. `questions` is the questions object as JSON.stringify writes it, configuration like the model.
-    pub(crate) fn requests(
-        &self,
-        measure: &Measure,
-        model: &str,
-        questions: &str,
-        required: bool,
-    ) -> Vec<String> {
-        let (from, subject) = if required {
-            (self.from.as_str(), self.subject.as_str())
-        } else {
-            (cut(&self.from, 100), cut(&self.subject, 200))
+    /// The mail's screen under one configuration: decided at once when the policy does not screen it, refused when it
+    /// is over the limit, else the [Screen] whose windows are to be asked.
+    pub(crate) fn screen<'s>(
+        &'s self,
+        policy: &'s Policy,
+        classifiers: &'s Classifiers,
+        workspace: &'s str,
+        limit_bytes: usize,
+    ) -> Screening<'s, 'a> {
+        if !policy.screened {
+            return Screening::Decided(Outcome::Unscreened);
+        }
+        let measure = self.measure(limit_bytes);
+        if let Some(failure) = measure.too_large() {
+            return Screening::Refused(failure);
+        }
+        let mut screen = Screen {
+            mail: self,
+            windows: measure.windows,
+            policy,
+            classifiers,
+            workspace,
+            digest: String::new(),
         };
-        measure
-            .windows
+        let hash = Sha256::digest(screen.cache_preimage().as_bytes());
+        screen.digest = hash
             .iter()
-            .map(|(start, end)| {
-                let body = self.content.get(*start..*end).unwrap_or_default();
-                let mut out = String::from("{\"model\":");
-                string_json(&mut out, model);
-                out.push_str(",\"state\":{\"email\":{\"from\":");
-                string_json(&mut out, from);
-                out.push_str(",\"kind\":\"transactional\",\"subject\":");
-                string_json(&mut out, subject);
-                out.push_str(",\"body\":");
-                string_json(&mut out, body);
-                out.push_str(&format!(
-                    "}},\"signals\":{{\"recipients\":{}}}}},\"questions\":",
-                    self.mail.recipients
-                ));
-                out.push_str(questions);
-                out.push('}');
-                out
-            })
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                hex.push_str(&format!("{byte:02x}"));
+                hex
+            });
+        Screening::Ask(screen)
+    }
+}
+
+/// How a mail's screen begins.
+pub(crate) enum Screening<'s, 'a> {
+    /// Nothing to ask: the policy does not screen the mail ([Outcome::Unscreened]).
+    Decided(Outcome),
+    /// Over the limit (classifier.ts tooLarge), refused before any classifier is asked: a shared connection's as
+    /// send_admission refuses it, the mail's own connection's because the screen cannot read it (the vectors' oversizeByo).
+    Refused(Failure),
+    Ask(Screen<'s, 'a>),
+}
+
+/// One mail's screen: its windows, its policy, the workspace and the one configuration its requests, its cache key and
+/// its verdict all come from, so none of them can describe another mail, other settings or fewer windows.
+pub(crate) struct Screen<'s, 'a> {
+    mail: &'s Screenable<'a>,
+    /// Each window's byte range in the screen text.
+    windows: Vec<(usize, usize)>,
+    policy: &'s Policy,
+    classifiers: &'s Classifiers,
+    workspace: &'s str,
+    /// The cache key.
+    digest: String,
+}
+
+impl Screen<'_, '_> {
+    pub(crate) fn windows(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub(crate) fn classifiers(&self) -> &Classifiers {
+        self.classifiers
+    }
+
+    pub(crate) fn required(&self) -> bool {
+        self.policy.required
+    }
+
+    /// The verdict cache key (classifier.ts screenSnapshot): the digest a passing verdict stores.
+    pub(crate) fn cache_key(&self) -> &str {
+        &self.digest
+    }
+
+    /// Window \`window\`'s request body for the configuration's classifier \`which\`, exactly as
+    /// JSON.stringify({model, state, questions}) writes it (classifier.ts jevQuestions, classifierState): required mail
+    /// names its sender and subject whole, other mail cuts them at 100 and 200 characters. None past the last window or
+    /// for a fallback the configuration does not have.
+    pub(crate) fn request(&self, window: usize, which: Which) -> Option<String> {
+        let classifier = self.classifiers.get(which)?;
+        let (start, end) = *self.windows.get(window)?;
+        let mail = self.mail;
+        let (from, subject) = if self.policy.required {
+            (mail.from.as_str(), mail.subject.as_str())
+        } else {
+            (cut(&mail.from, 100), cut(&mail.subject, 200))
+        };
+        let body = mail.content.get(start..end)?;
+        let mut out = String::from("{\"model\":");
+        string_json(&mut out, &classifier.model);
+        out.push_str(",\"state\":{\"email\":{\"from\":");
+        string_json(&mut out, from);
+        out.push_str(",\"kind\":\"transactional\",\"subject\":");
+        string_json(&mut out, subject);
+        out.push_str(",\"body\":");
+        string_json(&mut out, body);
+        out.push_str(&format!(
+            "}},\"signals\":{{\"recipients\":{}}}}},\"questions\":",
+            mail.mail.recipients
+        ));
+        out.push_str(&self.classifiers.questions);
+        out.push('}');
+        Some(out)
+    }
+
+    /// Every window's request for \`which\`, in order.
+    pub(crate) fn requests(&self, which: Which) -> Vec<String> {
+        (0..self.windows())
+            .filter_map(|w| self.request(w, which))
             .collect()
     }
 
-    /// The verdict cache key's preimage (classifier.ts screenSnapshot): JSON.stringify([workspace, policyKey, required,
-    /// sender, kind, subject, text, html, raw, recipients]), the subject and text as sent.
-    pub(crate) fn cache_preimage(
-        &self,
-        workspace: &str,
-        key: &PolicyKey,
-        required: bool,
-    ) -> String {
+    /// The cache key's preimage: JSON.stringify([workspace, policyKey, required, sender, kind, subject, text, html, raw,
+    /// recipients]), the subject and text as sent; policyKey (classifier.ts policyKey) the question, the primary's name
+    /// and each classifier's endpoint, model and threshold, JevF's first.
+    pub(crate) fn cache_preimage(&self) -> String {
+        let mail = self.mail;
         let mut out = String::from("[");
-        string_json(&mut out, workspace);
+        string_json(&mut out, self.workspace);
         out.push_str(",[\"harm-v1\",");
-        string_json(&mut out, key.primary);
-        for provider in [&key.jevf, &key.jev] {
+        string_json(&mut out, self.classifiers.primary.name.as_str());
+        for name in [Name::JevF, Name::Jev] {
             out.push(',');
-            match provider {
-                Some(p) => {
+            match self.classifiers.named(name) {
+                Some(c) => {
                     out.push('[');
-                    string_json(&mut out, p.endpoint);
+                    string_json(&mut out, &c.endpoint);
                     out.push(',');
-                    string_json(&mut out, p.model);
+                    string_json(&mut out, &c.model);
                     out.push(',');
-                    out.push_str(&js_number(p.threshold));
+                    out.push_str(&js_number(c.threshold.0));
                     out.push(']');
                 }
                 None => out.push_str("null"),
             }
         }
-        out.push_str(if required { "],true," } else { "],false," });
-        string_json(&mut out, &self.sender);
+        out.push_str(if self.policy.required {
+            "],true,"
+        } else {
+            "],false,"
+        });
+        string_json(&mut out, &mail.sender);
         out.push_str(",\"transactional\",");
-        string_json(&mut out, self.mail.subject);
+        string_json(&mut out, mail.mail.subject);
         out.push(',');
-        string_json(&mut out, self.mail.text);
-        out.push_str(&format!(",null,null,{}]", self.mail.recipients));
+        string_json(&mut out, mail.mail.text);
+        out.push_str(&format!(",null,null,{}]", mail.mail.recipients));
         out
     }
 
-    /// The verdict's digest: the preimage's SHA-256 in lowercase hex (core/http.ts digest).
-    pub(crate) fn cache_key(&self, workspace: &str, key: &PolicyKey, required: bool) -> String {
-        let hash = Sha256::digest(self.cache_preimage(workspace, key, required).as_bytes());
-        hash.iter()
-            .fold(String::with_capacity(64), |mut hex, byte| {
-                hex.push_str(&format!("{byte:02x}"));
-                hex
-            })
+    /// The mail's verdict from exactly one answer per window, in window order (classifier.ts decisiveVerdict, reduced
+    /// from the first, 538-549): a flagged window wins over a clean one, else the higher score, the earlier on a tie.
+    /// None, so held, when any window has no score (TypeScript's Promise.all fails with it, flagged windows or not) or
+    /// the answers are not one per window.
+    pub(crate) fn verdict(&self, answers: Vec<Option<Score>>) -> Option<Verdict> {
+        if answers.len() != self.windows() {
+            return None;
+        }
+        let mut decisive: Option<Score> = None;
+        for window in answers {
+            let window = window?;
+            decisive = Some(match decisive {
+                None => window,
+                Some(a) => {
+                    let (flagged_a, flagged_b) = (a.flagged(), window.flagged());
+                    if flagged_a != flagged_b {
+                        if flagged_a { a } else { window }
+                    } else if a.spam >= window.spam {
+                        a
+                    } else {
+                        window
+                    }
+                }
+            });
+        }
+        Some(Verdict {
+            score: decisive?,
+            digest: self.digest.clone(),
+        })
+    }
+
+    /// The outcome: held without a verdict, or with a verdict of another mail, workspace or configuration (its digest is
+    /// not this screen's cache key); else rejected or passed as front-door.ts:375-411 decide (see [Outcome]).
+    pub(crate) fn decide(&self, verdict: Option<&Verdict>) -> Outcome {
+        let Some(verdict) = verdict.filter(|v| v.digest == self.digest) else {
+            return Outcome::Held;
+        };
+        let score = &verdict.score;
+        if score.flagged() && (self.policy.required || self.classifiers.mode == Mode::Reject) {
+            return Outcome::Rejected;
+        }
+        Outcome::Passed {
+            verdict: score.clone(),
+            digest: verdict.digest.clone(),
+            rules: self.policy.rules,
+            counted: self.policy.counted,
+        }
     }
 }
 
-/// classifier.ts policyKey: the question, the primary's name ("jev" or "jevf") and each classifier's endpoint, model
-/// and threshold, JevF's first; a verdict made under other settings is never reused.
-pub(crate) struct PolicyKey<'a> {
-    pub primary: &'a str,
-    pub jevf: Option<Provider<'a>>,
-    pub jev: Option<Provider<'a>>,
+/// A mail's verdict: its decisive score and the cache key it was made under, which is what the verdict cache keeps and
+/// what [Screen::decide] checks it against. Made only by [Screen::verdict].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Verdict {
+    score: Score,
+    digest: String,
 }
 
-pub(crate) struct Provider<'a> {
-    pub endpoint: &'a str,
-    pub model: &'a str,
-    pub threshold: f64,
+impl Verdict {
+    pub(crate) fn score(&self) -> &Score {
+        &self.score
+    }
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+// ----- The classifiers ---------------------------------------------------------------------------------------------
+
+/// A threshold as config.ts 232-233 accept one: a finite number from 0 to 1. Only [Threshold::new] makes one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Threshold(f64);
+
+impl Threshold {
+    pub(crate) fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && (0.0..=1.0).contains(&value)).then_some(Self(value))
+    }
+    pub(crate) fn get(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Name {
+    Jev,
+    JevF,
+}
+
+impl Name {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Name::Jev => "jev",
+            Name::JevF => "jevf",
+        }
+    }
+}
+
+/// One classifier as configured (config.ts 412-415): its name, endpoint, model and threshold.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Classifier {
+    name: Name,
+    endpoint: String,
+    model: String,
+    threshold: Threshold,
+}
+
+impl Classifier {
+    pub(crate) fn new(name: Name, endpoint: String, model: String, threshold: Threshold) -> Self {
+        Self {
+            name,
+            endpoint,
+            model,
+            threshold,
+        }
+    }
+    pub(crate) fn name(&self) -> Name {
+        self.name
+    }
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+    pub(crate) fn threshold(&self) -> Threshold {
+        self.threshold
+    }
+}
+
+/// Which of a configuration's classifiers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Which {
+    Primary,
+    Fallback,
+}
+
+/// The one screening configuration (config.ts screen): the primary, the fallback if any (the other classifier), the
+/// questions object as JSON.stringify writes it, and the mode. Requests, cache keys and verdicts are all made from it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Classifiers {
+    primary: Classifier,
+    fallback: Option<Classifier>,
+    questions: String,
+    mode: Mode,
+}
+
+impl Classifiers {
+    /// None when the fallback is not the other classifier, or the questions are not a JSON object.
+    pub(crate) fn new(
+        primary: Classifier,
+        fallback: Option<Classifier>,
+        questions: String,
+        mode: Mode,
+    ) -> Option<Self> {
+        let object = serde_json::from_str::<Value>(&questions).is_ok_and(|q| q.is_object());
+        let other = fallback.as_ref().is_none_or(|f| f.name != primary.name);
+        (object && other).then_some(Self {
+            primary,
+            fallback,
+            questions,
+            mode,
+        })
+    }
+    pub(crate) fn get(&self, which: Which) -> Option<&Classifier> {
+        match which {
+            Which::Primary => Some(&self.primary),
+            Which::Fallback => self.fallback.as_ref(),
+        }
+    }
+    fn named(&self, name: Name) -> Option<&Classifier> {
+        [Some(&self.primary), self.fallback.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|c| c.name == name)
+    }
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
 }
 
 /// What the screen reads of a mail, measured.
@@ -321,7 +564,7 @@ impl Measure {
     }
 
     /// The refusal of a mail over the limit (classifier.ts tooLarge), which send_admission reports for a shared
-    /// connection after every other rule. [Measure::refusal] says who is refused.
+    /// connection after every other rule; [Screenable::screen] says who is refused.
     pub(crate) fn too_large(&self) -> Option<Failure> {
         if self.screened_bytes <= self.limit_bytes {
             return None;
@@ -343,15 +586,6 @@ impl Measure {
             limit_bytes: self.limit_bytes,
         }])));
         Some(failure)
-    }
-}
-
-impl Measure {
-    /// The refusal of a mail over the limit when the policy screens it, on its own connection too (the screen cannot read
-    /// it: classifier.ts body, the vectors' oversizeByo); mail the policy does not screen is admitted as it is
-    /// (oversizeByoUnscreened). A shared connection's is refused the same way by send_admission, before the screen.
-    pub(crate) fn refusal(&self, policy: &Policy) -> Option<Failure> {
-        self.too_large().filter(|_| policy.screened)
     }
 }
 
@@ -484,19 +718,42 @@ pub(crate) fn policy(facts: &Facts, switches: &Switches) -> Policy {
 // ----- Answers -----------------------------------------------------------------------------------------------------
 
 /// A classifier's score for one window, with the model the verdict names and the threshold of the classifier that
-/// gave it.
+/// gave it. Made only by [read_answer], from an answer, under a configured [Threshold].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Score {
-    pub spam: f64,
-    pub model: String,
-    pub threshold: f64,
+    spam: f64,
+    model: String,
+    threshold: Threshold,
+}
+
+impl Score {
+    pub(crate) fn spam(&self) -> f64 {
+        self.spam
+    }
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+    pub(crate) fn threshold(&self) -> f64 {
+        self.threshold.0
+    }
+    /// Flagged at its classifier's threshold, not only above it (classifier.json thresholdApplied).
+    fn flagged(&self) -> bool {
+        self.spam >= self.threshold.0
+    }
 }
 
 /// An answer that is no score.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Unusable {
-    /// A 2xx without a valid score: not JSON, no answers.harm.noul, not a finite number in [0, 1], or past 32,768 bytes.
+    /// An answer TypeScript calls invalid too: over 32,768 bytes, a 204 or 205 (no body: jevQuestions returns null), or
+    /// a body that parses whose answers.harm.noul is not a finite number in [0, 1]. Fails over.
     Invalid,
+    /// A 2xx body within the cap that serde_json does not parse. JSON.parse might have read a score from it (an
+    /// overflowing number elsewhere is Infinity to it, a lone surrogate escape a string, deep nesting fine), and that
+    /// score might have rejected the mail at the primary's threshold, so the fallback is never asked: the mail is held
+    /// and the breaker counts it as an answer, never as an outage (classifier.ts 479-481, a failure that does not fail
+    /// over). Recorded as invalid, where TypeScript may have recorded ok.
+    Unreadable,
     /// Any status outside 200 to 299, a redirect included (never followed).
     Http(u16),
     /// No answer: the connection failed.
@@ -509,17 +766,19 @@ impl Unusable {
     /// The CONTENT_SCREEN_CALL outcome: invalid, http_<status>, network or timeout.
     pub(crate) fn outcome(self) -> String {
         match self {
-            Unusable::Invalid => "invalid".to_owned(),
+            Unusable::Invalid | Unusable::Unreadable => "invalid".to_owned(),
             Unusable::Http(status) => format!("http_{status}"),
             Unusable::Network => "network".to_owned(),
             Unusable::Timeout => "timeout".to_owned(),
         }
     }
     /// classifier.ts failoverEligible: the fallback is asked after a timeout, a network failure, an invalid answer, or
-    /// HTTP 401, 402, 403, 429, 451 or 500 and up. Anything else (another 3xx or 4xx) holds the mail.
+    /// HTTP 401, 402, 403, 429, 451 or 500 and up. Anything else (another 3xx or 4xx, an unreadable answer) holds the
+    /// mail.
     pub(crate) fn fails_over(self) -> bool {
         match self {
             Unusable::Invalid | Unusable::Network | Unusable::Timeout => true,
+            Unusable::Unreadable => false,
             Unusable::Http(status) => {
                 matches!(status, 401 | 402 | 403 | 429 | 451) || status >= 500
             }
@@ -548,23 +807,30 @@ impl Answer {
     }
 }
 
-/// One classifier answer (classifier.ts jevQuestions and ask): the HTTP status and the body bytes read (at most one past
-/// [ANSWER_BYTES]). The body is decoded as Buffer.toString does (invalid UTF-8 as U+FFFD) and parsed as JSON; the score
-/// is answers.harm.noul when it is a number in [0, 1]; the verdict names the answer's model when it matches
-/// ^[a-zA-Z0-9._:/-]{1,100}$, else `model`, the one asked.
+/// One answer of \`classifier\` (classifier.ts jevQuestions and ask): the HTTP status and the body bytes read (at most one
+/// past [ANSWER_BYTES]). The body is decoded as Buffer.toString does (invalid UTF-8 as U+FFFD) and parsed as JSON; the
+/// score is answers.harm.noul when it is a number in [0, 1], under the classifier's threshold; the verdict names the
+/// answer's model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the classifier's.
 ///
-/// One known difference, in the safe direction: a number anywhere in the answer past f64's range (1e500) is Infinity to
-/// JSON.parse, so TypeScript reads a score beside it, while serde_json refuses the whole answer and Rust holds the mail.
-/// So do a lone surrogate escape and nesting past 128 levels. Rust never scores an answer TypeScript would not.
-pub(crate) fn read_answer(status: u16, body: &[u8], model: &str, threshold: f64) -> Answer {
+/// Why a body serde_json parses is read exactly as JSON.parse reads it, for the two fields read: serde_json accepts a
+/// subset of what JSON.parse does (RFC 8259 exactly: the same four whitespace characters, no BOM, no trailing text, no
+/// leading zeros or bare points; it refuses numbers past f64's range, lone surrogate escapes and nesting past 128,
+/// which JSON.parse reads). Within that subset both give the same value: a repeated key is the last in both; numbers
+/// are correctly rounded in both (float_roundtrip); -0 is 0 to serde_json and -0 to JSON.parse, both 0 to every
+/// comparison and to JSON.stringify; an integer serde_json holds as u64 or i64 is outside [0, 1] unless it is 0 or 1;
+/// strings decode alike, after the same lossy UTF-8 decoding (WHATWG's, which Rust's from_utf8_lossy follows: one
+/// U+FFFD per maximal invalid subpart), and a model with U+FFFD fails the pattern in both. A body serde_json refuses is
+/// [Unusable::Unreadable], never a reason to ask the fallback.
+pub(crate) fn read_answer(status: u16, body: &[u8], classifier: &Classifier) -> Answer {
     if !(200..=299).contains(&status) {
         return Answer::Unusable(Unusable::Http(status));
     }
-    if body.len() > ANSWER_BYTES {
+    // A null body (Fetch's null body statuses): jevQuestions returns null without parsing anything.
+    if matches!(status, 204 | 205) || body.len() > ANSWER_BYTES {
         return Answer::Unusable(Unusable::Invalid);
     }
     let Ok(parsed) = serde_json::from_str::<Value>(&String::from_utf8_lossy(body)) else {
-        return Answer::Unusable(Unusable::Invalid);
+        return Answer::Unusable(Unusable::Unreadable);
     };
     let spam = parsed
         .get("answers")
@@ -583,8 +849,8 @@ pub(crate) fn read_answer(status: u16, body: &[u8], model: &str, threshold: f64)
     });
     Answer::Scored(Score {
         spam,
-        model: named.unwrap_or(model).to_owned(),
-        threshold,
+        model: named.unwrap_or(&classifier.model).to_owned(),
+        threshold: classifier.threshold,
     })
 }
 
@@ -757,31 +1023,6 @@ pub(crate) enum Mode {
     Flag,
 }
 
-/// The mail's verdict from its windows in order (classifier.ts decisiveVerdict, reduced from the first): a flagged
-/// window wins over a clean one, else the higher score, the earlier on a tie. None when any window has no score:
-/// TypeScript's Promise.all fails with it and the mail is held, flagged windows or not.
-pub(crate) fn verdict(windows: impl IntoIterator<Item = Option<Score>>) -> Option<Score> {
-    let mut decisive: Option<Score> = None;
-    for window in windows {
-        let window = window?;
-        decisive = Some(match decisive {
-            None => window,
-            Some(a) => {
-                let (flagged_a, flagged_b) =
-                    (a.spam >= a.threshold, window.spam >= window.threshold);
-                if flagged_a != flagged_b {
-                    if flagged_a { a } else { window }
-                } else if a.spam >= window.spam {
-                    a
-                } else {
-                    window
-                }
-            }
-        });
-    }
-    decisive
-}
-
 /// What a mail's verdict becomes (front-door.ts screenOutgoingAtAccept, 359-412).
 ///
 /// TypeScript stores screened = false only for held mail (front-door.ts:397-403, 456 screened: !heldForScreen), and
@@ -807,26 +1048,6 @@ pub(crate) enum Outcome {
     /// Not screened at all (policy.screened false: bring-your-own without screen: true): admitted with screened = true
     /// and no verdict, never asked, no screen in the receipt, and woken.
     Unscreened,
-}
-
-/// A mail's outcome: `verdict` from [verdict] (nothing when a window has no score, or none was asked), `digest` its
-/// cache key. A mail the policy does not screen is [Outcome::Unscreened] whatever it is given.
-pub(crate) fn decide(verdict: Option<Score>, policy: &Policy, mode: Mode, digest: &str) -> Outcome {
-    if !policy.screened {
-        return Outcome::Unscreened;
-    }
-    let Some(verdict) = verdict else {
-        return Outcome::Held;
-    };
-    if verdict.spam >= verdict.threshold && (policy.required || mode == Mode::Reject) {
-        return Outcome::Rejected;
-    }
-    Outcome::Passed {
-        verdict,
-        digest: digest.to_owned(),
-        rules: policy.rules,
-        counted: policy.counted,
-    }
 }
 
 /// The row's screened and count_screened (front-door.ts:456).
@@ -900,23 +1121,25 @@ impl Outcome {
         Some(out)
     }
 
-    /// The answer: the 202 body (`unscreened` is the send's own, send::Send::response_as(id, false), with screen added
-    /// after simulated for a pass), or the 422 refusal; 500 INTERNAL_ERROR when a pass is given a body without
-    /// "simulated":false.
-    pub(crate) fn answer(&self, unscreened: &str) -> Result<String, Failure> {
-        const SIMULATED: &str = "\"simulated\":false";
+    /// The answer: the 202 body, or the 422 refusal. \`unscreened\` must be the body send::Send::response_as(id, false)
+    /// wrote for this mail: the receipt, then its warnings. It is checked against the receipt this module writes for
+    /// \`id\` (the insertion point is found by structure, never by searching the body, so no text in it can move it), and
+    /// anything else is 500 INTERNAL_ERROR.
+    pub(crate) fn answer(&self, id: &str, unscreened: &str) -> Result<String, Failure> {
+        let mut receipt = String::from("{\"id\":");
+        string_json(&mut receipt, id);
+        receipt.push_str(",\"status\":\"queued\",\"simulated\":false");
+        let rest = unscreened.strip_prefix(&receipt).filter(|rest| {
+            *rest == "}" || (rest.starts_with(",\"warnings\":[") && rest.ends_with("]}"))
+        });
+        let Some(rest) = rest else {
+            return Err(Failure::internal());
+        };
         match self {
             Outcome::Held | Outcome::Unscreened => Ok(unscreened.to_owned()),
-            Outcome::Passed { .. } => {
-                // Not a live receipt's body: never patched into something else.
-                let Some(at) = unscreened.find(SIMULATED) else {
-                    return Err(Failure::internal());
-                };
-                let (receipt, rest) = unscreened.split_at(at + SIMULATED.len());
-                Ok(format!(
-                    "{receipt},\"screen\":{{\"status\":\"passed\"}}{rest}"
-                ))
-            }
+            Outcome::Passed { .. } => Ok(format!(
+                "{receipt},\"screen\":{{\"status\":\"passed\"}}{rest}"
+            )),
             Outcome::Rejected => Err(Failure::known(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "CONTENT_REJECTED_SPAM",
