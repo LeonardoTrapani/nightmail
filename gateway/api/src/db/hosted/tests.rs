@@ -8,7 +8,12 @@ use super::*;
 fn every_statements_placeholders_are_the_manifests() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/hosted/manifest.json");
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // Of the recorded grant's, the ones this mode runs (an agent token's are not its).
+    let recorded = manifest["recordedGrant"]["statements"].as_array().unwrap();
+    let ran = |entry: &&Value| grants().iter().any(|ours| entry["name"] == ours.name);
+    let granted: Vec<Value> = recorded.iter().filter(ran).cloned().collect();
     let lists = [
+        (&granted, grants().to_vec()),
         (
             manifest["statements"].as_array().unwrap(),
             statements().to_vec(),
@@ -59,7 +64,11 @@ fn every_statements_placeholders_are_the_manifests() {
 /// trailing line ending is left.
 #[test]
 fn a_statement_is_its_files_text_without_the_header() {
-    for statement in statements().into_iter().chain(side_effects()) {
+    let every = statements()
+        .into_iter()
+        .chain(side_effects())
+        .chain(grants());
+    for statement in every {
         let path = format!(
             "{}/fixtures/hosted/statements/{}.sql",
             env!("CARGO_MANIFEST_DIR"),
