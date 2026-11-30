@@ -751,6 +751,83 @@ fn every_refusal_is_typescripts_own_answer() {
     }
 }
 
+/// Hand-derived from admission.ts's RAMP_LIMIT_REACHED, not recorded: the fixture has no malformed decision. A missing or
+/// null number is what TypeScript makes of it; any other that is not whole is a 500.
+#[test]
+fn a_malformed_ramp_decision_is_typescripts_or_a_500() {
+    let file = fixture("refusals.json");
+    let row = |variant: &str| {
+        let rows = file["rows"].as_array().unwrap();
+        let mut named = rows
+            .iter()
+            .filter(|row| row["code"] == "RAMP_LIMIT_REACHED" && row["variant"] == variant);
+        named.next().unwrap()["decision"]
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    let answered = |decision: &Map<String, Value>| {
+        let refused = refusal::refusal(decision, &production(), None);
+        let body: Value =
+            serde_json::from_str(&refused.failure.body(&RequestId::from_u128(1))).unwrap();
+        let note = refused.note.map(|(code, _)| code);
+        (
+            refused.failure.status.as_u16(),
+            body["error"]["details"][0].clone(),
+            note,
+        )
+    };
+    let (now, later) = (row("now"), row("scheduled, over the day"));
+    for (base, name, key) in [
+        (&now, "used", "usedThisHour"),
+        (&now, "fits", "fitsNow"),
+        (&now, "marketing", "requested"),
+        (&later, "used", "usedThisHour"),
+        (&later, "fits", "fitsNow"),
+        (&later, "marketing", "requested"),
+    ] {
+        let whole = answered(base).1;
+        let zero = ["fits", "marketing"].contains(&name);
+        // Missing: 0 by ??, else the key is not written.
+        let mut decision = base.clone();
+        decision.remove(name);
+        let mut expected = whole.clone();
+        match zero {
+            true => expected[key] = 0.into(),
+            false => {
+                expected.as_object_mut().unwrap().remove(key);
+            }
+        }
+        assert_eq!(answered(&decision), (429, expected, None), "{name} missing");
+        // Null: 0 by ??, else written as it is.
+        decision.insert(name.into(), Value::Null);
+        let mut expected = whole;
+        expected[key] = if zero { 0.into() } else { Value::Null };
+        assert_eq!(answered(&decision), (429, expected, None), "{name} null");
+        for odd in [json!(1.5), json!("1"), json!(true), json!([]), json!({})] {
+            decision.insert(name.into(), odd.clone());
+            let refused = (500, Value::Null, Some("ADMISSION_REFUSAL_UNREADABLE"));
+            assert_eq!(answered(&decision), refused, "{name} {odd}");
+        }
+    }
+    // In the message, or the step itself: TypeScript throws, or writes "undefined".
+    for (base, name) in [
+        (&now, "step"),
+        (&now, "steps"),
+        (&now, "cap"),
+        (&now, "resetAt"),
+        (&later, "backlog"),
+        (&later, "budget"),
+    ] {
+        for odd in [None, Some(Value::Null), Some(json!(1.5)), Some(json!("1"))] {
+            let mut decision = base.clone();
+            decision.remove(name);
+            decision.extend(odd.map(|odd| (name.to_owned(), odd)));
+            assert_eq!(answered(&decision).0, 500, "{name}");
+        }
+    }
+}
+
 /// Every ineligible-recipient row, as both the eligibility statement and the admission's column give it.
 #[test]
 fn every_ineligible_recipient_is_typescripts_own_answer() {

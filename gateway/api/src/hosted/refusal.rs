@@ -464,8 +464,13 @@ fn ramp_limit(d: &Map<String, Value>) -> Option<Failure> {
     let whole = |name: &str| d.get(name)?.as_i64();
     let (opens, _) = reset_at(d.get("resetAt")?.as_str()?)?;
     let cap = whole("cap")?;
-    let fits = whole("fits").unwrap_or(0);
-    let asked = whole("marketing").unwrap_or(0);
+    // Missing or null as TypeScript reads it (0); anything else that is not a whole number is not send_admission's.
+    let or_none = |name: &str| match d.get(name) {
+        None | Some(Value::Null) => Some(0),
+        Some(value) => value.as_i64(),
+    };
+    let fits = or_none("fits")?;
+    let asked = or_none("marketing")?;
     let ramping = format!(
         "still ramping up (step {} of {})",
         whole("step")?,
@@ -502,19 +507,25 @@ fn ramp_limit(d: &Map<String, Value>) -> Option<Failure> {
             count(whole("backlog")?)
         )
     };
-    let number = |name: &str| Member::Value(d.get(name).cloned().unwrap_or_default());
-    let mut details = vec![
-        ("step", number("step")),
-        ("steps", number("steps")),
-        ("ceilingPerHour", number("cap")),
-        ("usedThisHour", number("used")),
-        ("fitsNow", Member::Value(fits.into())),
-        ("requested", Member::Value(asked.into())),
-        ("stepOpensAt", text(&opens)),
-    ];
+    // As JSON.stringify writes the decision's own: nothing for a missing one, null for null.
+    let own = |key: &'static str, name: &str| match d.get(name) {
+        None => Some(None),
+        Some(value) if value.is_null() || value.as_i64().is_some() => {
+            Some(Some((key, Member::Value(value.clone()))))
+        }
+        Some(_) => None,
+    };
+    let mut details = Vec::new();
+    details.extend(own("step", "step")?);
+    details.extend(own("steps", "steps")?);
+    details.extend(own("ceilingPerHour", "cap")?);
+    details.extend(own("usedThisHour", "used")?);
+    details.push(("fitsNow", Member::Value(fits.into())));
+    details.push(("requested", Member::Value(asked.into())));
+    details.push(("stepOpensAt", text(&opens)));
     if scheduled {
-        details.push(("scheduledBacklog", number("backlog")));
-        details.push(("dailyBudget", number("budget")));
+        details.extend(own("scheduledBacklog", "backlog")?);
+        details.extend(own("dailyBudget", "budget")?);
     }
     Some(Failure {
         retryable: true,
