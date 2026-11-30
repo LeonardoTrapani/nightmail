@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::admit::{self, Note, truthy};
 use crate::auth::{self, KeyRow};
@@ -21,10 +21,10 @@ use crate::classify::{self, Call, CallRecord, Client, Loaded, Screened};
 use crate::clock;
 use crate::config;
 use crate::db::Database;
-use crate::db::hosted::{Admitted, Admitting, Scope, Unwritten};
+use crate::db::hosted::{Admitted, Admitting, Approval, Scope, Statements, Unwritten};
 use crate::log;
 use crate::respond::{Failure, RequestId};
-use crate::screen::{Facts, Outcome, Policy, Screenable, Switches, policy};
+use crate::screen::{Facts, Outcome, Policy, Screenable, Screening, Switches, Which, policy};
 use crate::send::{self, Send};
 
 mod refusal;
@@ -35,10 +35,38 @@ pub use settings::Settings;
 /// The path, which Idempotency-Key claims are scoped to.
 const PATH: &str = "/v1/emails/send";
 
+/// What a request's statements may wait for in all before it ends: twelve seconds for the flow's, two for the claim's
+/// release, one for what a daily limit queues.
+const STATEMENTS: Duration = Duration::from_secs(12);
+const RELEASE: Duration = Duration::from_secs(2);
+const SIDE_EFFECTS: Duration = Duration::from_secs(1);
+/// No request is worked on for longer than this, its body read, whatever the settings.
+const CAP: Duration = Duration::from_secs(30);
+/// More than the classifier's own deadlines add up to, so that they end a screen, and this only one that they did not.
+const SLACK: Duration = Duration::from_millis(500);
+/// The longest one classifier waits: classify.rs's DEADLINE, which also caps the primary's.
+const CLASSIFIER: Duration = Duration::from_millis(500);
+/// Windows asked at once (classify.rs WINDOW_CONCURRENCY), the bytes of a window, and those a later one adds (screen.rs).
+const AT_ONCE: usize = 4;
+const WINDOW: usize = 8000;
+const FURTHER: usize = 8000 - 256;
+
+/// The classifier's worst case for one mail: every window of the longest text that is screened, four at a time, each the
+/// primary's wait and then the fallback's when there is one.
+fn screening(limit_bytes: usize, fallback: bool) -> Duration {
+    let bytes = limit_bytes.min(send::MAX_BODY);
+    let windows = 1 + bytes.saturating_sub(WINDOW).div_ceil(FURTHER);
+    let rounds = u32::try_from(windows.div_ceil(AT_ONCE)).unwrap_or(u32::MAX);
+    let each = if fallback { CLASSIFIER * 2 } else { CLASSIFIER };
+    (each.saturating_mul(rounds) + SLACK).min(CAP)
+}
+
 /// What the mode runs on: its settings and the classifier.
 pub struct Hosted {
     settings: Settings,
     screener: Screener,
+    /// How long a screen is waited for; past it the mail is held.
+    screening: Duration,
 }
 
 /// Who screens: the classifier client, or a test's own answers.
@@ -51,12 +79,39 @@ enum Screener {
 impl Screener {
     async fn screen(&self, mail: &Screenable<'_>, policy: &Policy, call: &Call<'_>) -> Screened {
         match self {
+            // Dropped with the wait for it: its requests' sockets go with it.
             Screener::Client(client) => client.screen(mail, policy, call).await,
             #[cfg(test)]
             Screener::Scripted(script) => {
                 script.held().await;
                 script.screen(mail, policy, call)
             }
+        }
+    }
+}
+
+impl Screener {
+    fn classifier(&self) -> &classify::Settings {
+        match self {
+            Screener::Client(client) => client.settings(),
+            #[cfg(test)]
+            Screener::Scripted(script) => script.classifier(),
+        }
+    }
+
+    /// The outcome of a screen no longer waited for: what the screen module makes of no verdict, so held.
+    fn held(
+        &self,
+        mail: &Screenable<'_>,
+        policy: &Policy,
+        call: &Call<'_>,
+        limit_bytes: usize,
+    ) -> Result<Outcome, Failure> {
+        let classifiers = self.classifier().classifiers();
+        match mail.screen(policy, classifiers, call.workspace, limit_bytes) {
+            Screening::Ask(screen) => Ok(screen.decide(None)),
+            Screening::Decided(outcome) => Ok(outcome),
+            Screening::Refused(failure) => Err(failure),
         }
     }
 }
@@ -122,7 +177,7 @@ struct Queued {
 /// One request: what every step needs.
 struct Request<'a> {
     hosted: &'a Hosted,
-    db: &'a Database,
+    db: &'a Statements<'a>,
     send: &'a Send,
     mail: Screenable<'a>,
     /// The email's id, made before the classifier is asked (its records name it).
@@ -157,19 +212,28 @@ impl Hosted {
             log::write("error", fields);
         }
         let client = Client::new(classifier).ok_or(config::Invalid("NIGHTMAIL_RS_SENDS"))?;
-        Ok(Some(Self {
-            settings,
-            screener: Screener::Client(Box::new(client)),
-        }))
+        Ok(Some(Self::of(settings, Screener::Client(Box::new(client)))))
     }
 
     /// A test's own screen answers.
     #[cfg(test)]
     pub(crate) fn scripted(settings: Settings, script: tests::Script) -> Self {
+        Self::of(settings, Screener::Scripted(script))
+    }
+
+    fn of(settings: Settings, screener: Screener) -> Self {
+        let fallback = screener.classifier().classifiers().get(Which::Fallback);
         Self {
+            screening: screening(settings.limit_bytes, fallback.is_some()),
             settings,
-            screener: Screener::Scripted(script),
+            screener,
         }
+    }
+
+    /// When the request is no longer worked on towards an admission: the classifier's worst case and the statements'
+    /// budget, capped so that what follows a stop still ends within [CAP].
+    fn flow(&self) -> Duration {
+        (self.screening + STATEMENTS).min(CAP - RELEASE - SIDE_EFFECTS)
     }
 
     /// Whether a test's screen was asked.
@@ -201,6 +265,8 @@ impl Hosted {
         send: &Send,
         request_id: &RequestId,
     ) -> Answer {
+        let started = Instant::now();
+        let statements = db.within(STATEMENTS, started + self.flow());
         let mut steps = Steps::default();
         let ended = |steps: Steps, workspace, result| Answer {
             workspace,
@@ -212,7 +278,7 @@ impl Hosted {
         let credential = steps
             .time(
                 "budget-db",
-                db.hosted_credential(owned.rate_limit, key_hash, gate),
+                statements.hosted_credential(owned.rate_limit, key_hash, gate),
             )
             .await;
         let credential = match credential {
@@ -230,9 +296,10 @@ impl Hosted {
             Err(failure) => return ended(steps, None, Err(failure)),
         };
         if let Some(grant) = &key.grant_id {
-            match db.hosted_approval(owned, &key, grant).await {
-                Ok(true) => {}
-                Ok(false) => return ended(steps, None, Err(auth::approval_ended())),
+            let approval = statements.hosted_approval(owned, &key.workspace_id, grant);
+            match approval.await {
+                Ok(Some(approval)) if manages(&approval, &key) => {}
+                Ok(_) => return ended(steps, None, Err(auth::approval_ended())),
                 Err(failure) => return ended(steps, None, Err(failure)),
             }
         }
@@ -246,7 +313,7 @@ impl Hosted {
         let millis = u64::try_from(clock::unix_ms()).unwrap_or_default();
         let request = Request {
             hosted: self,
-            db,
+            db: &statements,
             send,
             mail,
             email: send::email_id(millis, uuid::Uuid::new_v4().into_bytes()),
@@ -255,7 +322,10 @@ impl Hosted {
         };
         if let Some(scope) = request.scope() {
             let hash = send.hash();
-            match steps.time("claim-db", db.hosted_claim(scope, &hash)).await {
+            match steps
+                .time("claim-db", statements.hosted_claim(scope, &hash))
+                .await
+            {
                 // Not released: whether it was made is not known, or it is another request's.
                 Err(failure) => return ended(steps, Some(workspace), Err(failure)),
                 Ok(Some(state)) => {
@@ -273,9 +343,12 @@ impl Hosted {
             },
             Err(stopped) => {
                 // idempotent's catch: whatever ended the request after its claim frees it, if it has no result.
+                // Its own wait, kept back from the flow's: a claim that cannot be freed within it stays pending, as when
+                // TypeScript's release fails (idempotency.ts:131).
                 if let Some(scope) = request.scope() {
+                    let release = db.within(RELEASE, Instant::now() + RELEASE);
                     steps
-                        .time("release-db", db.hosted_release(scope))
+                        .time("release-db", release.hosted_release(scope))
                         .await
                         .unwrap_or_default();
                 }
@@ -298,6 +371,7 @@ impl Hosted {
     /// app.ts onError for a send refused at the daily limit, before the answer is written and never its failure:
     /// limitReached (the workspace's notice), then dailyLimitAlert (the operators' card, only with their webhook set).
     async fn limit_reached(&self, db: &Database, workspace: &str) {
+        let db = db.within(SIDE_EFFECTS, Instant::now() + SIDE_EFFECTS);
         if db.hosted_limit_notice(workspace).await.is_err() {
             unqueued("NOTICE_NOT_QUEUED", "limit_reached", workspace);
         }
@@ -323,6 +397,14 @@ fn unqueued(code: &str, kind: &str, workspace: &str) {
         ("kind", kind.into()),
     ];
     log::write("warn", fields);
+}
+
+/// auth/keys.ts bearerActor of a key an approval made: the approval acts in the key's workspace, and its person's role
+/// leaves it manage (oidc-resource.ts rolePermissions: an owner or admin every permission, a member read and send).
+fn manages(approval: &Approval, key: &KeyRow) -> bool {
+    approval.workspace == key.workspace_id
+        && matches!(approval.role.as_str(), "owner" | "admin")
+        && approval.permissions.iter().any(|held| held == "manage")
 }
 
 /// core/idempotency.ts replay, then routes.ts's SingleReceipt of the stored receipt with fresh warnings.
@@ -481,7 +563,8 @@ impl Request<'_> {
     }
 
     /// front-door.ts screenOutgoingAtAccept: the classifier, then on a rejection on a shared connection its count, then
-    /// the call records, each best effort. The screen's lines are the client's.
+    /// the call records, each best effort. The screen's lines are the client's; a screen no longer waited for, which its own
+    /// deadlines end sooner, has neither lines nor records, and its mail is held.
     async fn screened(&self, content: &Policy, region: &str) -> Result<Outcome, Failure> {
         let workspace = self.key.workspace_id.as_str();
         let call = Call {
@@ -489,11 +572,19 @@ impl Request<'_> {
             email_id: &self.email,
             region,
         };
-        let screened = self
-            .hosted
-            .screener
-            .screen(&self.mail, content, &call)
-            .await;
+        let screener = &self.hosted.screener;
+        let asked = screener.screen(&self.mail, content, &call);
+        let screened = match timeout(self.hosted.screening, asked).await {
+            Ok(screened) => screened,
+            Err(_) => {
+                let limit = self.hosted.settings.limit_bytes;
+                Screened {
+                    result: screener.held(&self.mail, content, &call, limit),
+                    records: Vec::new(),
+                    logs: Vec::new(),
+                }
+            }
+        };
         // Too large for the screen: TypeScript throws it before anything is recorded.
         let outcome = screened.result?;
         let rejected = outcome.row_flags().is_none();
@@ -644,6 +735,10 @@ struct Route<'a> {
 
 impl<'a> Route<'a> {
     /// None when it is not what send_admission writes for a Hosted mail: a region, and a connection of a kind known here.
+    /// Then 500, and nothing admitted, deliberately stricter than TypeScript, which reads no kind, or one it does not know,
+    /// as not shared (front-door.ts screenOutgoingAtAccept: `conn?.kind === 'shared'`) and admits such a mail unscreened.
+    /// No database writes one (send_admission refuses a Hosted mail without a connection, CONNECTION_REQUIRED, and
+    /// provider_connections.kind is checked shared or byo). Not a difference to fix toward TypeScript without a decision.
     fn of(decision: &'a Map<String, Value>) -> Option<Self> {
         let mail = decision.get("mails")?.as_array()?.first()?.as_object()?;
         let connection = mail.get("connection")?.as_object()?;

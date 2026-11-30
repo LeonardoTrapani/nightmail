@@ -58,6 +58,10 @@ impl Script {
         }
     }
 
+    pub(super) fn classifier(&self) -> &classify::Settings {
+        &self.classifier
+    }
+
     pub(super) async fn held(&self) {
         if let Some(hold) = &self.hold {
             hold.entered.notify_one();
@@ -166,7 +170,19 @@ pub(crate) fn deployed(file: &str) -> Vars {
 }
 
 pub(crate) fn loaded(vars: &Vars) -> Result<Option<Settings>, Invalid> {
-    Settings::load(&|name: &str| vars.get(name).map(OsString::from), true)
+    load_in(vars, "postgres://localhost/db", true, false)
+}
+
+/// In a build that embeds the approval's statement or not, and is a lab's or not.
+fn load_in(
+    vars: &Vars,
+    database: &str,
+    approval: bool,
+    lab_build: bool,
+) -> Result<Option<Settings>, Invalid> {
+    let env = |name: &str| vars.get(name).map(OsString::from);
+    let database = database.parse().unwrap();
+    Settings::load_as(&env, Some(&database), approval, lab_build)
 }
 
 pub(crate) fn production() -> Settings {
@@ -349,8 +365,144 @@ fn each_rule_that_stops_the_start_names_its_variable() {
             refused(&[(name, Some(value))], name);
         }
     }
-    let database = Settings::load(&env(&[("NIGHTMAIL_RS_SENDS", settings::MODE)]), false);
+    let vars = env(&[("NIGHTMAIL_RS_SENDS", settings::MODE)]);
+    let database = Settings::load_as(&vars, None, true, false);
     assert_eq!(database.unwrap_err().0, "NIGHTMAIL_RS_SENDS");
+}
+
+/// The mode starts only with the approval's statement embedded, and it is embedded once the fixtures hold it.
+#[test]
+fn without_the_approvals_statement_the_mode_does_not_start() {
+    let path = format!(
+        "{}/fixtures/hosted/statements/approval.sql",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let recorded = std::fs::read_to_string(path).ok();
+    assert_eq!(crate::db::hosted::APPROVAL, recorded.as_deref());
+    let vars = deployed("policy-prod.json");
+    let without = load_in(&vars, "postgres://localhost/db", false, false);
+    assert_eq!(without.unwrap_err().0, "NIGHTMAIL_RS_SENDS");
+    let env = |name: &str| vars.get(name).map(OsString::from);
+    let started = Settings::load(&env, Some(&"postgres://localhost/db".parse().unwrap()));
+    assert_eq!(started.is_ok(), recorded.is_some());
+}
+
+/// A lab build starts on this machine alone, and never with a Hosted installation's account.
+#[test]
+fn a_lab_build_starts_only_on_this_machine() {
+    const LOCAL: &str = "postgres://localhost/db";
+    let lab = |change: &[(&str, Option<&str>)], database: &str| {
+        let mut vars = deployed("policy-prod.json");
+        vars.insert("PUBLIC_URL".into(), "http://127.0.0.1:8787".into());
+        vars.remove("PREVIOUS_PUBLIC_URLS");
+        vars.insert(
+            "NIGHTMAIL_PLATFORM_AWS_ACCOUNT".into(),
+            "111122223333".into(),
+        );
+        for (name, value) in change {
+            match value {
+                Some(value) => vars.insert((*name).to_owned(), (*value).to_owned()),
+                None => vars.remove(*name),
+            };
+        }
+        // Not a lab build: none of it is asked.
+        assert!(load_in(&vars, database, true, false).is_ok(), "{change:?}");
+        load_in(&vars, database, true, true)
+            .err()
+            .map(|error| error.0)
+    };
+    for database in [LOCAL, "postgres://127.0.0.1:5432/db", "postgres://[::1]/db"] {
+        assert_eq!(lab(&[], database), None, "{database}");
+    }
+    let previous = [("PREVIOUS_PUBLIC_URLS", Some("https://localhost:8443"))];
+    assert_eq!(lab(&previous, LOCAL), None);
+    for (name, value) in [
+        ("PUBLIC_URL", Some("https://nightmail.dev")),
+        ("PUBLIC_URL", Some("https://lab.example.org")),
+        ("PREVIOUS_PUBLIC_URLS", Some("https://bane.mx")),
+        (
+            "PREVIOUS_PUBLIC_URLS",
+            Some("https://localhost,https://old.example.org"),
+        ),
+        ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", None),
+        ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", Some("")),
+        ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", Some("11112222333")),
+        ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", Some("11112222333x")),
+        ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", Some("009882681002")),
+        ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", Some("905840579680")),
+    ] {
+        assert_eq!(lab(&[(name, value)], LOCAL), Some(name), "{value:?}");
+    }
+    for database in [
+        "postgres://db.example/db",
+        "postgres://localhost,db.example/db",
+        "postgres://localhost.example/db",
+        "postgres://192.0.2.1/db",
+        "postgres://localhost/db?hostaddr=192.0.2.1",
+        "postgres:///db?host=/var/run",
+        "postgres:///db",
+    ] {
+        assert_eq!(lab(&[], database), Some("DATABASE_URL"), "{database}");
+    }
+}
+
+/// The accounts a lab build refuses are the deployments' own, and every account the policy files name.
+#[test]
+fn the_hosted_accounts_are_the_deployments() {
+    let read = |path: &str| {
+        std::fs::read_to_string(format!("{}/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    };
+    for (at, file) in ["wrangler.prod.jsonc", "wrangler.dev.jsonc"]
+        .iter()
+        .enumerate()
+    {
+        let account = format!(
+            "\"NIGHTMAIL_PLATFORM_AWS_ACCOUNT\": \"{}\"",
+            settings::HOSTED_ACCOUNTS[at]
+        );
+        assert!(
+            read(&format!("../../api/{file}")).contains(&account),
+            "{file}"
+        );
+    }
+    for file in ["policy-prod.json", "policy-dev.json"] {
+        let text = read(&format!("fixtures/hosted/{file}"));
+        for quoted in text.split('"') {
+            let account = quoted.len() == 12 && quoted.bytes().all(|b| b.is_ascii_digit());
+            assert!(
+                !account || settings::HOSTED_ACCOUNTS.contains(&quoted),
+                "{file}: {quoted}"
+            );
+        }
+    }
+}
+
+/// The bound of the whole flow, from the settings it starts with (PARITY.md states it).
+#[test]
+fn the_flows_bound_is_the_classifiers_worst_case_and_the_statements_budget() {
+    let seconds = |tenths: u64| Duration::from_millis(tenths * 100);
+    for (limit, fallback, screening_tenths, whole) in [
+        (65_536, true, 35, 185),
+        (65_536, false, 20, 170),
+        // The largest limit: a body is never over 64 KiB, so nine windows again.
+        (262_144, true, 35, 185),
+        (262_144, false, 20, 170),
+        // The smallest: one window.
+        (4096, true, 15, 165),
+        (4096, false, 10, 160),
+    ] {
+        let screened = screening(limit, fallback);
+        assert_eq!(screened, seconds(screening_tenths), "{limit} {fallback}");
+        let mut settings = production();
+        settings.limit_bytes = limit;
+        let mut hosted = Hosted::scripted(settings, Script::new("reject", &["0.01"]));
+        assert_eq!(hosted.screening, screening(limit, false));
+        hosted.screening = screened;
+        assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, seconds(whole));
+        hosted.screening = CAP;
+        assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, CAP);
+    }
+    assert_eq!(STATEMENTS + RELEASE + SIDE_EFFECTS, Duration::from_secs(15));
 }
 
 #[test]

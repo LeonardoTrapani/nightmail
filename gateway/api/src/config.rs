@@ -186,7 +186,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         }
     }
     let connection = Connection::load(&env)?;
-    let hosted = hosted::Settings::load(&env, connection.is_some())?;
+    let hosted =
+        hosted::Settings::load(&env, connection.as_ref().map(|database| &database.postgres))?;
     let sends = hosted.is_none() && sends(&env, connection.is_some())?;
     Ok(connection.map(|connection| Owned {
         connection,

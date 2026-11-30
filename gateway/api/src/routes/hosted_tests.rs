@@ -9,16 +9,17 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, advance, sleep, timeout};
 use tokio_postgres::types::Type;
 
 use super::tests::{Cells, Options, Server, jsonb, nothing, read, row, sent_as, serve_on, text};
 use crate::auth::digest;
-use crate::db::hosted::{side_effects, statements};
-use crate::db::tests::{Reply, Seen, stand_in};
-use crate::db::{GRANT_GET_EMAIL, Statement};
+use crate::db::Statement;
+use crate::db::hosted::{approval, side_effects, statements};
+use crate::db::tests::{Connected, Reply, Seen, stand_in, stand_in_each};
 use crate::hosted::tests::{Hold, Script, case, deployed, fixture, loaded, production, vectors};
 use crate::hosted::{Hosted, Settings};
 use crate::proxy::tests::{WAIT, exchange, values};
@@ -134,7 +135,7 @@ fn name(seen: &Seen) -> String {
         return String::from_utf8(text.to_vec()).unwrap();
     }
     let every = statements().into_iter().chain(side_effects());
-    for statement in every.chain([&GRANT_GET_EMAIL]) {
+    for statement in every.chain(approval()) {
         if seen
             .parse
             .starts_with(format!("\0{}\0", statement.sql).as_bytes())
@@ -972,7 +973,27 @@ async fn a_key_an_approval_made_is_finished_here() {
             Some("g1"),
         )])
     };
-    let active = || row(vec![vec![("email_id", Type::TEXT, None)]]);
+    // A text[] as Postgres sends one: one dimension, no null, its elements' type, how many from 1.
+    let list = |held: &[&str]| {
+        let mut array = Vec::new();
+        for n in [1, 0, 25, i32::try_from(held.len()).unwrap(), 1] {
+            array.extend(i32::to_be_bytes(n));
+        }
+        for item in held {
+            array.extend(i32::try_from(item.len()).unwrap().to_be_bytes());
+            array.extend(item.as_bytes());
+        }
+        Some(array)
+    };
+    let approved = |workspace: &str, role: &str, held: &[&str]| {
+        row(vec![vec![
+            ("workspace_id", Type::TEXT, text(workspace)),
+            ("role", Type::TEXT, text(role)),
+            ("permissions", Type::TEXT_ARRAY, list(held)),
+            ("user_id", Type::TEXT, text("usr_1")),
+        ]])
+    };
+    let active = || approved(WORKSPACE, "owner", &["read", "send", "manage"]);
     let replies = vec![
         granted(),
         active(),
@@ -988,9 +1009,28 @@ async fn a_key_an_approval_made_is_finished_here() {
         read(&exchange(server.address, &post(BODY, None)).await).0,
         202
     );
-    let names = sequence(&mut server, 10).await;
-    assert_eq!(&names[..3], ["credential", "grant_get_email", "precheck"]);
-    for reply in [nothing(), Reply::Error("57P01", "x")] {
+    let all = seen(&mut server, 10).await;
+    let names: Vec<String> = all.iter().map(name).collect();
+    assert_eq!(&names[..3], ["credential", "approval", "precheck"]);
+    assert_eq!(
+        parameters(&all[1], approval().unwrap()),
+        [
+            json!(WORKSPACE),
+            json!("mcp_g1"),
+            json!("https://account.example"),
+            json!(false),
+            json!(["s"]),
+        ]
+    );
+    // None active, another workspace's, a role that does not keep manage, or an approval without it.
+    for reply in [
+        nothing(),
+        approved("ws_2", "owner", &["manage"]),
+        approved(WORKSPACE, "member", &["read", "send", "manage"]),
+        approved(WORKSPACE, "", &["manage"]),
+        approved(WORKSPACE, "admin", &["read", "send"]),
+        Reply::Error("57P01", "x"),
+    ] {
         let inactive = matches!(reply, Reply::Rows(..));
         let mut server = serving(
             vec![granted(), reply],
@@ -1007,7 +1047,7 @@ async fn a_key_an_approval_made_is_finished_here() {
         assert!(steps(head).is_empty());
         assert_eq!(
             sequence(&mut server, 2).await,
-            ["credential-key", "grant_get_email"]
+            ["credential-key", "approval"]
         );
         none_now(&mut server);
     }
@@ -1469,4 +1509,490 @@ async fn a_statement_past_its_deadline_in_a_transaction_gives_its_connection_up(
     assert_eq!(status, 403);
     assert_eq!(sequence(&mut server, 1).await, ["credential"]);
     none_now(&mut server);
+}
+
+// ----- The flow's bound ----------------------------------------------------------------------------------------------
+
+/// What holds a request up, and for how long until the flow goes on without it.
+enum Stall {
+    /// The database never answers this statement or command, the how many-eth time it comes.
+    At(&'static str, usize, Duration),
+    Classifier(Duration),
+    /// The database answers this statement after so long, within its wait: no row.
+    Late(&'static str, Duration, oneshot::Sender<()>),
+}
+
+/// Lets everything that can run do so, for real time that the paused clock does not see.
+async fn settle() {
+    let wait = || std::thread::sleep(Duration::from_millis(30));
+    tokio::task::spawn_blocking(wait).await.unwrap();
+}
+
+/// What a held-up request came to: its status and body, the virtual time it took, and the statements seen by then.
+struct Ended {
+    status: u16,
+    body: String,
+    took: Duration,
+    names: Vec<String>,
+    server: Server,
+}
+
+/// One request whose database and classifier stall as told, on a paused clock that only this moves (a blocking task keeps
+/// tokio from moving it). At each stall, 1 ms before the flow may go on nothing has happened; then it goes on.
+async fn held_up(
+    connections: Vec<Connected>,
+    key: Option<&'static str>,
+    settings: Settings,
+    stalls: Vec<Stall>,
+) -> Ended {
+    let (moving, stopped) = std::sync::mpsc::channel::<()>();
+    let clock = tokio::task::spawn_blocking(move || {
+        stopped.recv_timeout(Duration::from_secs(60)).unwrap_err();
+    });
+    let (postgres, statements) = stand_in_each(connections).await;
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut script = Script::new("reject", &["0.01"]);
+    if stalls
+        .iter()
+        .any(|stall| matches!(stall, Stall::Classifier(_)))
+    {
+        script.hold = Some(Hold {
+            entered: entered.clone(),
+            release,
+        });
+    }
+    let options = Options {
+        sends: false,
+        pool: 2,
+        hosted: Some(Hosted::scripted(settings, script)),
+        ..Options::default()
+    };
+    let mut server = serve_on(postgres, statements, options).await;
+    let (address, started) = (server.address, Instant::now());
+    let sent = tokio::spawn(async move {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let request = post(BODY, key);
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        (answer, Instant::now())
+    });
+    let mut names: Vec<String> = Vec::new();
+    for stall in stalls {
+        let wait = match &stall {
+            Stall::Classifier(wait) => {
+                entered.notified().await;
+                *wait
+            }
+            Stall::At(at, ..) | Stall::Late(at, ..) => {
+                let (nth, wait) = match &stall {
+                    Stall::At(_, nth, wait) => (*nth, wait),
+                    Stall::Late(_, wait, _) | Stall::Classifier(wait) => (1, wait),
+                };
+                while names.iter().filter(|name| name == at).count() < nth {
+                    let next = server.statements.recv().await.expect("a statement");
+                    names.push(name(&next));
+                }
+                *wait
+            }
+        };
+        advance(wait - Duration::from_millis(1)).await;
+        settle().await;
+        while let Ok(next) = server.statements.try_recv() {
+            names.push(name(&next));
+        }
+        if let Stall::At(at, ..) | Stall::Late(at, ..) = &stall {
+            assert_eq!(names.last().unwrap(), at, "went on early");
+        }
+        assert!(!sent.is_finished(), "answered early");
+        advance(Duration::from_millis(1)).await;
+        if let Stall::Late(_, _, letgo) = stall {
+            letgo.send(()).unwrap();
+        }
+    }
+    let (answer, at) = sent.await.unwrap();
+    settle().await;
+    while let Ok(next) = server.statements.try_recv() {
+        names.push(name(&next));
+    }
+    assert!(server.upstream.try_recv().is_err(), "passed through");
+    drop(moving);
+    clock.await.unwrap();
+    let (status, _, body) = read(&answer);
+    let body = body.to_owned();
+    Ended {
+        status,
+        body,
+        took: at - started,
+        names,
+        server,
+    }
+}
+
+/// The whole flow ends within its bound wherever it is held up, at exactly the time stated, and in the state stated: what
+/// the database saw is each case's list, and a connection it stopped waiting on is out of the pool for good.
+#[tokio::test(start_paused = true)]
+async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
+    const FLOW: Duration = Duration::from_secs(12);
+    const SCREEN: Duration = Duration::from_secs(2);
+    const CALLS: Duration = Duration::from_millis(2500);
+    const RELEASE: Duration = Duration::from_secs(2);
+    const NOTICE: Duration = Duration::from_secs(1);
+    const REFUSED: &str = r#"{"allowed":false,"code":"SENDER_DOMAIN_NOT_VERIFIED","item":0}"#;
+    // A statement never answered, for as long as the sender is kept.
+    let mut kept = Vec::new();
+    let mut held = || {
+        let (letgo, held) = oneshot::channel();
+        kept.push(letgo);
+        Reply::Held(held)
+    };
+    let (answer_late, slow) = oneshot::channel();
+    let runs = &fixture("manifest.json")["recordedSideEffects"]["runs"];
+    let limited = runs["webhook, key, both fail"]["decision"].to_string();
+    let upto = |count: usize, last: Option<Reply>| {
+        let fine = [
+            working(),
+            claim(None),
+            precheck(&shared(), None),
+            nothing(),
+            limits(),
+            nothing(),
+            admission(&shared(), None),
+            nothing(),
+            nothing(),
+        ];
+        let mut replies: Vec<Reply> = fine.into_iter().take(count).collect();
+        replies.extend(last);
+        replies
+    };
+    let on = |replies: Vec<Reply>| Connected {
+        replies,
+        stalls: None,
+    };
+    let stalled = |replies: Vec<Reply>, command: &'static str, nth: usize| Connected {
+        replies,
+        stalls: Some((command, nth)),
+    };
+    let first = || on(vec![nothing()]);
+    let admitting = || {
+        on(vec![
+            admission(&shared(), None),
+            nothing(),
+            nothing(),
+            nothing(),
+        ])
+    };
+    const CREDENTIAL: [&str; 1] = ["credential-key"];
+    const CLAIM: [&str; 2] = ["credential-key", "claim"];
+    const PRECHECK: [&str; 3] = ["credential-key", "claim", "precheck"];
+    const ELIGIBLE: [&str; 4] = ["credential-key", "claim", "precheck", "eligibility"];
+    const CALLS_ALL: [&str; 4] = [
+        "BEGIN",
+        "screen-calls-settings",
+        "screen-calls-insert",
+        "COMMIT",
+    ];
+    const ADMITTED: [&str; 4] = ["BEGIN", "admission-counted", "claim-complete", "COMMIT"];
+    const HELD: [&str; 4] = ["BEGIN", "admission", "claim-complete", "COMMIT"];
+    const FREED: [&str; 1] = ["claim-release"];
+    let list = |parts: &[&[&str]]| -> Vec<String> {
+        parts.concat().into_iter().map(str::to_owned).collect()
+    };
+    struct Case {
+        title: &'static str,
+        connections: Vec<Connected>,
+        key: Option<&'static str>,
+        stalls: Vec<Stall>,
+        took: Duration,
+        status: u16,
+        code: &'static str,
+        names: Vec<String>,
+        /// Connections waited on no longer, still out of the pool.
+        taken: usize,
+    }
+    let unavailable = |title, connections, stall, names| Case {
+        title,
+        connections,
+        key: Some("k"),
+        stalls: vec![stall],
+        took: FLOW,
+        status: 503,
+        code: "DATABASE_UNAVAILABLE",
+        names,
+        taken: 1,
+    };
+    let cases = vec![
+        unavailable(
+            "the credential",
+            vec![on(vec![held()])],
+            Stall::At("credential-key", 1, FLOW),
+            list(&[&CREDENTIAL]),
+        ),
+        // Whether the claim was made is not known: not freed, as TypeScript frees none it did not see made.
+        unavailable(
+            "the claim",
+            vec![on(upto(1, Some(held())))],
+            Stall::At("claim", 1, FLOW),
+            list(&[&CLAIM]),
+        ),
+        unavailable(
+            "the precheck",
+            vec![on(upto(2, Some(held()))), first()],
+            Stall::At("precheck", 1, FLOW),
+            list(&[&PRECHECK, &FREED]),
+        ),
+        unavailable(
+            "the recipients",
+            vec![on(upto(3, Some(held()))), first()],
+            Stall::At("eligibility", 1, FLOW),
+            list(&[&ELIGIBLE, &FREED]),
+        ),
+        // Its mail is held: stored unscreened, answered 202, and nothing recorded of calls never finished.
+        Case {
+            title: "the classifier",
+            connections: vec![on(vec![
+                working(),
+                claim(None),
+                precheck(&shared(), None),
+                nothing(),
+                admission(&shared(), None),
+                nothing(),
+            ])],
+            key: Some("k"),
+            stalls: vec![Stall::Classifier(SCREEN)],
+            took: SCREEN,
+            status: 202,
+            code: r#""status":"queued","simulated":false}"#,
+            names: list(&[&ELIGIBLE, &HELD]),
+            taken: 0,
+        },
+        // The call records never change the answer.
+        Case {
+            title: "the records' BEGIN",
+            connections: vec![stalled(upto(4, None), "BEGIN", 1), admitting()],
+            key: Some("k"),
+            stalls: vec![Stall::At("BEGIN", 1, CALLS)],
+            took: CALLS,
+            status: 202,
+            code: r#""screen""#,
+            names: list(&[&ELIGIBLE, &CALLS_ALL[..1], &ADMITTED]),
+            taken: 1,
+        },
+        Case {
+            title: "the records' limits",
+            connections: vec![on(upto(4, Some(held()))), admitting()],
+            key: Some("k"),
+            stalls: vec![Stall::At("screen-calls-settings", 1, CALLS)],
+            took: CALLS,
+            status: 202,
+            code: r#""screen""#,
+            names: list(&[&ELIGIBLE, &CALLS_ALL[..2], &ADMITTED]),
+            taken: 1,
+        },
+        Case {
+            title: "the records",
+            connections: vec![on(upto(5, Some(held()))), admitting()],
+            key: Some("k"),
+            stalls: vec![Stall::At("screen-calls-insert", 1, CALLS)],
+            took: CALLS,
+            status: 202,
+            code: r#""screen""#,
+            names: list(&[&ELIGIBLE, &CALLS_ALL[..3], &ADMITTED]),
+            taken: 1,
+        },
+        Case {
+            title: "the records' COMMIT",
+            connections: vec![stalled(upto(6, None), "COMMIT", 1), admitting()],
+            key: Some("k"),
+            stalls: vec![Stall::At("COMMIT", 1, CALLS)],
+            took: CALLS,
+            status: 202,
+            code: r#""screen""#,
+            names: list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED]),
+            taken: 1,
+        },
+        // Before COMMIT is sent nothing is admitted: the connection ends without one, and the claim is freed.
+        unavailable(
+            "the admission's BEGIN",
+            vec![stalled(upto(6, None), "BEGIN", 2), first()],
+            Stall::At("BEGIN", 2, FLOW),
+            list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..1], &FREED]),
+        ),
+        unavailable(
+            "the admission",
+            vec![on(upto(6, Some(held()))), first()],
+            Stall::At("admission-counted", 1, FLOW),
+            list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..2], &FREED]),
+        ),
+        unavailable(
+            "the claim's result",
+            vec![on(upto(7, Some(held()))), first()],
+            Stall::At("claim-complete", 1, FLOW),
+            list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..3], &FREED]),
+        ),
+        // It may yet commit: then the claim has its result, and the release, which frees only one without, leaves it.
+        unavailable(
+            "the admission's COMMIT",
+            vec![stalled(upto(8, None), "COMMIT", 2), first()],
+            Stall::At("COMMIT", 2, FLOW),
+            list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED, &FREED]),
+        ),
+        // Sent alone, it may yet admit, as when its connection is lost.
+        Case {
+            title: "the admission without a key",
+            connections: vec![
+                on(vec![
+                    working(),
+                    precheck(&shared(), None),
+                    nothing(),
+                    limits(),
+                    nothing(),
+                    held(),
+                ]),
+                first(),
+            ],
+            key: None,
+            stalls: vec![Stall::At("admission-counted", 1, FLOW)],
+            took: FLOW,
+            status: 503,
+            code: "DATABASE_UNAVAILABLE",
+            names: list(&[
+                &["credential"],
+                &ELIGIBLE[2..],
+                &CALLS_ALL,
+                &["admission-counted"],
+            ]),
+            taken: 1,
+        },
+        // A refusal is the answer whether or not its ROLLBACK is.
+        Case {
+            title: "the admission's ROLLBACK",
+            connections: vec![
+                stalled(upto(6, Some(admission(REFUSED, None))), "ROLLBACK", 1),
+                first(),
+            ],
+            key: Some("k"),
+            stalls: vec![Stall::At("ROLLBACK", 1, FLOW)],
+            took: FLOW,
+            status: 403,
+            code: "SENDER_DOMAIN_NOT_VERIFIED",
+            names: list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..2], &["ROLLBACK"], &FREED]),
+            taken: 1,
+        },
+        // The claim stays pending.
+        Case {
+            title: "the release",
+            connections: vec![on(vec![
+                working(),
+                claim(None),
+                precheck(REFUSED, None),
+                held(),
+            ])],
+            key: Some("k"),
+            stalls: vec![Stall::At("claim-release", 1, RELEASE)],
+            took: RELEASE,
+            status: 403,
+            code: "SENDER_DOMAIN_NOT_VERIFIED",
+            names: list(&[&PRECHECK, &FREED]),
+            taken: 1,
+        },
+        Case {
+            title: "everything: the classifier, the admission and the release",
+            connections: vec![
+                on(vec![
+                    working(),
+                    claim(None),
+                    precheck(&shared(), None),
+                    nothing(),
+                    held(),
+                ]),
+                on(vec![held()]),
+            ],
+            key: Some("k"),
+            stalls: vec![
+                Stall::Classifier(SCREEN),
+                Stall::At("admission", 1, FLOW),
+                Stall::At("claim-release", 1, RELEASE),
+            ],
+            took: SCREEN + FLOW + RELEASE,
+            status: 503,
+            code: "DATABASE_UNAVAILABLE",
+            names: list(&[&ELIGIBLE, &HELD[..2], &FREED]),
+            taken: 2,
+        },
+        // One budget: eleven seconds for the recipients leave the admission one.
+        Case {
+            title: "what is left of the budget",
+            connections: vec![
+                on(vec![
+                    working(),
+                    claim(None),
+                    precheck(&shared(), None),
+                    Reply::Held(slow),
+                    limits(),
+                    nothing(),
+                    held(),
+                ]),
+                first(),
+            ],
+            key: Some("k"),
+            stalls: vec![
+                Stall::Late("eligibility", FLOW - NOTICE, answer_late),
+                Stall::At("admission-counted", 1, NOTICE),
+            ],
+            took: FLOW,
+            status: 503,
+            code: "DATABASE_UNAVAILABLE",
+            names: list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..2], &FREED]),
+            taken: 1,
+        },
+        // A daily limit's notice never changes its answer.
+        Case {
+            title: "the daily limit's notice",
+            connections: vec![on(vec![
+                working(),
+                claim(None),
+                precheck(&limited, None),
+                nothing(),
+                held(),
+            ])],
+            key: Some("k"),
+            stalls: vec![Stall::At("limit-notice", 1, NOTICE)],
+            took: NOTICE,
+            status: 429,
+            code: "SEND_LIMIT_REACHED",
+            names: list(&[&PRECHECK, &FREED, &["limit-notice"]]),
+            taken: 1,
+        },
+        // The answer is written before the wake.
+        Case {
+            title: "the wake",
+            connections: vec![on(upto(8, Some(held())))],
+            key: Some("k"),
+            stalls: Vec::new(),
+            took: Duration::ZERO,
+            status: 202,
+            code: r#""screen""#,
+            names: list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED]),
+            taken: 1,
+        },
+    ];
+    for case in cases {
+        let title = case.title;
+        let ended = held_up(case.connections, case.key, production(), case.stalls).await;
+        assert_eq!(ended.status, case.status, "{title}: {}", ended.body);
+        assert!(ended.body.contains(case.code), "{title}: {}", ended.body);
+        assert_eq!(ended.took, case.took, "{title}");
+        // The flow's 14 s here (the classifier's 2 and the statements' 12), the release's 2 and the notice's 1.
+        assert!(ended.took <= SCREEN + FLOW + RELEASE + NOTICE, "{title}");
+        let names: Vec<_> = ended.names.into_iter().filter(|n| n != "wake").collect();
+        assert_eq!(names, case.names, "{title}");
+        for _ in 0..200 {
+            if ended.server.owned.db.taken() == case.taken {
+                break;
+            }
+            settle().await;
+        }
+        assert_eq!(ended.server.owned.db.taken(), case.taken, "{title}");
+    }
 }

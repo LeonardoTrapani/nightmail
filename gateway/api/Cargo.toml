@@ -27,7 +27,7 @@ webpki-roots = "1"
 [dev-dependencies]
 # Certificates made in the database's TLS tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

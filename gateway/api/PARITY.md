@@ -50,10 +50,23 @@ self-hosted simulated mode only:
 With NIGHTMAIL_RS_SENDS=hosted-screened, sendEmail runs TypeScript's own statements, in its order and transactions, around
 the classifier (gateway/api/fixtures/hosted). Once the key's statement has run the request is answered here, every refusal
 and the daily limit's notice included: the minute budget is charged once. Its stated differences:
-- `warnings` as above.
-- A statement is waited for 15 seconds, then answered 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as it
-  runs; a transaction it was in is rolled back with its connection.
-- A key an approval made is checked by getEmail's statement for such keys, not by TypeScript's own text.
+- `warnings` as above: the 60 domains a TypeScript process answers from until it loads the larger list (109,278 domains
+  as bundled, and their subdomains), which its first contact created, import previewed or list statistics read does. After
+  that its answer names more recipients as disposable than this one: those whose domain, or a domain it is under, is in
+  the larger list and not itself one of the 60. The field is added to the response as it is written: never stored, hashed,
+  part of the idempotency receipt or read by a decision.
+- The whole flow ends within a bound of its own, after its body is read: the classifier's worst case and 0.5 s, then 12 s
+  for all its statements together, 2 s to free its claim and 1 s for a daily limit's notice; 18.5 s with a fallback
+  classifier, 17 s without, 30 s at most. TypeScript waits for as long as a statement runs. Past it: before the admission
+  has committed, 503 DATABASE_UNAVAILABLE (a classifier that did not answer holds the mail instead), and nothing is
+  admitted; inside its transaction, the connection is closed without COMMIT, never reused. A statement sent alone (a send
+  without Idempotency-Key) or a COMMIT already sent may still take effect, as when the connection is lost. A claim that
+  cannot be freed in its 2 s stays pending, as when TypeScript's release fails: 409 IDEMPOTENCY_IN_PROGRESS for 10 minutes
+  from its start, then IDEMPOTENCY_OUTCOME_UNKNOWN. What follows the admission never changes its 202.
+- A mail admitted on no connection, or on one of a kind other than shared or byo, is answered 500 and not admitted;
+  TypeScript would admit it unscreened. The database's own rules leave no such connection.
+- Its statements are TypeScript's own text, so without the 5-second lock limit above: a lock is waited for within the
+  request's 12 s.
 - The call records of one request are written together, its own and no other request's; records not written within 2.5
   seconds are dropped with a line, as TypeScript drops them.
 - The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.

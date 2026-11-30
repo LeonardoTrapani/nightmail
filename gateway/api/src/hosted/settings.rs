@@ -11,6 +11,9 @@ use serde_json::{Map, Value};
 
 use crate::classify;
 use crate::config::Invalid;
+use crate::db;
+use std::net::IpAddr;
+use tokio_postgres::config::Host;
 
 /// The value of NIGHTMAIL_RS_SENDS.
 pub(crate) const MODE: &str = "hosted-screened";
@@ -75,6 +78,15 @@ pub(crate) const IGNORED: [&str; 1] = ["SES_FEEDBACK_URL"];
 /// The Hosted screen's earlier names (brand.ts legacySettingPrefixes): TypeScript reads them, this does not.
 const LEGACY_SCREEN: [&str; 2] = ["BANE_HOSTED_SCREEN", "MX_HOSTED_SCREEN"];
 
+/// Whether this build takes a classifier on loopback (a lab's, never a release's).
+/// classify.rs LAB_BUILD replaces it when that is merged: cfg!(feature = "lab-loopback-classifier").
+const LAB_BUILD: bool = false;
+
+/// The platform AWS accounts of the Hosted installations (api/wrangler.prod.jsonc and wrangler.dev.jsonc
+/// NIGHTMAIL_PLATFORM_AWS_ACCOUNT; a test compares): a lab build never starts with one.
+pub(crate) const HOSTED_ACCOUNTS: [&str; 2] = ["009882681002", "905840579680"];
+const ACCOUNT: &str = "NIGHTMAIL_PLATFORM_AWS_ACCOUNT";
+
 /// JEV_MESSAGE_LIMIT_BYTES's default (limits.ts SEND_LIMITS.screen.messageBytes).
 const MESSAGE_LIMIT: usize = 65_536;
 
@@ -103,14 +115,28 @@ impl Settings {
     /// Nothing unless NIGHTMAIL_RS_SENDS is this mode's.
     pub(crate) fn load(
         env: &impl Fn(&str) -> Option<OsString>,
-        database: bool,
+        database: Option<&tokio_postgres::Config>,
+    ) -> Result<Option<Self>, Invalid> {
+        Self::load_as(env, database, db::hosted::APPROVAL.is_some(), LAB_BUILD)
+    }
+
+    /// The same in a build that embeds the approval's statement or not, and is a lab's or not.
+    pub(super) fn load_as(
+        env: &impl Fn(&str) -> Option<OsString>,
+        database: Option<&tokio_postgres::Config>,
+        approval: bool,
+        lab_build: bool,
     ) -> Result<Option<Self>, Invalid> {
         if env(SENDS).is_none_or(|value| value != MODE) {
             return Ok(None);
         }
         let file: Value = serde_json::from_str(POLICY_FILE).map_err(|_| Invalid(SENDS))?;
         let names = Names::of(&file).ok_or(Invalid(SENDS))?;
-        if !database || !names.known() {
+        let Some(database) = database else {
+            return Err(Invalid(SENDS));
+        };
+        // Without its statement a key an approval made could only be answered wrongly.
+        if !approval || !names.known() {
             return Err(Invalid(SENDS));
         }
         let Some(mut policy) = file["policy"].as_object().cloned() else {
@@ -152,6 +178,9 @@ impl Settings {
                 .filter(|origin| origin.https && origin.url != public.url)
                 .ok_or(Invalid("PREVIOUS_PUBLIC_URLS"))?;
             previous.push(origin);
+        }
+        if lab_build {
+            lab(env, &public, &previous, database)?;
         }
         let workspace = text(env, "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE")?
             .filter(|workspace| !workspace.is_empty());
@@ -250,6 +279,43 @@ impl Settings {
     }
 }
 
+/// A lab build's own rule: it starts only where nothing can be a deployment's. Its public URLs and its database are this
+/// machine's, and its platform account is named and not a Hosted installation's. Nothing in TypeScript's configuration
+/// says which stage it is, so each fact is required rather than its opposite looked for.
+fn lab(
+    env: &impl Fn(&str) -> Option<OsString>,
+    public: &Origin,
+    previous: &[Origin],
+    database: &tokio_postgres::Config,
+) -> Result<(), Invalid> {
+    if !public.local {
+        return Err(Invalid("PUBLIC_URL"));
+    }
+    if !previous.iter().all(|origin| origin.local) {
+        return Err(Invalid("PREVIOUS_PUBLIC_URLS"));
+    }
+    let loopback = |host: &Host| match host {
+        Host::Tcp(name) => {
+            name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }
+        #[cfg(unix)]
+        Host::Unix(_) => false,
+    };
+    let hosts = database.get_hosts();
+    if hosts.is_empty()
+        || !hosts.iter().all(loopback)
+        || !database.get_hostaddrs().iter().all(IpAddr::is_loopback)
+    {
+        return Err(Invalid("DATABASE_URL"));
+    }
+    let account = required(env, ACCOUNT)?;
+    let digits = account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit());
+    if !digits || HOSTED_ACCOUNTS.contains(&account.as_str()) {
+        return Err(Invalid(ACCOUNT));
+    }
+    Ok(())
+}
+
 /// The generated file's setting names, over every policy key.
 struct Names {
     keys: Vec<String>,
@@ -298,6 +364,8 @@ struct Origin {
     url: String,
     host: String,
     https: bool,
+    /// localhost or 127.0.0.1.
+    local: bool,
 }
 
 impl Origin {
@@ -324,6 +392,7 @@ impl Origin {
             url: text.to_owned(),
             host: host.to_owned(),
             https,
+            local,
         })
     }
 }
