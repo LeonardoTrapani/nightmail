@@ -1360,7 +1360,7 @@ export const approveFlowActivation = <ThrowOnError extends boolean = false>(opti
 /**
  * Pause a flow
  *
- * Stop a flow at once: nobody new enters, and steps not yet decided are held. Pausing a paused flow answers the same; resuming needs a new review a person confirms.
+ * Stop a flow at once: nobody new enters, and steps not yet decided are held. Email already queued or being queued still goes out (inFlight). Pausing a paused flow answers the same; resuming needs a new review a person confirms.
  */
 export const pauseFlow = <ThrowOnError extends boolean = false>(options: Options<PauseFlowData, ThrowOnError>): RequestResult<PauseFlowResponses, PauseFlowErrors, ThrowOnError> => (options.client ?? client).post<PauseFlowResponses, PauseFlowErrors, ThrowOnError>({
     security: [
@@ -1456,7 +1456,7 @@ export const sendFlowTestEmail = <ThrowOnError extends boolean = false>(options:
 /**
  * Get flow stats
  *
- * Per step of one version (the live one, or version): how many of the enrollments on that version reached it, are still at it, are parked at it (a send step does not send yet: the people it would email wait there) and skipped it, by reason. The enrollment totals cover the whole flow, and the pilot count (at most 30) the workspace. An event that enrolled nobody (such as already_entered) says why in its own response and is not counted.
+ * Per step of one version (the live one, or version): how many of the enrollments on that version reached it, are still at it, skipped it, by reason, and while flows do not send are parked at it (the people a send step would email wait there). The enrollment totals cover the whole flow, and the pilot count (at most 30) the workspace. An event that enrolled nobody (such as already_entered) says why in its own response and is not counted.
  */
 export const getFlowStats = <ThrowOnError extends boolean = false>(options: Options<GetFlowStatsData, ThrowOnError>): RequestResult<GetFlowStatsResponses, GetFlowStatsErrors, ThrowOnError> => (options.client ?? client).get<GetFlowStatsResponses, GetFlowStatsErrors, ThrowOnError>({
     security: [
@@ -1502,7 +1502,7 @@ export const listFlowEnrollments = <ThrowOnError extends boolean = false>(option
 /**
  * Get a flow enrollment
  *
- * One person’s run through a flow: its state and each step it reached, in order, with when it was due and settled and why it went as it did. A send step does not send yet, so a person who reaches one is parked there. It shows no address and no contact or event value.
+ * One person’s run through a flow: its state and each step it reached, in order, with when it was due and settled and why it went as it did. While flows do not send, a person who reaches a send step is parked there. It shows no address and no contact or event value.
  */
 export const getFlowEnrollment = <ThrowOnError extends boolean = false>(options: Options<GetFlowEnrollmentData, ThrowOnError>): RequestResult<GetFlowEnrollmentResponses, GetFlowEnrollmentErrors, ThrowOnError> => (options.client ?? client).get<GetFlowEnrollmentResponses, GetFlowEnrollmentErrors, ThrowOnError>({
     security: [

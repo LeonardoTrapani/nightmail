@@ -1245,9 +1245,9 @@ export type FlowSchema = {
         pilotEnrollments: number;
     };
     /**
-     * What this release does not do yet: tell the person you build the flow for.
+     * What flows do not do here yet: tell the person you build the flow for.
      */
-    note: string;
+    note?: string;
     /**
      * The welcome flow: three emails, the second skipped for a person tagged upgraded.
      */
@@ -1365,9 +1365,9 @@ export type FlowIssue = {
 
 export type FlowSimulation = {
     /**
-     * What this release does not do yet, and so how to read the timeline: tell the person you build the flow for.
+     * What flows do not do here yet, and so how to read the timeline: tell the person you build the flow for.
      */
-    note: string;
+    note?: string;
     /**
      * Always true: a simulation sends and changes nothing.
      */
@@ -1380,9 +1380,9 @@ export type FlowSimulation = {
         at: string;
         node: string;
         /**
-         * would_send: an email this release does not send yet. would_complete: the end of a path that passes one.
+         * would_send: an email flows do not send here yet (note). would_complete: the end of a path that passes one.
          */
-        result: 'would_send' | 'skipped' | 'waited' | 'completed' | 'would_complete' | 'exited' | 'not_enrolled';
+        result: 'sent' | 'would_send' | 'skipped' | 'waited' | 'completed' | 'would_complete' | 'exited' | 'not_enrolled';
         reason?: string;
         /**
          * The subject as this person would get it.
@@ -1392,7 +1392,7 @@ export type FlowSimulation = {
         templateRevision?: number;
         nextAt?: string;
         /**
-         * After the first email: the path once a send step sends. In this release the person is still waiting at that email.
+         * While flows do not send (note), after the first email: the path once they do. Until then the person waits at that email.
          */
         onceSending?: true;
     }>;
@@ -1505,9 +1505,9 @@ export type FlowActivationRequest = {
     };
     estimatedReach: null;
     /**
-     * What this release does not do yet, even once a person confirms: tell the person you build the flow for.
+     * What flows do not do here yet, even once a person confirms: tell the person you build the flow for.
      */
-    note: string;
+    note?: string;
 };
 
 export type FlowActivationInput = {
@@ -1532,7 +1532,7 @@ export type FlowPaused = {
      */
     held: number;
     /**
-     * Always 0: a send step does not send yet.
+     * Emails already queued or being queued, which still go out.
      */
     inFlight: number;
 };
@@ -1670,6 +1670,7 @@ export type FlowStats = {
         completed: number;
         exited: number;
         failed: number;
+        unknown: number;
     };
     /**
      * That version’s steps in the order a person meets them, counting only the enrollments on it: a step of the same name in another version may be another email.
@@ -1682,11 +1683,11 @@ export type FlowStats = {
          */
         entered: number;
         /**
-         * Of those, still at it: not decided yet, or parked.
+         * Of those, still at it: not decided yet, its email not accepted yet, or parked.
          */
         waiting: number;
         /**
-         * On a send step: of those waiting, the people it would email. A send step does not send yet, so they wait here and are decided again every hour.
+         * On a send step, while flows do not send: of those waiting, the people it would email. They wait here and are decided again every hour.
          */
         parked?: number;
         /**
@@ -1702,15 +1703,15 @@ export type FlowEnrollmentSummary = {
     id: string;
     contactId: string;
     version: number;
-    state: 'active' | 'completed' | 'exited' | 'failed';
+    state: 'active' | 'completed' | 'exited' | 'failed' | 'unknown';
     /**
-     * Why it ended: completed, why the person left (unsubscribed, a suppression reason such as hard_bounce), or expired after 90 days.
+     * Why it ended: completed, why the person left (unsubscribed, a suppression reason such as hard_bounce), expired after 90 days, or for a run that ended unknown why its email may have been sent.
      */
     reason: string | null;
     startedAt: string;
     endedAt: string | null;
     /**
-     * When its waiting step is decided next (a paused flow holds it), or null: a wait’s end, or for a parked step its next hourly decision, not a send.
+     * When its waiting step is decided next (a paused flow holds it), or null: a wait’s end, when an email not yet accepted is looked at again, or for a parked step its next hourly decision, not a send.
      */
     nextAt: string | null;
 };
@@ -1719,15 +1720,15 @@ export type FlowEnrollment = {
     id: string;
     contactId: string;
     version: number;
-    state: 'active' | 'completed' | 'exited' | 'failed';
+    state: 'active' | 'completed' | 'exited' | 'failed' | 'unknown';
     /**
-     * Why it ended: completed, why the person left (unsubscribed, a suppression reason such as hard_bounce), or expired after 90 days.
+     * Why it ended: completed, why the person left (unsubscribed, a suppression reason such as hard_bounce), expired after 90 days, or for a run that ended unknown why its email may have been sent.
      */
     reason: string | null;
     startedAt: string;
     endedAt: string | null;
     /**
-     * When its waiting step is decided next (a paused flow holds it), or null: a wait’s end, or for a parked step its next hourly decision, not a send.
+     * When its waiting step is decided next (a paused flow holds it), or null: a wait’s end, when an email not yet accepted is looked at again, or for a parked step its next hourly decision, not a send.
      */
     nextAt: string | null;
     flowId: string;
@@ -1737,9 +1738,9 @@ export type FlowEnrollment = {
     trace: Array<{
         node: string;
         type: 'send' | 'wait' | 'exit';
-        state: 'pending' | 'done' | 'skipped' | 'cancelled';
+        state: 'pending' | 'sending' | 'awaiting' | 'sent' | 'done' | 'skipped' | 'cancelled' | 'rejected' | 'unknown';
         /**
-         * When it was, or is, due: for a parked step its next decision.
+         * When it was, or is, due: for a step that waits its next decision.
          */
         dueAt: string;
         /**
@@ -1747,7 +1748,7 @@ export type FlowEnrollment = {
          */
         at: string | null;
         /**
-         * Why it went as it did: a reason (tag:<tag>, unsubscribed, expired), or parked: send while it waits at a send step, which does not send yet. Never a value.
+         * Why it went as it did: a reason (tag:<tag>, unsubscribed, expired), or parked: send while flows do not send and it waits at a send step. Never a value.
          */
         decision: {
             reason?: string;

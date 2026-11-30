@@ -11,32 +11,35 @@ export const FLOW_LIMITS = {
   flowsPerWorkspace: 20, flowsPerTrigger: 10,
   /** The pilot: enrollments a workspace gets in total, across all its flows and for life (deleting never gives one back). */
   pilotEnrollments: 30,
+  /** How long a send step's email decided but refused for now (a held or paused workspace, an exhausted limit or
+   *  balance) waits before it is not sent: long enough for a hold that needs a person, short enough that an email
+   *  frozen when it was decided is not sent weeks stale. */
+  intentMaxMs: 7 * 86_400_000,
   /** An activation review a person has not confirmed expires. */
   reviewMs: 24 * 3_600_000,
   /** Activation requests a workspace may make a minute (each keeps a review). */
   reviewsPerMinute: 10,
-  /** What an enrollment keeps of its event (the properties its bindings read), in bytes of compact JSON. */
-  triggerContextBytes: 3 * 1024,
-  /** A send step does not send yet: a person who reaches one waits there, and is decided again this often, so that a tag,
-   *  an unsubscribe or a deletion since still skips the email or ends the run. Hourly is soon enough for that and costs
-   *  one short transaction an hour for each person waiting. */
+  /** What an enrollment keeps of its event (the properties its bindings read), and a send step's stored request, in
+   *  bytes of compact JSON: a campaign's largest email (512 KiB characters each of html and text) fits. */
+  triggerContextBytes: 3 * 1024, stepRequestBytes: 4 * 1024 * 1024,
+  /** While flows do not send (flowsSend), a person who reaches a send step waits there, and is decided again this often, so
+   *  that a tag, an unsubscribe or a deletion since still skips the email or ends the run. Hourly is soon enough for that
+   *  and costs one short transaction an hour for each person waiting. */
   parkMs: 3_600_000,
 } as const;
 /**
- * What getFlowSchema, simulateFlow and requestFlowActivation answer with (note), so that an agent building a flow does not
- * tell its person that people will now get emails. The pull request that makes a send step send deletes this and what
- * hangs on it:
- * - note in those three answers and their schemas (routes.ts, activation.ts, schemas.ts);
- * - sendsNothingYet (simulate.ts, routes.ts), so that simulateFlow answers sent and completed again, and would_send,
- *   would_complete and onceSending in SimulationResult (schemas.ts);
- * - pauseFlow's description and inFlight, and its 0 (activation.ts): email already queued still goes out, and is counted;
- * - "does not send yet" in the stats and trace descriptions (observe.ts);
- * - onceSending in api-field-names.ts, and the SDK (bun run sdk);
- * - the assertions on all of these in api.acceptance.test.ts.
- * requestFlowActivation's, createFlow's and getFlowVersion's descriptions say what stays true then, and may speak of sending.
+ * Whether flows send email here: flows are on and so is the claim fence, without which a step that has ended could not stop
+ * an attempt at its email already under way (keys.ts). The one place that decides it. Not so: a send step parks (runner.ts), and the answers
+ * below say it.
  */
+/** The two switches, as Config holds them. The dashboard reads this file (features/flows), so it imports nothing of the server's. */
+type Switches = { flows?: boolean; claimFence?: boolean };
+export const flowsSend = (config: Switches) => config.flows === true && config.claimFence === true;
+/** What getFlowSchema, simulateFlow and requestFlowActivation answer with while flows do not send (note), so that an agent building a
+ *  flow does not tell its person that people will now get emails. */
 export const FLOW_SENDS_NOTHING_YET = 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.';
-/** The path every flow step's send keeps its retry key under (no request can use it: no route has it). Nothing writes one yet. */
+export const sendsNote = (config: Switches) => flowsSend(config) ? {} : { note: FLOW_SENDS_NOTHING_YET };
+/** The path every flow step's send keeps its retry key under (keys.ts). No request can use it: no route has it. */
 export const FLOW_STEP_PATH = '/v1/flows/steps';
 export const FLOW_INPUT_LIMITS = {
   /** identifyContact calls per workspace per minute. */

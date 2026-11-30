@@ -16948,16 +16948,23 @@ describe('Flows inputs', () => {
       (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1)::int AS r, (SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id=$1) AS used`, [w])).rows[0], { e: 1, p: 1, r: 1, used: 1 });
   });
 
-  test('flows: events, tag changes, deletions, pauses and the runner on a few contacts all at once never deadlock, and a deleted contact keeps only the record that it entered', async t => {
+  for (const sends of [false, true]) test(`flows: events, tag changes, deletions, pauses and the runner${sends ? ', its three stages at each email,' : ''} on a few contacts all at once never deadlock, and a deleted contact keeps only the record that it entered`, async t => {
     const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, flowId = await enrollingFlow(t, f);
-    const [{ decideStep, flowJobs }, { JobDeferred }] = await Promise.all([import('./src/flows/runner.js'), import('./src/core/jobs.js')]);
+    f.runtime.config.claimFence = sends;
+    const [{ decideStep, admitStep, linkStep, flowJobs }, { JobDeferred }] = await Promise.all([import('./src/flows/runner.js'), import('./src/core/jobs.js')]);
     const moved = new Map<string, number>();
     // The due steps, each decided with nothing caught, so a deadlock or any other failure fails the test.
     const drive = async () => {
       const { rows } = await f.db.query(`SELECT workspace_id AS "workspaceId", enrollment_id AS "enrollmentId", node, contact_id AS "contactId", flow_id AS "flowId" FROM flow_step_runs
-        WHERE workspace_id=$1 AND state = 'pending' AND due_at <= clock_timestamp() ORDER BY due_at LIMIT 10`, [w]);
+        WHERE workspace_id=$1 AND state IN ('pending', 'sending') AND due_at <= clock_timestamp() ORDER BY due_at LIMIT 10`, [w]);
       for (const ref of rows) {
-        const outcome = await decideStep(f.runtime, ref);
+        const decided = await decideStep(f.runtime, ref);
+        let outcome: string | null = null;
+        if (decided && typeof decided === 'object') {
+          const admission = await admitStep(f.runtime, decided);
+          outcome = 'emailId' in admission.outcome ? 'admitted' : admission.outcome.error.code;
+          await linkStep(f.runtime, admission);
+        } else outcome = decided;
         if (outcome) moved.set(outcome, (moved.get(outcome) ?? 0) + 1);
       }
     };
@@ -16976,8 +16983,10 @@ describe('Flows inputs', () => {
       const fresh = { email: address(), id: '' }, gone = previous;
       fresh.id = await subscribedContact(f, fresh.email);
       const event = (email: string) => () => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-load') });
+      // Refused as busy while one of the person's emails is being admitted (its key is open), and then done.
+      const deleted = async () => { for (let n = 0; n < 200; n++, await new Promise(r => setTimeout(r, 10))) { const reply = await f.call(secret, 'DELETE', `/v1/contacts/${gone.id}`); if (reply.status !== 503) return reply; error(reply, 503, 'DATABASE_CONFLICT'); } return assert.fail('the deletion stayed busy'); };
       const ops: [string, () => Promise<Reply>][] = [['track', event(fresh.email)], ['track', event(steady[round % 3]!)], ['track', event(gone.email)],
-        ['identify', () => f.call(secret, 'POST', '/v1/contacts/identify', { email: gone.email, addTags: [`round-${round % 5}`] })], ['delete', () => f.call(secret, 'DELETE', `/v1/contacts/${gone.id}`)],
+        ['identify', () => f.call(secret, 'POST', '/v1/contacts/identify', { email: gone.email, addTags: [`round-${round % 5}`] })], ['delete', deleted],
         ...round % 10 === 0 ? [['pause', () => f.call(secret, 'POST', `/v1/flows/${flowId}/pause`)] as [string, () => Promise<Reply>]] : []];
       const [replies, stages] = await Promise.all([Promise.all(ops.map(([, op]) => op())), Promise.allSettled([drive(), tick(), drive()])]);
       for (const stage of stages) if (stage.status === 'rejected') throw stage.reason;
@@ -17025,6 +17034,27 @@ describe('Flows inputs', () => {
       const outcomes = await Promise.all([decideStep(f.runtime, ref), decideStep(f.runtime, ref)]);
       const steps = (await f.db.query('SELECT node, state FROM flow_step_runs WHERE workspace_id=$1 AND enrollment_id=$2 ORDER BY node', [w, enrolled])).rows;
       assert.deepEqual([outcomes.filter(Boolean), steps], [['done'], [{ node: 'upgrade', state: 'pending' }, { node: 'waitTwo', state: 'done' }]], `round ${round}`);
+    }
+  });
+
+  test('flows: two decisions at once on two connections for one flow at perFlow24h 1 record one intent, and the other waits for the window', async t => {
+    const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, { decideStep } = await import('./src/flows/runner.js');
+    f.runtime.config.claimFence = true;
+    let previous: string | undefined;
+    for (let round = 0; round < 6; round++) {
+      // A fresh flow each round, the last one paused, so each round starts with the flow's room free.
+      if (previous) await f.db.query("UPDATE flows SET state='paused' WHERE workspace_id=$1 AND id=$2", [w, previous]);
+      const flowId = previous = await enrollingFlow(t, f, w, d => { d.caps.perFlow24h = 1; });
+      for (let i = 0; i < 2; i++) {
+        const email = address(); await subscribedContact(f, email);
+        ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-cap') }), 202);
+      }
+      const { rows: refs } = await f.db.query(`SELECT workspace_id AS "workspaceId", enrollment_id AS "enrollmentId", node, contact_id AS "contactId", flow_id AS "flowId" FROM flow_step_runs
+        WHERE workspace_id=$1 AND flow_id=$2 AND state='pending' ORDER BY enrollment_id`, [w, flowId]);
+      assert.equal(refs.length, 2);
+      const decided = await Promise.all(refs.map(ref => decideStep(f.runtime, ref)));
+      const states = (await f.db.query("SELECT state, decision->>'cap' AS cap FROM flow_step_runs WHERE workspace_id=$1 AND flow_id=$2 ORDER BY state", [w, flowId])).rows;
+      assert.deepEqual([decided.filter(d => d && typeof d === 'object').length, states], [1, [{ state: 'pending', cap: 'perFlow24h' }, { state: 'sending', cap: null }]], `round ${round}`);
     }
   });
 
@@ -37527,6 +37557,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         jobs_attachment_deletes: ["INSERT INTO jobs(id,workspace_id,type,payload,status,created_at) SELECT 'jobd_'||p.tag||p.day||'x'||i,p.wid,'maintenance.deleteAttachment',jsonb_build_object('key','fixture'),'completed',now()-interval '31 days'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM jobs,p WHERE starts_with(id,'jobd_'||p.tag)"],
         flow_input_receipts: ["INSERT INTO flow_input_receipts(workspace_id,op,key_digest,request_hash,expires_at) SELECT p.wid,'identify',md5(p.tag||p.day||'x'||i)||md5('k'||p.tag||p.day||'x'||i),repeat('0',64),now()-interval '1 minute'-make_interval(days=>p.day) FROM p,g","SELECT count(*) FROM flow_input_receipts,p WHERE workspace_id=p.wid AND op='identify'"],
         // Each day's flow has three records of entry whose contact rows are gone.
+        // Each day's flow has three emails in its tally an hour past its 24 hours.
+        flow_send_tally: [", f AS (INSERT INTO flows(workspace_id,id,name,draft,created_by) SELECT p.wid,'flwt_'||p.tag||p.day,'Retention','{}','fixture' FROM p RETURNING id)\n    INSERT INTO flow_send_tally(workspace_id,flow_id,at) SELECT p.wid,f.id,now()-interval '25 hours'-make_interval(days=>p.day,secs=>i) FROM p,g,f","SELECT count(*) FROM flow_send_tally,p WHERE workspace_id=p.wid AND starts_with(flow_id,'flwt_'||p.tag)"],
         flow_people_orphaned: [", f AS (INSERT INTO flows(workspace_id,id,name,draft,created_by) SELECT p.wid,'flwp_'||p.tag||p.day,'Retention','{}','fixture' FROM p RETURNING id)\n    INSERT INTO flow_people(workspace_id,flow_id,contact_id,first_entry_at) SELECT p.wid,f.id,'con_gone_'||p.tag||p.day||'x'||i,now()-make_interval(days=>p.day) FROM p,g,f","SELECT count(*) FROM flow_people,p WHERE workspace_id=p.wid AND starts_with(flow_id,'flwp_'||p.tag)"],
         // Each day's flow has three reviews past their 30 days: one expired while open, two consumed.
         flow_reviews: [", f AS (INSERT INTO flows(workspace_id,id,name,draft,created_by) SELECT p.wid,'flw_'||p.tag||p.day,'Retention','{}','fixture' FROM p RETURNING id)\n    INSERT INTO flow_reviews(workspace_id,id,flow_id,kind,revision,digest,requester,created_at,expires_at,consumed_at) SELECT p.wid,'frv_'||p.tag||p.day||'x'||i,f.id,'activate',1,repeat('0',64),'{}',now()-interval '32 days'-make_interval(days=>p.day),now()-interval '31 days'-make_interval(days=>p.day),CASE WHEN i=1 THEN NULL ELSE now()-interval '31 days'-make_interval(days=>p.day) END FROM p,g,f","SELECT count(*) FROM flow_reviews,p WHERE workspace_id=p.wid AND starts_with(id,'frv_'||p.tag)"],
@@ -59496,7 +59528,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     ]);
   });
 
-  // ---- flows: entry, enrollment and the runner (src/flows/enroll.ts, runner.ts); a send step waits and sends nothing yet ----
+  // ---- flows: entry, enrollment and the runner (src/flows/enroll.ts, runner.ts) while flows do not send: a send step waits ----
   // The flows validation fixture (Hosted, flows.invalid verified, three published templates, the postal address) with the
   // switch on and the welcome flow activated by the fixture's session, the workspace's owner. Time moves by moving the
   // runs' own times back, never by sleeping.
@@ -59537,8 +59569,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const tick = async () => { await flowJobs['flow.tick']!(runtime, { run: 'fixture' }, { id: `flow:${wid}`, attempts: 1, workspaceId: wid }).catch((cause: unknown) => { if (!(cause instanceof JobDeferred)) throw cause; }); };
       const back = 'make_interval(secs=>$2::float8/1000)';
       const elapse = async (ms: number) => {
-        await db.query(`UPDATE flow_step_runs SET due_at=due_at-${back}, settled_at=settled_at-${back} WHERE workspace_id=$1`, [wid, ms]);
+        await db.query(`UPDATE flow_step_runs SET due_at=due_at-${back}, started_at=started_at-${back}, settled_at=settled_at-${back}, admitted_at=admitted_at-${back} WHERE workspace_id=$1`, [wid, ms]);
         await db.query(`UPDATE flow_enrollments SET started_at=started_at-${back}, ended_at=ended_at-${back} WHERE workspace_id=$1`, [wid, ms]);
+        await db.query(`UPDATE flow_send_tally SET at=at-${back} WHERE workspace_id=$1`, [wid, ms]);
       };
       const runs = `FROM flow_step_runs r JOIN flow_enrollments e ON e.workspace_id=r.workspace_id AND e.id=r.enrollment_id JOIN audience_contacts c ON c.workspace_id=e.workspace_id AND c.id=e.contact_id
         WHERE r.workspace_id=$1 AND c.email=$2 AND e.flow_id=$3`;
@@ -59547,9 +59580,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await scenario({ ...fixture, flowId, activate, person, track, tick, elapse, enrollment,
         ended: async (email, flow = flowId) => { const row = await enrollment(email, flow); return [row?.state, row?.reason]; },
         steps: async (email, flow = flowId) => Object.fromEntries((await db.query(`SELECT r.node, r.state ${runs}`, [wid, email, flow])).rows.map(r => [r.node, r.state])),
-        step: async (email, node, flow = flowId) => (await db.query(`SELECT r.state, r.decision, r.due_at ${runs} AND r.node=$4`, [wid, email, flow, node])).rows[0],
+        step: async (email, node, flow = flowId) => (await db.query(`SELECT r.state, r.decision, r.email_id, r.due_at, r.admitted_at ${runs} AND r.node=$4`, [wid, email, flow, node])).rows[0],
         due: async (email, flow = flowId) => (await db.query(`SELECT r.workspace_id AS "workspaceId", r.enrollment_id AS "enrollmentId", r.node, r.contact_id AS "contactId", r.flow_id AS "flowId"
-          ${runs} AND r.state = 'pending'`, [wid, email, flow])).rows[0],
+          ${runs} AND r.state IN ('pending', 'sending', 'awaiting')`, [wid, email, flow])).rows[0],
         pilot: async () => (await db.query(`SELECT coalesce((SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id=$1), 0)::int AS n`, [wid])).rows[0].n,
         // What a send would leave behind: an email, or an idempotency key on a flows path.
         sent: async () => (await db.query(`SELECT (SELECT count(*) FROM sending_emails WHERE workspace_id=$1)::int AS emails, (SELECT count(*) FROM sending_idempotency WHERE workspace_id=$1 AND path LIKE '/v1/flows%')::int AS keys`, [wid])).rows[0] });
@@ -59698,23 +59731,27 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  test('flows: retention removes a record of entry whose contact row is gone and keeps one whose row is there', async t => {
+  test('flows: retention removes a record of entry whose contact row is gone and keeps one whose row is there, and removes the tally\'s rows past 25 hours', async t => {
     await flowsEnrolling(t, async ({ runtime, db, wid, flowId, person, track, tick }) => {
       const { cleanup } = await import('./src/core/maintenance.js');
       const kept = await person('rk@example.com'); ok(await track('rk@example.com'), 202); await tick();
       // A record of entry whose contact row no longer exists (nothing in the product removes one today).
       await db.query("INSERT INTO flow_people(workspace_id, flow_id, contact_id) VALUES ($1, $2, 'con_gone_for_good')", [wid, flowId]);
+      // And an email of the flow's that left its 24 hours more than an hour ago, and one that has not.
+      await db.query("INSERT INTO flow_send_tally(workspace_id, flow_id, at) VALUES ($1, $2, now() - interval '26 hours'), ($1, $2, now() - interval '24 hours')", [wid, flowId]);
       await cleanup(runtime);
       assert.deepEqual((await db.query('SELECT contact_id FROM flow_people WHERE workspace_id=$1 ORDER BY contact_id', [wid])).rows.map(r => r.contact_id), [kept]);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_send_tally WHERE workspace_id=$1', [wid])).rows[0].n, 1);
     });
   });
 
-  test('flows: erasing a workspace removes every flows row, the records of entry and the pilot count included', async t => {
-    await flowsEnrolling(t, async ({ db, wid, person, track, tick }) => {
+  test('flows: erasing a workspace removes every flows row, the records of entry, the tally and the pilot count included', async t => {
+    await flowsEnrolling(t, async ({ db, wid, flowId, person, track, tick }) => {
       const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
       await person('ew@example.com'); ok(await track('ew@example.com'), 202); await tick();
+      await db.query('INSERT INTO flow_send_tally(workspace_id, flow_id, at) VALUES ($1, $2, now())', [wid, flowId]);
       await eraseWorkspaceFlows(drizzle(db), wid);
-      const tables = ['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_workspace_usage', 'flows', 'flow_versions', 'flow_events'];
+      const tables = ['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_send_tally', 'flow_workspace_usage', 'flows', 'flow_versions', 'flow_events'];
       assert.deepEqual(Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].n]))),
         Object.fromEntries(tables.map(table => [table, 0])));
     });
@@ -59861,8 +59898,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const again = await step('pk@example.com', 'welcome');
       assert.deepEqual([again.state, again.decision], ['pending', { parked: 'send' }]);
       assert.ok(again.due_at.getTime() > Date.now() + FLOW_HOUR - 60_000, 'and again an hour on');
-      // Nothing of the email exists: no email, no idempotency key, and none of the person's values in the step. The suite
-      // has no seam on the renderer, so "nothing rendered" is these absences: the runner imports nothing that renders.
+      // Nothing of the email exists: no email, no idempotency key, and none of the person's values in the step.
       assert.deepEqual(await sent(), { emails: 0, keys: 0 });
       assert.ok(!JSON.stringify(again).includes('Pia') && !JSON.stringify(again).includes('pk@example.com'));
     });
@@ -59972,7 +60008,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('flows: stats on a draft that was never activated answer version null, no steps and nobody', async t => {
     await flowsEnrolling(t, async ({ local, definition }) => {
       const draft = ok(await local('POST', '/v1/flows', { definition: definition() }), 201), stats = ok(await local('GET', `/v1/flows/${draft.id}/stats`));
-      assert.deepEqual({ ...stats, asOf: undefined }, { flowId: draft.id, asOf: undefined, version: null, pilot: { used: 0, cap: 30 }, enrollments: { active: 0, completed: 0, exited: 0, failed: 0 }, steps: [] });
+      assert.deepEqual({ ...stats, asOf: undefined }, { flowId: draft.id, asOf: undefined, version: null, pilot: { used: 0, cap: 30 }, enrollments: { active: 0, completed: 0, exited: 0, failed: 0, unknown: 0 }, steps: [] });
       error(await local('GET', `/v1/flows/${draft.id}/stats?version=1`), 404, 'NOT_FOUND');
     });
   });
@@ -59980,12 +60016,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('flows: stats total the whole flow\'s enrollments by how they ended, and the workspace\'s pilot places', async t => {
     await flowJourney(t, async ({ stats, tick, elapse }) => {
       const before = await stats();
-      assert.deepEqual([before.enrollments, before.pilot], [{ active: 3, completed: 1, exited: 1, failed: 0 }, { used: 5, cap: 30 }]);
+      assert.deepEqual([before.enrollments, before.pilot], [{ active: 3, completed: 1, exited: 1, failed: 0, unknown: 0 }, { used: 5, cap: 30 }]);
       // Ninety days on, the people still waiting at a send step fail (expired), and nobody is waiting or parked.
       await elapse(91 * FLOW_DAY); await tick();
       const after = await stats();
       assert.deepEqual([after.enrollments, after.pilot, after.steps.map((step: Json) => [step.waiting, step.parked ?? 0])],
-        [{ active: 0, completed: 1, exited: 1, failed: 3 }, { used: 5, cap: 30 }, Array(6).fill([0, 0])]);
+        [{ active: 0, completed: 1, exited: 1, failed: 3, unknown: 0 }, { used: 5, cap: 30 }, Array(6).fill([0, 0])]);
     });
   });
 
@@ -60032,10 +60068,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('flows: the trace of a person waiting at a send step says parked, with the time it is decided again; a step not decided yet says nothing; and no trace carries an address, a value or content', async t => {
     await flowJourney(t, async ({ journeyId, people, local, runOf, db, wid }) => {
       const traced = async (contactId: string) => ok(await local('GET', `/v1/flows/${journeyId}/enrollments/${await runOf(contactId)}`));
+      // A request is kept only by a step that is sending.
+      await db.query('SAVEPOINT kept');
+      await assert.rejects(db.query("UPDATE flow_step_runs SET decision = '{\"request\":{}}' WHERE workspace_id=$1 AND contact_id=$2", [wid, people.lee]), /flow_step_runs_request/);
+      await db.query('ROLLBACK TO SAVEPOINT kept');
       // Whatever else a decision comes to hold is not shown.
-      await db.query(`UPDATE flow_step_runs SET decision = decision || '{"request":{"to":"lee@example.com","html":"<p>Hi Leonora</p>"}}' WHERE workspace_id=$1 AND contact_id=$2`, [wid, people.lee]);
+      await db.query(`UPDATE flow_step_runs SET decision = decision || '{"held":{"to":"lee@example.com","html":"<p>Hi Leonora</p>"}}' WHERE workspace_id=$1 AND contact_id=$2`, [wid, people.lee]);
       const [lee, ivy, max] = [await traced(people.lee), await traced(people.ivy), await traced(people.max)], step = lee.trace[0];
-      const leaked = ['@', 'Leonora', 'Maxine', 'zebra-plan-77', 'orchid-coupon-91', '<', 'request', 'html'].filter(secret => JSON.stringify([lee, ivy, max]).includes(secret));
+      const leaked = ['@', 'Leonora', 'Maxine', 'zebra-plan-77', 'orchid-coupon-91', '<', 'held', 'html'].filter(secret => JSON.stringify([lee, ivy, max]).includes(secret));
       assert.deepEqual([lee.trace.length, step.node, step.state, step.decision, step.at, step.dueAt === lee.nextAt, leaked], [1, 'welcome', 'pending', { parked: 'send' }, null, true, []]);
       assert.ok(Math.abs(Date.parse(lee.nextAt) - Date.now() - FLOW_HOUR) < 5 * 60_000, 'decided again within the hour');
       assert.deepEqual(Object.keys(step).sort(), ['at', 'decision', 'dueAt', 'node', 'state', 'type']);
@@ -60076,7 +60116,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ok(await local('DELETE', `/v1/contacts/${people.lee}`));
       const left = ok(await local('GET', `/v1/flows/${journeyId}/enrollments`)).data.map((e: Json) => e.contactId), after = await stats();
       assert.deepEqual([left, (await local('GET', `/v1/flows/${journeyId}/enrollments/${lees}`)).status, after.enrollments, after.pilot.used, after.steps[0]],
-        [[people.max, people.kit, people.una, people.ivy], 404, { active: 2, completed: 1, exited: 1, failed: 0 }, 5, { node: 'welcome', type: 'send', entered: 4, waiting: 1, parked: 0, skipped: { 'tag:vip': 2 } }]);
+        [[people.max, people.kit, people.una, people.ivy], 404, { active: 2, completed: 1, exited: 1, failed: 0, unknown: 0 }, 5, { node: 'welcome', type: 'send', entered: 4, waiting: 1, parked: 0, skipped: { 'tag:vip': 2 } }]);
     });
   });
 
@@ -60088,6 +60128,1018 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal(flows.status, 404, path);
         assert.deepEqual([flows.body.error.code, flows.body.error.message], [other.body.error.code, other.body.error.message], path);
       }
+    });
+  });
+  // ---- flows: sending (src/flows/runner.ts, keys.ts), with flows and the claim fence both on ----
+  // flowsEnrolling's fixture. SES is the SDK, mocked: each send takes the next of ses.next (accept when it is empty); or with
+  // { simulator: true } the installation's own SES simulator (runtime.config.simulatedSes).
+  type FlowsSending = FlowsEnrolling & {
+    ses: { next: ('accept' | 'timeout' | 'reject' | 'throttle')[]; sent: number }; advance: () => Promise<void>;
+    mails: (to?: string) => Promise<Json[]>; keys: () => Promise<number>; closed: () => Promise<number>; tally: (flowId?: string) => Promise<number>; metered: () => Promise<number>;
+    intentOf: (email: string, node: string, flowId?: string) => Promise<import('./src/flows/runner.js').Intent>;
+  };
+  // A step's decision when it issues an intent to admit, else null: it did something else, or nothing.
+  const intentFor = async (runtime: import('./src/core/types.js').Runtime, ref: import('./src/flows/runner.js').RunRef) => {
+    const decided = await (await import('./src/flows/runner.js')).decideStep(runtime, ref);
+    return decided && typeof decided === 'object' ? decided : null;
+  };
+  async function flowsSending(t: TestContext, scenario: (f: FlowsSending) => Promise<void>, o: { simulator?: boolean } = {}) {
+    await flowsEnrolling(t, async fixture => {
+      const { runtime, db, wid, flowId, tick } = fixture, pool = '444455556666';
+      runtime.config.claimFence = true;
+      cleanup(t, async () => { runtime.config.claimFence = false; });
+      const [{ runDispatcher }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/sending/dispatcher.js'), import('@aws-sdk/client-sesv2')]);
+      const ses: FlowsSending['ses'] = { next: [], sent: 0 };
+      if (o.simulator) runtime.config.liveEnabled = false;
+      else t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+        if (cmd instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 1000, Max24HourSend: 100000, SentLast24Hours: 0 } };
+        ses.sent++;
+        const outcome = ses.next.shift() ?? 'accept';
+        // No answer at all: SES may or may not have taken it.
+        if (outcome === 'timeout') throw new Error('socket hang up');
+        if (outcome === 'reject') throw Object.assign(new Error('Email address is not verified.'), { name: 'MessageRejected', $metadata: { httpStatusCode: 400 } });
+        if (outcome === 'throttle') throw Object.assign(new Error('Maximum sending rate exceeded.'), { name: 'TooManyRequestsException', $metadata: { httpStatusCode: 429 } });
+        return { MessageId: randomUUID() };
+      });
+      // Every step due now taken and its email dispatched (mail SES asked to wait for is due again at once), then each
+      // admitted email looked at again at once, a few times over: enough for a throttle and a replay to settle.
+      const advance = async () => {
+        for (let round = 0; round < 4; round++) {
+          await tick();
+          await db.query("UPDATE sending_emails SET scheduled_at=NULL WHERE workspace_id=$1 AND status='queued'", [wid]);
+          await runDispatcher(runtime, { region: REGION, accountId: pool, lanes: 1 });
+          await db.query("UPDATE flow_step_runs SET due_at=least(due_at, clock_timestamp()) WHERE workspace_id=$1 AND state='awaiting'", [wid]);
+        }
+        await tick();
+      };
+      const keyed = async (where: string) => (await db.query(`SELECT count(*)::int AS n FROM sending_idempotency WHERE workspace_id=$1 AND path='/v1/flows/steps' AND ${where}`, [wid])).rows[0].n as number;
+      await scenario({ ...fixture, ses, advance,
+        mails: async to => (await db.query("SELECT id, subject, status, error_code, actor_key_id, to_addresses, snapshot->>'kind' AS kind, snapshot FROM sending_emails WHERE workspace_id=$1 ORDER BY id", [wid])).rows
+          .filter(m => to === undefined || m.to_addresses[0] === to),
+        // Step keys that hold an email, and step keys closed when their step ended without one.
+        keys: () => keyed("result ? 'id'"), closed: () => keyed("request_hash='flow-step-closed'"),
+        tally: async (flow = flowId) => (await db.query('SELECT count(*)::int AS n FROM flow_send_tally WHERE workspace_id=$1 AND flow_id=$2', [wid, flow])).rows[0].n,
+        // A step's frozen intent as an attempt that read it would hold it.
+        intentOf: async (email, node, flow = flowId) => { const r = (await db.query(`SELECT r.workspace_id AS "workspaceId", r.enrollment_id AS "enrollmentId", r.node, r.contact_id AS "contactId", r.flow_id AS "flowId",
+            to_char(r.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "startedAt", r.decision FROM flow_step_runs r JOIN audience_contacts c ON c.workspace_id=r.workspace_id AND c.id=r.contact_id
+            WHERE r.workspace_id=$1 AND c.email=$2 AND r.flow_id=$3 AND r.node=$4 AND r.state='sending'`, [wid, email, flow, node])).rows[0];
+          return { workspaceId: r.workspaceId, enrollmentId: r.enrollmentId, node: r.node, contactId: r.contactId, flowId: r.flowId, startedAt: r.startedAt, request: r.decision.request, actorKeyId: r.decision.actorKeyId, postalAddress: r.decision.postalAddress }; },
+        metered: async () => Number((await db.query("SELECT coalesce(sum(quantity), 0) AS n FROM billing_usage_hourly WHERE workspace_id=$1 AND meter IN ('send', 'byo_send')", [wid])).rows[0].n) });
+    });
+  }
+  // The hourly check's marketing hold on a Hosted workspace, as pauseHostedSending takes it.
+  const marketingHold = async (runtime: import('./src/core/types.js').Runtime, wid: string) => {
+    const [{ pauseHostedSending }, { sql }] = await Promise.all([import('./src/core/states.js'), import('drizzle-orm')]);
+    await runtime.db.execute(pauseHostedSending(sql`SELECT id,workspace_id,resumed_at,'Synthetic marketing hold'::text AS reason,'marketing'::text AS scope,0 AS sends,0 AS bounces,0 AS complaints,0 AS rejected,0 AS screened FROM provider_connections WHERE id=${wid}`));
+    return async () => { await runtime.db.execute((await import('./src/core/states.js')).resumeHostedSending(wid, { reason: 'Reviewed synthetic hold', percent: 100, caps: runtime.config.hostedSendCaps })); };
+  };
+
+  test('flows: an event enrolls a subscribed contact, and the welcome flow sends its three emails as marketing through the send path, once each, two and three days apart', async t => {
+    await flowsSending(t, async ({ db, wid, flowId, person, track, advance, elapse, steps, ended, mails, keys, metered }) => {
+      await person('lee@example.com', { properties: { firstName: 'Lee' } });
+      const tracked = ok(await track('lee@example.com'), 202);
+      assert.deepEqual([tracked.enrollments.map((e: Json) => e.flowId), tracked.skipped], [[flowId], []]);
+      assert.deepEqual((await db.query('SELECT type, status FROM jobs WHERE id=$1', [`flow:${wid}`])).rows, [{ type: 'flow.tick', status: 'pending' }], 'the workspace\'s tick is armed');
+      await advance();
+      const [welcome] = await mails();
+      assert.deepEqual([welcome!.subject, welcome!.kind, welcome!.status, welcome!.actor_key_id, welcome!.to_addresses], ['Welcome, Lee', 'marketing', 'accepted', `user_${manager!.userId}`, ['lee@example.com']]);
+      const link = welcome!.snapshot.text.match(/\n\nUnsubscribe: (\S+)/)?.[1] as string | undefined;
+      assert.ok(link?.includes('/unsubscribe/u_') && !link.endsWith('u_' + '0'.repeat(64)), 'its own one-click link');
+      assert.deepEqual(welcome!.snapshot.headers.filter((h: Json) => /^list-unsubscribe/i.test(h.Name)), [{ Name: 'List-Unsubscribe', Value: `<${link}>` }, { Name: 'List-Unsubscribe-Post', Value: 'List-Unsubscribe=One-Click' }]);
+      assert.match(welcome!.snapshot.text, /Hello Lee, and welcome\./);
+      for (const line of FIXTURE_POSTAL_ADDRESS.split('\n')) assert.ok(welcome!.snapshot.text.includes(line), 'the postal address is in the footer');
+      assert.deepEqual(await steps('lee@example.com'), { welcome: 'sent', waitTwo: 'pending' });
+      // Nothing more until two days have passed since SES took it.
+      await elapse(FLOW_DAY); await advance();
+      assert.equal((await mails()).length, 1);
+      await elapse(FLOW_DAY); await advance();
+      assert.deepEqual((await mails()).map(m => m.subject), ['Welcome, Lee', 'Ready to upgrade?']);
+      await elapse(3 * FLOW_DAY); await advance();
+      assert.deepEqual((await mails()).map(m => [m.subject, m.status, m.kind]), [['Welcome, Lee', 'accepted', 'marketing'], ['Ready to upgrade?', 'accepted', 'marketing'], ['One useful shortcut', 'accepted', 'marketing']]);
+      assert.deepEqual(await steps('lee@example.com'), { welcome: 'sent', waitTwo: 'done', upgrade: 'sent', waitThree: 'done', tip: 'sent', done: 'done' });
+      assert.deepEqual(await ended('lee@example.com'), ['completed', 'completed']);
+      assert.equal(await metered(), 3, 'three metered sends');
+      // Each email went in under its own step's key, and nothing rendered is kept once its email is linked.
+      assert.equal(await keys(), 3);
+      assert.equal((await db.query(`SELECT count(*)::int AS n FROM flow_step_runs WHERE workspace_id=$1 AND decision ? 'request'`, [wid])).rows[0].n, 0);
+    });
+  });
+
+  test('flows: a tag the email skips on, added before it is due, skips only that email', async t => {
+    await flowsSending(t, async ({ local, person, track, advance, elapse, steps, step, ended, mails }) => {
+      await person('max@example.com');
+      ok(await track('max@example.com'), 202); await advance();
+      ok(await local('POST', '/v1/contacts/identify', { email: 'max@example.com', addTags: ['upgraded'] }));
+      await elapse(2 * FLOW_DAY); await advance();
+      assert.deepEqual((await step('max@example.com', 'upgrade')).decision, { reason: 'tag:upgraded' });
+      assert.deepEqual(await steps('max@example.com'), { welcome: 'sent', waitTwo: 'done', upgrade: 'skipped', waitThree: 'pending' });
+      await elapse(3 * FLOW_DAY); await advance();
+      assert.deepEqual((await mails()).map(m => m.subject), ['Welcome, there', 'One useful shortcut']);
+      assert.deepEqual(await ended('max@example.com'), ['completed', 'completed']);
+    });
+  });
+
+  test('flows: a person who unsubscribes, bounces, is deleted or opts out of the email\'s topic leaves at the next step and gets nothing more; one without consent when the event arrives is never enrolled', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, flowId, local, definition, activate, person, track, advance, elapse, ended, step, mails, pilot, keys, closed }) => {
+      const { operationJobs } = await import('./src/webhooks/operations.js');
+      const topic = ok(await local('POST', '/v1/topics', { name: unique('flow-topic') }), 201);
+      const topical = definition(); topical.name = 'Trial'; topical.trigger.name = 'user.trial_started'; topical.steps.upgrade.topicId = topic.id;
+      const trialId = await activate(topical);
+      const ids: Record<string, string> = {};
+      for (const who of ['una', 'bo', 'del', 'top']) ids[who] = await person(`${who}@example.com`);
+      for (const who of ['una', 'bo', 'del']) ok(await track(`${who}@example.com`), 202);
+      ok(await track('top@example.com', { name: 'user.trial_started' }), 202);
+      await advance();
+      assert.equal((await mails()).length, 4);
+      ok(await local('POST', `/v1/contacts/${ids.una}/consent`, { status: 'unsubscribed' }));
+      // A permanent bounce from SES feedback suppresses the address.
+      const topicArn = `arn:aws:sns:${REGION}:444455556666:bane-feedback`, messageId = unique('sns-message');
+      const providerId = (await db.query('SELECT provider_id FROM sending_emails WHERE id=$1', [(await mails('bo@example.com'))[0]!.id])).rows[0].provider_id;
+      await db.query('INSERT INTO operation_sns_receipts(topic_arn,message_id,workspace_id) VALUES($1,$2,$3)', [topicArn, messageId, wid]);
+      await operationJobs['operation.ses']!(runtime, { topicArn, messageId, region: REGION, message: { eventType: 'Bounce', mail: { messageId: providerId, sendingAccountId: '444455556666' },
+        bounce: { bounceType: 'Permanent', bounceSubType: 'General', bouncedRecipients: [{ emailAddress: 'bo@example.com' }], timestamp: new Date().toISOString() } } }, { id: unique('flows-bounce'), attempts: 1, workspaceId: wid });
+      const bounced = (await db.query('SELECT suppressed, suppression_reason FROM audience_contacts WHERE id=$1', [ids.bo])).rows[0];
+      assert.equal(bounced.suppressed, true, 'the bounce suppressed the address');
+      ok(await local('DELETE', `/v1/contacts/${ids.del}`));
+      ok(await local('POST', `/v1/contacts/${ids.top}/consent`, { status: 'unsubscribed', topicId: topic.id }));
+      // Consent unknown when the event arrives: not enrolled, and opting in later replays nothing.
+      const unknown = await person('unk@example.com', { subscribed: false });
+      assert.deepEqual(ok(await track('unk@example.com'), 202).skipped, [{ flowId, reason: 'consent_missing' }]);
+      assert.equal(await pilot(), 4);
+      await elapse(2 * FLOW_DAY); await advance();
+      assert.equal((await mails()).length, 4, 'nothing more was sent');
+      assert.deepEqual(await ended('una@example.com'), ['exited', 'unsubscribed']);
+      assert.deepEqual(await ended('bo@example.com'), ['exited', bounced.suppression_reason ?? 'suppressed']);
+      // The send path refused the topic's email; the person left with its reason, and its step's key was closed.
+      assert.deepEqual(await ended('top@example.com', trialId), ['exited', 'topic_unsubscribed']);
+      const refused = await step('top@example.com', 'upgrade', trialId);
+      assert.deepEqual([refused.state, refused.decision], ['cancelled', { code: 'RECIPIENT_INELIGIBLE', reason: 'topic_unsubscribed' }]);
+      assert.deepEqual([await keys(), await closed()], [4, 1]);
+      // The deleted contact's enrollment and steps are gone, and the record that it entered stays (once ever); the pilot
+      // enrollment it used is not given back.
+      assert.deepEqual((await db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2)::int AS e, (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2)::int AS r,
+        (SELECT count(*) FROM flow_people WHERE workspace_id=$1 AND contact_id=$2)::int AS p`, [wid, ids.del])).rows[0], { e: 0, r: 0, p: 1 });
+      assert.equal(await pilot(), 4);
+      ok(await local('POST', `/v1/contacts/${unknown}/consent`, { status: 'subscribed', source: 'acceptance-fixture', evidence: 'Synthetic consent on a reserved example.com fixture.' }));
+      await advance();
+      assert.equal(await enrollment('unk@example.com'), undefined);
+      async function enrollment(email: string) { return (await db.query(`SELECT e.id FROM flow_enrollments e JOIN audience_contacts c ON c.workspace_id=e.workspace_id AND c.id=e.contact_id WHERE e.workspace_id=$1 AND c.email=$2`, [wid, email])).rows[0]; }
+    });
+  });
+
+  test('flows: an unsubscribe between an email\'s intent and its admission is refused by the send path, with the hosted screen off and on: the person leaves, nothing is queued and the step\'s key is closed', async t => {
+    await flowsSending(t, async ({ runtime, wid, local, person, track, due, advance, elapse, ended, step, mails, keys, closed }) => {
+      const { admitStep, linkStep } = await import('./src/flows/runner.js');
+      const leaves = async (email: string) => {
+        const id = await person(email); ok(await track(email), 202);
+        const intent = await intentFor(runtime, await due(email));
+        assert.equal(intent?.request.subject, 'Welcome, there');
+        ok(await local('POST', `/v1/contacts/${id}/consent`, { status: 'unsubscribed' }));
+        const admission = await admitStep(runtime, intent!);
+        assert.equal('error' in admission.outcome ? admission.outcome.error.code : undefined, 'RECIPIENT_INELIGIBLE');
+        const shut = await closed();
+        await linkStep(runtime, admission);
+        assert.deepEqual(await ended(email), ['exited', 'unsubscribed']);
+        assert.deepEqual([(await mails(email)).length, await keys(), await closed()], [0, 0, shut + 1]);
+      };
+      await leaves('ivy@example.com');
+      // Screened at acceptance (claimedSend), the key is claimed before the screen and released on every refusal.
+      await t.test('with the hosted screen', async t => {
+        const origin = 'https://screen.synthetic.invalid'; let judged = 0;
+        Object.assign(runtime.config, { hostedScreen: true, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+        t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.equal(String(url), origin); judged++; return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); });
+        await leaves('jo@example.com');
+        // Refused for now by a marketing hold: the claim is released, the step keeps its request, and the email goes once
+        // the hold lifts.
+        const lift = await marketingHold(runtime, wid);
+        await person('kai@example.com'); ok(await track('kai@example.com'), 202); await advance();
+        const held = await step('kai@example.com', 'welcome');
+        assert.deepEqual([held.state, held.decision.held, held.decision.request.subject, await keys()], ['sending', 'MARKETING_HELD', 'Welcome, there', 0]);
+        await lift(); await elapse(16 * 60_000); await advance();
+        assert.deepEqual((await mails('kai@example.com')).map(m => m.status), ['accepted']);
+        // An admission whose answer was lost: the next tick finds it under the same key and links it.
+        await person('lu@example.com'); ok(await track('lu@example.com'), 202);
+        const admitted = await admitStep(runtime, (await intentFor(runtime, await due('lu@example.com')))!), emailId = (admitted.outcome as { emailId: string }).emailId;
+        assert.equal(typeof emailId, 'string');
+        await advance();
+        assert.deepEqual((await mails('lu@example.com')).map(m => m.id), [emailId]);
+        assert.deepEqual([(await step('lu@example.com', 'welcome')).state, await keys()], ['sent', 2]);
+        assert.ok(judged >= 2, 'the screen judged them');
+      });
+    });
+  });
+
+  test('flows: a crash after an email\'s intent, or after its admission before the link, on its first attempt or a later one, sends one email: the next attempt admits the frozen request under the same key, or links the email already admitted', async t => {
+    await flowsSending(t, async ({ runtime, wid, local, person, track, due, advance, elapse, mails, step, ended, metered }) => {
+      const { admitStep } = await import('./src/flows/runner.js');
+      const errors: Json[] = [];
+      t.mock.method(console, 'error', (line: string) => { try { errors.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      // The tick stops after the intent, and the person's name changes before the next tick.
+      await person('cy@example.com', { properties: { firstName: 'Cy' } }); ok(await track('cy@example.com'), 202);
+      assert.equal((await intentFor(runtime, await due('cy@example.com')))?.request.subject, 'Welcome, Cy');
+      ok(await local('POST', '/v1/contacts/identify', { email: 'cy@example.com', properties: { firstName: 'Cyril' } }));
+      await advance();
+      assert.deepEqual((await mails('cy@example.com')).map(m => [m.subject, m.status]), [['Welcome, Cy', 'accepted']]);
+      // The admission's answer is lost before the link: the next tick replays it instead of sending again.
+      await person('di@example.com', { properties: { firstName: 'Di' } }); ok(await track('di@example.com'), 202);
+      const admitted = await admitStep(runtime, (await intentFor(runtime, await due('di@example.com')))!), emailId = (admitted.outcome as { emailId: string }).emailId;
+      assert.equal(typeof emailId, 'string');
+      ok(await local('POST', '/v1/contacts/identify', { email: 'di@example.com', properties: { firstName: 'Diana' } }));
+      await advance();
+      assert.deepEqual((await mails('di@example.com')).map(m => [m.id, m.subject, m.status]), [[emailId, 'Welcome, Di', 'accepted']]);
+      const linked = await step('di@example.com', 'welcome');
+      assert.deepEqual([linked.email_id, linked.state, ...await ended('di@example.com')], [emailId, 'sent', 'active', null]);
+      assert.equal(await metered(), 2);
+      // Refused for now first; on a later attempt the email is admitted and the answer lost: the next one links it.
+      const lift = await marketingHold(runtime, wid);
+      await person('ed@example.com', { properties: { firstName: 'Ed' } }); ok(await track('ed@example.com'), 202); await advance();
+      assert.equal((await step('ed@example.com', 'welcome')).decision.held, 'MARKETING_HELD');
+      await lift(); await elapse(16 * 60_000);
+      const retried = await admitStep(runtime, (await intentFor(runtime, await due('ed@example.com')))!), retriedId = (retried.outcome as { emailId: string }).emailId;
+      ok(await local('POST', '/v1/contacts/identify', { email: 'ed@example.com', properties: { firstName: 'Edward' } }));
+      await advance();
+      assert.deepEqual((await mails('ed@example.com')).map(m => [m.id, m.subject, m.status]), [[retriedId, 'Welcome, Ed', 'accepted']]);
+      assert.deepEqual([(await step('ed@example.com', 'welcome')).email_id, await metered()], [retriedId, 3]);
+      assert.deepEqual(errors.filter(line => line.code === 'FLOW_STEP_EMAIL_UNLINKED'), []);
+    });
+  });
+
+  test('flows: an email SES may or may not have taken ends its enrollment unknown and nothing is resent; an intent over seven days old with no email is not sent (its key closed), and a run 90 days old fails at its next email', async t => {
+    await flowsSending(t, async ({ runtime, ses, person, track, due, advance, elapse, mails, ended, steps, enrollment, closed }) => {
+      // Operators see each enrollment that ends unknown or failed: one warn line, ids and a code, never an address.
+      const warned: Json[] = [];
+      t.mock.method(console, 'warn', (line: string) => { try { warned.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      const noted = async (email: string) => { const id = (await enrollment(email))!.id;
+        return warned.filter(line => line.enrollmentId === id && /^FLOW_STEP_/.test(line.code)).map(line => [line.code, line.reason, JSON.stringify(line).includes('@')]); };
+      ses.next.push('timeout');
+      await person('eve@example.com'); ok(await track('eve@example.com'), 202); await advance();
+      assert.deepEqual((await mails()).map(m => m.status), ['acceptance_unknown']);
+      assert.deepEqual([...await ended('eve@example.com'), await steps('eve@example.com')], ['unknown', 'acceptance_unknown', { welcome: 'unknown' }]);
+      await elapse(10 * FLOW_DAY); await advance();
+      assert.deepEqual([(await mails()).length, ses.sent], [1, 1]);
+      // An intent over seven days old is not sent: its values are a week stale. Its key is closed, so no attempt can send it.
+      await person('fay@example.com'); ok(await track('fay@example.com'), 202);
+      assert.ok(await intentFor(runtime, await due('fay@example.com')));
+      await elapse(7 * FLOW_DAY + 3_600_000); await advance();
+      assert.deepEqual([...await ended('fay@example.com'), (await mails()).length, ses.sent, await closed()], ['failed', 'intent_expired', 1, 1, 1]);
+      await person('gus@example.com'); ok(await track('gus@example.com'), 202); await advance();
+      await elapse(91 * FLOW_DAY); await advance();
+      assert.deepEqual([...await ended('gus@example.com'), (await mails('gus@example.com')).length], ['failed', 'expired', 1]);
+      assert.deepEqual([await noted('eve@example.com'), await noted('fay@example.com'), await noted('gus@example.com')],
+        [[['FLOW_STEP_UNKNOWN', 'acceptance_unknown', false]], [['FLOW_STEP_FAILED', 'intent_expired', false]], [['FLOW_STEP_FAILED', 'expired', false]]]);
+    });
+  });
+
+  test('flows: the SES simulator\'s own unknown answer (outcomes: timeout) ends the enrollment unknown, and nothing is resent', async t => {
+    await flowsSending(t, async ({ runtime, person, track, advance, elapse, mails, ended, steps }) => {
+      // Before the runtime's first send: the simulator's client copies its outcomes when it is made.
+      Object.assign(runtime.config.simulatedSes, { outcomes: ['timeout'] });
+      await person('sim@example.com'); ok(await track('sim@example.com'), 202); await advance();
+      assert.deepEqual((await mails()).map(m => [m.status, m.error_code]), [['acceptance_unknown', 'SES_ACCEPTANCE_UNKNOWN']]);
+      assert.deepEqual([...await ended('sim@example.com'), await steps('sim@example.com')], ['unknown', 'acceptance_unknown', { welcome: 'unknown' }]);
+      await elapse(10 * FLOW_DAY); await advance();
+      assert.equal((await mails()).length, 1);
+    }, { simulator: true });
+  });
+
+  test('flows: an email SES refuses fails its enrollment with the code; a throttled one waits and is sent once', async t => {
+    await flowsSending(t, async ({ ses, person, track, advance, mails, ended, steps }) => {
+      ses.next.push('reject');
+      await person('gil@example.com'); ok(await track('gil@example.com'), 202); await advance();
+      assert.deepEqual((await mails()).map(m => [m.status, m.error_code]), [['rejected', 'MessageRejected']]);
+      assert.deepEqual([...await ended('gil@example.com'), await steps('gil@example.com')], ['failed', 'MessageRejected', { welcome: 'rejected' }]);
+      ses.next.push('throttle');
+      await person('hal@example.com'); ok(await track('hal@example.com'), 202); await advance();
+      assert.deepEqual([(await mails('hal@example.com')).map(m => m.status), ses.sent], [['accepted'], 3]);
+      assert.deepEqual(await steps('hal@example.com'), { welcome: 'sent', waitTwo: 'pending' });
+    });
+  });
+
+  test('flows: a paused flow enrolls nobody and decides no step however often its tick runs; an email being admitted or already admitted at the pause goes out once and settles; an approved resume goes on from the held steps', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, local, flowId, ses, person, track, tick, due, advance, elapse, mails, steps }) => {
+      const pause = async () => ok(await local('POST', `/v1/flows/${flowId}/pause`));
+      await person('pa@example.com'); ok(await track('pa@example.com'), 202); await advance();
+      // At the pause: pb's email is admitted and queued, pd's is decided (sending) and not yet admitted.
+      await person('pb@example.com'); ok(await track('pb@example.com'), 202); await tick();
+      await person('pd@example.com'); ok(await track('pd@example.com'), 202);
+      assert.ok(await intentFor(runtime, await due('pd@example.com')));
+      assert.deepEqual([await steps('pb@example.com'), await steps('pd@example.com')], [{ welcome: 'awaiting' }, { welcome: 'sending' }]);
+      assert.deepEqual(await pause(), { state: 'paused', held: 3, inFlight: 2 });
+      await person('pc@example.com');
+      const ignored = ok(await track('pc@example.com'), 202);
+      assert.deepEqual([ignored.enrollments, ignored.skipped], [[], []], 'a paused flow is not matched at all');
+      await advance();
+      assert.deepEqual([await steps('pb@example.com'), await steps('pd@example.com')], [{ welcome: 'sent', waitTwo: 'pending' }, { welcome: 'sent', waitTwo: 'pending' }], 'both went out and settled');
+      // Two days on, every wait is due, and however often the tick runs none is decided.
+      await elapse(2 * FLOW_DAY);
+      for (let round = 0; round < 3; round++) await advance();
+      for (const who of ['pa', 'pb', 'pd']) assert.deepEqual(await steps(`${who}@example.com`), { welcome: 'sent', waitTwo: 'pending' }, who);
+      assert.deepEqual([(await mails()).map(m => m.to_addresses[0]), ses.sent], [['pa@example.com', 'pb@example.com', 'pd@example.com'], 3]);
+      assert.deepEqual(await pause(), { state: 'paused', held: 3, inFlight: 0 });
+      // A resume a person approves arms the tick, and the held steps go on.
+      await db.query('DELETE FROM jobs WHERE id=$1', [`flow:${wid}`]);
+      const asked = ok(await local('POST', `/v1/flows/${flowId}/activate`, { revision: 1, resumeVersion: 1 }), 202);
+      ok(await local('POST', `/v1/flows/${flowId}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }));
+      assert.deepEqual((await db.query('SELECT status FROM jobs WHERE id=$1', [`flow:${wid}`])).rows, [{ status: 'pending' }]);
+      await advance();
+      for (const who of ['pa', 'pb', 'pd']) assert.deepEqual((await mails(`${who}@example.com`)).map(m => m.subject), ['Welcome, there', 'Ready to upgrade?'], who);
+    });
+  });
+
+  test('flows: people stay on the version they entered, so a new version\'s copy reaches only those who enter after it', async t => {
+    await flowsSending(t, async ({ db, wid, flowId, ids, publish, definition, activate, person, track, advance, elapse, mails, enrollment }) => {
+      await person('va@example.com'); ok(await track('va@example.com'), 202); await advance();
+      const next = definition(); next.steps.upgrade.template.revision = await publish(ids.upgrade, 'Ready to upgrade, again?', '<p>Upgrade when you like.</p>');
+      await activate(next, flowId);
+      assert.equal((await db.query('SELECT live_version FROM flows WHERE workspace_id=$1 AND id=$2', [wid, flowId])).rows[0].live_version, 2);
+      await person('vb@example.com'); ok(await track('vb@example.com'), 202); await advance();
+      await elapse(2 * FLOW_DAY); await advance();
+      assert.deepEqual((await mails('va@example.com')).map(m => m.subject), ['Welcome, there', 'Ready to upgrade?']);
+      assert.deepEqual((await mails('vb@example.com')).map(m => m.subject), ['Welcome, there', 'Ready to upgrade, again?']);
+      assert.deepEqual([(await enrollment('va@example.com'))!.version, (await enrollment('vb@example.com'))!.version], [1, 2]);
+    });
+  });
+
+  test('flows: when the person who approved the version is no longer an owner or admin, its next email fails the enrollment and nothing is admitted', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, person, track, due, ended, mails, keys }) => {
+      for (const who of ['ad', 'ae']) { await person(`${who}@example.com`); ok(await track(`${who}@example.com`), 202); }
+      await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [wid, manager!.userId]);
+      assert.equal(await intentFor(runtime, await due('ad@example.com')), null);
+      await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [wid, manager!.userId]);
+      assert.equal(await intentFor(runtime, await due('ae@example.com')), null);
+      for (const who of ['ad', 'ae']) assert.deepEqual(await ended(`${who}@example.com`), ['failed', 'approver_removed'], who);
+      assert.deepEqual([(await mails()).length, await keys()], [0, 0]);
+    });
+  });
+
+  test('flows: the daily caps hold an email until the 24 hours have room, then send it', async t => {
+    await flowsSending(t, async ({ definition, activate, person, track, advance, elapse, step }) => {
+      const tight = definition(); tight.name = 'Back to back'; tight.trigger.name = 'user.trial_started'; tight.steps.welcome.next = 'upgrade'; delete tight.steps.waitTwo;
+      const tightId = await activate(tight);
+      await person('ca@example.com'); ok(await track('ca@example.com', { name: 'user.trial_started' }), 202); await advance();
+      const held = await step('ca@example.com', 'upgrade', tightId), first = await step('ca@example.com', 'welcome', tightId);
+      assert.deepEqual([first.state, held.state, held.decision], ['sent', 'pending', { cap: 'perContact24h' }]);
+      assert.ok(Math.abs(held.due_at.getTime() - first.admitted_at.getTime() - FLOW_DAY) < 1000, 'until the first email leaves the 24 hours');
+      await elapse(FLOW_DAY); await advance();
+      assert.equal((await step('ca@example.com', 'upgrade', tightId)).state, 'sent');
+      // One email a day for the whole flow: the second person's waits for the first person's to leave the window.
+      const daily = definition(); daily.name = 'One a day'; daily.trigger.name = 'order.paid'; daily.caps.perFlow24h = 1;
+      const dailyId = await activate(daily);
+      for (const who of ['cb', 'cc']) { await person(`${who}@example.com`); ok(await track(`${who}@example.com`, { name: 'order.paid' }), 202); }
+      await advance();
+      const [cb, cc] = [await step('cb@example.com', 'welcome', dailyId), await step('cc@example.com', 'welcome', dailyId)];
+      assert.deepEqual([cb.state, cc.state, cc.decision], ['sent', 'pending', { cap: 'perFlow24h' }]);
+      await elapse(FLOW_DAY); await advance();
+      assert.equal((await step('cc@example.com', 'welcome', dailyId)).state, 'sent');
+    });
+  });
+
+  test('flows: switched off while emails were being sent, with rows in every flows table, an event is the unknown route and enrolls nobody, the tick runs no statement, the minute reconciler arms nothing, and deleting a contact still erases its flow data', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, local, person, track, tick, advance, due, closed }) => {
+      const [{ seedFlowTicks }, { PgDialect }] = await Promise.all([import('./src/flows/runner.js'), import('drizzle-orm/pg-core')]);
+      // Rows in every flows table: an email sent and counted in its flow's tally, a step sending, tags, an external ID, app
+      // events with their receipts and daily count, the people who entered, the pilot count, the flow, its version and review.
+      await person('so@example.com', { tags: ['trial'] });
+      ok(await local('POST', '/v1/contacts/identify', { email: 'so@example.com', externalId: 'usr_switch' }));
+      ok(await track('so@example.com'), 202); await advance();
+      const sending = await person('sp@example.com'); ok(await track('sp@example.com'), 202);
+      assert.ok(await intentFor(runtime, await due('sp@example.com')));
+      const tables = ['flows', 'flow_versions', 'flow_reviews', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities',
+        'flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_send_tally', 'flow_workspace_usage'];
+      const rows = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.query(`SELECT jsonb_agg(to_jsonb(x) ORDER BY to_jsonb(x)::text) AS r FROM ${table} x WHERE workspace_id=$1`, [wid])).rows[0].r as Json[] | null])));
+      const ticks = async () => (await db.query("SELECT status FROM jobs WHERE workspace_id=$1 AND type='flow.tick'", [wid])).rows;
+      await db.query('DELETE FROM jobs WHERE id=$1', [`flow:${wid}`]);
+      const before = await rows();
+      for (const table of tables) assert.ok(before[table]?.length, `${table} has rows`);
+      runtime.config.flows = false;
+      // Every statement the tick and the reconciler run, read off the runtime's executor.
+      const dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db), ran: string[] = [];
+      const spy = t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => { ran.push(dialect.sqlToQuery((query as { getSQL(): import('drizzle-orm').SQL }).getSQL()).sql); return execute(query); });
+      await tick(); await seedFlowTicks(runtime);
+      spy.mock.restore();
+      assert.deepEqual([ran, await rows(), await ticks()], [[], before, []]);
+      // No event is taken, so none enrolls anyone: the unknown route, and every flows row as it was.
+      assert.equal((await track('so@example.com')).status, 404);
+      assert.deepEqual(await rows(), before);
+      // Contact deletion's erasure still runs: the step sending is gone with its key closed, the record of entry stays.
+      const shut = await closed();
+      ok(await local('DELETE', `/v1/contacts/${sending}`));
+      assert.deepEqual((await db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2)::int AS e, (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2)::int AS r,
+        (SELECT count(*) FROM flow_events WHERE workspace_id=$1 AND contact_id=$2)::int AS v, (SELECT count(*) FROM flow_people WHERE workspace_id=$1 AND contact_id=$2)::int AS p`, [wid, sending])).rows[0], { e: 0, r: 0, v: 0, p: 1 });
+      assert.equal(await closed(), shut + 1);
+      runtime.config.flows = true;
+      await db.query("UPDATE flow_step_runs SET due_at=clock_timestamp() WHERE workspace_id=$1 AND state='pending'", [wid]);
+      await seedFlowTicks(runtime);
+      assert.deepEqual(await ticks(), [{ status: 'pending' }], 'on, the due step arms its workspace\'s tick');
+    });
+  });
+
+  test('flows: a marketing hold or an empty balance holds the email at the send path with its code, and it is sent once after the hold lifts', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, person, track, advance, elapse, step, mails, keys }) => {
+      const lift = await marketingHold(runtime, wid);
+      await person('mh@example.com'); ok(await track('mh@example.com'), 202); await advance();
+      const held = await step('mh@example.com', 'welcome');
+      assert.deepEqual([held.state, held.decision.held, (await mails('mh@example.com')).length, await keys()], ['sending', 'MARKETING_HELD', 0, 0]);
+      assert.ok(held.due_at.getTime() > Date.now() + 10 * 60_000, 'tried again later');
+      await lift(); await elapse(16 * 60_000); await advance(); await advance();
+      assert.deepEqual((await mails('mh@example.com')).map(m => m.status), ['accepted']);
+      // Prepaid, with the month's free sends used: refused for now until there is room again.
+      await db.query(`INSERT INTO billing_mode_changes(workspace_id,charged,effective_hour,actor) VALUES ($1,true,'-infinity'::timestamptz,'fixture')`, [wid]);
+      await db.query(`INSERT INTO billing_months(workspace_id,month,sent,received,posted_uc) VALUES ($1,(date_trunc('month',now() AT TIME ZONE 'UTC'))::date,5000,0,billing_month_cost((date_trunc('month',now() AT TIME ZONE 'UTC'))::date,5000,0,0))
+        ON CONFLICT (workspace_id,month) DO UPDATE SET sent=excluded.sent, received=excluded.received, posted_uc=excluded.posted_uc`, [wid]);
+      await person('be@example.com'); ok(await track('be@example.com'), 202); await advance();
+      const unpaid = await step('be@example.com', 'welcome');
+      assert.deepEqual([unpaid.state, unpaid.decision.held, (await mails('be@example.com')).length], ['sending', 'BALANCE_EXHAUSTED', 0]);
+      await db.query('DELETE FROM billing_months WHERE workspace_id=$1', [wid]);
+      await elapse(16 * 60_000); await advance(); await advance();
+      assert.deepEqual([(await mails('be@example.com')).map(m => m.status), await keys()], [['accepted'], 2]);
+    });
+  });
+
+  test('flows: a person\'s values that make an email the send path refuses (a line break in the subject, a subject too long) fail the enrollment before anything is admitted', async t => {
+    await flowsSending(t, async ({ person, track, advance, step, ended, mails, keys }) => {
+      for (const [who, firstName] of [['lb', 'Lee\nBcc: someone@example.net'], ['long', 'L'.repeat(2000)]] as const) {
+        await person(`${who}@example.com`, { properties: { firstName } }); ok(await track(`${who}@example.com`), 202);
+      }
+      await advance();
+      for (const who of ['lb', 'long']) {
+        const refused = await step(`${who}@example.com`, 'welcome');
+        assert.deepEqual([...await ended(`${who}@example.com`), refused.state, refused.decision], ['failed', 'STEP_CONTENT_INVALID', 'rejected', { code: 'STEP_CONTENT_INVALID', field: 'subject' }], who);
+      }
+      assert.deepEqual([(await mails()).length, await keys()], [0, 0]);
+    });
+  });
+
+  test('flows: a flow email carries the postal address its version was approved with, not one set since; an ordinary marketing send carries the current one', async t => {
+    await flowsSending(t, async ({ local, person, track, advance, mails }) => {
+      // A key with manage may change the workspace's address; the approval covered the one before.
+      const changed = 'Changed Since Approval Ltd.\n2 Other Road\nElsewhere, CA 94001';
+      ok(await local('PATCH', '/v1/settings/workspace', { postalAddress: changed }));
+      await person('pat@example.com'); ok(await track('pat@example.com'), 202); await advance();
+      const [flowEmail] = await mails('pat@example.com');
+      for (const line of FIXTURE_POSTAL_ADDRESS.split('\n')) assert.ok(flowEmail!.snapshot.text.includes(line) && flowEmail!.snapshot.html.includes(line), `the approved address: ${line}`);
+      assert.ok(!flowEmail!.snapshot.text.includes('2 Other Road') && !flowEmail!.snapshot.html.includes('2 Other Road'), 'not the address set since');
+      await person('ord@example.com');
+      const sent = ok(await local('POST', '/v1/emails/send', { from: 'team@flows.invalid', to: 'ord@example.com', subject: 'Ordinary news', text: 'An ordinary marketing email.', kind: 'marketing' }), 202);
+      const [ordinary] = await mails('ord@example.com');
+      assert.equal(ordinary!.id, sent.id);
+      assert.ok(ordinary!.snapshot.text.includes('2 Other Road') && !ordinary!.snapshot.text.includes('1 Synthetic Way'), 'an ordinary send reads the address now');
+    });
+  });
+
+  // ---- flows: a step leaves 'sending' only with its email linked or its key closed (runner.ts leaveSending) ----
+  // What each test below must never see: an email admitted for a step that the flow did not link (an error line).
+  const unlinked = (t: TestContext) => {
+    const lines: Json[] = [];
+    t.mock.method(console, 'error', (line: string) => { try { lines.push(JSON.parse(line)); } catch { /* not a log line */ } });
+    return () => lines.filter(line => line.code === 'FLOW_STEP_EMAIL_UNLINKED');
+  };
+  test('flows: an attempt that stalls while another run ends its step cannot send afterwards: the key was closed with the step, so the late admission is refused and no email exists', async t => {
+    await flowsSending(t, async ({ runtime, local, person, track, due, tick, ended, step, mails, keys, closed }) => {
+      const { admitStep, linkStep } = await import('./src/flows/runner.js'), errors = unlinked(t);
+      const id = await person('st@example.com'); ok(await track('st@example.com'), 202);
+      // Run 1 records the intent and stalls before its admission (a frozen process, a lease that ran out).
+      const stalled = (await intentFor(runtime, await due('st@example.com')))!;
+      // The person unsubscribes, and run 2 decides the step again: the person leaves, and the step's key is closed.
+      ok(await local('POST', `/v1/contacts/${id}/consent`, { status: 'unsubscribed' }));
+      await tick();
+      assert.deepEqual([...await ended('st@example.com'), (await step('st@example.com', 'welcome')).state], ['exited', 'unsubscribed', 'cancelled']);
+      // The cause reverses; run 1 wakes and admits its frozen request: refused under the closed key, nothing written.
+      ok(await resubscribe(local, id));
+      const late = await admitStep(runtime, stalled);
+      await linkStep(runtime, late);
+      assert.deepEqual(['error' in late.outcome ? late.outcome.error.code : 'admitted', (await mails()).length, await keys(), (await step('st@example.com', 'welcome')).state], ['IDEMPOTENCY_CONFLICT', 0, 0, 'cancelled']);
+      assert.equal(await closed(), 1);
+      assert.deepEqual(errors(), []);
+    });
+  });
+
+  test('flows: a refusal for now keeps the step sending with its frozen request, so its room in the flow\'s daily cap stays taken; a stalled attempt that admits it later is linked by the next, and the cap is never exceeded', async t => {
+    await flowsSending(t, async ({ runtime, wid, definition, activate, person, track, due, tick, advance, elapse, step, mails, tally }) => {
+      const { admitStep } = await import('./src/flows/runner.js'), errors = unlinked(t);
+      const daily = definition(); daily.name = 'One a day'; daily.trigger.name = 'order.paid'; daily.caps.perFlow24h = 1;
+      const dailyId = await activate(daily);
+      for (const who of ['na', 'nb']) { await person(`${who}@example.com`); ok(await track(`${who}@example.com`, { name: 'order.paid' }), 202); }
+      // Run 1 records na's intent and stalls before its admission.
+      const stalled = (await intentFor(runtime, await due('na@example.com', dailyId)))!;
+      // Run 2 tries na again under a marketing hold: refused for now, the step stays sending with the same request, and nb
+      // waits for the flow's room, which na's step still holds.
+      const lift = await marketingHold(runtime, wid);
+      await tick();
+      const [na, nb] = [await step('na@example.com', 'welcome', dailyId), await step('nb@example.com', 'welcome', dailyId)];
+      assert.deepEqual([na.state, na.decision.held, na.decision.request, nb.state, nb.decision, (await mails()).length], ['sending', 'MARKETING_HELD', stalled.request, 'pending', { cap: 'perFlow24h' }, 0]);
+      // The hold lifts; run 1 wakes, admits, and is lost before its link. The next attempt links that one email.
+      await lift();
+      const late = await admitStep(runtime, stalled), emailId = (late.outcome as { emailId: string }).emailId;
+      assert.equal(typeof emailId, 'string');
+      await elapse(16 * 60_000); await advance();
+      assert.deepEqual([(await step('na@example.com', 'welcome', dailyId)).email_id, (await mails()).map(m => m.id), await tally(dailyId)], [emailId, [emailId], 1]);
+      // nb still waits for na's email to leave the 24 hours, then goes.
+      assert.equal((await step('nb@example.com', 'welcome', dailyId)).state, 'pending');
+      await elapse(FLOW_DAY); await advance();
+      assert.deepEqual([(await step('nb@example.com', 'welcome', dailyId)).state, (await mails()).length], ['sent', 2]);
+      const [first, second] = [await step('na@example.com', 'welcome', dailyId), await step('nb@example.com', 'welcome', dailyId)];
+      assert.ok(second.admitted_at.getTime() - first.admitted_at.getTime() >= FLOW_DAY, 'a day apart');
+      assert.deepEqual(errors(), []);
+    });
+  });
+
+  test('flows: a tag added while an email waits to be admitted (its attempt lost after the intent, or held for now) skips it and closes its key, so a late attempt with the frozen request is refused; an email admitted before the tag is linked, not skipped', async t => {
+    await flowsSending(t, async ({ runtime, wid, local, person, track, due, tick, advance, elapse, step, steps, mails, intentOf, closed }) => {
+      const { admitStep, linkStep } = await import('./src/flows/runner.js'), errors = unlinked(t);
+      // The upgrade email's intent recorded and its attempt lost; the person is tagged upgraded before the next one.
+      await person('hc@example.com'); ok(await track('hc@example.com'), 202); await advance();
+      await elapse(2 * FLOW_DAY);
+      assert.equal(await intentFor(runtime, await due('hc@example.com')), null);
+      const lost = (await intentFor(runtime, await due('hc@example.com')))!;
+      ok(await local('POST', '/v1/contacts/identify', { email: 'hc@example.com', addTags: ['upgraded'] }));
+      await advance();
+      assert.deepEqual([(await step('hc@example.com', 'upgrade')).state, (await step('hc@example.com', 'upgrade')).decision, await closed()], ['skipped', { reason: 'tag:upgraded' }, 1]);
+      const stale = await admitStep(runtime, lost);
+      assert.equal('error' in stale.outcome ? stale.outcome.error.code : 'admitted', 'IDEMPOTENCY_CONFLICT');
+      assert.deepEqual((await mails('hc@example.com')).map(m => m.subject), ['Welcome, there']);
+      // Held for now at the upgrade email; the person is tagged upgraded meanwhile.
+      await person('ha@example.com'); ok(await track('ha@example.com'), 202); await advance();
+      await elapse(2 * FLOW_DAY);
+      const lift = await marketingHold(runtime, wid);
+      await tick();
+      assert.equal((await step('ha@example.com', 'upgrade')).decision.held, 'MARKETING_HELD');
+      const frozen = await intentOf('ha@example.com', 'upgrade');
+      ok(await local('POST', '/v1/contacts/identify', { email: 'ha@example.com', addTags: ['upgraded'] }));
+      await lift(); await elapse(16 * 60_000); await advance();
+      assert.deepEqual([(await step('ha@example.com', 'upgrade')).state, (await step('ha@example.com', 'upgrade')).decision, await closed()], ['skipped', { reason: 'tag:upgraded' }, 2]);
+      assert.deepEqual(await steps('ha@example.com'), { welcome: 'sent', waitTwo: 'done', upgrade: 'skipped', waitThree: 'pending' });
+      const late = await admitStep(runtime, frozen);
+      assert.equal('error' in late.outcome ? late.outcome.error.code : 'admitted', 'IDEMPOTENCY_CONFLICT');
+      await linkStep(runtime, late);
+      assert.deepEqual((await mails('ha@example.com')).map(m => m.subject), ['Welcome, there']);
+      // Admitted before the tag (its answer lost): the email went, so it is linked, and the trace says it went before the skip.
+      await person('hb@example.com'); ok(await track('hb@example.com'), 202); await advance();
+      await elapse(2 * FLOW_DAY);
+      assert.equal(await intentFor(runtime, await due('hb@example.com')), null);
+      const admitted = await admitStep(runtime, (await intentFor(runtime, await due('hb@example.com')))!), emailId = (admitted.outcome as { emailId: string }).emailId;
+      ok(await local('POST', '/v1/contacts/identify', { email: 'hb@example.com', addTags: ['upgraded'] }));
+      await advance();
+      const upgrade = await step('hb@example.com', 'upgrade');
+      assert.deepEqual([upgrade.state, upgrade.email_id, upgrade.decision], ['sent', emailId, { linkedBefore: 'skipped', reason: 'tag:upgraded' }]);
+      assert.deepEqual((await mails('hb@example.com')).map(m => m.subject), ['Welcome, there', 'Ready to upgrade?']);
+      assert.deepEqual(errors(), []);
+    });
+  });
+
+  test('flows: an email refused while its workspace\'s sending is paused waits through days of holds: still sending, its key free, its room in the flow\'s cap kept; once the pause lifts, exactly one email goes, with the frozen request', async t => {
+    await flowsSending(t, async ({ db, wid, local, definition, activate, person, track, advance, elapse, step, mails, keys, closed, intentOf }) => {
+      const errors = unlinked(t);
+      const daily = definition(); daily.name = 'One a day'; daily.trigger.name = 'order.paid'; daily.caps.perFlow24h = 1;
+      const dailyId = await activate(daily);
+      await db.query("UPDATE provider_connections SET paused_at=now(), pause_reason='Synthetic review hold' WHERE workspace_id=$1", [wid]);
+      await person('wk@example.com', { properties: { firstName: 'Wren' } }); ok(await track('wk@example.com', { name: 'order.paid' }), 202); await advance();
+      const frozen = await intentOf('wk@example.com', 'welcome', dailyId);
+      assert.equal(frozen.request.subject, 'Welcome, Wren');
+      // Someone else enters meanwhile: the flow's one email a day is the waiting step's.
+      await person('wl@example.com'); ok(await track('wl@example.com', { name: 'order.paid' }), 202); await advance();
+      ok(await local('POST', '/v1/contacts/identify', { email: 'wk@example.com', properties: { firstName: 'Wrenna' } }));
+      for (let day = 1; day <= 3; day++) {
+        await elapse(FLOW_DAY); await advance();
+        const held = await step('wk@example.com', 'welcome', dailyId), other = await step('wl@example.com', 'welcome', dailyId);
+        assert.deepEqual([held.state, held.decision.held, held.decision.request, other.state, other.decision, await keys(), await closed(), (await mails()).length],
+          ['sending', 'HOSTED_SENDING_PAUSED', frozen.request, 'pending', { cap: 'perFlow24h' }, 0, 0, 0], `day ${day}`);
+      }
+      await db.query('UPDATE provider_connections SET paused_at=NULL, pause_reason=NULL WHERE workspace_id=$1', [wid]);
+      await elapse(16 * 60_000); await advance();
+      const sent = await step('wk@example.com', 'welcome', dailyId), [email] = await mails('wk@example.com');
+      assert.deepEqual([(await mails()).length, sent.state, sent.email_id, email!.subject, await keys(), await closed()], [1, 'sent', email!.id, 'Welcome, Wren', 1, 0]);
+      assert.equal((await step('wl@example.com', 'welcome', dailyId)).state, 'pending');
+      assert.deepEqual(errors(), []);
+    });
+  });
+
+  test('flows: a paused workspace\'s email waits at its link (LINK_RECORD_REQUIRED, before the send path claims the key) and goes once after the pause lifts', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, person, track, advance, elapse, step, ended, mails }) => {
+      Object.assign(runtime.config, { linkHost: 'links.synthetic.invalid' });
+      await db.query("UPDATE provider_connections SET paused_at=now(), pause_reason='Synthetic pause' WHERE workspace_id=$1", [wid]);
+      await person('lp@example.com'); ok(await track('lp@example.com'), 202); await advance();
+      const held = await step('lp@example.com', 'welcome');
+      assert.deepEqual([held.state, held.decision.held, (await mails()).length, ...await ended('lp@example.com')], ['sending', 'LINK_RECORD_REQUIRED', 0, 'active', null]);
+      await db.query('UPDATE provider_connections SET paused_at=NULL, pause_reason=NULL WHERE workspace_id=$1', [wid]);
+      await elapse(16 * 60_000); await advance(); await advance();
+      assert.deepEqual([(await mails('lp@example.com')).length, (await step('lp@example.com', 'welcome')).state], [1, 'sent']);
+    });
+  });
+
+  test('flows: a step whose topic was archived since the flow was approved makes the person leave (topic_archived), its key closed and nothing sent', async t => {
+    await flowsSending(t, async ({ db, wid, local, definition, activate, person, track, advance, step, ended, mails, closed }) => {
+      const topic = ok(await local('POST', '/v1/topics', { name: unique('flow-topic') }), 201);
+      const topical = definition(); topical.name = 'Topical'; topical.trigger.name = 'user.trial_started'; topical.steps.welcome.topicId = topic.id;
+      const topicalId = await activate(topical);
+      await db.query('UPDATE audience_topics SET archived_at=now() WHERE workspace_id=$1 AND id=$2', [wid, topic.id]);
+      const shut = await closed();
+      await person('ta@example.com'); ok(await track('ta@example.com', { name: 'user.trial_started' }), 202); await advance();
+      assert.deepEqual([...await ended('ta@example.com', topicalId), (await step('ta@example.com', 'welcome', topicalId)).decision, (await mails('ta@example.com')).length, await closed()],
+        ['exited', 'topic_archived', { code: 'TOPIC_NOT_FOUND', reason: 'topic_archived' }, 0, shut + 1]);
+    });
+  });
+
+  test('flows: a module that fails to load while an email is rendered decides nothing: the step stays pending, and is sent once later', async t => {
+    await flowsSending(t, async ({ person, track, tick, advance, elapse, step, ended, mails, keys }) => {
+      const [{ SendInput }, { ModuleLoadError }] = await Promise.all([import('./src/sending/schemas.js'), import('./src/core/errors.js')]);
+      await person('ml@example.com'); ok(await track('ml@example.com'), 202);
+      const render = t.mock.method(SendInput, 'safeParse', () => { throw new ModuleLoadError(new Error('synthetic render module load failure')); });
+      await tick();
+      render.mock.restore();
+      assert.deepEqual([(await step('ml@example.com', 'welcome')).state, ...await ended('ml@example.com'), await keys()], ['pending', 'active', null, 0]);
+      await elapse(2 * 60_000); await advance();
+      assert.deepEqual([(await mails('ml@example.com')).length, (await step('ml@example.com', 'welcome')).state], [1, 'sent']);
+    });
+  });
+
+  test('flows: a module that fails to load while an email is admitted decides nothing: the step stays sending as it was, with no refusal recorded, and is sent once a minute later', async t => {
+    await flowsSending(t, async ({ runtime, person, track, tick, advance, elapse, step, ended, mails }) => {
+      const [{ ModuleLoadError }, { PgDialect }] = await Promise.all([import('./src/core/errors.js'), import('drizzle-orm/pg-core')]);
+      const warned: Json[] = [];
+      t.mock.method(console, 'warn', (line: string) => { try { warned.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      await person('mm@example.com'); ok(await track('mm@example.com'), 202);
+      const dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db);
+      const admission = t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => {
+        if (/send admission/.test(dialect.sqlToQuery((query as { getSQL(): import('drizzle-orm').SQL }).getSQL()).sql)) throw new ModuleLoadError(new Error('synthetic send module load failure'));
+        return execute(query);
+      });
+      await tick();
+      admission.mock.restore();
+      const kept = await step('mm@example.com', 'welcome');
+      assert.deepEqual([kept.state, 'held' in kept.decision, ...await ended('mm@example.com')], ['sending', false, 'active', null]);
+      assert.ok(kept.due_at.getTime() > Date.now() + 30_000, 'tried again later');
+      assert.ok(warned.some(line => line.code === 'MODULE_LOAD_FAILED' && line.node === 'welcome'));
+      await elapse(2 * 60_000); await advance();
+      assert.deepEqual([(await mails('mm@example.com')).length, (await step('mm@example.com', 'welcome')).state], [1, 'sent']);
+    });
+  });
+
+  test('flows: an email admitted before a crash is linked at the next attempt and nothing else is sent, though the retry would meet a paused workspace, an archived topic or a module that fails to load', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, local, definition, activate, person, track, due, advance, step, mails }) => {
+      const [{ admitStep }, { ModuleLoadError }, { PgDialect }] = await Promise.all([import('./src/flows/runner.js'), import('./src/core/errors.js'), import('drizzle-orm/pg-core')]), errors = unlinked(t);
+      const topic = ok(await local('POST', '/v1/topics', { name: unique('flow-topic') }), 201);
+      const topical = definition(); topical.name = 'Topical'; topical.trigger.name = 'user.trial_started'; topical.steps.welcome.topicId = topic.id;
+      const topicalId = await activate(topical);
+      const dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db);
+      const cases: [string, string, () => Promise<() => Promise<void>>][] = [
+        ['paused', 'user.signed_up', async () => {
+          Object.assign(runtime.config, { linkHost: 'links.synthetic.invalid' }); await db.query("UPDATE provider_connections SET paused_at=now(), pause_reason='Synthetic pause' WHERE workspace_id=$1", [wid]);
+          return async () => { await db.query('UPDATE provider_connections SET paused_at=NULL, pause_reason=NULL WHERE workspace_id=$1', [wid]); Object.assign(runtime.config, { linkHost: undefined }); };
+        }],
+        ['archived', 'user.trial_started', async () => {
+          await db.query('UPDATE audience_topics SET archived_at=now() WHERE workspace_id=$1 AND id=$2', [wid, topic.id]);
+          return async () => { await db.query('UPDATE audience_topics SET archived_at=NULL WHERE workspace_id=$1 AND id=$2', [wid, topic.id]); };
+        }],
+        ['unloaded', 'user.signed_up', async () => {
+          const failing = t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => {
+            if (/send admission/.test(dialect.sqlToQuery((query as { getSQL(): import('drizzle-orm').SQL }).getSQL()).sql)) throw new ModuleLoadError(new Error('synthetic send module load failure'));
+            return execute(query);
+          });
+          return async () => { failing.mock.restore(); };
+        }],
+      ];
+      for (const [name, event, condition] of cases) {
+        const email = `crash-${name}@example.com`, flow = event === 'user.trial_started' ? topicalId : undefined;
+        await person(email); ok(await track(email, { name: event }), 202);
+        const admitted = await admitStep(runtime, (await intentFor(runtime, await due(email, flow)))!), emailId = (admitted.outcome as { emailId: string }).emailId;
+        assert.equal(typeof emailId, 'string', name);
+        const restore = await condition();
+        await advance();
+        const linked = await step(email, 'welcome', flow);
+        await restore();
+        assert.deepEqual([linked.email_id, linked.state === 'sending', (await mails(email)).map(m => m.id)], [emailId, false, [emailId]], name);
+      }
+      assert.deepEqual(errors(), []);
+    });
+  });
+
+  test('flows: deleting a contact whose email went does not give its flow\'s daily room back: the tally keeps the email, with no contact in it', async t => {
+    await flowsSending(t, async ({ db, wid, local, definition, activate, person, track, advance, elapse, step, mails, tally }) => {
+      const daily = definition(); daily.name = 'One a day'; daily.trigger.name = 'order.paid'; daily.caps.perFlow24h = 1;
+      const dailyId = await activate(daily);
+      const da = await person('da@example.com'); ok(await track('da@example.com', { name: 'order.paid' }), 202); await advance();
+      assert.deepEqual([(await mails()).length, await tally(dailyId)], [1, 1]);
+      ok(await local('DELETE', `/v1/contacts/${da}`));
+      assert.deepEqual((await db.query('SELECT count(*)::int AS n FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2', [wid, da])).rows[0].n, 0);
+      await person('db@example.com'); ok(await track('db@example.com', { name: 'order.paid' }), 202); await advance();
+      assert.deepEqual([(await step('db@example.com', 'welcome', dailyId)).state, (await step('db@example.com', 'welcome', dailyId)).decision, (await mails()).length, await tally(dailyId)], ['pending', { cap: 'perFlow24h' }, 1, 1]);
+      await elapse(FLOW_DAY); await advance();
+      assert.deepEqual([(await step('db@example.com', 'welcome', dailyId)).state, (await mails()).length], ['sent', 2]);
+    });
+  });
+
+  test('flows: deleting a contact leaves only the record that it entered each flow, with its four columns; restored by an import and sent a fresh event, it is already_entered and gets nothing', async t => {
+    await flowsSending(t, async ({ db, wid, flowId, local, person, track, advance, mails, tally }) => {
+      const re = await person('re@example.com'); ok(await track('re@example.com'), 202); await advance();
+      ok(await local('POST', '/v1/contacts/identify', { email: 're@example.com', externalId: 'usr_restored', addTags: ['trial'] }));
+      ok(await local('DELETE', `/v1/contacts/${re}`));
+      const left = async () => Object.fromEntries(await Promise.all(['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_events', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities']
+        .map(async table => [table, (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE workspace_id=$1 AND contact_id=$2`, [wid, re])).rows[0].n])));
+      assert.deepEqual(await left(), { flow_people: 1, flow_enrollments: 0, flow_step_runs: 0, flow_events: 0, flow_input_receipts: 0, audience_contact_tags: 0, audience_contact_identities: 0 });
+      assert.deepEqual((await db.query("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='flow_people' ORDER BY column_name")).rows.map(r => r.column_name),
+        ['contact_id', 'first_entry_at', 'flow_id', 'workspace_id']);
+      assert.equal(await tally(), 1);
+      // An import revives the retained row; a fresh event with a new key does not send it through the flow again.
+      const preview = ok(await local('POST', '/v1/contact-imports', { csv: 'email\nre@example.com\n', mapping: { email: 'email' } }), 201);
+      ok(await local('POST', `/v1/contact-imports/${preview.id}/commit`));
+      assert.deepEqual((await db.query('SELECT id, deleted_at, marketing_consent FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [wid, 're@example.com'])).rows, [{ id: re, deleted_at: null, marketing_consent: 'subscribed' }]);
+      const again = ok(await track('re@example.com', { key: unique('flows-restored') }), 202);
+      assert.deepEqual([again.enrollments, again.skipped], [[], [{ flowId, reason: 'already_entered' }]]);
+      await advance();
+      assert.deepEqual((await mails('re@example.com')).map(m => m.subject), ['Welcome, there']);
+    });
+  });
+
+  test('flows: an email decided before its approver was demoted is not admitted: its key is closed and the enrollment fails approver_removed; one already admitted is linked and goes', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, person, track, due, advance, ended, step, mails, keys, closed }) => {
+      const { admitStep } = await import('./src/flows/runner.js');
+      await person('af@example.com'); ok(await track('af@example.com'), 202);
+      assert.ok(await intentFor(runtime, await due('af@example.com')));
+      await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [wid, manager!.userId]);
+      await advance();
+      assert.deepEqual([...await ended('af@example.com'), (await mails()).length, await keys(), await closed()], ['failed', 'approver_removed', 0, 0, 1]);
+      await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [wid, manager!.userId]);
+      await person('ag@example.com'); ok(await track('ag@example.com'), 202);
+      const admitted = await admitStep(runtime, (await intentFor(runtime, await due('ag@example.com')))!), emailId = (admitted.outcome as { emailId: string }).emailId;
+      await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [wid, manager!.userId]);
+      await advance();
+      const linked = await step('ag@example.com', 'welcome');
+      assert.deepEqual([linked.email_id, linked.decision, (await mails('ag@example.com')).map(m => m.id)], [emailId, { linkedBefore: 'cancelled', reason: 'approver_removed' }, [emailId]]);
+    });
+  });
+
+  test('flows: an admitted email\'s step that is not due is not looked at, and the trace its link left stays when it settles', async t => {
+    await flowsSending(t, async ({ runtime, db, person, track, tick, advance, due, step }) => {
+      await person('nd@example.com'); ok(await track('nd@example.com'), 202); await tick();
+      const awaiting = await step('nd@example.com', 'welcome');
+      assert.equal(awaiting.state, 'awaiting');
+      const ref = (await due('nd@example.com'))!;
+      assert.equal(await intentFor(runtime, ref), null);
+      const again = await step('nd@example.com', 'welcome');
+      assert.deepEqual([again.state, again.due_at.getTime(), (await db.query('SELECT checks FROM flow_step_runs WHERE enrollment_id=$1 AND node=$2', [ref.enrollmentId, 'welcome'])).rows[0]], ['awaiting', awaiting.due_at.getTime(), { checks: 0 }]);
+      // What leaveSending writes when it links an email instead of ending its step: kept as the step settles.
+      await db.query("UPDATE flow_step_runs SET decision='{\"linkedBefore\":\"skipped\",\"reason\":\"tag:vip\"}' WHERE enrollment_id=$1 AND node='welcome'", [ref.enrollmentId]);
+      await advance();
+      assert.deepEqual([(await step('nd@example.com', 'welcome')).state, (await step('nd@example.com', 'welcome')).decision], ['sent', { linkedBefore: 'skipped', reason: 'tag:vip' }]);
+    });
+  });
+
+  // An answer the send path gave, applied to a step as linkStep applies it.
+  const refusedWith = async (runtime: import('./src/core/types.js').Runtime, intent: import('./src/flows/runner.js').Intent, error: import('./src/core/errors.js').ApiError) =>
+    (await import('./src/flows/runner.js')).linkStep(runtime, { intent, actor: { workspaceId: intent.workspaceId, keyId: intent.actorKeyId, permissions: ['send'], domains: [] }, outcome: { error } });
+
+  test('flows: a refusal whose reset time is not a time waits the default delay', async t => {
+    await flowsSending(t, async ({ runtime, person, track, due, step }) => {
+      const [{ ApiError }] = await Promise.all([import('./src/core/errors.js')]);
+      await person('ne@example.com'); ok(await track('ne@example.com'), 202);
+      const intent = (await intentFor(runtime, await due('ne@example.com')))!;
+      await refusedWith(runtime, intent, Object.assign(new ApiError(429, 'SEND_LIMIT_REACHED', 'Synthetic limit.', undefined, true), { resetAt: 'not a time' }));
+      const held = await step('ne@example.com', 'welcome');
+      assert.deepEqual([held.state, held.decision.held], ['sending', 'SEND_LIMIT_REACHED']);
+      assert.ok(Math.abs(held.due_at.getTime() - Date.now() - 15 * 60_000) < 60_000, 'the default 15 minutes');
+    });
+  });
+
+  test('flows: an admission answered IDEMPOTENCY_OUTCOME_UNKNOWN keeps its step sending, to be decided again later, instead of ending it', async t => {
+    await flowsSending(t, async ({ runtime, person, track, due, step, ended, closed }) => {
+      const [{ ApiError }] = await Promise.all([import('./src/core/errors.js')]);
+      await person('nu@example.com'); ok(await track('nu@example.com'), 202);
+      const intent = (await intentFor(runtime, await due('nu@example.com')))!;
+      await refusedWith(runtime, intent, new ApiError(409, 'IDEMPOTENCY_OUTCOME_UNKNOWN', 'No result was recorded within ten minutes.'));
+      const held = await step('nu@example.com', 'welcome');
+      assert.deepEqual([held.state, held.decision.held, ...await ended('nu@example.com'), await closed()], ['sending', 'IDEMPOTENCY_OUTCOME_UNKNOWN', 'active', null, 0]);
+    });
+  });
+
+  // A claim an attempt holds on a step's key: committed, with the request's hash and no result, made that long ago.
+  const heldClaim = async (db: pg.Client, intent: import('./src/flows/runner.js').Intent, seconds = 0) => {
+    const [{ stepScope }, { requestHash }] = await Promise.all([import('./src/flows/keys.js'), import('./src/core/idempotency.js')]), s = stepScope(intent, intent.actorKeyId);
+    await db.query('INSERT INTO sending_idempotency(workspace_id, actor_key_id, path, request_key, request_hash, created_at) VALUES ($1, $2, $3, $4, $5, clock_timestamp() - make_interval(secs => $6::int))', [s.workspaceId, s.actorKeyId, s.path, s.key, await requestHash(intent.request), seconds]);
+  };
+  const claimOf = async (db: pg.Client, intent: import('./src/flows/runner.js').Intent) => (await db.query("SELECT request_hash AS hash, result FROM sending_idempotency WHERE workspace_id=$1 AND path='/v1/flows/steps' AND request_key=$2",
+    [intent.workspaceId, (await import('./src/flows/keys.js')).flowStepKey(intent.enrollmentId, intent.node)])).rows[0] as { hash: string; result: Json | null } | undefined;
+
+  test('flows: an attempt that crashed holding its key is left alone for ten minutes, with the flow\'s daily room; after them exactly one email goes, and the room is the next person\'s a day later', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, definition, activate, person, track, due, tick, advance, elapse, step, mails, keys, tally }) => {
+      const daily = definition(); daily.name = 'One a day'; daily.trigger.name = 'order.paid'; daily.caps.perFlow24h = 1;
+      const dailyId = await activate(daily);
+      await person('cr@example.com'); ok(await track('cr@example.com', { name: 'order.paid' }), 202);
+      const crashed = (await intentFor(runtime, await due('cr@example.com', dailyId)))!;
+      await heldClaim(db, crashed, 9 * 60);
+      await person('cs@example.com'); ok(await track('cs@example.com', { name: 'order.paid' }), 202);
+      await tick();
+      const waits = await step('cr@example.com', 'welcome', dailyId), other = await step('cs@example.com', 'welcome', dailyId);
+      assert.deepEqual([waits.state, waits.decision.held, other.state, other.decision, (await mails()).length, (await claimOf(db, crashed))?.result], ['sending', 'IDEMPOTENCY_IN_PROGRESS', 'pending', { cap: 'perFlow24h' }, 0, null]);
+      assert.ok(waits.due_at.getTime() > Date.now() && waits.due_at.getTime() < Date.now() + 3 * 60_000, 'looked at again soon');
+      // Ten minutes after it began, with nothing about the person changed: its claim is freed and the step tried again.
+      await db.query("UPDATE sending_idempotency SET created_at = created_at - interval '90 seconds' WHERE workspace_id=$1 AND path='/v1/flows/steps'", [wid]);
+      await db.query("UPDATE flow_step_runs SET due_at = clock_timestamp() WHERE workspace_id=$1 AND state='sending'", [wid]);
+      await advance();
+      assert.deepEqual([(await step('cr@example.com', 'welcome', dailyId)).state, (await mails()).map(m => [m.to_addresses[0], m.status]), await keys(), await tally(dailyId)], ['sent', [['cr@example.com', 'accepted']], 1, 1]);
+      await elapse(FLOW_DAY); await advance();
+      assert.deepEqual([(await step('cs@example.com', 'welcome', dailyId)).state, (await mails()).length], ['sent', 2]);
+    });
+  });
+
+  test('flows: every attempt at one step\'s email claims one key with an identical request, whatever changed about the person, the template, the address or the workspace in between', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, local, ids, publish, person, track, due, tick, elapse, mails, keys }) => t.test('with the hosted screen', async t => {
+      const origin = 'https://screen.synthetic.invalid', claims: Json[] = [];
+      Object.assign(runtime.config, { hostedScreen: true, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+      // The claim of the attempt being screened, as it is while the classifier reads it.
+      t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+        assert.equal(String(url), origin);
+        claims.push(...(await db.query("SELECT actor_key_id, path, request_key, request_hash FROM sending_idempotency WHERE workspace_id=$1 AND path='/v1/flows/steps' AND result IS NULL", [wid])).rows);
+        return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } });
+      });
+      await person('id@example.com', { properties: { firstName: 'Ida' } }); ok(await track('id@example.com'), 202);
+      const ref = await due('id@example.com');
+      // The send path fails after the screen, four times over, each time after something else changed.
+      const transaction = runtime.db.transaction.bind(runtime.db) as (...args: unknown[]) => Promise<unknown>, { admitStep } = await import('./src/flows/runner.js');
+      for (const change of [async () => {}, async () => { ok(await local('POST', '/v1/contacts/identify', { email: 'id@example.com', properties: { firstName: 'Idalina' } })); },
+        async () => { await publish(ids.welcome, 'Another welcome, {{firstName}}', '<p>Other.</p>'); }, async () => { ok(await local('PATCH', '/v1/settings/workspace', { postalAddress: 'Moved Ltd.\n9 New Street\nElsewhere, CA 94001' })); }]) {
+        await change();
+        await db.query("UPDATE flow_step_runs SET due_at=clock_timestamp() WHERE workspace_id=$1 AND state IN ('pending','sending')", [wid]);
+        const intent = (await intentFor(runtime, ref))!;
+        const failing = t.mock.method(runtime.db as unknown as { transaction: typeof transaction }, 'transaction', async () => { throw new Error('synthetic lost connection'); });
+        await assert.rejects(admitStep(runtime, intent), /synthetic lost connection/);
+        failing.mock.restore();
+      }
+      await elapse(16 * 60_000); await tick();
+      assert.equal(claims.length, 5);
+      assert.deepEqual(new Set(claims.map(c => JSON.stringify(c))).size, 1, JSON.stringify(claims));
+      assert.deepEqual([(await mails('id@example.com')).map(m => m.subject), await keys()], [['Welcome, Ida'], 1]);
+    }));
+  });
+
+  test('flows: deleting a contact while its email is being sent closes the step\'s key, one an attempt holds included, and counts in the tally only an email that went', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, local, person, track, due, tick, mails, keys, closed, tally }) => {
+      const { admitStep, linkStep } = await import('./src/flows/runner.js');
+      // Decided, not yet admitted: the key is closed and nothing is counted; the late admission is refused.
+      const dx = await person('dx@example.com'); ok(await track('dx@example.com'), 202);
+      const stalled = (await intentFor(runtime, await due('dx@example.com')))!;
+      ok(await local('DELETE', `/v1/contacts/${dx}`));
+      assert.deepEqual([await closed(), await tally(), await claimOf(db, stalled)], [1, 0, { hash: 'flow-step-closed', result: { closed: true, step: 'erased' } }]);
+      const late = await admitStep(runtime, stalled);
+      assert.equal('error' in late.outcome ? late.outcome.error.code : 'admitted', 'IDEMPOTENCY_CONFLICT');
+      await linkStep(runtime, late);
+      // Admitted, the answer lost: the email is counted once, from now, and its key keeps it.
+      const dy = await person('dy@example.com'); ok(await track('dy@example.com'), 202);
+      const went = (await intentFor(runtime, await due('dy@example.com')))!, emailId = ((await admitStep(runtime, went)).outcome as { emailId: string }).emailId;
+      ok(await local('DELETE', `/v1/contacts/${dy}`));
+      assert.deepEqual([(await claimOf(db, went))?.result?.id, await tally()], [emailId, 1]);
+      // Another attempt holds the key with no result: it is closed, and nothing is counted, as that attempt commits nothing now.
+      const dz = await person('dz@example.com'); ok(await track('dz@example.com'), 202);
+      const held = (await intentFor(runtime, await due('dz@example.com')))!;
+      await heldClaim(db, held);
+      ok(await local('DELETE', `/v1/contacts/${dz}`));
+      assert.deepEqual([await claimOf(db, held), await tally(), await closed(), await keys(), (await mails()).length], [{ hash: 'flow-step-closed', result: { closed: true, step: 'erased' } }, 1, 2, 1, 1]);
+      assert.ok((await db.query('SELECT at <= clock_timestamp() AS past FROM flow_send_tally WHERE workspace_id=$1', [wid])).rows.every(r => r.past));
+      await tick();
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_step_runs WHERE workspace_id=$1 AND contact_id = ANY($2)', [wid, [dx, dy, dz]])).rows[0].n, 0);
+    });
+  });
+
+  test('flows: IDEMPOTENCY_CLAIM_LOST, IDEMPOTENCY_IN_PROGRESS and IDEMPOTENCY_OUTCOME_UNKNOWN wait a few seconds (a crashed attempt\'s claim is freed when it is ten minutes old, not a quarter of an hour later); IDEMPOTENCY_CONFLICT on a step still sending is logged and fails it, its key closed', async t => {
+    await flowsSending(t, async ({ runtime, db, person, track, due, step, ended, closed }) => {
+      const { ApiError } = await import('./src/core/errors.js'), logged: Json[] = [];
+      t.mock.method(console, 'error', (line: string) => { try { logged.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      const clock = async () => (await db.query('SELECT clock_timestamp() AS t')).rows[0].t as Date;
+      for (const code of ['IDEMPOTENCY_CLAIM_LOST', 'IDEMPOTENCY_IN_PROGRESS', 'IDEMPOTENCY_OUTCOME_UNKNOWN']) {
+        const email = code.toLowerCase().replaceAll('_', '-') + '@example.com';
+        await person(email); ok(await track(email), 202);
+        const intent = (await intentFor(runtime, await due(email)))!;
+        // As the send path answers each: an unknown outcome is not retryable by itself.
+        const before = await clock();
+        await refusedWith(runtime, intent, new ApiError(code === 'IDEMPOTENCY_CLAIM_LOST' ? 500 : 409, code, 'Synthetic.', undefined, code !== 'IDEMPOTENCY_OUTCOME_UNKNOWN'));
+        const after = await clock(), held = await step(email, 'welcome');
+        assert.deepEqual([held.state, held.decision.held, await closed()], ['sending', code, 0]);
+        // Due five seconds after the refusal was applied, by the database's clock.
+        assert.ok(held.due_at.getTime() >= before.getTime() + 5_000 && held.due_at.getTime() <= after.getTime() + 5_000, `${code}: ${held.due_at.toISOString()} not 5 s after ${before.toISOString()}..${after.toISOString()}`);
+      }
+      await person('cf@example.com'); ok(await track('cf@example.com'), 202);
+      const intent = (await intentFor(runtime, await due('cf@example.com')))!;
+      await refusedWith(runtime, intent, new ApiError(409, 'IDEMPOTENCY_CONFLICT', 'Synthetic.'));
+      assert.deepEqual([...await ended('cf@example.com'), (await step('cf@example.com', 'welcome')).decision, await closed()], ['failed', 'IDEMPOTENCY_CONFLICT', { code: 'IDEMPOTENCY_CONFLICT' }, 1]);
+      assert.deepEqual(logged.filter(line => line.code === 'FLOW_STEP_KEY_UNEXPECTED').map(line => [line.node, JSON.stringify(line).includes('@')]), [['welcome', false]]);
+    });
+  });
+
+  test('flows: a key that holds what its step cannot have made ends the step unknown, logged and counted as an email that may have been sent, and nothing is sent', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, person, local, track, due, tick, elapse, step, ended, mails, tally }) => {
+      const logged: Json[] = [];
+      t.mock.method(console, 'error', (line: string) => { try { logged.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      for (const [who, hash, result] of [['ua', 'another-request', { id: 'email_other' }], ['ub', null, { oversized: true, id: 'email_x' }], ['uc', null, { status: 500, unknown: true }]] as const) {
+        const id = await person(who + '@example.com'); ok(await track(who + '@example.com'), 202);
+        const intent = (await intentFor(runtime, await due(who + '@example.com')))!;
+        await heldClaim(db, intent);
+        await db.query("UPDATE sending_idempotency SET request_hash=coalesce($3, request_hash), result=$4 WHERE workspace_id=$1 AND request_key LIKE 'flow:' || $2 || ':%'", [wid, intent.enrollmentId, hash, JSON.stringify(result)]);
+        ok(await local('POST', `/v1/contacts/${id}/consent`, { status: 'unsubscribed' }));
+        await elapse(60_000); await tick();
+        assert.deepEqual([...await ended(who + '@example.com'), (await step(who + '@example.com', 'welcome')).state], ['unknown', 'outcome_unknown', 'unknown'], who);
+      }
+      assert.deepEqual([await tally(), (await mails()).length, logged.filter(line => line.code === 'FLOW_STEP_KEY_UNEXPECTED').length], [3, 0, 3]);
+    });
+  });
+
+  test('flows: with flows off, the claim fence off or both, a send step parks, and nothing is rendered, admitted or claimed; it is sent once both are on', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, person, track, due, advance, elapse, step, mails, sent }) => {
+      const { decideStep, admitStep } = await import('./src/flows/runner.js');
+      for (const [i, [flows, claimFence]] of ([[false, true], [true, false], [false, false]] as const).entries()) {
+        const email = `off${i}@example.com`;
+        await person(email); ok(await track(email), 202);
+        const ref = await due(email);
+        Object.assign(runtime.config, { flows, claimFence });
+        const ran: string[] = [], { PgDialect } = await import('drizzle-orm/pg-core'), dialect = new PgDialect();
+        // A decision made directly (the tick does nothing with flows off), with every statement it runs.
+        const transaction = runtime.db.transaction.bind(runtime.db) as unknown as (work: (tx: any) => Promise<unknown>) => Promise<unknown>;
+        const spy = t.mock.method(runtime.db as unknown as { transaction: typeof transaction }, 'transaction', async (work: (tx: any) => Promise<unknown>) => transaction(tx => {
+          const execute = tx.execute.bind(tx);
+          tx.execute = (query: any) => { ran.push(dialect.sqlToQuery(query.getSQL()).sql); return execute(query); };
+          return work(tx);
+        }));
+        assert.equal(await decideStep(runtime, ref), 'parked');
+        spy.mock.restore();
+        assert.ok(ran.length > 3 && !ran.some(text => /sending_|idempotency|workspace_members|advisory|flow_send_tally/.test(text)), ran.join('\n'));
+        const parked = await step(email, 'welcome');
+        assert.deepEqual([parked.state, parked.decision, await sent()], ['pending', { parked: 'send' }, { emails: 0, keys: 0 }]);
+        assert.ok(Math.abs(parked.due_at.getTime() - Date.now() - FLOW_HOUR) < 60_000);
+        await elapse(FLOW_HOUR); await advance();
+        assert.deepEqual([(await step(email, 'welcome')).decision, await sent()], [{ parked: 'send' }, { emails: 0, keys: 0 }]);
+        await assert.rejects(admitStep(runtime, { ...ref, startedAt: new Date().toISOString(), request: {} as never, actorKeyId: 'user_x', postalAddress: 'x' }), /only while flows send/);
+        Object.assign(runtime.config, { flows: true, claimFence: true });
+        await elapse(FLOW_HOUR); await advance();
+        assert.deepEqual([(await step(email, 'welcome')).state, (await mails(email)).length], ['sent', 1]);
+        // The next of the three starts with an empty send path.
+        await db.query("DELETE FROM flow_step_runs WHERE workspace_id=$1", [wid]); await db.query("DELETE FROM sending_idempotency WHERE workspace_id=$1 AND path LIKE '/v1/flows%'", [wid]);
+        await db.query('DELETE FROM sending_emails WHERE workspace_id=$1', [wid]);
+      }
+    });
+  });
+
+  test('flows: with the claim fence turned off, a step left sending is not attempted: its email is linked if its key holds one, else it waits; no key is closed, whatever happens to its person but their deletion; on again, it goes on', async t => {
+    await flowsSending(t, async ({ runtime, db, local, person, track, due, tick, advance, elapse, step, ended, mails, keys, closed }) => {
+      const { admitStep, linkStep } = await import('./src/flows/runner.js'), { ApiError } = await import('./src/core/errors.js');
+      const started = async (email: string) => { const id = await person(email); ok(await track(email), 202); return { id, intent: (await intentFor(runtime, await due(email)))! }; };
+      const fresh = await started('fa@example.com'), went = await started('fb@example.com'), held = await started('fc@example.com'), gone = await started('fd@example.com'), refused = await started('fe@example.com');
+      const emailId = ((await admitStep(runtime, went.intent)).outcome as { emailId: string }).emailId;
+      await heldClaim(db, held.intent); await heldClaim(db, gone.intent);
+      runtime.config.claimFence = false;
+      for (const one of [fresh, held]) ok(await local('POST', `/v1/contacts/${one.id}/consent`, { status: 'unsubscribed' }));
+      await elapse(16 * 60_000); await tick();
+      for (const who of ['fa', 'fc', 'fd']) { const waiting = await step(who + '@example.com', 'welcome');
+        assert.deepEqual([waiting.state, waiting.decision.held], ['sending', 'FLOWS_NOT_SENDING'], who);
+        assert.ok(Math.abs(waiting.due_at.getTime() - Date.now() - FLOW_HOUR) < 60_000, who); }
+      assert.deepEqual([(await step('fb@example.com', 'welcome')).email_id, await closed(), await keys(), (await mails()).length], [emailId, 0, 1, 1]);
+      // A claim days old is not freed, and a refusal an attempt brings back ends nothing.
+      await db.query("UPDATE sending_idempotency SET created_at=now() - interval '2 days' WHERE result IS NULL AND path='/v1/flows/steps' AND workspace_id=$1", [held.intent.workspaceId]);
+      await linkStep(runtime, { intent: refused.intent, actor: { workspaceId: refused.intent.workspaceId, keyId: refused.intent.actorKeyId, permissions: ['send'], domains: [] }, outcome: { error: new ApiError(422, 'CONTENT_REJECTED_SPAM', 'Synthetic.') } });
+      await elapse(2 * FLOW_HOUR); await tick();
+      assert.deepEqual([(await claimOf(db, held.intent))?.result, (await step('fe@example.com', 'welcome')).state, await closed()], [null, 'sending', 0]);
+      // A contact's deletion closes its key, held or not, with the fence off as with it on.
+      ok(await local('DELETE', `/v1/contacts/${gone.id}`));
+      assert.deepEqual([(await claimOf(db, gone.intent))?.hash, await closed()], ['flow-step-closed', 1]);
+      runtime.config.claimFence = true;
+      await elapse(2 * FLOW_HOUR); await advance();
+      assert.deepEqual([await ended('fa@example.com'), await ended('fc@example.com'), (await step('fe@example.com', 'welcome')).state, await closed(), (await mails()).length], [['exited', 'unsubscribed'], ['exited', 'unsubscribed'], 'sent', 3, 2]);
+    });
+  });
+
+  test('flows: while flows send, the schema, a simulation and an activation request carry no note, a simulated email is sent and its path completes; stats and traces show sending, awaiting, sent and unknown, and never parked', async t => {
+    await flowsSending(t, async ({ runtime, db, wid, flowId, local, definition, ses, person, track, due, tick, advance, elapse }) => {
+      const draft = ok(await local('POST', '/v1/flows', { definition: definition() }), 201);
+      const answers = async () => {
+        const schema = ok(await local('GET', '/v1/flows/schema')), run = ok(await local('POST', `/v1/flows/${draft.id}/simulate`, { revision: 1, clock: '2026-11-29T09:00:00Z' }));
+        const asked = ok(await local('POST', `/v1/flows/${draft.id}/activate`, { revision: 1 }), 202);
+        return { notes: ['note' in schema, 'note' in run, 'note' in asked], results: [...new Set(run.timeline.map((row: Json) => row.result))], once: run.timeline.some((row: Json) => 'onceSending' in row), next: run.timeline[0].nextAt !== undefined };
+      };
+      assert.deepEqual(await answers(), { notes: [false, false, false], results: ['sent', 'waited', 'completed'], once: false, next: true });
+      runtime.config.claimFence = false;
+      assert.deepEqual(await answers(), { notes: [true, true, true], results: ['would_send', 'waited', 'would_complete'], once: true, next: false });
+      runtime.config.claimFence = true;
+      const stats = async () => { const all = ok(await local('GET', `/v1/flows/${flowId}/stats`)); return { enrollments: all.enrollments, welcome: all.steps[0] }; };
+      const trace = async (id: string) => { const run = (await db.query('SELECT id FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2', [wid, id])).rows[0].id; return ok(await local('GET', `/v1/flows/${flowId}/enrollments/${run}`)); };
+      const at = (answer: Json) => [answer.state, answer.trace[0].state, answer.trace[0].decision, answer.nextAt !== null];
+      const [one, two] = [await person('oa@example.com'), await person('ob@example.com')];
+      ok(await track('oa@example.com'), 202);
+      assert.ok(await intentFor(runtime, await due('oa@example.com')));
+      assert.deepEqual([at(await trace(one)), await stats()], [['active', 'sending', {}, true], { enrollments: { active: 1, completed: 0, exited: 0, failed: 0, unknown: 0 }, welcome: { node: 'welcome', type: 'send', entered: 1, waiting: 1, skipped: {} } }]);
+      await elapse(60_000); await tick();
+      assert.deepEqual([at(await trace(one)), (await stats()).welcome.waiting], [['active', 'awaiting', {}, true], 1]);
+      await advance();
+      assert.deepEqual([at(await trace(one)), (await stats()).welcome.waiting], [['active', 'sent', {}, true], 0]);
+      // Linked though the person was tagged meanwhile: the trace does not give the skip's reason to an email that went.
+      await db.query(`UPDATE flow_step_runs SET decision='{"linkedBefore":"skipped","reason":"tag:vip"}' WHERE workspace_id=$1 AND contact_id=$2 AND node='welcome'`, [wid, one]);
+      assert.deepEqual((await trace(one)).trace[0].decision, {});
+      ses.next.push('timeout'); ok(await track('ob@example.com'), 202); await advance();
+      assert.deepEqual([at(await trace(two)), (await stats()).enrollments], [['unknown', 'unknown', { reason: 'acceptance_unknown' }, false], { active: 1, completed: 0, exited: 0, failed: 0, unknown: 1 }]);
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flowId}/enrollments`)).data.map((e: Json) => e.state), ['active', 'unknown']);
+      // A step parked before flows sent is only waiting for its due time: it is not called parked, until flows do not send again.
+      const three = await person('oc@example.com'); ok(await track('oc@example.com'), 202);
+      runtime.config.claimFence = false; await tick();
+      assert.deepEqual([at(await trace(three)), (await stats()).welcome.parked], [['active', 'pending', { parked: 'send' }, true], 1]);
+      runtime.config.claimFence = true;
+      assert.deepEqual([at(await trace(three)), 'parked' in (await stats()).welcome], [['active', 'pending', {}, true], false]);
     });
   });
 });
@@ -61192,9 +62244,65 @@ const hostedOutran = (r: HostedReply) => r.status === 202 && !r.raw.includes('"s
 type HostedRustMode = 'pass' | 'answer';
 /** The largest body the Rust server reads (gateway/api/src/send.rs MAX_BODY): a larger one passes through. */
 const HOSTED_RUST_BODY = 64 * 1024;
-async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null, settings: Record<string, string> = {}) {
-  // It creates and drops a database, with the admin login where the fixture role may not: only ever on a loopback server.
+const hostedRun = async (connectionString: string, text: string) => { const c = new pg.Client({ connectionString, connectionTimeoutMillis: 5_000 }); await c.connect(); try { await c.query(text); } finally { await c.end(); } };
+const hostedEnvFile = async () => Object.fromEntries((await import('node:fs')).readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+// Every migration and seed.sql, run once in this process into a database nothing connects to again; each Hosted group's database
+// is a copy of it (CREATE DATABASE … TEMPLATE), so a group pays for the copy, not for the migrations. Dropped with the suite.
+let hostedTemplate: Promise<{ name: string; drop: () => Promise<void> }> | undefined;
+after(async () => { const made = await hostedTemplate?.catch(() => undefined); await made?.drop().catch(() => {}); });
+/** A new database on the suite's server with every migration and the Hosted seed, owned by the fixture role, for one test group. */
+async function hostedDatabase(fixtureUrl: string) {
+  // It creates and drops databases, with the admin login where the fixture role may not: only ever on a loopback server.
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(fixtureUrl).hostname), 'The hosted harness runs only against a loopback database.');
+  const owner = decodeURIComponent(new URL(fixtureUrl).username), at = (name: string) => { const u = new URL(fixtureUrl); u.pathname = '/' + name; return u; };
+  let createdBy = owner;
+  // The fixture role may lack CREATEDB (CI's has none: .github/scripts/acceptance.sh); the server's admin login there is the one
+  // acceptance.sh's admin() uses.
+  const create = async (name: string, template?: string) => {
+    const text = 'CREATE DATABASE ' + name + ' OWNER "' + owner.replaceAll('"', '""') + '"' + (template ? ' TEMPLATE ' + template : '');
+    try { await hostedRun(fixtureUrl, text); } catch (error) {
+      if ((error as { code?: string }).code !== '42501') throw error;
+      createdBy = 'postgres (the fixture role has no CREATEDB)';
+      const admin = new URL(fixtureUrl); admin.username = 'postgres'; admin.password = 'fixture-admin'; admin.pathname = '/postgres';
+      await hostedRun(admin.href, text);
+    }
+  };
+  hostedTemplate ??= (async () => {
+    const [{ spawn }, { readFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }] = await Promise.all([import('node:child_process'), import('node:fs'), import('node:os'), import('node:path'), import('node:url')]);
+    const name = 'hosted_template_' + Buffer.from(randomBytes(6)).toString('hex'), work = mkdtempSync(join(tmpdir(), 'hosted-template-'));
+    await create(name);
+    const drop = () => hostedRun(fixtureUrl, 'DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)');
+    try {
+      // The migrations' environment: hosted.env and the database. Nothing else from this process's environment.
+      const env: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: work, TMPDIR: work, ...await hostedEnvFile(), DATABASE_URL: at(name).href };
+      const migrate = spawn(process.execPath, ['--import', 'tsx', 'src/migrate.ts'], { cwd: fileURLToPath(new URL('./', import.meta.url)), env: env as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'] as const });
+      let out = ''; migrate.stdout.on('data', (d: Buffer) => { out += d; }); migrate.stderr.on('data', (d: Buffer) => { out += d; });
+      if (await new Promise<number | null>(resolve => migrate.once('exit', code => resolve(code))) !== 0) throw new Error('The hosted database did not migrate:\n' + out.slice(-3000));
+      await hostedRun(at(name).href, readFileSync(new URL('seed.sql', HOSTED_FIXTURES), 'utf8'));
+    } catch (error) { await drop().catch(() => {}); throw error; } finally { rmSync(work, { recursive: true, force: true }); }
+    return { name, drop };
+  })();
+  const name = 'hosted_http_' + Buffer.from(randomBytes(6)).toString('hex');
+  await create(name, (await hostedTemplate).name);
+  return { name, url: at(name), createdBy, drop: () => hostedRun(fixtureUrl, 'DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)') };
+}
+/** A database's deadlocks, read once every other connection to it has closed: a backend reports its counters as it exits (the
+ *  suite's deadlock guard waits for the same, .github/scripts/acceptance.sh), so the count is exact without waiting out the
+ *  statistics interval. */
+async function settledDeadlocks(url: URL) {
+  const c = new pg.Client({ connectionString: url.href, connectionTimeoutMillis: 5_000 });
+  await c.connect();
+  try {
+    for (const until = Date.now() + 30_000; ; await new Promise(r => setTimeout(r, 20))) {
+      const open = (await c.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).rows[0].n as number;
+      if (!open) break;
+      if (Date.now() > until) throw new Error(open + ' connections to ' + url.pathname + ' stayed open');
+    }
+    await c.query('SELECT pg_stat_clear_snapshot()');
+    return Number((await c.query('SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()')).rows[0].deadlocks);
+  } finally { await c.end(); }
+}
+async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null, settings: Record<string, string> = {}) {
   const started = Date.now(), timings: Record<string, number> = {};
   const lap = (name: string, since: number) => { timings[name] = Date.now() - since; return Date.now(); };
   const [{ spawn, execFileSync }, { readFileSync, writeFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }, https, http] = await Promise.all([
@@ -61203,34 +62311,15 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
   const cleanups: (() => Promise<unknown> | unknown)[] = [() => rmSync(work, { recursive: true, force: true })];
   const stop = async () => { for (const c of cleanups.splice(0).reverse()) await Promise.resolve().then(c).catch(() => {}); };
   try {
-    // (a) A new empty database on the suite's server, owned by the fixture role. The fixture role may lack CREATEDB (CI's has
-    // none: .github/scripts/acceptance.sh); the server's admin login there is the one acceptance.sh's admin() uses.
+    // (a) Its own database, migrated and seeded (hostedDatabase).
     let t = Date.now();
-    const url = new URL(fixtureUrl), name = 'hosted_http_' + Buffer.from(randomBytes(6)).toString('hex'), owner = decodeURIComponent(url.username);
-    const run = async (connectionString: string, text: string) => { const c = new pg.Client({ connectionString, connectionTimeoutMillis: 5_000 }); await c.connect(); try { await c.query(text); } finally { await c.end(); } };
-    const create = 'CREATE DATABASE ' + name + ' OWNER "' + owner.replaceAll('"', '""') + '"';
-    let createdBy = owner;
-    try { await run(fixtureUrl, create); } catch (error) {
-      if ((error as { code?: string }).code !== '42501') throw error;
-      createdBy = 'postgres (the fixture role has no CREATEDB)';
-      const admin = new URL(fixtureUrl); admin.username = 'postgres'; admin.password = 'fixture-admin'; admin.pathname = '/postgres';
-      await run(admin.href, create);
-    }
-    cleanups.push(() => run(fixtureUrl, 'DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)'));
-    const dbUrl = new URL(fixtureUrl); dbUrl.pathname = '/' + name;
-    t = lap('createDb', t);
+    const database = await hostedDatabase(fixtureUrl), { name, createdBy } = database, dbUrl = database.url;
+    cleanups.push(database.drop);
+    t = lap('database', t);
     // The server's environment: hosted.env, then what this run sets. Nothing else from this process's environment.
-    const hostedEnv = Object.fromEntries(readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+    const hostedEnv = await hostedEnvFile();
     const base: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: work, TMPDIR: work, ...hostedEnv, ...settings, DATABASE_URL: dbUrl.href };
     const exited = (child: import('node:child_process').ChildProcess) => new Promise<number | null>(resolve => child.once('exit', code => resolve(code)));
-    {
-      const migrate = spawn(process.execPath, ['--import', 'tsx', 'src/migrate.ts'], { cwd: apiDir, env: base as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'] as const });
-      let out = ''; migrate.stdout.on('data', (d: Buffer) => { out += d; }); migrate.stderr.on('data', (d: Buffer) => { out += d; });
-      if (await exited(migrate) !== 0) throw new Error('The hosted database did not migrate:\n' + out.slice(-3000));
-    }
-    t = lap('migrate', t);
-    await run(dbUrl.href, readFileSync(new URL('seed.sql', HOSTED_FIXTURES), 'utf8'));
-    t = lap('seed', t);
     // (b) The classifier stub: https on 127.0.0.1. Its certificate: one for 127.0.0.1 that a root of this run's own signed. Two
     // certificates, because a CA is no server's certificate (the Rust server's TLS refuses one). Both servers trust the root: the
     // TypeScript one through NODE_EXTRA_CA_CERTS, the Rust one through NIGHTMAIL_LAB_CLASSIFIER_CA. The extensions come from a file
@@ -61891,5 +62980,390 @@ describe('hosted screened send over HTTP: the claim fence', { skip: !FIXTURE_DAT
     assert.equal(closes + wins.length, races); assert.equal(new Set(wins).size, wins.length);
     assert.equal(await charged(keys[0]!), paced + wins.length, 'Only the sends that went out are charged.');
     assert.equal(await deadlocks(), cycles);
+  });
+});
+
+// Flow sending (src/flows/runner.ts, keys.ts) on committed rows and connections of its own, where a run, an attempt, a contact's
+// deletion and the workspace eraser really overlap. The harness gives the database, a Hosted sender whose mail is screened, and
+// a server that sends nothing here; the runs are in this process, on two runtimes as two workers have, their classifier mocked.
+describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
+  type Run = import('./src/core/types.js').Runtime;
+  type Ref = import('./src/flows/runner.js').RunRef;
+  type Intent = import('./src/flows/runner.js').Intent;
+  const GATE = 7_205_118, w = hostedWorkspace('main'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+  // Its own database (it adds triggers to two tables), and two runtimes in this process on it: no Hosted server of its own.
+  let database: Awaited<ReturnType<typeof hostedDatabase>>, side: pg.Pool, one: Run, two: Run, closing: (() => Promise<unknown>)[] = [], runner: typeof import('./src/flows/runner.js'), app: { fetch: (request: Request, runtime: Run) => Response | Promise<Response> };
+  before(async () => {
+    database = await hostedDatabase(FIXTURE_DATABASE_URL!);
+    const url = database.url;
+    side = new pg.Pool({ connectionString: url.href, max: 16, connectionTimeoutMillis: 5_000, statement_timeout: 20_000 });
+    const [{ readFileSync }, { nodeRuntime }, { createApp }] = await Promise.all([import('node:fs'), import('./src/adapters/node.js'), import('./src/app.js')]);
+    runner = await import('./src/flows/runner.js'); app = createApp() as unknown as typeof app;
+    const env = { ...Object.fromEntries(readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])),
+      NIGHTMAIL_FLOWS: 'on', NIGHTMAIL_CLAIM_FENCE: 'on', DATABASE_URL: url.href, PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'), JEV_ENDPOINT: 'https://screen.synthetic.invalid/v1' };
+    for (const slot of [0, 1]) { const made = nodeRuntime(env); closing.push(made.close); if (slot) two = made.runtime; else one = made.runtime; }
+    assert.ok(one.config.flows && one.config.claimFence && one.config.hostedScreen && one.config.screen);
+    secrets.add(secret);
+    await side.query("INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'Flows',$3,$4,'[\"read\",\"send\",\"manage\"]','[]')", [unique('key'), w, createHash('sha256').update(secret).digest('hex'), secret.slice(0, 11)]);
+    // A transaction that changed a step, or a key, stops just before its commit for as long as a test holds GATE (or GATE + 1).
+    for (const [i, table] of ['flow_step_runs', 'sending_idempotency'].entries()) await side.query(`CREATE FUNCTION hold_${table}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_advisory_xact_lock_shared(${GATE + i}); RETURN NULL; END';
+      CREATE CONSTRAINT TRIGGER hold_commit AFTER UPDATE ON ${table} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_${table}()`);
+  });
+  // No test here deadlocked, the race at the end included: counted exactly once every connection to the database has closed.
+  after(async () => {
+    for (const close of closing) await close().catch(() => {}); await side?.end().catch(() => {});
+    if (database) try { assert.equal(await settledDeadlocks(database.url), 0, 'deadlocks among the overlapping connections'); } finally { await database.drop().catch(() => {}); }
+  });
+  // The classifier: every email is clean, and what it was asked is not kept.
+  const clean = (t: TestContext) => { t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.ok(String(url).startsWith('https://screen.synthetic.invalid'), String(url)); return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); }); };
+  const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
+  const api = (method: string, path: string, body?: Json) => http(method, path, secret, body, {}, 20_000, PUBLIC_ORIGIN, request => Promise.resolve(app.fetch(request, one)));
+  const transaction = async <T>(run: (client: pg.PoolClient, pid: number) => Promise<T>) => {
+    const client = await side.connect();
+    try { await client.query('BEGIN'); return await run(client, (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid); } finally { await client.query('ROLLBACK').catch(() => {}); client.release(); }
+  };
+  // Until a backend waits for a lock this one holds (30 s at most): which.
+  const waiter = async (pid: number) => {
+    for (const until = Date.now() + 30_000; Date.now() < until; await new Promise(r => setTimeout(r, 10))) {
+      const [row] = await q('SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
+      if (row) return row.pid as number;
+    }
+    throw new Error('Nothing waited for ' + pid);
+  };
+  // run, while a transaction that changed a step ('step') or a key ('key') waits before its commit; open lets it commit.
+  const beforeCommit = (of: 'step' | 'key', run: (pid: number, open: () => Promise<void>) => Promise<void>) => transaction(async (client, pid) => {
+    await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [of === 'step' ? GATE : GATE + 1]);
+    await run(pid, async () => { await client.query('ROLLBACK'); });
+  });
+  // An active flow whose welcome email a person tagged vip skips, approved by an owner of w.
+  const makeFlow = async (edit: (definition: any) => void = () => {}) => {
+    const [{ flowExample }, { CAMPAIGN_RENDERER_VERSION }] = await Promise.all([import('./src/flows/definition.js'), import('./src/sending/schemas.js')]);
+    const flowId = 'flw_' + randomUUID().replaceAll('-', ''), userId = unique('flows-approver'), definition: any = { ...flowExample(), from: 'sender@example.com' };
+    definition.steps.welcome.skipIf = { tag: 'vip' }; definition.caps.perFlow24h = 100_000; edit(definition);
+    const copy = (subject: string) => ({ templateId: 'tpl_fixture', publishedRevision: 1, published: { subject, previewText: null, fromName: null, replyTo: [], html: '<p>Hello {{firstName}}, and welcome.</p>', unsubscribePageUrl: null } });
+    await q('INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,$1,$2,true)', [userId, userId + '@' + AUTH_DOMAIN]);
+    await q('INSERT INTO nightmail_oidc_identities VALUES($1,$2,$3)', [one.config.accountIssuer, userId, userId]);
+    await q("INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), userId, w]);
+    await q("INSERT INTO flows(workspace_id,id,name,draft,created_by,state,live_version,trigger_kind,trigger_key,activated_at) VALUES ($1,$2,'Overlap',$3,'fixture','active',1,'event','user.signed_up',now())", [w, flowId, JSON.stringify(definition)]);
+    await q('INSERT INTO flow_versions(workspace_id,flow_id,version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at) VALUES ($1,$2,1,$3,$4,$5,$6,$7,$8,now())', [w, flowId, JSON.stringify(definition),
+      JSON.stringify({ templates: { welcome: copy('Welcome, {{firstName}}'), upgrade: copy('Ready to upgrade?'), tip: copy('One useful shortcut') }, postalAddress: FIXTURE_POSTAL_ADDRESS }), 'e'.repeat(64), CAMPAIGN_RENDERER_VERSION, JSON.stringify({ actorKeyId: 'user_' + userId }), userId]);
+    return { flowId, userId };
+  };
+  type Person = { ref: Ref; contactId: string; email: string; subject: string };
+  // A subscribed person in the flow with its welcome email due, as an entry leaves it. Their name makes the email's subject their own.
+  const enter = async (flowId: string): Promise<Person> => {
+    const tag = randomUUID().replaceAll('-', '').slice(0, 16), contactId = 'con_' + tag, email = tag + '@example.net', enrollmentId = 'enr_' + tag;
+    await q("INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent,properties) VALUES ($1,$2,$3,'subscribed',$4)", [contactId, w, email, JSON.stringify({ firstName: tag })]);
+    await q('INSERT INTO flow_people(workspace_id,flow_id,contact_id) VALUES ($1,$2,$3)', [w, flowId, contactId]);
+    await q('INSERT INTO flow_enrollments(workspace_id,id,flow_id,version,contact_id,entry_key,trigger_context) VALUES ($1,$2,$3,1,$4,$2,$5)', [w, enrollmentId, flowId, contactId, JSON.stringify({ properties: {} })]);
+    await q("INSERT INTO flow_step_runs(workspace_id,enrollment_id,node,flow_id,contact_id,due_at) VALUES ($1,$2,'welcome',$3,$4,now() - interval '1 second')", [w, enrollmentId, flowId, contactId]);
+    return { ref: { workspaceId: w, enrollmentId, node: 'welcome', contactId, flowId }, contactId, email, subject: 'Welcome, ' + tag };
+  };
+  const due = (p: Person) => q("UPDATE flow_step_runs SET due_at=clock_timestamp() - interval '1 second' WHERE workspace_id=$1 AND enrollment_id=$2 AND state IN ('pending','sending')", [w, p.ref.enrollmentId]);
+  const intentOf = async (runtime: Run, p: Person) => { await due(p); const decided = await runner.decideStep(runtime, p.ref); return decided && typeof decided === 'object' ? decided : assert.fail('no intent: ' + decided) as never as Intent; };
+  const stepOf = async (p: Person) => (await q("SELECT state, decision, email_id, due_at FROM flow_step_runs WHERE workspace_id=$1 AND enrollment_id=$2 AND node='welcome'", [w, p.ref.enrollmentId]))[0] as { state: string; decision: Json | null; email_id: string | null; due_at: Date } | undefined;
+  const sentTo = async (p: Person) => (await q('SELECT id FROM sending_emails WHERE workspace_id=$1 AND subject=$2', [w, p.subject])).map(r => r.id as string);
+  const keyOf = async (p: Person) => (await q("SELECT request_hash AS hash, result FROM sending_idempotency WHERE workspace_id=$1 AND path='/v1/flows/steps' AND request_key=$2", [w, 'flow:' + p.ref.enrollmentId + ':welcome']))[0] as { hash: string; result: Json | null } | undefined;
+  const tally = async (flowId: string) => (await q('SELECT count(*)::int AS n FROM flow_send_tally WHERE workspace_id=$1 AND flow_id=$2', [w, flowId]))[0].n as number;
+  const charged = async () => (await q('SELECT coalesce(sum(recipients),0)::int AS n FROM hosted_usage_hourly WHERE workspace_id=$1', [w]))[0].n as number;
+  const code = (admission: import('./src/flows/runner.js').Admission) => 'error' in admission.outcome ? admission.outcome.error.code : 'admitted';
+  const closedAs = (step: string) => ({ hash: 'flow-step-closed', result: { closed: true, step } });
+  // An attempt that stops after its claim has committed and its email was screened, before the transaction that writes it; go
+  // lets it continue (or fails it there, as a lost connection would).
+  const frozen = async (runtime: Run, p: Person, intent: Intent) => {
+    let go!: (error?: Error) => void, reached!: () => void;
+    const gate = new Promise<Error | undefined>(resolve => { go = resolve; }), there = new Promise<void>(resolve => { reached = resolve; });
+    const db = new Proxy(runtime.db, { get(target, prop) {
+      const value = Reflect.get(target, prop, target) as unknown;
+      if (typeof value !== 'function') return value;
+      return prop !== 'transaction' ? value.bind(target) : async (...args: unknown[]) => { reached(); const failed = await gate; if (failed) throw failed; return value.apply(target, args); };
+    } });
+    const attempt = runner.admitStep({ ...runtime, db }, intent);
+    attempt.catch(() => {});
+    await Promise.race([there, attempt.then(a => assert.fail('the attempt did not stop: ' + code(a)))]);
+    const held = await keyOf(p);
+    assert.ok(held && held.result === null && /^[0-9a-f]{64}$/.test(held.hash), 'it holds its key');
+    return { attempt, go };
+  };
+  const unlinked = (t: TestContext) => {
+    const lines: Json[] = [];
+    t.mock.method(console, 'error', (line: string) => { try { lines.push(JSON.parse(line)); } catch { /* not a log line */ } });
+    return () => lines.filter(line => line.code === 'FLOW_STEP_EMAIL_UNLINKED' || line.code === 'FLOW_STEP_KEY_UNEXPECTED');
+  };
+  // A contact deleted through the API; busy answers are retried, as the answer says to.
+  const deleted = async (p: Person) => {
+    for (let n = 0; n < 200; n++, await new Promise(r => setTimeout(r, 10))) { const reply = await api('DELETE', '/v1/contacts/' + p.contactId); if (reply.status !== 503) { ok(reply); return; } error(reply, 503, 'DATABASE_CONFLICT'); }
+    assert.fail('the deletion of ' + p.contactId + ' stayed busy');
+  };
+  const restored = async (p: Person) => {
+    const preview = ok(await api('POST', '/v1/contact-imports', { csv: 'email\n' + p.email + '\n', mapping: { email: 'email' } }), 201);
+    ok(await api('POST', '/v1/contact-imports/' + preview.id + '/commit'));
+    assert.deepEqual(await q('SELECT deleted_at, marketing_consent FROM audience_contacts WHERE workspace_id=$1 AND id=$2', [w, p.contactId]), [{ deleted_at: null, marketing_consent: 'subscribed' }]);
+  };
+
+  test('a contact deleted while its email is being screened, then restored by an import: the screened attempt sends nothing, its key stays closed, nothing is linked or counted and no trace of the run is left', async t => {
+    clean(t); const errors = unlinked(t), { flowId } = await makeFlow(), before = await charged();
+    for (const ends of ['admits', 'fails', 'is refused first'] as const) {
+      const p = await enter(flowId), intent = await intentOf(one, p), attempt = await frozen(one, p, intent);
+      await deleted(p);
+      assert.deepEqual(await keyOf(p), closedAs('erased'), ends);
+      if (ends === 'is refused first') { attempt.go(); assert.ok('error' in (await attempt.attempt).outcome, ends); }
+      await restored(p);
+      if (ends === 'admits') {
+        attempt.go();
+        const late = await attempt.attempt;
+        assert.equal(code(late), 'IDEMPOTENCY_CLAIM_LOST');
+        await runner.linkStep(one, late);
+      } else if (ends === 'fails') { attempt.go(new Error('synthetic lost connection')); await assert.rejects(attempt.attempt, /synthetic lost connection/); }
+      // Another worker that read the same intent before the deletion.
+      const stale = await runner.admitStep(two, intent);
+      assert.equal(code(stale), 'IDEMPOTENCY_CONFLICT', ends);
+      await runner.linkStep(two, stale);
+      assert.deepEqual([await sentTo(p), await keyOf(p), await tally(flowId), await stepOf(p), await q('SELECT 1 FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2', [w, p.contactId])], [[], closedAs('erased'), 0, undefined, []], ends);
+    }
+    assert.deepEqual([await charged(), errors()], [before, []]);
+  });
+
+  test('a deletion that comes while an attempt commits its email waits for it, counts the email once and keeps its key; one that commits first leaves the attempt nothing', async t => {
+    clean(t); const errors = unlinked(t), { flowId } = await makeFlow();
+    const p = await enter(flowId), attempt = await frozen(one, p, await intentOf(one, p));
+    await beforeCommit('key', async (pid, open) => {
+      attempt.go();
+      const server = await waiter(pid), gone = deleted(p);
+      gone.catch(() => {});
+      await waiter(server);
+      await open(); await gone;
+    });
+    const admission = await attempt.attempt, [emailId] = await sentTo(p);
+    assert.deepEqual([code(admission), (await keyOf(p))?.result?.id, await tally(flowId), await stepOf(p)], ['admitted', emailId, 1, undefined]);
+    await runner.linkStep(one, admission);
+    assert.deepEqual([await tally(flowId), errors()], [1, []]);
+  });
+
+  // Every way a step still sending ends without its email, with what the runner answers and the reason it keeps.
+  // An attempt whose person unsubscribed is refused by the send path itself, before it would lose its key.
+  const ENDS: [string, string, Json, (p: Person, approver: string) => Promise<unknown>, string?][] = [
+    ['the person is tagged as the step skips', 'skipped', { reason: 'tag:vip' }, p => q("INSERT INTO audience_contact_tags(workspace_id,contact_id,tag) VALUES ($1,$2,'vip')", [w, p.contactId])],
+    ['the person unsubscribes', 'cancelled', { reason: 'unsubscribed' }, p => q("UPDATE audience_contacts SET marketing_consent='unsubscribed' WHERE workspace_id=$1 AND id=$2", [w, p.contactId]), 'RECIPIENT_INELIGIBLE'],
+    ['the approver is no longer an admin', 'cancelled', { reason: 'approver_removed' }, (_p, approver) => q("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [w, approver])],
+    ['the enrollment has ended', 'cancelled', { reason: 'enrollment_ended' }, p => q("UPDATE flow_enrollments SET state='exited', reason='fixture', ended_at=now() WHERE workspace_id=$1 AND id=$2", [w, p.ref.enrollmentId])],
+    ['the run is 90 days old', 'cancelled', { reason: 'expired' }, p => q("UPDATE flow_enrollments SET started_at=now() - interval '91 days' WHERE workspace_id=$1 AND id=$2", [w, p.ref.enrollmentId])],
+    ['the email was decided over seven days ago', 'cancelled', { reason: 'intent_expired' }, p => q("UPDATE flow_step_runs SET started_at=now() - interval '8 days' WHERE workspace_id=$1 AND enrollment_id=$2", [w, p.ref.enrollmentId])],
+  ];
+  for (const [what, state, decision, change, lost = 'IDEMPOTENCY_CLAIM_LOST'] of ENDS) test('a step that must end while an attempt holds its key (' + what + '), in both commit orders: its key is closed and no email goes, or its email is linked', async t => {
+    clean(t); const errors = unlinked(t);
+    const charges = await charged();
+    {
+      // The end commits first: the attempt reaches the key's row (to complete its claim, or to free it once refused), waits
+      // for the close, and changes nothing.
+      const { flowId, userId } = await makeFlow(), p = await enter(flowId), attempt = await frozen(one, p, await intentOf(one, p));
+      await change(p, userId); await due(p);
+      await beforeCommit('step', async (pid, open) => {
+        const ending = runner.decideStep(two, p.ref);
+        ending.catch(() => {});
+        const closer = await waiter(pid);
+        attempt.go();
+        await waiter(closer);
+        await open();
+        assert.equal(await ending, state);
+      });
+      const late = await attempt.attempt;
+      assert.equal(code(late), lost);
+      await runner.linkStep(one, late);
+      const step = (await stepOf(p))!;
+      assert.deepEqual([step.state, step.decision, step.email_id, await sentTo(p), await keyOf(p), await tally(flowId), await charged()], [state, decision, null, [], closedAs(state), 0, charges]);
+    }
+    {
+      // The attempt commits first: the end waits for it, finds its email and links that instead.
+      const { flowId, userId } = await makeFlow(), p = await enter(flowId), attempt = await frozen(one, p, await intentOf(one, p));
+      await beforeCommit('key', async (pid, open) => {
+        attempt.go();
+        const server = await waiter(pid);
+        await change(p, userId); await due(p);
+        const ending = runner.decideStep(two, p.ref);
+        ending.catch(() => {});
+        await waiter(server);
+        await open();
+        assert.equal(await ending, 'awaiting');
+      });
+      const admission = await attempt.attempt, [emailId] = await sentTo(p), step = (await stepOf(p))!;
+      assert.deepEqual([code(admission), step.state, step.email_id, step.decision, (await keyOf(p))?.result?.id, await tally(flowId), await charged()], ['admitted', 'awaiting', emailId, { linkedBefore: state, ...decision }, emailId, 1, charges + 1]);
+      await runner.linkStep(one, admission);
+      assert.deepEqual([(await stepOf(p))!.state, await tally(flowId), (await sentTo(p)).length], ['awaiting', 1, 1]);
+    }
+    assert.deepEqual(errors(), []);
+  });
+
+  test('an attempt frozen past a day whose step ended meanwhile sends nothing when it wakes, and perFlow24h = 1 holds for the person who took the room', async t => {
+    clean(t); const errors = unlinked(t), { flowId } = await makeFlow(d => { d.caps.perFlow24h = 1; }), first = await enter(flowId), second = await enter(flowId);
+    const attempt = await frozen(one, first, await intentOf(one, first));
+    // A day and an hour later; the first person is tagged, and their step ends.
+    await q("UPDATE sending_idempotency SET created_at=created_at - interval '25 hours' WHERE workspace_id=$1 AND result IS NULL", [w]);
+    await q("UPDATE flow_step_runs SET started_at=started_at - interval '25 hours' WHERE workspace_id=$1 AND enrollment_id=$2", [w, first.ref.enrollmentId]);
+    await q("INSERT INTO audience_contact_tags(workspace_id,contact_id,tag) VALUES ($1,$2,'vip')", [w, first.contactId]);
+    await due(first);
+    assert.equal(await runner.decideStep(two, first.ref), 'skipped');
+    const admitted = await runner.admitStep(two, await intentOf(two, second));
+    await runner.linkStep(two, admitted);
+    // And a whole day after that, so that nothing the flow counts still remembers the first attempt.
+    await q("UPDATE flow_send_tally SET at=at - interval '1 hour' WHERE workspace_id=$1 AND flow_id=$2", [w, flowId]);
+    attempt.go();
+    const late = await attempt.attempt;
+    await runner.linkStep(one, late);
+    assert.deepEqual([code(late), code(admitted), await sentTo(first), (await sentTo(second)).length, await tally(flowId), await keyOf(first), (await stepOf(first))!.state], ['IDEMPOTENCY_CLAIM_LOST', 'admitted', [], 1, 1, closedAs('skipped'), 'skipped']);
+    const third = await enter(flowId);
+    assert.deepEqual([await runner.decideStep(one, third.ref), (await stepOf(third))!.decision], ['held', { cap: 'perFlow24h' }]);
+    assert.deepEqual(errors(), []);
+  });
+
+  test('an attempt taken for crashed that was only slow, and the one that replaced it: whichever commits first sends the one email, and the other sends nothing', async t => {
+    clean(t); const errors = unlinked(t), { flowId } = await makeFlow();
+    for (const [n, first] of (['slow', 'new'] as const).entries()) {
+      const p = await enter(flowId), slow = await frozen(one, p, await intentOf(one, p));
+      await q("UPDATE sending_idempotency SET created_at=created_at - interval '11 minutes' WHERE workspace_id=$1 AND request_key=$2", [w, 'flow:' + p.ref.enrollmentId + ':welcome']);
+      // Its claim is freed, and the next attempt takes the key with the same request.
+      const next = await frozen(two, p, await intentOf(two, p)), order = first === 'slow' ? [slow, next] : [next, slow];
+      order[0]!.go(); const won = await order[0]!.attempt; order[1]!.go(); const lost = await order[1]!.attempt, [emailId] = await sentTo(p);
+      assert.deepEqual([code(won), code(lost), (await sentTo(p)).length, (await keyOf(p))?.result?.id], ['admitted', 'IDEMPOTENCY_CLAIM_LOST', 1, emailId], first);
+      // The loser's answer is applied first: the step waits, and is linked to the winner's email.
+      await runner.linkStep(one, lost);
+      assert.deepEqual([(await stepOf(p))!.state, (await stepOf(p))!.decision!.held], ['sending', 'IDEMPOTENCY_CLAIM_LOST']);
+      await due(p);
+      assert.equal(await runner.decideStep(one, p.ref), 'awaiting');
+      await runner.linkStep(two, won);
+      assert.deepEqual([(await stepOf(p))!.email_id, await tally(flowId)], [emailId, n + 1], first);
+    }
+    assert.deepEqual(errors(), []);
+  });
+
+  test('a key another transaction has open: a contact\'s deletion answers the retryable conflict and changes nothing, a step that must end waits a few seconds, and both succeed once it is let go', async t => {
+    clean(t); const { flowId } = await makeFlow(), p = await enter(flowId), intent = await intentOf(one, p);
+    await transaction(async client => {
+      assert.equal((await client.query("SELECT idempotency_lock($1,$2,'/v1/flows/steps',$3) AS held", [w, intent.actorKeyId, 'flow:' + p.ref.enrollmentId + ':welcome'])).rows[0].held, true);
+      const busy = await api('DELETE', '/v1/contacts/' + p.contactId), refused = error(busy, 503, 'DATABASE_CONFLICT');
+      assert.deepEqual([refused.retryable, refused.message, busy.headers.get('retry-after')], [true, 'This contact is being updated. Retry the deletion.', '1']);
+      assert.deepEqual([(await q('SELECT deleted_at FROM audience_contacts WHERE id=$1', [p.contactId]))[0].deleted_at, (await stepOf(p))!.state, await keyOf(p)], [null, 'sending', undefined]);
+      await q("INSERT INTO audience_contact_tags(workspace_id,contact_id,tag) VALUES ($1,$2,'vip')", [w, p.contactId]); await due(p);
+      const clock = async () => (await q('SELECT clock_timestamp() AS t'))[0].t as Date, before = await clock();
+      assert.equal(await runner.decideStep(two, p.ref), 'held');
+      const after = await clock(), step = (await stepOf(p))!;
+      assert.deepEqual([step.state, step.decision!.held, await keyOf(p)], ['sending', 'IDEMPOTENCY_IN_PROGRESS', undefined]);
+      // Due five seconds after the decision, by the database's clock.
+      assert.ok(step.due_at.getTime() >= before.getTime() + 5_000 && step.due_at.getTime() <= after.getTime() + 5_000, `${step.due_at.toISOString()} not 5 s after ${before.toISOString()}..${after.toISOString()}`);
+    });
+    await deleted(p);
+    assert.deepEqual([await keyOf(p), await stepOf(p), await tally(flowId)], [closedAs('erased'), undefined, 0]);
+  });
+
+  test('closing a key that an attempt claims just after the close looked for a held one closes that claim too', async t => {
+    clean(t); const [{ closeKey, stepScope }, { drizzle }, { requestHash }] = await Promise.all([import('./src/flows/keys.js'), import('drizzle-orm/node-postgres'), import('./src/core/idempotency.js')]);
+    const { flowId } = await makeFlow(), p = await enter(flowId), intent = await intentOf(one, p), scope = stepScope(intent, intent.actorKeyId), hash = await requestHash(intent.request);
+    await transaction(async client => {
+      const tx = drizzle(client), execute = tx.execute.bind(tx); let statements = 0;
+      tx.execute = (async (query: Parameters<typeof execute>[0]) => {
+        const answer = await execute(query);
+        if (++statements === 1) await q('INSERT INTO sending_idempotency(workspace_id,actor_key_id,path,request_key,request_hash) VALUES ($1,$2,$3,$4,$5)', [w, scope.actorKeyId, scope.path, scope.key, hash]);
+        return answer;
+      }) as never;
+      assert.equal(await closeKey(tx, scope, hash, 'skipped'), 'closed');
+      await client.query('COMMIT');
+    });
+    assert.deepEqual(await keyOf(p), closedAs('skipped'));
+  });
+
+  test('the runner\'s last stage and a contact\'s deletion take the flow before the enrollment and the step, as the workspace eraser does, so none of them can wait for another in a circle', async t => {
+    clean(t); const { flowId } = await makeFlow();
+    const free = (p: Person) => transaction(async client => {
+      await client.query('SELECT 1 FROM flow_enrollments WHERE workspace_id=$1 AND id=$2 FOR UPDATE NOWAIT', [w, p.ref.enrollmentId]);
+      await client.query('SELECT 1 FROM flow_step_runs WHERE workspace_id=$1 AND enrollment_id=$2 FOR UPDATE NOWAIT', [w, p.ref.enrollmentId]);
+    });
+    const linking = await enter(flowId), admission = await runner.admitStep(one, await intentOf(one, linking)), erasing = await enter(flowId);
+    await intentOf(one, erasing);
+    for (const [p, act] of [[linking, () => runner.linkStep(one, admission)], [erasing, () => deleted(erasing)]] as const) await transaction(async (client, pid) => {
+      await client.query('SELECT 1 FROM flows WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [w, flowId]);
+      const acting = act();
+      acting.catch(() => {});
+      await waiter(pid); await free(p);
+      await client.query('ROLLBACK');
+      await acting;
+    });
+    assert.deepEqual([(await stepOf(linking))!.state, await stepOf(erasing)], ['awaiting', undefined]);
+  });
+
+  // One run of a step, all three stages, as the tick makes it.
+  const drive = async (runtime: Run, p: Person) => {
+    const decided = await runner.decideStep(runtime, p.ref);
+    if (decided && typeof decided === 'object') await runner.linkStep(runtime, await runner.admitStep(runtime, decided));
+  };
+
+  test('two runs at once on one step admit one email, and on two steps of one flow at perFlow24h = 1 send one', async t => {
+    clean(t); const errors = unlinked(t);
+    for (let round = 0; round < 6; round++) {
+      const { flowId } = await makeFlow(), p = await enter(flowId);
+      for (let n = 0; n < 5 && (await stepOf(p))!.state !== 'awaiting'; n++) { await due(p); await Promise.all([drive(one, p), drive(two, p)]); }
+      const [emailId] = await sentTo(p);
+      assert.deepEqual([(await sentTo(p)).length, (await stepOf(p))!.email_id, (await keyOf(p))?.result?.id, await tally(flowId)], [1, emailId, emailId, 1], 'round ' + round);
+      const daily = await makeFlow(d => { d.caps.perFlow24h = 1; }), pair = [await enter(daily.flowId), await enter(daily.flowId)] as const;
+      for (let n = 0; n < 3; n++) { await Promise.all([due(pair[0]), due(pair[1])]); await Promise.all([drive(one, pair[0]), drive(two, pair[1])]); }
+      const sent = [...await sentTo(pair[0]), ...await sentTo(pair[1])], states = [(await stepOf(pair[0]))!, (await stepOf(pair[1]))!];
+      assert.deepEqual([sent.length, await tally(daily.flowId), states.map(s => s.state).sort(), states.find(s => s.state === 'pending')?.decision], [1, 1, ['awaiting', 'pending'], { cap: 'perFlow24h' }], 'round ' + round);
+    }
+    assert.deepEqual(errors(), []);
+  });
+
+  // Every email races, on two workers at once, one of the ways its step ends, its contact's deletion or nothing. FLOW_SEND_RACES runs more.
+  test('sends racing every way their step ends, their contact\'s deletion and the workspace eraser: each step has exactly one outcome, charges equal emails, and nothing deadlocks', async t => {
+    // Nothing deadlocks: this group's after hook counts its database's deadlocks once every connection has closed.
+    clean(t); const errors = unlinked(t), races = Number(process.env.FLOW_SEND_RACES ?? 48), before = await charged(), outcomes = new Map<string, number>();
+    const run = async (i: number, flow: { flowId: string; userId: string }, at: number) => {
+      const p = await enter(flow.flowId), ways = ENDS.filter(([what]) => !what.includes('approver')), way = ways[i % (ways.length + 2)];
+      // i past the ways: the contact is deleted; past that, nothing happens to the step.
+      const deletes = !way && i % (ways.length + 2) === ways.length;
+      let over = false;
+      const ender = async () => {
+        await new Promise(r => setTimeout(r, at));
+        if (way) { await way[3](p, flow.userId); for (let n = 0; n < 200 && !over; n++) { await due(p); await drive(two, p); const s = await stepOf(p); if (!s || !['pending', 'sending'].includes(s.state)) break; await new Promise(r => setTimeout(r, 5)); } }
+        else if (deletes) await deleted(p);
+      };
+      // It goes on until the step is no longer pending or sending; a step still there after two minutes fails the test.
+      const worker = async () => {
+        for (const until = Date.now() + 120_000; ; await new Promise(r => setTimeout(r, 5))) {
+          await due(p); await drive(one, p);
+          const s = await stepOf(p);
+          if (!s || !['pending', 'sending'].includes(s.state)) break;
+          if (Date.now() > until) assert.fail(p.subject + ' still ' + s.state + ' after two minutes: ' + JSON.stringify(s));
+        }
+        over = true;
+      };
+      await Promise.all([worker(), ender()]);
+      const step = await stepOf(p), sent = await sentTo(p), key = await keyOf(p), label = p.subject + ' ' + (way?.[0] ?? (deletes ? 'deleted' : 'left alone')) + ' ' + JSON.stringify([step, sent, key]);
+      const outcome = !step ? (sent.length ? 'deleted, sent' : 'deleted') : step.state;
+      outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1);
+      if (sent.length) { assert.deepEqual([sent.length, key?.result?.id], [1, sent[0]], label); if (step) assert.deepEqual([step.state, step.email_id], ['awaiting', sent[0]], label); }
+      else if (key) { assert.equal(key.hash, 'flow-step-closed', label); if (step) assert.ok(['skipped', 'cancelled'].includes(step.state) && step.email_id === null, label); }
+      // Ended before any intent: no key was ever needed.
+      else assert.ok(!step || ['skipped', 'cancelled'].includes(step.state), label);
+      return sent.length;
+    };
+    const flow = await makeFlow();
+    let next = 0, sent = 0;
+    await Promise.all(Array.from({ length: 8 }, async () => { while (next < races) { const n = await run(next++, flow, Math.random() * 60); sent += n; } }));
+    assert.deepEqual([await charged() - before, await tally(flow.flowId)], [sent, sent], 'charged and counted once for each email');
+    // The eraser beside runs under way: it waits for each, or they find their rows gone. (It is called with the workspace's jobs
+    // stopped; here they are not, so an attempt that had not claimed its key may still send: at most one email a step all the same.)
+    const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
+    let wiped = 0;
+    for (let round = 0; round < Math.max(2, Math.ceil(races / 24)); round++) {
+      const erasing = await makeFlow(), people = await Promise.all(Array.from({ length: 8 }, () => enter(erasing.flowId))), began = await charged();
+      await Promise.all([...people.map(async (p, i) => { await new Promise(r => setTimeout(r, Math.random() * 20)); for (let n = 0; n < 4; n++) { await due(p); await drive(i % 2 ? one : two, p); } }),
+        ...people.slice(0, 2).map(async p => { await new Promise(r => setTimeout(r, Math.random() * 40)); await deleted(p); }),
+        (async () => { await new Promise(r => setTimeout(r, 10 + Math.random() * 60)); await transaction(async client => { await eraseWorkspaceFlows(drizzle(client), w); await client.query('COMMIT'); }); wiped++; })()]);
+      const each = await Promise.all(people.map(sentTo));
+      assert.ok(each.every(ids => ids.length <= 1), JSON.stringify(each));
+      assert.equal(await charged() - began, each.flat().length, 'charges equal emails');
+      assert.deepEqual(await q('SELECT 1 FROM flow_step_runs WHERE workspace_id=$1', [w]), []);
+    }
+    console.log('flows: sending on overlapping connections: ' + races + ' races, ' + sent + ' sent, ' + wiped + ' erasures; ' + JSON.stringify(Object.fromEntries(outcomes)));
+    assert.deepEqual(errors(), []);
   });
 });

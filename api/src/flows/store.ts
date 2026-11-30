@@ -8,7 +8,7 @@ import type { CampaignDraft } from '../db/sending.js';
 import { campaignMessage } from '../campaigns/views.js';
 import { linkChoice } from '../domains/link-domains.js';
 import { footerParts } from '../sending/front-door.js';
-import { unsubscribePlaceholder } from '../sending/schemas.js';
+import { CAMPAIGN_RENDERER_VERSION, unsubscribePlaceholder } from '../sending/schemas.js';
 import type { FlowDefinition, FlowScalar } from './definition.js';
 import type { FlowTemplateCopy } from './validate.js';
 
@@ -58,8 +58,10 @@ export async function linkOriginNow(runtime: Runtime, workspaceId: string, from:
   try { return await linkOriginFor(runtime, workspaceId, from); }
   catch (error) { if (error instanceof ApiError) return null; throw error; }
 }
+/** The email renderers this release renders: a stored version's own number is used, never another (previews and sends alike; campaigns/materialize.ts supports the same). */
+export const FLOW_RENDERERS: ReadonlySet<number> = new Set([1, CAMPAIGN_RENDERER_VERSION]);
 /**
- * One send step's email as a recipient gets it, for a preview or a test send: its published copy through the campaign
+ * One send step's email as a recipient gets it, for a preview, a test send or (runner.ts) a real one: its published copy through the campaign
  * renderer as a campaign test uses it (campaignMessage in test mode: transactional, no tracking), rendered by `renderer`,
  * with the values the caller bound as the defaults; the renderer adds only the address it goes to. A template's own
  * unsubscribe page is never used (flows refuse one: validate.ts). stepFooter adds the footer.

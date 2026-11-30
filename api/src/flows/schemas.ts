@@ -93,19 +93,19 @@ export const SimulateInput = z.object({
   until: Instant.optional().describe('Where the clock stops, at most 90 days after clock. Defaults to 90 days.'),
 }).strict().openapi('SimulateFlowInput', { example: { revision: 1, clock: '2026-11-29T09:00:00Z', contact: { email: 'lee@example.com', properties: { firstName: 'Lee' } } } });
 export const SimulationResult = z.object({
-  note: z.string().describe('What this release does not do yet, and so how to read the timeline: tell the person you build the flow for.'),
+  note: z.string().optional().describe('What flows do not do here yet, and so how to read the timeline: tell the person you build the flow for.'),
   dryRun: z.literal(true).describe('Always true: a simulation sends and changes nothing.'),
   digest: z.string().describe('What a person approving this draft would approve: the definition with today’s published templates and the postal address, as sha256 hex.'),
-  timeline: z.array(z.object({ at: z.string(), node: z.string(), result: z.enum(['would_send', 'skipped', 'waited', 'completed', 'would_complete', 'exited', 'not_enrolled'])
-      .describe('would_send: an email this release does not send yet. would_complete: the end of a path that passes one.'), reason: z.string().optional(),
+  timeline: z.array(z.object({ at: z.string(), node: z.string(), result: z.enum(['sent', 'would_send', 'skipped', 'waited', 'completed', 'would_complete', 'exited', 'not_enrolled'])
+      .describe('would_send: an email flows do not send here yet (note). would_complete: the end of a path that passes one.'), reason: z.string().optional(),
     subject: z.string().optional().describe('The subject as this person would get it.'), templateId: z.string().optional(), templateRevision: z.number().int().optional(), nextAt: z.string().optional(),
-    onceSending: z.literal(true).optional().describe('After the first email: the path once a send step sends. In this release the person is still waiting at that email.') })),
+    onceSending: z.literal(true).optional().describe('While flows do not send (note), after the first email: the path once they do. Until then the person waits at that email.') })),
   truncated: z.boolean().describe('The clock reached until before the run ended.'),
 }).openapi('FlowSimulation');
 export const FlowSchemaResult = z.object({
   schemaVersion: z.literal(1), definition: z.record(z.string(), z.unknown()).describe('The JSON Schema (2020-12) of exactly what this release accepts.'),
   limits: z.object({ definitionBytes: z.number().int(), steps: z.number().int(), sends: z.number().int(), waitMinMs: z.number().int(), waitMaxMs: z.number().int(), runMaxMs: z.number().int(),
     flowsPerWorkspace: z.number().int(), activeFlowsPerEvent: z.number().int(), pilotEnrollments: z.number().int() }),
-  note: z.string().describe('What this release does not do yet: tell the person you build the flow for.'),
+  note: z.string().optional().describe('What flows do not do here yet: tell the person you build the flow for.'),
   example: z.record(z.string(), z.unknown()).describe('The welcome flow: three emails, the second skipped for a person tagged upgraded.'),
 }).openapi('FlowSchema');

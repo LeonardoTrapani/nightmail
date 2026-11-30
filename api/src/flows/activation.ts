@@ -22,8 +22,8 @@ import { flowReviews, flows, flowVersions } from '../db/flows.js';
 import { estimatedMaxSends, sendSteps, type FlowDefinition, type FlowSendStep } from './definition.js';
 import { bindValues } from './engine.js';
 import { flowDigest, validateDefinition, type FlowTemplateCopy, type FlowTopic } from './validate.js';
-import { FLOW_LIMITS, FLOW_SENDS_NOTHING_YET } from './limits.js';
-import { findFlow, linkOriginNow, manage, reviewUrl, scoped, stepEmail, stepFooter, versionConflict, type FlowRow } from './store.js';
+import { FLOW_LIMITS, flowsSend, sendsNote } from './limits.js';
+import { FLOW_RENDERERS, findFlow, linkOriginNow, manage, reviewUrl, scoped, stepEmail, stepFooter, versionConflict, type FlowRow } from './store.js';
 import { armFlowTick } from './runner.js';
 
 const tags = ['Flows'];
@@ -35,8 +35,6 @@ type VersionRow = typeof flowVersions.$inferSelect;
 type Artifacts = { templates: Record<string, FlowTemplateCopy>; postalAddress: string | null; topics: Record<string, FlowTopic> };
 /** What a person is shown and approves: a definition with everything its digest covers, and the renderer that makes its mail. */
 type Shown = Artifacts & { definition: FlowDefinition; renderer: number };
-/** The renderers this release renders a stored version with (campaigns/materialize.ts supports the same). */
-const RENDERERS = new Set([1, CAMPAIGN_RENDERER_VERSION]);
 /** The address a sample email is rendered for. */
 const SAMPLE_ADDRESS = 'person@example.com';
 
@@ -58,9 +56,9 @@ const ActivationRequest = z.object({
   reviewId: z.string(), reviewUrl: z.string().describe('Give this link to an owner or admin: they confirm in the dashboard. The link alone confers nothing.'),
   expiresAt: z.string(), digest: z.string(), firstSubjects: z.array(z.object({ node: z.string(), subject: z.string() })).describe('Each email’s subject with its fallbacks and literals filled in.'),
   limits: Limits, caps: Caps, estimatedReach: z.null(),
-  note: z.string().describe('What this release does not do yet, even once a person confirms: tell the person you build the flow for.'),
+  note: z.string().optional().describe('What flows do not do here yet, even once a person confirms: tell the person you build the flow for.'),
 }).openapi('FlowActivationRequest');
-const Paused = z.object({ state: z.literal('paused'), held: z.number().int().describe('Enrollments waiting on a step, held until the flow resumes.'), inFlight: z.number().int().describe('Always 0: a send step does not send yet.') }).openapi('FlowPaused');
+const Paused = z.object({ state: z.literal('paused'), held: z.number().int().describe('Enrollments waiting on a step, held until the flow resumes.'), inFlight: z.number().int().describe('Emails already queued or being queued, which still go out.') }).openapi('FlowPaused');
 const VersionParams = z.object({ id: z.string().min(1).max(120), version: z.coerce.number().int().min(1).max(2_147_483_647) });
 // One email as a person approving it sees it (a version's, or a review's send step). Unnamed, so the dashboard's operations reuse it inline.
 const emailFields = { templateId: z.string(), templateRevision: z.number().int(), subject: z.string().describe('As written, placeholders included.'),
@@ -146,7 +144,7 @@ const storedShown = (row: VersionRow): Shown => ({ definition: row.definition as
 async function sampleEmail(runtime: Runtime, workspaceId: string, shown: Shown, node: string) {
   const def = shown.definition, step = Object.hasOwn(def.steps, node) ? def.steps[node]! : undefined;
   if (step?.type !== 'send') return notFound('Email');
-  if (!RENDERERS.has(shown.renderer)) throw new ApiError(409, 'FLOW_VERSION_RENDERER_UNSUPPORTED', `This version was approved with email renderer v${shown.renderer}, which this release cannot render. Its mail is not shown with another renderer.`);
+  if (!FLOW_RENDERERS.has(shown.renderer)) throw new ApiError(409, 'FLOW_VERSION_RENDERER_UNSUPPORTED', `This version was approved with email renderer v${shown.renderer}, which this release cannot render. Its mail is not shown with another renderer.`);
   const copy = shown.templates[node]!.published;
   const values = bindValues(step.variables, { contact: { email: SAMPLE_ADDRESS, name: null, properties: {} }, event: { properties: {} } });
   const message = await stepEmail(runtime, def, copy, SAMPLE_ADDRESS, values, { region: runtime.config.regions[0]! }, shown.renderer);
@@ -253,7 +251,7 @@ export function registerFlowActivation(app: App) {
         firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition, (await enrolled(tx, a.workspaceId, flowId)).used), caps: capsOf(review.definition), estimatedReach: null };
     });
     // Beside the stored answer, so a replay says what is true now.
-    return c.json({ ...result, note: FLOW_SENDS_NOTHING_YET }, 202);
+    return c.json({ ...result, ...sendsNote(c.env.config) }, 202);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/approvals/{reviewId}', operationId: 'getFlowActivationReview', tags, security: dashboard, summary: 'Get a flow activation review',
@@ -329,7 +327,7 @@ export function registerFlowActivation(app: App) {
   });
 
   app.openapi(createRoute({ method: 'post', path: '/v1/flows/{id}/pause', operationId: 'pauseFlow', tags, security, summary: 'Pause a flow',
-    description: 'Stop a flow at once: nobody new enters, and steps not yet decided are held. Pausing a paused flow answers the same; resuming needs a new review a person confirms.',
+    description: 'Stop a flow at once: nobody new enters, and steps not yet decided are held. Email already queued or being queued still goes out (inFlight). Pausing a paused flow answers the same; resuming needs a new review a person confirms.',
     request: { params: IdParams }, responses: { 200: response(Paused), ...errors } }), async c => {
     // Stopping mail is never a lasting change, so a temporary agent token may do it.
     const a = actor(c, 'manage'), flowId = c.req.valid('param').id;
@@ -337,12 +335,16 @@ export function registerFlowActivation(app: App) {
       const flow = await findFlow(tx, a.workspaceId, flowId, true);
       if (flow.state === 'draft') throw new ApiError(409, 'FLOW_NOT_ACTIVE', 'This flow was never activated, so there is nothing to pause.');
       if (flow.state === 'active') await tx.update(flows).set({ state: 'paused', updatedAt: sql`now()` }).where(and(scoped(a.workspaceId, flowId), ne(flows.state, 'paused')));
-      // Its enrollments under way, held at their steps.
-      const { rows: [n] } = await tx.execute<{ held: number }>(sql`SELECT count(*)::int AS held FROM flow_enrollments WHERE workspace_id = ${a.workspaceId} AND flow_id = ${flowId} AND ended_at IS NULL`);
+      // Its enrollments under way, held at their steps; and its emails that still go out (pausing recalls none): those the
+      // send path has not sent yet, and while flows send those being admitted (decided before the pause, runner.ts).
+      const { rows: [n] } = await tx.execute<{ held: number; in_flight: number }>(sql`SELECT
+          (SELECT count(*) FROM flow_enrollments WHERE workspace_id = ${a.workspaceId} AND flow_id = ${flowId} AND ended_at IS NULL)::int AS held,
+          (SELECT count(*) FROM flow_step_runs r LEFT JOIN sending_emails m ON m.workspace_id = r.workspace_id AND m.id = r.email_id
+            WHERE r.workspace_id = ${a.workspaceId} AND r.flow_id = ${flowId}
+              AND ((r.state = 'sending' AND ${flowsSend(c.env.config)}) OR (r.state = 'awaiting' AND m.status IN ('queued', 'scheduled', 'attempting'))))::int AS in_flight`);
       return n!;
     });
-    // A send step does not send yet (runner.ts): no email of a flow is ever in flight.
-    return c.json({ state: 'paused' as const, held: counts.held, inFlight: 0 }, 200);
+    return c.json({ state: 'paused' as const, held: counts.held, inFlight: counts.in_flight }, 200);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/versions/{version}', operationId: 'getFlowVersion', tags, security, summary: 'Get a flow version',

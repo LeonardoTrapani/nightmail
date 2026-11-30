@@ -9,9 +9,9 @@ import { utf8Bytes } from '../core/read-bounds.js';
 import { paginate } from '../audience/schemas.js';
 import { flows } from '../db/flows.js';
 import { estimatedMaxSends, flowExample, flowJsonSchema } from './definition.js';
-import { sendsNothingYet, simulate } from './simulate.js';
+import { simulate, simulationAnswer } from './simulate.js';
 import { flowDigest, validateDefinition } from './validate.js';
-import { FLOW_LIMITS, FLOW_SENDS_NOTHING_YET } from './limits.js';
+import { FLOW_LIMITS, sendsNote } from './limits.js';
 import { Flow, FlowDraftInput, FlowSchemaResult, FlowSummary, FlowValidation, SimulateInput, SimulationResult } from './schemas.js';
 import { findFlow, flowViews, manage, scoped, versionConflict, type FlowRow } from './store.js';
 import { registerFlowActivation } from './activation.js';
@@ -75,7 +75,7 @@ export function registerFlows(app: App) {
     responses: { 200: response(FlowSchemaResult), ...errors } }), c => {
     actor(c);
     const { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, flowsPerTrigger, pilotEnrollments } = FLOW_LIMITS;
-    return c.json({ schemaVersion: 1 as const, definition: flowJsonSchema(), limits: { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, activeFlowsPerEvent: flowsPerTrigger, pilotEnrollments }, note: FLOW_SENDS_NOTHING_YET, example: flowExample() }, 200);
+    return c.json({ schemaVersion: 1 as const, definition: flowJsonSchema(), limits: { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, activeFlowsPerEvent: flowsPerTrigger, pilotEnrollments }, ...sendsNote(c.env.config), example: flowExample() }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/flows', operationId: 'createFlow', tags, security, summary: 'Create a flow',
     description: `Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and it goes live only when a person approves it. A workspace keeps at most ${FLOW_LIMITS.flowsPerWorkspace} flows.`,
@@ -143,8 +143,8 @@ export function registerFlows(app: App) {
       clock: input.clock, until: input.until, trigger: { properties: input.trigger?.properties ?? {} }, changes: input.changes ?? [],
       contact: { email: contact.email ?? 'lee@example.com', name: contact.name, properties: contact.properties ?? {}, tags: contact.tags ?? [], consent: contact.consent ?? 'subscribed', suppressed: contact.suppressed ?? false },
     });
-    const told = sendsNothingYet(timeline);
-    return c.json({ note: told.note, dryRun: true as const, digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress, checked.topics), timeline: told.timeline, truncated }, 200);
+    const told = simulationAnswer(c.env.config, timeline);
+    return c.json({ ...told, dryRun: true as const, digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress, checked.topics), truncated }, 200);
   });
   registerFlowActivation(app);
   registerFlowTestEmail(app);

@@ -1,8 +1,9 @@
 import { ApiError } from '../core/errors.js';
+import type { Config } from '../core/types.js';
 import { interpolate } from '../sending/mime.js';
 import type { FlowDefinition, FlowScalar, FlowSendStep } from './definition.js';
 import { bindValues, decide, enter, entryRefusal, type ContactFacts } from './engine.js';
-import { FLOW_LIMITS, FLOW_SENDS_NOTHING_YET } from './limits.js';
+import { FLOW_LIMITS, flowsSend, FLOW_SENDS_NOTHING_YET } from './limits.js';
 
 /**
  * A flow's timeline for one synthetic person, from the same enter and decide the runner uses, on a clock the caller
@@ -34,12 +35,13 @@ const instant = (value: string, field: string) => {
 };
 
 /**
- * A simulated timeline as this release may tell it (FLOW_SENDS_NOTHING_YET; deleted with it). A person who reaches an email
+ * A simulated timeline as it may be told. While flows send (flowsSend), as it is. Otherwise a person who reaches an email
  * waits there, so the email is one the step would send, and every row after the first one is the path the definition
  * takes once a send step sends (onceSending), its end included (would_complete); the first email's own row does not say
- * when the next step comes (nextAt). The decisions are the engine's, unchanged.
+ * when the next step comes (nextAt), and a note says so. The decisions are the engine's, unchanged.
  */
-export function sendsNothingYet(timeline: SimulationRow[]) {
+export function simulationAnswer(config: Pick<Config, 'flows' | 'claimFence'>, timeline: SimulationRow[]) {
+  if (flowsSend(config)) return { timeline };
   let waiting = false;
   return { note: `${FLOW_SENDS_NOTHING_YET} Rows with onceSending show the path once it does.`, timeline: timeline.map(({ nextAt, ...row }) => {
     const after = waiting ? { onceSending: true as const } : {}, next = nextAt === undefined || (row.result === 'sent' && !waiting) ? {} : { nextAt };

@@ -381,6 +381,9 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     expired('flow_events', 'flow_events', at('received_at'), sql`received_at < now() - interval '30 days'`),
     // At most eight rows a workspace and no index on day: taken in no particular order.
     expired('flow_input_usage', 'flow_input_usage', at('day'), sql`day < (now() AT TIME ZONE 'UTC')::date - 7`, { unordered: true }),
+    // A flow's tally of emails (src/flows/runner.ts) counts the last 24 hours; a row an hour past that goes, whatever
+    // NIGHTMAIL_FLOWS says. A few dozen rows a flow a day: taken in no particular order.
+    expired('flow_send_tally', 'flow_send_tally', at('at'), sql`at < now() - interval '25 hours'`, unordered),
     // The record that a contact entered a flow outlives its deletion (src/flows/erase.ts) and goes once the contact's own
     // row is gone (nothing in the product removes one today). Housekeeping: like every retention step it runs whatever
     // NIGHTMAIL_FLOWS says, since the table may hold rows from a time flows were on. Taken in no particular order.

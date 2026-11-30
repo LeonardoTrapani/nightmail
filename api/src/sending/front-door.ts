@@ -566,8 +566,9 @@ async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batc
     await renderTemplate(scoped, m.snapshot, m.template, route.connection).catch(e => { throw atItem(e, batch ? i : undefined); });
   }
 }
-/** POST /v1/emails/send and /batch after authentication, the dashboard's test email and the platform's notices. */
-export async function admitEmails(call: SendCall, a: Actor, input: SendRequest | { emails: SendRequest[] }, scheduledAt?: string, sealed = false, platformTestTo?: string) {
+/** POST /v1/emails/send and /batch after authentication, the dashboard's test email, the platform's notices and a flow's emails.
+ *  `postalAddress` (a flow's version's, flows/runner.ts): the address in the footer of its marketing mail instead of the workspace's current one. */
+export async function admitEmails(call: SendCall, a: Actor, input: SendRequest | { emails: SendRequest[] }, scheduledAt?: string, sealed = false, platformTestTo?: string, options: { postalAddress?: string } = {}) {
   const batch = 'emails' in input, mails = (batch ? input.emails : [input]).map(normalizeSender);
   await assertBuiltinStillSends(call.runtime, call.db ?? call.runtime.db, a.workspaceId, mails.map(m => m.from), batch);
   assertBuiltinInput(call.runtime.config, mails.map(m => ({ ...m, scheduledAt })), batch);
@@ -583,7 +584,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   // Marketing mail's footer carries the workspace's postal address when it has one. Unlike a campaign, a marketing send
   // without one is not refused: its caller writes the whole message and may include the address itself.
   const marketing = mails.some(m => m.kind === 'marketing'), db = call.db ?? call.runtime.db;
-  const address = marketing ? await workspacePostalAddress(call.runtime, db, a.workspaceId) : null;
+  const address = marketing ? options.postalAddress ?? await workspacePostalAddress(call.runtime, db, a.workspaceId) : null;
   // Its unsubscribe link goes on the link domain (src/domains/link-domains.ts; a domain's own active link host when those are on),
   // whose use these recipients are recorded in; refused while the workspace is paused.
   const choose = marketing ? linkChoices(call.runtime, db, a.workspaceId) : undefined;

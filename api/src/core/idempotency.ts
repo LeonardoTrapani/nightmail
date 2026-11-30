@@ -67,6 +67,10 @@ const where = (s: IdempotencyScope) => sql`workspace_id = ${s.workspaceId} AND a
 async function claim(db: DbExecutor, s: IdempotencyScope, hash: string) {
   return (await db.execute<{ state: ClaimState | null }>(sql`SELECT ${claimKey(s, hash)} AS state`)).rows[0]!.state;
 }
+/** A key's committed record as a claim would return it, read only (it claims nothing): null when the key has none. */
+export async function readKey(db: DbExecutor, s: IdempotencyScope): Promise<ClaimState | null> {
+  return (await db.execute<{ state: ClaimState }>(sql`SELECT jsonb_build_object('previous', result, 'hash', request_hash, 'createdAt', created_at) AS state FROM sending_idempotency WHERE ${where(s)}`)).rows[0]?.state ?? null;
+}
 export const MAX_IDEMPOTENT_RESULT_BYTES = 256 * 1024;
 const oversizedResultError = (id?: string | null) => {
   const err = new ApiError(409, 'IDEMPOTENT_RESPONSE_TOO_LARGE', `This Idempotency-Key already completed${id ? ` (${id})` : ''}, but its response exceeded the replay size limit. Fetch the resource instead of repeating the request.`);
