@@ -36,7 +36,7 @@ use crate::db::Database;
 use crate::db::hosted::{Admitted, Admitting, Approval, Scope, Statements, Unwritten};
 use crate::log;
 use crate::respond::{Failure, RequestId};
-use crate::screen::{Facts, Outcome, Policy, Screenable, Screening, Switches, Which, policy};
+use crate::screen::{Facts, Outcome, Policy, Screenable, Screening, Switches, policy};
 use crate::send::{self, Send};
 
 mod refusal;
@@ -56,10 +56,9 @@ const SIDE_EFFECTS: Duration = Duration::from_secs(1);
 const CAP: Duration = Duration::from_secs(30);
 /// More than the classifier's own deadlines add up to, so that they end a screen, and this only one that they did not.
 const SLACK: Duration = Duration::from_millis(500);
-/// The longest one classifier waits: classify.rs's DEADLINE, which also caps the primary's.
+/// The longest the classifier is waited for: classify.rs's DEADLINE.
 const CLASSIFIER: Duration = Duration::from_millis(500);
-/// The longest a window waits for room, and each of its requests for a lookup, before its deadline begins (classify.rs
-/// PERMIT_WAIT).
+/// The longest a window waits for room, all of it together, before its deadline begins (classify.rs PERMIT_WAIT).
 const ROOM: Duration = Duration::from_secs(1);
 /// Windows asked at once (classify.rs WINDOW_CONCURRENCY), the bytes of a window, and those a later one adds (screen.rs).
 const AT_ONCE: usize = 4;
@@ -67,15 +66,12 @@ const WINDOW: usize = 8000;
 const FURTHER: usize = 8000 - 256;
 
 /// The classifier's worst case for one mail: every window of the longest text that is screened, four at a time (one that
-/// fails ends the mail's screen no sooner than the others end), each waiting for room, then for the primary and, when there
-/// is one, the fallback.
-fn screening(limit_bytes: usize, fallback: bool) -> Duration {
+/// fails ends the mail's screen no sooner than the others end), each waiting for room, then for its answer.
+fn screening(limit_bytes: usize) -> Duration {
     let bytes = limit_bytes.min(send::MAX_BODY);
     let windows = 1 + bytes.saturating_sub(WINDOW).div_ceil(FURTHER);
     let rounds = u32::try_from(windows.div_ceil(AT_ONCE)).unwrap_or(u32::MAX);
-    let requests = if fallback { 2 } else { 1 };
-    let each = ROOM + (ROOM + CLASSIFIER) * requests;
-    (each.saturating_mul(rounds) + SLACK).min(CAP)
+    ((ROOM + CLASSIFIER).saturating_mul(rounds) + SLACK).min(CAP)
 }
 
 /// Requests (with their wakes) at once in this process. Each asks at most four windows at once, so 64 of them are the 256
@@ -141,8 +137,12 @@ impl Screener {
         call: &Call<'_>,
         limit_bytes: usize,
     ) -> Result<Outcome, Failure> {
-        let classifiers = self.classifier().classifiers();
-        match mail.screen(policy, classifiers, call.workspace, limit_bytes) {
+        match mail.screen(
+            policy,
+            self.classifier().judge(),
+            call.workspace,
+            limit_bytes,
+        ) {
             Screening::Ask(screen) => Ok(screen.held()),
             Screening::Decided(outcome) => Ok(outcome),
             Screening::Refused(failure) => Err(failure),
@@ -262,9 +262,8 @@ impl Hosted {
     }
 
     fn of(settings: Settings, screener: Screener) -> Self {
-        let fallback = screener.classifier().classifiers().get(Which::Fallback);
         Self {
-            screening: screening(settings.limit_bytes, fallback.is_some()),
+            screening: screening(settings.limit_bytes),
             settings,
             screener,
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),

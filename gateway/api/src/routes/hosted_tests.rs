@@ -1787,7 +1787,7 @@ async fn held_up(
 #[tokio::test(start_paused = true)]
 async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
     const FLOW: Duration = Duration::from_secs(12);
-    const SCREEN: Duration = Duration::from_secs(8);
+    const SCREEN: Duration = Duration::from_secs(5);
     const CALLS: Duration = Duration::from_millis(2500);
     const RELEASE: Duration = Duration::from_secs(2);
     const NOTICE: Duration = Duration::from_secs(1);
@@ -2136,7 +2136,7 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
         assert_eq!(ended.status, case.status, "{title}: {}", ended.body);
         assert!(ended.body.contains(case.code), "{title}: {}", ended.body);
         assert_eq!(ended.took, case.took, "{title}");
-        // The flow's 20 s here (the classifier's 8 and the statements' 12), the release's 2 and the notice's 1.
+        // The flow's 17 s here (the classifier's 5 and the statements' 12), the release's 2 and the notice's 1.
         assert!(ended.took <= SCREEN + FLOW + RELEASE + NOTICE, "{title}");
         let names: Vec<_> = ended.names.into_iter().filter(|n| n != "wake").collect();
         assert_eq!(names, case.names, "{title}");

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::config::Invalid;
-use crate::screen::{Mail, Screening, Which};
+use crate::screen::{Mail, Screening};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -83,8 +83,8 @@ impl Script {
         call: &Call<'_>,
     ) -> Screened {
         let mut records = Vec::new();
-        let classifiers = self.classifier.classifiers();
-        let result = match mail.screen(policy, classifiers, call.workspace, 65_536) {
+        let judge = self.classifier.judge();
+        let result = match mail.screen(policy, judge, call.workspace, 65_536) {
             Screening::Decided(outcome) => Ok(outcome),
             Screening::Refused(failure) => Err(failure),
             Screening::Ask(screen) => {
@@ -97,7 +97,7 @@ impl Script {
                     }
                     answers.extend(score.and_then(|score| {
                         let body = format!("{{\"answers\":{{\"harm\":{{\"noul\":{score}}}}}}}");
-                        screen.answer(window, Which::Primary, 200, body.as_bytes())
+                        screen.answer(window, 200, body.as_bytes())
                     }));
                 }
                 Ok(match screen.verdict(answers) {
@@ -456,23 +456,19 @@ fn the_hosted_accounts_are_the_deployments() {
 #[test]
 fn the_flows_bound_is_the_classifiers_worst_case_and_the_statements_budget() {
     let seconds = |tenths: u64| Duration::from_millis(tenths * 100);
-    for (limit, fallback, screening_tenths, whole) in [
-        (65_536, true, 125, 275),
-        (65_536, false, 80, 230),
+    for (limit, screening_tenths, whole) in [
+        (65_536, 50, 200),
         // The largest limit: a body is never over 64 KiB, so nine windows again.
-        (262_144, true, 125, 275),
-        (262_144, false, 80, 230),
+        (262_144, 50, 200),
         // The smallest: one window.
-        (4096, true, 45, 195),
-        (4096, false, 30, 180),
+        (4096, 20, 170),
     ] {
-        let screened = screening(limit, fallback);
-        assert_eq!(screened, seconds(screening_tenths), "{limit} {fallback}");
+        let screened = screening(limit);
+        assert_eq!(screened, seconds(screening_tenths), "{limit}");
         let mut settings = production();
         settings.limit_bytes = limit;
         let mut hosted = Hosted::scripted(settings, Script::new("reject", &["0.01"]));
-        assert_eq!(hosted.screening, screening(limit, false));
-        hosted.screening = screened;
+        assert_eq!(hosted.screening, screened);
         assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, seconds(whole));
         hosted.screening = CAP;
         assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, CAP);

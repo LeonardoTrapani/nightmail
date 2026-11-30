@@ -1,8 +1,11 @@
 //! The hosted screen's classifier client (api/src/screening/classifier.ts screenSnapshot, evaluate, jevQuestions;
-//! api/src/config.ts 225-244, 305, 412-415, 483-484): the configuration, one HTTPS exchange, a mail's windows with
-//! failover under the breaker, the verdict cache, and the call records and log lines. Every decision is screen.rs's
-//! (requests, cache key, what an answer is, the breaker, the verdict, the outcome); this is configuration, I/O,
-//! concurrency and time. Not wired to any route.
+//! api/src/config.ts 225-244, 305, 412-415, 483-484): the configuration, one HTTPS exchange, a mail's windows, the verdict
+//! cache, and the call records and log lines. Every decision is screen.rs's (requests, cache key, what an answer is, the
+//! verdict, the outcome); this is configuration, I/O, concurrency and time. Not wired to any route.
+//!
+//! One classifier is asked, once per window, and never a second one: without its score the mail is held, as TypeScript
+//! holds it when it has one (classifier.ts evaluate: "if (!backup) return ask(primary, ...)"; no breaker exists without a
+//! backup). A configuration with two is not Rust's ([asked]).
 //!
 //! Its lines, written as they happen: CONTENT_SCREEN_CALL per request, then for the mail CONTENT_SCREEN_HELD,
 //! CONTENT_REJECTED_SPAM or CONTENT_SPAM_SUSPECTED (front-door.ts:389, 402, 406), from the cache too. The request's own
@@ -10,37 +13,41 @@
 //!
 //! Bounds. One exchange is one future: TCP, TLS and the HTTP/1.1 connection are driven inside it and nothing is
 //! spawned, so the deadline (or a caller that stops waiting) drops the socket with it. At most 32,769 answer bytes are
-//! kept and hyper reads at most 32,768 ahead. A mail asks at most four windows at once, each one request at a time (the
-//! primary, then the fallback); connections are not reused (TypeScript's fetch may keep one alive), so every request
-//! pays a TCP and TLS handshake inside its deadline. TypeScript has no cap per process for these configurations
-//! (JEVF_MAX_CONCURRENCY bounds JevF only as the fallback, which only the shadow configuration has, and that is not
-//! Rust's); this has two, [EXCHANGES] and [LOOKUPS], each waited for before the deadline begins.
+//! kept and hyper reads at most 32,768 ahead. A mail asks at most four windows at once, one request each; connections are
+//! not reused (TypeScript's fetch may keep one alive), so every request pays a TCP and TLS handshake inside its deadline.
+//! TypeScript has no cap per process on its one classifier; this has [EXCHANGES], of which one workspace holds at most
+//! [SHARE], and [LOOKUPS]: a window waits at most [PERMIT_WAIT] for all of them together, before its deadline begins.
 //!
-//! Where this differs from TypeScript, and in which direction. The rule: never in the permissive direction, and no quirk
-//! of this HTTP stack ever moves a mail to the other classifier. TypeScript here is Node 24.16.0's fetch (undici
-//! 7.25.0), which the fixtures were recorded on and against which each case below was run; the Worker's own runtime may
-//! answer some of them otherwise. A request that ends in one of these is *unmapped*: the mail is held, the fallback is
-//! not asked, and the breaker's claim is released as if never made (classifier.ts 484). Held is the strict direction:
-//! the mail waits, unscreened, for TypeScript's own held-mail job. The complete list:
+//! Where this differs from TypeScript, and in which direction. The rule: never in the permissive direction. Held is the
+//! strict direction: the mail waits, unscreened, for TypeScript's own held-mail job.
+//! Failover. Stricter: where TypeScript asks its second classifier, this server never has one.
+//! Unmapped answers. Stricter. TypeScript here is Node 24.16.0's fetch (undici 7.25.0), which the fixtures were recorded on
+//! and against which each case below was run; the Worker's own runtime may answer some of them otherwise. A request that
+//! ends in one of these is *unmapped* and the mail held. The complete list:
 //! 1. fetch reads it, this does not: an answer with a content-encoding other than identity (fetch asked for and decodes
 //!    gzip, deflate and, on TLS, br; it passes an unknown one through); a transfer-encoding other than one chunked, or on
 //!    HTTP/1.0; a chunk extension or a trailer; a 1xx answer before the one that counts; more than 1,024 header lines or
 //!    32,768 bytes of head on the wire (fetch has only a limit of 16,383 bytes of names and values together, whatever
 //!    their number); a reason or status line hyper's parser refuses; a lost connection in a body that only its end
-//!    delimits; an answer whose model holds either classifier's key.
-//! 2. fetch refuses it, and fails over; this holds, rather than prove each refusal the same: names and values of 16,384
-//!    bytes or more; a bare LF in the head; content-length repeated, not plain digits, or beside transfer-encoding;
+//!    delimits; an answer whose model holds the classifier's key.
+//! 2. fetch refuses it, and TypeScript holds too, as network (recorded apart here, rather than prove each refusal the
+//!    same): names and values of 16,384 bytes or more; a bare LF in the head; content-length repeated, not plain digits, or beside transfer-encoding;
 //!    chunks in any form but hexadecimal digits, CRLF, the data, CRLF; a 100 or 101; a version other than 1.0 and 1.1;
 //!    whatever else hyper refuses in the head or the framing; a TLS error once the request is sent.
-//! 3. No room: no [EXCHANGES] or [LOOKUPS] permit within [PERMIT_WAIT]. No request is made, nothing is recorded.
 //!
-//! Beyond these, TypeScript's own outcomes: a failure to look up, connect or shake hands, a reset or an end before a
-//! whole head, or inside a body with a length or chunks, is network; the deadline, over all of it, is timeout; any
-//! status outside 200 to 299 is that status, its body never read.
-//! Later than TypeScript, and the same decision: a mail one of whose windows failed is answered held once every worker
-//! has ended (TypeScript answers at the first failure), at most the remaining windows' own waits later.
-//! Also strict: a screen whose caller goes away stops asking (TypeScript's runs on), its claims released and its
-//! requests in flight dropped unrecorded; one that shares its request asks for itself instead.
+//! No room. Stricter: a window that does not get its workspace's share, an exchange and a lookup within [PERMIT_WAIT] is
+//! held. No request is made, nothing is recorded.
+//! The same otherwise: a failure to look up, connect or shake hands, a reset or an end before a whole head, or inside a
+//! body with a length or chunks, is network; the deadline, over all of it, is timeout; any status outside 200 to 299 is
+//! that status, its body never read.
+//! The transport's own luck. Stricter where only this one fails (a new connection's handshake): held. Where only
+//! TypeScript's fails, this has the score the same classifier gave to the same question, under the same threshold, and
+//! TypeScript would have held the mail and asked for it again: the same judge either way.
+//! The cache is this process's own, as each TypeScript process's is its own: neither knows a verdict another keeps.
+//! Later. The same decision: a mail one of whose windows failed is answered held once every worker has ended (TypeScript
+//! answers at the first failure), at most the remaining windows' own waits later.
+//! A caller that goes away. Stricter: its screen stops asking (TypeScript's runs on), its requests in flight dropped
+//! unrecorded; a mail that shared its request asks for itself instead.
 //! Not a difference in any direction: fetch adds connection, accept, accept-language, accept-encoding, user-agent and
 //! sec-fetch-mode. This sends authorization and content-type exactly as TypeScript passes them (the vectors'
 //! headersAsSent), and host and content-length, which HTTP/1.1 needs and fetch sends too. The question is the body.
@@ -83,15 +90,14 @@ use crate::clock;
 use crate::config::Invalid;
 use crate::respond::Failure;
 use crate::screen::{
-    ANSWER_BYTES, Ask, Breaker, Classifier, Classifiers, Kept, Mode, Name, Next, Outcome, Policy,
-    RowFlags, Screen, Screenable, Screening, Threshold, UNREACHED, Unanswered, Which, WindowAnswer,
+    ANSWER_BYTES, Classifier, Judge, Kept, Mode, Name, Outcome, Policy, RowFlags, Screen,
+    Screenable, Screening, Threshold, UNREACHED, Unanswered, WindowAnswer,
 };
 
-/// Jev's deadline, alone or as the fallback, and JevF's as the primary at most (classifier.ts DEADLINE_MS; classifier.json
-/// failover.configuration primaryDeadlineMs, fallbackDeadlineMs.jev).
+/// Jev's deadline (classifier.ts DEADLINE_MS; classifier.json failover.configuration primaryDeadlineMs.jevAlone), and the
+/// most a first classifier has.
 const DEADLINE: Duration = Duration::from_millis(500);
-/// Windows asked at once per mail (classifier.ts WINDOW_CONCURRENCY; failover.configuration windowConcurrency): Jev as the
-/// fallback keeps it (failoverConcurrency.jevAsFallback).
+/// Windows asked at once per mail (classifier.ts WINDOW_CONCURRENCY; failover.configuration windowConcurrency).
 const WINDOW_CONCURRENCY: usize = 4;
 /// The verdict cache (classifier.ts TTL_MS, MAX_ENTRIES; failover.configuration verdictCache).
 const CACHE_TTL_MS: u64 = 3_600_000;
@@ -100,12 +106,15 @@ const CACHE_ENTRIES: usize = 5000;
 /// Windows in an exchange at once, in this process. The listener serves at most 1,024 connections (its own cap), so at
 /// most 1,024 sends and, at four windows each, 4,096 exchanges would start at once; a quarter of the connections keeps the
 /// sockets of the worst case at 1,024 clients + 1,024 upstream + 256 here, under twice the listener's own, and still gives
-/// 256 windows a second when every classifier times out twice (500 ms each) and several thousand when they answer.
+/// 512 windows a second when every request times out (500 ms each) and several thousand when they answer.
 const EXCHANGES: usize = 256;
+/// Of those, the most one workspace holds at a time: a quarter, sixteen four-window mails. Over its share a workspace waits
+/// for itself, with nothing of the others', so no burst of one holds another's mail.
+const SHARE: usize = 64;
 /// Names being looked up at once: getaddrinfo cannot be cancelled, so a lookup may outlive its request's deadline, and it
 /// holds its permit and its blocking thread until it ends. Nothing is cached (Node's fetch caches no lookup either).
 const LOOKUPS: usize = 16;
-/// How long a window waits for either, before its request's deadline begins.
+/// How long a window waits for its share, an exchange and a lookup, all three together, before its deadline begins.
 const PERMIT_WAIT: Duration = Duration::from_secs(1);
 /// How long one address of several is tried (node's autoSelectFamilyAttemptTimeout), so that an address nobody answers
 /// at does not take the whole deadline.
@@ -236,10 +245,9 @@ struct Transport {
 /// The classifier configuration, as config.ts reads it.
 #[derive(Debug)]
 pub(crate) struct Settings {
-    classifiers: Classifiers,
-    primary: Transport,
-    fallback: Option<Transport>,
-    primary_deadline: Duration,
+    judge: Judge,
+    transport: Transport,
+    deadline: Duration,
     /// JEV_MESSAGE_LIMIT_BYTES.
     limit_bytes: usize,
     /// A JEVF_* setting was set but invalid: TypeScript turned JevF off (and said so, OPTIONAL_FEATURE_DISABLED).
@@ -250,8 +258,8 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    pub(crate) fn classifiers(&self) -> &Classifiers {
-        &self.classifiers
+    pub(crate) fn judge(&self) -> &Judge {
+        &self.judge
     }
 
     pub(crate) fn limit_bytes(&self) -> usize {
@@ -423,6 +431,30 @@ fn settled(problems: &[Option<&Problem>]) -> Result<(), Problem> {
     unread.map_or(Ok(()), |why| Err(Problem::NotRusts(why)))
 }
 
+/// One configured classifier and how it is asked.
+struct Asked {
+    classifier: Classifier,
+    transport: Transport,
+    deadline: Duration,
+}
+
+/// The one classifier this server asks, of what TypeScript would have configured: Jev, and JevF when its key is set and its
+/// settings are valid, the first as JEV_SCREEN_PRIMARY says. Only the configuration with one is taken. With two,
+/// TypeScript's verdict may be either's, by a failover that depends on its own process's history and transport; asking the
+/// first alone, and holding on its failure, would be decided here and nowhere else.
+fn asked(jev: Asked, jevf: Option<Asked>, first: Name) -> Result<Asked, &'static str> {
+    match (jevf, first) {
+        (None, _) => Ok(jev),
+        (Some(_), Name::JevF) => {
+            Err("a second classifier is configured: this server does not fail over")
+        }
+        // config.ts 483: JevF is asked beside every Jev request.
+        (Some(_), Name::Jev) => Err(
+            "JEV_SCREEN_PRIMARY=jev with JevF configured: TypeScript runs the shadow classifier",
+        ),
+    }
+}
+
 fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
     // Every JEV_* setting is validated whether or not a key is set: an invalid one stops TypeScript starting.
     let jev_key = key(env, "TYPESAFE_API_KEY");
@@ -507,53 +539,35 @@ fn loaded(env: &impl Fn(&str) -> Option<OsString>) -> Result<Loaded, Problem> {
             "no classifier configured (TYPESAFE_API_KEY): TypeScript answers required mail 503 and skips the rest",
         ));
     };
-    let primary = if jevf.is_some() { wanted } else { Name::Jev };
-    let jev = (
-        Classifier::new(Name::Jev, jev_url, jev_model, jev_threshold),
-        Transport {
+    let jev = Asked {
+        classifier: Classifier::new(Name::Jev, jev_url, jev_model, jev_threshold),
+        transport: Transport {
             key: jev_key,
             endpoint: jev_endpoint,
         },
-    );
-    let jevf = jevf.map(|(key, (url, endpoint), model, deadline, threshold)| {
-        (
-            Classifier::new(Name::JevF, url, model, threshold),
-            Transport { key, endpoint },
-            deadline,
-        )
-    });
-    let (classifiers, primary_transport, fallback, primary_deadline) = match (primary, jevf) {
-        (Name::JevF, Some((jevf, transport, deadline))) => {
-            let deadline = DEADLINE.min(Duration::from_millis(deadline.into()));
-            (
-                Classifiers::new(jevf, Some(jev.0), mode),
-                transport,
-                Some(jev.1),
-                deadline,
-            )
-        }
-        (Name::Jev, None) => (Classifiers::new(jev.0, None, mode), jev.1, None, DEADLINE),
-        // Primary jev with JevF configured: TypeScript's shadow (config.ts 483) asks JevF beside every Jev request.
-        (Name::Jev, Some(_)) => {
-            return Ok(Loaded::NotRusts(
-                "JEV_SCREEN_PRIMARY=jev with JevF configured: TypeScript runs the shadow classifier",
-            ));
-        }
-        (Name::JevF, None) => return Err(Problem::NotRusts("JevF primary without JevF")),
+        deadline: DEADLINE,
     };
-    let classifiers = classifiers.ok_or(Problem::NotRusts("two classifiers of one name"))?;
+    let jevf = jevf.map(|(key, (url, endpoint), model, deadline, threshold)| Asked {
+        classifier: Classifier::new(Name::JevF, url, model, threshold),
+        transport: Transport { key, endpoint },
+        deadline: DEADLINE.min(Duration::from_millis(deadline.into())),
+    });
+    let Asked {
+        classifier,
+        transport,
+        deadline,
+    } = asked(jev, jevf, wanted).map_err(Problem::NotRusts)?;
     #[cfg(feature = "lab-loopback-classifier")]
-    let lab_root = [Some(&primary_transport), fallback.as_ref()]
-        .into_iter()
-        .flatten()
-        .any(|transport| transport.endpoint.loopback.is_some())
+    let lab_root = transport
+        .endpoint
+        .loopback
+        .is_some()
         .then(|| lab_root(env))
         .transpose()?;
     Ok(Loaded::Rust(Box::new(Settings {
-        classifiers,
-        primary: primary_transport,
-        fallback,
-        primary_deadline,
+        judge: Judge::new(classifier, mode),
+        transport,
+        deadline,
         limit_bytes: limit_bytes as usize,
         jevf_disabled,
         #[cfg(feature = "lab-loopback-classifier")]
@@ -695,10 +709,19 @@ impl Cache {
         None
     }
 
-    fn keep(&mut self, key: String, kept: Kept, expires: u64) {
+    /// Keeps the verdict of the screen that began at `now`, and gives back the one to answer with. classifier.ts's Map.set
+    /// replaces whatever the key holds, but never holds a verdict that is still good: the screen that made this one began
+    /// because there was none, and no other began since. Should there be one, it stays, and is the answer.
+    fn keep(&mut self, key: &str, kept: Kept, now: u64) -> Kept {
+        if let Some((expires, there)) = self.entries.get(key)
+            && *expires > now
+        {
+            return there.clone();
+        }
+        let entry = (now.saturating_add(CACHE_TTL_MS), kept.clone());
         // Map.set on a key it holds keeps the key where it was.
-        if self.entries.insert(key.clone(), (expires, kept)).is_none() {
-            self.order.push_back(key);
+        if self.entries.insert(key.to_owned(), entry).is_none() {
+            self.order.push_back(key.to_owned());
         }
         while self.entries.len() > CACHE_ENTRIES {
             let Some(oldest) = self.order.pop_front() else {
@@ -706,11 +729,124 @@ impl Cache {
             };
             self.entries.remove(&oldest);
         }
+        kept
     }
 }
 
 /// What a screen in flight ends with: the verdict, or the message of the failure that held it.
 type Flown = Result<Kept, String>;
+
+/// The verdicts kept and the screens in flight, by cache key, under one lock: what a key has is looked up and a new screen
+/// of it begun in one step, as in classifier.ts, which awaits nothing between cache.get, pending.get and pending.set.
+#[derive(Default)]
+struct Verdicts {
+    cache: Cache,
+    flights: HashMap<String, watch::Receiver<Option<Flown>>>,
+}
+
+/// What there was under a key.
+enum Found<'c> {
+    Kept(Kept),
+    InFlight(watch::Receiver<Option<Flown>>),
+    Nothing(Leading<'c>),
+}
+
+/// A screen in flight, led. However it ends it is taken out of the ones in flight first, and only then do those waiting
+/// on it learn that there is nothing to wait for.
+struct Leading<'c> {
+    verdicts: &'c Mutex<Verdicts>,
+    key: String,
+    /// When it began: what a verdict's hour is counted from.
+    now: u64,
+    sender: watch::Sender<Option<Flown>>,
+}
+
+impl Leading<'_> {
+    /// The verdict kept, or the failure forgotten; what those who wait get too.
+    fn landed(self, flown: Flown) -> Flown {
+        let flown = flown.map(|kept| locked(self.verdicts).cache.keep(&self.key, kept, self.now));
+        self.sender.send_replace(Some(flown.clone()));
+        flown
+    }
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        locked(self.verdicts).flights.remove(&self.key);
+    }
+}
+
+fn found<'c>(verdicts: &'c Mutex<Verdicts>, key: &str, now: u64) -> Found<'c> {
+    let mut held = locked(verdicts);
+    if let Some(kept) = held.cache.hit(key, now) {
+        return Found::Kept(kept);
+    }
+    if let Some(waiting) = held.flights.get(key) {
+        return Found::InFlight(waiting.clone());
+    }
+    let (sender, receiver) = watch::channel(None);
+    held.flights.insert(key.to_owned(), receiver);
+    Found::Nothing(Leading {
+        verdicts,
+        key: key.to_owned(),
+        now,
+        sender,
+    })
+}
+
+// ----- Each workspace's share --------------------------------------------------------------------------------------
+
+/// The workspaces with a window in an exchange or waiting for one, each with how many and its permits: as many entries as
+/// there are such windows at most, and none once they have ended.
+type Shares = Mutex<HashMap<String, (usize, Arc<Semaphore>)>>;
+
+/// A window's place in its workspace's share: waited for, then held, until dropped.
+struct Share<'c> {
+    shares: &'c Shares,
+    workspace: String,
+    permits: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl<'c> Share<'c> {
+    fn of(shares: &'c Shares, workspace: &str) -> Self {
+        let mut held = locked(shares);
+        let (windows, permits) = held
+            .entry(workspace.to_owned())
+            .or_insert_with(|| (0, Arc::new(Semaphore::new(SHARE))));
+        *windows += 1;
+        Self {
+            shares,
+            workspace: workspace.to_owned(),
+            permits: permits.clone(),
+            permit: None,
+        }
+    }
+
+    async fn taken(&mut self, until: Instant) -> bool {
+        self.permit = permit(&self.permits, until).await;
+        self.permit.is_some()
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        // Before the entry: whoever comes after it finds all the permits free.
+        self.permit = None;
+        let mut held = locked(self.shares);
+        if let Some((windows, _)) = held.get_mut(&self.workspace) {
+            *windows -= 1;
+            if *windows == 0 {
+                held.remove(&self.workspace);
+            }
+        }
+    }
+}
+
+async fn permit(of: &Arc<Semaphore>, until: Instant) -> Option<OwnedSemaphorePermit> {
+    let permit = tokio::time::timeout_at(until, of.clone().acquire_owned()).await;
+    permit.ok()?.ok()
+}
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -796,26 +932,23 @@ fn credentials(text: &str) -> String {
 
 type Resolve = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
-/// One per process: the configuration, the TLS client, the primary's breaker, the verdict cache and the screens in
-/// flight (classifier.ts primaryBreakers, cache, flights), and the bounds on what it does at once.
+/// One per process: the configuration, the TLS client, the verdict cache and the screens in flight (classifier.ts cache,
+/// flights), and the bounds on what it does at once.
 pub(crate) struct Client {
     settings: Box<Settings>,
     tls: TlsConnector,
     /// For a loopback endpoint alone: the lab's root, and none of the built-in ones.
     #[cfg(feature = "lab-loopback-classifier")]
     lab_tls: Option<TlsConnector>,
-    breaker: Mutex<Breaker>,
-    cache: Mutex<Cache>,
-    flights: Mutex<Flights>,
+    verdicts: Mutex<Verdicts>,
     in_flight: AtomicUsize,
+    shares: Shares,
     exchanges: Arc<Semaphore>,
     lookups: Arc<Semaphore>,
     permit_wait: Duration,
     resolve: Arc<Resolve>,
-    /// Milliseconds since 1970: the breaker's and the cache's time.
+    /// Milliseconds since 1970: the cache's time and the records'.
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// The deadlines: the primary's, the fallback's.
-    deadlines: (Duration, Duration),
 }
 
 /// TLS verified against these roots, HTTP/1.1 only: fetch's request is one, and no server can choose another.
@@ -828,49 +961,6 @@ fn connector(roots: RootCertStore) -> Option<TlsConnector> {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Some(TlsConnector::from(Arc::new(config)))
-}
-
-type Flights = HashMap<String, watch::Receiver<Option<Flown>>>;
-
-/// A screen in flight, led. However it ends it is taken out of the ones in flight first, and only then do those waiting
-/// on it learn that there is nothing to wait for.
-struct Leading<'c> {
-    flights: &'c Mutex<Flights>,
-    key: String,
-    sender: watch::Sender<Option<Flown>>,
-}
-
-impl Drop for Leading<'_> {
-    fn drop(&mut self) {
-        locked(self.flights).remove(&self.key);
-    }
-}
-
-/// A window's claim on the breaker: answered, or released when it is dropped.
-struct Claimed<'c> {
-    breaker: &'c Mutex<Breaker>,
-    ask: Option<Ask>,
-}
-
-impl Claimed<'_> {
-    fn primary(&self) -> bool {
-        matches!(self.ask, Some(Ask::Primary(_)))
-    }
-
-    fn answered(mut self, answer: &WindowAnswer, now: u64) -> Next {
-        match self.ask.take() {
-            Some(ask) => locked(self.breaker).answered(ask, answer, now),
-            None => Next::Last,
-        }
-    }
-}
-
-impl Drop for Claimed<'_> {
-    fn drop(&mut self) {
-        if let Some(ask) = self.ask.take() {
-            locked(self.breaker).release(ask);
-        }
-    }
 }
 
 /// A request in flight, counted until it ends or is dropped.
@@ -938,22 +1028,19 @@ impl Client {
             }
             None => None,
         };
-        let deadlines = (settings.primary_deadline, DEADLINE);
         Some(Self {
             settings,
             tls: connector(roots)?,
             #[cfg(feature = "lab-loopback-classifier")]
             lab_tls,
-            breaker: Mutex::new(Breaker::new()),
-            cache: Mutex::new(Cache::default()),
-            flights: Mutex::new(HashMap::new()),
+            verdicts: Mutex::default(),
             in_flight: AtomicUsize::new(0),
+            shares: Mutex::default(),
             exchanges: Arc::new(Semaphore::new(EXCHANGES)),
             lookups: Arc::new(Semaphore::new(LOOKUPS)),
             permit_wait: PERMIT_WAIT,
             resolve: Arc::new(|host, port| Ok((host, port).to_socket_addrs()?.collect())),
             now: Arc::new(|| u64::try_from(clock::unix_ms()).unwrap_or(0)),
-            deadlines,
         })
     }
 
@@ -971,7 +1058,7 @@ impl Client {
     ) -> Screened {
         let screen = match mail.screen(
             policy,
-            &self.settings.classifiers,
+            &self.settings.judge,
             call.workspace,
             self.settings.limit_bytes,
         ) {
@@ -1052,41 +1139,18 @@ impl Client {
     async fn flown(&self, job: &Job<'_>) -> Flown {
         let key = job.screen.cache_key();
         loop {
-            let now = (self.now)();
-            if let Some(kept) = locked(&self.cache).hit(key, now) {
-                return Ok(kept);
-            }
-            let joined = {
-                let mut flights = locked(&self.flights);
-                match flights.get(key) {
-                    Some(waiting) => Err(waiting.clone()),
-                    None => {
-                        let (sender, receiver) = watch::channel(None);
-                        flights.insert(key.to_owned(), receiver);
-                        Ok(Leading {
-                            flights: &self.flights,
-                            key: key.to_owned(),
-                            sender,
-                        })
-                    }
-                }
-            };
-            match joined {
-                Err(mut waiting) => {
+            match found(&self.verdicts, key, (self.now)()) {
+                Found::Kept(kept) => return Ok(kept),
+                Found::InFlight(mut waiting) => {
                     let flown = waiting.wait_for(Option::is_some).await;
                     if let Some(flown) = flown.ok().and_then(|flown| flown.clone()) {
                         return flown;
                     }
                     // Its leader's caller went away: this screen asks for itself.
                 }
-                Ok(leading) => {
+                Found::Nothing(leading) => {
                     let flown = self.windows(job).await;
-                    if let Ok(kept) = &flown {
-                        let expires = now.saturating_add(CACHE_TTL_MS);
-                        locked(&self.cache).keep(key.to_owned(), kept.clone(), expires);
-                    }
-                    leading.sender.send_replace(Some(flown.clone()));
-                    return flown;
+                    return leading.landed(flown);
                 }
             }
         }
@@ -1094,8 +1158,8 @@ impl Client {
 
     /// Every window, by four workers as classifier.ts 538-548 has them: each takes the next window until there is none, or
     /// until one of its own fails, and the others go on. The verdict once all answered, else the first failure's message,
-    /// once every worker has ended: what they asked is recorded and has reached the breaker, as in TypeScript (which
-    /// answers at the first failure and lets them run on).
+    /// once every worker has ended: what they asked is recorded, as in TypeScript (which answers at the first failure and
+    /// lets them run on).
     async fn windows(&self, job: &Job<'_>) -> Flown {
         let windows = job.screen.windows();
         let next = AtomicUsize::new(0);
@@ -1140,43 +1204,26 @@ impl Client {
         }
     }
 
-    /// One window (classifier.ts evaluate): the primary under the breaker, then the fallback when the primary's failure
-    /// fails over or the breaker is open; with one classifier, it alone. Its answer when it has a score, else the message
-    /// the mail is held with.
+    /// One window (classifier.ts evaluate with one classifier): its answer when it has a score, else the message the mail is
+    /// held with.
     async fn window(&self, job: &Job<'_>, window: usize) -> Result<WindowAnswer, String> {
-        // Before the breaker is asked: a window that gets no room claims nothing.
-        let Some(_room) = self.permit(&self.exchanges).await else {
-            return Err(UNREACHED.to_owned());
+        let unreached = || UNREACHED.to_owned();
+        let until = Instant::now() + self.permit_wait;
+        // Its workspace's share first: over it, a window takes nothing the others could have.
+        let mut share = Share::of(&self.shares, job.call.workspace);
+        if !share.taken(until).await {
+            return Err(unreached());
+        }
+        let room = permit(&self.exchanges, until).await;
+        let lookup = permit(&self.lookups, until).await;
+        let (Some(_room), Some(lookup)) = (room, lookup) else {
+            return Err(unreached());
         };
-        let last = |answer: Option<WindowAnswer>| match answer {
+        match self.ask(job, window, lookup).await {
             Some(answer) if answer.score().is_some() => Ok(answer),
             Some(answer) => Err(answer.held_message()),
-            None => Err(UNREACHED.to_owned()),
-        };
-        if self.settings.fallback.is_none() {
-            return last(self.ask(job, window, Which::Primary, None).await);
+            None => Err(unreached()),
         }
-        let claimed = Claimed {
-            breaker: &self.breaker,
-            ask: Some(locked(&self.breaker).first((self.now)())),
-        };
-        let reason = if claimed.primary() {
-            let Some(answer) = self.ask(job, window, Which::Primary, None).await else {
-                return last(None);
-            };
-            match claimed.answered(&answer, (self.now)()) {
-                Next::Last => return last(Some(answer)),
-                Next::Fallback => answer.outcome(),
-            }
-        } else {
-            "primary_breaker".to_owned()
-        };
-        last(self.ask(job, window, Which::Fallback, Some(reason)).await)
-    }
-
-    async fn permit(&self, of: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
-        let permit = tokio::time::timeout(self.permit_wait, of.clone().acquire_owned()).await;
-        permit.ok()?.ok()
     }
 
     /// One request (classifier.ts ask and jevQuestions), with its record and line. None when it is unmapped.
@@ -1184,24 +1231,17 @@ impl Client {
         &self,
         job: &Job<'_>,
         window: usize,
-        which: Which,
-        failover_reason: Option<String>,
+        lookup: OwnedSemaphorePermit,
     ) -> Option<WindowAnswer> {
-        let (transport, deadline) = match which {
-            Which::Primary => (&self.settings.primary, self.deadlines.0),
-            Which::Fallback => (self.settings.fallback.as_ref()?, self.deadlines.1),
-        };
-        let classifier = job.screen.classifiers().get(which)?;
-        let body = job.screen.request(window, which)?;
-        let lookup = self.permit(&self.lookups).await?;
+        let body = job.screen.request(window)?;
         let at = (self.now)();
         let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         let counted = InFlight(&self.in_flight);
         let started = Instant::now();
         let mut timing = Timing::default();
         let request_bytes = body.len();
-        let exchange = self.exchange(transport, body, lookup, &mut timing, started);
-        let ended = tokio::time::timeout(deadline, exchange).await;
+        let exchange = self.exchange(body, lookup, &mut timing, started);
+        let ended = tokio::time::timeout(self.settings.deadline, exchange).await;
         drop(counted);
         let ended = ended.unwrap_or_else(|_| {
             // AbortSignal.timeout: before the headers, or while the body was read.
@@ -1216,11 +1256,11 @@ impl Client {
             Ended::Unanswered(Unanswered::Timeout)
         });
         let answer = match ended {
-            Ended::Answered(status, body) => job.screen.answer(window, which, status, &body),
-            Ended::Unanswered(why) => job.screen.unanswered(window, which, why),
+            Ended::Answered(status, body) => job.screen.answer(window, status, &body),
+            Ended::Unanswered(why) => job.screen.unanswered(window, why),
             Ended::Unmapped => None,
         };
-        // A model that names a key would be stored with the verdict.
+        // A model that names the key would be stored with the verdict.
         let named = answer
             .as_ref()
             .and_then(WindowAnswer::score)
@@ -1235,8 +1275,6 @@ impl Client {
             in_flight,
             request_bytes,
             window,
-            classifier,
-            failover_reason,
             answer: answer.as_ref(),
             timing,
         };
@@ -1251,7 +1289,7 @@ impl Client {
             Some(answer) => answer.outcome(),
             None => UNMAPPED.to_owned(),
         };
-        // Both keys are taken out before anything is cut, so no cut leaves part of one.
+        // The key is taken out before anything is cut, so no cut leaves part of it.
         // What the classifier supplied is scrubbed whole first (TypeScript cuts it to 80, 40, 300 or 40, then scrubs).
         let own = |text: &str, max| bounded(&self.redacted(text), max);
         let request_id = timing
@@ -1289,16 +1327,14 @@ impl Client {
             ("required", json!(screen.required())),
             ("window", json!(of.window)),
             ("windows", json!(screen.windows())),
-            ("classifier", json!(of.classifier.name().as_str())),
-        ];
-        if let Some(reason) = of.failover_reason {
-            fields.push(("failoverReason", json!(reason)));
-        }
-        fields.extend([
+            (
+                "classifier",
+                json!(screen.judge().classifier().name().as_str()),
+            ),
             ("inFlight", json!(of.in_flight)),
             ("sesInFlight", json!(0)),
             ("requestBytes", json!(of.request_bytes)),
-        ]);
+        ];
         let header =
             |value: Option<String>, max| value.map(|v| json!(own(&scrub(&self.redacted(&v)), max)));
         let optional = [
@@ -1334,7 +1370,7 @@ impl Client {
         self.log(job, if score.is_some() { "info" } else { "warn" }, fields);
     }
 
-    /// Writes a line, every string in it without either key and scrubbed as TypeScript's log does.
+    /// Writes a line, every string in it without the key and scrubbed as TypeScript's log does.
     fn log(&self, job: &Job<'_>, level: &'static str, mut fields: Vec<(&'static str, Value)>) {
         for (_, value) in &mut fields {
             if let Value::String(text) = value {
@@ -1345,31 +1381,22 @@ impl Client {
         locked(&job.logs).push(LogLine { level, fields });
     }
 
-    /// The text without either classifier's key.
+    /// The text without the classifier's key.
     fn redacted(&self, text: &str) -> String {
-        let transports = [
-            Some(&self.settings.primary),
-            self.settings.fallback.as_ref(),
-        ];
-        transports
-            .into_iter()
-            .flatten()
-            .fold(text.to_owned(), |text, transport| {
-                text.replace(&transport.key.0, "[redacted]")
-            })
+        text.replace(&self.settings.transport.key.0, "[redacted]")
     }
 
-    /// One POST of `body` to `transport` and how it ended, as jevQuestions makes it: the lookup, TCP, TLS (the built-in
+    /// One POST of `body` to the classifier and how it ended, as jevQuestions makes it: the lookup, TCP, TLS (the built-in
     /// roots, the endpoint's name, HTTP/1.1), the request, the status, at most 32,768 body bytes and one more. The
     /// caller's deadline covers all of it.
     async fn exchange(
         &self,
-        transport: &Transport,
         body: String,
         lookup: OwnedSemaphorePermit,
         timing: &mut Timing,
         started: Instant,
     ) -> Ended {
+        let transport = &self.settings.transport;
         let endpoint = &transport.endpoint;
         let Some(addresses) = self.addresses(endpoint, lookup).await else {
             return network(timing, "headers");
@@ -1432,8 +1459,8 @@ impl Client {
     }
 
     #[cfg(test)]
-    fn with_deadlines(mut self, primary: Duration, fallback: Duration) -> Self {
-        self.deadlines = (primary, fallback);
+    fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.settings.deadline = deadline;
         self
     }
 }
@@ -1445,8 +1472,6 @@ struct Recorded<'a> {
     in_flight: usize,
     request_bytes: usize,
     window: usize,
-    classifier: &'a Classifier,
-    failover_reason: Option<String>,
     answer: Option<&'a WindowAnswer>,
     timing: Timing,
 }
