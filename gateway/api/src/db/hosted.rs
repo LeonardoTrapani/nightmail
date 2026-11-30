@@ -284,6 +284,19 @@ impl Database {
     }
 }
 
+/// A wait under way: what it took leaves the budget when it ends or is dropped.
+struct Spending<'s> {
+    left: &'s Mutex<Duration>,
+    started: Instant,
+}
+
+impl Drop for Spending<'_> {
+    fn drop(&mut self) {
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        *left = left.saturating_sub(self.started.elapsed());
+    }
+}
+
 impl Statements<'_> {
     fn left(&self) -> std::sync::MutexGuard<'_, Duration> {
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
@@ -303,10 +316,12 @@ impl Statements<'_> {
         if wait.is_zero() {
             return Err(unavailable());
         }
-        let done = work(wait).await;
-        let mut left = self.left();
-        *left = left.saturating_sub(started.elapsed());
-        done
+        // Taken however the wait ends, its future dropped by a caller that stopped waiting included.
+        let _spending = Spending {
+            left: &self.left,
+            started,
+        };
+        work(wait).await
     }
 
     async fn connection(&self) -> Result<Object, Failure> {

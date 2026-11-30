@@ -1702,6 +1702,7 @@ async fn held_up(
     let clock = tokio::task::spawn_blocking(move || {
         stopped.recv_timeout(Duration::from_secs(60)).unwrap_err();
     });
+    let pool = connections.len().max(2);
     let (postgres, statements) = stand_in_each(connections).await;
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let mut script = Script::new("reject", &["0.01"]);
@@ -1716,7 +1717,7 @@ async fn held_up(
     }
     let options = Options {
         sends: false,
-        pool: 2,
+        pool,
         hosted: Some(Hosted::scripted(settings, script)),
         ..Options::default()
     };
@@ -2098,6 +2099,25 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
             code: "DATABASE_UNAVAILABLE",
             names: list(&[&ELIGIBLE, &CALLS_ALL, &ADMITTED[..2], &FREED]),
             taken: 1,
+        },
+        // The records' 2.5 s are the budget's, though their write is dropped and not waited out.
+        Case {
+            title: "what the records' dropped write leaves of the budget",
+            connections: vec![
+                on(upto(5, Some(held()))),
+                on(vec![held()]),
+                on(vec![nothing()]),
+            ],
+            key: Some("k"),
+            stalls: vec![
+                Stall::At("screen-calls-insert", 1, CALLS),
+                Stall::At("admission-counted", 1, FLOW - CALLS),
+            ],
+            took: FLOW,
+            status: 503,
+            code: "DATABASE_UNAVAILABLE",
+            names: list(&[&ELIGIBLE, &CALLS_ALL[..3], &ADMITTED[..2], &FREED]),
+            taken: 2,
         },
         // A daily limit's notice never changes its answer.
         Case {
