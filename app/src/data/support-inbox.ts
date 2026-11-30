@@ -9,14 +9,24 @@ import type { Brief as SupportBrief, HeldReason, InboxCounts, SupportApproval, S
 export type InboxView = 'needs_you' | 'all'
 export type { Channel, HeldReason, InboxCounts, SupportApproval, SupportAuthor, SupportBrief, SupportConversation, SupportDetail, SupportEmail, SupportEmailFull, SupportEvent, SupportEventKind, SupportInboxPage, SupportMessage, SupportTicket, SupportWorkspace, TriageReason }
 export const channelLabels: Record<Channel, string> = { chat: 'Chat', email: 'Email', agent_feedback: 'Agent feedback' }
+/** Where staff work a conversation (Ryan: "agent feedback should not live in support"): Support (/support) is the customers'
+ *  own channels; agent feedback has its own page under Operator (/operator/feedback). Each lists only its channels, and its
+ *  counts are those channels' (the API's channel filter takes several). */
+export type InboxScope = 'support' | 'feedback'
+export const scopes: Record<InboxScope, { channels: readonly Channel[]; base: string }> = {
+  support: { channels: ['chat', 'email'], base: '/support' },
+  feedback: { channels: ['agent_feedback'], base: '/operator/feedback' },
+}
+export const scopeOf = (channel: Channel): InboxScope => scopes.feedback.channels.includes(channel) ? 'feedback' : 'support'
+/** A conversation's own address: a report's is under Operator, everything else's under Support. */
+export const conversationPath = (conversationId: string, channel?: Channel | null) => `${scopes[channel ? scopeOf(channel) : 'support'].base}/${conversationId}`
 export type SupportAction = 'pause' | 'resume' | 'resolve'
 
 const base = '/v1/operator/support-inbox', id = encodeURIComponent
 export const supportInboxApi = {
-  list: ({ view, q, channel, cursor }: { view: InboxView; q?: string; channel?: Channel; cursor?: string }, signal?: AbortSignal) => {
-    const params = new URLSearchParams({ view, limit: '50' })
+  list: ({ view, q, channels, cursor }: { view: InboxView; q?: string; channels: readonly Channel[]; cursor?: string }, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ view, limit: '50', channel: channels.join(',') })
     if (q) params.set('q', q)
-    if (channel) params.set('channel', channel)
     if (cursor) params.set('cursor', cursor)
     return request<SupportInboxPage>(`${base}?${params}`, { signal })
   },
@@ -48,12 +58,13 @@ export const supportInboxApi = {
 export const inboxKeys = {
   all: ['support-inbox'] as const,
   lists: ['support-inbox', 'list'] as const,
-  list: (view: InboxView, q: string, channel: Channel | '') => ['support-inbox', 'list', view, q, channel] as const,
+  list: (view: InboxView, q: string, channels: readonly Channel[]) => ['support-inbox', 'list', view, q, channels.join(',')] as const,
   detail: (conversationId: string) => ['support-inbox', 'detail', conversationId] as const,
 }
-export const listQuery = (view: InboxView, q: string, channel: Channel | '' = '') => ({
-  queryKey: inboxKeys.list(view, q, channel), initialPageParam: undefined as string | undefined,
-  queryFn: ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => supportInboxApi.list({ view, q: q || undefined, channel: channel || undefined, cursor: pageParam }, signal),
+/** One list: a view of the channels asked for (a scope's, or the one its filter picked). */
+export const listQuery = (view: InboxView, q: string, channels: readonly Channel[]) => ({
+  queryKey: inboxKeys.list(view, q, channels), initialPageParam: undefined as string | undefined,
+  queryFn: ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => supportInboxApi.list({ view, q: q || undefined, channels, cursor: pageParam }, signal),
   getNextPageParam: (page: SupportInboxPage) => page.nextCursor ?? undefined,
 })
 // A conversation stays fresh for 15 seconds: hovering it, opening it and moving past it read it once.
@@ -75,7 +86,8 @@ export function triage(c: SupportConversation): SupportConversation['needsYou'] 
   return { reasons, urgent: (ticket && c.ticket?.severity === 'P1') || failed || noReply || (c.lastAuthor === 'customer' && (paused || blocked)), since: c.needsYou?.since ?? new Date().toISOString() }
 }
 export const inView = (c: SupportConversation, view: InboxView) => view === 'all' || c.needsYou !== null
-const inList = (c: SupportConversation, key: readonly unknown[]) => inView(c, key[2] as InboxView) && (!key[4] || c.channel === key[4])
+const ofList = (c: SupportConversation, key: readonly unknown[]) => String(key[4]).split(',').includes(c.channel)
+const inList = (c: SupportConversation, key: readonly unknown[]) => inView(c, key[2] as InboxView) && ofList(c, key)
 
 type ListData = InfiniteData<SupportInboxPage, string | undefined>
 /** Every cached list and the conversation's own page, after `change`: rows that leave a view leave it, and the counts follow. */
@@ -92,7 +104,8 @@ export function patchConversation(client: QueryClient, conversationId: string, c
     client.setQueryData<ListData>(key, {
       ...data,
       pages: data.pages.map(page => ({
-        ...page, counts: { ...page.counts, needsYou: Math.max(0, page.counts.needsYou + delta) },
+        // A list's counts are its channels': a report marked done leaves Support's as they were.
+        ...page, counts: ofList(before, key) ? { ...page.counts, needsYou: Math.max(0, page.counts.needsYou + delta) } : page.counts,
         data: page.data.flatMap(c => c.id !== conversationId ? [c] : inList(changed, key) ? [changed] : []),
       })),
     })

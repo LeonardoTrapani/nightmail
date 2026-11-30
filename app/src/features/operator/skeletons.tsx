@@ -239,7 +239,10 @@ export function OperatorClusterSkeleton({ actions }: { actions: boolean }) {
   </>
 }
 
-const baseTabs = [{ value: 'queue', label: 'Review queue' }, { value: 'health', label: 'Health' }, { value: 'signups', label: 'Sign-ups' }, { value: 'abuse', label: 'Abuse' }, { value: 'actions', label: 'Actions' }]
+// Feedback is agent feedback (/operator/feedback, ../support-inbox): reports customers' agents filed, out of Support.
+const baseTabs = [{ value: 'queue', label: 'Review queue' }, { value: 'health', label: 'Health' }, { value: 'signups', label: 'Sign-ups' }, { value: 'abuse', label: 'Abuse' }, { value: 'actions', label: 'Actions' }, { value: 'feedback', label: 'Feedback' }]
+/** Where an Operator tab goes: a view of /operator, or a page of its own (Feedback, UI notes). */
+export const operatorTabPath = (value: string) => value === 'notes' ? '/operator/notes' : value === 'feedback' ? '/operator/feedback' : value === 'queue' ? '/operator' : `/operator?view=${encodeURIComponent(value)}`
 /** The view a /operator address opens (old ?view=waitlist and ?view=lists URLs stay valid and open inside Sign-ups and Abuse). */
 export const operatorView = (search: string) => { const view = new URLSearchParams(search).get('view'); return view === 'actions' || view === 'waitlist' || view === 'abuse' || view === 'lists' || view === 'signups' || view === 'health' ? view : 'queue' }
 /** The top-level tab active for a given operator view. */

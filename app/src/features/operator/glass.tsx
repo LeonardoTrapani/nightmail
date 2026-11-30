@@ -8,6 +8,7 @@ import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
+import { conversationPath, type Channel } from '../../data/support-inbox'
 import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion } from '../../data/operator'
 import { ago, number, percent, time } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
@@ -125,7 +126,7 @@ function board(g: Glass): GlassBoardFill {
       month: { hint: counts(ai.month), spark: ai.daily, value: dollars(ai.month.costUsd) },
       // Average per conversation: what the answered conversations cost, over how many; not the triage agent's spend, nor unanswered conversations'.
       answered: { hint: `30 days · ${number(ai.answered)} answered`, value: ai.answered ? dollars(ai.answeredCostUsd / ai.answered) : '—' },
-      ...Object.fromEntries([0, 1, 2].map(i => { const c = ai.top[i]; return [`top:${i}`, c ? { label: <Link className="glass-ws" to={`/support/${c.id}`}>{c.workspace?.name ?? channels[c.channel ?? ''] ?? 'Conversation'}</Link>,
+      ...Object.fromEntries([0, 1, 2].map(i => { const c = ai.top[i]; return [`top:${i}`, c ? { label: <Link className="glass-ws" to={conversationPath(c.id, c.channel as Channel | null)}>{c.workspace?.name ?? channels[c.channel ?? ''] ?? 'Conversation'}</Link>,
         hint: c.workspace ? `${channels[c.channel ?? ''] ?? 'Conversation'} · ${plural(c.turns, 'turn')}` : plural(c.turns, 'turn'), value: dollars(c.costUsd) } : empty(i === 0, 'No AI cost in 30 days')] })),
     },
     sending: {

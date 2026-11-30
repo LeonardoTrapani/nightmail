@@ -3,7 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { ConfirmDialog, Dialog, useToast, type MenuItem } from '../../components/ui'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
-import { inboxKeys, patchConversation, snapshotInbox, supportInboxApi, type Channel, type HeldReason, type InboxView, type SupportAction, type SupportConversation, type SupportDetail, type SupportInboxPage, type SupportMessage } from '../../data/support-inbox'
+import { inboxKeys, patchConversation, scopes, snapshotInbox, supportInboxApi, type Channel, type HeldReason, type InboxScope, type InboxView, type SupportAction, type SupportConversation, type SupportDetail, type SupportInboxPage, type SupportMessage } from '../../data/support-inbox'
 import { shortDateTime } from '../../lib/format'
 import { isTyping } from '../../lib/hotkeys'
 import { useShown } from '../operator/shared'
@@ -12,10 +12,14 @@ import { useShown } from '../operator/shared'
 // the single-key shortcuts and the send key, and every change staff make, shown at once and put back if the API refuses.
 
 // What the inbox keeps between its pages in this visit: the list a conversation was opened from (j and k follow it) and
-// the row selected in each view. Unsent replies are kept per conversation in this tab (data/support-inbox.ts).
-export const memory: { list: { view: InboxView; q: string; channel: Channel | '' }; selected: Partial<Record<InboxView, string>> } = { list: { view: 'needs_you', q: '', channel: '' }, selected: {} }
+// the row selected in each scope's views. Unsent replies are kept per conversation in this tab (data/support-inbox.ts).
+export type ListMemory = { scope: InboxScope; view: InboxView; q: string; channel: Channel | '' }
+export const memory: { list: ListMemory; selected: Partial<Record<`${InboxScope}:${InboxView}`, string>> } = { list: { scope: 'support', view: 'needs_you', q: '', channel: '' }, selected: {} }
 export const CONVERSATION = /^conv_[a-z2-7]{26}$/
-export const listPath = () => { const params = new URLSearchParams(); if (memory.list.view !== 'needs_you') params.set('view', memory.list.view); if (memory.list.q) params.set('q', memory.list.q); if (memory.list.channel) params.set('channel', memory.list.channel); const query = params.toString(); return query ? `/support?${query}` : '/support' }
+/** The list a conversation of this scope goes back to and moves through: the one it was opened from, else the scope's Needs you. */
+export const listOf = (scope: InboxScope): ListMemory => memory.list.scope === scope ? memory.list : { scope, view: 'needs_you', q: '', channel: '' }
+export const channelsOf = (list: Pick<ListMemory, 'scope' | 'channel'>) => list.channel ? [list.channel] : scopes[list.scope].channels
+export const listPath = (scope: InboxScope) => { const list = listOf(scope), params = new URLSearchParams(); if (list.view !== 'needs_you') params.set('view', list.view); if (list.q) params.set('q', list.q); if (list.channel) params.set('channel', list.channel); const query = params.toString(); return query ? `${scopes[scope].base}?${query}` : scopes[scope].base }
 export const useRole = () => useSession()?.identity?.operator ?? null
 export const titleOf = (c: SupportConversation) => c.subject ?? c.firstLine ?? 'No messages yet'
 export const when = (value: string | null | undefined) => value ? `${shortDateTime(value)} UTC` : '—'
@@ -63,9 +67,11 @@ export function useShortcuts(keys: Record<string, () => void>, enabled = true) {
 }
 const shortcuts: [string[], string][] = [[['j', 'k'], 'Next or previous conversation'], [['Enter', 'o'], 'Open'], [['Esc'], 'Back to the list'], [['r'], 'Reply'], [['n'], 'Add an internal note'], [['e'], 'Mark done and move on (Undo on its toast)'],
   [['h'], 'Hand back to the agent'], [['u'], 'Mark read or unread'], [['/'], 'Search'], [[...sendKeyLabel], 'Send the reply or note'], [[...newLineKeyLabel], 'New line in the reply box'], [['?'], 'These shortcuts']]
-export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** A report has nobody to reply to and no agent to hand back to: notes only. */
+const noReply = new Set(['Reply', 'Hand back to the agent', 'Send the reply or note', 'New line in the reply box'])
+export function ShortcutsDialog({ scope, open, onClose }: { scope: InboxScope; open: boolean; onClose: () => void }) {
   return <Dialog open={open} onOpenChange={next => { if (!next) onClose() }} title="Keyboard shortcuts">
-    <dl className="sinbox-keys">{shortcuts.map(([keys, text]) => <div key={text}><dt>{keys.map(key => <kbd key={key}>{key}</kbd>)}</dt><dd>{text}</dd></div>)}</dl>
+    <dl className="sinbox-keys">{shortcuts.filter(([, text]) => scope !== 'feedback' || !noReply.has(text)).map(([keys, text]) => <div key={text}><dt>{keys.map(key => <kbd key={key}>{key}</kbd>)}</dt><dd>{text}</dd></div>)}</dl>
   </Dialog>
 }
 

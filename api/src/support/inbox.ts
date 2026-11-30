@@ -604,11 +604,13 @@ export function registerSupportInbox(app: App) {
   // ---------- operators: the inbox ----------
 
   app.openapi(createRoute({ hide: true, tags, security: sessionSecurity, method: 'get', path: '/v1/operator/support-inbox', operationId: 'operatorListSupportConversations',
-    description: 'Every support conversation, most recent activity first (needs_you: most urgent and longest waiting first). replyAvailable: whether staff can reply now (the support platform pulled replies in the last 10 minutes). counts: how many conversations need you, how many the agent is handling and how many wait on the customer.',
+    description: 'Every support conversation, most recent activity first (needs_you: most urgent and longest waiting first). replyAvailable: whether staff can reply now (the support platform pulled replies in the last 10 minutes). counts: how many conversations need you, how many the agent is handling and how many wait on the customer, in the channels asked for.',
     request: { query: z.object({
       view: z.enum(['all', 'needs_you', 'agent', 'waiting', 'done', 'tickets', 'needs_reply', 'paused', 'attention']).default('all')
         .describe('needs_you: what staff must handle (see needsYou); agent: open conversations the agent is handling and owes the next message in; waiting: answered by the agent or staff, waiting on the customer; done: marked done with nothing new since, or closed (agent feedback: once its ticket is resolved); tickets: an unresolved ticket; needs_reply: not closed, the customer wrote last; paused: the agent is paused; attention: blocked work.'),
-      channel: z.enum(['chat', 'email', 'agent_feedback']).optional(), status: z.enum(['open', 'ticketed', 'closed']).optional(),
+      channel: z.string().regex(/^(chat|email|agent_feedback)(,(chat|email|agent_feedback))*$/).optional()
+        .describe('One channel (chat, email, agent_feedback), or several separated by commas: chat,email is the support inbox without agent feedback. counts follow it.'),
+      status: z.enum(['open', 'ticketed', 'closed']).optional(),
       q: z.string().trim().min(1).max(200).optional().describe('A conversation, ticket or user ID, or part of a name, address or subject.'),
       cursor: z.string().max(2000).optional(), limit: z.coerce.number().int().min(1).max(100).default(50),
     }) },
@@ -624,7 +626,7 @@ export function registerSupportInbox(app: App) {
       tickets: sql`c.ticket_id IS NOT NULL AND c.ticket_resolved_at IS NULL`, needs_reply: sql`c.status <> 'closed' AND c.channel <> 'agent_feedback' AND last.author = 'customer'`,
       paused: sql`c.agent_state = 'paused'`, attention: sql`c.blocked_work > 0`,
     }[q.view]];
-    if (q.channel) filters.push(sql`c.channel = ${q.channel}`);
+    const channels = q.channel ? sql` AND c.channel = ANY(${sql.param([...new Set(q.channel.split(','))])}::text[])` : sql``;
     if (q.status) filters.push(sql`c.status = ${q.status}`);
     if (q.q) filters.push(sql`(c.id = ${q.q} OR c.ticket_id = ${q.q} OR c.user_id = ${q.q} OR c.pending_address ILIKE ${pattern} OR u.email ILIKE ${pattern} OR u.name ILIKE ${pattern} OR c.subject ILIKE ${pattern}
       OR (c.subject IS NULL AND opening.text ILIKE ${pattern}))`);
@@ -637,9 +639,9 @@ export function registerSupportInbox(app: App) {
     const order = triaged ? sql`triage.urgency, triage.since, c.id` : sql`coalesce(c.last_message_at, c.created_at) DESC, c.id DESC`;
     const [{ rows }, { rows: [counts] }] = await Promise.all([
       c.env.db.execute<ItemRow & { available: boolean }>(sql`SELECT ${itemColumns}, ${replyAvailable} AS available FROM ${itemFrom(me)}
-        WHERE ${sql.join(filters, sql` AND `)} ORDER BY ${order} LIMIT ${q.limit + 1}`),
+        WHERE ${sql.join(filters, sql` AND `)}${channels} ORDER BY ${order} LIMIT ${q.limit + 1}`),
       c.env.db.execute<{ needs_you: number; agent: number; waiting: number; available: boolean }>(sql`SELECT count(*) FILTER (WHERE triage.needs_you)::int AS needs_you,
-          count(*) FILTER (WHERE ${handling})::int AS agent, count(*) FILTER (WHERE ${waitingOnCustomer})::int AS waiting, ${replyAvailable} AS available FROM ${itemFrom(me)} WHERE ${triageCandidates}`),
+          count(*) FILTER (WHERE ${handling})::int AS agent, count(*) FILTER (WHERE ${waitingOnCustomer})::int AS waiting, ${replyAvailable} AS available FROM ${itemFrom(me)} WHERE ${triageCandidates}${channels}`),
     ]);
     const next = nextCursor(rows.map(r => triaged ? { id: `${r.urgency}:${r.id}`, createdAt: r.since! } : { id: r.id, createdAt: r.activity_at }), q.limit, binding);
     return c.json({ data: rows.slice(0, q.limit).map(item), nextCursor: next, replyAvailable: counts!.available, counts: { needsYou: counts!.needs_you, agent: counts!.agent, waiting: counts!.waiting } }, 200);

@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from 'react'
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
+import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Bot, Check, ChevronRight, Clock, Hand, Image as ImageIcon, Lock, Paperclip, Ticket, X } from 'lucide-react'
 import { Button, Dialog, DropdownMenu, EmptyState, ErrorState, KeyValues, StatusBadge, Textarea, useToast } from '../../components/ui'
@@ -9,12 +9,12 @@ import { ReceivedEmailPreview } from '../../components/EmailPreview'
 import { productName } from '../../../../api/src/brand'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
-import { channelLabels, detailQuery, inboxDraft, inboxKeys, listQuery, prefetchConversation, subscribeInboxDrafts, supportInboxApi, updateInboxDraft, type Channel, type HeldReason, type SupportBrief, type SupportConversation, type SupportDetail, type SupportEmail, type SupportEvent, type SupportMessage } from '../../data/support-inbox'
+import { channelLabels, conversationPath, detailQuery, inboxDraft, inboxKeys, listQuery, prefetchConversation, scopeOf, scopes, subscribeInboxDrafts, supportInboxApi, updateInboxDraft, type Channel, type HeldReason, type InboxScope, type SupportBrief, type SupportConversation, type SupportDetail, type SupportEmail, type SupportEvent, type SupportMessage } from '../../data/support-inbox'
 import { ago, label, number, shortDateTime } from '../../lib/format'
 import { useTouch } from '../../lib/media'
 import { StaffOnly } from '../operator/skeletons'
 import { Markdown } from '../support/markdown'
-import { cached, CONVERSATION, ConfirmAction, failedText, flatten, freshOnly, isSendKey, listPath, memory, menuItems, ShortcutsDialog, titleOf, useInboxActions, useRole, useShortcuts, when, type Actions, type Confirming } from './actions'
+import { cached, channelsOf, CONVERSATION, ConfirmAction, failedText, flatten, freshOnly, isSendKey, listOf, listPath, menuItems, ShortcutsDialog, titleOf, useInboxActions, useRole, useShortcuts, when, type Actions, type Confirming } from './actions'
 import { ConversationHeader, ThreadSkeleton, triageOf, whoOf } from './skeletons'
 import './conversation.css'
 
@@ -38,12 +38,17 @@ function useNeighbors(id: string, rows: SupportConversation[]) {
 }
 
 
-export function SupportConversationPage() {
+export const SupportConversationPage = () => <ConversationPage scope="support" />
+/** An agent feedback report (/operator/feedback/:id): the same page, back to agent feedback's list. */
+export const FeedbackReportPage = () => <ConversationPage scope="feedback" />
+
+function ConversationPage({ scope }: { scope: InboxScope }) {
   const role = useRole(), canAct = role === 'operator'
   const id = useParams().id ?? '', valid = CONVERSATION.test(id)
   const client = useQueryClient(), navigate = useNavigate(), location = useLocation()
   const detail = useQuery({ ...detailQuery(id), enabled: Boolean(role && valid), refetchInterval: query => query.state.status === 'error' ? false : 30_000 })
-  const list = useInfiniteQuery({ ...listQuery(memory.list.view, memory.list.q, memory.list.channel), enabled: Boolean(role), staleTime: 5_000 })
+  const from = listOf(scope)
+  const list = useInfiniteQuery({ ...listQuery(from.view, from.q, channelsOf(from)), enabled: Boolean(role), staleTime: 5_000 })
   const rows = flatten(list.data?.pages)
   const { next, previous } = useNeighbors(id, rows)
   const conversation = detail.data?.conversation ?? rows.find(c => c.id === id) ?? (valid ? cached(client, id) : undefined)
@@ -64,8 +69,8 @@ export function SupportConversationPage() {
   }, [id, unread, seen])
   const wantsReply = (location.state as { reply?: boolean } | null)?.reply === true
   useEffect(() => { if (wantsReply && detail.data) composer.current?.focus('reply') }, [Boolean(detail.data), wantsReply])
-  const go = (to: string | undefined) => { if (to) navigate(`/support/${to}`, { replace: true }) }
-  const back = () => { if (location.key !== 'default') navigate(-1); else navigate(listPath()) }
+  const go = (to: string | undefined) => { if (to) navigate(`${scopes[scope].base}/${to}`, { replace: true }) }
+  const back = () => { if (location.key !== 'default') navigate(-1); else navigate(listPath(scope)) }
   // Done (e, the button): marks this conversation done if it needs you, then opens the next one, or goes back to the
   // list after the last.
   const finish = () => {
@@ -82,11 +87,14 @@ export function SupportConversationPage() {
     u: () => conversation && void actions.read(conversation, conversation.unread, conversation.unread ? conversation.messageCount : undefined),
   }, Boolean(role && valid))
   if (!role) return <StaffOnly />
-  if (!valid) return <EmptyState headingAs="h1" title="Page not found" action={<Link to="/support">Return to support</Link>} />
+  if (!valid) return <EmptyState headingAs="h1" title="Page not found" action={<Link to={scopes[scope].base}>{scope === 'feedback' ? 'Return to agent feedback' : 'Return to support'}</Link>} />
+  // A conversation opens in its own scope: an old /support link to a report (staff email, Glass) lands on agent feedback's
+  // page, with any approval it carries. The header is the same, so nothing moves.
+  if (conversation && scopeOf(conversation.channel) !== scope) return <Navigate replace to={`${conversationPath(id, conversation.channel)}${location.search}`} state={location.state} />
   const status = conversation && triageOf(conversation)
   const marks = canAct && conversation?.needsYou != null
   return <div className="sinbox-chat">
-    <ConversationHeader channel={conversation?.channel} who={conversation && whoOf(conversation)} status={status && <StatusBadge status={status.text} tone={status.tone} />}
+    <ConversationHeader scope={scope} channel={conversation?.channel} who={conversation && whoOf(conversation)} status={status && <StatusBadge status={status.text} tone={status.tone} />}
       onDetails={detail.data ? () => setDetails(true) : undefined}
       done={conversation ? { onClick: finish, title: `${marks ? 'Mark done and open' : 'Open'} ${next ?? previous ? 'the next conversation' : 'the list'} (e)` } : undefined}
       menu={conversation && <DropdownMenu label="Conversation actions" title={titleOf(conversation)} items={menuItems(conversation, { canAct, actions, onConfirm: setConfirming, done: false })} />} />
@@ -100,7 +108,7 @@ export function SupportConversationPage() {
     </Dialog>}
     <ConfirmAction confirming={confirming} onClose={() => setConfirming(null)} actions={actions} />
     <ApprovalPrompt conversationId={id} canAct={canAct} />
-    <ShortcutsDialog open={keysOpen} onClose={() => setKeysOpen(false)} />
+    <ShortcutsDialog scope={scope} open={keysOpen} onClose={() => setKeysOpen(false)} />
   </div>
 }
 
@@ -580,7 +588,7 @@ function CustomerPanel({ detail }: { detail: SupportDetail }) {
     </section>}
     {others.length > 0 && <section><Label>Other conversations</Label>
       <ul className="sinbox-list">{others.map(o => <li key={o.id}>
-        <Link to={`/support/${o.id}`} className="sinbox-list__main">{o.subject ?? channelLabels[o.channel as Channel] ?? 'Chat'}</Link>
+        <Link to={conversationPath(o.id, o.channel as Channel)} className="sinbox-list__main">{o.subject ?? channelLabels[o.channel as Channel] ?? 'Chat'}</Link>
         <span className="sinbox-list__meta">{[o.status, o.ticket?.severity, ago(o.lastMessageAt ?? o.createdAt)].filter(Boolean).join(' · ')}</span>
       </li>)}</ul>
     </section>}

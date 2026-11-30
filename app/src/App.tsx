@@ -92,6 +92,8 @@ const OperatorClusterPage = operator.page(m => m.OperatorClusterPage)
 const GlassPage = operator.page(m => m.GlassPage)
 const SupportInboxPage = supportInbox.page(m => m.SupportInboxPage)
 const SupportConversationPage = supportInbox.page(m => m.SupportConversationPage)
+const FeedbackPage = supportInbox.page(m => m.FeedbackPage)
+const FeedbackReportPage = supportInbox.page(m => m.FeedbackReportPage)
 const SupportActionDialog = supportAction.page(m => m.SupportActionDialog)
 const OnboardingPage = onboarding.page(m => m.OnboardingPage)
 const LegalPage = legal.page(m => m.LegalPage)
@@ -238,6 +240,8 @@ const routes = <>
     </Route>
     <Route handle={{ preload: load(supportInbox, supportSkeletons), skeleton: <SupportSkeleton /> }}>
       <Route path="support" element={<SupportInboxPage />} /><Route path="support/:id" element={<SupportConversationPage />} />
+      {/* Agent feedback: the support inbox's list and conversation, under Operator. */}
+      <Route path="operator/feedback" element={<FeedbackPage />} /><Route path="operator/feedback/:id" element={<FeedbackReportPage />} />
     </Route>
     {/* A change support proposed (its emailed link) opens over Overview. */}
     <Route handle={{ preload: load(overview, supportAction), skeleton: <OverviewRouteSkeleton /> }} path="support/actions/:id" element={<><OverviewPage /><ChunkFallback.Provider value={null}><SupportActionDialog /></ChunkFallback.Provider></>} />

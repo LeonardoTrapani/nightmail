@@ -10494,6 +10494,11 @@ describe('Hosted MCP OAuth and tools', () => {
       const listed = ok(await send('GET', '/v1/operator/support-inbox?channel=agent_feedback', session(operator)));
       const row = (listed.data as Json[]).find(c => c.ticket?.id === filed.ticketId);
       assert.ok(row, 'The ticket is in the support inbox.');
+      // Support is chat and email (channel=chat,email): the report is agent feedback's alone, in its list and its counts.
+      const support = ok(await send('GET', '/v1/operator/support-inbox?view=needs_you&channel=chat,email', session(operator)));
+      assert.ok(!(support.data as Json[]).some(c => c.channel === 'agent_feedback'), 'Support leaves agent feedback out.');
+      assert.ok(listed.counts.needsYou >= 1, 'Agent feedback counts its own reports.');
+      assert.equal((await send('GET', '/v1/operator/support-inbox?channel=chat,sms', session(operator))).status, 422, 'An unknown channel is refused.');
       assert.deepEqual([row.channel, row.verification, row.customer, row.workspace, row.filedBy, row.needsReply, row.needsYou.reasons], ['agent_feedback', 'credential', null, { id: wid, name: workspaceName }, 'the API key "feedback fixture"', false, ['ticket']], 'The list names who filed it, as its Filed by does.');
       const detail = ok(await send('GET', `/v1/operator/support-inbox/${conversation.id}`, session(operator)));
       assert.equal(detail.replyAvailable, false);
