@@ -15164,6 +15164,207 @@ describe('Hosted MCP OAuth and tools', () => {
     const own = ok(await http('POST', '/mcp', key.secret, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, rpcHeaders));
     assert.ok(own.result.tools.length && !own.result.tools.some((tool: Json) => tool.name === 'workspaces'), redact(own));
   });
+
+
+  // ---- flows over MCP (src/mcp/*): the whole loop in both forms, its refusals, the switch, and the listing budgets ----
+  // The flows validation fixture (Hosted, a verified sender, three published templates) with the switch on; MCP calls into
+  // it as the fixture's owner signed in over OAuth, or with a key or an agent token. All of it rolls back.
+  const FLOW_OPERATIONS = ['identifyContact', 'trackAppEvent', 'getFlowSchema', 'createFlow', 'updateFlowDraft', 'listFlows', 'getFlow', 'validateFlow', 'simulateFlow', 'sendFlowTestEmail',
+    'requestFlowActivation', 'pauseFlow', 'getFlowVersion', 'getFlowVersionEmail', 'getFlowStats', 'listFlowEnrollments', 'getFlowEnrollment'];
+  type FlowsMcp = Parameters<Parameters<typeof flowsFixture>[1]>[0] & {
+    signIn: (scope?: string) => string; key: (body?: Json) => Promise<string>;
+    rpc: (token: string, method: string, params: Json, path?: string) => Promise<Json>; call: (token: string, name: string, args: Json, path?: string) => Promise<Json>;
+    done: (result: Json) => Json; refused: (result: Json, code?: string) => Json; names: (token: string, path: string) => Promise<string[]>; tick: () => Promise<void>;
+  };
+  async function flowsMcp(t: TestContext, scenario: (f: FlowsMcp) => Promise<void>) {
+    await flowsFixture(t, async fixture => {
+      const { runtime, request, local, wid } = fixture;
+      runtime.config.flows = true;
+      cleanup(t, async () => { runtime.config.flows = false; });
+      const [{ mintResourceToken }, { flowJobs }, { JobDeferred }] = await Promise.all([import('./scripts/fixture-issuer.js'), import('./src/flows/runner.js'), import('./src/core/jobs.js')]);
+      const rpc = async (token: string, method: string, params: Json, path = '/mcp') => ok(await request('POST', path, token, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders)).result;
+      await scenario({ ...fixture, rpc,
+        signIn: (scope = 'bane:read bane:send bane:manage offline_access') => mintResourceToken(resourceUrl, manager!.userId, scope).token as string,
+        key: async (body = {}) => { const made = ok(await local('POST', '/v1/api-keys', { name: unique('flows-mcp'), permissions: ['read', 'send', 'manage'], ...body }), 201); secrets.add(made.secret); return made.secret as string; },
+        call: (token, name, args, path = '/mcp') => rpc(token, 'tools/call', { name, arguments: args }, path),
+        done: result => { assert.equal(result.isError, false, redact(result)); return result.structuredContent; },
+        refused: (result, code) => { assert.equal(result.isError, true, redact(result)); if (code) assert.equal(result.structuredContent?.error?.code, code, redact(result)); return result.structuredContent?.error; },
+        names: async (token, path) => (await rpc(token, 'tools/list', {}, path)).tools.map((tool: Json) => tool.name as string),
+        tick: async () => { await flowJobs['flow.tick']!(runtime, { run: 'mcp' }, { id: `flow:${wid}`, attempts: 1, workspaceId: wid }).catch((cause: unknown) => { if (!(cause instanceof JobDeferred)) throw cause; }); } });
+    });
+  }
+  const consentBody = { status: 'subscribed', source: 'acceptance-fixture', policyVersion: 'acceptance-v1', evidence: 'Synthetic consent on a reserved example.com fixture, not real subscriber evidence.' };
+  // What the schema and an activation request tell an agent, so that it does not promise its person emails.
+  const sendsNothing = 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.';
+
+  test('flows over MCP: the grouped flows tool runs the whole loop for a sign-in approved for manage, and no tool or action approves', async t => {
+    await flowsMcp(t, async ({ db, wid, local, definition, ids, publish, signIn, call, done, refused, names, rpc, tick }) => {
+      const owner = signIn(), flows = (args: Json) => call(owner, 'flows', args);
+      const schema = done(await flows({ action: 'schema' }));
+      assert.equal(schema.schemaVersion, 1);
+      const told: unknown[] = [];
+      const flow = done(await flows({ action: 'create', body: { definition: definition() }, confirm: true }));
+      // validate and simulate change nothing: no confirm, and read-only tools.
+      assert.deepEqual(done(await flows({ action: 'validate', body: { definition: definition() } })).issues, []);
+      const perOperation = (await rpc(owner, 'tools/list', {}, '/mcp?codemode=false')).tools;
+      for (const name of ['validateFlow', 'simulateFlow']) assert.equal(perOperation.find((tool: Json) => tool.name === name)?.annotations?.readOnlyHint, true, name);
+      const grouped = (await rpc(owner, 'tools/list', {}, '/mcp')).tools.find((tool: Json) => tool.name === 'flows');
+      for (const note of ['validate, simulate: change nothing', 'testEmail: one real email to an owned address', 'requestActivation: activates nothing; a person confirms it in the dashboard', 'pause: stops new entries and steps'])
+        assert.ok(grouped.description.includes(note), note);
+      // The three timelines: everyone's three emails, the tagged person's skip, and nobody enrolled without consent. Rendered
+      // subjects are others' text, and say so.
+      const simulated = async (contact: Json) => {
+        const result = await flows({ action: 'simulate', flowId: flow.id, body: { revision: 1, clock: '2026-11-29T09:00:00Z', contact } });
+        assert.match(result.content[0].text, /^Email content written in this workspace \(a flow's template\)/);
+        const run = done(result);
+        told.push([run.dryRun, run.note, run.timeline.filter((row: Json) => row.result !== 'waited').map((row: Json) => `${row.node} ${row.result} ${row.subject ?? row.reason ?? ''}`.trim() + (row.onceSending ? ' once sending' : ''))]);
+      };
+      await simulated({ properties: { firstName: 'Ada' } }); await simulated({ tags: ['upgraded'] }); await simulated({ consent: 'unknown' });
+      // One real test email to the signed-in person's own address, with confirm.
+      const own = (await db.query('SELECT email FROM nightmail_users WHERE id=$1', [manager!.userId])).rows[0].email as string;
+      const test = done(await flows({ action: 'testEmail', flowId: flow.id, body: { revision: 1, node: 'welcome', to: own }, confirm: true }));
+      assert.deepEqual([test.test, (await db.query('SELECT to_addresses FROM sending_emails WHERE workspace_id=$1 AND id=$2', [wid, test.emailId])).rows[0].to_addresses], [true, [own]]);
+      // Asking activates nothing; nothing an agent can call approves.
+      const asked = done(await flows({ action: 'requestActivation', flowId: flow.id, body: { revision: 1 }, confirm: true }));
+      assert.match(asked.reviewUrl, /\/review\//);
+      // The agent was told what this release does not do, and no simulated email is called sent or the run's end done.
+      const pathNote = `${sendsNothing} Rows with onceSending show the path once it does.`;
+      assert.deepEqual([schema.note, asked.note, told], [sendsNothing, sendsNothing, [
+        [true, pathNote, ['welcome would_send Welcome, Ada', 'upgrade would_send Ready to upgrade? once sending', 'tip would_send One useful shortcut once sending', 'done would_complete once sending']],
+        [true, pathNote, ['welcome would_send Welcome, there', 'upgrade skipped tag:upgraded once sending', 'tip would_send One useful shortcut once sending', 'done would_complete once sending']],
+        [true, pathNote, ['welcome not_enrolled consent_missing']]]]);
+      assert.deepEqual([done(await flows({ action: 'get', flowId: flow.id })).state, done(await flows({ action: 'get', flowId: flow.id })).live], ['draft', null]);
+      for (const path of ['/mcp', '/mcp?codemode=false', '/mcp?codemode=true']) for (const name of await names(owner, path)) assert.doesNotMatch(name, /approveFlowActivation|getFlowActivationReview/, path);
+      assert.ok(!grouped.inputSchema.properties.action.enum.some((action: string) => /approv|review|confirm/i.test(action)), grouped.inputSchema.properties.action.enum.join(', '));
+      refused(await call(owner, 'approveFlowActivation', { flowId: flow.id, reviewId: asked.reviewId, body: { digest: asked.digest } }, '/mcp?codemode=false'), 'TOOL_UNAVAILABLE');
+      refused(await flows({ action: 'approve', flowId: flow.id, reviewId: asked.reviewId, body: { digest: asked.digest }, confirm: true }));
+      assert.equal(done(await flows({ action: 'get', flowId: flow.id })).state, 'draft');
+      // The owner confirms in the dashboard.
+      ok(await local('POST', `/v1/flows/${flow.id}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }));
+      // A version's email is its pinned copy, whatever the template says now, and is marked as text written in the workspace.
+      await publish(ids.welcome, 'A different welcome', '<p>Changed since.</p>');
+      const pinned = await flows({ action: 'versionEmail', flowId: flow.id, version: 1, node: 'welcome' });
+      assert.match(pinned.content[0].text, /^Email content written in this workspace \(a flow's template\)/);
+      assert.deepEqual([done(pinned).node, done(pinned).subject], ['welcome', 'Welcome, there']);
+      assert.match(done(pinned).text, /Hello there, and welcome\./);
+      // A person identified, subscribed and their event tracked: enrolled, and parked at the first email, which does not send yet.
+      const contact = done(await flows({ action: 'identify', body: { email: 'mo@example.com', properties: { firstName: 'Mo' } }, confirm: true }));
+      done(await call(owner, 'contacts', { action: 'consent', contactId: contact.contactId, body: consentBody, confirm: true }));
+      const tracked = done(await flows({ action: 'trackEvent', body: { name: 'user.signed_up', contact: { email: 'mo@example.com' } }, idempotencyKey: unique('flows-mcp-event'), confirm: true }));
+      assert.deepEqual(tracked.enrollments.map((e: Json) => e.flowId), [flow.id]);
+      await tick();
+      const stats = done(await flows({ action: 'stats', flowId: flow.id }));
+      assert.deepEqual([stats.version, stats.enrollments.active, stats.steps[0].node, stats.steps[0].entered, stats.steps[0].waiting, stats.steps[0].parked], [1, 1, 'welcome', 1, 1, 1]);
+      const [enrolled] = done(await flows({ action: 'enrollments', flowId: flow.id })).data;
+      const traced = await flows({ action: 'enrollment', flowId: flow.id, enrollmentId: enrolled.id });
+      assert.equal(traced.content.length, 1, 'ids and codes only: no untrusted-content notice');
+      assert.deepEqual(done(traced).trace.map((s: Json) => [s.node, s.state, s.decision]), [['welcome', 'pending', { parked: 'send' }]]);
+      const version = await flows({ action: 'getVersion', flowId: flow.id, version: 1 });
+      assert.match(version.content[0].text, /^Email content written in this workspace \(a flow's template\)/);
+      assert.equal(done(version).emails[0].subject, 'Welcome, {{firstName}}');
+      // Paused, then the draft changes; the enrolled person stays on version 1.
+      assert.equal(done(await flows({ action: 'pause', flowId: flow.id, confirm: true })).state, 'paused');
+      const next = definition(); next.name = 'Welcome, revised';
+      assert.equal(done(await flows({ action: 'updateDraft', flowId: flow.id, ifMatch: '1', body: { definition: next }, confirm: true })).revision, 2);
+      assert.deepEqual(done(await flows({ action: 'enrollments', flowId: flow.id })).data.map((e: Json) => [e.id, e.version, e.state]), [[enrolled.id, 1, 'active']]);
+    });
+  });
+
+  test('flows over MCP: per-operation tools run the loop with a manage key; every write needs confirm, a read grant only reads, an agent token may pause but not create or ask, and a domain-limited key sees no flows tool', async t => {
+    await flowsMcp(t, async ({ db, wid, local, definition, signIn, key, call, done, refused, names, tick }) => {
+      const manage = await key(), tool = (token: string, name: string, args: Json) => call(token, name, args, '/mcp?codemode=false');
+      const flow = done(await tool(manage, 'createFlow', { body: { definition: definition() }, confirm: true }));
+      // Without confirm: true, every write is refused before anything is asked of the API.
+      const flowCount = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
+      for (const [name, args] of [['createFlow', { body: { definition: definition() } }], ['updateFlowDraft', { flowId: flow.id, ifMatch: '1', body: { definition: definition() } }],
+        ['sendFlowTestEmail', { flowId: flow.id, body: { revision: 1, node: 'welcome', to: 'team@flows.invalid' } }], ['requestFlowActivation', { flowId: flow.id, body: { revision: 1 } }],
+        ['pauseFlow', { flowId: flow.id }], ['identifyContact', { body: { email: 'kim@example.com' } }], ['trackAppEvent', { body: { name: 'user.signed_up', contact: { email: 'kim@example.com' } }, idempotencyKey: unique('flows-mcp') }]] as [string, Json][])
+        refused(await tool(manage, name, args), 'CONFIRMATION_REQUIRED');
+      assert.equal(await flowCount(), 1);
+      // The loop.
+      const schema = done(await tool(manage, 'getFlowSchema', {}));
+      assert.equal(done(await tool(manage, 'validateFlow', { body: { definition: definition() } })).valid, true);
+      const run = done(await tool(manage, 'simulateFlow', { flowId: flow.id, body: { revision: 1, clock: '2026-11-29T09:00:00Z' } }));
+      assert.equal(done(await tool(manage, 'sendFlowTestEmail', { flowId: flow.id, body: { revision: 1, node: 'tip', to: 'team@flows.invalid' }, confirm: true })).test, true);
+      const asked = done(await tool(manage, 'requestFlowActivation', { flowId: flow.id, body: { revision: 1 }, confirm: true }));
+      assert.deepEqual([schema.note, asked.note, run.note, run.timeline[0].result, run.timeline.at(-1).result], [sendsNothing, sendsNothing, `${sendsNothing} Rows with onceSending show the path once it does.`, 'would_send', 'would_complete']);
+      ok(await local('POST', `/v1/flows/${flow.id}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }));
+      const contact = done(await tool(manage, 'identifyContact', { body: { email: 'kim@example.com' }, confirm: true }));
+      done(await tool(manage, 'updateContactConsent', { contactId: contact.contactId, body: consentBody, confirm: true }));
+      assert.equal(done(await tool(manage, 'trackAppEvent', { body: { name: 'user.signed_up', contact: { email: 'kim@example.com' } }, idempotencyKey: unique('flows-mcp'), confirm: true })).enrollments.length, 1);
+      await tick();
+      const [first] = done(await tool(manage, 'getFlowStats', { flowId: flow.id })).steps;
+      assert.deepEqual([first.entered, first.waiting, first.parked], [1, 1, 1]);
+      assert.equal(done(await tool(manage, 'getFlowVersionEmail', { flowId: flow.id, version: 1, node: 'tip' })).subject, 'One useful shortcut');
+      const [enrolled] = done(await tool(manage, 'listFlowEnrollments', { flowId: flow.id })).data;
+      assert.equal(done(await tool(manage, 'getFlowEnrollment', { flowId: flow.id, enrollmentId: enrolled.id })).trace[0].state, 'pending');
+      // A read-only grant reads, and is refused every write.
+      const reader = signIn('bane:read offline_access');
+      assert.ok(done(await tool(reader, 'listFlows', {})).data.some((f: Json) => f.id === flow.id));
+      done(await tool(reader, 'getFlow', { flowId: flow.id }));
+      done(await tool(reader, 'validateFlow', { body: { definition: definition() } }));
+      done(await tool(reader, 'simulateFlow', { flowId: flow.id, body: { revision: 1, clock: '2026-11-29T09:00:00Z' } }));
+      done(await tool(reader, 'getFlowStats', { flowId: flow.id }));
+      done(await tool(reader, 'getFlowVersionEmail', { flowId: flow.id, version: 1, node: 'welcome' }));
+      for (const [name, args] of [['createFlow', { body: { definition: definition() }, confirm: true }], ['requestFlowActivation', { flowId: flow.id, body: { revision: 1 }, confirm: true }],
+        ['pauseFlow', { flowId: flow.id, confirm: true }], ['identifyContact', { body: { email: 'kim@example.com' }, confirm: true }],
+        ['trackAppEvent', { body: { name: 'user.signed_up', contact: { email: 'kim@example.com' } }, idempotencyKey: unique('flows-mcp'), confirm: true }]] as [string, Json][]) refused(await tool(reader, name, args));
+      assert.deepEqual([await flowCount(), done(await tool(manage, 'getFlow', { flowId: flow.id })).state], [1, 'active']);
+      // A temporary agent token cannot create a flow or ask for an activation, but may pause one at once.
+      const agent = done(await tool(signIn(), 'createAgentToken', { confirm: true, body: { permissions: ['read', 'send', 'manage'], expiresInSeconds: 3600, domains: [], purpose: unique('flows-mcp') } })).token as string;
+      secrets.add(agent);
+      refused(await tool(agent, 'createFlow', { body: { definition: definition() }, confirm: true }));
+      refused(await tool(agent, 'requestFlowActivation', { flowId: flow.id, body: { revision: 1 }, confirm: true }));
+      assert.equal(await flowCount(), 1);
+      assert.equal(done(await tool(agent, 'pauseFlow', { flowId: flow.id, confirm: true })).state, 'paused');
+      assert.equal(done(await tool(manage, 'getFlow', { flowId: flow.id })).state, 'paused');
+      // A key limited to sender domains lists no flows tool in either form.
+      const limited = await key({ domains: ['flows.invalid'] });
+      for (const path of ['/mcp', '/mcp?codemode=false']) { const listed = await names(limited, path); for (const name of ['flows', ...FLOW_OPERATIONS]) assert.ok(!listed.includes(name), `${path} ${name}`); }
+    });
+  });
+
+  test('flows over MCP: switched off, no flows tool is listed, described or callable, and every other tool lists exactly as with the switch on', async t => {
+    await flowsMcp(t, async ({ runtime, signIn, key, rpc, call, refused }) => {
+      const { toolSnapshot } = await import('./src/mcp/session.js');
+      const owner = signIn(), manage = await key(), forms = ['/mcp', '/mcp?codemode=false', '/mcp?codemode=true'], hidden = new Set(['flows', ...FLOW_OPERATIONS]);
+      const listings = async () => Promise.all([owner, manage].flatMap(token => forms.map(async path => (await rpc(token, 'tools/list', {}, path)).tools as Json[])));
+      const on = await listings();
+      assert.ok(on[0]!.some(tool => tool.name === 'flows') && on[1]!.some(tool => tool.name === 'getFlowStats'));
+      runtime.config.flows = false;
+      const off = await listings();
+      for (const [i, listing] of off.entries()) {
+        assert.ok(!listing.some(tool => hidden.has(tool.name)), `listing ${i}`);
+        // The same tools, byte for byte, as with the switch on less the flows tools: so the same as before flows existed.
+        const without = on[i]!.filter(tool => !hidden.has(tool.name));
+        assert.deepEqual(listing.map(tool => JSON.stringify(tool)), without.map(tool => JSON.stringify(tool)), `listing ${i}`);
+        assert.equal(toolSnapshot(listing as any), toolSnapshot(without as any), `listing ${i}`);
+      }
+      for (const token of [owner, manage]) {
+        refused(await call(token, 'describe_tool', { resource: 'flows', action: 'stats' }), 'TOOL_UNAVAILABLE');
+        refused(await call(token, 'flows', { action: 'list' }), 'TOOL_UNAVAILABLE');
+        for (const name of ['getFlowStats', 'listFlows', 'identifyContact']) refused(await call(token, name, {}, '/mcp?codemode=false'), 'TOOL_UNAVAILABLE');
+      }
+    });
+  });
+
+  test('flows over MCP: with the switch on, the largest listing in each form stays inside its budgets', async t => {
+    await flowsMcp(t, async ({ request, signIn }) => {
+      const { toolSnapshot, issueLegacySession, MAX_LEGACY_SESSION_CHARS } = await import('./src/mcp/session.js');
+      // An owner's sign-in on Hosted with every ordinary toolset: the largest credential, as the switched-off budget test measures it.
+      const owner = signIn(), measured: string[] = [];
+      for (const path of ['/mcp', '/mcp?codemode=false', '/mcp?codemode=true']) {
+        const reply = ok(await request('POST', path, owner, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders)), tools = reply.result.tools as Json[];
+        const bytes = Buffer.byteLength(JSON.stringify(reply)), session = issueLegacySession('a'.repeat(16), toolSnapshot(tools as any));
+        const line = `${path}: ${tools.length} tools, ${bytes} bytes, legacy session ID ${session?.length} of ${MAX_LEGACY_SESSION_CHARS}`;
+        measured.push(line);
+        assert.ok(session && session.length <= 0.9 * MAX_LEGACY_SESSION_CHARS, line);
+        if (path === '/mcp') { assert.ok(tools.some(tool => tool.name === 'flows')); assert.ok(bytes <= 50_000, line); }
+        if (path === '/mcp?codemode=false') { assert.ok(tools.some(tool => tool.name === 'getFlowStats')); assert.ok(tools.length <= 320, line); }
+      }
+      t.diagnostic(`flows on, Hosted owner sign-in: ${measured.join('; ')}`);
+    });
+  });
 });
 
 describe('DB region catalog and explicit SES setup', () => {
@@ -16927,24 +17128,31 @@ describe('Flows definitions', () => {
       const { flowDigest, validateDefinition } = await import('./src/flows/validate.js');
       const flow = ok(await local('POST', '/v1/flows', { definition: definition() }), 201), rev = (node: string) => definition().steps[node].template.revision;
       const simulate = (extra: Json = {}) => local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: at(0), contact: { properties: { firstName: 'Lee' } }, ...extra });
-      const sent = (day: number, node: 'welcome' | 'upgrade' | 'tip', subject: string, nextAt?: string) => ({ at: at(day), node, result: 'sent', subject, templateId: ids[node], templateRevision: rev(node), ...nextAt ? { nextAt } : {} });
+      // Everything after the first email is the path once a send step sends.
+      const path = (...rows: Json[]) => rows.map((row, i) => i ? { ...row, onceSending: true } : row);
+      const sent = (day: number, node: 'welcome' | 'upgrade' | 'tip', subject: string, nextAt?: string) => ({ at: at(day), node, result: 'would_send', subject, templateId: ids[node], templateRevision: rev(node), ...nextAt ? { nextAt } : {} });
       const waited = (day: number, node: string, until: number) => ({ at: at(day), node, result: 'waited', nextAt: at(until) });
       const tables = ['flows', 'audience_contacts', 'audience_contact_tags', 'flow_events', 'flow_input_receipts', 'jobs', 'sending_emails', 'sending_idempotency'];
       const rows = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].count)])));
-      const before = await rows();
+      let before = await rows();
       // Signed up on 29 Nov at 09:00: welcome then, the upgrade on 1 Dec, the tip on 4 Dec.
       const free = ok(await simulate());
-      assert.deepEqual(free.timeline, [sent(0, 'welcome', 'Welcome, Lee', at(2)), waited(0, 'waitTwo', 2), sent(2, 'upgrade', 'Ready to upgrade?', at(5)), waited(2, 'waitThree', 5), sent(5, 'tip', 'One useful shortcut'), { at: at(5), node: 'done', result: 'completed' }]);
-      assert.equal(free.truncated, false);
+      assert.deepEqual(free.timeline, path(sent(0, 'welcome', 'Welcome, Lee'), waited(0, 'waitTwo', 2), sent(2, 'upgrade', 'Ready to upgrade?', at(5)), waited(2, 'waitThree', 5), sent(5, 'tip', 'One useful shortcut'), { at: at(5), node: 'done', result: 'would_complete' }));
+      assert.deepEqual([free.truncated, free.dryRun, free.note], [false, true, 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody. Rows with onceSending show the path once it does.']);
       // Tagged upgraded on 30 Nov: the upgrade email is skipped, the tip still comes.
       const tagged = ok(await simulate({ changes: [{ at: at(1), patch: { addTags: ['upgraded'] } }] }));
-      assert.deepEqual(tagged.timeline, [sent(0, 'welcome', 'Welcome, Lee', at(2)), waited(0, 'waitTwo', 2), { at: at(2), node: 'upgrade', result: 'skipped', reason: 'tag:upgraded' }, waited(2, 'waitThree', 5), sent(5, 'tip', 'One useful shortcut'), { at: at(5), node: 'done', result: 'completed' }]);
+      assert.deepEqual(tagged.timeline, path(sent(0, 'welcome', 'Welcome, Lee'), waited(0, 'waitTwo', 2), { at: at(2), node: 'upgrade', result: 'skipped', reason: 'tag:upgraded' }, waited(2, 'waitThree', 5), sent(5, 'tip', 'One useful shortcut'), { at: at(5), node: 'done', result: 'would_complete' }));
       // Unsubscribed on 30 Nov: the run ends when the wait falls due, and nothing is sent after it.
       const gone = ok(await simulate({ changes: [{ at: at(1), patch: { consent: 'unsubscribed' } }] }));
-      assert.deepEqual(gone.timeline, [sent(0, 'welcome', 'Welcome, Lee', at(2)), waited(0, 'waitTwo', 2), { at: at(2), node: 'waitTwo', result: 'exited', reason: 'unsubscribed' }]);
+      assert.deepEqual(gone.timeline, path(sent(0, 'welcome', 'Welcome, Lee'), waited(0, 'waitTwo', 2), { at: at(2), node: 'waitTwo', result: 'exited', reason: 'unsubscribed' }));
       // The default person has no first name: the step's fallback. Unknown consent never enters. A stop before the end is truncated.
       assert.equal(ok(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: at(0) })).timeline[0].subject, 'Welcome, there');
       assert.deepEqual(ok(await simulate({ contact: { consent: 'unknown' } })).timeline, [{ at: at(0), node: 'welcome', result: 'not_enrolled', reason: 'consent_missing' }]);
+      // A path whose every email is skipped passes none: its rows and its end are what this release does.
+      const skips = definition(); for (const node of ['welcome', 'upgrade', 'tip']) skips.steps[node].skipIf = { tag: 'vip' };
+      const skipped = ok(await local('POST', '/v1/flows', { definition: skips }), 201), all = ok(await local('POST', `/v1/flows/${skipped.id}/simulate`, { revision: 1, clock: at(0), contact: { tags: ['vip'] } }));
+      before = { ...before, flows: before.flows! + 1 };
+      assert.deepEqual(all.timeline.map((row: Json) => [row.result, row.onceSending ?? false]), [['skipped', false], ['waited', false], ['skipped', false], ['waited', false], ['skipped', false], ['completed', false]]);
       assert.deepEqual([ok(await simulate({ until: at(1) })).truncated, ok(await simulate({ until: at(1) })).timeline.length], [true, 2]);
       // The digest is what an approval binds: the same read gives the same one, a republished template another.
       const checked = await validateDefinition(runtime, runtime.db, wid, definition());
@@ -17153,14 +17361,14 @@ describe('Flows activation', () => {
   });
 
   test('switched on, a request makes a review and activates nothing; it carries the digest, the subjects with their fallbacks, the pilot limits and a link that confers nothing', async t => {
-    await activationOn(t, async ({ ask, local, flow, facts, request }) => {
+    await activationOn(t, async ({ ask, local, flow, facts, request, db, wid }) => {
       const simulated = ok(await local('POST', `/v1/flows/${flow.id}/simulate`, { revision: 1, clock: '2026-11-29T09:00:00Z' }));
       error(await ask({ revision: 1, digest: '0'.repeat(64) }), 409, 'FLOW_DIGEST_MISMATCH');
       error(await ask({ revision: 2 }), 409, 'VERSION_CONFLICT');
       const asked = ok(await ask({ revision: 1, digest: simulated.digest }), 202);
       assert.deepEqual({ ...asked, reviewId: undefined, expiresAt: undefined }, { reviewId: undefined, expiresAt: undefined, reviewUrl: `${PUBLIC_ORIGIN}/flows/${flow.id}/review/${asked.reviewId}`, digest: simulated.digest,
         firstSubjects: [{ node: 'welcome', subject: 'Welcome, there' }, { node: 'upgrade', subject: 'Ready to upgrade?' }, { node: 'tip', subject: 'One useful shortcut' }],
-        limits: { enrollments: { cap: 30, used: 0 }, sendsPerEnrollment: 3, maxSends: 90, maxSpend: '0.018' }, caps: { perContact24h: 1, perFlow24h: 30 }, estimatedReach: null });
+        limits: { enrollments: { cap: 30, used: 0 }, sendsPerEnrollment: 3, maxSends: 90, maxSpend: '0.018' }, caps: { perContact24h: 1, perFlow24h: 30 }, estimatedReach: null, note: 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.' });
       assert.ok(Math.abs(Date.parse(asked.expiresAt) - Date.now() - 86_400_000) < 60_000);
       assert.deepEqual(await facts(), { state: 'draft', live_version: null, revision: 1, trigger_key: null, versions: 0, open: [asked.reviewId] });
       assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}`)).pendingReview, { id: asked.reviewId, kind: 'activate', expiresAt: asked.expiresAt, reviewUrl: asked.reviewUrl });
@@ -17168,7 +17376,11 @@ describe('Flows activation', () => {
       assert.equal((await request('GET', `/v1/flows/${flow.id}/approvals/${asked.reviewId}`)).status, 401);
       // A repeat with one key is the same review; a new request replaces the open one.
       const key = { 'Idempotency-Key': unique('flows-activate') }, keyed = ok(await ask({ revision: 1 }, undefined, key), 202);
-      assert.equal(ok(await ask({ revision: 1 }, undefined, key), 202).reviewId, keyed.reviewId);
+      const replay = ok(await ask({ revision: 1 }, undefined, key), 202);
+      assert.deepEqual(replay, keyed);
+      // A replay says what this release does not do, beside the stored receipt, which does not keep it.
+      const { rows: receipts } = await db.query('SELECT result FROM sending_idempotency WHERE workspace_id=$1 AND request_key=$2', [wid, key['Idempotency-Key']]), { note, ...receipt } = replay;
+      assert.deepEqual([note, receipts], ['In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.', [{ result: receipt }]]);
       assert.deepEqual((await facts()).open, [keyed.reviewId]);
       assert.equal(ok(await local('GET', `/v1/flows/${flow.id}/approvals/${asked.reviewId}`)).state, 'consumed');
     });

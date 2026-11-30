@@ -22,7 +22,7 @@ import { flowReviews, flows, flowVersions } from '../db/flows.js';
 import { estimatedMaxSends, sendSteps, type FlowDefinition, type FlowSendStep } from './definition.js';
 import { bindValues } from './engine.js';
 import { flowDigest, validateDefinition, type FlowTemplateCopy, type FlowTopic } from './validate.js';
-import { FLOW_LIMITS } from './limits.js';
+import { FLOW_LIMITS, FLOW_SENDS_NOTHING_YET } from './limits.js';
 import { findFlow, linkOriginNow, manage, reviewUrl, scoped, stepEmail, stepFooter, versionConflict, type FlowRow } from './store.js';
 import { armFlowTick } from './runner.js';
 
@@ -58,8 +58,9 @@ const ActivationRequest = z.object({
   reviewId: z.string(), reviewUrl: z.string().describe('Give this link to an owner or admin: they confirm in the dashboard. The link alone confers nothing.'),
   expiresAt: z.string(), digest: z.string(), firstSubjects: z.array(z.object({ node: z.string(), subject: z.string() })).describe('Each email’s subject with its fallbacks and literals filled in.'),
   limits: Limits, caps: Caps, estimatedReach: z.null(),
+  note: z.string().describe('What this release does not do yet, even once a person confirms: tell the person you build the flow for.'),
 }).openapi('FlowActivationRequest');
-const Paused = z.object({ state: z.literal('paused'), held: z.number().int().describe('Enrollments waiting on a step, held until the flow resumes.'), inFlight: z.number().int().describe('Emails already queued, which still go out.') }).openapi('FlowPaused');
+const Paused = z.object({ state: z.literal('paused'), held: z.number().int().describe('Enrollments waiting on a step, held until the flow resumes.'), inFlight: z.number().int().describe('Always 0: a send step does not send yet.') }).openapi('FlowPaused');
 const VersionParams = z.object({ id: z.string().min(1).max(120), version: z.coerce.number().int().min(1).max(2_147_483_647) });
 // One email as a person approving it sees it (a version's, or a review's send step). Unnamed, so the dashboard's operations reuse it inline.
 const emailFields = { templateId: z.string(), templateRevision: z.number().int(), subject: z.string().describe('As written, placeholders included.'),
@@ -74,7 +75,7 @@ const EmailView = z.object({ node: z.string(), subject: z.string(), html: z.stri
   unsubscribeHost: z.string().nullable().describe('The host of the footer’s Unsubscribe link, as a send would choose it now; null when a send now could not choose one (the footer then shows this installation’s own).') });
 const FlowVersion = z.object({ flowId: z.string(), version: z.number().int(), definition: z.record(z.string(), z.unknown()), digest: z.string(), publishedAt: z.string(),
   approvedBy: z.string().describe('The user ID of the owner or admin who confirmed it.'), ...sender, caps: Caps,
-  emails: z.array(z.object({ node: z.string(), ...emailFields })).describe('The copy this version sends, kept when it was approved: later template changes do not reach it.') }).openapi('FlowVersion');
+  emails: z.array(z.object({ node: z.string(), ...emailFields })).describe('This version’s own copy of each email, kept when it was approved: later template changes do not reach it.') }).openapi('FlowVersion');
 const VersionEmailParams = VersionParams.extend({ node: z.string().min(1).max(48) });
 // The dashboard's own operations: inline schemas, so the published reference (which leaves these operations out) gains no components.
 const ReviewParams = z.object({ id: z.string().min(1).max(120), reviewId: z.string().min(1).max(120) });
@@ -218,7 +219,7 @@ const expired = (review: { expired: boolean }) => review.expired;
 
 export function registerFlowActivation(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/flows/{id}/activate', operationId: 'requestFlowActivation', tags, security, summary: 'Request a flow activation',
-    description: `Ask for a flow to start sending: its draft (activate), or its live version again after a pause (resumeVersion). This activates nothing: it makes a review an owner or admin confirms in the dashboard within ${FLOW_LIMITS.reviewMs / 3_600_000} hours, at reviewUrl, and they confirm exactly the content its digest covers. A new request replaces an open one. A repeat with the same Idempotency-Key returns the same review.`,
+    description: `Ask for a flow to go live: its draft (activate), or its live version again after a pause (resumeVersion). This activates nothing: it makes a review an owner or admin confirms in the dashboard within ${FLOW_LIMITS.reviewMs / 3_600_000} hours, at reviewUrl, and they confirm exactly the content its digest covers. A new request replaces an open one. A repeat with the same Idempotency-Key returns the same review.`,
     request: { params: IdParams, headers: IdempotencyHeaders, body: json(ActivationInput) }, responses: { 202: response(ActivationRequest, 'Waiting for a person'), ...errors } }), async c => {
     const a = manage(c, 'ask for flows to be activated'), flowId = c.req.valid('param').id, input = c.req.valid('json');
     // Each request keeps a review row: a workspace makes a few a minute, counted before the flow is locked.
@@ -251,7 +252,8 @@ export function registerFlowActivation(app: App) {
       return { reviewId: made!.id, reviewUrl: reviewUrl(c.env.config.publicUrl, flowId, made!.id), expiresAt: isoTime(made!.expiresAt)!, digest: review.digest,
         firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition, (await enrolled(tx, a.workspaceId, flowId)).used), caps: capsOf(review.definition), estimatedReach: null };
     });
-    return c.json(result, 202);
+    // Beside the stored answer, so a replay says what is true now.
+    return c.json({ ...result, note: FLOW_SENDS_NOTHING_YET }, 202);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/approvals/{reviewId}', operationId: 'getFlowActivationReview', tags, security: dashboard, summary: 'Get a flow activation review',
@@ -327,7 +329,7 @@ export function registerFlowActivation(app: App) {
   });
 
   app.openapi(createRoute({ method: 'post', path: '/v1/flows/{id}/pause', operationId: 'pauseFlow', tags, security, summary: 'Pause a flow',
-    description: 'Stop a flow at once: nobody new enters and no step runs. Email already queued still goes out (inFlight). Pausing a paused flow answers the same; resuming needs a new review a person confirms.',
+    description: 'Stop a flow at once: nobody new enters, and steps not yet decided are held. Pausing a paused flow answers the same; resuming needs a new review a person confirms.',
     request: { params: IdParams }, responses: { 200: response(Paused), ...errors } }), async c => {
     // Stopping mail is never a lasting change, so a temporary agent token may do it.
     const a = actor(c, 'manage'), flowId = c.req.valid('param').id;
@@ -344,7 +346,7 @@ export function registerFlowActivation(app: App) {
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/versions/{version}', operationId: 'getFlowVersion', tags, security, summary: 'Get a flow version',
-    description: 'A version a person activated, as it was approved: its definition, digest, sender address and postal address, and each email it sends from its own copy, with its sender name, reply-to, sample subject and the source of each variable. getFlowVersionEmail renders one. Versions never change.',
+    description: 'A version a person activated, as it was approved: its definition, digest, sender address and postal address, and its own copy of each email, with its sender name, reply-to, sample subject and the source of each variable. getFlowVersionEmail renders one. Versions never change.',
     request: { params: VersionParams }, responses: { 200: response(FlowVersion), ...errors } }), async c => {
     const a = actor(c), { id: flowId, version } = c.req.valid('param');
     await findFlow(c.env.db, a.workspaceId, flowId);

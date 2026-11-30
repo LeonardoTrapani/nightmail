@@ -22,6 +22,20 @@ export const FLOW_LIMITS = {
    *  one short transaction an hour for each person waiting. */
   parkMs: 3_600_000,
 } as const;
+/**
+ * What getFlowSchema, simulateFlow and requestFlowActivation answer with (note), so that an agent building a flow does not
+ * tell its person that people will now get emails. The pull request that makes a send step send deletes this and what
+ * hangs on it:
+ * - note in those three answers and their schemas (routes.ts, activation.ts, schemas.ts);
+ * - sendsNothingYet (simulate.ts, routes.ts), so that simulateFlow answers sent and completed again, and would_send,
+ *   would_complete and onceSending in SimulationResult (schemas.ts);
+ * - pauseFlow's description and inFlight, and its 0 (activation.ts): email already queued still goes out, and is counted;
+ * - "does not send yet" in the stats and trace descriptions (observe.ts);
+ * - onceSending in api-field-names.ts, and the SDK (bun run sdk);
+ * - the assertions on all of these in api.acceptance.test.ts.
+ * requestFlowActivation's, createFlow's and getFlowVersion's descriptions say what stays true then, and may speak of sending.
+ */
+export const FLOW_SENDS_NOTHING_YET = 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.';
 export const FLOW_INPUT_LIMITS = {
   /** identifyContact calls per workspace per minute. */
   identifyPerMinute: 300,

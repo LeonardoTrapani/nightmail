@@ -9,9 +9,9 @@ import { utf8Bytes } from '../core/read-bounds.js';
 import { paginate } from '../audience/schemas.js';
 import { flows } from '../db/flows.js';
 import { estimatedMaxSends, flowExample, flowJsonSchema } from './definition.js';
-import { simulate } from './simulate.js';
+import { sendsNothingYet, simulate } from './simulate.js';
 import { flowDigest, validateDefinition } from './validate.js';
-import { FLOW_LIMITS } from './limits.js';
+import { FLOW_LIMITS, FLOW_SENDS_NOTHING_YET } from './limits.js';
 import { Flow, FlowDraftInput, FlowSchemaResult, FlowSummary, FlowValidation, SimulateInput, SimulationResult } from './schemas.js';
 import { findFlow, flowViews, manage, scoped, versionConflict, type FlowRow } from './store.js';
 import { registerFlowActivation } from './activation.js';
@@ -75,10 +75,10 @@ export function registerFlows(app: App) {
     responses: { 200: response(FlowSchemaResult), ...errors } }), c => {
     actor(c);
     const { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, flowsPerTrigger, pilotEnrollments } = FLOW_LIMITS;
-    return c.json({ schemaVersion: 1 as const, definition: flowJsonSchema(), limits: { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, activeFlowsPerEvent: flowsPerTrigger, pilotEnrollments }, example: flowExample() }, 200);
+    return c.json({ schemaVersion: 1 as const, definition: flowJsonSchema(), limits: { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, activeFlowsPerEvent: flowsPerTrigger, pilotEnrollments }, note: FLOW_SENDS_NOTHING_YET, example: flowExample() }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/flows', operationId: 'createFlow', tags, security, summary: 'Create a flow',
-    description: `Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and nothing is sent until a person approves it. A workspace keeps at most ${FLOW_LIMITS.flowsPerWorkspace} flows.`,
+    description: `Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and it goes live only when a person approves it. A workspace keeps at most ${FLOW_LIMITS.flowsPerWorkspace} flows.`,
     request: { headers: IdempotencyHeaders, body: json(FlowDraftInput) }, responses: { 201: response(Flow), ...errors } }), async c => {
     const a = manage(c), input = c.req.valid('json'), definition = boundedDraft(input.definition);
     // The key is claimed here, once the draft is bounded, not by the create middleware, which hashes a body before anything
@@ -131,7 +131,7 @@ export function registerFlows(app: App) {
     return c.json({ valid: !result.issues.length, issues: result.issues, estimatedMaxSends: result.definition ? estimatedMaxSends(result.definition) : 0 }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/flows/{id}/simulate', operationId: 'simulateFlow', tags, security, summary: 'Simulate a flow',
-    description: 'Run a flow’s draft for a made-up person on a simulated clock: each step’s time, what it does and the subject the person would get, from today’s published templates. Reads and changes nothing: no contact, event, email or limit is touched.',
+    description: 'Run a flow’s draft for a made-up person on a simulated clock: each step’s time, what it would do and the subject the person would get, from today’s published templates. Reads and changes nothing: no contact, event, email or limit is touched.',
     request: { params: IdParams, body: json(SimulateInput) }, responses: { 200: response(SimulationResult), ...errors } }), async c => {
     const a = actor(c), input = c.req.valid('json'), row = await findFlow(c.env.db, a.workspaceId, c.req.valid('param').id);
     if (input.revision !== row.revision) throw versionConflict(row.revision, String(input.revision));
@@ -143,7 +143,8 @@ export function registerFlows(app: App) {
       clock: input.clock, until: input.until, trigger: { properties: input.trigger?.properties ?? {} }, changes: input.changes ?? [],
       contact: { email: contact.email ?? 'lee@example.com', name: contact.name, properties: contact.properties ?? {}, tags: contact.tags ?? [], consent: contact.consent ?? 'subscribed', suppressed: contact.suppressed ?? false },
     });
-    return c.json({ digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress, checked.topics), timeline, truncated }, 200);
+    const told = sendsNothingYet(timeline);
+    return c.json({ note: told.note, dryRun: true as const, digest: await flowDigest(checked.definition, checked.templates, checked.postalAddress, checked.topics), timeline: told.timeline, truncated }, 200);
   });
   registerFlowActivation(app);
   registerFlowTestEmail(app);

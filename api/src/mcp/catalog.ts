@@ -238,7 +238,8 @@ const TAG_TOOLSET: Record<string, Toolset> = {
   Auth: 'admin', ApiKeys: 'admin', Settings: 'admin', Feedback: 'admin', Workspaces: 'admin', Billing: 'admin', Domains: 'admin', Regions: 'admin', Webhooks: 'admin', 'Inbound domains': 'admin',
 };
 // listEmailEvents and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
-const UNTRUSTED_READS = new Set(['listEmailEvents', 'listWebhookDeliveries', 'getWebhookDelivery', 'listEmails', 'getEmail', 'getEmailDetail', 'getEmailContent', 'previewEmail', 'listLogs', 'testRouting', 'testRules', 'getInboxMessage', 'listInboxMessages', 'getInboxAttachment', 'getInboundMessage', 'listInboundMessages', 'getInboundThread', 'listInboundThreads', 'getInboundAttachment', 'listInboundEvents', 'getFlowVersionEmail']);
+// Flows reads that return a template's text written in the workspace: a version's email, its copy and subjects, a simulated run's subjects.
+const UNTRUSTED_READS = new Set(['listEmailEvents', 'listWebhookDeliveries', 'getWebhookDelivery', 'listEmails', 'getEmail', 'getEmailDetail', 'getEmailContent', 'previewEmail', 'listLogs', 'testRouting', 'testRules', 'getInboxMessage', 'listInboxMessages', 'getInboxAttachment', 'getInboundMessage', 'listInboundMessages', 'getInboundThread', 'listInboundThreads', 'getInboundAttachment', 'listInboundEvents', 'getFlowVersionEmail', 'getFlowVersion', 'simulateFlow']);
 const INBOX_PERMISSIONS: Record<string, McpOperation['inbox']> = {
   createInboxFolder:'modify',updateInboxFolder:'modify',deleteInboxFolder:'modify',
   listInboxFolders:'read',getInboxChanges:'read',moveInboxMessage:'modify',copyInboxMessage:'modify',deleteInboxMessage:'modify',expungeInboxFolder:'modify',
@@ -247,6 +248,8 @@ const INBOX_PERMISSIONS: Record<string, McpOperation['inbox']> = {
 /** Better descriptions for directly published receiving tools, where the operation summary alone is thin. */
 // Bump INSTRUCTION_VERSION in mcp-session.ts for a new safety requirement, not a wording change.
 const DESCRIPTIONS: Record<string, string> = {
+  // A flow's test goes to one address the workspace owns, not an audience: the email-send wording does not fit it.
+  sendFlowTestEmail: 'Send one step\u2019s email from a flow\u2019s draft as a test, to one address the workspace owns (a member\u2019s or at a verified domain; 422 TEST_RECIPIENT_NOT_OWNED otherwise): one real email, transactional, untracked, no List-Unsubscribe. It shares the campaign tests\u2019 20 an hour, enrolls nobody and touches no contact. Confirm the address first.',
   sendFeedback: `Tell ${productName} what got in your way, or ask support about your workspace: what happened and what would have helped, with a request ID if you have one. Only message is needed. Filed for the ${productName} team. A question is answered by email to a person (behind this connection; for an API key, the workspace's owner), never through this tool, so don't wait or call again. One report per problem.`,
   updateWorkspaceSettings: 'Rename the workspace, set its focus (marketing, newsletter, developer, agents; the first leads) or its postal address (plain text, up to 6 lines and 300 characters, no HTML; null removes it). Campaigns and marketing sends show the address under Unsubscribe (CAN-SPAM); sendCampaign and scheduleCampaign refuse with POSTAL_ADDRESS_REQUIRED until it is set. Confirm the address with the user.',
   createNewsletter: 'Make a newsletter: a contact list with a sender. Pass name to create a new list, or listId to make an existing list one. Its issues are ordinary campaigns to that list: createCampaign with audience.listId set to the newsletter ID, then test and send it as any campaign. There are no issue operations.',

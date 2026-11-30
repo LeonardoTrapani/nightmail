@@ -59,7 +59,8 @@ const resources: Record<string, { label: string; actions: Record<string, string>
   newsletters: { label: 'Newsletters: lists with a sender; an issue is a campaign to the list (audience.listId)', actions: {
     list: 'listNewsletters', get: 'getNewsletter', create: 'createNewsletter', update: 'updateNewsletter', delete: 'deleteNewsletter',
   } },
-  flows: { label: 'Automations', actions: { identify: 'identifyContact', trackEvent: 'trackAppEvent', schema: 'getFlowSchema', create: 'createFlow', updateDraft: 'updateFlowDraft', list: 'listFlows', get: 'getFlow', validate: 'validateFlow', simulate: 'simulateFlow', requestActivation: 'requestFlowActivation', pause: 'pauseFlow', getVersion: 'getFlowVersion', versionEmail: 'getFlowVersionEmail', testEmail: 'sendFlowTestEmail', stats: 'getFlowStats', enrollments: 'listFlowEnrollments', enrollment: 'getFlowEnrollment' } },
+  // The safety facts in one line, as every connection's listing carries it.
+  flows: { label: 'Automations. validate, simulate: change nothing. testEmail: one real email to an owned address. requestActivation: activates nothing; a person confirms it in the dashboard. pause: stops new entries and steps', actions: { identify: 'identifyContact', trackEvent: 'trackAppEvent', schema: 'getFlowSchema', create: 'createFlow', updateDraft: 'updateFlowDraft', list: 'listFlows', get: 'getFlow', validate: 'validateFlow', simulate: 'simulateFlow', requestActivation: 'requestFlowActivation', pause: 'pauseFlow', getVersion: 'getFlowVersion', versionEmail: 'getFlowVersionEmail', testEmail: 'sendFlowTestEmail', stats: 'getFlowStats', enrollments: 'listFlowEnrollments', enrollment: 'getFlowEnrollment' } },
   segments: { label: 'Dynamic contact segments', actions: {
     list: 'listSegments', get: 'getSegment', create: 'createSegment', update: 'updateSegment', delete: 'deleteSegment', preview: 'previewSegment',
   } },

@@ -1141,7 +1141,7 @@ export const listFlows = <ThrowOnError extends boolean = false>(options?: Option
 /**
  * Create a flow
  *
- * Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and nothing is sent until a person approves it. A workspace keeps at most 20 flows.
+ * Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and it goes live only when a person approves it. A workspace keeps at most 20 flows.
  */
 export const createFlow = <ThrowOnError extends boolean = false>(options: Options<CreateFlowData, ThrowOnError>): RequestResult<CreateFlowResponses, CreateFlowErrors, ThrowOnError> => (options.client ?? client).post<CreateFlowResponses, CreateFlowErrors, ThrowOnError>({
     security: [
@@ -1245,7 +1245,7 @@ export const validateFlow = <ThrowOnError extends boolean = false>(options: Opti
 /**
  * Simulate a flow
  *
- * Run a flow’s draft for a made-up person on a simulated clock: each step’s time, what it does and the subject the person would get, from today’s published templates. Reads and changes nothing: no contact, event, email or limit is touched.
+ * Run a flow’s draft for a made-up person on a simulated clock: each step’s time, what it would do and the subject the person would get, from today’s published templates. Reads and changes nothing: no contact, event, email or limit is touched.
  */
 export const simulateFlow = <ThrowOnError extends boolean = false>(options: Options<SimulateFlowData, ThrowOnError>): RequestResult<SimulateFlowResponses, SimulateFlowErrors, ThrowOnError> => (options.client ?? client).post<SimulateFlowResponses, SimulateFlowErrors, ThrowOnError>({
     security: [
@@ -1272,7 +1272,7 @@ export const simulateFlow = <ThrowOnError extends boolean = false>(options: Opti
 /**
  * Request a flow activation
  *
- * Ask for a flow to start sending: its draft (activate), or its live version again after a pause (resumeVersion). This activates nothing: it makes a review an owner or admin confirms in the dashboard within 24 hours, at reviewUrl, and they confirm exactly the content its digest covers. A new request replaces an open one. A repeat with the same Idempotency-Key returns the same review.
+ * Ask for a flow to go live: its draft (activate), or its live version again after a pause (resumeVersion). This activates nothing: it makes a review an owner or admin confirms in the dashboard within 24 hours, at reviewUrl, and they confirm exactly the content its digest covers. A new request replaces an open one. A repeat with the same Idempotency-Key returns the same review.
  */
 export const requestFlowActivation = <ThrowOnError extends boolean = false>(options: Options<RequestFlowActivationData, ThrowOnError>): RequestResult<RequestFlowActivationResponses, RequestFlowActivationErrors, ThrowOnError> => (options.client ?? client).post<RequestFlowActivationResponses, RequestFlowActivationErrors, ThrowOnError>({
     security: [
@@ -1360,7 +1360,7 @@ export const approveFlowActivation = <ThrowOnError extends boolean = false>(opti
 /**
  * Pause a flow
  *
- * Stop a flow at once: nobody new enters and no step runs. Email already queued still goes out (inFlight). Pausing a paused flow answers the same; resuming needs a new review a person confirms.
+ * Stop a flow at once: nobody new enters, and steps not yet decided are held. Pausing a paused flow answers the same; resuming needs a new review a person confirms.
  */
 export const pauseFlow = <ThrowOnError extends boolean = false>(options: Options<PauseFlowData, ThrowOnError>): RequestResult<PauseFlowResponses, PauseFlowErrors, ThrowOnError> => (options.client ?? client).post<PauseFlowResponses, PauseFlowErrors, ThrowOnError>({
     security: [
@@ -1383,7 +1383,7 @@ export const pauseFlow = <ThrowOnError extends boolean = false>(options: Options
 /**
  * Get a flow version
  *
- * A version a person activated, as it was approved: its definition, digest, sender address and postal address, and each email it sends from its own copy, with its sender name, reply-to, sample subject and the source of each variable. getFlowVersionEmail renders one. Versions never change.
+ * A version a person activated, as it was approved: its definition, digest, sender address and postal address, and its own copy of each email, with its sender name, reply-to, sample subject and the source of each variable. getFlowVersionEmail renders one. Versions never change.
  */
 export const getFlowVersion = <ThrowOnError extends boolean = false>(options: Options<GetFlowVersionData, ThrowOnError>): RequestResult<GetFlowVersionResponses, GetFlowVersionErrors, ThrowOnError> => (options.client ?? client).get<GetFlowVersionResponses, GetFlowVersionErrors, ThrowOnError>({
     security: [

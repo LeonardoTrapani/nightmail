@@ -1245,6 +1245,10 @@ export type FlowSchema = {
         pilotEnrollments: number;
     };
     /**
+     * What this release does not do yet: tell the person you build the flow for.
+     */
+    note: string;
+    /**
      * The welcome flow: three emails, the second skipped for a person tagged upgraded.
      */
     example: {
@@ -1361,13 +1365,24 @@ export type FlowIssue = {
 
 export type FlowSimulation = {
     /**
+     * What this release does not do yet, and so how to read the timeline: tell the person you build the flow for.
+     */
+    note: string;
+    /**
+     * Always true: a simulation sends and changes nothing.
+     */
+    dryRun: true;
+    /**
      * What a person approving this draft would approve: the definition with today’s published templates and the postal address, as sha256 hex.
      */
     digest: string;
     timeline: Array<{
         at: string;
         node: string;
-        result: 'sent' | 'skipped' | 'waited' | 'completed' | 'exited' | 'not_enrolled';
+        /**
+         * would_send: an email this release does not send yet. would_complete: the end of a path that passes one.
+         */
+        result: 'would_send' | 'skipped' | 'waited' | 'completed' | 'would_complete' | 'exited' | 'not_enrolled';
         reason?: string;
         /**
          * The subject as this person would get it.
@@ -1376,6 +1391,10 @@ export type FlowSimulation = {
         templateId?: string;
         templateRevision?: number;
         nextAt?: string;
+        /**
+         * After the first email: the path once a send step sends. In this release the person is still waiting at that email.
+         */
+        onceSending?: true;
     }>;
     /**
      * The clock reached until before the run ended.
@@ -1485,6 +1504,10 @@ export type FlowActivationRequest = {
         perFlow24h: number;
     };
     estimatedReach: null;
+    /**
+     * What this release does not do yet, even once a person confirms: tell the person you build the flow for.
+     */
+    note: string;
 };
 
 export type FlowActivationInput = {
@@ -1509,7 +1532,7 @@ export type FlowPaused = {
      */
     held: number;
     /**
-     * Emails already queued, which still go out.
+     * Always 0: a send step does not send yet.
      */
     inFlight: number;
 };
@@ -1545,7 +1568,7 @@ export type FlowVersion = {
         perFlow24h: number;
     };
     /**
-     * The copy this version sends, kept when it was approved: later template changes do not reach it.
+     * This version’s own copy of each email, kept when it was approved: later template changes do not reach it.
      */
     emails: Array<{
         node: string;
