@@ -99,7 +99,7 @@ pub struct Settings {
     pub(super) public_url: String,
     /// NIGHTMAIL_BUILTIN_SEND_SCOPE=members.
     pub(super) members_only: bool,
-    /// OPERATOR_SLACK_WEBHOOK_URL is set: a daily limit also queues the operators' card. Its value is never read.
+    /// OPERATOR_SLACK_WEBHOOK_URL is set ([webhook]): a daily limit also queues the operators' card. Its value is not kept.
     pub(super) operator_card: bool,
     /// The policy's caps.firstWeek and headroom, as the operators' card reads the allowance with them.
     pub(super) first_week: i32,
@@ -246,6 +246,7 @@ impl Settings {
         {
             return Err(Invalid(SENDS));
         }
+        let operator_card = webhook(env)?;
         let whole = |value: &Value| value.as_i64().and_then(|n| i32::try_from(n).ok());
         let first_week = whole(&file["policy"]["caps"]["firstWeek"]).ok_or(Invalid(SENDS))?;
         let headroom = whole(&file["policy"]["headroom"]).ok_or(Invalid(SENDS))?;
@@ -258,9 +259,24 @@ impl Settings {
             limit_bytes,
             public_url: public.url,
             members_only,
-            operator_card: env("OPERATOR_SLACK_WEBHOOK_URL").is_some_and(|url| !url.is_empty()),
+            operator_card,
         }))
     }
+}
+
+/// Whether OPERATOR_SLACK_WEBHOOK_URL turns the operators' card on. Empty is unset. TypeScript (config.ts
+/// operatorAlerts) turns the card off for a value that is not a URL under https://hooks.slack.com/ of at most 2,048
+/// characters, and trims and parses what it takes; only the form it certainly takes as it is does here: that prefix and
+/// visible ASCII (every such value passes its check). Any other does not start, so the two never differ on it.
+fn webhook(env: &impl Fn(&str) -> Option<OsString>) -> Result<bool, Invalid> {
+    const NAME: &str = "OPERATOR_SLACK_WEBHOOK_URL";
+    let Some(url) = text(env, NAME)?.filter(|url| !url.is_empty()) else {
+        return Ok(false);
+    };
+    let plain = url.starts_with("https://hooks.slack.com/")
+        && url.len() <= 2048
+        && url.bytes().all(|b| b.is_ascii_graphic());
+    if plain { Ok(true) } else { Err(Invalid(NAME)) }
 }
 
 /// A lab build's own rule: it starts only where nothing can be a deployment's. Its public URLs and its database are this

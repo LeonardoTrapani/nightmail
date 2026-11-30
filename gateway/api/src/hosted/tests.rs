@@ -564,8 +564,44 @@ fn each_rendered_setting_changes_the_policy_as_typescript_renders_it() {
         let settings = with(&[("JEV_MESSAGE_LIMIT_BYTES", Some(written))]);
         assert_eq!(settings.unwrap().unwrap().limit_bytes, bytes, "{written}");
     }
-    let empty = with(&[("OPERATOR_SLACK_WEBHOOK_URL", Some(""))]);
-    assert!(!empty.unwrap().unwrap().operator_card);
+    // The operators' card: off unset or empty, on for the form TypeScript certainly takes, and no start for any other.
+    const HOOK: &str = "https://hooks.slack.com/";
+    let card = |value: Option<&str>| {
+        let settings = with(&[("OPERATOR_SLACK_WEBHOOK_URL", value)]);
+        settings.map(|settings| settings.unwrap().operator_card)
+    };
+    let of = |length: usize| format!("{HOOK}{}", "x".repeat(length - HOOK.len()));
+    for off in [None, Some("")] {
+        assert_eq!(card(off), Ok(false));
+    }
+    for on in [
+        HOOK.to_owned(),
+        of(2048),
+        format!("{HOOK}services/T0/B0/x?a=%20#~!'<>^`{{|}}"),
+    ] {
+        assert_eq!(card(Some(&on)), Ok(true), "{on}");
+    }
+    for other in [
+        "https://hooks.slack.com".to_owned(),
+        "https://hooks.slack.com.example/x".to_owned(),
+        "https://example.com/hooks.slack.com/".to_owned(),
+        "http://hooks.slack.com/x".to_owned(),
+        "HTTPS://hooks.slack.com/x".to_owned(),
+        "https://hooks.slack.com:443/x".to_owned(),
+        "off".to_owned(),
+        " ".to_owned(),
+        of(2049),
+        format!(" {HOOK}x"),
+        format!("{HOOK}x "),
+        format!("{HOOK}a b"),
+        format!("{HOOK}a\tb"),
+        format!("{HOOK}x\n"),
+        format!("{HOOK}\u{7f}"),
+        format!("{HOOK}é"),
+    ] {
+        let refused = Err(Invalid("OPERATOR_SLACK_WEBHOOK_URL"));
+        assert_eq!(card(Some(&other)), refused, "{other:?}");
+    }
 }
 
 /// A classifier configuration Rust does not screen under starts, and owns nothing; one TypeScript refuses does not start.
