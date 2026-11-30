@@ -12,14 +12,20 @@ const ERASING = 'nightmail.erasing_workspace';
  */
 export async function eraseWorkspaceFlows(tx: DbExecutor, workspaceId: string) {
   await tx.execute(sql`SELECT set_config(${ERASING}, ${workspaceId}, true)`);
-  for (const table of ['flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities'])
+  for (const table of ['flow_step_runs', 'flow_enrollments', 'flow_people', 'flow_workspace_usage', 'flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities'])
     await tx.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE workspace_id = ${workspaceId}`);
 }
 
 /**
  * Deleting a contact erases what flows hold about them: their external ID, their tags, the stored answers to requests
- * about them and their app events. Called in deleteContact's transaction, with the contact locked, whether flows are on or not (the tables may
- * hold rows from a time they were on). The contact's consent and suppression stay on its row.
+ * about them, their app events, and their enrollments with every step. Called in deleteContact's transaction, with the
+ * contact locked. Housekeeping: it runs whatever NIGHTMAIL_FLOWS says, since the tables may hold rows from a time flows
+ * were on. What stays, and why:
+ * - the record that they entered each flow (flow_people: the workspace, the flow, the contact's id and when; nothing
+ *   else), so a contact deleted and later restored (an import revives the retained row) never goes through the same
+ *   flow again. It goes with the workspace, or once the contact's row itself is gone (retention, maintenance.ts);
+ * - the pilot enrollments they used, never given back;
+ * - the contact's consent and suppression, on its row.
  */
 export async function eraseContactFlowData(tx: DbExecutor, workspaceId: string, contactId: string) {
   await tx.execute(sql`DELETE FROM audience_contact_identities WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}`);
@@ -31,4 +37,9 @@ export async function eraseContactFlowData(tx: DbExecutor, workspaceId: string, 
   await tx.execute(sql`DELETE FROM flow_input_receipts WHERE ctid IN (SELECT ctid FROM flow_input_receipts WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId} FOR UPDATE NOWAIT)`);
   // An event being recorded holds this contact FOR SHARE (events.ts), so it is stored before this runs, and goes too.
   await tx.execute(sql`DELETE FROM flow_events WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}`);
+  // Every transaction that locks these rows holds this contact first (FOR SHARE: an entry, and each of the runner's), so
+  // with the contact locked for the deletion none is under way: these wait for nothing and leave nothing behind. One
+  // that comes after sees the contact deleted and its rows gone.
+  await tx.execute(sql`DELETE FROM flow_step_runs WHERE workspace_id = ${workspaceId} AND enrollment_id IN (SELECT id FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId})`);
+  await tx.execute(sql`DELETE FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}`);
 }

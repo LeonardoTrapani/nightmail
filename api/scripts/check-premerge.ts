@@ -488,6 +488,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
     import('../src/auth/notices.js').then(m => ['api/src/auth/notices.ts', m.accountNoticeJobs] as const),
     import('../src/auth/signups.js').then(m => ['api/src/auth/signups.ts', m.signupJobs] as const),
     import('../src/ses/byo/regional.js').then(m => ['api/src/ses/byo/regional.ts', m.regionalByoJobs] as const),
+    import('../src/flows/runner.js').then(m => ['api/src/flows/runner.ts', m.flowJobs] as const),
   ]);
   for (const [file, map] of registries) for (const type of Object.keys(map)) record(type, file);
   for (const [type, file] of [...types.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {

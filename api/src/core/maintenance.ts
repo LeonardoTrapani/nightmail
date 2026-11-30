@@ -381,6 +381,10 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     expired('flow_events', 'flow_events', at('received_at'), sql`received_at < now() - interval '30 days'`),
     // At most eight rows a workspace and no index on day: taken in no particular order.
     expired('flow_input_usage', 'flow_input_usage', at('day'), sql`day < (now() AT TIME ZONE 'UTC')::date - 7`, { unordered: true }),
+    // The record that a contact entered a flow outlives its deletion (src/flows/erase.ts) and goes once the contact's own
+    // row is gone (nothing in the product removes one today). Housekeeping: like every retention step it runs whatever
+    // NIGHTMAIL_FLOWS says, since the table may hold rows from a time flows were on. Taken in no particular order.
+    expired('flow_people_orphaned', 'flow_people', at('first_entry_at'), sql`NOT EXISTS (SELECT FROM audience_contacts c WHERE c.workspace_id = flow_people.workspace_id AND c.id = flow_people.contact_id)`, unordered),
     // Flow activation reviews (src/flows/activation.ts) go 30 days after they were confirmed, replaced or expired; an open one stays.
     expired('flow_reviews', 'flow_reviews', sql`(coalesce(consumed_at, expires_at))`, sql`(coalesce(consumed_at, expires_at)) < now() - interval '30 days'`),
     { name: 'audience_list_counts', size: Infinity, statement: foldListCounts },

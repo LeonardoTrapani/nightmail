@@ -101,7 +101,7 @@ type Scenario = { workspace: string; kind: 'shared' | 'byo'; poolTier: string | 
   /** The refusal send_admission answers, in the precheck or only in the admission; the eligibility statement's rows; statements that throw. */
   decision?: { at: 'precheck' | 'admission'; value: J }; ineligible?: { at: 'eligibility' | 'admission'; rows: J[] }; failOn?: string[];
   /** An approval-backed key (the credential's grant_id) or an agent token (token): the grant statement's row, or null for none. */
-  grant?: { id: string | null; row: J | null }; token?: string; permissions?: string[]; domains?: string[]; used?: number };
+  grant?: { id: string | null; row: J | null }; token?: string; tokenGone?: boolean; permissions?: string[]; domains?: string[]; used?: number };
 const AGENT_TOKEN_ID = 'agt_' + 'f1'.repeat(16), GRANT_KEY = 'fixture_approval';
 const KEY_ID = 'key_hostedfixture', PERMISSIONS = ['send'], DOMAINS: string[] = [];
 const ACCOUNT = (config: Config) => config.platformAccount ?? '000000000000';
@@ -158,7 +158,7 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
         case 'credential': case 'credential-key': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, key_id: KEY_ID, permissions: s.permissions ?? PERMISSIONS, domains: s.domains ?? DOMAINS, grant_id: s.grant?.id ?? null, agent_setup: false,
           expires_at: null, revoked_at: null, revoked_via: null, ended: false, max_requests: config.apiRateLimitPerMinute, used: s.used ?? 1 }] };
         case 'grant': case 'grant-agent-token': return { rows: s.grant?.row ? [s.grant.row] : [] };
-        case 'credential-agent-token': return { rows: [{ id: AGENT_TOKEN_ID, workspace_id: s.workspace, key_id: 'mcp_' + GRANT_KEY, max_requests: config.apiRateLimitPerMinute, used: s.used ?? 1 }] };
+        case 'credential-agent-token': return { rows: s.tokenGone ? [] : [{ id: AGENT_TOKEN_ID, workspace_id: s.workspace, key_id: 'mcp_' + GRANT_KEY, max_requests: config.apiRateLimitPerMinute, used: s.used ?? 1 }] };
         case 'claim': return { rows: [{ state: null }] };
         case 'precheck': return { rows: [{ s: decided(policy()), probation: s.probation }] };
         case 'admission': case 'admission-counted': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, permissions: PERMISSIONS, domains: DOMAINS, used: 0, max_requests: 0, s: decided(policy()), ineligible: s.ineligible?.at === 'admission' ? s.ineligible.rows : null, max_send_rate: 14 }] };
@@ -426,10 +426,11 @@ async function grantRuns(stage: Stage) {
   await record('no row, an invalid body, key', true, none(), '{'); await record('no row, over the minute budget, key', true, none({ used: config.apiRateLimitPerMinute + 1 })); await record('no row, a duplicate whose key is held (uncharged), key', true, none({ used: null as unknown as number }));
   await record('the grant statement fails, key', true, approval('owner', all, { failOn: ['grant'] })); await record('owner, reject, key', true, approval('owner', all, { decision: { at: 'precheck', value: dayLimit() } }));
   const ordinary = await record('an ordinary key, key', true, () => ({}));
-  const token = (permissions: string[], domains: string[] = []) => createAgentToken(config, { id: AGENT_TOKEN_ID, grant: 'mcp_' + GRANT_KEY, permissions: permissions as ('read' | 'send' | 'manage')[], domains, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const token = (permissions: string[], domains: string[] = []) => createAgentToken(config, { id: AGENT_TOKEN_ID, grant: 'mcp_' + GRANT_KEY, permissions: permissions as ('read' | 'send' | 'manage')[], domains, expiresAt: '2099-01-01T00:00:00.000Z' });
   const sendToken = await token(['send']), readToken = await token(['read']), manageToken = await token(['manage']), agent = (value: string, role: string, permissions: string[] | null) => (workspace: string) => ({ token: value, grant: { id: null, row: permissions && row(workspace, role, permissions) } });
   await record('agent token, owner, no key', false, agent(sendToken, 'owner', all)); await record('agent token, owner, key', true, agent(sendToken, 'owner', all)); await record('agent token, member, key', true, agent(sendToken, 'member', all)); await record('agent token, no row, key', true, agent(sendToken, 'owner', null));
   await record('agent token without send, owner, key', true, agent(readToken, 'owner', all)); await record('agent token with manage, the approval without it, key', true, agent(manageToken, 'member', all)); await record('agent token over the minute budget, key', true, w2 => ({ ...agent(sendToken, 'owner', all)(w2), used: config.apiRateLimitPerMinute + 1 }));
+  for (const key of [false, true]) await record('agent token, its credential row gone (revoked or expired), ' + (key ? 'key' : 'no key'), key, w2 => ({ ...agent(sendToken, 'owner', all)(w2), tokenGone: true }));
   // What later statements carry, with the run's own values held: the same as an ordinary key's but for the agent token's actor.
   const later = (label: string, workspace: string) => {
     const digest = /"digest":"[0-9a-f]{64}"/g, at = params[label]!.findIndex(s => s.name === 'claim');
@@ -1055,17 +1056,15 @@ function requestFacts(m: Awaited<ReturnType<typeof measureClassifier>>) {
 // Each body is the HTTP 200 answer of a real run (Jev alone). A body is text (its UTF-8 bytes), bytes, or a recipe (pieces, each
 // text repeated), which every body over 2 KiB must be.
 type Piece = [text: string, times: number];
-// appended: a row of the second half of parseRows, written without text (its hex is the body).
-type ParseRow = { name: string; body: string | Buffer | Piece[]; appended?: boolean };
+type ParseRow = { name: string; body: string | Buffer | Piece[] };
 const bytesOf = (body: ParseRow['body']) => typeof body === 'string' ? Buffer.from(body) : Array.isArray(body) ? Buffer.concat(body.map(([text, times]) => Buffer.from(text.repeat(times)))) : body;
 /** The exact decimal digits of k / 2^e, for 0 <= k / 2^e < 10 (the rounding rows' halfway points). */
 function exactDecimal(k: bigint, e: number) { const digits = (k * 5n ** BigInt(e)).toString().padStart(e + 1, '0'); return digits.slice(0, digits.length - e) + '.' + digits.slice(digits.length - e); }
 const parseAliases: Record<string, string> = {};
 function parseRows(): ParseRow[] {
   // Two groups may reach the same bytes: the first name stays and the other is listed as its alias.
-  const rows: ParseRow[] = [], had = new Map<string, string>(), add = (name: string, body: ParseRow['body']) => { const hex = bytesOf(body).toString('hex'), first = had.get(hex); if (first === undefined) { had.set(hex, name); rows.push({ name, body, appended }); } else if (first !== name) parseAliases[name] = first; };
+  const rows: ParseRow[] = [], had = new Map<string, string>(), add = (name: string, body: ParseRow['body']) => { const hex = bytesOf(body).toString('hex'), first = had.get(hex); if (first === undefined) { had.set(hex, name); rows.push({ name, body }); } else if (first !== name) parseAliases[name] = first; };
   for (const k of Object.keys(parseAliases)) delete parseAliases[k];
-  let appended = false;
   const raw = (...parts: (string | number[])[]) => Buffer.concat(parts.map(x => typeof x === 'string' ? Buffer.from(x) : Buffer.from(x)));
   const V = harm('0.1'), K = '"answers":{"harm":{"noul":0.1}}', beside = (x: string) => '{' + x + ',' + K + '}', value = (s: string) => beside('"x":' + s);
   // Whitespace: space, tab, LF and CR only.
@@ -1201,7 +1200,6 @@ function parseRows(): ParseRow[] {
   add('size: exactly the cap, one long string', [['{"x":"', 1], ['p', fill(0)], ['",' + K + '}', 1]]); add('size: one byte under the cap', [['{"x":"', 1], ['p', fill(1)], ['",' + K + '}', 1]]); add('size: exactly the cap, trailing spaces', [[V, 1], [' ', CAP - V.length]]); add('size: exactly the cap, leading spaces', [[' ', CAP - V.length], [V, 1]]);
   add('size: exactly the cap, escapes', [['{"x":"', 1], ['\\n', Math.floor(fill(0) / 2)], ['p', fill(0) % 2], ['",' + K + '}', 1]]); add('size: exactly the cap, the score last and cut', [['{"x":"', 1], ['p', fill(-1)], ['",' + K, 1]]); add('size: one byte over the cap', [['{"x":"', 1], ['p', fill(-1)], ['",' + K + '}', 1]]); add('size: 2,000 digits in the score', [['{"answers":{"harm":{"noul":0.', 1], ['1', 2000], ['}}}', 1]]);
   // ----- More rows, appended: what a hand-written reader gets wrong (numbers, strings and escapes first) -----
-  appended = true;
   const twice = (n: string) => { add('number: ' + n, harm(n)); add('number beside: ' + n, value(n)); };
   // Exponents past 32 and 64 bits (a wrapping or saturating exponent reads some of these as a score).
   for (const n of ['1e2147483647', '1e2147483648', '1e4294967295', '1e4294967296', '1e9223372036854775808', '1e18446744073709551616', '1e-2147483648', '1e-2147483649', '1e-4294967296', '1e-18446744073709551616', '-1e4294967296', '-1e-4294967296', '0.1e4294967297', '7e4294967295', '7e-4294967297', '7e18446744073709551615', '0e4294967296', '0e-4294967296', '0e99999999999999999999', '-0.0e99999999999999999999', '-0e-99999999999999999999', '0.000e-99999999999999999999']) twice(n);
@@ -1301,7 +1299,7 @@ async function parseTable(prod: Config) {
       const line = run.logs.find(l => l.code === 'CONTENT_SCREEN_CALL'), verdict = rowsOf(run)?.[0]?.snapshot.screenVerdict, mail = outcomeOf(run);
       if (mail !== (!ok ? 'held' : noul >= jev.threshold ? 'rejected' : 'passed')) throw new Error(label + ': the mail is ' + mail);
       const row: J = { name: spec.name, outcome: call!.outcome, parses };
-      if (recipe) Object.assign(row, { recipe, sha256: createHash('sha256').update(body).digest('hex'), length: body.length }); else { row.hex = hex; if (!spec.appended && Buffer.from(text).equals(body)) row.text = text; }
+      if (recipe) Object.assign(row, { recipe, sha256: createHash('sha256').update(body).digest('hex'), length: body.length }); else row.hex = hex;
       const validUtf8 = Buffer.from(text).equals(body);
       if (!validUtf8) row.invalidUtf8 = true;
       if (parses) { const t = parseTraits(text); if (t.depth >= 100) row.depth = t.depth; if (t.overflow) row.overflow = true; if (t.loneSurrogate) row.loneSurrogate = true; }
@@ -1324,7 +1322,7 @@ async function parseTable(prod: Config) {
   return { rows, table: {
     fields: {
       about: 'how TypeScript reads a classifier answer: each row is the body of an HTTP 200 answer, sent through the real code path with Jev alone (the send of responses.requestBody, no Idempotency-Key); outcome is the call record\'s. The generator works out JSON.parse(Buffer.from(hex, "hex").toString()), parsed?.answers?.harm?.noul and parsed?.model apart from the run and checks that the run agrees. These runs\' requests are checked but not counted in request.classifiers.*.sent.requests',
-      hex: 'the body\'s bytes; absent with a recipe', text: 'the body as text, when it is valid UTF-8 (a leading BOM is kept in it) and there is no recipe; left out, to keep the file small, on every row after "size: 2,000 digits in the score", whose hex is the body', recipe: 'for bodies over 2 KiB and the nesting rows: [[text, times], ...], the body being each text repeated times times, in order, as UTF-8; sha256 (of the bytes) and length (bytes) come with it and the generator checks that the recipe rebuilds the bytes',
+      hex: 'the body\'s bytes; absent with a recipe', recipe: 'for bodies over 2 KiB and the nesting rows: [[text, times], ...], the body being each text repeated times times, in order, as UTF-8; sha256 (of the bytes) and length (bytes) come with it and the generator checks that the recipe rebuilds the bytes',
       outcome: 'ok or invalid; an invalid answer holds the mail', parses: 'whether JSON.parse accepts the decoded text (from the expression; the run cannot tell a text that does not parse from one that parses without a score)',
       score: 'ok rows: the score as the run stored it, a JSON number, and scoreText the shortest string that reads back to it; a score of -0 is valid and stored as 0 (JSON.stringify), so both are 0', model: 'ok rows: the model the verdict names (the answer\'s, or the configured one)', mail: 'ok rows: passed, or rejected when score >= the Jev threshold (0.7, reject mode)',
       traits: 'on rows that parse: depth (nested containers, from 100 up), overflow (a number literal past the double range), loneSurrogate (a string or key with one after unescaping); invalidUtf8 (any row: the bytes are not valid UTF-8, which TypeScript reads as U+FFFD)',
@@ -1420,7 +1418,7 @@ function decisions(builtinHost: string, caps: Record<'members' | 'anyone', { per
   for (const k of [999, 1000, 1000000]) { add('RAMP_LIMIT_REACHED', 'now, ' + k + ' fit', { scheduled: false, step: 5, steps: 5, cap: k, used: 0, fits: k, marketing: k + 1, backlog: null, budget: null, resetAt: at, retryAfter: 3600 }); add('RAMP_LIMIT_REACHED', 'scheduled, over the step of ' + k, { scheduled: true, step: 3, steps: 5, cap: k, used: 0, fits: k, marketing: k + 1, backlog: 0, budget: 24 * k, resetAt: at, retryAfter: 60 });
     if (k !== 1000000) add('RAMP_LIMIT_REACHED', 'scheduled, a backlog of ' + k, { scheduled: true, step: 3, steps: 5, cap: k, used: 0, fits: k, marketing: 1, backlog: k, budget: k, resetAt: at, retryAfter: 60 }); add('SCHEDULED_EMAIL_LIMIT_EXCEEDED', 'a limit of ' + k, { cap: k }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'an override of ' + k, { cap: k }); }
   add('RAMP_LIMIT_REACHED', 'now, what is asked fits', { scheduled: false, step: 1, steps: 5, cap: 250, used: 0, fits: 250, marketing: 250, backlog: null, budget: null, resetAt: at, retryAfter: 60 }, { defensive: 'the SQL answers it only when more is asked than fits' });
-  for (const [n, retryAfter] of [['0', 0], ['a fraction', 0.2], ['negative', -5]] as const) add('RAMP_LIMIT_REACHED', 'now, retry after ' + n, { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: at, retryAfter }, { defensive: 'the SQL answers a whole number of at least 1' });
+  for (const [n, retryAfter] of [['0', 0], ['a fraction', 0.2], ['negative', -5], ['1.2', 1.2], ['1.0', 1.0], ['2.0', 2.0], ['59.999', 59.999]] as const) add('RAMP_LIMIT_REACHED', 'now, retry after ' + n, { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: at, retryAfter }, { defensive: 'the SQL answers a whole number of at least 1' });
   add('RAMP_LIMIT_REACHED', 'now, retry after a day', { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: at, retryAfter: 86400 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'an override of none', { cap: 0 });
   // The other send scope, whose numbers and words the built-in refusals take from the configuration.
   for (const window of ['minute', 'day'] as const) add('BUILTIN_DOMAIN_LIMIT', window + ', anyone scope', { ...host, window, cap: window === 'minute' ? caps.anyone.perMinute : caps.anyone.perDay, resetAt: at }, { body: own, scope: 'anyone' });

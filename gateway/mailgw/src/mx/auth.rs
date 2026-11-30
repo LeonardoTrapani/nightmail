@@ -862,6 +862,17 @@ pub mod tests {
     async fn check(records: &[(&str, &str)], message: &str) -> [String; 3] {
         check_from(records, message, "ann@example.org", "mail.example.org").await
     }
+    /// As check, and the resolver isn't asked for anything: no record without an answer is waited for.
+    async fn check_unasked(records: &[(&str, &str)], message: &str) -> [String; 3] {
+        let (socket, auth) = auth(Zone::new(records), SMALL);
+        let stored = stored(message.as_bytes()).await;
+        let envelope = envelope("ann@example.org", "mail.example.org");
+        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        socket.set_nonblocking(true).unwrap();
+        let asked = socket.recv_from(&mut [0; 512]).unwrap_err();
+        assert_eq!(asked.kind(), std::io::ErrorKind::WouldBlock);
+        names(&verdicts)
+    }
     async fn check_from(
         records: &[(&str, &str)],
         message: &str,
@@ -1077,10 +1088,8 @@ pub mod tests {
             assert_eq!(check(&records, message).await, expected, "{records:?}");
         }
         // Where the answer doesn't depend on it, its key isn't asked for.
-        let started = Instant::now();
-        let verdicts = check(&[silent, REJECT], &valid).await;
+        let verdicts = check_unasked(&[silent, REJECT], &valid).await;
         assert_eq!(verdicts, ["GRAY", "GRAY", "FAIL"]);
-        assert!(started.elapsed() < TRY);
         // The first that verifies is enough, but only so many are tried.
         let others = |count| {
             let bad = "DKIM-Signature: v=1; a=ed25519-sha256; d=no.example; s=s; h=from; bh=AA==; b=AA==\r\n";
@@ -1090,9 +1099,7 @@ pub mod tests {
         assert_eq!(check(&[public], &others(SIGNATURES)).await[2], "FAIL");
         let after = valid.replace(MESSAGE, &key.sign("slow.example", SIGNED, MESSAGE));
         let records = [public, ("s._domainkey.slow.example", "silent")];
-        let started = Instant::now();
-        assert_eq!(check(&records, &after).await, ["GRAY"; 3]);
-        assert!(started.elapsed() < TRY);
+        assert_eq!(check_unasked(&records, &after).await, ["GRAY"; 3]);
     }
     #[tokio::test]
     async fn a_signature_that_cannot_be_parsed_is_not_a_verdict() {
@@ -1367,10 +1374,11 @@ pub mod tests {
         }
         // It isn't asked for when the domain itself has signed, and then it can't hold up the verdict.
         let both = key.sign("example.org", SIGNED, &child);
-        let started = Instant::now();
         let records = [silent, REJECT, (KEY, key.record.as_str())];
-        assert_eq!(check(&records, &both).await, ["GRAY", "PASS", "PASS"]);
-        assert!(started.elapsed() < TRY);
+        assert_eq!(
+            check_unasked(&records, &both).await,
+            ["GRAY", "PASS", "PASS"]
+        );
         // A match that fails stays a failure next to a child that passes.
         let both = both.replace("d=example.org; s=s;", "d=example.org; s=no;");
         assert_eq!(
@@ -1492,6 +1500,28 @@ pub mod tests {
             );
         }
     }
+    /// How many times as long checking these messages takes as checking an ordinary one with a header as long as theirs
+    /// may be. Each is the least of a few attempts in turn, and of more while that is too much: a busy machine slows down
+    /// both, and not every attempt, while work that is too much takes too long every time.
+    async fn times(work: impl AsyncFn()) -> f64 {
+        let line = format!("X: {}\r\n", "x".repeat(500));
+        let ordinary = line.repeat((HEADER - 4_096) / line.len()) + MESSAGE;
+        let (mut least, mut usual) = (Duration::MAX, Duration::MAX);
+        let begun = std::time::Instant::now();
+        for attempt in 0.. {
+            let settled = attempt >= 5 && least < 10 * usual;
+            if settled || attempt >= 5 && begun.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            let started = std::time::Instant::now();
+            assert_eq!(check(&[SPF_OK, REJECT], &ordinary).await[2], "PASS");
+            usual = usual.min(started.elapsed());
+            let started = std::time::Instant::now();
+            work().await;
+            least = least.min(started.elapsed());
+        }
+        least.div_duration_f64(usual)
+    }
     #[tokio::test]
     async fn a_header_of_too_many_fields_fails() {
         let key = Key::new();
@@ -1502,12 +1532,15 @@ pub mod tests {
         // The signature and the message's own four are among them.
         let header = |fields: usize| signature.clone() + &"X: y\r\n".repeat(fields - 5) + MESSAGE;
         assert_eq!(check(&records, &header(FIELDS)).await, ["PASS"; 3]);
-        let started = Instant::now();
-        let verdicts = check(&records, &header(FIELDS + 1)).await;
-        assert_eq!(verdicts, ["PASS", "FAIL", "FAIL"]);
+        let more = header(FIELDS + 1);
         let small = "a:\n".repeat((HEADER - 4_096) / 3) + MESSAGE;
-        assert_eq!(check(&records, &small).await, ["PASS", "FAIL", "FAIL"]);
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let took = times(async || {
+            for message in [&more, &small] {
+                assert_eq!(check(&records, message).await, ["PASS", "FAIL", "FAIL"]);
+            }
+        });
+        let took = took.await;
+        assert!(took < 10.0, "{took}");
     }
     #[tokio::test]
     async fn a_hostile_header_takes_little_time() {
@@ -1554,11 +1587,12 @@ pub mod tests {
             assert!(signatures.len() + parsed.errors().len() <= 2 * SIGNATURES);
             assert!(parsed.dkim2_signatures().len() <= 2 * SIGNATURES);
             assert!(signatures.iter().all(|s| s.value.len() <= FIELD));
-            let started = Instant::now();
-            let verdicts = check(&records, &(header + MESSAGE)).await;
-            let took = started.elapsed();
-            assert_eq!(verdicts, ["PASS", dkim, "PASS"]);
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            let message = header + MESSAGE;
+            let took = times(async || {
+                assert_eq!(check(&records, &message).await, ["PASS", dkim, "PASS"]);
+            });
+            let took = took.await;
+            assert!(took < 10.0, "{took}");
         }
         let from = format!("From: {}\r\n", "a@example.org,".repeat(30_000));
         let message = MESSAGE.replace("From: Ann <ann@example.org>\r\n", &from);
@@ -1609,10 +1643,8 @@ pub mod tests {
             (vec![strict, slow], &valid, "FAIL"),
         ] {
             let records = [records, silent.clone()].concat();
-            let started = Instant::now();
-            let verdicts = check(&records, message).await;
+            let verdicts = check_unasked(&records, message).await;
             assert_eq!(verdicts, ["GRAY", "GRAY", dmarc]);
-            assert!(started.elapsed() < TRY);
         }
     }
     #[tokio::test]
@@ -1647,19 +1679,18 @@ pub mod tests {
         let wrong = Key::new();
         let wrong = (KEY, wrong.record.as_str());
         let reporting = sign(key.signer("example.org", SIGNED).reporting(true));
-        let started = Instant::now();
-        assert_eq!(check(&[record, report], &reporting).await[1], "PASS");
-        assert_eq!(check(&[wrong, report], &reporting).await[1], "FAIL");
-        assert_eq!(check(&[report], &reporting).await[1], "FAIL");
+        let unasked = check_unasked;
+        assert_eq!(unasked(&[record, report], &reporting).await[1], "PASS");
+        assert_eq!(unasked(&[wrong, report], &reporting).await[1], "FAIL");
+        assert_eq!(unasked(&[report], &reporting).await[1], "FAIL");
         let changed = reporting.replace("hello", "hullo");
-        assert_eq!(check(&[record, report], &changed).await[1], "FAIL");
+        assert_eq!(unasked(&[record, report], &changed).await[1], "FAIL");
         for atps in ["example.org", "other.example"] {
             let message = sign(key.signer("example.org", SIGNED).atps(atps));
             let asked = format!("example.org._atps.{atps}");
             let records = [record, (asked.as_str(), "silent")];
-            assert_eq!(check(&records, &message).await[1], "FAIL");
+            assert_eq!(check_unasked(&records, &message).await[1], "FAIL");
         }
-        assert!(started.elapsed() < TRY);
     }
     #[tokio::test]
     async fn a_signature_covers_so_many_fields_and_so_long() {

@@ -634,6 +634,8 @@ export default {
       }
       if (runtime.config.abuseMonitoring) try { await (await import('./operator/abuse/monitor.js')).seedAbuseStages(runtime); }
       catch { core.log('warn',{code:'ABUSE_STAGE_SEED_FAILED'}); }
+      // Flows: a tick for each workspace with a due step and no live earlier one, before the drain below runs it. Off, never called.
+      if (runtime.config.flows) try { await (await core.wrapModuleLoad(() => import('./flows/runner.js'))).seedFlowTicks(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'FLOW_TICK_SEED_FAILED' }); }
       // Minute cron: recover orchestration jobs whose wake was lost. A failing lane skips neither the others nor the steps below.
       const follow = async (lane: string, run: () => Promise<unknown>) => { try { await run(); } catch (error) { core.logError(error, { code: 'FOLLOW_DUE_JOBS_FAILED', lane }); } };
       await follow('work', () => followDueJobs(runtime, () => drainJobs(runtime, 100, concurrency, 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work'));

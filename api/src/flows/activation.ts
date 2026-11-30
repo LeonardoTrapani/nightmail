@@ -24,6 +24,7 @@ import { bindValues } from './engine.js';
 import { flowDigest, validateDefinition, type FlowTemplateCopy, type FlowTopic } from './validate.js';
 import { FLOW_LIMITS } from './limits.js';
 import { findFlow, linkOriginNow, manage, reviewUrl, scoped, stepEmail, stepFooter, versionConflict, type FlowRow } from './store.js';
+import { armFlowTick } from './runner.js';
 
 const tags = ['Flows'];
 // The review and its confirmation are a person's, in the dashboard: no API key, agent token or MCP sign-in has a scheme here.
@@ -97,10 +98,9 @@ function dollars(uc: bigint) {
   const whole = uc / 100_000_000n, frac = (uc % 100_000_000n).toString().padStart(8, '0').replace(/0+$/, '').padEnd(2, '0');
   return `${whole}.${frac}`;
 }
-const limitsOf = (def: FlowDefinition) => {
+const limitsOf = (def: FlowDefinition, used: number) => {
   const sendsPerEnrollment = estimatedMaxSends(def), maxSends = FLOW_LIMITS.pilotEnrollments * sendsPerEnrollment;
-  // Enrollment comes with sending: until then nobody is enrolled.
-  return { enrollments: { cap: FLOW_LIMITS.pilotEnrollments, used: 0 }, sendsPerEnrollment, maxSends, maxSpend: dollars(BigInt(maxSends) * RATES.emailUc) };
+  return { enrollments: { cap: FLOW_LIMITS.pilotEnrollments, used }, sendsPerEnrollment, maxSends, maxSpend: dollars(BigInt(maxSends) * RATES.emailUc) };
 };
 /** A step's values with its literals and fallbacks only: what anyone without a property gets. */
 const sampleValues = (step: FlowSendStep) => Object.fromEntries(Object.entries(step.variables).map(([name, binding]) => [name, 'literal' in binding ? binding.literal : binding.fallback]));
@@ -117,6 +117,12 @@ function emailView(step: FlowSendStep, copy: FlowTemplateCopy, topics: Readonly<
 const capsOf = (def: FlowDefinition) => ({ perContact24h: def.caps.perContact24h, perFlow24h: def.caps.perFlow24h });
 /** The flow's sender address and the footer's postal address (each email's sender name and reply-to are its own: emailView). */
 const senderOf = (shown: Shown) => ({ from: shown.definition.from, postalAddress: shown.postalAddress! });
+/** The pilot enrollments the workspace has used in all its flows, and this flow's enrollments still under way. */
+async function enrolled(db: DbExecutor, workspaceId: string, flowId: string) {
+  const { rows: [row] } = await db.execute<{ used: number; open: number }>(sql`SELECT coalesce((SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id = ${workspaceId}), 0)::int AS used,
+    (SELECT count(*) FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND flow_id = ${flowId} AND ended_at IS NULL)::int AS open`);
+  return row!;
+}
 /** The steps in the order a person meets them, as the review screen lists them. */
 function pathSteps({ definition: def, templates, topics }: Shown) {
   const out: z.infer<typeof ReviewStep>[] = [], seen = new Set<string>();
@@ -243,7 +249,7 @@ export function registerFlowActivation(app: App) {
       const [made] = await tx.insert(flowReviews).values({ workspaceId: a.workspaceId, id: id('frv'), flowId, kind: review.kind, revision: flow.revision, version: review.version, digest: review.digest,
         requester: await requesterOf(tx, a), expiresAt: sql`now() + make_interval(secs => ${FLOW_LIMITS.reviewMs / 1000})` }).returning();
       return { reviewId: made!.id, reviewUrl: reviewUrl(c.env.config.publicUrl, flowId, made!.id), expiresAt: isoTime(made!.expiresAt)!, digest: review.digest,
-        firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition), caps: capsOf(review.definition), estimatedReach: null };
+        firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition, (await enrolled(tx, a.workspaceId, flowId)).used), caps: capsOf(review.definition), estimatedReach: null };
     });
     return c.json(result, 202);
   });
@@ -257,8 +263,8 @@ export function registerFlowActivation(app: App) {
     const facts = { id: review.id, flowId, flowName: flow.name, kind: review.kind, state, requestedBy: { credential: review.requester.credential, ...review.requester.label ? { label: review.requester.label } : {} },
       requestedAt: isoTime(review.createdAt)!, expiresAt: isoTime(review.expiresAt)!, digest: review.digest };
     if (!shown) return c.json({ ...facts, steps: [] }, 200);
-    const def = shown.definition;
-    return c.json({ ...facts, ...senderOf(shown), trigger: { type: def.trigger.type, name: def.trigger.name }, caps: capsOf(def), steps: pathSteps(shown), limits: limitsOf(def), enrolledNow: 0 }, 200);
+    const def = shown.definition, counts = await enrolled(c.env.db, a.workspaceId, flowId);
+    return c.json({ ...facts, ...senderOf(shown), trigger: { type: def.trigger.type, name: def.trigger.name }, caps: capsOf(def), steps: pathSteps(shown), limits: limitsOf(def, counts.used), enrolledNow: counts.open }, 200);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/approvals/{reviewId}/emails/{node}', operationId: 'getFlowActivationReviewEmail', tags, security: dashboard, summary: 'Get a flow activation review email',
@@ -276,6 +282,7 @@ export function registerFlowActivation(app: App) {
     request: { params: ReviewParams, body: json(ConfirmInput) }, responses: { 200: response(Confirmed), ...errors } }), async c => {
     const a = approver(c), { id: flowId, reviewId } = c.req.valid('param'), { digest } = c.req.valid('json');
     const stale = (why: string) => new ApiError(409, 'FLOW_REVIEW_STALE', `${why} Nothing was activated: ask for a new review.`);
+    let armed = false;
     const done = await c.env.db.transaction(async tx => {
       const flow = await findFlow(tx, a.workspaceId, flowId, true);
       // The person's role as it is now, held until commit: a removal or a demotion while this ran refuses it.
@@ -293,6 +300,8 @@ export function registerFlowActivation(app: App) {
         await roomOnTrigger(tx, a.workspaceId, flowId, event.name);
         const [row] = await tx.update(flows).set({ state: 'active', triggerKind: 'event', triggerKey: event.name, updatedAt: sql`now()` }).where(scoped(a.workspaceId, flowId)).returning({ at: flows.updatedAt });
         await recordAudit(tx, c, { action: 'flow.resume', workspaceId: a.workspaceId, target: { type: 'flow', id: flowId }, after: { version: review.version, digest: review.digest } });
+        // The steps held while it was paused go on from where they are.
+        await armFlowTick(tx, a.workspaceId, new Date()); armed = true;
         return { activeVersion: review.version!, digest: review.digest, activatedAt: isoTime(row!.at)! };
       }
       if (flow.revision !== review.revision) throw stale('The draft was changed after this review was made.');
@@ -308,8 +317,12 @@ export function registerFlowActivation(app: App) {
         authority: { actorKeyId: `user_${a.userId}`, requestedBy: review.requester }, approvedBy: a.userId, publishedAt: sql`clock_timestamp()` }).returning();
       await tx.update(flows).set({ state: 'active', liveVersion: stored!.version, triggerKind: 'event', triggerKey: event, activatedAt: stored!.publishedAt, updatedAt: sql`now()` }).where(scoped(a.workspaceId, flowId));
       await recordAudit(tx, c, { action: 'flow.activate', workspaceId: a.workspaceId, target: { type: 'flow', id: flowId }, after: { version: stored!.version, digest: judged.digest } });
+      // A new version activated on a paused flow makes it active again: the steps its people's versions held go on too.
+      if (flow.state === 'paused') { await armFlowTick(tx, a.workspaceId, new Date()); armed = true; }
       return { activeVersion: stored!.version, digest: judged.digest, activatedAt: isoTime(stored!.publishedAt)! };
     });
+    // The tick's job row does not wake the request's scheduler by itself (runner.ts armFlowTick): this does, at once.
+    if (armed) { const who = c.get('actor'); who.wakeJobs = Math.max(who.wakeJobs ?? 0, 1); }
     return c.json(done, 200);
   });
 
@@ -318,13 +331,16 @@ export function registerFlowActivation(app: App) {
     request: { params: IdParams }, responses: { 200: response(Paused), ...errors } }), async c => {
     // Stopping mail is never a lasting change, so a temporary agent token may do it.
     const a = actor(c, 'manage'), flowId = c.req.valid('param').id;
-    await c.env.db.transaction(async tx => {
+    const counts = await c.env.db.transaction(async tx => {
       const flow = await findFlow(tx, a.workspaceId, flowId, true);
       if (flow.state === 'draft') throw new ApiError(409, 'FLOW_NOT_ACTIVE', 'This flow was never activated, so there is nothing to pause.');
       if (flow.state === 'active') await tx.update(flows).set({ state: 'paused', updatedAt: sql`now()` }).where(and(scoped(a.workspaceId, flowId), ne(flows.state, 'paused')));
+      // Its enrollments under way, held at their steps.
+      const { rows: [n] } = await tx.execute<{ held: number }>(sql`SELECT count(*)::int AS held FROM flow_enrollments WHERE workspace_id = ${a.workspaceId} AND flow_id = ${flowId} AND ended_at IS NULL`);
+      return n!;
     });
-    // Enrollment and sending come later: until then nothing is held or in flight.
-    return c.json({ state: 'paused' as const, held: 0, inFlight: 0 }, 200);
+    // A send step does not send yet (runner.ts): no email of a flow is ever in flight.
+    return c.json({ state: 'paused' as const, held: counts.held, inFlight: 0 }, 200);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/versions/{version}', operationId: 'getFlowVersion', tags, security, summary: 'Get a flow version',

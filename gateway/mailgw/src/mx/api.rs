@@ -384,7 +384,7 @@ fn fresh((at, claimed): &(Instant, bool)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        fake::{FakeApi, FakeStore, Fault, KEY, fast},
+        fake::{FakeApi, FakeStore, Fault, KEY, fast, really, still, until, within},
         spool::Spool,
         store,
     };
@@ -572,19 +572,25 @@ mod tests {
         let api = client(&fake, &Arc::default());
         let slow = Fault::Delay(Duration::from_millis(500));
         fake.host.script(vec![slow; LOOKUPS]);
+        let _clock = still();
         // The cap held by four lookups from each of four addresses in each of four networks.
         let names: Vec<_> = (0..LOOKUPS).map(|i| format!("h{i}.example.net")).collect();
         let held = names.iter().enumerate();
         let held = held.map(|(i, name)| api.host(name, net(i as u32 / 16, i as u32 % 4)));
         let held = join_all(held);
         let other = async {
-            sleep_until(Instant::now() + Duration::from_millis(100)).await;
+            until(|| fake.host.calls() == LOOKUPS).await;
             assert_eq!(api.lookups.available_permits(), 0);
             let start = Instant::now();
-            let answer = api.host("t1.example.net", ip(99)).await;
+            let free = async {
+                really(Duration::from_millis(100)).await;
+                // Timers are rounded up to the millisecond.
+                tokio::time::advance(Duration::from_millis(501)).await;
+            };
+            let (answer, ()) = tokio::join!(api.host("t1.example.net", ip(99)), free);
             (answer, start.elapsed())
         };
-        let (answers, (answer, took)) = tokio::join!(held, other);
+        let (answers, (answer, took)) = within(async { tokio::join!(held, other) }).await;
         assert!(answers.iter().all(|a| *a == Host::Unclaimed));
         assert_eq!(answer, Host::Claimed);
         assert!(took > Duration::from_millis(300) && took < WAIT, "{took:?}");
@@ -596,14 +602,19 @@ mod tests {
         let api = client(&fake, &Arc::default());
         fake.host.always(Fault::Delay(Duration::from_millis(300)));
         let names: Vec<_> = (0..12).map(|i| format!("h{i}.example.net")).collect();
+        let _clock = still();
         let start = Instant::now();
         let lookups = join_all(names.iter().map(|name| api.host(name, ip(1))));
         let watch = async {
-            sleep_until(start + Duration::from_millis(150)).await;
-            fake.host.calls()
+            for calls in [PER_ADDRESS, 2 * PER_ADDRESS, 3 * PER_ADDRESS] {
+                until(|| fake.host.calls() >= calls).await;
+                really(Duration::from_millis(50)).await;
+                assert_eq!(fake.host.calls(), calls);
+                // Timers are rounded up to the millisecond.
+                tokio::time::advance(Duration::from_millis(301)).await;
+            }
         };
-        let (answers, in_flight) = tokio::join!(lookups, watch);
-        assert_eq!(in_flight, PER_ADDRESS);
+        let (answers, ()) = within(async { tokio::join!(lookups, watch) }).await;
         // The rest waited their turn, each less than a second.
         assert!(answers.iter().all(|a| *a == Host::Unclaimed));
         assert!(start.elapsed() >= Duration::from_millis(900));
@@ -617,6 +628,7 @@ mod tests {
         let names: Vec<_> = (0..8).map(|i| format!("h{i}.example.net")).collect();
         let dropped = join_all(names.iter().map(|name| api.host(name, ip(1))));
         assert!(timeout(Duration::from_millis(200), dropped).await.is_err());
+        let _clock = still();
         let mut aborted = vec![];
         for i in 0..8 {
             let api = api.clone();
@@ -624,7 +636,7 @@ mod tests {
                 api.host(&format!("a{i}.example.net"), ip(2)).await
             }));
         }
-        sleep_until(Instant::now() + Duration::from_millis(200)).await;
+        really(Duration::from_millis(200)).await;
         assert_eq!(api.lookups.available_permits(), LOOKUPS - PER_ADDRESS);
         for task in &aborted {
             task.abort();
@@ -640,6 +652,7 @@ mod tests {
         let fake = claimed().await;
         let api = Arc::new(client(&fake, &Arc::default()));
         fake.host.always(Fault::Hang);
+        let _clock = still();
         let mut tasks = vec![];
         for i in 0..64 {
             let api = api.clone();
@@ -649,14 +662,14 @@ mod tests {
                 async move { api.host(&name, ip(i % 16)).await },
             ));
         }
-        sleep_until(Instant::now() + Duration::from_millis(200)).await;
+        until(|| fake.host.calls() >= PER_NETWORK).await;
+        really(Duration::from_millis(100)).await;
         assert_eq!(fake.host.calls(), PER_NETWORK);
         assert_eq!(api.lookups.available_permits(), LOOKUPS - PER_NETWORK);
         // Another network is answered at once.
         fake.host.always(Fault::None);
-        let start = Instant::now();
-        assert_eq!(api.host("t1.example.net", net(1, 1)).await, Host::Claimed);
-        assert!(start.elapsed() < Duration::from_millis(200));
+        let answer = within(api.host("t1.example.net", net(1, 1))).await;
+        assert_eq!(answer, Host::Claimed);
         for task in &tasks {
             task.abort();
         }
