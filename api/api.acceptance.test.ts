@@ -69,9 +69,10 @@ test('every customer notice passes the content screen it is sent through, on pro
     domain_setup: [{ kind: 'domain_setup', workspace, domain, noDns: true, missing: [], total: 0, wrong: false, host: null, releasesAt: at },
       ...[null, { name: 'Cloudflare', url: 'https://dash.cloudflare.com/' }].map(host => ({ kind: 'domain_setup' as const, workspace, domain, missing: [record], total: 4, wrong: true, host, releasesAt: at }))],
     no_domain: [{ kind: 'no_domain', workspace }, { kind: 'no_domain', workspace, builtin: { name: 'w.example', scope: 'members', perDay: 100 } }],
-    // Without a card, and every card there is: each score at each daily limit that has a picture, and one that has none.
+    // Without a card, and every kind of card: each grade's first score (and the last there is) at each daily limit that has a
+    // picture, and one that has none. Scores in one grade differ only in digits and colours, which the screen doesn't count.
     evaluation_finished: [...[true, false].map(limited => ({ kind: 'evaluation_finished' as const, workspace, limited })),
-      ...Array.from({ length: 101 }, (_, score) => [null, 100, 200, 500, 350].map(daily => ({ kind: 'evaluation_finished' as const, workspace, limited: daily !== null, score: card(score, daily) }))).flat()],
+      ...Array.from({ length: 101 }, (_, score) => score).filter(score => score === 0 || score === 100 || gradeOf(score) !== gradeOf(score - 1)).map(score => [null, 100, 200, 500, 350].map(daily => ({ kind: 'evaluation_finished' as const, workspace, limited: daily !== null, score: card(score, daily) }))).flat()],
     low_balance: [{ kind: 'low_balance', workspace, balance: '$4.20', emails: 12 }], out_of_credit: [null, at].map(receivingUntil => ({ kind: 'out_of_credit' as const, workspace, receivingUntil })),
     recharge_failed: [{ kind: 'recharge_failed', workspace, last4: null, decline: 'declined', balance: '$1.00' }, { kind: 'recharge_failed', workspace, last4: '4242', decline: 'declined', taxLocation: true, balance: '$1.00' }],
     receive_hold_soon: [null, at].map(holdAt => ({ kind: 'receive_hold_soon' as const, workspace, owed: '$1.84', since: holdAt, holdAt })), receive_held: [{ kind: 'receive_held', workspace, owed: '$1.84', since: null }],
@@ -183,11 +184,23 @@ test('redaction is linear: the output gate, log lines and bounce replies take 10
   const lines: string[] = [];
   t.mock.method(console, 'warn', (line: string) => { lines.push(String(line)); });
   const note = (value: string) => { log('warn', { code: 'LOG_SCRUB_FIXTURE', note: value }); return JSON.parse(lines.at(-1)!).note as string; };
-  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334)]) {
+  const took = (run: string) => {
     const started = performance.now();
     gate(run, scope); note(run); redactDiagnostic(run);
     const ms = performance.now() - started;
-    assert.ok(ms < 50, `${ms.toFixed(1)} ms for ${JSON.stringify(run.slice(0, 6))}…`);
+    return ms;
+  };
+  // The whole run at once against the same text in eighths, so the machine's speed and load cancel out: eight times the
+  // length takes a linear pattern eight times as long, a quadratic one 64. Interleaved, best of each, after a warm-up.
+  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334)]) {
+    const eighth = Math.floor(run.length / 8), pieces = Array.from({ length: 8 }, (_, i) => run.slice(i * eighth, (i + 1) * eighth));
+    let whole = Infinity, parts = Infinity;
+    for (let round = 0; round < 6; round++) {
+      const split = pieces.reduce((ms, piece) => ms + took(piece), 0), full = took(run);
+      if (round) { parts = Math.min(parts, split); whole = Math.min(whole, full); }
+    }
+    const growth = 8 * whole / parts;
+    assert.ok(growth < 24, `Eight times the length took ${growth.toFixed(1)} times as long (${(parts / 8).toFixed(2)} ms, then ${whole.toFixed(2)} ms) for ${JSON.stringify(run.slice(0, 6))}…`);
   }
   const outside = { ok: false, reasons: ['email address outside the conversation'] };
   assert.deepEqual(gate(`${'a-'.repeat(50_000)} ops@elsewhere.example`, scope), outside);
