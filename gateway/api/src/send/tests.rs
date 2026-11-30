@@ -396,3 +396,214 @@ fn rewritten_bodies_hash_the_same_and_any_foreign_value_is_not_owned() {
     }
     assert!(changed > 1000, "{changed} changed bodies");
 }
+
+/// Generated from TypeScript: the batch bodies and what TypeScript does with each.
+const BATCH_VECTORS: &str = include_str!("../../fixtures/send/vectors-batch.json");
+
+fn batch_vectors() -> Vec<Value> {
+    let file: Value = serde_json::from_str(BATCH_VECTORS).unwrap();
+    file["vectors"].as_array().unwrap().clone()
+}
+
+/// The ids the batch fixture writes: email_<IDi> for the row with ord i.
+fn placeholders(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("email_<ID{i}>")).collect()
+}
+
+#[test]
+fn every_batch_vector_is_owned_exactly_when_typescript_answers_it_on_the_common_path() {
+    let mut owned_vectors = 0;
+    for vector in batch_vectors() {
+        let (name, ts) = (vector["name"].as_str().unwrap(), &vector["typescript"]);
+        let typescript_owns = ts["schema"] == "valid" && ts["excluded"].is_null();
+        let batch = owned_batch(
+            vector["body"].as_str().unwrap().as_bytes(),
+            vector["idempotencyKey"].as_str(),
+        );
+        if batch.is_some() && !typescript_owns {
+            panic!(
+                "{name}: RUST OWNS A BATCH TYPESCRIPT DOES NOT ANSWER ON THE COMMON PATH (schema {}, excluded {})",
+                ts["schema"], ts["excluded"]
+            );
+        }
+        let Some(batch) = batch else {
+            assert!(
+                !typescript_owns,
+                "{name}: TypeScript answers it on the common path, Rust passes it through"
+            );
+            continue;
+        };
+        owned_vectors += 1;
+        let ids = placeholders(batch.count());
+        assert_eq!(
+            batch.key(),
+            vector["idempotencyKey"].as_str(),
+            "{name}: key"
+        );
+        assert_eq!(
+            batch.canonical(),
+            ts["canonical"].as_str().unwrap(),
+            "{name}: canonical"
+        );
+        assert_eq!(
+            batch.request_hash(),
+            ts["hash"].as_str().unwrap(),
+            "{name}: hash"
+        );
+        assert_eq!(parsed(&batch.rows_for(&ids)), ts["rows"], "{name}: rows");
+        assert_eq!(
+            parsed(&batch.mails()),
+            ts["policyMails"],
+            "{name}: policyMails"
+        );
+        assert_eq!(
+            Value::from(batch.recipient_count()),
+            ts["billable"],
+            "{name}: billable"
+        );
+        let claim = batch
+            .claim_for(&ids)
+            .map_or(Value::Null, |receipt| parsed(&receipt));
+        assert_eq!(claim, ts["claimReceipt"], "{name}: claimReceipt");
+        assert_eq!(ts["response"]["status"], 202, "{name}: status");
+        assert_eq!(
+            batch.answer(&ids),
+            ts["response"]["body"].as_str().unwrap(),
+            "{name}: response body"
+        );
+        // A replay of its own claim answers the same bytes.
+        if let Some(stored) = batch.claim_for(&ids) {
+            assert_eq!(
+                batch.replayed(&parsed(&stored)).as_deref(),
+                Some(batch.answer(&ids).as_str()),
+                "{name}: replay"
+            );
+        }
+    }
+    assert_eq!(owned_vectors, 44, "owned batch vectors");
+}
+
+#[test]
+fn a_batch_replay_is_exactly_one_plain_receipt_per_mail() {
+    let body = r#"{"emails":[{"from":"a@example.com","to":"x@gmial.com","subject":"s","text":"t"},{"from":"a@example.com","to":"b@example.net","subject":"s","text":"t"}]}"#;
+    let batch = owned_batch(body.as_bytes(), Some("k")).unwrap();
+    let receipt = |id: &str| format!(r#"{{"id":"{id}","status":"queued","simulated":true}}"#);
+    let stored = |text: String| parsed(&text);
+    assert_eq!(
+        batch
+            .replayed(&stored(format!(
+                r#"{{"data":[{},{{"simulated":false,"id":"e2","status":"queued"}}]}}"#,
+                receipt("e1")
+            )))
+            .as_deref(),
+        Some(
+            r#"{"data":[{"id":"e1","status":"queued","simulated":true,"warnings":[{"email":"x@gmial.com","risk":"typo_domain","suggestion":"x@gmail.com"}]},{"id":"e2","status":"queued","simulated":false}]}"#
+        )
+    );
+    for other in [
+        format!(r#"{{"data":[{}]}}"#, receipt("e1")),
+        format!(
+            r#"{{"data":[{},{},{}]}}"#,
+            receipt("e1"),
+            receipt("e2"),
+            receipt("e3")
+        ),
+        format!(r#"{{"data":[{},{}],"x":1}}"#, receipt("e1"), receipt("e2")),
+        format!(
+            r#"{{"data":[{},{{"id":"e2","status":"queued","simulated":true,"screen":{{}}}}]}}"#,
+            receipt("e1")
+        ),
+        format!(
+            r#"{{"data":[{},{{"id":"e2","status":"sent","simulated":true}}]}}"#,
+            receipt("e1")
+        ),
+        receipt("e1"),
+        "[]".to_owned(),
+    ] {
+        assert_eq!(batch.replayed(&stored(other.clone())), None, "{other}");
+    }
+}
+
+/// The reader's limits grew for the batch alone: the single send's are as they were.
+#[test]
+fn hostile_batches_cost_one_pass() {
+    let item = r#"{"from":"a@example.com","to":"b@example.net","subject":"s","text":"t"}"#;
+    let items = |n: usize| format!(r#"{{"emails":[{}]}}"#, vec![item; n].join(","));
+    assert!(owned_batch(items(100).as_bytes(), None).is_some());
+    assert!(owned_batch(items(101).as_bytes(), None).is_none());
+    assert!(owned_batch(items(1).as_bytes(), None).is_some());
+    assert!(owned_batch(br#"{"emails":[]}"#, None).is_none());
+    // A single send's body is not a batch, and a batch is not a single send.
+    assert!(owned_batch(item.as_bytes(), None).is_none());
+    assert!(owned(items(1).as_bytes(), None).is_none());
+    // Six levels: a header's value as an object.
+    let six = r#"{"emails":[{"from":"a@example.com","to":"b@example.net","subject":"s","text":"t","headers":[{"name":"X","value":{}}]}]}"#;
+    assert!(owned_batch(six.as_bytes(), None).is_none());
+    let five = r#"{"emails":[{"from":"a@example.com","to":"b@example.net","subject":"s","text":"t","headers":[{"name":"X","value":"v"}]}]}"#;
+    assert!(owned_batch(five.as_bytes(), None).is_some());
+    // Inside an item, a send's limits: 51 addresses refused by the reader, 50 accepted (and 100 items of 50 do not fit).
+    let to = |n: usize| {
+        (0..n)
+            .map(|i| format!(r#""r{i}@example.net""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let wide = |n: usize| {
+        format!(
+            r#"{{"emails":[{{"from":"a@example.com","to":[{}],"subject":"s","text":"t"}}]}}"#,
+            to(n)
+        )
+    };
+    assert!(owned_batch(wide(50).as_bytes(), None).is_some());
+    assert!(owned_batch(wide(51).as_bytes(), None).is_none());
+    let fill = |head: &str, unit: &str, tail: &str| {
+        let mut body = head.to_owned();
+        while body.len() + unit.len() + tail.len() <= MAX_BODY {
+            body.push_str(unit);
+        }
+        body + tail
+    };
+    let many = format!(
+        r#"{{"from":"a@example.com","to":[{}],"subject":"s","text":"t"}}"#,
+        to(50)
+    );
+    let hostile = [
+        "[".repeat(MAX_BODY),
+        "{\"emails\":[".repeat(MAX_BODY / 11),
+        fill("{\"emails\":[", &format!("{item},"), &format!("{item}]}}")),
+        fill(
+            "{\"emails\":[{\"from\":\"a@example.com\",\"to\":[",
+            "\"r@example.net\",",
+            "\"r@example.net\"],\"subject\":\"s\",\"text\":\"t\"}]}",
+        ),
+        fill(
+            "{\"emails\":[{\"headers\":[",
+            "{\"name\":\"X-A\",\"value\":\"v\"},",
+            "{}]}]}",
+        ),
+        fill("{\"emails\":[{\"text\":\"", "\\u0041", "\"}]}"),
+    ];
+    let started = std::time::Instant::now();
+    for (i, body) in hostile.iter().enumerate() {
+        assert!(body.len() <= MAX_BODY, "{i}");
+        assert!(
+            owned_batch(body.as_bytes(), None).is_none(),
+            "hostile batch {i}"
+        );
+        assert!(
+            owned(body.as_bytes(), None).is_none(),
+            "hostile batch {i} as a send"
+        );
+    }
+    // The most work an owned batch can ask for: as many items of 50 recipients as 64 KiB holds (100 of them cannot fit).
+    let heavy = fill("{\"emails\":[", &format!("{many},"), &format!("{many}]}}"));
+    let batch = owned_batch(heavy.as_bytes(), Some("k")).unwrap();
+    let ids = placeholders(batch.count());
+    assert!(batch.count() > 50 && batch.recipient_count() == 50 * batch.count());
+    assert!(!batch.answer(&ids).is_empty() && !batch.rows_for(&ids).is_empty());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}

@@ -168,7 +168,12 @@ fn the_row_is_read_in_the_contracts_order() {
         panic!()
     };
     assert_eq!(
-        (workspace.as_str(), result, wake.as_deref(), note),
+        (
+            workspace.as_str(),
+            result,
+            wake.first().map(String::as_str),
+            note
+        ),
         (
             "ws_0",
             Ok(send.response("email_1")),
@@ -176,4 +181,52 @@ fn the_row_is_read_in_the_contracts_order() {
             None
         )
     );
+}
+
+#[test]
+fn a_batch_wakes_each_region_its_mails_resolved_to_as_the_fixture_does() {
+    let file: Value =
+        serde_json::from_str(include_str!("../../fixtures/send/vectors-batch.json")).unwrap();
+    let mut checked = 0;
+    for vector in file["vectors"].as_array().unwrap() {
+        let wake = &vector["typescript"]["wake"];
+        if wake.is_null() {
+            continue;
+        }
+        // The fixture's fake row: each mail in the region it asked for, else us-east-1.
+        let body: Value = serde_json::from_str(vector["body"].as_str().unwrap()).unwrap();
+        let mails: Vec<Value> = body["emails"].as_array().unwrap().iter()
+            .map(|mail| json!({"region": mail["region"].as_str().unwrap_or("us-east-1"), "binding": null, "connection": null}))
+            .collect();
+        let decision = json!({"allowed": true, "mails": mails});
+        assert_eq!(
+            Value::from(wake_keys(decision.as_object().unwrap())),
+            *wake,
+            "{}",
+            vector["name"]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 44);
+}
+
+#[test]
+fn a_database_code_reaches_a_log_line_only_as_a_refusal_code() {
+    let nasty = format!("lower@case\n{}", "X".repeat(200));
+    let decision = json!({"allowed": false, "code": nasty, "item": 7});
+    let (failure, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(failure, Failure::internal());
+    assert_eq!(note, Some(("ADMISSION_REFUSAL_UNREPRODUCED", None)));
+    let decision = json!({"allowed": false, "code": "REGION_NOT_CONFIGURED", "item": 7});
+    let (_, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(
+        note,
+        Some((
+            "ADMISSION_REFUSAL_UNREPRODUCED",
+            Some("REGION_NOT_CONFIGURED".to_owned())
+        ))
+    );
+    let decision = json!({"allowed": false, "code": nasty});
+    let (_, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(note, Some(("ADMISSION_REFUSAL_UNKNOWN", None)));
 }

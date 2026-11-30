@@ -10,6 +10,10 @@ A Rust answer is counted in `health_minutes` as the TypeScript server counts it.
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
 direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
 
+sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
+claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
+A batch body over 65,536 bytes passes through.
+
 sendEmail, where this server owns it, differs from TypeScript's general path in four stated ways, accepted for the
 self-hosted simulated mode only:
 - The one pass-through after a database call: a key an approval (an MCP grant) made. The one statement charges, claims
@@ -93,7 +97,7 @@ self-hosted simulated mode only:
 | chooseReceivingHost | POST | /v1/domains/{id}/receiving-host | typescript |
 | verifyDomain | POST | /v1/domains/{id}/verify | typescript |
 | listEmails | GET | /v1/emails | typescript |
-| sendEmailBatch | POST | /v1/emails/batch | typescript |
+| sendEmailBatch | POST | /v1/emails/batch | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated: the head sendEmail owns, and a body of exactly {"emails": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes passes through) |
 | checkEmail | POST | /v1/emails/check | typescript |
 | previewEmail | POST | /v1/emails/preview | typescript |
 | sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes |

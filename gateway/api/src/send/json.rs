@@ -12,19 +12,41 @@ pub(super) enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-/// The deepest an owned body nests: the body, its `headers` array, one header object.
-const MAX_DEPTH: usize = 3;
-/// The most members an owned object has: the body's fifteen keys (a header has two, `unsubscribe` one).
+/// The most members an owned object has: a send's fifteen keys (a header has two, `unsubscribe` one, a batch one).
 const MAX_MEMBERS: usize = 15;
-/// The longest array an owned body has: `to` with 50 addresses (cc and bcc 49, headers 15, replyTo 10).
-const MAX_ITEMS: usize = 50;
+
+/// What a route's owned body can hold.
+pub(super) struct Limits {
+    /// The deepest it nests.
+    depth: usize,
+    /// The longest array directly in the body.
+    outer_items: usize,
+    /// The longest array anywhere else.
+    items: usize,
+}
+
+/// A single send: the body, its `headers` array, one header object; `to` with 50 addresses (cc and bcc 49, headers 15,
+/// replyTo 10).
+pub(super) const SEND: Limits = Limits {
+    depth: 3,
+    outer_items: 50,
+    items: 50,
+};
+
+/// A batch: the body, `emails` with up to 100 items, an item, its `headers`, one header; inside an item a send's limits.
+pub(super) const BATCH: Limits = Limits {
+    depth: 5,
+    outer_items: 100,
+    items: 50,
+};
 
 /// The value the text holds, or None when it is not JSON, or is JSON an owned body cannot be (see the module doc).
 /// Whitespace is JSON's own four characters, as JSON.parse reads it.
-pub(super) fn parse(text: &str) -> Option<Json> {
+pub(super) fn parse(text: &str, limits: &Limits) -> Option<Json> {
     let mut reader = Reader {
         bytes: text.as_bytes(),
         at: 0,
+        limits,
     };
     let value = reader.value(0)?;
     reader.space();
@@ -34,6 +56,7 @@ pub(super) fn parse(text: &str) -> Option<Json> {
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
+    limits: &'a Limits,
 }
 
 impl Reader<'_> {
@@ -61,8 +84,8 @@ impl Reader<'_> {
     fn value(&mut self, depth: usize) -> Option<Json> {
         self.space();
         match self.peek()? {
-            b'{' if depth < MAX_DEPTH => self.object(depth + 1),
-            b'[' if depth < MAX_DEPTH => self.array(depth + 1),
+            b'{' if depth < self.limits.depth => self.object(depth + 1),
+            b'[' if depth < self.limits.depth => self.array(depth + 1),
             b'"' => self.string().map(Json::Str),
             b't' => self.literal(b"true").map(|()| Json::Bool(true)),
             b'f' => self.literal(b"false").map(|()| Json::Bool(false)),
@@ -117,8 +140,13 @@ impl Reader<'_> {
             self.at += 1;
             return Some(Json::Arr(items));
         }
+        let most = if depth == 2 {
+            self.limits.outer_items
+        } else {
+            self.limits.items
+        };
         loop {
-            if items.len() == MAX_ITEMS {
+            if items.len() == most {
                 return None;
             }
             items.push(self.value(depth)?);

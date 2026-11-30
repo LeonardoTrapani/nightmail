@@ -187,9 +187,6 @@ pub static HEALTH_MINUTES: Statement = Statement {
         hist=CASE WHEN m.hist IS NULL THEN excluded.hist WHEN excluded.hist IS NULL THEN m.hist ELSE ARRAY(SELECT a+b FROM unnest(m.hist,excluded.hist) WITH ORDINALITY u(a,b,i) ORDER BY i) END",
 };
 
-/// The send's path: its Idempotency-Key claims are scoped to it.
-pub const SEND_PATH: &str = "/v1/emails/send";
-
 /// TypeScript's one-statement send admission from submitted_rows up to its final SELECT, as api/scripts/rust-send-fixtures.ts
 /// generates it (never edited here; an acceptance test fails when it is stale). The first line is the generator's comment.
 const SEND_KEY_FIXTURE: &str = include_str!("../fixtures/send/statement-key.sql");
@@ -323,10 +320,12 @@ const SEND_NOKEY_PARAMS: &[Type] = &[
 
 /// S2, api/src/server.ts runtime.dispatch: the dispatcher's wake for a newly queued transactional send. Parameter:
 /// dispatchWakeKey (api/src/sending/dispatcher.ts), the account or nothing, a colon and the region.
+/// One row, so one notification, per key, in the order given: a single send's one region, or each region of a batch
+/// (app.ts calls dispatch once per region). One statement, so one round trip, whatever the count.
 pub static SEND_WAKE: Statement = Statement {
     name: "send_wake",
-    params: &[Type::TEXT],
-    sql: "SELECT pg_notify('bane_priority', $1)",
+    params: &[Type::TEXT_ARRAY],
+    sql: "SELECT pg_notify('bane_priority', key) FROM unnest($1::text[]) AS key",
 };
 
 /// Postgres's jit setting, read once at start when sends are on (admit.rs check_jit). A JIT-compiled S1 costs about 50 ms
@@ -362,6 +361,8 @@ pub struct SendRow {
 /// What S1 is given beyond the key: the rows, the policy and, with an Idempotency-Key, the key, the request hash and
 /// the claim.
 pub struct Admission<'a> {
+    /// The route's path: /v1/emails/send or /v1/emails/batch.
+    pub path: &'static str,
     pub rows: &'a Value,
     pub policy: &'a Value,
     pub claim: Option<(&'a str, &'a str, &'a Value)>,
@@ -479,13 +480,13 @@ impl Database {
                 let values: [&(dyn ToSql + Sync); 16] = [
                     &rate_limit,
                     &key_hash,
-                    &SEND_PATH,
+                    &admission.path,
                     &key,
                     &clock,
                     admission.rows,
-                    &SEND_PATH,
+                    &admission.path,
                     &key,
-                    &SEND_PATH,
+                    &admission.path,
                     &key,
                     &hash,
                     admission.policy,
@@ -520,8 +521,8 @@ impl Database {
     }
 
     /// S2.
-    pub async fn send_wake(&self, key: &str) -> Result<(), Failure> {
-        self.query(&SEND_WAKE, &[&key]).await.map(drop)
+    pub async fn send_wake(&self, keys: &[String]) -> Result<(), Failure> {
+        self.query(&SEND_WAKE, &[&keys]).await.map(drop)
     }
 
     /// Nothing when the approval is not active.

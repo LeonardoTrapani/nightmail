@@ -1,5 +1,6 @@
 //! What every answer this server makes itself has in common: the envelope, the headers and the request ID.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
@@ -87,7 +88,9 @@ pub struct Failure {
     pub retryable: bool,
     pub retry_after: Option<&'static str>,
     pub field: Option<&'static str>,
-    pub details: Option<Box<Value>>,
+    /// The batch item a refusal is about (front-door.ts atItem, admission.ts refusal): its field reads emails.<item>.<field>.
+    pub item: Option<u16>,
+    pub details: Option<Box<Details>>,
     pub required: Option<&'static Required>,
     /// An ApiError TypeScript throws on purpose: its onError writes no error line for it (describeApiFailure known), so
     /// the health counters count no error for it.
@@ -105,6 +108,7 @@ impl Failure {
             retryable: false,
             retry_after: None,
             field: None,
+            item: None,
             details: None,
             required: None,
             known: false,
@@ -142,7 +146,7 @@ impl Failure {
                 message: &self.message,
                 request_id: request_id.to_string(),
                 retryable: self.retryable,
-                field: self.field,
+                field: self.field_path(),
                 details: self.details.as_deref(),
                 required: self.required.map(|required| Needs {
                     permission: required.permission,
@@ -151,6 +155,23 @@ impl Failure {
             },
         };
         serde_json::to_string(&envelope).unwrap_or_default()
+    }
+
+    /// The field as the answer names it: a batch item's is prefixed with emails.<item>.
+    pub fn field_path(&self) -> Option<Cow<'_, str>> {
+        match (self.item, self.field) {
+            (Some(item), Some(field)) => Some(format!("emails.{item}.{field}").into()),
+            (Some(item), None) => Some(format!("emails.{item}").into()),
+            (None, field) => field.map(Cow::Borrowed),
+        }
+    }
+
+    /// The field a request line may name (app.ts schemaFields): its first segment.
+    pub fn logged_field(&self) -> Option<&'static str> {
+        if self.item.is_some() {
+            return Some("emails");
+        }
+        self.field
     }
 
     pub fn response(&self, request_id: &RequestId) -> Response {
@@ -180,11 +201,30 @@ struct ErrorBody<'a> {
     request_id: String,
     retryable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    field: Option<&'a str>,
+    field: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<&'a Value>,
+    details: Option<&'a Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required: Option<Needs>,
+}
+
+/// error.details as TypeScript writes them.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Details {
+    /// A value whose keys need no order of their own (one key, or already in serde_json's sorted order).
+    Json(Value),
+    /// RECIPIENT_INELIGIBLE's recipients (front-door.ts recipientIneligibleError), keys in TypeScript's order.
+    Recipients(Vec<Recipient>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Recipient {
+    /// A batch's item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u16>,
+    pub email: String,
+    pub reason: String,
 }
 
 #[derive(Serialize)]
@@ -232,9 +272,9 @@ mod tests {
         );
         failure = failure.retry("60");
         failure.field = Some("to");
-        failure.details = Some(Box::new(
+        failure.details = Some(Box::new(Details::Json(
             serde_json::json!([{"revokedAt": "2026-11-29T14:30:00.000Z"}]),
-        ));
+        )));
         failure.required = Some(&SENT_MAIL_READ);
         assert_eq!(
             failure.body(&id),

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::clock;
 use crate::emails::Found;
-use crate::respond::{Failure, SEND_EMAIL_ON, SENT_MAIL_READ};
+use crate::respond::{Details, Failure, SEND_EMAIL_ON, SENT_MAIL_READ};
 
 /// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
 /// is not this server's to answer.
@@ -119,7 +119,9 @@ fn revoked(at: &str, via: Option<&str>, agent: bool) -> Failure {
         &at[11..19]
     );
     let mut failure = Failure::new(StatusCode::UNAUTHORIZED, "KEY_REVOKED", message);
-    failure.details = Some(Box::new(serde_json::json!([{ "revokedAt": at }])));
+    failure.details = Some(Box::new(Details::Json(
+        serde_json::json!([{ "revokedAt": at }]),
+    )));
     failure
 }
 

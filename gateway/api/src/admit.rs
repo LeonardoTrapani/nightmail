@@ -1,5 +1,6 @@
-//! POST /v1/emails/send (api/src/sending/routes.ts sendEmail on the general path, front-door.ts admitSends): what S1 is
-//! given, and the answer its one row gives. There is no admission logic here: every decision (budget, idempotency,
+//! POST /v1/emails/send and /v1/emails/batch (api/src/sending/routes.ts sendEmail and sendEmailBatch on the general
+//! path, front-door.ts admitSends): what S1 is given, and the answer its one row gives. A batch is one statement, one
+//! claim and one decision for all of its mails. There is no admission logic here: every decision (budget, idempotency,
 //! suppression, sender, region, pending cap) is made by the statement TypeScript generated; this reads what it said.
 
 use std::sync::LazyLock;
@@ -10,11 +11,13 @@ use tokio::time::Instant;
 
 use crate::auth;
 use crate::clock;
-use crate::db::{Admission, Database, SEND_PATH, SendRow};
+use crate::db::{Admission, Database, SendRow};
 use crate::emails::Outcome;
 use crate::log;
-use crate::respond::{Failure, RequestId, SEND_EMAIL_ON};
-use crate::send::{self, Send};
+use crate::respond::{Details, Failure, Recipient, RequestId, SEND_EMAIL_ON};
+#[cfg(test)]
+use crate::send::Send;
+use crate::send::{self, Submission};
 
 /// api/scripts/rust-send-fixtures.ts's policy.json: the constant policy of the self-hosted simulated configuration, the
 /// settings that feed it and the start-up rules (config.rs reads them).
@@ -71,10 +74,10 @@ pub static POLICY: LazyLock<Option<Map<String, Value>>> = LazyLock::new(|| {
 pub enum Sent {
     /// A key an approval made: S1 charged, claimed and wrote nothing, and TypeScript answers the request.
     Grant,
-    /// This server's answer, and for a new admission the dispatcher's wake (S2's parameter).
+    /// This server's answer, and for a new admission the dispatcher's wakes (S2's parameter): one per region.
     Answered {
         outcome: Box<Outcome>,
-        wake: Option<String>,
+        wake: Vec<String>,
     },
 }
 
@@ -83,28 +86,29 @@ pub async fn send(
     db: &Database,
     rate_limit: i32,
     key_hash: &str,
-    send: &Send,
+    mails: &dyn Submission,
     request_id: &RequestId,
 ) -> Sent {
-    let id = send::email_id(
-        u64::try_from(clock::unix_ms()).unwrap_or_default(),
-        uuid::Uuid::new_v4().into_bytes(),
-    );
+    let millis = u64::try_from(clock::unix_ms()).unwrap_or_default();
+    let ids: Vec<String> = (0..mails.count())
+        .map(|_| send::email_id(millis, uuid::Uuid::new_v4().into_bytes()))
+        .collect();
     let failed = |result| Sent::Answered {
         outcome: Box::new(Outcome {
             workspace: None,
             timing: std::time::Duration::ZERO,
             result,
         }),
-        wake: None,
+        wake: Vec::new(),
     };
-    let Some((rows, policy, claim)) = parameters(send, &id) else {
+    let Some((rows, policy, claim)) = parameters_for(mails, &ids) else {
         return failed(Err(Failure::internal()));
     };
     let claim = claim
         .as_ref()
         .map(|(key, hash, claim)| (key.as_str(), hash.as_str(), claim));
     let admission = Admission {
+        path: mails.path(),
         rows: &rows,
         policy: &policy,
         claim,
@@ -113,12 +117,12 @@ pub async fn send(
     let row = db.send_admission(rate_limit, key_hash, &admission).await;
     let timing = started.elapsed();
     let read = match row {
-        Ok(row) => read(row, send, &id, clock::unix_ms()),
+        Ok(row) => read_for(row, mails, &ids, clock::unix_ms()),
         Err(failure) => Read::Refused(failure),
     };
     let (workspace, result, wake) = match read {
         Read::Grant => return Sent::Grant,
-        Read::Refused(failure) => (None, Err(failure), None),
+        Read::Refused(failure) => (None, Err(failure), Vec::new()),
         Read::Decided {
             workspace,
             result,
@@ -148,23 +152,27 @@ pub async fn send(
 
 type Parameters = (Value, Value, Option<(String, String, Value)>);
 
-/// S1's rows, policy and (with an Idempotency-Key) the key, the request hash and the claim holding the receipt.
+/// A single send's parameters, as the tests name them.
+#[cfg(test)]
 fn parameters(send: &Send, id: &str) -> Option<Parameters> {
-    let rows = serde_json::from_str(&send.rows(id)).ok()?;
+    parameters_for(send, &[id.to_owned()])
+}
+
+/// S1's rows (one per mail), the policy (one mails entry per mail, every recipient billable) and, with an
+/// Idempotency-Key, the key, the request hash and the claim holding the receipt.
+fn parameters_for(mails: &dyn Submission, ids: &[String]) -> Option<Parameters> {
+    let rows = serde_json::from_str(&mails.rows_for(ids)).ok()?;
     let mut policy = POLICY.clone()?;
-    policy.insert(
-        "mails".into(),
-        serde_json::from_str(&send.policy_mails()).ok()?,
-    );
+    policy.insert("mails".into(), serde_json::from_str(&mails.mails()).ok()?);
     // Simulated: nothing is charged and nothing counts as marketing (admission.ts charges).
     policy.insert("cost".into(), 0.into());
     policy.insert("marketing".into(), 0.into());
-    policy.insert("billable".into(), send.billable().into());
-    let claim = match (send.idempotency_key(), send.claim_receipt(id)) {
+    policy.insert("billable".into(), mails.recipient_count().into());
+    let claim = match (mails.key(), mails.claim_for(ids)) {
         (Some(key), Some(receipt)) => {
-            let hash = send.hash();
+            let hash = mails.request_hash();
             let receipt: Value = serde_json::from_str(&receipt).ok()?;
-            let claim = json!({ "claim": { "path": SEND_PATH, "key": key, "hash": hash, "receipt": receipt } });
+            let claim = json!({ "claim": { "path": mails.path(), "key": key, "hash": hash, "receipt": receipt } });
             Some((key.to_owned(), hash, claim))
         }
         _ => None,
@@ -181,13 +189,19 @@ enum Read {
     Decided {
         workspace: String,
         result: Result<String, Failure>,
-        wake: Option<String>,
+        wake: Vec<String>,
         /// A line to write: its code and the refusal code behind it.
         note: Option<(&'static str, Option<String>)>,
     },
 }
 
+/// A single send's row, as the tests read it.
+#[cfg(test)]
 fn read(row: Option<SendRow>, send: &Send, id: &str, now_ms: i64) -> Read {
+    read_for(row, send, &[id.to_owned()], now_ms)
+}
+
+fn read_for(row: Option<SendRow>, mails: &dyn Submission, ids: &[String], now_ms: i64) -> Read {
     let Some(SendRow {
         key,
         decision,
@@ -213,25 +227,25 @@ fn read(row: Option<SendRow>, send: &Send, id: &str, now_ms: i64) -> Read {
     };
     // The idempotency gate refused: another open transaction holds this key's claim. Uncharged.
     let Some(used) = key.used else {
-        return decided(Err(in_progress()), None, None);
+        return decided(Err(in_progress()), Vec::new(), None);
     };
     if used > key.max_requests {
         return Read::Refused(auth::over_budget(key.max_requests));
     }
     if let Err(failure) = auth::may_send(&key) {
-        return decided(Err(failure), None, None);
+        return decided(Err(failure), Vec::new(), None);
     }
     let Some(Value::Object(decision)) = decision else {
-        return decided(Err(Failure::internal()), None, None);
+        return decided(Err(Failure::internal()), Vec::new(), None);
     };
     if decision.contains_key("previous") {
-        return decided(replay(&decision, send, now_ms), None, None);
+        return decided(replay(&decision, mails, now_ms), Vec::new(), None);
     }
     match decision.get("allowed") {
         Some(Value::Bool(true)) => {}
         allowed if !truthy(allowed) => {
-            let (failure, note) = refusal(&decision);
-            return decided(Err(failure), None, note);
+            let (failure, note) = refusal(&decision, mails.batch(), mails.count());
+            return decided(Err(failure), Vec::new(), note);
         }
         // Truthy but not boolean true: unreachable today (send_admission returns the boolean). The statement writes rows
         // when s->>'allowed' = 'true', JSON true or the string "true" alike, so they may have been written: a logged 500,
@@ -239,7 +253,7 @@ fn read(row: Option<SendRow>, send: &Send, id: &str, now_ms: i64) -> Read {
         _ => {
             return decided(
                 Err(Failure::internal()),
-                None,
+                Vec::new(),
                 Some(("ADMISSION_DECISION_UNREADABLE", None)),
             );
         }
@@ -247,9 +261,13 @@ fn read(row: Option<SendRow>, send: &Send, id: &str, now_ms: i64) -> Read {
     if let Some(Value::Array(rows)) = &ineligible
         && !rows.is_empty()
     {
-        return decided(recipient_ineligible(rows), None, None);
+        return decided(
+            recipient_ineligible(rows, mails.batch(), mails.count()),
+            Vec::new(),
+            None,
+        );
     }
-    decided(Ok(send.response(id)), wake_key(&decision), None)
+    decided(Ok(mails.answer(ids)), wake_keys(&decision), None)
 }
 
 /// Postgres's jit setting, read once when sends are on, in the background: with jit on, every S1 is JIT-compiled (about
@@ -296,16 +314,20 @@ fn in_progress() -> Failure {
     .retry("1")
 }
 
-/// core/idempotency.ts replay, then routes.ts sendEmail's SingleReceipt of the stored receipt with fresh warnings.
-fn replay(state: &Map<String, Value>, send: &Send, now_ms: i64) -> Result<String, Failure> {
+/// core/idempotency.ts replay, then routes.ts's SingleReceipt or BatchReceipt of the stored receipt with fresh warnings.
+fn replay(
+    state: &Map<String, Value>,
+    mails: &dyn Submission,
+    now_ms: i64,
+) -> Result<String, Failure> {
     let conflict = StatusCode::CONFLICT;
     if truthy(state.get("busy")) {
         return Err(in_progress());
     }
     // TypeScript compares with this request's hash, or null without a key.
-    let hash = send
-        .idempotency_key()
-        .map_or(Value::Null, |_| send.hash().into());
+    let hash = mails
+        .key()
+        .map_or(Value::Null, |_| mails.request_hash().into());
     if state.get("hash") != Some(&hash) {
         let message = "This Idempotency-Key was already used with a different request. Use a new key for a new request.";
         return Err(Failure::known(conflict, "IDEMPOTENCY_CONFLICT", message));
@@ -330,7 +352,7 @@ fn replay(state: &Map<String, Value>, send: &Send, now_ms: i64) -> Result<String
             id.map(|id| format!(" ({id})")).unwrap_or_default()
         );
         let mut failure = Failure::known(conflict, "IDEMPOTENT_RESPONSE_TOO_LARGE", message);
-        failure.details = id.map(|id| Box::new(json!([{ "id": id }])));
+        failure.details = id.map(|id| Box::new(Details::Json(json!([{ "id": id }]))));
         return Err(failure);
     }
     if !truthy(stored) {
@@ -349,19 +371,11 @@ fn replay(state: &Map<String, Value>, send: &Send, now_ms: i64) -> Result<String
         }
         return Err(in_progress());
     }
-    // A send's receipt as a send claims it, and nothing else: any other stored result is not guessed at.
-    let receipt = stored
-        .and_then(Value::as_object)
-        .filter(|receipt| receipt.len() == 3);
-    let fields = receipt.and_then(|receipt| {
-        let id = receipt.get("id")?.as_str()?;
-        let simulated = receipt.get("simulated")?.as_bool()?;
-        (receipt.get("status")? == "queued").then_some((id, simulated))
-    });
-    match fields {
-        Some((id, simulated)) => Ok(send.response_as(id, simulated)),
-        None => Err(Failure::internal()),
-    }
+    // A receipt as this route claims it (a send's, or a batch's list of exactly one per mail), and nothing else: any
+    // other stored result is not guessed at.
+    stored
+        .and_then(|stored| mails.replayed(stored))
+        .ok_or_else(Failure::internal)
 }
 
 /// The codes api/src/sending/admission.ts refusal answers. Those this mode reaches are reproduced below; the others
@@ -410,9 +424,24 @@ const TYPESCRIPT_REFUSALS: [&str; 40] = [
 ];
 
 /// admission.ts refusal for a decision that refused, as the self-hosted simulated mode reaches them (spec 5.10). Nothing
-/// was admitted: send_admission deleted the claim it made.
-fn refusal(decision: &Map<String, Value>) -> (Failure, Option<(&'static str, Option<String>)>) {
+/// was admitted: send_admission deleted the claim it made, for every mail of a batch. In a batch, a refusal of one mail
+/// names it (refusal's item(): the field becomes emails.<item>.<field>); a batch-wide one (the pending cap, region
+/// settings) has no item and names none.
+fn refusal(
+    decision: &Map<String, Value>,
+    batch: bool,
+    count: usize,
+) -> (Failure, Option<(&'static str, Option<String>)>) {
     let code = decision.get("code");
+    // d.item as admission.ts reads it: absent, or the mail's index send_admission counts from 0. One that names no mail
+    // of this request is never echoed (TypeScript does not check; send_admission never returns one).
+    let item = match decision.get("item") {
+        Some(item) if batch => match in_request(item, count) {
+            Some(item) => Some(item),
+            None => return unreproduced(code.and_then(Value::as_str).unwrap_or_default()),
+        },
+        _ => None,
+    };
     let known = |status, code, message: &str| Failure::known(status, code, message);
     let failure = match code.and_then(Value::as_str) {
         Some("REGION_SETTINGS_NOT_INITIALIZED") => known(
@@ -445,6 +474,7 @@ fn refusal(decision: &Map<String, Value>) -> (Failure, Option<(&'static str, Opt
                 "The requested SES region is not enabled.",
             );
             failure.field = Some("region");
+            failure.item = item;
             failure
         }
         Some("SENDER_DOMAIN_FORBIDDEN") => {
@@ -454,14 +484,19 @@ fn refusal(decision: &Map<String, Value>) -> (Failure, Option<(&'static str, Opt
                 "This API key cannot send from this domain or its parent domain. Needs Send email.",
             );
             failure.field = Some("from");
+            failure.item = item;
             failure.required = Some(&SEND_EMAIL_ON);
             failure
         }
-        Some("ENCODED_MESSAGE_TOO_LARGE") => known(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "ENCODED_MESSAGE_TOO_LARGE",
-            "Estimated encoded MIME exceeds the 40 MB message limit, Amazon SES's maximum.",
-        ),
+        Some("ENCODED_MESSAGE_TOO_LARGE") => {
+            let mut failure = known(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "ENCODED_MESSAGE_TOO_LARGE",
+                "Estimated encoded MIME exceeds the 40 MB message limit, Amazon SES's maximum.",
+            );
+            failure.item = item;
+            failure
+        }
         Some(code) if TYPESCRIPT_REFUSALS.contains(&code) => {
             return unreproduced(code);
         }
@@ -498,7 +533,11 @@ fn refusal(decision: &Map<String, Value>) -> (Failure, Option<(&'static str, Opt
 
 /// A refusal TypeScript knows that this mode does not reach: answered as an unexpected failure, and written down.
 fn unreproduced(code: &str) -> (Failure, Option<(&'static str, Option<String>)>) {
-    let note = ("ADMISSION_REFUSAL_UNREPRODUCED", Some(code.to_owned()));
+    // The code comes from the database: written only when it reads as a refusal code, as the unknown-code branch does.
+    let note = (
+        "ADMISSION_REFUSAL_UNREPRODUCED",
+        Some(code.to_owned()).filter(|code| plain_code(code)),
+    );
     (Failure::internal(), Some(note))
 }
 
@@ -510,8 +549,9 @@ fn plain_code(text: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// front-door.ts recipientIneligibleError for a single send: the first recipient named, every one in details.
-fn recipient_ineligible(rows: &[Value]) -> Result<String, Failure> {
+/// front-door.ts recipientIneligibleError: the first recipient named, every one in details in (item, position) order. In
+/// a batch the field names the first one's item (emails.<ord>.to) and each detail its index.
+fn recipient_ineligible(rows: &[Value], batch: bool, count: usize) -> Result<String, Failure> {
     let mut details = Vec::with_capacity(rows.len());
     for row in rows {
         let (Some(email), Some(reason)) = (
@@ -520,39 +560,78 @@ fn recipient_ineligible(rows: &[Value]) -> Result<String, Failure> {
         ) else {
             return Err(Failure::internal());
         };
-        details.push((email, reason));
+        // A batch names each recipient's mail, so an ord that is no mail of this request is unreadable. A single send
+        // never writes the ord, so it is not read there.
+        let index = match row.get("ord").and_then(|ord| in_request(ord, count)) {
+            Some(ord) => Some(ord),
+            None if batch => return Err(Failure::internal()),
+            None => None,
+        };
+        details.push(Recipient {
+            index: index.filter(|_| batch),
+            email: email.to_owned(),
+            reason: reason.to_owned(),
+        });
     }
-    let Some((email, reason)) = details.first() else {
+    let Some(first) = details.first() else {
         return Err(Failure::internal());
     };
-    let message = format!("Recipient {email} is not eligible for delivery ({reason}).");
+    let message = format!(
+        "Recipient {} is not eligible for delivery ({}).",
+        first.email, first.reason
+    );
     let mut failure = Failure::known(
         StatusCode::UNPROCESSABLE_ENTITY,
         "RECIPIENT_INELIGIBLE",
         message,
     );
     failure.field = Some("to");
-    let details = details
-        .iter()
-        .map(|(email, reason)| json!({ "email": email, "reason": reason }));
-    failure.details = Some(Box::new(Value::Array(details.collect())));
+    failure.item = first.index;
+    failure.details = Some(Box::new(Details::Recipients(details)));
     Err(failure)
 }
 
-/// dispatcher.ts dispatchWakeKey for the decision's first mail: its connection's account or nothing, a colon, its
-/// region. Nothing when the decision names no region (the dispatcher's poll finds the mail).
+/// An index the database gave, when it names a mail of this request (0 to count - 1).
+fn in_request(index: &Value, count: usize) -> Option<u16> {
+    index
+        .as_u64()
+        .filter(|index| usize::try_from(*index).is_ok_and(|index| index < count))
+        .and_then(|index| u16::try_from(index).ok())
+}
+
+/// The dispatcher's wakes after a new admission (app.ts: runtime.dispatch once per region the mails resolved to, first
+/// seen first; server.ts: pg_notify of dispatchWakeKey). The account is the connection of the last mail that has one
+/// (front-door.ts dispatchAccount); none on a self-hosted installation. A mail whose decision names no region is not
+/// woken for (the dispatcher's poll finds it).
+fn wake_keys(decision: &Map<String, Value>) -> Vec<String> {
+    let mails = decision
+        .get("mails")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let account = mails
+        .iter()
+        .rev()
+        .find_map(|mail| mail.get("connection").filter(|c| truthy(Some(c))))
+        .and_then(|connection| match connection.get("aws_account_id") {
+            Some(Value::String(account)) => Some(account.clone()),
+            Some(Value::Number(account)) => Some(account.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut keys: Vec<String> = Vec::new();
+    for region in mails.iter().filter_map(|mail| mail.get("region")?.as_str()) {
+        let key = format!("{account}:{region}");
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// A single send's wake, as the tests name it.
+#[cfg(test)]
 fn wake_key(decision: &Map<String, Value>) -> Option<String> {
-    let mail = decision.get("mails")?.as_array()?.first()?;
-    let region = mail.get("region")?.as_str()?;
-    let connection = mail
-        .get("connection")
-        .filter(|connection| truthy(Some(connection)));
-    let account = match connection.and_then(|connection| connection.get("aws_account_id")) {
-        Some(Value::String(account)) => account.clone(),
-        Some(Value::Number(account)) => account.to_string(),
-        _ => String::new(),
-    };
-    Some(format!("{account}:{region}"))
+    wake_keys(decision).into_iter().next()
 }
 
 #[cfg(test)]

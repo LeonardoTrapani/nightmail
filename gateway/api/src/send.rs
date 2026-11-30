@@ -9,6 +9,7 @@ mod hygiene;
 mod json;
 
 use json::Json;
+use serde_json::Value;
 
 use crate::auth::digest;
 
@@ -51,6 +52,44 @@ struct Header {
 /// The body as a send Rust owns, or None: not provably the common shape, so the request passes through to TypeScript.
 /// idempotency_key is the request's one Idempotency-Key header, if it has one.
 pub(crate) fn owned(body: &[u8], idempotency_key: Option<&str>) -> Option<Send> {
+    let (members, key) = object(body, idempotency_key, &json::SEND)?;
+    Send::read(members, key)?.checked()
+}
+
+/// A POST /v1/emails/batch body Rust owns (BatchInput): exactly {"emails": [1 to 100 items]}, each item a send this
+/// module owns. None for anything else: the whole request passes through.
+pub(crate) fn owned_batch(body: &[u8], idempotency_key: Option<&str>) -> Option<Batch> {
+    let (members, key) = object(body, idempotency_key, &json::BATCH)?;
+    let mut members = members.into_iter();
+    let (Some((name, Json::Arr(emails))), None) = (members.next(), members.next()) else {
+        return None;
+    };
+    if name != "emails" || !(1..=MAX_ITEMS).contains(&emails.len()) {
+        return None;
+    }
+    let items = emails
+        .into_iter()
+        .map(|item| match item {
+            Json::Obj(members) => Send::read(members, None)?.checked(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Batch { key, items })
+}
+
+/// The most mails in a batch (BatchInput emails max(100)).
+const MAX_ITEMS: usize = 100;
+
+/// An object's members, in order.
+type Members = Vec<(String, Json)>;
+
+/// The rules every owned body shares: a valid Idempotency-Key or none, at most 64 KiB, no BOM, strict UTF-8 JSON
+/// within the route's limits, an object at the top.
+fn object(
+    body: &[u8],
+    idempotency_key: Option<&str>,
+    limits: &json::Limits,
+) -> Option<(Members, Option<String>)> {
     let key = match idempotency_key {
         Some(key) if !valid_key(key) => return None,
         key => key.map(str::to_owned),
@@ -59,10 +98,10 @@ pub(crate) fn owned(body: &[u8], idempotency_key: Option<&str>) -> Option<Send> 
     if body.len() > MAX_BODY || body.starts_with(b"\xef\xbb\xbf") {
         return None;
     }
-    let Json::Obj(members) = json::parse(std::str::from_utf8(body).ok()?)? else {
+    let Json::Obj(members) = json::parse(std::str::from_utf8(body).ok()?, limits)? else {
         return None;
     };
-    Send::read(members, key)?.checked()
+    Some((members, key))
 }
 
 /// core/idempotency.ts validIdempotencyKey, and not empty: 1 to 200 characters of \x21-\x7e.
@@ -224,10 +263,19 @@ impl Send {
     /// The admission statement's rows parameter for this send's one email (front-door.ts admitSends rows), the
     /// snapshot as structuredSnapshot builds it.
     pub(crate) fn rows(&self, id: &str) -> String {
-        let mut out = String::from("[{\"ord\":0");
-        member(&mut out, "id", id);
+        let mut out = String::from("[");
+        self.row(&mut out, 0, id, false);
+        out.push(']');
+        out
+    }
+
+    /// One row: `ord` its place in the request, `copies` whether 10 or more mails of the request share its content.
+    fn row(&self, out: &mut String, ord: usize, id: &str, copies: bool) {
+        out.push_str("{\"ord\":");
+        out.push_str(&ord.to_string());
+        member(out, "id", id);
         out.push_str(",\"snapshot\":");
-        self.snapshot(&mut out);
+        self.snapshot(out, copies);
         out.push_str(
             ",\"screened\":true,\"count_screened\":false,\"marketing\":false,\"destinations\":[",
         );
@@ -235,14 +283,13 @@ impl Send {
             if i > 0 {
                 out.push(',');
             }
-            string_json(&mut out, &address.to_ascii_lowercase());
+            string_json(out, &address.to_ascii_lowercase());
         }
-        out.push_str("],\"reply_authors\":[]}]");
-        out
+        out.push_str("],\"reply_authors\":[]}");
     }
 
     /// front-door.ts structuredSnapshot, with bulk as directMessages sets it, keys in TypeScript's order.
-    fn snapshot(&self, out: &mut String) {
+    fn snapshot(&self, out: &mut String, copies: bool) {
         out.push_str("{\"testCampaignId\":null,\"untrustedContent\":false");
         member(out, "from", &self.from);
         if let Some(name) = &self.from_name {
@@ -291,14 +338,14 @@ impl Send {
             out.push('}');
         }
         out.push(']');
-        if self.bulk() {
+        if self.bulk() || copies {
             out.push_str(",\"bulk\":true");
         }
         out.push('}');
     }
 
-    /// api/src/sending/hosted-sending.ts bulkFlags for a single send: ten recipients outside the SES mailbox
-    /// simulator, or a list or bulk-precedence header. (Ten copies of one content need ten mails: never one.)
+    /// api/src/sending/hosted-sending.ts bulkFlags of the mail's own: ten recipients outside the SES mailbox simulator,
+    /// or a list or bulk-precedence header. (Ten copies of one content, the batch's rule, are Batch's to say.)
     fn bulk(&self) -> bool {
         let real = self
             .recipients()
@@ -337,18 +384,24 @@ impl Send {
 
     /// The mails array of the admission statement's policy parameter (front-door.ts admissionMails).
     pub(crate) fn policy_mails(&self) -> String {
+        let mut out = String::from("[");
+        self.policy_mail(&mut out);
+        out.push(']');
+        out
+    }
+
+    fn policy_mail(&self, out: &mut String) {
         let host = self.from.rsplit_once('@').map_or("", |(_, host)| host);
-        let mut out = String::from("[{\"host\":");
-        string_json(&mut out, &host.to_ascii_lowercase());
+        out.push_str("{\"host\":");
+        string_json(out, &host.to_ascii_lowercase());
         if let Some(region) = &self.region {
-            member(&mut out, "region", region);
+            member(out, "region", region);
         }
         // api/src/sending/limits.ts contentBytes: the UTF-8 bytes of the text and the subject (no html, raw or mime).
         let body_bytes = self.text.len() + self.subject.len();
         out.push_str(",\"kind\":\"transactional\",\"attachments\":[],\"bodyBytes\":");
         out.push_str(&body_bytes.to_string());
-        out.push_str(",\"duplicate\":false,\"invalid\":false,\"oversize\":false}]");
-        out
+        out.push_str(",\"duplicate\":false,\"invalid\":false,\"oversize\":false}");
     }
 
     /// The policy parameter's billable: every recipient in to, cc and bcc, duplicates counted (hostedCost).
@@ -400,6 +453,211 @@ impl Send {
         }
         out
     }
+}
+
+/// A batch Rust owns: its mails in order, each read exactly as a single send is.
+#[derive(Debug)]
+pub(crate) struct Batch {
+    key: Option<String>,
+    items: Vec<Send>,
+}
+
+impl Batch {
+    /// canonical() of {emails: [each item's schema output]}: one key, then the items as a single send writes them (they
+    /// are never normalised, and owned senders are bare addresses anyway).
+    pub(crate) fn canonical(&self) -> String {
+        let mut out = String::from("{\"emails\":[");
+        for (i, item) in self.items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&item.canonical());
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// Whether each mail is bulk by the batch's rule: 10 or more mails of the request with the same content
+    /// (hosted-sending.ts bulkFlags: the same subject, html, text and template; here subject and text).
+    fn copies(&self) -> Vec<bool> {
+        fn content(mail: &Send) -> (&str, &str) {
+            (&mail.subject, &mail.text)
+        }
+        let mut counts = std::collections::HashMap::new();
+        for mail in &self.items {
+            *counts.entry(content(mail)).or_insert(0_usize) += 1;
+        }
+        self.items
+            .iter()
+            .map(|mail| counts.get(&content(mail)).is_some_and(|n| *n >= 10))
+            .collect()
+    }
+}
+
+/// What a request for one statement needs of its mails, a single send's or a batch's: S1's parameters and the answers
+/// that depend on the request (admit.rs).
+pub(crate) trait Submission: Sync {
+    /// The route's path: Idempotency-Key claims are scoped to it.
+    fn path(&self) -> &'static str;
+    /// How many mails, so how many ids.
+    fn count(&self) -> usize;
+    /// Whether it is a batch: refusals then name the item.
+    fn batch(&self) -> bool;
+    fn key(&self) -> Option<&str>;
+    /// TypeScript's requestHash of the schema's output.
+    fn request_hash(&self) -> String;
+    /// S1's rows, one per mail with its id.
+    fn rows_for(&self, ids: &[String]) -> String;
+    /// The policy's mails, one per mail.
+    fn mails(&self) -> String;
+    /// Every recipient of every mail.
+    fn recipient_count(&self) -> usize;
+    /// The receipt the claim holds, with a key.
+    fn claim_for(&self, ids: &[String]) -> Option<String>;
+    /// The 202 body for a new admission.
+    fn answer(&self, ids: &[String]) -> String;
+    /// The 202 body replaying a stored result, when it is exactly what a request of this shape stores; None otherwise.
+    fn replayed(&self, stored: &Value) -> Option<String>;
+}
+
+impl Submission for Send {
+    fn path(&self) -> &'static str {
+        "/v1/emails/send"
+    }
+    fn count(&self) -> usize {
+        1
+    }
+    fn batch(&self) -> bool {
+        false
+    }
+    fn key(&self) -> Option<&str> {
+        self.idempotency_key()
+    }
+    fn request_hash(&self) -> String {
+        self.hash()
+    }
+    fn rows_for(&self, ids: &[String]) -> String {
+        self.rows(first(ids))
+    }
+    fn mails(&self) -> String {
+        self.policy_mails()
+    }
+    fn recipient_count(&self) -> usize {
+        self.billable()
+    }
+    fn claim_for(&self, ids: &[String]) -> Option<String> {
+        self.claim_receipt(first(ids))
+    }
+    fn answer(&self, ids: &[String]) -> String {
+        self.response(first(ids))
+    }
+    fn replayed(&self, stored: &Value) -> Option<String> {
+        let (id, simulated) = plain_receipt(stored)?;
+        Some(self.response_as(id, simulated))
+    }
+}
+
+impl Submission for Batch {
+    fn path(&self) -> &'static str {
+        "/v1/emails/batch"
+    }
+    fn count(&self) -> usize {
+        self.items.len()
+    }
+    fn batch(&self) -> bool {
+        true
+    }
+    fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    fn request_hash(&self) -> String {
+        digest(&self.canonical())
+    }
+    fn rows_for(&self, ids: &[String]) -> String {
+        let mut out = String::from("[");
+        for (ord, ((item, id), copies)) in self.items.iter().zip(ids).zip(self.copies()).enumerate()
+        {
+            if ord > 0 {
+                out.push(',');
+            }
+            item.row(&mut out, ord, id, copies);
+        }
+        out.push(']');
+        out
+    }
+    fn mails(&self) -> String {
+        let mut out = String::from("[");
+        for (i, item) in self.items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            item.policy_mail(&mut out);
+        }
+        out.push(']');
+        out
+    }
+    fn recipient_count(&self) -> usize {
+        self.items.iter().map(Send::billable).sum()
+    }
+    /// front-door.ts admitSends: {data: [each mail's receipt]}.
+    fn claim_for(&self, ids: &[String]) -> Option<String> {
+        self.key.as_ref()?;
+        Some(data(ids.iter().map(|id| receipt(id, true))))
+    }
+    /// routes.ts sendEmailBatch: BatchReceipt of each receipt with its own mail's warnings.
+    fn answer(&self, ids: &[String]) -> String {
+        data(
+            self.items
+                .iter()
+                .zip(ids)
+                .map(|(item, id)| item.response(id)),
+        )
+    }
+    /// A stored {data: [...]} of exactly one plain receipt per mail. TypeScript maps the stored list: one shorter than
+    /// the request would be answered with its own receipts, one longer fails (500); neither can be stored under the
+    /// same hash, and neither is guessed at here.
+    fn replayed(&self, stored: &Value) -> Option<String> {
+        let stored = stored.as_object().filter(|stored| stored.len() == 1)?;
+        let receipts = stored.get("data")?.as_array()?;
+        if receipts.len() != self.items.len() {
+            return None;
+        }
+        let answers = self
+            .items
+            .iter()
+            .zip(receipts)
+            .map(|(item, stored)| {
+                plain_receipt(stored).map(|(id, simulated)| item.response_as(id, simulated))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(data(answers.into_iter()))
+    }
+}
+
+/// The one id a single send is given.
+fn first(ids: &[String]) -> &str {
+    ids.first().map_or("", String::as_str)
+}
+
+/// {"data":[...]}.
+fn data(items: impl Iterator<Item = String>) -> String {
+    let mut out = String::from("{\"data\":[");
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&item);
+    }
+    out.push_str("]}");
+    out
+}
+
+/// A send's receipt as a send claims it, and nothing else: exactly {id, status: "queued", simulated}.
+fn plain_receipt(stored: &Value) -> Option<(&str, bool)> {
+    let receipt = stored.as_object().filter(|receipt| receipt.len() == 3)?;
+    let id = receipt.get("id")?.as_str()?;
+    let simulated = receipt.get("simulated")?.as_bool()?;
+    (receipt.get("status")? == "queued").then_some((id, simulated))
 }
 
 /// The receipt of a single send.

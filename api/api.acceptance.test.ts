@@ -19941,8 +19941,8 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     const [{ requestHash }, { SingleSendInput, normalizeSender }] = await Promise.all([import('./src/core/idempotency.js'), import('./src/sending/schemas.js')]);
     // rust: whether the Rust front answers it itself (an owned body sent through BASE under RUST_SENDS); a caller passing a
     // shape Rust passes through says so with passThrough.
-    const post = async (key: string | undefined, body: Json | string, headers: Record<string, string> = {}, base = BASE, timeout = 10_000, passThrough = false): Promise<RawReply & { rust: boolean }> => {
-      const response = await fetch(base + '/v1/emails/send', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(timeout),
+    const post = async (key: string | undefined, body: Json | string, headers: Record<string, string> = {}, base = BASE, timeout = 10_000, passThrough = false, path = '/v1/emails/send'): Promise<RawReply & { rust: boolean }> => {
+      const response = await fetch(base + path, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(timeout),
         headers: { ...(key ? { authorization: 'Bearer ' + key } : {}), 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
       const raw = await response.text();
       let parsed: unknown = raw;
@@ -20268,6 +20268,292 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       accepted(await post(key.secret, body, idem(request)));
       assert.equal((await rows(key)).length, 1);
     }
+  });
+
+  // POST /v1/emails/batch with an API key, over HTTP: as the single-send tests above, in the same three modes. A batch is one
+  // statement and one claim (plans/rust-api/pr4-batch-contract.md); only server-timing depends on the mode.
+  async function emailBatches(t: TestContext) {
+    const sends = await emailSends(t), { db, answered, BOTH } = sends;
+    const [{ requestHash }, { BatchInput }] = await Promise.all([import('./src/core/idempotency.js'), import('./src/sending/schemas.js')]);
+    const postBatch = (key: string | undefined, body: Json | string, headers: Record<string, string> = {}, base = BASE, timeout = 10_000, passThrough = false) =>
+      sends.post(key, body, headers, base, timeout, passThrough, '/v1/emails/batch');
+    const receipt = (id: string) => ({ id, status: 'queued', simulated: true });
+    // The 202: {"data":[...]} with one receipt per mail in order, warnings only on the mails that draw them.
+    const acceptedBatch = (reply: RawReply & { rust?: boolean }, n: number, warnings: (Json[] | undefined)[] = []) => {
+      answered(reply, 202, BOTH);
+      const ids = (reply.body.data as Json[]).map(item => item.id as string);
+      assert.equal(ids.length, n);
+      for (const id of ids) assert.match(id, /^email_[0-9a-f]{32}$/);
+      assert.equal(new Set(ids).size, n);
+      assert.equal(reply.raw, JSON.stringify({ data: ids.map((id, i) => ({ ...receipt(id), ...(warnings[i] ? { warnings: warnings[i] } : {}) })) }));
+      return ids;
+    };
+    const batchClaims = async (key: Key, request?: string) => (await db.query(`SELECT request_key,request_hash,result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND path='/v1/emails/batch'
+      AND ($3::text IS NULL OR request_key=$3) ORDER BY request_key`, [EMAIL_WORKSPACE, key.id, request ?? null])).rows as Json[];
+    // The batch is hashed as validated: {emails:[each item's schema output]}, the items not normalised.
+    const batchHash = (body: Json) => requestHash(BatchInput.parse(body));
+    const ids = async (key: Key) => (await sends.rows(key)).map(row => row.id as string).sort();
+    return { ...sends, postBatch, receipt, acceptedBatch, batchClaims, batchHash, ids };
+  }
+
+  test('batch send with an API key over HTTP: the exact 202, one row per mail in order, one charge and one claim', async t => {
+    const { postBatch, idem, acceptedBatch, batchClaims, batchHash, receipt, ids, claims, used, stored, snapshotOf, keyed } = await emailBatches(t);
+    const key = await keyed(), request = unique('batch');
+    const typo = `${unique('typo')}@gmial.com`, role = `noreply+${randomUUID().slice(0, 8)}@example.org`, disposable = lower('gone', 'mailinator.com');
+    const minimal = mail();
+    const full = mail({ to: [lower('a'), `${unique('Mixed')}@Example.NET`], cc: [lower('c', 'example.org')], bcc: [`${unique('Blind')}@EXAMPLE.ORG`], replyTo: ['Replies@Example.com'],
+      fromName: 'Acme Billing', headers: [{ name: 'X-Order-Id', value: ' 42 ' }], unsubscribe: { url: 'https://example.com/unsubscribe?u=1' } });
+    const risky = mail({ to: typo, cc: [role], bcc: [disposable] }), body = { emails: [minimal, full, risky] };
+    const sent = acceptedBatch(await postBatch(key.secret, body, idem(request)), 3, [undefined, undefined,
+      [{ email: typo, risk: 'typo_domain', suggestion: typo.replace('@gmial.com', '@gmail.com') }, { email: role, risk: 'role', suggestion: null }, { email: disposable, risk: 'disposable', suggestion: null }]]);
+    await stored(sent[0]!, key, minimal, snapshotOf(minimal));
+    await stored(sent[1]!, key, full, snapshotOf(full, { fromName: 'Acme Billing', headers: [{ Name: 'X-Order-Id', Value: ' 42 ' },
+      { Name: 'List-Unsubscribe', Value: '<https://example.com/unsubscribe?u=1>' }, { Name: 'List-Unsubscribe-Post', Value: 'List-Unsubscribe=One-Click' }] }));
+    await stored(sent[2]!, key, risky, snapshotOf(risky));
+    assert.deepEqual(await ids(key), [...sent].sort());
+    assert.equal(await used(key), 1, 'One charge for the whole batch.');
+    assert.deepEqual(await batchClaims(key), [{ request_key: request, request_hash: await batchHash(body), result: { data: sent.map(receipt) } }]);
+    assert.deepEqual(await claims(key), [], 'Its claim is under the batch path.');
+  });
+
+  test('batch send with an API key over HTTP: ten mails with the same subject and text are bulk mail, nine are not', async t => {
+    const { postBatch, acceptedBatch, stored, snapshotOf, keyed } = await emailBatches(t);
+    const key = await keyed();
+    for (const [n, bulk] of [[10, true], [9, false]] as const) {
+      const same = { subject: unique('Same'), text: 'Same text' }, items = Array.from({ length: n }, () => mail(same));
+      const sent = acceptedBatch(await postBatch(key.secret, { emails: items }), n);
+      for (const [i, id] of sent.entries()) await stored(id, key, items[i]!, snapshotOf(items[i]!, bulk ? { bulk: true } : {}));
+    }
+  });
+
+  test('batch send with an API key over HTTP: one Idempotency-Key admits a batch once (replay, conflict, twenty at once), on either server', async t => {
+    const { postBatch, idem, acceptedBatch, refused, batchClaims, batchHash, receipt, ids, used, keyed, BOTH } = await emailBatches(t);
+    const conflict = (reply: RawReply & { rust: boolean }) => refused(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was already used with a different request. Use a new key for a new request.');
+    const busy = (reply: RawReply & { rust: boolean }) => refused(reply, 409, 'IDEMPOTENCY_IN_PROGRESS', 'Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.', {}, BOTH, { retryAfter: '1' });
+    const once = async (first: string, second: string) => {
+      const key = await keyed(), request = unique('batch-once'), typo = `${unique('typo')}@gmial.com`, body = { emails: [mail(), mail({ to: [typo] })] };
+      const warnings = [undefined, [{ email: typo, risk: 'typo_domain', suggestion: typo.replace('@gmial.com', '@gmail.com') }]];
+      const sent = acceptedBatch(await postBatch(key.secret, body, idem(request), first), 2, warnings);
+      assert.deepEqual(acceptedBatch(await postBatch(key.secret, body, idem(request), second), 2, warnings), sent, 'The same ids in the same order.');
+      assert.deepEqual(acceptedBatch(await postBatch(key.secret, body, idem(request), first), 2, warnings), sent);
+      conflict(await postBatch(key.secret, { emails: [body.emails[0], { ...body.emails[1], subject: 'changed' }] }, idem(request), second));
+      conflict(await postBatch(key.secret, { emails: [body.emails[1], body.emails[0]] }, idem(request), first));
+      assert.deepEqual(await ids(key), [...sent].sort());
+      assert.deepEqual(await batchClaims(key), [{ request_key: request, request_hash: await batchHash(body), result: { data: sent.map(receipt) } }]);
+      assert.equal(await used(key), 5);
+    };
+    await once(BASE, BASE);
+    await once(BASE, TS_BASE);
+    await once(TS_BASE, BASE);
+    for (const bases of [[BASE], [BASE, TS_BASE]]) {
+      const key = await keyed(), request = unique('batch-twenty'), body = { emails: [mail(), mail(), mail()] };
+      const replies = await Promise.all(Array.from({ length: 20 }, (_, i) => postBatch(key.secret, body, idem(request), bases[i % bases.length], 15_000)));
+      const seen = new Set<string>();
+      for (const reply of replies) if (reply.status === 202) seen.add(acceptedBatch(reply, 3).join(',')); else busy(reply);
+      assert.equal(seen.size, 1, 'One list of ids for every accepted answer.');
+      const sent = [...seen][0]!.split(',');
+      assert.deepEqual(await ids(key), [...sent].sort());
+      assert.deepEqual((await batchClaims(key)).map(claim => [claim.request_key, claim.result]), [[request, { data: sent.map(receipt) }]]);
+    }
+  });
+
+  test('batch send with an API key over HTTP: a refusal for one mail writes nothing for any, and the same key then admits the corrected batch', async t => {
+    const { postBatch, idem, acceptedBatch, refused, batchClaims, ids, used, suppressed, keyed, BOTH } = await emailBatches(t);
+    const nothing = async (key: Key) => { assert.deepEqual(await ids(key), []); assert.deepEqual(await batchClaims(key), []); };
+    const key = await keyed(), bounced = lower('batch-bounced', 'example.net'), complained = lower('batch-complained', 'example.net');
+    await suppressed(bounced, 'hard_bounce'); await suppressed(complained, 'complaint');
+    // One ineligible recipient in item 1: 422, naming the item; nothing written for items 0 and 2, no claim, one charge.
+    const request = unique('batch-ineligible'), items = [mail(), mail({ to: bounced }), mail()];
+    refused(await postBatch(key.secret, { emails: items }, idem(request)), 422, 'RECIPIENT_INELIGIBLE', `Recipient ${bounced} is not eligible for delivery (hard_bounce).`,
+      { field: 'emails.1.to', details: [{ index: 1, email: bounced, reason: 'hard_bounce' }] });
+    await nothing(key);
+    assert.equal(await used(key), 1);
+    // The refused attempt kept no claim: the same key with the corrected batch is a new admission.
+    const corrected = acceptedBatch(await postBatch(key.secret, { emails: [items[0], mail(), items[2]] }, idem(request)), 3);
+    assert.deepEqual([await ids(key), (await batchClaims(key)).length, await used(key)], [[...corrected].sort(), 1, 2]);
+    // Ineligible recipients in items 0 and 2, reported in item order; the first names the field.
+    const other = await keyed();
+    refused(await postBatch(other.secret, { emails: [mail({ to: bounced }), mail(), mail({ cc: [complained] })] }, idem(unique('batch-two'))), 422, 'RECIPIENT_INELIGIBLE',
+      `Recipient ${bounced} is not eligible for delivery (hard_bounce).`, { field: 'emails.0.to', details: [{ index: 0, email: bounced, reason: 'hard_bounce' }, { index: 2, email: complained, reason: 'complaint' }] });
+    await nothing(other);
+    // The admission's refusals name the item too, and the claim they took is given back.
+    const scoped = await keyed({ permissions: ['send'], domains: ['example.com'] }), domainKey = unique('batch-domain');
+    refused(await postBatch(scoped.secret, { emails: [mail(), mail(), mail({ from: 'sender@elsewhere.example' })] }, idem(domainKey)), 403, 'SENDER_DOMAIN_FORBIDDEN',
+      'This API key cannot send from this domain or its parent domain. Needs Send email.', { field: 'emails.2.from', required: { permission: 'sendEmail', level: 'on' } }, BOTH, { permission: 'send_email=on' });
+    await nothing(scoped);
+    assert.equal(await used(scoped), 1);
+    acceptedBatch(await postBatch(scoped.secret, { emails: [mail(), mail(), mail()] }, idem(domainKey)), 3);
+    const regional = await keyed();
+    refused(await postBatch(regional.secret, { emails: [mail(), mail({ region: 'xx-fixture-1' }), mail()] }, idem(unique('batch-region'))), 422, 'REGION_NOT_CONFIGURED',
+      'The requested SES region is not enabled.', { field: 'emails.1.region' });
+    await nothing(regional);
+  });
+
+  test('batch send with an API key over HTTP: keys that may not send, spent and ended keys, and a key an MCP approval made', async t => {
+    const { db, postBatch, idem, acceptedBatch, refused, batchClaims, batchHash, receipt, ids, rows, used, lastUsed, suppressed, keyed, seed, inOneMinute, BOTH } = await emailBatches(t);
+    const body = () => ({ emails: [mail(), mail()] });
+    const nothing = async (key: Key) => { assert.deepEqual(await ids(key), []); assert.deepEqual(await batchClaims(key), []); };
+    const reader = await keyed({ permissions: ['read'] });
+    refused(await postBatch(reader.secret, body(), idem(unique('batch-reader'))), 403, 'PERMISSION_DENIED',
+      'This key can only read. Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.',
+      { required: { permission: 'sendEmail', level: 'on' } }, ['budget-db'], { permission: 'send_email=on' });
+    await nothing(reader);
+    assert.equal(await used(reader), 1);
+    const spent = await keyed();
+    await inOneMinute(async () => {
+      await seed(spent, 1200);
+      refused(await postBatch(spent.secret, body(), idem(unique('batch-spent'))), 429, 'REQUEST_RATE_LIMITED', 'This key exceeded its 1200-request minute budget. Retry after the window resets.', {}, null, { retryAfter: '60' });
+      assert.equal(await used(spent), 1201);
+    });
+    await nothing(spent);
+    const revoked = await keyed(), expired = await keyed();
+    ok(await http('POST', `/v1/api-keys/${revoked.id}/revoke`, MANAGER));
+    const { rows: [{ at: revokedAt }] } = await db.query(`SELECT to_char(date_trunc('milliseconds',revoked_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM api_keys WHERE id=$1`, [revoked.id]);
+    refused(await postBatch(revoked.secret, body(), idem(unique('batch-revoked'))), 401, 'KEY_REVOKED',
+      `This key was revoked on ${revokedAt.slice(0, 10)} at ${revokedAt.slice(11, 19)} UTC from the dashboard; use another key, or create one in the dashboard under API keys → Create key.`, { details: [{ revokedAt }] }, null);
+    await db.query("UPDATE api_keys SET expires_at=date_trunc('second',now())-interval '1 hour' WHERE id=$1", [expired.id]);
+    const { rows: [{ at: expiredAt }] } = await db.query(`SELECT to_char(date_trunc('milliseconds',expires_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM api_keys WHERE id=$1`, [expired.id]);
+    refused(await postBatch(expired.secret, body(), idem(unique('batch-expired'))), 401, 'AUTH_INVALID',
+      `This API key expired at ${expiredAt}. A later expiry or none (API keys → Edit, or updateApiKey with expiresAt) brings it back with the same secret.`, {}, null);
+    refused(await postBatch(`nm_${Buffer.from(randomBytes(32)).toString('hex')}`, body(), idem(unique('batch-unknown'))), 401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.', {}, null);
+    for (const ended of [revoked, expired]) { await nothing(ended); assert.deepEqual([await used(ended), await lastUsed(ended)], [0, null]); }
+    // A key an MCP approval made: Rust passes it through (its statement writes nothing for it), and TypeScript charges,
+    // claims and writes exactly as for any key.
+    const { mintResourceToken } = await import('./scripts/fixture-issuer.js');
+    const { token, consentId } = mintResourceToken(`${PUBLIC_ORIGIN}/mcp`, manager!.userId, 'bane:read bane:manage offline_access');
+    cleanup(t, async () => { await db.query('DELETE FROM nightmail_resource_grants WHERE grant_key=$1', [consentId]); });
+    const made = ok(await http('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'createApiKey', arguments: { confirm: true, body: { name: unique('batch-approval'), permissions: ['send'] } } } },
+      { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' })).result;
+    assert.equal(made.isError, false, redact(made));
+    const granted = made.structuredContent as Key;
+    secrets.add(granted.secret);
+    cleanup(t, async () => { await http('POST', `/v1/api-keys/${granted.id}/revoke`, MANAGER); await db.query('DELETE FROM api_request_budgets WHERE key_id=$1', [granted.id]); });
+    assert.deepEqual([await used(granted), await lastUsed(granted), await ids(granted), await batchClaims(granted)], [0, null, [], []]);
+    const request = unique('batch-grant'), accepted = body();
+    const sent = acceptedBatch(await postBatch(granted.secret, accepted, idem(request), BASE, 10_000, true), 2);
+    assert.deepEqual([await used(granted), (await rows(granted)).map(row => row.actor_key_id), await ids(granted), await batchClaims(granted)],
+      [1, [granted.id, granted.id], [...sent].sort(), [{ request_key: request, request_hash: await batchHash(accepted), result: { data: sent.map(receipt) } }]]);
+    assert.ok(await lastUsed(granted), 'The key is marked used.');
+    const bounced = lower('batch-grant-bounced', 'example.net'), refusal = unique('batch-grant-refused');
+    await suppressed(bounced, 'hard_bounce');
+    refused(await postBatch(granted.secret, { emails: [mail(), mail({ to: bounced })] }, idem(refusal), BASE, 10_000, true), 422, 'RECIPIENT_INELIGIBLE',
+      `Recipient ${bounced} is not eligible for delivery (hard_bounce).`, { field: 'emails.1.to', details: [{ index: 1, email: bounced, reason: 'hard_bounce' }] }, BOTH);
+    assert.deepEqual([await used(granted), await ids(granted), await batchClaims(granted, refusal)], [2, [...sent].sort(), []]);
+  });
+
+  test('batch send with an API key over HTTP: one dispatch wake per new batch, none for a replay or a refusal', async t => {
+    const { postBatch, idem, acceptedBatch, refused, suppressed, keyed } = await emailBatches(t);
+    // As the single send's wake check: only the HTTP server notifies on bane_priority, once per resolved region of a send it
+    // queued (app.ts), so what arrives from a request's start is that request's.
+    const listener = await fixtureDatabase(t), heard: { payload: string; at: number }[] = [];
+    listener.on('notification', note => { if (note.channel === 'bane_priority') heard.push({ payload: note.payload ?? '', at: Date.now() }); });
+    await listener.query('LISTEN bane_priority');
+    const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const wakes = async <T>(work: () => Promise<T>, expected: string[]) => {
+      const from = Date.now(), done = await work(), since = () => heard.filter(note => note.at >= from);
+      for (const until = from + 2_000; since().length < expected.length && Date.now() < until;) await pause(20);
+      await pause(400);
+      assert.deepEqual(since().map(note => note.payload), expected);
+      for (const note of since()) assert.ok(note.at - from <= 2_000, String(note.at - from));
+      return done;
+    };
+    const key = await keyed(), request = unique('batch-wake'), body = { emails: [mail(), mail(), mail({ region: undefined })] };
+    // Three mails resolving to one region (two name it, one takes the default): one wake.
+    const sent = await wakes(async () => acceptedBatch(await postBatch(key.secret, body, idem(request)), 3), [':' + REGION]);
+    assert.deepEqual(await wakes(async () => acceptedBatch(await postBatch(key.secret, body, idem(request)), 3), []), sent);
+    const bounced = lower('batch-wake-bounced', 'example.net');
+    await suppressed(bounced, 'hard_bounce');
+    await wakes(async () => refused(await postBatch(key.secret, { emails: [mail(), mail({ to: bounced })] }), 422, 'RECIPIENT_INELIGIBLE', `Recipient ${bounced} is not eligible for delivery (hard_bounce).`,
+      { field: 'emails.1.to', details: [{ index: 1, email: bounced, reason: 'hard_bounce' }] }), []);
+  });
+
+  test('batch send with an API key over HTTP: shapes a front passes through still answer as TypeScript does', async t => {
+    const { db, postBatch, acceptedBatch, ids, keyed } = await emailBatches(t), key = await keyed();
+    const status = async (body: Json | string, expected: number, code?: string) => {
+      const reply = await postBatch(key.secret, body);
+      if (code) error(reply, expected, code); else assert.equal(reply.status, expected, diagnostic(reply));
+      return reply.body as Json;
+    };
+    const row = async (id: string) => (await db.query('SELECT from_address,status,snapshot FROM sending_emails WHERE workspace_id=$1 AND id=$2', [EMAIL_WORKSPACE, id])).rows[0] as Json;
+    const sent = async (items: Json[]) => Promise.all((await status({ emails: items }, 202)).data.map((item: Json) => row(item.id)));
+    const subscriber = lower('batch-subscriber', 'example.net');
+    await db.query("INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent) VALUES($1,$2,$3,'subscribed')", [unique('con'), EMAIL_WORKSPACE, subscriber]);
+    cleanup(t, async () => { await db.query('DELETE FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [EMAIL_WORKSPACE, subscriber]); });
+    const [plain, html, marketing, named, screened] = await sent([mail(), mail({ html: '<p>Hello</p>' }), mail({ to: subscriber, kind: 'marketing' }), mail({ from: 'Acme <sender@example.com>' }), mail({ screen: true })]);
+    assert.deepEqual([plain.snapshot.kind, html.snapshot.html, marketing.snapshot.kind, marketing.snapshot.tracking], ['transactional', '<p>Hello</p>', 'marketing', true]);
+    assert.deepEqual([named.from_address, named.snapshot.fromName, screened.snapshot.screen], ['sender@example.com', 'Acme', true]);
+    // Over 64 KiB: valid for TypeScript, and always TypeScript's (Rust reads at most 64 KiB), timing included.
+    const large = [mail({ text: 'x'.repeat(40_000) }), mail({ text: 'y'.repeat(40_000) })];
+    const big = acceptedBatch(await postBatch(key.secret, { emails: large }, {}, BASE, 10_000, true), 2);
+    assert.deepEqual(await Promise.all(big.map(async id => (await row(id)).snapshot.text.length)), [40_000, 40_000]);
+    const before = await ids(key);
+    await status({ emails: [mail(), mail({ attachments: [unique('att')] })] }, 404, 'ATTACHMENT_NOT_FOUND');
+    await status({ emails: [mail(), mail({ scheduledAt: new Date(Date.now() + 86_400_000).toISOString() })] }, 422, 'VALIDATION_FAILED');
+    await status({ emails: Array.from({ length: 101 }, () => mail()) }, 422, 'VALIDATION_FAILED');
+    await status({ emails: [] }, 422, 'VALIDATION_FAILED');
+    await status({ emails: [mail()], extra: 'x' }, 422, 'VALIDATION_FAILED');
+    assert.equal((await status('{"emails":[', 400, 'INVALID_JSON')).error.message, 'Request body is not valid JSON.');
+    assert.deepEqual(await ids(key), before, 'The refused batches wrote nothing.');
+  });
+
+  test('batch send with an API key over HTTP: one Idempotency-Key on both routes is two requests, each replaying its own receipt', async t => {
+    const { db, post, postBatch, idem, accepted, acceptedBatch, receipt, ids, hashOf, batchHash, keyed } = await emailBatches(t);
+    for (const singleFirst of [true, false]) {
+      const key = await keyed(), request = unique('both-routes'), single = mail(), batch = { emails: [mail(), mail()] };
+      const send = async () => accepted(await post(key.secret, single, idem(request))), sendBatch = async () => acceptedBatch(await postBatch(key.secret, batch, idem(request)), 2);
+      let id: string, sent: string[];
+      if (singleFirst) { id = await send(); sent = await sendBatch(); } else { sent = await sendBatch(); id = await send(); }
+      assert.ok(!sent.includes(id), 'The batch is a request of its own.');
+      assert.equal(await send(), id);
+      assert.deepEqual(await sendBatch(), sent);
+      assert.deepEqual(await ids(key), [id, ...sent].sort());
+      // The path is part of the claim: one per route for the one key.
+      assert.deepEqual((await db.query('SELECT path,request_hash,result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key=$3 ORDER BY path', [EMAIL_WORKSPACE, key.id, request])).rows,
+        [{ path: '/v1/emails/batch', request_hash: await batchHash(batch), result: { data: sent.map(receipt) } }, { path: '/v1/emails/send', request_hash: await hashOf(single), result: receipt(id) }]);
+    }
+  });
+
+  test('batch send with an API key over HTTP: mails in two regions, each row in its own, and a wake per region in the order first seen', async t => {
+    const { db, postBatch, idem, acceptedBatch } = await emailBatches(t), { digest } = await import('./src/core/http.js');
+    // A workspace of this test's own with two regions enabled, so the shared one keeps its single region.
+    const w = unique('ws-batch-regions'), second = REGION === 'eu-west-1' ? 'eu-central-1' : 'eu-west-1', keyId = unique('key'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+    secrets.add(secret);
+    cleanup(t, async () => {
+      const tables = (await db.query(`SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables x USING (table_schema, table_name)
+        WHERE c.table_schema='public' AND c.column_name='workspace_id' AND x.table_type='BASE TABLE'`)).rows.map(r => r.table_name as string);
+      for (let pass = 0; pass < 3; pass++) for (const table of tables) await db.query(`DELETE FROM "${table}" WHERE workspace_id=$1`, [w]).catch(() => {});
+      await db.query('DELETE FROM workspaces WHERE id=$1', [w]);
+    });
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await db.query('INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES($1,$1,$2,jsonb_build_array($2::text,$3::text))', [w, REGION, second]);
+    // An ordinary send key: no MCP approval behind it, no sender domains.
+    await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'fixture',$3,'fixture','["send"]','[]')`, [keyId, w, await digest(secret)]);
+    const listener = await fixtureDatabase(t), heard: { payload: string; at: number }[] = [];
+    listener.on('notification', note => { if (note.channel === 'bane_priority') heard.push({ payload: note.payload ?? '', at: Date.now() }); });
+    await listener.query('LISTEN bane_priority');
+    const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const wakes = async <T>(work: () => Promise<T>, expected: string[]) => {
+      const from = Date.now(), done = await work(), since = () => heard.filter(note => note.at >= from);
+      for (const until = from + 2_000; since().length < expected.length && Date.now() < until;) await pause(20);
+      await pause(400);
+      assert.deepEqual(since().map(note => note.payload), expected);
+      for (const note of since()) assert.ok(note.at - from <= 2_000, String(note.at - from));
+      return done;
+    };
+    const request = unique('batch-regions'), body = { emails: [mail({ region: second }), mail({ region: undefined }), mail({ region: second }), mail({ region: REGION })] };
+    const sent = await wakes(async () => acceptedBatch(await postBatch(secret, body, idem(request)), 4), [':' + second, ':' + REGION]);
+    // Each mail in the region it resolved to (absent: the workspace's default), row and snapshot alike, by item.
+    const placed = async () => (await db.query('SELECT id,region,snapshot->>$3 AS snapshot_region,actor_key_id,status FROM sending_emails WHERE workspace_id=$1 AND id=ANY($2)', [w, sent, 'region'])).rows as Json[];
+    const byId = new Map((await placed()).map(row => [row.id, row]));
+    assert.deepEqual(sent.map(id => [byId.get(id)?.region, byId.get(id)?.snapshot_region, byId.get(id)?.actor_key_id]),
+      [[second, second, keyId], [REGION, REGION, keyId], [second, second, keyId], [REGION, REGION, keyId]]);
+    assert.deepEqual(await wakes(async () => acceptedBatch(await postBatch(secret, body, idem(request)), 4), []), sent);
+    // The shard's runner dispatches this workspace's mail in both regions (simulated SES): it ends in the states a sent email takes.
+    const SENDING = ['queued', 'attempting', 'accepted', 'sent', 'delivered', 'simulated'];
+    for (const until = Date.now() + 1_000; (await placed()).some(row => row.status === 'queued') && Date.now() < until;) await pause(50);
+    const statuses = (await placed()).map(row => row.region + ':' + row.status).sort();
+    t.diagnostic('two-region batch statuses: ' + statuses.join(', '));
+    for (const status of statuses) assert.ok(SENDING.includes(status.split(':')[1]!), status);
   });
 
   test('SES wire limits are enforced at admission including generated headers and stored attachment metadata', async t => {

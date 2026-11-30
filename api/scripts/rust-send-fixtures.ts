@@ -20,7 +20,8 @@ import { loadConfig, CONFIG_KEYS } from '../src/config.js';
 import { settingNames } from '../src/brand.js';
 import type { Config, Runtime } from '../src/core/types.js';
 import { admission } from '../src/sending/admission.js';
-import { SingleSendInput, normalizeSender } from '../src/sending/schemas.js';
+import { SingleSendInput, BatchInput, batchContent, normalizeSender } from '../src/sending/schemas.js';
+import { SEND_LIMITS } from '../src/sending/limits.js';
 import { canonical, requestHash, validIdempotencyKey } from '../src/core/idempotency.js';
 import { sesHeaders } from '../src/sending/mime.js';
 import { regionPattern } from '../src/ses/region-state.js';
@@ -91,11 +92,11 @@ function harness(config: Config) {
     if (priority) await runtime.db.execute(sql`SELECT pg_notify('bane_priority', ${dispatchWakeKey(region, account)})`);
   };
   const app = createApp();
-  return async (body: string, key: string | null): Promise<Run> => {
+  return async (body: string, key: string | null, path = '/v1/emails/send'): Promise<Run> => {
     statements.length = 0;
     const headers: Record<string, string> = { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json' };
     if (key !== null) headers['idempotency-key'] = key;
-    const response = await app.fetch(new Request(config.publicUrl + '/v1/emails/send', { method: 'POST', headers, body }), runtime);
+    const response = await app.fetch(new Request(config.publicUrl + path, { method: 'POST', headers, body }), runtime);
     return { status: response.status, body: await response.text(), statements: [...statements] };
   };
 }
@@ -614,9 +615,9 @@ function duplicateKey(text: string) {
   };
   return value();
 }
-function exclusion(vector: Vector, mail: Mail): Exclusion | null {
+function exclusionChecks(vector: Vector, mail: Mail): Record<Exclusion, () => boolean> {
   const m = mail as Mail & { replyAddressId?: string; replyMailboxId?: string; scheduledAt?: string };
-  const checks: Record<Exclusion, () => boolean> = {
+  return {
     marketing: () => m.kind === 'marketing', template: () => !!m.template, replyAddressId: () => !!m.replyAddressId, replyMailboxId: () => !!m.replyMailboxId,
     scheduledAt: () => !!m.scheduledAt, topicId: () => !!m.topicId, inReplyTo: () => !!m.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'),
     tooManyHeaders: () => { try { sesHeaders((m.headers?.length ?? 0) + (m.unsubscribe && m.kind === 'transactional' ? 2 : 0)); return false; } catch { return true; } },
@@ -629,6 +630,9 @@ function exclusion(vector: Vector, mail: Mail): Exclusion | null {
     'contract:bom': () => vector.body.startsWith('﻿'), 'contract:duplicateKey': () => duplicateKey(vector.body.replace(/^﻿/, '')),
     'contract:loneSurrogate': () => strings(m).some(s => LONE.test(s)), 'contract:bodySize': () => Buffer.byteLength(vector.body) > 65536,
   };
+}
+function exclusion(vector: Vector, mail: Mail): Exclusion | null {
+  const checks = exclusionChecks(vector, mail);
   return EXCLUSIONS.find(name => checks[name]()) ?? null;
 }
 const KNOWN_HASHES: [string, string][] = [['known-288945', '288945779e932f905412c68dc7142f005ffbd637b58a1a8ea0e69948a78da883'],
@@ -686,6 +690,212 @@ async function vectorFile() {
   }, null, 1) + '\n';
 }
 
+// ----- 4. Batch sends (POST /v1/emails/batch) ----------------------------------------------------------------------------
+// A batch is admitted by the same statement as a single send: its text, cut the same way, must be the two .sql files'.
+const tiny = (i: number, extra: Record<string, Json> = {}) => ({ from: 'hello@acme.com', to: 'reader' + i + '@example.net', subject: 'Hi ' + i, text: 'x', ...extra });
+async function batchStatements(files: Record<string, string>) {
+  const body = (file: string) => files[DIR + '/' + file]!.split('\n').slice(1).join('\n').replace(/\n$/, '');
+  for (const config of [{ ...loadConfig(FIXTURE_ENV), multiTenant: true }, loadConfig(HOSTED_SIM_ENV)]) {
+    const send = harness(config), warm = await send(STATEMENT_BODY, null);
+    if (warm.status !== 202) throw new Error('Warm-up send answered ' + warm.status + ': ' + warm.body);
+    for (const n of [1, 2, 100]) for (const [file, key] of [['statement-key.sql', 'batch-key-' + n], ['statement-nokey.sql', null]] as const) {
+      const run = await send(JSON.stringify({ emails: Array.from({ length: n }, (_, i) => tiny(i)) }), key, '/v1/emails/batch'), statement = admissionOf(run);
+      if (run.status !== 202 || run.statements.length !== 2 || !statement?.sql.includes('credential AS MATERIALIZED')) throw new Error('A batch of ' + n + ' did not take the one-statement path (' + run.status + ', ' + run.statements.length + ' statements).');
+      if (cut(statement.sql).body !== body(file)) throw new Error('The one-statement admission text for a batch of ' + n + (key ? ' with' : ' without') + ' an Idempotency-Key is not ' + file + "'s: batches need statement files of their own.");
+    }
+  }
+}
+type Item = Record<string, unknown>;
+const I = (i: number, extra: Item = {}): Item => ({ from: 'sender@example.com', to: 'r' + i + '@example.net', subject: 'Hello ' + i, text: 'Hi there', ...extra });
+const emails = (items: unknown[]) => ({ emails: items });
+const range = (n: number, item: (i: number) => Item = i => I(i)) => Array.from({ length: n }, (_, i) => item(i));
+function batchCorpus(): Vector[] {
+  const out: Vector[] = [];
+  const add = (name: string, body: string | Record<string, unknown>, idempotencyKey: string | null = 'batch-' + name) => { out.push({ name, body: typeof body === 'string' ? body : JSON.stringify(body), idempotencyKey }); };
+  // Sizes.
+  for (const n of [1, 2, 9, 10, 11]) add('items-' + n, emails(range(n)));
+  add('items-1-no-key', emails(range(1)), null);
+  add('items-100-tiny', emails(range(100, i => tiny(i))));
+  add('items-101', emails(range(101, i => tiny(i))));
+  // Every optional field, one per item.
+  add('optional-fields-per-item', emails([I(0, { fromName: 'Acme Billing' }), I(1, { tracking: true }), I(2, { headers: [{ name: 'X-Order-Id', value: ' 42 ' }], unsubscribe: { url: 'https://example.com/u' } }),
+    I(3, { cc: ['c3@example.org'], bcc: ['b3@example.org'], replyTo: ['reply3@example.com'] }), I(4, { region: 'eu-west-1' }), I(5, { to: ['r5@example.net', 'R5b@Example.NET'] }),
+    I(6, { screen: false }), I(7, { cc: [], bcc: [], replyTo: [], kind: 'transactional', attachments: [] }), I(8, { tracking: false, headers: [] }), I(9, { fromName: '' })]));
+  // The same-content bulk rule (10 mails with one subject, html, text and template) and the per-mail rules beside it.
+  for (const n of [9, 10, 11]) add('same-content-' + n, emails(range(n, i => I(i, { subject: 'Same', text: 'Same text' }))));
+  add('same-content-10-one-subject-differs', emails(range(10, i => I(i, { subject: i === 4 ? 'Other' : 'Same', text: 'Same text' }))));
+  add('same-content-10-one-text-differs', emails(range(10, i => I(i, { subject: 'Same', text: i === 9 ? 'Other' : 'Same text' }))));
+  add('same-content-11-one-differs', emails(range(11, i => I(i, { subject: 'Same', text: i === 0 ? 'Other' : 'Same text' }))));
+  add('same-content-10-different-region-still-bulk', emails(range(10, i => I(i, { subject: 'Same', text: 'Same text', region: i % 2 ? 'eu-west-1' : 'us-east-1' }))));
+  add('own-bulk-beside-plain', emails([I(0), I(1, { to: range(10).map((_, k) => 'many' + k + '@example.net') }), I(2)]));
+  add('list-header-bulk-beside-plain', emails([I(0, { headers: [{ name: 'List-Id', value: '<news.example.com>' }] }), I(1), I(2, { headers: [{ name: 'Precedence', value: 'bulk' }] })]));
+  // Regions: the wake list, one per distinct resolved region, in the order first seen.
+  add('regions-mixed', emails([I(0, { region: 'eu-west-1' }), I(1, { region: 'us-east-1' }), I(2, { region: 'eu-west-1' }), I(3), I(4, { region: 'ap-south-1' })]));
+  add('regions-absent-first', emails([I(0), I(1, { region: 'eu-west-1' }), I(2)]));
+  add('regions-one-explicit-and-absent', emails([I(0, { region: 'us-east-1' }), I(1), I(2, { region: 'us-east-1' })]));
+  add('regions-all-other', emails([I(0, { region: 'ap-south-1' }), I(1, { region: 'ap-south-1' })]));
+  add('regions-four', emails([I(0, { region: 'sa-east-1' }), I(1, { region: 'eu-central-1' }), I(2, { region: 'us-west-2' }), I(3, { region: 'eu-central-1' }), I(4, { region: 'us-east-1' })]));
+  // Warnings on some items only, and recipients repeated across items.
+  add('warnings-some-items', emails([I(0), I(1, { to: 'x@gmial.com', cc: ['noreply@acme.com'] }), I(2), I(3, { bcc: ['y@mailinator.com'] })]));
+  add('warnings-every-item', emails([I(0, { to: 'abuse@acme.com' }), I(1, { to: 'Y@MAILINATOR.com' })]));
+  add('recipients-repeated-across-items', emails([I(0, { to: 'same@example.net' }), I(1, { to: ['same@example.net', 'SAME@example.net'] }), I(2, { cc: ['same@example.net'] })]));
+  add('recipients-50-in-one-item', emails([I(0), I(1, { to: range(30).map((_, k) => 't' + k + '@example.net'), cc: range(20).map((_, k) => 'c' + k + '@example.org') })]));
+  add('recipients-51-in-one-item', emails([I(0), I(1, { to: range(30).map((_, k) => 't' + k + '@example.net'), cc: range(21).map((_, k) => 'c' + k + '@example.org') })]));
+  add('headers-15-in-one-item', emails([I(0, { headers: range(15).map((_, k) => ({ name: 'X-H' + k, value: 'v' })) }), I(1)]));
+  // Item-level exclusions at item 0, in the middle and last; two in one batch (the earlier reason wins, whichever item).
+  const at = (name: string, extra: Item, positions: [string, number][] = [['first', 0], ['middle', 2], ['last', 4]]) => {
+    for (const [where, index] of positions) add('excluded-' + name + '-' + where, emails(range(5, i => i === index ? I(i, extra) : I(i))));
+  };
+  at('marketing', { kind: 'marketing' });
+  at('html', { html: '<p>Hi</p>' });
+  at('attachments', { attachments: ['att_1'] });
+  at('name-from', { from: 'Acme <sender@example.com>' });
+  at('screen-true', { screen: true }, [['middle', 2]]);
+  at('nul-text', { text: 'a\u0000b' }, [['last', 4]]);
+  at('topic', { topicId: 'top_1' }, [['middle', 2]]);
+  at('in-reply-to', { headers: [{ name: 'In-Reply-To', value: '<m@example.com>' }] }, [['first', 0]]);
+  at('too-many-headers', { headers: range(14).map((_, k) => ({ name: 'X-H' + k, value: 'v' })), unsubscribe: { url: 'https://example.com/u' } }, [['last', 4]]);
+  at('template', { subject: undefined, text: undefined, template: { name: 'welcome', data: {} } }, [['middle', 2]]);
+  at('fromName-non-ascii', { fromName: 'Élodie' }, [['first', 0], ['last', 4]]);
+  at('region-not-aws', { region: 'Mars' }, [['first', 0]]);
+  at('unsubscribe-contract', { unsubscribe: { url: 'https://a_b.example.com/u' } }, [['middle', 2]]);
+  add('excluded-lone-surrogate-last', '{"emails":[' + JSON.stringify(I(0)) + ',{"from":"sender@example.com","to":"r1@example.net","subject":"a\\ud800","text":"Hi there"}]}');
+  add('excluded-two-reasons-ts-wins', emails([I(0, { html: '<p>x</p>' }), I(1), I(2), I(3, { kind: 'marketing' })]));
+  add('excluded-two-reasons-same-earliest-item', emails([I(0), I(1, { attachments: ['a'] }), I(2, { attachments: ['b'] })]));
+  // Fields only a single send has, inside an item: refused by the schema.
+  add('item-replyAddressId', emails([I(0), I(1, { replyAddressId: 'mbx_1' })]));
+  add('item-replyMailboxId', emails([I(0, { replyMailboxId: 'mbx_1' })]));
+  add('item-scheduledAt', emails([I(0), I(1, { scheduledAt: '2030-01-01T00:00:00Z' })]));
+  // The top level and the items' own shapes.
+  add('top-unknown-key', { ...emails(range(1)), extra: 'x' });
+  add('top-emails-missing', {});
+  add('top-emails-empty', emails([]));
+  add('top-emails-object', { emails: I(0) });
+  add('top-emails-string', { emails: 'x' });
+  add('top-emails-null', { emails: null });
+  add('top-array', '[' + JSON.stringify(I(0)) + ']');
+  add('top-single-send-body', I(0));
+  add('item-string', emails([I(0), 'x']));
+  add('item-null', emails([I(0), null]));
+  add('item-number', emails([1]));
+  add('item-array', emails([[I(0)]]));
+  add('item-empty-object', emails([{}]));
+  add('item-unknown-key', emails([I(0, { extra: 'x' })]));
+  add('item-invalid-address', emails([I(0), I(1, { to: 'not-an-address' }), I(2)]));
+  add('item-subject-crlf', emails([I(0, { subject: 'a\r\nb' })]));
+  add('nested-arrays-in-to', emails([I(0, { to: [['r@example.net']] })]));
+  add('nested-arrays-in-headers', emails([I(0, { headers: [[{ name: 'X-A', value: 'v' }]] })]));
+  add('nested-arrays-deep', '{"emails":[' + '['.repeat(64) + ']'.repeat(64) + ']}');
+  add('nested-object-in-text', emails([I(0, { text: { a: { b: 'c' } } })]));
+  // Bytes: duplicate keys at either level, key order, whitespace, a BOM, escapes, unparseable text.
+  const item0 = JSON.stringify(I(0));
+  add('duplicate-key-top', '{"emails":[' + JSON.stringify(I(9)) + '],"emails":[' + item0 + ']}');
+  add('duplicate-key-item', '{"emails":[{"from":"first@example.com","from":"sender@example.com","to":"r0@example.net","subject":"Hello 0","text":"Hi there"}]}');
+  add('duplicate-key-item-invalid-last', '{"emails":[{"from":"sender@example.com","to":"r0@example.net","subject":"Hello 0","text":"Hi there","text":""}]}');
+  add('key-order-item-reversed', emails([Object.fromEntries(Object.entries(I(0, { cc: ['c@example.net'] })).reverse()), I(1)]));
+  add('key-order-header-reversed', emails([I(0, { headers: [{ value: 'v', name: 'X-Order' }] })]));
+  add('whitespace-pretty', JSON.stringify(emails(range(2)), null, 2));
+  add('whitespace-crlf-tabs', JSON.stringify(emails(range(2)), null, '\t').replace(/\n/g, '\r\n'));
+  add('whitespace-spaced', ' { "emails" : [ ' + item0 + ' , ' + JSON.stringify(I(1)) + ' ] } \n');
+  add('bom', '\uFEFF' + JSON.stringify(emails(range(2))));
+  add('escapes-in-items', '{"emails":[{"from":"sender@example.com","to":"r0@example.net","subject":"H\\u00e9llo \\/ x","text":"caf\\u00e9 \\ud83d\\ude00 \\n\\t\\u007f\\u2028"}]}');
+  add('unparseable-truncated', '{"emails":[' + item0);
+  add('unparseable-trailing-comma', '{"emails":[' + item0 + ',]}');
+  add('empty-body', '');
+  // The Idempotency-Key header.
+  add('idempotency-key-absent', emails(range(2)), null);
+  add('idempotency-key-200', emails(range(2)), 'k'.repeat(200));
+  add('idempotency-key-201', emails(range(2)), 'k'.repeat(201));
+  add('idempotency-key-space', emails(range(2)), 'a b');
+  // 64 KiB exactly, and one byte more: both valid for TypeScript; the larger is past the body Rust reads.
+  const sized = (bytes: number) => { const base = JSON.stringify(emails([I(0), I(1, { text: '' })])); return JSON.stringify(emails([I(0), I(1, { text: 'p'.repeat(bytes - Buffer.byteLength(base)) })])); };
+  add('body-65536-bytes', sized(65536));
+  add('body-65537-bytes', sized(65537));
+  if (Buffer.byteLength(sized(65536)) !== 65536) throw new Error('The 64 KiB body is not 65,536 bytes.');
+  // Item-level limits (the single send's).
+  add('item-subject-998-astral', emails([I(0, { subject: '😀'.repeat(998) })]));
+  add('item-subject-999', emails([I(0, { subject: 's'.repeat(999) })]));
+  add('item-header-value-990', emails([I(0, { headers: [{ name: 'X-A', value: 'v'.repeat(990) }] })]));
+  add('item-header-value-991', emails([I(0, { headers: [{ name: 'X-A', value: 'v'.repeat(991) }] })]));
+  add('item-headers-16', emails([I(0, { headers: range(16).map((_, k) => ({ name: 'X-H' + k, value: 'v' })) })]));
+  add('item-headers-13-with-unsubscribe', emails([I(0, { headers: range(13).map((_, k) => ({ name: 'X-H' + k, value: 'v' })), unsubscribe: { url: 'https://example.com/u' } })]));
+  add('item-case-mixed', emails([I(0, { from: 'Sender@Example.COM', to: ['Reader@Example.NET'], cc: ['CC@EXAMPLE.ORG'] })]));
+  add('item-fromName-200', emails([I(0, { fromName: 'n'.repeat(200) })]));
+  add('item-fromName-201', emails([I(0, { fromName: 'n'.repeat(201) })]));
+  add('item-text-non-ascii', emails([I(0, { text: 'Grüße, 日本語, 😀' }), I(1)]));
+  add('item-tracking-string', emails([I(0, { tracking: 'true' })]));
+  add('item-null-cc', emails([I(0, { cc: null })]));
+  add('item-number-to', emails([I(0, { to: 5 })]));
+  add('item-kind-capitalised', emails([I(0, { kind: 'Transactional' })]));
+  add('item-region-empty', emails([I(0, { region: '' })]));
+  add('item-to-empty-array', emails([I(0, { to: [] })]));
+  add('item-text-absent', emails([I(0, { text: undefined })]));
+  add('item-from-subdomain-and-plus', emails([I(0, { from: 'sender+bounces@mail.example.com' })]));
+  add('items-3-distinct-senders', emails([I(0, { from: 'a@one.example.com' }), I(1, { from: 'b@two.example.com' }), I(2, { from: 'c@one.example.com' })]));
+  return out;
+}
+// Batch-level reasons sit in EXCLUSIONS' order with the item-level ones; batchContent (the one-statement path's own, 10 MiB of
+// html and text, front-door.ts tryAtomicKeyAdmission) right after idempotencyKey.
+const BATCH_EXCLUSIONS: string[] = [...EXCLUSIONS.slice(0, EXCLUSIONS.indexOf('idempotencyKey') + 1), 'batchContent', ...EXCLUSIONS.slice(EXCLUSIONS.indexOf('idempotencyKey') + 1)];
+const BODY_LEVEL = ['idempotencyKey', 'batchContent', 'contract:bom', 'contract:duplicateKey', 'contract:bodySize'];
+function batchExclusion(vector: Vector, mails: Mail[]): string | null {
+  const checks = mails.map(mail => exclusionChecks(vector, mail));
+  for (const reason of BATCH_EXCLUSIONS) {
+    if (reason === 'batchContent') { if (batchContent(mails) > SEND_LIMITS.batchContentChars) return reason; continue; }
+    if (BODY_LEVEL.includes(reason)) { if (checks[0]![reason as Exclusion]()) return reason; continue; }
+    const item = checks.findIndex(check => check[reason as Exclusion]());
+    if (item >= 0) return 'item ' + item + ': ' + reason;
+  }
+  return null;
+}
+async function batchVectorFile() {
+  const bodies = batchCorpus();
+  if (new Set(bodies.map(v => v.name)).size !== bodies.length) throw new Error('Two batch vectors share a name.');
+  if (peekHygieneLists()) forgetHygieneLists();
+  const send = harness(loadConfig(FIXTURE_ENV)), vectors: { name: string; body: string; idempotencyKey: string | null; typescript: Record<string, Json> }[] = [];
+  for (const vector of bodies) {
+    const parsed = await new Request('http://fixture.invalid/', { method: 'POST', body: vector.body }).json().then(v => ({ ok: true as const, v }), () => ({ ok: false as const }));
+    const result = parsed.ok ? BatchInput.safeParse(parsed.v) : null;
+    const typescript: Record<string, Json> = { schema: !result ? 'unparseable' : result.success ? 'valid' : 'invalid' };
+    if (result?.success) {
+      // The batch is hashed as validated, its items not normalised (routes.ts passes the input to admitEmails as it is).
+      const mails = result.data.emails as Mail[], excluded = batchExclusion(vector, mails);
+      typescript.excluded = excluded;
+      if (!excluded) {
+        const text = canonical(result.data);
+        Object.assign(typescript, { canonical: text, hash: sha256(text) });
+        if (sha256(text) !== await requestHash(result.data)) throw new Error(vector.name + ": sha256 of the canonical text is not TypeScript's requestHash.");
+        const run = await send(vector.body, vector.idempotencyKey, '/v1/emails/batch'), statement = admissionOf(run);
+        if (run.status !== 202 || !statement) throw new Error(vector.name + ': TypeScript answered ' + run.status + ' for a batch Rust would own: ' + run.body);
+        const rowsText = param(statement, '[{"ord":0,')!, rowList = JSON.parse(rowsText) as { ord: number; id: string }[], ids = rowList.map(row => row.id);
+        if (rowList.length !== mails.length || rowList.some((row, i) => row.ord !== i) || new Set(ids).size !== ids.length) throw new Error(vector.name + ': the rows are not one per mail with distinct ids.');
+        const place = (t: string) => t.replace(ID, id => { const i = ids.indexOf(id); if (i < 0) throw new Error(vector.name + ': an email id that is no row'); return 'email_<ID' + i + '>'; });
+        const policy = JSON.parse(policyParam(statement)!) as Record<string, Json>, claim = param(statement, '{"claim":');
+        const claimed = claim ? (JSON.parse(claim) as { claim: { hash: string; receipt: Json; path: string; key: string } }).claim : null;
+        if ((vector.idempotencyKey === null) !== (claimed === null) || (claimed && (claimed.hash !== typescript.hash || claimed.key !== vector.idempotencyKey || claimed.path !== '/v1/emails/batch')))
+          throw new Error(vector.name + ": the statement's claim is not this request's.");
+        if ((policy.mails as Json[]).length !== mails.length) throw new Error(vector.name + ': the policy does not name every mail.');
+        Object.assign(typescript, { rows: JSON.parse(place(rowsText)) as Json, policyMails: policy.mails!, billable: policy.billable!,
+          claimReceipt: claimed ? JSON.parse(place(JSON.stringify(claimed.receipt))) as Json : null, response: { status: run.status, body: place(run.body) },
+          wake: run.statements.filter(s => s.sql.includes('pg_notify')).map(s => String(s.params[0])) });
+      }
+    }
+    vectors.push({ name: vector.name, body: vector.body, idempotencyKey: vector.idempotencyKey, typescript });
+  }
+  return JSON.stringify({
+    generated: COMMAND + ' (in api/); do not edit',
+    configuration: 'as vectors.json: the self-hosted simulated fixture, a working full-access key, the general path, no hygiene lists loaded; POST /v1/emails/batch',
+    fields: {
+      body: 'the exact request body, as a JSON string', idempotencyKey: 'the Idempotency-Key header sent, or null for none',
+      'typescript.schema': 'valid or invalid by BatchInput.safeParse of what c.req.json() reads; unparseable when that read fails',
+      'typescript.excluded': 'valid bodies: null, or the first reason in exclusions order; an item\'s reason is "item <i>: <reason>" for the lowest such item, a body\'s (idempotencyKey, batchContent, contract:bom, contract:duplicateKey at any level, contract:bodySize) is the bare name',
+      'typescript.canonical, typescript.hash': "owned bodies (valid, excluded null): canonical() of the schema output {emails:[...]} (items not normalised), and its sha256",
+      'typescript.rows, policyMails, billable, claimReceipt, response, wake': 'owned bodies: as vectors.json, one row and one policy mail per item; email ids are email_<IDi> for the row with ord i; wake is the list of pg_notify payloads in the order sent (one per distinct resolved region, first seen first)',
+    },
+    exclusions: BATCH_EXCLUSIONS,
+  }, null, 1).replace(/\n}$/, ',\n "vectors": [\n' + vectors.map(vector => '  ' + JSON.stringify(vector)).join(',\n') + '\n ]\n}\n'); // one line per vector
+}
+
 // ----- The files ------------------------------------------------------------------------------------------------------
 async function policyFile({ settings, startup }: Facts) {
   // From the statement: the policy parameter of a fixture send over the general path, without the request's own keys.
@@ -700,7 +910,8 @@ async function policyFile({ settings, startup }: Facts) {
 }
 async function generate(facts: Facts) {
   const { files } = await statementFiles();
-  return { ...files, [DIR + '/policy.json']: await policyFile(facts), [DIR + '/vectors.json']: await vectorFile() };
+  await batchStatements(files);
+  return { ...files, [DIR + '/policy.json']: await policyFile(facts), [DIR + '/vectors.json']: await vectorFile(), [DIR + '/vectors-batch.json']: await batchVectorFile() };
 }
 /** Every generated file, path from the repository root to content, as TypeScript generates it now. */
 export async function rustSendFixtures(): Promise<Record<string, string>> { return generate(settingsInChild()); }

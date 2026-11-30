@@ -108,7 +108,7 @@ impl RequestLine<'_> {
         if let Some(failure) = self.failure {
             fields.push(("code", failure.code.into()));
             // Only a schema's own field name (app.ts schemaFields): this server's refusals name nothing else.
-            if let Some(field) = failure.field {
+            if let Some(field) = failure.logged_field() {
                 fields.push(("field", field.into()));
             }
             if let Some(code) = &failure.database_code {

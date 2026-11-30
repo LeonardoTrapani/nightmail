@@ -27,7 +27,7 @@ use crate::health::Counters;
 use crate::log::{self, RequestLine};
 use crate::proxy::{Proxy, admission_peer, forward, read_whole};
 use crate::respond::{Failure, RequestId, add_timing, respond};
-use crate::send::{self, Send};
+use crate::send::{self, Batch, Send, Submission};
 use crate::server::Peer;
 use crate::{clock, config};
 
@@ -51,7 +51,13 @@ const SEND_EMAIL: Route = Route {
     path: "/v1/emails/send",
     shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
-pub const OWNED: [Route; 2] = [GET_EMAIL, SEND_EMAIL];
+const SEND_EMAIL_BATCH: Route = Route {
+    operation_id: "sendEmailBatch",
+    method: "POST",
+    path: "/v1/emails/batch",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated: the head sendEmail owns, and a body of exactly {\"emails\": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes passes through)",
+};
+pub const OWNED: [Route; 3] = [GET_EMAIL, SEND_EMAIL, SEND_EMAIL_BATCH];
 
 /// How long an owned send's body may take to arrive (it is at most 64 KiB) before the request passes through with what
 /// was read in front of the rest, for TypeScript to wait on. This route's own bound: the general upload lifetime is not
@@ -86,6 +92,61 @@ const SEND_ANSWERS: Answering = Answering {
     success: StatusCode::ACCEPTED,
     timing: "admit-db",
 };
+
+const BATCH_ANSWERS: Answering = Answering {
+    route: "/v1/emails/batch",
+    method: "POST",
+    health: "POST /v1/emails/batch",
+    success: StatusCode::ACCEPTED,
+    timing: "admit-db",
+};
+
+/// The two routes that admit mail with one statement: the same head, flow and statement; their body grammar, path and
+/// answers differ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sending {
+    One,
+    Many,
+}
+
+/// An owned body of either route.
+enum Mails {
+    One(Box<Send>),
+    Many(Batch),
+}
+
+impl Sending {
+    fn path(self) -> &'static str {
+        match self {
+            Sending::One => SEND_EMAIL.path,
+            Sending::Many => SEND_EMAIL_BATCH.path,
+        }
+    }
+    fn answers(self) -> &'static Answering {
+        match self {
+            Sending::One => &SEND_ANSWERS,
+            Sending::Many => &BATCH_ANSWERS,
+        }
+    }
+    /// The body, when it is one this route owns.
+    fn owned(self, body: &[u8], idempotency_key: Option<&str>) -> Option<Mails> {
+        match self {
+            Sending::One => {
+                send::owned(body, idempotency_key).map(|send| Mails::One(Box::new(send)))
+            }
+            Sending::Many => send::owned_batch(body, idempotency_key).map(Mails::Many),
+        }
+    }
+}
+
+impl Mails {
+    fn submission(&self) -> &dyn Submission {
+        match self {
+            Mails::One(send) => send.as_ref(),
+            Mails::Many(batch) => batch,
+        }
+    }
+}
 
 /// api/src/brand.ts requestHeaderNames('environment').
 const ENVIRONMENT: [&str; 3] = [
@@ -272,9 +333,9 @@ async fn pass_through(
     response
 }
 
-/// POST /v1/emails/send with an owned head: the body is read whole, then either this server admits it with one
-/// statement or the request passes through with the bytes already read, unchanged. Once S1 is sent nothing passes
-/// through, except a key an approval made, for which S1 wrote nothing.
+/// POST /v1/emails/send or /v1/emails/batch with an owned head: the body is read whole, then either this server admits
+/// it with one statement or the request passes through with the bytes already read, unchanged. Once S1 is sent nothing
+/// passes through, except a key an approval made, for which S1 wrote nothing.
 async fn send_email(
     proxy: &Proxy,
     owned: &Arc<Owned>,
@@ -292,7 +353,8 @@ async fn send_email(
                 .await;
         }
     };
-    let Some(send) = send::owned(&bytes, head.idempotency_key.as_deref()) else {
+    let answers = head.sending.answers();
+    let Some(mails) = head.sending.owned(&bytes, head.idempotency_key.as_deref()) else {
         return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
     };
     let verdict = match guard.verdict(owned) {
@@ -306,7 +368,7 @@ async fn send_email(
         async move {
             admitted(
                 &owned,
-                &send,
+                &mails,
                 &key_hash,
                 &request_id,
                 started,
@@ -318,7 +380,7 @@ async fn send_email(
     match tokio::spawn(answer).await {
         Ok(Some(response)) => response,
         Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
-        Err(_) => finish(&SEND_ANSWERS, &request_id, started, None, &owned.health),
+        Err(_) => finish(answers, &request_id, started, None, &owned.health),
     }
 }
 
@@ -330,7 +392,7 @@ fn buffered(parts: Parts, bytes: Bytes) -> Request {
 /// S1 and its answer; nothing for a key an approval made (TypeScript answers it). After a new admission, S2.
 async fn admitted(
     owned: &Arc<Owned>,
-    send: &Send,
+    mails: &Mails,
     key_hash: &str,
     request_id: &RequestId,
     started: Instant,
@@ -340,7 +402,7 @@ async fn admitted(
         &owned.db,
         owned.settings.rate_limit,
         key_hash,
-        send,
+        mails.submission(),
         request_id,
     )
     .await;
@@ -352,22 +414,24 @@ async fn admitted(
     if unauthorized && verdict == Verdict::Counted {
         owned.failures.failed((owned.clock)(), &guard.peer_hash);
     }
-    let response = finish(
-        &SEND_ANSWERS,
-        request_id,
-        started,
-        Some(*outcome),
-        &owned.health,
-    );
-    if let Some(key) = wake.filter(|_| response.status() == StatusCode::ACCEPTED) {
-        tokio::spawn(wake_dispatcher(owned.clone(), key, *request_id));
+    let answers = match mails {
+        Mails::One(_) => Sending::One.answers(),
+        Mails::Many(_) => Sending::Many.answers(),
+    };
+    let response = finish(answers, request_id, started, Some(*outcome), &owned.health);
+    if !wake.is_empty() && response.status() == StatusCode::ACCEPTED {
+        tokio::spawn(wake_dispatcher(owned.clone(), wake, *request_id));
     }
     Some(response)
 }
 
-/// S2, best effort: the mail is durable, and the dispatcher's poll finds it if the wake is lost.
-async fn wake_dispatcher(owned: Arc<Owned>, key: String, request_id: RequestId) {
-    if owned.db.send_wake(&key).await.is_err() {
+/// S2, best effort: one statement for every region woken; the mail is durable, and the dispatcher's poll finds it if
+/// the wake is lost.
+/// The lines it wrote (0 or 1), for tests.
+async fn wake_dispatcher(owned: Arc<Owned>, keys: Vec<String>, request_id: RequestId) -> usize {
+    let (kept, dropped) = notifiable(keys);
+    let failed = !kept.is_empty() && owned.db.send_wake(&kept).await.is_err();
+    if dropped || failed {
         let fields = vec![
             ("requestId", request_id.to_string().into()),
             ("code", "DISPATCH_WAKE_FAILED".into()),
@@ -377,7 +441,19 @@ async fn wake_dispatcher(owned: Arc<Owned>, key: String, request_id: RequestId) 
             ),
         ];
         log::write("warn", fields);
+        return 1;
     }
+    0
+}
+
+/// Postgres refuses a NOTIFY payload of 8000 bytes or more, and one refused payload would fail S2 for every region:
+/// such a key is left out (TypeScript wakes each region on its own, so its failure is that region's alone). The keys
+/// that fit, in order, and whether any was left out.
+fn notifiable(keys: Vec<String>) -> (Vec<String>, bool) {
+    let count = keys.len();
+    let kept: Vec<String> = keys.into_iter().filter(|key| key.len() < 8000).collect();
+    let dropped = kept.len() < count;
+    (kept, dropped)
 }
 
 /// The response, its line and its count; without an outcome the request's task died.
@@ -523,18 +599,21 @@ fn credential(request: &Request) -> Option<String> {
 /// An owned send's head: the key, its Idempotency-Key and the length of the body to read.
 #[derive(Debug, PartialEq)]
 struct SendHead {
+    sending: Sending,
     key_hash: String,
     idempotency_key: Option<String>,
     length: usize,
 }
 
-/// POST /v1/emails/send exactly, no query, one Content-Type of application/json (or with charset=utf-8), one
-/// Content-Length of at most 65,536 in plain digits, at most one Idempotency-Key, and the head every owned request has.
-/// Whether the body is owned is send::owned's to say once it is read.
+/// POST /v1/emails/send or /v1/emails/batch exactly, no query, one Content-Type of application/json (or with
+/// charset=utf-8), one Content-Length of at most 65,536 in plain digits, at most one Idempotency-Key, and the head every
+/// owned request has. Whether the body is owned is the route's grammar's to say once it is read.
 fn send_head(request: &Request) -> Option<SendHead> {
-    if request.method() != Method::POST
-        || request.uri().path_and_query().map(|target| target.as_str()) != Some(SEND_EMAIL.path)
-    {
+    let target = request.uri().path_and_query().map(|target| target.as_str());
+    let sending = [Sending::One, Sending::Many]
+        .into_iter()
+        .find(|sending| target == Some(sending.path()))?;
+    if request.method() != Method::POST {
         return None;
     }
     let content_type = only(request, CONTENT_TYPE)?;
@@ -560,6 +639,7 @@ fn send_head(request: &Request) -> Option<SendHead> {
         (Some(_), Some(_)) => return None,
     };
     Some(SendHead {
+        sending,
         key_hash: credential(request)?,
         idempotency_key,
         length,
@@ -648,6 +728,10 @@ A Rust answer is counted in `health_minutes` as the TypeScript server counts it.
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
 direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
 
+sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
+claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
+A batch body over 65,536 bytes passes through.
+
 sendEmail, where this server owns it, differs from TypeScript's general path in four stated ways, accepted for the
 self-hosted simulated mode only:
 - The one pass-through after a database call: a key an approval (an MCP grant) made. The one statement charges, claims
@@ -663,6 +747,8 @@ self-hosted simulated mode only:
 | --- | --- | --- | --- |
 ";
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod send_tests;
 
