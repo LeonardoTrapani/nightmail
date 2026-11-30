@@ -98,7 +98,7 @@ use crate::screen::{
 /// most a first classifier has.
 const DEADLINE: Duration = Duration::from_millis(500);
 /// Windows asked at once per mail (classifier.ts WINDOW_CONCURRENCY; failover.configuration windowConcurrency).
-const WINDOW_CONCURRENCY: usize = 4;
+pub(crate) const WINDOW_CONCURRENCY: usize = 4;
 /// The verdict cache (classifier.ts TTL_MS, MAX_ENTRIES; failover.configuration verdictCache).
 const CACHE_TTL_MS: u64 = 3_600_000;
 const CACHE_ENTRIES: usize = 5000;
@@ -107,7 +107,7 @@ const CACHE_ENTRIES: usize = 5000;
 /// most 1,024 sends and, at four windows each, 4,096 exchanges would start at once; a quarter of the connections keeps the
 /// sockets of the worst case at 1,024 clients + 1,024 upstream + 256 here, under twice the listener's own, and still gives
 /// 512 windows a second when every request times out (500 ms each) and several thousand when they answer.
-const EXCHANGES: usize = 256;
+pub(crate) const EXCHANGES: usize = 256;
 /// Of those, the most one workspace holds at a time: a quarter, sixteen four-window mails. Over its share a workspace waits
 /// for itself, with nothing of the others', so no burst of one holds another's mail.
 const SHARE: usize = 64;
@@ -264,6 +264,13 @@ impl Settings {
 
     pub(crate) fn limit_bytes(&self) -> usize {
         self.limit_bytes
+    }
+
+    /// The longest a mail of so many windows is waited for: each worker's windows one after the other, each its wait for
+    /// room and its deadline.
+    pub(crate) fn longest(&self, windows: usize) -> Duration {
+        let rounds = u32::try_from(windows.div_ceil(WINDOW_CONCURRENCY)).unwrap_or(u32::MAX);
+        (PERMIT_WAIT + self.deadline).saturating_mul(rounds)
     }
 }
 

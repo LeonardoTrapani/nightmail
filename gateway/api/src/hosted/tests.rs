@@ -452,28 +452,32 @@ fn the_hosted_accounts_are_the_deployments() {
     }
 }
 
-/// The bound of the whole flow, from the settings it starts with (PARITY.md states it).
+/// The bound of the whole flow, from the settings it starts with, and the one PARITY.md states.
 #[test]
 fn the_flows_bound_is_the_classifiers_worst_case_and_the_statements_budget() {
-    let seconds = |tenths: u64| Duration::from_millis(tenths * 100);
-    for (limit, screening_tenths, whole) in [
-        (65_536, 50, 200),
-        // The largest limit: a body is never over 64 KiB, so nine windows again.
-        (262_144, 50, 200),
-        // The smallest: one window.
-        (4096, 20, 170),
-    ] {
-        let screened = screening(limit);
-        assert_eq!(screened, seconds(screening_tenths), "{limit}");
+    let whole = |limit: usize| {
         let mut settings = production();
         settings.limit_bytes = limit;
-        let mut hosted = Hosted::scripted(settings, Script::new("reject", &["0.01"]));
-        assert_eq!(hosted.screening, screened);
-        assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, seconds(whole));
-        hosted.screening = CAP;
-        assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, CAP);
+        let hosted = Hosted::scripted(settings, Script::new("reject", &["0.01"]));
+        (hosted.screening, hosted.flow() + RELEASE + SIDE_EFFECTS)
+    };
+    let script = Script::new("reject", &["0.01"]);
+    // A body is never over 64 KiB, so the largest limit is nine windows again; the smallest is one.
+    for (limit, windows) in [(65_536, 9), (262_144, 9), (4096, 1)] {
+        let screened = script.classifier().longest(windows) + SLACK;
+        let budget = STATEMENTS + RELEASE + SIDE_EFFECTS;
+        assert_eq!(whole(limit), (screened, screened + budget), "{limit}");
     }
-    assert_eq!(STATEMENTS + RELEASE + SIDE_EFFECTS, Duration::from_secs(15));
+    let stated = format!(
+        "for a daily limit's notice: {} s.",
+        whole(65_536).1.as_secs_f64()
+    );
+    let ledger = include_str!("../../PARITY.md");
+    assert!(ledger.contains(&stated), "{stated}");
+    // Whatever the classifier's numbers become.
+    let mut hosted = Hosted::scripted(production(), script);
+    hosted.screening = CAP;
+    assert_eq!(hosted.flow() + RELEASE + SIDE_EFFECTS, CAP);
 }
 
 #[test]
@@ -586,6 +590,19 @@ fn a_classifier_that_is_not_rusts_leaves_every_send_to_typescript() {
         ("JEV_SCREEN_PRIMARY", "jev"),
     ];
     assert!(started(&shadow).unwrap().is_none());
+    // Two classifiers: nothing is this server's, and the line says why.
+    let two = [("TYPESAFE_API_KEY", "k"), ("JEVF_API_KEY", "k")];
+    for first in [None, Some(("JEV_SCREEN_PRIMARY", "jevf"))] {
+        let vars: Vec<_> = two.into_iter().chain(first).collect();
+        assert!(started(&vars).unwrap().is_none());
+        let Ok(Loaded::NotRusts(reason)) = classify::load(env(&vars)) else {
+            panic!("a configuration this server has no failover for");
+        };
+        assert_eq!(
+            reason,
+            "a second classifier is configured: this server does not fail over"
+        );
+    }
     assert!(started(&[("TYPESAFE_API_KEY", "k")]).unwrap().is_some());
     let refused = started(&[("JEV_ENDPOINT", "http://clear.example")]);
     assert!(matches!(refused, Err(Invalid("JEV_ENDPOINT"))));

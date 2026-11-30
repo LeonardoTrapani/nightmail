@@ -1787,7 +1787,7 @@ async fn held_up(
 #[tokio::test(start_paused = true)]
 async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
     const FLOW: Duration = Duration::from_secs(12);
-    const SCREEN: Duration = Duration::from_secs(5);
+    let screen = Hosted::scripted(production(), Script::new("reject", &["0.01"])).screening();
     const CALLS: Duration = Duration::from_millis(2500);
     const RELEASE: Duration = Duration::from_secs(2);
     const NOTICE: Duration = Duration::from_secs(1);
@@ -1912,8 +1912,8 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
                 nothing(),
             ])],
             key: Some("k"),
-            stalls: vec![Stall::Classifier(SCREEN)],
-            took: SCREEN,
+            stalls: vec![Stall::Classifier(screen)],
+            took: screen,
             status: 202,
             code: r#""status":"queued","simulated":false}"#,
             names: list(&[&ELIGIBLE, &HELD]),
@@ -2063,11 +2063,11 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
             ],
             key: Some("k"),
             stalls: vec![
-                Stall::Classifier(SCREEN),
+                Stall::Classifier(screen),
                 Stall::At("admission", 1, FLOW),
                 Stall::At("claim-release", 1, RELEASE),
             ],
-            took: SCREEN + FLOW + RELEASE,
+            took: screen + FLOW + RELEASE,
             status: 503,
             code: "DATABASE_UNAVAILABLE",
             names: list(&[&ELIGIBLE, &HELD[..2], &FREED]),
@@ -2136,8 +2136,8 @@ async fn the_flow_ends_within_its_bound_wherever_it_is_held_up() {
         assert_eq!(ended.status, case.status, "{title}: {}", ended.body);
         assert!(ended.body.contains(case.code), "{title}: {}", ended.body);
         assert_eq!(ended.took, case.took, "{title}");
-        // The flow's 17 s here (the classifier's 5 and the statements' 12), the release's 2 and the notice's 1.
-        assert!(ended.took <= SCREEN + FLOW + RELEASE + NOTICE, "{title}");
+        // The classifier's and the statements', then the release's and the notice's.
+        assert!(ended.took <= screen + FLOW + RELEASE + NOTICE, "{title}");
         let names: Vec<_> = ended.names.into_iter().filter(|n| n != "wake").collect();
         assert_eq!(names, case.names, "{title}");
         for _ in 0..200 {

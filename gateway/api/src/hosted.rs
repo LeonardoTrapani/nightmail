@@ -36,7 +36,7 @@ use crate::db::Database;
 use crate::db::hosted::{Admitted, Admitting, Approval, Scope, Statements, Unwritten};
 use crate::log;
 use crate::respond::{Failure, RequestId};
-use crate::screen::{Facts, Outcome, Policy, Screenable, Screening, Switches, policy};
+use crate::screen::{Facts, Mail, Outcome, Policy, Screenable, Screening, Switches, policy};
 use crate::send::{self, Send};
 
 mod refusal;
@@ -56,30 +56,32 @@ const SIDE_EFFECTS: Duration = Duration::from_secs(1);
 const CAP: Duration = Duration::from_secs(30);
 /// More than the classifier's own deadlines add up to, so that they end a screen, and this only one that they did not.
 const SLACK: Duration = Duration::from_millis(500);
-/// The longest the classifier is waited for: classify.rs's DEADLINE.
-const CLASSIFIER: Duration = Duration::from_millis(500);
-/// The longest a window waits for room, all of it together, before its deadline begins (classify.rs PERMIT_WAIT).
-const ROOM: Duration = Duration::from_secs(1);
-/// Windows asked at once (classify.rs WINDOW_CONCURRENCY), the bytes of a window, and those a later one adds (screen.rs).
-const AT_ONCE: usize = 4;
-const WINDOW: usize = 8000;
-const FURTHER: usize = 8000 - 256;
-
-/// The classifier's worst case for one mail: every window of the longest text that is screened, four at a time (one that
-/// fails ends the mail's screen no sooner than the others end), each waiting for room, then for its answer.
-fn screening(limit_bytes: usize) -> Duration {
-    let bytes = limit_bytes.min(send::MAX_BODY);
-    let windows = 1 + bytes.saturating_sub(WINDOW).div_ceil(FURTHER);
-    let rounds = u32::try_from(windows.div_ceil(AT_ONCE)).unwrap_or(u32::MAX);
-    ((ROOM + CLASSIFIER).saturating_mul(rounds) + SLACK).min(CAP)
+/// How long a screen is waited for: the classifier's worst case (classify.rs longest) for the most windows a mail owned here
+/// has, as the screen module cuts them.
+fn screening(classifier: &classify::Settings, limit_bytes: usize) -> Duration {
+    let text = "x".repeat(limit_bytes.min(send::MAX_BODY));
+    let longest = Mail {
+        from: "sender@example.com",
+        from_name: None,
+        subject: "",
+        text: &text,
+        recipients: 1,
+    };
+    match Screenable::new(longest) {
+        Some(mail) => classifier.longest(mail.measure(limit_bytes).windows()) + SLACK,
+        None => CAP,
+    }
+    .min(CAP)
 }
 
 /// Requests (with their wakes) at once in this process. Each asks at most four windows at once, so 64 of them are the 256
-/// exchanges classify.rs allows (EXCHANGES): none waits for room because of the others. Each runs at most 14 statements and
+/// exchanges classify.rs allows (EXCHANGES): no workspace's windows wait for an exchange because of the others', only for
+/// their own workspace's share (SHARE, sixteen four-window mails), and all of them for a lookup. Each runs at most 14 statements and
 /// commands, so 64 that all wait for the database at once ask it for 896: 224 on each of the default pool's four
 /// connections, which serves them within the 12 s a request's may wait in all at up to 53 ms each. The listener's cap
 /// (1,024 connections) is sixteen times it: past it a send is answered by TypeScript, not refused.
 const IN_FLIGHT: usize = 64;
+const _: () = assert!(IN_FLIGHT * classify::WINDOW_CONCURRENCY <= classify::EXCHANGES);
 
 /// What the mode runs on: its settings and the classifier.
 pub struct Hosted {
@@ -263,7 +265,7 @@ impl Hosted {
 
     fn of(settings: Settings, screener: Screener) -> Self {
         Self {
-            screening: screening(settings.limit_bytes),
+            screening: screening(screener.classifier(), settings.limit_bytes),
             settings,
             screener,
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
@@ -282,6 +284,12 @@ impl Hosted {
             in_flight: Arc::new(Semaphore::new(most)),
             ..self
         }
+    }
+
+    /// How long a screen is waited for, for a test's clock.
+    #[cfg(test)]
+    pub(crate) fn screening(&self) -> Duration {
+        self.screening
     }
 
     /// How many more there is room for.
