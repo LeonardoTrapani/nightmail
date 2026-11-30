@@ -78,6 +78,9 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `getFlowVersion` | `flows` · `getVersion` · sending |
 | `getFlowVersionEmail` | `flows` · `versionEmail` · sending |
 | `sendFlowTestEmail` | `flows` · `testEmail` · sending |
+| `getFlowStats` | `flows` · `stats` · sending |
+| `listFlowEnrollments` | `flows` · `enrollments` · sending |
+| `getFlowEnrollment` | `flows` · `enrollment` · sending |
 | `queryAudience` | `audience` · `query` · sending |
 | `planAudienceMutation` | `audience` · `plan` · sending |
 | `applyAudiencePlan` | `audience` · `apply` · sending |

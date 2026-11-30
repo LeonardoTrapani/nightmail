@@ -98,6 +98,7 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   createFlow: needs('audience', 'write', 'workspace', adminLasting), updateFlowDraft: needs('audience', 'write', 'workspace', adminLasting),
   requestFlowActivation: needs('audience', 'write', 'workspace', adminLasting), pauseFlow: needs('audience', 'write', 'workspace', admin), getFlowVersion: needs('audience', 'read', 'workspace'),
   getFlowVersionEmail: needs('audience', 'read', 'workspace'), sendFlowTestEmail: needs('sendEmail', 'on', 'workspace'),
+  getFlowStats: needs('audience', 'read', 'workspace'), listFlowEnrollments: needs('audience', 'read', 'workspace'), getFlowEnrollment: needs('audience', 'read', 'workspace'),
   getFlowActivationReview: people('admin', 'dashboard'), getFlowActivationReviewEmail: people('admin', 'dashboard'), approveFlowActivation: people('admin', 'dashboard'),
   queryAudience: needs('audience', 'read', 'workspace'), planAudienceMutation: needs('audience', 'write', 'workspace', admin), applyAudiencePlan: needs('audience', 'write', 'workspace', admin),
   // Templates and their assets. Any key reads them, one limited to sender domains included; changing them takes the whole workspace.

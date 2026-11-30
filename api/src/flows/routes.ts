@@ -16,6 +16,7 @@ import { Flow, FlowDraftInput, FlowSchemaResult, FlowSummary, FlowValidation, Si
 import { findFlow, flowViews, manage, scoped, versionConflict, type FlowRow } from './store.js';
 import { registerFlowActivation } from './activation.js';
 import { registerFlowTestEmail } from './test-email.js';
+import { registerFlowObserve } from './observe.js';
 
 const tags = ['Flows'];
 const body = async (db: Parameters<typeof flowViews>[0], publicUrl: string, row: FlowRow) => ({ ...(await flowViews(db, publicUrl, row.workspaceId, [row]))[0]!, definition: row.draft });
@@ -146,4 +147,5 @@ export function registerFlows(app: App) {
   });
   registerFlowActivation(app);
   registerFlowTestEmail(app);
+  registerFlowObserve(app);
 }

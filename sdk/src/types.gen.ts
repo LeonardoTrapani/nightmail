@@ -1625,6 +1625,114 @@ export type FlowTestEmailInput = {
     };
 };
 
+export type FlowStats = {
+    flowId: string;
+    asOf: string;
+    /**
+     * The version whose steps are counted: the live one, or the one asked for; null before the first activation.
+     */
+    version: number | null;
+    /**
+     * People this workspace has enrolled in all its flows, for life, and the most it may.
+     */
+    pilot: {
+        used: number;
+        cap: number;
+    };
+    /**
+     * The whole flow’s enrollments, on every version.
+     */
+    enrollments: {
+        active: number;
+        completed: number;
+        exited: number;
+        failed: number;
+    };
+    /**
+     * That version’s steps in the order a person meets them, counting only the enrollments on it: a step of the same name in another version may be another email.
+     */
+    steps: Array<{
+        node: string;
+        type: 'send' | 'wait' | 'exit';
+        /**
+         * Enrollments that reached this step.
+         */
+        entered: number;
+        /**
+         * Of those, still at it: not decided yet, or parked.
+         */
+        waiting: number;
+        /**
+         * On a send step: of those waiting, the people it would email. A send step does not send yet, so they wait here and are decided again every hour.
+         */
+        parked?: number;
+        /**
+         * Skips by reason, such as tag:upgraded.
+         */
+        skipped: {
+            [key: string]: number;
+        };
+    }>;
+};
+
+export type FlowEnrollmentSummary = {
+    id: string;
+    contactId: string;
+    version: number;
+    state: 'active' | 'completed' | 'exited' | 'failed';
+    /**
+     * Why it ended: completed, why the person left (unsubscribed, a suppression reason such as hard_bounce), or expired after 90 days.
+     */
+    reason: string | null;
+    startedAt: string;
+    endedAt: string | null;
+    /**
+     * When its waiting step is decided next (a paused flow holds it), or null: a wait’s end, or for a parked step its next hourly decision, not a send.
+     */
+    nextAt: string | null;
+};
+
+export type FlowEnrollment = {
+    id: string;
+    contactId: string;
+    version: number;
+    state: 'active' | 'completed' | 'exited' | 'failed';
+    /**
+     * Why it ended: completed, why the person left (unsubscribed, a suppression reason such as hard_bounce), or expired after 90 days.
+     */
+    reason: string | null;
+    startedAt: string;
+    endedAt: string | null;
+    /**
+     * When its waiting step is decided next (a paused flow holds it), or null: a wait’s end, or for a parked step its next hourly decision, not a send.
+     */
+    nextAt: string | null;
+    flowId: string;
+    /**
+     * The steps it reached, in the order it reached them.
+     */
+    trace: Array<{
+        node: string;
+        type: 'send' | 'wait' | 'exit';
+        state: 'pending' | 'done' | 'skipped' | 'cancelled';
+        /**
+         * When it was, or is, due: for a parked step its next decision.
+         */
+        dueAt: string;
+        /**
+         * When it settled; null while it waits.
+         */
+        at: string | null;
+        /**
+         * Why it went as it did: a reason (tag:<tag>, unsubscribed, expired), or parked: send while it waits at a send step, which does not send yet. Never a value.
+         */
+        decision: {
+            reason?: string;
+            parked?: 'send';
+        };
+    }>;
+};
+
 export type AudienceQueryResult = {
     columns: Array<string>;
     rows: Array<{
@@ -12853,6 +12961,223 @@ export type SendFlowTestEmailResponses = {
 };
 
 export type SendFlowTestEmailResponse = SendFlowTestEmailResponses[keyof SendFlowTestEmailResponses];
+
+export type GetFlowStatsData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * The version whose steps to count (default: the live one).
+         */
+        version?: number;
+    };
+    url: '/v1/flows/{id}/stats';
+};
+
+export type GetFlowStatsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowStatsError = GetFlowStatsErrors[keyof GetFlowStatsErrors];
+
+export type GetFlowStatsResponses = {
+    /**
+     * Success
+     */
+    200: FlowStats;
+};
+
+export type GetFlowStatsResponse = GetFlowStatsResponses[keyof GetFlowStatsResponses];
+
+export type ListFlowEnrollmentsData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        cursor?: string;
+        limit?: number;
+        /**
+         * Only this contact’s enrollment.
+         */
+        contactId?: string;
+    };
+    url: '/v1/flows/{id}/enrollments';
+};
+
+export type ListFlowEnrollmentsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type ListFlowEnrollmentsError = ListFlowEnrollmentsErrors[keyof ListFlowEnrollmentsErrors];
+
+export type ListFlowEnrollmentsResponses = {
+    /**
+     * Success
+     */
+    200: {
+        data: Array<FlowEnrollmentSummary>;
+        nextCursor: string | null;
+    };
+};
+
+export type ListFlowEnrollmentsResponse = ListFlowEnrollmentsResponses[keyof ListFlowEnrollmentsResponses];
+
+export type GetFlowEnrollmentData = {
+    body?: never;
+    path: {
+        id: string;
+        enrollmentId: string;
+    };
+    query?: never;
+    url: '/v1/flows/{id}/enrollments/{enrollmentId}';
+};
+
+export type GetFlowEnrollmentErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetFlowEnrollmentError = GetFlowEnrollmentErrors[keyof GetFlowEnrollmentErrors];
+
+export type GetFlowEnrollmentResponses = {
+    /**
+     * Success
+     */
+    200: FlowEnrollment;
+};
+
+export type GetFlowEnrollmentResponse = GetFlowEnrollmentResponses[keyof GetFlowEnrollmentResponses];
 
 export type QueryAudienceData = {
     body: {
