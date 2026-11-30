@@ -3,6 +3,15 @@
 
 mod admit;
 mod auth;
+// The hosted screen's classifier client: the send flow that uses it comes next.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the hosted screened send flow, a later step"
+    )
+)]
+mod classify;
 mod clock;
 mod config;
 mod db;
