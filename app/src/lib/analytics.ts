@@ -180,8 +180,7 @@ export function createTracker(host: TrackerHost) {
         else if (/^\/v1\/campaigns\/[^/]+\/(?:send|schedule)$/.test(p)) push('track', { step: 'campaign_sent' })
         else if (/^\/v1\/domains\/[^/]+\/verify$/.test(p) && body.ready === true) once('domain_verified')
       } else if (method === 'GET') {
-        if (p === '/v1/me' && body.multiTenant === true && body.connection === null) once('signed_up')
-        else if (p === '/v1/me' && body.connection?.kind === 'byo' && body.connection?.state === 'ready') once('byo_connected')
+        if (p === '/v1/me' && body.connection?.kind === 'byo' && body.connection?.state === 'ready') once('byo_connected')
         else if (p === '/v1/overview/setup' && body.emails?.any === true) once('first_send')
         else if (/^\/v1\/domains\/[^/]+$/.test(p) && body.ready === true) once('domain_verified')
       }

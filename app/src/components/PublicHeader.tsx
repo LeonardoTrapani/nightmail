@@ -68,7 +68,7 @@ function GetStarted({ variant, reader }: { variant: ButtonVariant; reader?: 'vis
   const session = useSession()
   const left = useSecondsLeft(session?.signInWaitUntil), busy = session?.signingIn ?? false
   const shown = left ? 'wait' : busy ? 'busy' : 'idle'
-  return <button type="button" className={buttonClass(variant, 'md', 'public-header__action')} data-reader={reader} data-analytics="sign-in/public-header" aria-disabled={shown !== 'idle' || undefined} aria-busy={busy || undefined} aria-label={shown === 'idle' ? undefined : 'Get started'}
+  return <button type="button" className={buttonClass(variant, 'md', 'public-header__action')} data-reader={reader} data-analytics="sign-in/public-header" data-cta="sign-in" aria-disabled={shown !== 'idle' || undefined} aria-busy={busy || undefined} aria-label={shown === 'idle' ? undefined : 'Get started'}
     onClick={shown === 'idle' ? () => session?.signIn() : undefined} onPointerDown={event => session?.signInIntent(event)}>
     <span className="public-header__label">
       <span data-shown={shown === 'idle' || undefined}>Get started</span>

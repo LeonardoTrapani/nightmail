@@ -274,6 +274,9 @@ const pages = ids => [
   // rows move by transforms, so the figures (and their 5-second refresh) land in place. Anyone but an operator gets the
   // app's "Page not found".
   ['Glass', '/glass', { from: '/operator' }],
+  // The funnel's other periods, switched in place: today's, and one analytics began inside, whose visitors say since when.
+  ['Glass · funnel today', '/glass?funnel=today', { from: '/glass', click: 'Today' }],
+  ['Glass · funnel 30 days', '/glass?funnel=month', { from: '/glass', click: '30 days' }],
   ['Glass · not an operator', '/glass', { user: 'nia', notFound: true }],
   // The Deliverability board: tiles, the providers' table, groups and VDM's table of fixed rows, filtered in place.
   ['Glass · deliverability', '/glass?view=deliverability', { from: '/glass', click: 'Deliverability' }],
@@ -644,6 +647,8 @@ const phonePages = new Set([
   'Operator · abuse · alerts',
   'Operator · abuse · Slack card',
   'Glass',
+  'Glass · funnel today',
+  'Glass · funnel 30 days',
   'Glass · not an operator',
   'Glass · deliverability',
   'Support',

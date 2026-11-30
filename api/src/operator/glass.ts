@@ -33,7 +33,8 @@ import { supportAiSql } from '../support/ai-cost.js';
 //  - money: topups through the ledger's (kind, source_id) index, this month's cost from billing_months per account;
 //  - the support AI's spend: support_ai_usage (one row per mirror or triage read) through its time index, 30 days at most;
 //  - visitors: analytics_hourly (#680), by its hour-first key: today's hours only, and at most GLASS_VISITOR_CODES visitor
-//    codes told apart (a busier day's count is a lower bound). Page views and referrers are the public pages' (the paths
+//    codes told apart (a busier day's count is a lower bound). The funnel's 30 days are counted a day at a time, again at
+//    most GLASS_VISITOR_CODES a day, only when an hour was rolled up since (visitorDays). Page views and referrers are the public pages' (the paths
 //    the public hook reports), the ones visitor codes count: a signed-in dashboard page view has no visitor code.
 // Hidden from the public OpenAPI document. Like every /v1/operator path it is behind support.ts operatorGate: anyone but a
 // signed-in operator gets the gate's one refusal, the same as for a path that doesn't exist, so nothing says it is here;
@@ -46,7 +47,7 @@ const GLASS_TTL_SECONDS = 5;
 export const GLASS_ACTIVITY = 50;
 /** Bounded counts read at most this many rows (one more says the count is a lower bound). */
 export const GLASS_CAP = 10_000;
-/** Today's visitors are told apart among at most this many hourly visitor codes (#680 keeps up to 50,000 an hour). */
+/** A day's visitors are told apart among at most this many hourly visitor codes (#680 keeps up to 50,000 an hour). */
 export const GLASS_VISITOR_CODES = 50_000;
 const SEND_ROUTES = ['POST /v1/emails/send', 'POST /v1/emails/batch'];
 
@@ -55,6 +56,18 @@ const Count = z.object({ n: int, atLeast: z.boolean().describe(`n is a lower bou
 const Split = z.object({ open: int, waitlist: int });
 const Hour = z.object({ accepted: int, marketing: int.describe('Of accepted, marketing mail.'), delivered: int, bounced: int, complained: int });
 const Day = z.object({ last: int.describe('The last 24 hours (the current hour and the 23 before it).'), previous: int.describe('The 24 hours before those.') });
+// The funnel's periods, each from UTC midnight: the days before today it starts at.
+const FUNNEL_DAYS = { today: 0, week: 6, month: 29 } as const;
+const VISITORS_SECONDS = 3600;
+// The scope changes with the payload's shape, so a deploy never serves the last build's payload to this one's dashboard.
+const GLASS_CACHE = 'operator-glass:2';
+const Funnel = z.object({
+  visitors: z.object({ visited: Count.describe('Public pages: each UTC day\u2019s visitors added up (codes change daily, so a return on another day counts again).'),
+    clickedSignIn: Count.describe('Of them, who pressed a way to sign in on any of them; counted the same way.'),
+    signedUp: int.describe('Workspaces created in the period\u2019s counted hours: from the first hour rolled up to the end of the last.'),
+    since: z.string().nullable().describe('The first hour counted, when a whole UTC day of the period came before it.') }).nullable().describe('Null until an hour of the period is rolled up.'),
+  signedUp: int, domainAdded: int, domainVerified: int, builtinReady: int.describe('Workspaces whose built-in domain sends.'), keyCreated: int, firstSend: int,
+});
 const AiPeriod = z.object({ costUsd: z.number().describe('US dollars.'), turns: int, conversations: int });
 const Glass = z.object({
   generatedAt: z.string(),
@@ -63,8 +76,8 @@ const Glass = z.object({
     today: Split, week: Split.describe('The last 7 days.'),
     daily: z.array(int).describe('Sign-ups per UTC day, the last 14, oldest first.'),
     hourly: z.array(int).describe('Sign-ups per hour, the last 24, oldest first.'), day: Day,
-    funnel: z.object({ signedUp: int, domainAdded: int, domainVerified: int, builtinReady: int.describe('Workspaces whose built-in domain sends.'), keyCreated: int, firstSend: int })
-      .describe('Workspaces created in the last 30 days, and how many of them reached each step. Domains are their own (built-in ones apart).'),
+    funnel: z.object({ today: Funnel, week: Funnel, month: Funnel })
+      .describe('Today, the last 7 and the last 30 UTC days: who visited, and the workspaces created then with how many of them reached each step. Domains are their own (built-in ones apart).'),
   }),
   sending: z.object({
     perMinute: int.describe('Emails the pool accepted in the last whole minute.'), minutes: z.array(int).describe('The last 60 whole minutes, oldest first.'),
@@ -126,7 +139,7 @@ const Glass = z.object({
 export type Glass = z.infer<typeof Glass>;
 
 type Raw = {
-  places: Omit<Places, 'open'>; joined: { today: z.infer<typeof Split>; week: z.infer<typeof Split>; last: number; previous: number }; joined_daily: number[]; joined_hourly: number[]; funnel: Glass['signups']['funnel'];
+  places: Omit<Places, 'open'>; joined: { today: z.infer<typeof Split>; week: z.infer<typeof Split>; last: number; previous: number }; joined_daily: number[]; joined_hourly: number[]; funnel: Record<keyof typeof FUNNEL_DAYS, Omit<z.infer<typeof Funnel>, 'visitors'> & { counted: number }>; visitors_day: string; visitors_from: string | null; visitors_key: string;
   mail_previous: Glass['sending']['previous'] | null; steps: Glass['delivery']['steps']; ramp: { ramping: number; waiting: number };
   received_day: { last: number; previous: number }; builtin: { active: number; revoked: number; ready: number }; parent: Glass['builtin']['parent'];
   support: { open: number; ticketed: number; last: number; previous: number; no_reply: number; staff_mail_failed: number; over_limit: number }; support_hourly: number[];
@@ -166,6 +179,13 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
     -- Requests by status class (health-counters.ts kind 'status'): whole hours folded into health_hours, the rest still by minute.
     api AS MATERIALIZED (SELECT hour,key,n FROM health_hours WHERE hour>=(SELECT since48 FROM t) AND kind='status'
       UNION ALL SELECT date_trunc('hour',minute),key,n FROM health_minutes WHERE minute>=(SELECT since48 FROM t) AND kind='status'),
+    -- The workspaces of the funnel's longest period, and what each has reached.
+    fresh AS MATERIALIZED (SELECT w.created_at,k.workspace_id IS NOT NULL AS keyed,
+        EXISTS (SELECT FROM domain_claims d WHERE d.workspace_id=w.id AND NOT coalesce(d.identity ? 'builtin',false)) AS domain,
+        EXISTS (SELECT FROM domain_claims d WHERE d.workspace_id=w.id AND d.sending_state IN ('verified','lost') AND NOT coalesce(d.identity ? 'builtin',false)) AS verified,
+        EXISTS (SELECT FROM domain_claims d WHERE d.workspace_id=w.id AND d.sending_state='verified' AND coalesce(d.identity ? 'builtin',false)) AS builtin,
+        EXISTS (SELECT FROM analytics_funnel_first f WHERE f.workspace=w.id AND f.step='first_send') OR EXISTS (SELECT FROM sending_metrics_hourly m WHERE m.workspace_id=w.id AND m.accepted>0) AS sent
+      FROM workspaces w LEFT JOIN (SELECT DISTINCT workspace_id FROM api_keys) k ON k.workspace_id=w.id WHERE w.created_at>=(SELECT today FROM t)-make_interval(hours=>${24 * FUNNEL_DAYS.month})),
     -- Hashed, not sorted: count(DISTINCT) sorts.
     visitor_codes AS MATERIALIZED (SELECT v FROM analytics_hourly a CROSS JOIN LATERAL unnest(a.visitor_ids) v
       WHERE a.hour>=(SELECT today FROM t) AND a.metric='visit' LIMIT ${GLASS_VISITOR_CODES + 1})
@@ -176,12 +196,10 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
         FROM nightmail_signups s WHERE s.at>=least(t.today,t.since48,now()-interval '7 days')) AS joined,
       ${series(sql`t.day`, 'hour', 24, sql`SELECT date_trunc('hour',s.at,'UTC') AS at,count(*) AS n FROM nightmail_signups s WHERE s.at>=t.day GROUP BY 1`)} AS joined_hourly,
       ${series(sql`t.today-interval '13 days'`, 'day', 14, sql`SELECT date_trunc('day',s.at,'UTC') AS at,count(*) AS n FROM nightmail_signups s WHERE s.at>=t.today-interval '13 days' GROUP BY 1`)} AS joined_daily,
-      (SELECT json_build_object('signedUp',count(*),'domainAdded',count(*) FILTER (WHERE EXISTS (SELECT FROM domain_claims d WHERE d.workspace_id=w.id AND NOT coalesce(d.identity ? 'builtin',false))),
-          'domainVerified',count(*) FILTER (WHERE EXISTS (SELECT FROM domain_claims d WHERE d.workspace_id=w.id AND d.sending_state IN ('verified','lost') AND NOT coalesce(d.identity ? 'builtin',false))),
-          'builtinReady',count(*) FILTER (WHERE EXISTS (SELECT FROM domain_claims d WHERE d.workspace_id=w.id AND d.sending_state='verified' AND coalesce(d.identity ? 'builtin',false))),
-          'keyCreated',count(k.workspace_id),
-          'firstSend',count(*) FILTER (WHERE EXISTS (SELECT FROM analytics_funnel_first f WHERE f.workspace=w.id AND f.step='first_send') OR EXISTS (SELECT FROM sending_metrics_hourly m WHERE m.workspace_id=w.id AND m.accepted>0)))
-        FROM workspaces w LEFT JOIN (SELECT DISTINCT workspace_id FROM api_keys) k ON k.workspace_id=w.id WHERE w.created_at>=now()-interval '30 days') AS funnel,
+      (SELECT json_object_agg(p.name,(SELECT json_build_object('signedUp',count(*),'domainAdded',count(*) FILTER (WHERE f.domain),'domainVerified',count(*) FILTER (WHERE f.verified),
+          'builtinReady',count(*) FILTER (WHERE f.builtin),'keyCreated',count(*) FILTER (WHERE f.keyed),'firstSend',count(*) FILTER (WHERE f.sent),
+          'counted',count(*) FILTER (WHERE f.created_at>=(SELECT min(hour) FROM analytics_hours) AND f.created_at<(SELECT max(hour)+interval '1 hour' FROM analytics_hours))) FROM fresh f WHERE f.created_at>=t.today-make_interval(hours=>24*p.back)))
+        FROM (VALUES ${sql.join(Object.entries(FUNNEL_DAYS).map(([name, back]) => sql`(${name}::text,${back}::int)`), sql`,`)}) p(name,back)) AS funnel,
       ${series(sql`t.minute-interval '60 minutes'`, 'minute', 60, sql`SELECT minute AS at,accepted AS n FROM public_stats_minutes WHERE minute>=t.minute-interval '60 minutes' AND minute<t.minute`)} AS minutes,
       (SELECT json_build_object('transactional',coalesce(sum(accepted) FILTER (WHERE NOT marketing),0),'marketing',coalesce(sum(accepted) FILTER (WHERE marketing),0)) FROM mail WHERE hour>=t.today) AS today,
       (SELECT json_agg(json_build_object('accepted',coalesce(m.accepted,0),'marketing',coalesce(m.marketing,0),'delivered',coalesce(m.delivered,0),'bounced',coalesce(m.bounced,0),'complained',coalesce(m.complained,0)) ORDER BY g.at)
@@ -245,9 +263,28 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
       ${series(sql`t.hour-interval '24 hours'`, 'hour', 24, sql`SELECT hour AS at,sum(events) AS n FROM analytics_hourly WHERE hour>=t.hour-interval '24 hours' AND metric='page_view' AND dimensions->>'path' ~ ${PUBLIC_ROUTE.source} GROUP BY 1`)} AS views_hourly,
       (SELECT coalesce(json_agg(r ORDER BY r.views DESC,r.host),'[]') FROM (SELECT dimensions->>'referrer' AS host,sum(events)::int AS views FROM analytics_hourly
         WHERE hour>=t.today AND metric='page_view' AND dimensions->>'path' ~ ${PUBLIC_ROUTE.source} AND dimensions->>'referrer' IS NOT NULL AND dimensions->>'referrer'<>${own} GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 3) r) AS referrers,
-      (SELECT ${utc(sql`max(hour)+interval '1 hour'`)} FROM analytics_hours) AS views_through
+      (SELECT ${utc(sql`max(hour)+interval '1 hour'`)} FROM analytics_hours) AS views_through,
+      -- What the 30 days of visitors are counted from: the day, and the rolled-up hours with what each was rolled up from.
+      ${utc(sql`t.today`)} AS visitors_day,(SELECT ${utc(sql`min(hour)`)} FROM analytics_hours) AS visitors_from,
+      (SELECT md5(coalesce(string_agg(hour::text||snapshot,',' ORDER BY hour),'')) FROM analytics_hours WHERE hour>=t.today-make_interval(hours=>${24 * FUNNEL_DAYS.month})) AS visitors_key
     FROM t`);
-  return shape(r!, runtime.config);
+  return shape(r!, await visitorDays(runtime, r!), runtime.config);
+}
+
+type VisitorDay = { visited: number; clicked: number };
+/** The last 30 UTC days' visitors and the ones who pressed a way to sign in on any public page, oldest first. Codes are salted
+ *  per day, so days add up and are never told apart from each other. The codes are read again only when an hour was rolled
+ *  up since (once an hour): an hour's visit group by its key and its click groups (at most 1,000) by its hour, and at most
+ *  GLASS_VISITOR_CODES + 1 codes of a day. */
+async function visitorDays(runtime: Pick<Runtime, 'db' | 'config'>, { visitors_day, visitors_key }: Pick<Raw, 'visitors_day' | 'visitors_key'>) {
+  const codes = (metric: string, which: SQL) => sql`(WITH codes AS MATERIALIZED (SELECT v FROM generate_series(d.day,d.day+interval '23 hours',interval '1 hour') h
+      CROSS JOIN LATERAL (SELECT a.visitor_ids FROM analytics_hourly a WHERE a.hour=h AND a.metric=${metric} AND ${which} OFFSET 0) a CROSS JOIN LATERAL unnest(a.visitor_ids) v LIMIT ${GLASS_VISITOR_CODES + 1})
+    SELECT CASE WHEN (SELECT count(*) FROM codes)>${GLASS_VISITOR_CODES} THEN -1 ELSE 1 END*count(*) FROM (SELECT DISTINCT v FROM codes) u)`;
+  const { value } = await cachedDashboardRead(new URL(runtime.config.publicUrl).origin, 'operator-glass-visitors', async () => (await runtime.db.execute<VisitorDay>(sql`SELECT
+      ${codes('visit', sql`a.dimensions='{}'::jsonb`)}::int AS visited,${codes('cta', sql`a.dimensions->>'target'='sign-in'`)}::int AS clicked
+    FROM generate_series(${visitors_day}::timestamptz-make_interval(hours=>${24 * FUNNEL_DAYS.month}),${visitors_day}::timestamptz,interval '24 hours') d(day) ORDER BY d.day`)).rows,
+  VISITORS_SECONDS, { revision: `${visitors_day} ${visitors_key}` });
+  return value;
 }
 
 /** Requests by status class, hour by hour (the current hour last; a row's `back` is how many hours before it), and the
@@ -266,7 +303,16 @@ function apiFigures(r: Pick<Raw, 'api' | 'api_recent'>): Glass['api'] {
   return { hourly, previous, p50Ms: any ? quantile(hist, 0.5, slowest) : null, p95Ms: any ? quantile(hist, 0.95, slowest) : null };
 }
 
-function shape(r: Raw, config: Pick<Runtime['config'], 'deploy' | 'support'>): Glass {
+/** A period of the funnel: its visitors are the days' added up (a negative day stopped at the bound, so the sum is a lower bound). */
+function funnelPeriod(r: Raw, days: VisitorDay[], name: keyof typeof FUNNEL_DAYS): z.infer<typeof Funnel> {
+  const back = FUNNEL_DAYS[name], from = new Date(Date.parse(r.visitors_day) - back * 86_400_000).toISOString(), at = (time: string | null) => time ? Date.parse(time) : -Infinity;
+  const total = (key: keyof VisitorDay) => ({ n: days.slice(-1 - back).reduce((sum, day) => sum + Math.abs(day[key]), 0), atLeast: days.slice(-1 - back).some(day => day[key] < 0) });
+  const { signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend, counted } = r.funnel[name];
+  return { visitors: at(r.views_through) > at(from) ? { visited: total('visited'), clickedSignIn: total('clicked'), signedUp: counted, since: at(r.visitors_from) >= at(from) + 86_400_000 ? r.visitors_from : null } : null,
+    signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend };
+}
+
+function shape(r: Raw, days: VisitorDay[], config: Pick<Runtime['config'], 'deploy' | 'support'>): Glass {
   const num = (value: unknown) => Number(value ?? 0);
   // The send routes' latency: their minutes' histograms added up, read as the Health page reads a route's.
   const rows = r.send_api.filter(row => row.n > 0), requests = rows.reduce((sum, row) => sum + row.n, 0);
@@ -285,7 +331,7 @@ function shape(r: Raw, config: Pick<Runtime['config'], 'deploy' | 'support'>): G
   return {
     generatedAt: new Date().toISOString(),
     signups: { places: withOpen(r.places), today: r.joined.today, week: r.joined.week, daily: r.joined_daily.map(num), hourly: r.joined_hourly.map(num), day: { last: num(r.joined.last), previous: num(r.joined.previous) },
-      funnel: { signedUp: num(r.funnel.signedUp), domainAdded: num(r.funnel.domainAdded), domainVerified: num(r.funnel.domainVerified), builtinReady: num(r.funnel.builtinReady), keyCreated: num(r.funnel.keyCreated), firstSend: num(r.funnel.firstSend) } },
+      funnel: { today: funnelPeriod(r, days, 'today'), week: funnelPeriod(r, days, 'week'), month: funnelPeriod(r, days, 'month') } },
     sending: {
       perMinute: num(r.minutes.at(-1)), minutes: r.minutes.map(num),
       today: { transactional: num(r.today.transactional), marketing: num(r.today.marketing) },
@@ -393,7 +439,7 @@ export function registerGlass(app: App) {
     description: `Everything going on in the installation, for operators: sign-ups, sending, delivery, receiving, money, the system and visitors. One statement over rollups and bounded heads, cached ${GLASS_TTL_SECONDS} seconds.`,
     responses: { 200: response(Glass), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
-    const { value, hit } = await cachedDashboardRead(new URL(c.env.config.publicUrl).origin, 'operator-glass', () => readGlass(c.env), GLASS_TTL_SECONDS);
+    const { value, hit } = await cachedDashboardRead(new URL(c.env.config.publicUrl).origin, GLASS_CACHE, () => readGlass(c.env), GLASS_TTL_SECONDS);
     c.header('cache-control', 'private, no-store');
     c.header('x-nightmail-glass-cache', hit ? 'hit' : 'miss');
     return c.json(value, 200);

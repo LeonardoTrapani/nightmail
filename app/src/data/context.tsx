@@ -217,7 +217,7 @@ function WaitlistPage({ busy, error, waitUntil, onSwitch }: { busy: boolean; err
         <p className="muted">Got an email saying you’re in? Sign in with that address, or get a sign-in link sent to it.</p></>}
     <SignInLinkForm to={ready ? email : null} />
     {error ? <Alert tone="danger">{errorText(error)}</Alert> : null}
-    <SignInButton variant={ready ? 'ghost' : 'primary'} loading={busy} waitUntil={waitUntil} onClick={onSwitch} data-analytics="sign-in/waitlist-switch">Use a different account</SignInButton>
+    <SignInButton variant={ready ? 'ghost' : 'primary'} loading={busy} waitUntil={waitUntil} onClick={onSwitch} data-analytics="sign-in/waitlist-switch" data-cta="sign-in">Use a different account</SignInButton>
     <nav className="signed-out__links" aria-label={productName}><Link to="/">Homepage</Link><Link to="/docs">Docs</Link></nav>
   </SignedOutPage>
 }

@@ -731,6 +731,29 @@ test('dashboard receiving health: stale proof and identity show repair actions; 
 });
 // PR #139 review: the dashboard sends a write once while the same one is in flight, keyed by the workspace it is sent
 // for, its operation, its target and its input (app/src/lib/single-flight.ts); the entry leaves when it settles.
+test('Glass funnel figures: a share only where it is true, and no figure, never an error, from an answer without the period', async () => {
+  const { funnelStep, visitorsToday } = await import('../app/src/features/operator/funnel.js');
+  const count = (n: number, atLeast = false) => ({ n, atLeast }), steps = { signedUp: 40, domainAdded: 10, domainVerified: 5, builtinReady: 39, keyCreated: 12, firstSend: 8 };
+  const period = (visited = count(200), clickedSignIn = count(90)) => ({ visitors: { visited, clickedSignIn, signedUp: 36, since: null as string | null }, ...steps });
+  assert.deepEqual([funnelStep(period(), 'visited'), funnelStep(period(), 'clickedSignIn'), funnelStep(period(), 'signedUp'), funnelStep(period(), 'domainAdded')].map(s => [s!.count.n, s!.share]), [[200, null], [90, .45], [40, .18], [10, .25]], 'A sign-up is a share of the visitors of the same hours, its count live.');
+  // More pressed than were seen, or a bound on either: the count stands, its share doesn't.
+  for (const f of [period(count(80)), period(count(200, true)), period(count(200), count(90, true)), period(count(0), count(0))])
+    assert.deepEqual([funnelStep(f, 'clickedSignIn')!.share, funnelStep(f, 'clickedSignIn')!.count], [null, f.visitors.clickedSignIn]);
+  // The sign-ups' share, left out where the visitors aren't the period's own: days before analytics, no hour yet, a lower
+  // bound, or fewer visitors than sign-ups. The count stays.
+  const v = period().visitors;
+  for (const visitors of [{ ...v, since: '2026-11-24T21:00:00Z' }, null, { ...v, visited: count(200, true) }, { ...v, visited: count(35) }, { ...v, visited: count(0), signedUp: 0 }])
+    assert.deepEqual(funnelStep({ ...period(), visitors }, 'signedUp'), { count: count(40), share: null, since: null });
+  assert.equal(funnelStep({ ...period(), visitors: { ...v, visited: count(36) } }, 'signedUp')!.share, 1);
+  assert.equal(funnelStep({ ...period(), signedUp: 0 }, 'domainAdded')!.share, null);
+  // An API of before (a rollback) has one flat funnel, so no period; a period with no hour yet has no visitors.
+  for (const key of ['visited', 'clickedSignIn', ...Object.keys(steps)]) assert.equal(funnelStep((steps as unknown as Record<string, undefined>).week, key), null);
+  assert.deepEqual(['visited', 'signedUp'].map(key => funnelStep({ ...period(), visitors: null }, key)?.count.n), [undefined, 40]);
+  // The Visitors group says the same of today: no figure before an hour is counted, whatever its own count says.
+  const board = (today: object | undefined) => ({ signups: { funnel: { today } }, visitors: { visitors: count(0) } });
+  assert.deepEqual([visitorsToday(board({ ...steps, visitors: null })), visitorsToday(board(period())), visitorsToday(board(undefined))], [null, count(0), count(0)]);
+});
+
 test('dashboard in-flight writes: one per workspace, operation, target and input, released when they settle', async () => {
   const { once, flightKey } = await import('../app/src/lib/flight.js');
   const client = {}; // The app's QueryClient: any object scopes a registry.
@@ -41389,6 +41412,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.ok(after.visitors.referrers[0]!.views >= 1000000);
 
       // The route: an operator reads the same figures, every series its full length, cached for the next read.
+      // A payload an earlier build cached (its funnel was flat) is not this build's answer.
+      const { cachedDashboardRead } = await import('./src/auth/dashboard-cache.js');
+      await cachedDashboardRead(new URL(runtime.config.publicUrl).origin, 'operator-glass', async () => ({ signups: { funnel: { signedUp: 1 } } }), 60);
       const first = await local('GET', path), page = ok(first);
       assert.deepEqual([first.headers.get('x-nightmail-glass-cache'), first.headers.get('cache-control')], ['miss', 'private, no-store']);
       assert.deepEqual(Object.keys(page), ['generatedAt', 'signups', 'sending', 'delivery', 'receiving', 'builtin', 'support', 'supportAi', 'screening', 'api', 'money', 'system', 'visitors']);
@@ -41436,6 +41462,82 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // A role taken away is refused again, cache or no cache.
       await db.query('DELETE FROM platform_operators WHERE user_id=$1', [manager!.userId]);
       for (const p of [path, feed]) assert.deepEqual(refused(await local('GET', p)), refused(await local('GET', '/v1/operator/no-such-page')));
+    });
+  });
+
+  test('Glass funnel: who visited, who pressed a way to sign in and the workspaces made in a period, by UTC day; a person back on another day counts again, and a period analytics began inside says since when', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      Object.assign(runtime.config, { multiTenant: true });
+      const { readGlass, GLASS_VISITOR_CODES } = await import('./src/operator/glass.js');
+      const funnel = async () => (await readGlass(runtime)).signups.funnel, snapshot = unique('funnel');
+      const day = (back: number, hour = 0) => new Date(Math.floor(Date.now() / 86_400_000) * 86_400_000 + (hour - 24 * back) * 3_600_000);
+      const rolled = async (at: Date, visit: string[], cta: [object, string[]][] = []) => {
+        await db.query('INSERT INTO analytics_hours(hour,snapshot) VALUES($1,$2)', [at, snapshot]);
+        for (const [metric, dimensions, codes] of [['visit', {}, visit], ...cta.map(([d, codes]) => ['cta', d, codes])] as [string, object, string[]][])
+          await db.query('INSERT INTO analytics_hourly(hour,metric,dimensions,events,visitor_ids) VALUES($1,$2,$3,$4,$5)', [at, metric, dimensions, codes.length, codes]);
+      };
+      await db.query('DELETE FROM analytics_hours');
+      assert.deepEqual(Object.values(await funnel()).map(f => f.visitors), [null, null, null], 'Nothing rolled up is no count, not zero.');
+      const signIn = { path: '/', target: 'sign-in' }, figures = (f: Awaited<ReturnType<typeof funnel>>) => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.visitors && [v.visitors.visited.n, v.visitors.clickedSignIn.n]]));
+      // Yesterday's hours are in; today has none yet.
+      await rolled(day(1, 10), ['a', 'b'], [[signIn, ['a']]]);
+      let now = await funnel();
+      assert.deepEqual(figures(now), { today: null, week: [2, 1], month: [2, 1] });
+      const iso = (at: Date) => at.toISOString().replace('.000Z', 'Z'), since = (f: typeof now) => Object.values(f).map(p => p.visitors?.since);
+      assert.deepEqual(since(now), [undefined, iso(day(1, 10)), iso(day(1, 10))], 'Whole days of the period came before.');
+      // Begun within the period's own first day: the period says as much. A day later, it doesn't.
+      await db.query('DELETE FROM analytics_hours'); await rolled(day(6, 21), ['a']);
+      assert.deepEqual(since(await funnel()), [undefined, null, iso(day(6, 21))]);
+      await db.query('DELETE FROM analytics_hours'); await rolled(day(5, 0), ['a']);
+      assert.deepEqual(since(await funnel()), [undefined, iso(day(5, 0)), iso(day(5, 0))]);
+      await db.query('DELETE FROM analytics_hours'); await rolled(day(1, 10), ['a', 'b'], [[signIn, ['a']]]);
+      // Two hours of today share a visitor. The way in on another page is one too; another button is not. The hours at the
+      // periods' edges: yesterday's and the 8th day's last (and the 31st's), the 7th and 30th day's first.
+      await rolled(day(0, 0), ['a', 'b'], [[signIn, ['a']], [{ path: '/', target: '/pricing' }, ['x', 'y']], [{ path: '/pricing', target: 'sign-in' }, ['z']]]);
+      await rolled(day(0, 1), ['b', 'c'], [[signIn, ['a', 'b']]]);
+      await rolled(day(1, 23), ['a', 'k']); await rolled(day(7, 23), ['m'], [[signIn, ['m']]]); await rolled(day(30, 23), ['n'], [[signIn, ['n']]]);
+      await rolled(day(6), ['a']); await rolled(day(7), ['a', 'd'], [[signIn, ['a']]]); await rolled(day(29), ['a']); await rolled(day(30), ['e', 'f', 'g'], [[signIn, ['e']]]);
+      now = await funnel();
+      assert.deepEqual(figures(now), { today: [3, 3], week: [3 + 3 + 1, 3 + 1], month: [7 + 3 + 1, 4 + 2] }, 'Each day told apart on its own, then added up.');
+      assert.deepEqual(since(now), [null, null, null], 'Covered whole.');
+      assert.equal((await readGlass(runtime)).visitors.visitors.n, 3, 'The Visitors group says the same of today.');
+      // An hour rolled up again is counted again; one day past the bound makes its periods lower bounds.
+      await db.query('UPDATE analytics_hourly SET visitor_ids=$2 WHERE hour=$1 AND metric=$3', [day(6), ['a', 'h'], 'visit']);
+      assert.deepEqual(figures(await funnel()), figures(now), 'No hour rolled up since: not read again.');
+      await db.query('UPDATE analytics_hours SET snapshot=$2 WHERE hour=$1', [day(6), unique('funnel')]);
+      assert.deepEqual(figures(await funnel()).week, [8, 4]);
+      await db.query("INSERT INTO analytics_hours(hour,snapshot) VALUES($1,$2)", [day(3), snapshot]);
+      await db.query("INSERT INTO analytics_hourly(hour,metric,dimensions,events,visitor_ids) SELECT $1,'visit','{}',0,array_agg('v'||n) FROM generate_series(1,$2::int) n", [day(3), GLASS_VISITOR_CODES + 5]);
+      const bound = await funnel();
+      assert.deepEqual(Object.values(bound).map(f => f.visitors!.visited.atLeast), [false, true, true]);
+      assert.equal(bound.week.visitors!.clickedSignIn.atLeast, false);
+      await db.query('INSERT INTO analytics_hours(hour,snapshot) VALUES($1,$2)', [day(0, 2), snapshot]);
+      await db.query("INSERT INTO analytics_hourly(hour,metric,dimensions,events,visitor_ids) SELECT $1,'cta',$3::jsonb,0,array_agg('v'||n) FROM generate_series(1,$2::int) n", [day(0, 2), GLASS_VISITOR_CODES + 5, signIn]);
+      assert.deepEqual(Object.values((await funnel()).today.visitors!).slice(0, 2).map(c => (c as { atLeast: boolean }).atLeast), [false, true], 'A bound on either figure is its own.');
+
+      // The account steps: each period's own workspaces.
+      const before = await funnel(), ids = Object.fromEntries([['today', 0], ['days', 3], ['weeks', 10], ['old', 40]].map(([name, back]) => [name, { id: unique('ws'), at: back ? day(back as number, 12) : day(0) }])) as Record<string, { id: string; at: Date }>;
+      for (const { id, at } of Object.values(ids)) {
+        await db.query('INSERT INTO workspaces(id,name,slug,created_at) VALUES($1,$1,$1,$2)', [id, at]);
+        await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,tenant_state) VALUES ($1,$1,$2,'ready','shared','ready')", [id, REGION]);
+        await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES ($1,$2,$2)', [`${unique('own')}.invalid`, id]);
+      }
+      // The edges: yesterday's and the 8th and 31st days' last minute, the 7th and 30th day's first; and 03:00, when the last
+      // hour rolled up ends.
+      for (const at of [day(0, 3), day(1, 23.99), day(6), day(7, 23.99), day(29), day(30, 23.99)]) await db.query('INSERT INTO workspaces(id,name,slug,created_at) VALUES($1,$1,$1,$2)', [unique('ws'), at]);
+      await db.query("UPDATE domain_claims SET sending_state='verified' WHERE workspace_id=ANY($1)", [[ids.days!.id, ids.old!.id]]);
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,identity) VALUES ($1,$2,$2,'{"builtin":true}')`, [`${unique('built')}.invalid`, ids.today!.id]);
+      await db.query("UPDATE domain_claims SET sending_state='verified' WHERE workspace_id=$1 AND identity ? 'builtin'", [ids.today!.id]);
+      await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) SELECT w||n,w,'fixture',w||n,w||n,'["read"]','[]' FROM unnest($1::text[]) w, generate_series(1,2) n`, [[ids.weeks!.id, ids.old!.id]]);
+      await db.query("INSERT INTO sending_metrics_hourly(workspace_id,region,kind,hour,emails,accepted) VALUES ($1,$2,'transactional',$3,1,1)", [ids.days!.id, REGION, ids.days!.at]);
+      await db.query("INSERT INTO analytics_funnel_first(workspace,step,hour) VALUES ($1,'first_send',$2)", [ids.weeks!.id, ids.weeks!.at]);
+      const after = await funnel(), gained = (period: 'today' | 'week' | 'month') => (['signedUp', 'domainAdded', 'domainVerified', 'keyCreated', 'firstSend', 'builtinReady'] as const).map(step => after[period][step] - before[period][step]);
+      assert.deepEqual([gained('today'), gained('week'), gained('month')], [[2, 1, 0, 0, 0, 1], [5, 2, 1, 0, 1, 1], [8, 3, 1, 1, 2, 1]]);
+      // What the sign-ups' share counts: the ones of the hours the visitors are counted in, at both ends.
+      const counted = (f: typeof after) => (['today', 'week', 'month'] as const).map(p => f[p].visitors!.signedUp), was = counted(before), full = counted(after);
+      assert.deepEqual(full.map((n, i) => n - was[i]!), [1, 4, 7]);
+      await db.query('DELETE FROM analytics_hours WHERE hour<$1', [day(3)]);
+      assert.deepEqual(counted(await funnel()).map((n, i) => full[i]! - n), [0, 1, 4]);
     });
   });
 
@@ -60205,7 +60307,7 @@ describe('dashboard analytics', () => {
     const { tracker, listeners, sent, fire } = page();
     // Until the API says analytics are on, events wait in memory and nothing listens or sends.
     tracker.route('/settings');
-    tracker.apiResult('GET', '/v1/me', { multiTenant: true, connection: null });
+    tracker.apiResult('GET', '/v1/me', { multiTenant: true, connection: { kind: 'byo', state: 'ready' } });
     assert.equal(listeners.size, 0);
     tracker.configure({ enabled: true, ws, uid, app: 'abc123def456' });
     assert.deepEqual([...listeners.keys()].sort(), ['click', 'invalid', 'submit', 'visibilitychange']);
@@ -60239,7 +60341,7 @@ describe('dashboard analytics', () => {
     const { events, ...envelope } = batches[0]!;
     assert.deepEqual(envelope, { v: 1, sid: 'id0000000001', ws, uid, app: 'abc123def456', vp: 'phone' });
     assert.deepEqual(events.map(event => [event.type, event.name ?? (event.role ?? '') + ':' + (event.label ?? event.step ?? event.code ?? '')]), [
-      ['page_view', ':'], ['track', ':signed_up'], ['click', 'textbox:[email]'], ['form_invalid', 'members/invite'], ['form_invalid', 'field:Email'], ['form_submit', 'members/invite'],
+      ['page_view', ':'], ['track', ':byo_connected'], ['click', 'textbox:[email]'], ['form_invalid', 'members/invite'], ['form_invalid', 'field:Email'], ['form_submit', 'members/invite'],
       ['click', 'button:Invite [email]'], ['click', 'button:'], ['click', 'link:/audience/contacts/:id'], ['click', 'button:'], ['click', 'inbound/message'], ['click', 'none:'],
       ['dialog_open', 'dialog:Invite [email]'], ['dialog_close', 'dialog:Invite [email]'], ['api_error', ':VALIDATION_FAILED'], ['page_view', ':'], ['page_hide', ':'],
     ]);
@@ -60310,6 +60412,65 @@ describe('dashboard analytics', () => {
     assert.deepEqual(await compactAnalytics(runtime, Date.parse('2026-11-19T12:07:00Z')), { hours: 0, batches: 0, expired: 0 });
   });
 
+  test('first-party analytics: sign-ups come from the workspaces, hosted only, in bounded batches whose progress survives one that fails', async t => {
+    const client = await fixtureDatabase(t), { drizzle } = await import('drizzle-orm/node-postgres'), { recordSignUps, SIGN_UPS } = await import('./src/analytics/rollups.js');
+    const start = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 86_400_000, at = (hours: number) => new Date(start + hours * 3_600_000);
+    await drizzle(client).transaction(async tx => {
+      for (const table of ['analytics_hours', 'analytics_funnel_first', 'sending_upload_reconcile'])
+        await client.query('CREATE TEMP TABLE ' + table + ' (LIKE public.' + table + ' INCLUDING ALL) ON COMMIT DROP');
+      await client.query('CREATE TEMP TABLE workspaces(id text PRIMARY KEY,created_at timestamptz NOT NULL) ON COMMIT DROP');
+      for (let hour = 0; hour < 11; hour++) await client.query("INSERT INTO analytics_hours(hour,snapshot) VALUES($1,'s')", [at(hour)]);
+      const made = (id: string, hours: number) => client.query('INSERT INTO workspaces VALUES($1,$2)', [id, at(hours)]);
+      const first = (id: string, step: string, hours: number) => client.query('INSERT INTO analytics_funnel_first(workspace,step,hour) VALUES($1,$2,$3)', [id, step, at(hours)]);
+      await made('before', -5); await made('before-seen', -5); await first('before-seen', 'signed_up', 3);
+      await made('moved', 1.5); await first('moved', 'signed_up', 4); await first('moved', 'domain_verified', 6);
+      await made('second', 2.9); await made('third', 3.1); await made('slow', 3.5); await made('open', 8.2);
+      const runtime = { db: tx, config: { multiTenant: false, analyticsPush: { url: 'http://127.0.0.1', secret: 'x' } } } as unknown as import('./src/core/types.js').Runtime;
+      const rows = async () => Object.fromEntries((await client.query("SELECT workspace||' '||step AS key,hour FROM analytics_funnel_first")).rows.map(r => [r.key, (r.hour.getTime() - start) / 3_600_000]));
+      const hours = async () => (await client.query("SELECT hour,revision,push_after='-infinity' AS due FROM analytics_hours WHERE revision>1 OR push_after IS NOT NULL ORDER BY hour")).rows.map(r => [(r.hour.getTime() - start) / 3_600_000, r.revision, r.due]);
+      const cursor = async () => (await client.query("SELECT after FROM sending_upload_reconcile WHERE id='analytics-sign-ups'")).rows.map(r => (Date.parse(r.after) - start) / 3_600_000);
+      const settled = at(8).toISOString(), before = await rows(), kept = { 'before-seen signed_up': 3, 'moved domain_verified': 6 };
+      await recordSignUps(runtime, settled);
+      assert.deepEqual([await rows(), await hours(), await cursor()], [before, [], []], 'Self-hosted writes nothing.');
+      runtime.config.multiTenant = true;
+      // One batch of one: the earliest created. A row that moves sends the hour it left and the one it went to.
+      await recordSignUps(runtime, settled, { ...SIGN_UPS, batch: 1, batches: 1 });
+      assert.deepEqual([await rows(), await hours(), await cursor()], [{ ...kept, 'moved signed_up': 1 }, [[1, 2, true], [4, 2, true]], [1]]);
+      // The next run goes on from there, and keeps what it wrote before the batch that timed out.
+      await client.query("CREATE FUNCTION pg_temp.slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF NEW.workspace=''slow'' THEN PERFORM pg_sleep(2); END IF; RETURN NEW; END'");
+      await client.query('CREATE TRIGGER slow BEFORE INSERT ON analytics_funnel_first FOR EACH ROW EXECUTE FUNCTION pg_temp.slow()');
+      await assert.rejects(recordSignUps(runtime, settled, { ...SIGN_UPS, batch: 1, statementMs: 250 }), (error: Error & { cause?: { code?: string } }) => error.cause?.code === '57014');
+      await client.query('SET LOCAL statement_timeout=0');
+      assert.deepEqual([await rows(), await cursor()], [{ ...kept, 'moved signed_up': 1, 'second signed_up': 2, 'third signed_up': 3 }, [3]]);
+      await client.query('DROP TRIGGER slow ON analytics_funnel_first');
+      await recordSignUps(runtime, settled);
+      const all = { ...kept, 'moved signed_up': 1, 'second signed_up': 2, 'third signed_up': 3, 'slow signed_up': 3 };
+      assert.deepEqual([await rows(), await cursor()], [all, [8]], 'Settled hours only, and nothing from before analytics began.');
+      // Nothing new sends nothing again; a transaction that committed late is made up.
+      const sent = await hours();
+      await recordSignUps(runtime, settled);
+      assert.deepEqual([await rows(), await hours()], [all, sent]);
+      await made('late', 2.2);
+      await recordSignUps(runtime, settled);
+      assert.deepEqual(await rows(), { ...all, 'late signed_up': 2 });
+      // Another isolate's older run never takes the place back.
+      await recordSignUps(runtime, at(6).toISOString());
+      assert.deepEqual(await cursor(), [8]);
+      // Two made in one instant, on either side of a batch's edge.
+      await client.query('DELETE FROM sending_upload_reconcile'); await made('twin-a', 5); await made('twin-b', 5);
+      for (let run = 0; run < 2; run++) await recordSignUps(runtime, settled, { ...SIGN_UPS, batch: 1, batches: 1 });
+      const twins = { ...all, 'late signed_up': 2, 'twin-a signed_up': 5, 'twin-b signed_up': 5 };
+      assert.deepEqual(await rows(), twins);
+      // No hour rolled up yet: no place is kept, so the workspaces of hours that come later are written then.
+      await client.query('DELETE FROM sending_upload_reconcile'); await client.query('DELETE FROM analytics_hours'); await made('early', 1.2);
+      await recordSignUps(runtime, at(48).toISOString());
+      assert.deepEqual([await rows(), await cursor()], [twins, []]);
+      await client.query("INSERT INTO analytics_hours(hour,snapshot) VALUES($1,'s')", [at(0)]);
+      await recordSignUps(runtime, at(48).toISOString());
+      assert.deepEqual([await rows(), await cursor()], [{ ...twins, 'early signed_up': 1, 'open signed_up': 8 }, [48]]);
+    });
+  });
+
   test('first-party analytics: human, bot and funnel rollups, daily rotation, replay and signed delivery', async t => {
     const { app, runtime, map, rows, post } = await setup();
     const { compactAnalytics } = await import('./src/analytics/routes.js');
@@ -60347,11 +60508,13 @@ describe('dashboard analytics', () => {
     assert.equal((await post(page,headers,ip)).status,204);
     assert.equal((await post({...page,c:'sign-in'},headers,ip)).status,204);
     runtime.analyticsPeer.bot=false;
-    const steps=['signed_up','domain_verified','first_send'].map((step,i)=>({id:'funnel-id-'+i,seq:i,t:Date.now(),route:'/overview',type:'track',step}));
+    const steps=['domain_verified','first_send','signed_up'].map((step,i)=>({id:'funnel-id-'+i,seq:i,t:Date.now(),route:'/overview',type:'track',step}));
     assert.equal((await post(envelope(steps),headers,ip)).status,204);
     // A forged batch can name any well-formed workspace: its milestones never reach the funnel.
     assert.equal((await post({...envelope(steps.map(x=>({...x,id:x.id+'f'}))),ws:'ws_'+'f'.repeat(32)},headers,ip)).status,204);
     const raw=rows(), vid=raw.find(r=>r.type==='page_view')!.vid;
+    // signed_up is not a dashboard's to say: an old tab's is dropped, the rest of its batch kept.
+    assert.deepEqual(raw.filter(r=>r.type==='track' && r.ws==='ws_'+'a'.repeat(32)).map(r=>r.step),['domain_verified','first_send']);
     // The daily code only on public rows, whose page session is keyed by the day's salt: neither joins an account.
     assert.ok(raw.filter(r=>r.uid).every(r=>!('vid' in r)));
     assert.ok(raw.filter(r=>r.public).every(r=>/^[a-f0-9]{32}$/.test(String(r.sid)) && !String(r.sid).startsWith('page-session')));
@@ -60367,12 +60530,23 @@ describe('dashboard analytics', () => {
 
     await drizzle(client).transaction(async tx=>{
       runtime.db=tx;
-      for(const table of ['analytics_hours','analytics_hourly','analytics_funnel_first'])
+      for(const table of ['analytics_hours','analytics_hourly','analytics_funnel_first','sending_upload_reconcile'])
         await client.query('CREATE TEMP TABLE '+table+' (LIKE public.'+table+' INCLUDING ALL) ON COMMIT DROP');
+      // The workspaces of its own: the fixture's are long created, so every sign-up here is this test's.
+      await client.query('CREATE TEMP TABLE workspaces ON COMMIT DROP AS TABLE public.workspaces');
+      await client.query("UPDATE workspaces SET created_at='2020-01-01'");
       await client.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','Synthetic analytics fixture')",[session.userId]);
-      await client.query('INSERT INTO workspaces(id,slug,name) VALUES($1,$1,$1) ON CONFLICT DO NOTHING',['ws_'+'a'.repeat(32)]);
-      cleanup(t,()=>client.query('DELETE FROM workspaces WHERE id=$1',['ws_'+'a'.repeat(32)]).then(()=>{}));
+      // Workspaces and when each was created: only the first has a dashboard that posted anything; the last one's hour isn't settled.
+      const [observed,quiet,late,open]=['a','b','c','d'].map(x=>'ws_'+x.repeat(32)) as [string,string,string,string];
+      const made=(id:string,hours:number)=>client.query('INSERT INTO workspaces(id,slug,name,created_at) VALUES($1,$1,$1,$2)',[id,new Date(start+hours*3600000)]);
+      await made(observed,1.5);await made(quiet,2.9);await made(open,25.1);
+      // Seen by a dashboard an hour after it was created, the way the milestone used to be written.
+      await client.query("INSERT INTO analytics_funnel_first(workspace,step,hour) VALUES($1,'signed_up',$2)",[observed,new Date(start+2*3600000)]);
+      const signedUp=async()=>Object.fromEntries((await client.query("SELECT workspace,hour FROM analytics_funnel_first WHERE step='signed_up' AND workspace=ANY($1)",[[observed,quiet,late,open]])).rows.map(r=>[r.workspace,(r.hour.getTime()-start)/3600000]));
       cleanup(t,()=>client.query('DELETE FROM platform_operators WHERE user_id=$1',[session.userId]).then(()=>{}));
+      // An object compacted before this build: its sign-up is ignored, its other milestone counted.
+      const { gzipSync } = await import('node:zlib'), { partition } = await import('./src/analytics/rollups.js'), stored=rows().find(r=>r.step==='first_send')!;
+      map.set('analytics/v1/events/'+partition(start+3600000)+'/0123456789abcdef.ndjson.gz',new Uint8Array(gzipSync(['signed_up','domain_verified'].map(step=>JSON.stringify({...stored,id:'old-'+step,ws:open,step})+'\n').join(''))));
       const day=new Date(start).toISOString().slice(0,10), next=new Date(start+86400000).toISOString().slice(0,10);
       const exportUrl=origin+path+'/export?from='+day+'&to='+next+'&grain=day';
       const get=(cookie?:string)=>app.fetch(new Request(exportUrl,{headers:cookie?{cookie}:{}}),runtime);
@@ -60387,12 +60561,23 @@ describe('dashboard analytics', () => {
       assert.deepEqual(report.rows.filter((r:Json)=>r.dimensions.path==='/docs/api/sendEmail').map((r:Json)=>[r.metric,r.events,r.visitors]),[['bot_view',1,null]]);
       assert.equal(report.rows.find((r:Json)=>r.metric==='bot_view' && r.dimensions.path==='/pricing').events,2);
       assert.deepEqual(by('page_view').dimensions,{path:'/pricing',referrer:'search.example',source:'newsletter',medium:'email',campaign:'launch',device:'phone',country:'CA',viewport:'phone'});
-      assert.deepEqual(steps.map(s=>by(s.step).events),[1,1,1]);
+      assert.deepEqual(steps.map(s=>by(s.step).events),[2,1,2]);
+      // Every new workspace's sign-up is recorded at the hour it was created, whatever its dashboard posted or didn't.
+      assert.deepEqual(await signedUp(),{[observed]:1,[quiet]:2});
+      // One an earlier run missed (its transaction committed late) is made up by the next, and its hour is sent again.
+      const revision=async()=>(await client.query('SELECT revision FROM analytics_hours WHERE hour=$1',[new Date(start+2*3600000)])).rows[0].revision;
+      const revised=await revision();
+      await made(late,2.2);await compactAnalytics(runtime,Date.now());
+      assert.deepEqual([await signedUp(),await revision()],[{[observed]:1,[quiet]:2,[late]:2},revised+1]);
+      await compactAnalytics(runtime,Date.now());
+      assert.equal(await revision(),revised+1,'Nothing new: nothing sent again.');
+      const settled=await (await get(operatorCookie)).json() as Json;
+      assert.deepEqual(settled.rows,report.rows.map((r:Json)=>r.metric==='signed_up'?{...r,events:r.events+1}:r));
       assert.doesNotMatch(JSON.stringify(report),new RegExp(String(vid)));
       // An interrupted delete leaves one old batch beside the larger compacted part. Re-fold it and push one snapshot.
       map.set(replay[0],replay[1]); runtime.config.analyticsPush={url:'http://127.0.0.1:'+(receiver.address() as {port:number}).port,secret};
       const now=Date.now(); await compactAnalytics(runtime,now);
-      assert.deepEqual(await (await get(operatorCookie)).json(),report);
+      assert.deepEqual(await (await get(operatorCookie)).json(),settled);
       assert.ok(deliveries.length>=1); const failed=deliveries[0]!;
       const before=deliveries.length;await pushDue(runtime,now+3599999);assert.equal(deliveries.length,before);
       await pushDue(runtime,now+3600001);assert.equal(deliveries.length,before+1);
@@ -60400,6 +60585,14 @@ describe('dashboard analytics', () => {
       assert.ok(deliveries.every(d=>d.valid)); assert.equal(failed.body.grain,'hour');
       const hour=await app.fetch(new Request(origin+path+'/export?from='+failed.body.from+'&to='+failed.body.to,{headers:{cookie:operatorCookie}}),runtime);
       assert.deepEqual((await hour.json() as Json).rows,failed.body.rows);
+      // Sign-ups that can't be written this time don't keep an hour that is due from being sent in the same run.
+      await client.query("CREATE FUNCTION pg_temp.refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''refused''; END'");
+      await client.query('CREATE TRIGGER refuse BEFORE INSERT ON analytics_funnel_first FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse()');
+      await client.query('DELETE FROM analytics_funnel_first WHERE workspace=$1',[quiet]);
+      await client.query("UPDATE analytics_hours SET push_after='-infinity' WHERE hour=$1",[new Date(start+3600000)]);
+      const sentBefore=deliveries.length;
+      await compactAnalytics(runtime,now);
+      assert.deepEqual([deliveries.length>sentBefore,deliveries.slice(sentBefore).some(d=>d.body.from===new Date(start+3600000).toISOString()),quiet in await signedUp()],[true,true,false]);
     });
   });
 });

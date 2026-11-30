@@ -10,9 +10,10 @@ import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
 import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion } from '../../data/operator'
-import { ago, number, percent, time } from '../../lib/format'
+import { ago, date, number, percent, time } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
-import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
+import { funnelStep, visitorsToday } from './funnel'
+import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
 
 // Glass (/glass): a live board of everything going on in Nightmail, for operators only (anyone else gets the app's "Page
 // not found", and the API the refusal of an operator path that doesn't exist). The figures are one read
@@ -115,7 +116,7 @@ const regionFill = (r: GlassRegion): GlassRegionFill => {
 
 function board(g: Glass): GlassBoardFill {
   const { signups, sending: s, delivery, receiving, builtin, money, screening, system, visitors, supportAi: ai } = g
-  const f = signups.funnel, ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
+  const today = visitorsToday(g), ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
   const tripped = builtin.parent?.trippedAt && (!builtin.parent.resetAt || builtin.parent.resetAt < builtin.parent.trippedAt)
   const counts = (p: Glass['supportAi']['today']) => `${plural(p.turns, 'turn')} · ${plural(p.conversations, 'conversation')}`
   const rows: Record<string, Record<string, GlassFill>> = {
@@ -161,14 +162,21 @@ function board(g: Glass): GlassBoardFill {
       usage: { value: usd(money.usageMonth) },
     },
     visitors: {
-      views: { hint: `${number(visitors.views)} views${visitors.through ? ` · through ${time(visitors.through).slice(0, 5)} UTC` : ''}`, spark: visitors.hourly,
-        value: visitors.visitors.atLeast ? count(visitors.visitors, 'told apart among the first 50,000 visitor codes') : number(visitors.visitors.n) },
+      views: { hint: [today && `${number(visitors.views)} views`, visitors.through && `through ${time(visitors.through).slice(0, 5)} UTC`].filter(Boolean).join(' · '), spark: visitors.hourly,
+        value: !today ? '—' : today.atLeast ? count(today, 'told apart among the first 50,000 visitor codes') : number(today.n) },
       ...Object.fromEntries([0, 1, 2].map(i => { const r = visitors.referrers[i]; return [`referrer:${i}`, r ? { label: r.host, value: number(r.views) } : empty(i === 0, 'No referrers yet')] })),
     },
   }
   return {
     tile: tiles(g),
-    funnel: key => { const n = f[key as keyof typeof f]; return { value: <Tick value={n} />, share: key === 'signedUp' || !f.signedUp ? undefined : percent(share(n, f.signedUp), 0), meter: { value: n, max: Math.max(1, f.signedUp) } } },
+    funnel: (key, period) => {
+      const step = funnelStep(signups.funnel[period], key)
+      if (!step) return { value: '—', meter: { value: 0, max: 1 } }
+      const { count: c, since } = step
+      return { value: c.atLeast ? count(c, 'told apart among the first 50,000 visitor codes of a day') : <Tick value={c.n} />,
+        note: since && `since ${date(since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
+        share: step.share === null ? undefined : percent(step.share, 0), meter: { value: key === 'visited' ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
+    },
     regions: ses.regions.map(regionFill),
     total: { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '', rate: `${number(ses.total.maxSendRate)}/s`,
       quota: `${compact(ses.total.sentLast24Hours)} of ${compact(ses.total.max24HourSend)}`, share: ses.total.max24HourSend ? percent(used, used && used < 0.01 ? 2 : 0) : '',
@@ -255,6 +263,7 @@ function GlassView() {
     <GlassTabs value={view} onValueChange={next => navigate(next === 'live' ? '/glass' : '/glass?view=deliverability')} />
     {view === 'deliverability' ? <DeliverabilityView />
       : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
-      : <GlassBoard fill={glass && board(glass)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} />} />}
+      : <GlassBoard fill={glass && board(glass)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} />} period={glassPeriod(search)}
+          onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
   </>
 }

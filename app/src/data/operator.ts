@@ -67,10 +67,13 @@ export type GlassDay = { last: number; previous: number }
 export type GlassAiPeriod = { costUsd: number; turns: number; conversations: number }
 export type GlassRequests = { requests: number; errors4xx: number; errors5xx: number }
 export type GlassRegion = { region: string; place: string; sending: boolean; receiving: boolean; maxSendRate: number | null; max24HourSend: number | null; sentLast24Hours: number | null; checkedAt: string | null }
+/** Public-page visitors (each UTC day's added up; signedUp: workspaces created in the hours counted; since: the first hour counted, when the period started a day or more before it) and the workspaces created in a period. */
+export type GlassFunnel = { visitors: { visited: GlassCount; clickedSignIn: GlassCount; signedUp: number; since: string | null } | null
+  signedUp: number; domainAdded: number; domainVerified: number; builtinReady: number; keyCreated: number; firstSend: number }
 export interface Glass {
   generatedAt: string
   signups: { places: SignupPlaces; today: { open: number; waitlist: number }; week: { open: number; waitlist: number }; daily: number[]; hourly: number[]; day: GlassDay
-    funnel: { signedUp: number; domainAdded: number; domainVerified: number; builtinReady: number; keyCreated: number; firstSend: number } }
+    funnel: Record<'today' | 'week' | 'month', GlassFunnel> }
   sending: { perMinute: number; minutes: number[]; today: { transactional: number; marketing: number }; hourly: GlassHour[]; previous: GlassHour; queued: GlassCount; held: GlassCount
     campaigns: { id: string; name: string; workspace: string; total: number; released: number; rate: number | null }[]; sendApi: { requests: number; p50Ms: number; p95Ms: number } | null }
   delivery: { grades: Record<GlassGrade, number>; calibrating: number; paused: number; held: number; steps: Record<StandingStep, number>; ramping: number; rampWaiting: number }
