@@ -45,8 +45,11 @@
 //! other workers go on. It is held in both; fewer call records are written here.
 //! The lookup. TypeScript's is inside its request's deadline and a failed or late one holds the mail. Here it comes before
 //! the deadline, in the second for room: late is no room (stricter), and one that takes part of that second leaves the
-//! request its whole deadline (the same judge, as under luck below). For [REUSE_MS] an address that changed is still used,
-//! unless it does not answer: that mail is held, as a connection TypeScript keeps may fail it.
+//! request its whole deadline (the same judge, as under luck below). For [REUSE_MS] what it resolved to is used again. Where
+//! such an address takes no connection (refused, reset or unreachable, its TLS handshake failed, or not both done by the
+//! deadline; never once the handshake is done) this server has shown nothing about the classifier: the address is forgotten
+//! and the name resolved once more for that window, in what is left of its second. A connection that fails then is the
+//! classifier's (held); no resolution by then is no room. The first try is not recorded: nothing was asked.
 //! The same otherwise: a resolver's error, a failure to connect or shake hands, a reset or an end before a whole head, or
 //! inside a body with a length or chunks, is network; the deadline, over all of it but the lookup, is timeout; any status
 //! outside 200 to 299 is that status, its body never read.
@@ -278,7 +281,9 @@ impl Settings {
     }
 
     /// The longest a mail of so many windows is waited for: each its wait for room and its deadline, four at a time. A window
-    /// is begun when one of the four before it has ended, so by round k/4, and none after one that has no score.
+    /// is begun when one of the four before it has ended, so by round k/4, and none after one that has no score. One whose
+    /// reused address took no connection begins again only by the end of the same wait for room, so it too has ended one
+    /// deadline after that: its first try began by then and lasts a deadline, its second begins by then or not at all.
     pub(crate) fn longest(&self, windows: usize) -> Duration {
         let rounds = u32::try_from(windows.div_ceil(WINDOW_CONCURRENCY)).unwrap_or(u32::MAX);
         (PERMIT_WAIT + self.deadline).saturating_mul(rounds)
@@ -845,6 +850,9 @@ enum Looked {
     Failed,
 }
 
+/// No connection was made to an address an earlier window resolved.
+struct Stale;
+
 /// The one name this process looks up: when it last resolved and to what, and the resolution in flight. One at most, since
 /// getaddrinfo cannot be cancelled and holds its thread until it ends.
 #[derive(Default)]
@@ -1090,6 +1098,8 @@ struct Job<'j> {
 /// What one request ended with, for its record and line.
 #[derive(Default)]
 struct Timing {
+    /// Whether the classifier took the connection, its handshake included: what follows is its own.
+    connected: bool,
     headers_ms: Option<u64>,
     http_status: Option<u16>,
     response_bytes: Option<usize>,
@@ -1330,28 +1340,62 @@ impl Client {
             return Err(Missed::Busy);
         };
         // Not resolved in time is this process's (one that resolves to an error is the classifier's: network).
-        let Some(looked) = self.addresses(until).await else {
+        let Some((looked, reused)) = self.addresses(until).await else {
             return Err(Missed::Busy);
         };
-        match self.ask(job, window, looked).await {
+        let answer = match self.ask(job, window, looked, reused).await {
+            Ok(answer) => answer,
+            // What it resolved to before may no longer be the classifier's: forgotten, and resolved once more, by the same
+            // time. What comes back then is this window's own, whatever it answers.
+            Err(Stale) => {
+                let Some((looked, _)) = self.addresses(until).await else {
+                    return Err(Missed::Busy);
+                };
+                match self.ask(job, window, looked, false).await {
+                    Ok(answer) => answer,
+                    // Never: its address is not an earlier one's.
+                    Err(Stale) => return Err(Missed::Busy),
+                }
+            }
+        };
+        match answer {
             Some(answer) if answer.score().is_some() => Ok(answer),
             Some(answer) => Err(Missed::Failed(answer.held_message())),
             None => Err(Missed::Failed(UNREACHED.to_owned())),
         }
     }
 
-    /// One request (classifier.ts ask and jevQuestions), with its record and line. None when it is unmapped.
-    async fn ask(&self, job: &Job<'_>, window: usize, looked: Looked) -> Option<WindowAnswer> {
-        let body = job.screen.request(window)?;
+    /// One request (classifier.ts ask and jevQuestions), with its record and line. None when it is unmapped. [Stale], without
+    /// either, when no connection was made to an address an earlier window resolved: nothing was asked.
+    async fn ask(
+        &self,
+        job: &Job<'_>,
+        window: usize,
+        looked: Looked,
+        reused: bool,
+    ) -> Result<Option<WindowAnswer>, Stale> {
+        let Some(body) = job.screen.request(window) else {
+            return Ok(None);
+        };
         let at = (self.now)();
         let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         let counted = InFlight(&self.in_flight);
         let started = Instant::now();
         let mut timing = Timing::default();
         let request_bytes = body.len();
-        let exchange = self.exchange(body, looked, &mut timing, started);
+        let exchange = self.exchange(body, &looked, &mut timing, started);
         let ended = tokio::time::timeout(self.settings.deadline, exchange).await;
         drop(counted);
+        // Not connected: refused, unreachable, reset, not shaken hands with, or none of it by the deadline. The addresses are
+        // not used again.
+        if !timing.connected
+            && let Looked::Found(addresses) = &looked
+        {
+            locked(&self.names).forget(addresses);
+            if reused {
+                return Err(Stale);
+            }
+        }
         let ended = ended.unwrap_or_else(|_| {
             // AbortSignal.timeout: before the headers, or while the body was read.
             if timing.http_status.is_some() {
@@ -1388,7 +1432,7 @@ impl Client {
             timing,
         };
         self.record(job, ended);
-        answer
+        Ok(answer)
     }
 
     /// The request's record and its CONTENT_SCREEN_CALL line (classifier.ts logCall), level info when it scored.
@@ -1501,7 +1545,7 @@ impl Client {
     async fn exchange(
         &self,
         body: String,
-        looked: Looked,
+        looked: &Looked,
         timing: &mut Timing,
         started: Instant,
     ) -> Ended {
@@ -1511,13 +1555,12 @@ impl Client {
             return network(timing, "headers");
         };
         let Some(stream) = connected(addresses.clone()).await else {
-            // Looked up again by the next window, not used for the rest of its time.
-            locked(&self.names).forget(&addresses);
             return network(timing, "headers");
         };
         stream.set_nodelay(true).unwrap_or_default();
         #[cfg(test)]
         if endpoint.plain {
+            timing.connected = true;
             return http(stream, transport, body, timing, started).await;
         }
         #[cfg(feature = "lab-loopback-classifier")]
@@ -1527,7 +1570,10 @@ impl Client {
                 return network(timing, "headers");
             };
             return match tls.connect(name, stream).await {
-                Ok(stream) => http(stream, transport, body, timing, started).await,
+                Ok(stream) => {
+                    timing.connected = true;
+                    http(stream, transport, body, timing, started).await
+                }
                 Err(_) => network(timing, "headers"),
             };
         }
@@ -1535,28 +1581,31 @@ impl Client {
             return network(timing, "headers");
         };
         match self.tls.connect(name, stream).await {
-            Ok(stream) => http(stream, transport, body, timing, started).await,
+            Ok(stream) => {
+                timing.connected = true;
+                http(stream, transport, body, timing, started).await
+            }
             Err(_) => network(timing, "headers"),
         }
     }
 
     /// What the classifier's name resolves to: what it did less than [REUSE_MS] ago, or what the one resolution in flight
     /// ends with, begun here if there is none. None when that is not known by `until`; the resolution, which nothing can
-    /// stop, goes on for those who come after.
-    async fn addresses(&self, until: Instant) -> Option<Looked> {
+    /// stop, goes on for those who come after. Whether it is the former: what an earlier window resolved.
+    async fn addresses(&self, until: Instant) -> Option<(Looked, bool)> {
         let endpoint = &self.settings.transport.endpoint;
         #[cfg(test)]
         if let Some(address) = endpoint.via {
-            return Some(Looked::Found(vec![address]));
+            return Some((Looked::Found(vec![address]), false));
         }
         #[cfg(feature = "lab-loopback-classifier")]
         if let Some(address) = endpoint.loopback {
-            return Some(Looked::Found(vec![address]));
+            return Some((Looked::Found(vec![address]), false));
         }
         let (mut waiting, begun) = {
             let mut names = locked(&self.names);
             if let Some(addresses) = names.fresh((self.now)()) {
-                return Some(Looked::Found(addresses));
+                return Some((Looked::Found(addresses), true));
             }
             match &names.resolving {
                 Some(waiting) => (waiting.clone(), None),
@@ -1582,7 +1631,7 @@ impl Client {
         }
         let looked = tokio::time::timeout_at(until, waiting.wait_for(Option::is_some)).await;
         // Not in time, or its resolver died.
-        looked.ok()?.ok()?.clone()
+        Some((looked.ok()?.ok()?.clone()?, false))
     }
 
     #[cfg(test)]

@@ -1445,6 +1445,107 @@ async fn what_the_name_resolved_to_is_used_again_for_a_while() {
     }
 }
 
+/// A client that resolved its name to this address a moment ago, by a clock that stands still.
+fn knowing(client: Client, address: SocketAddr) -> Client {
+    let client = client.with_clock(Arc::new(|| 1_000_000));
+    locked(&client.names).kept = Some((1_000_000, vec![address]));
+    client
+}
+
+/// Where a connection is refused at once.
+fn refusing() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+/// The address changed inside the reuse window and the old one refuses, or fails TLS: judged at the new one, resolved once
+/// for it, recorded as one request, and the new address is the one used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_address_that_takes_no_connection_is_resolved_again() {
+    for (spam, judged) in [("0.01", "passed"), ("0.99", "rejected")] {
+        let jev = fake().await;
+        jev.push(Reply::Raw(score(spam)));
+        let address = jev.address;
+        let (client, resolved) = resolving(move || Ok(vec![address]));
+        let client = knowing(client, refusing());
+        let first = screened(&client, "ws_1").await;
+        assert_eq!((result(&first), first.records.len()), (judged, 1));
+        assert_eq!(first.records[0].outcome, "ok");
+        assert_eq!(resolved.load(Ordering::SeqCst), 1);
+        assert_eq!(result(&screened(&client, "ws_2").await), "passed");
+        assert_eq!((resolved.load(Ordering::SeqCst), jev.seen().len()), (1, 2));
+        nothing_held(&client);
+    }
+    crypto();
+    let (issuer, roots, _) = authority();
+    let old = fake_with(Some(acceptor("elsewhere.example", &issuer))).await;
+    let new = fake_with(Some(acceptor("api.typesafe.ai", &issuer))).await;
+    let settings = configured(&[("TYPESAFE_API_KEY", KEY)]);
+    let mut client = Client::trusting(settings, roots)
+        .unwrap()
+        .with_deadline(LONG);
+    let address = new.address;
+    client.permit_wait = LONG;
+    client.resolve = Arc::new(move |_, _| Ok(vec![address]));
+    let client = knowing(client, old.address);
+    assert_eq!(result(&screened(&client, "ws_1").await), "passed");
+    assert_eq!((old.seen().len(), new.seen().len()), (0, 1));
+}
+
+/// The new address fails too, or the resolver says there is none: the classifier's failure, held, one record. So is one
+/// that is not connected to by its deadline, each address having had it. Once connected, a reused address's failure is the
+/// classifier's own: not resolved again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_at_the_address_resolved_for_the_window_holds() {
+    let (refused, resolved_refused) = resolving(|| Ok(vec![refusing()]));
+    let (failed, resolved_failed) = resolving(|| Err(io::Error::other("no such name")));
+    for (client, resolved) in [(refused, resolved_refused), (failed, resolved_failed)] {
+        let client = knowing(client, refusing());
+        let held = screened(&client, "ws_1").await;
+        assert_eq!((result(&held), held.records.len()), ("held", 1));
+        assert_eq!(held.records[0].outcome, "network");
+        assert_eq!(resolved.load(Ordering::SeqCst), 1);
+        nothing_held(&client);
+    }
+    // Accepts, and never shakes hands.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = silent.local_addr().unwrap();
+    let (mut client, resolved) = resolving(move || Ok(vec![address]));
+    client.settings.transport.endpoint.plain = false;
+    let deadline = Duration::from_millis(50);
+    let client = knowing(client.with_deadline(deadline), address);
+    let began = Instant::now();
+    let held = screened(&client, "ws_1").await;
+    assert!(began.elapsed() >= deadline * 2);
+    assert_eq!((result(&held), held.records.len()), ("held", 1));
+    assert_eq!(held.records[0].outcome, "timeout");
+    assert_eq!(resolved.load(Ordering::SeqCst), 1);
+
+    let jev = fake().await;
+    jev.push(Reply::Close);
+    let (client, resolved) = resolving(|| Ok(vec![refusing()]));
+    let client = knowing(client, jev.address);
+    let held = screened(&client, "ws_1").await;
+    assert_eq!((result(&held), held.records.len()), ("held", 1));
+    assert_eq!((resolved.load(Ordering::SeqCst), jev.seen().len()), (0, 1));
+}
+
+/// Nothing resolved anew by the end of the same wait for room: not judged, nothing recorded, and no second wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_address_not_resolved_again_in_time_is_not_judged() {
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let stuck = Mutex::new(stuck);
+    let (mut client, _) = resolving(move || {
+        locked(&stuck).recv().ok();
+        Ok(vec![refusing()])
+    });
+    client.permit_wait = Duration::from_millis(10);
+    let client = knowing(client, refusing());
+    let none = screened(&client, "ws_1").await;
+    assert_eq!((result(&none), none.records.len()), ("busy", 0));
+    assert!(locked(&client.verdicts).cache.entries.is_empty());
+    release.send(()).unwrap();
+}
+
 /// A resolver that says the name does not resolve, or resolves to nothing: the classifier's failure, held and recorded, as
 /// fetch's, and asked again. So is an address that does not answer, which is not used again. One that dies is neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

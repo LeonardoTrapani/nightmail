@@ -930,7 +930,11 @@ and the daily limit's notice included: the minute budget is charged once. Its st
 - After a window of a mail fails this server asks no further windows of it, where TypeScript asks them all: the mail is held
   in both, and fewer call records are written.
 - The classifier's name is resolved once at a time and the answer used again for 5 s, before the request's 500 ms begin;
-  TypeScript's lookup is inside them. A resolver's error holds the mail, as in TypeScript.
+  TypeScript's lookup is inside them. A reused address that takes no connection (TCP and TLS, within the 500 ms) is
+  forgotten and the name resolved once more in what is left of the second, with 500 ms for the new address; if that fails
+  too, or the resolver answers with an error, the mail is held, as in TypeScript. Stricter: while a resolver hangs, every
+  mail whose verdict is not cached is answered the 503 until it returns, where TypeScript would hold them.
+- A screen cut short by the request's own time loses its call records.
 - At most 64 such sends, with their wakes, are worked on at once in this process, whether or not their clients still wait.
   Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
   (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'
