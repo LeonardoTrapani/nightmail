@@ -841,10 +841,9 @@ struct Route<'a> {
 
 impl<'a> Route<'a> {
     /// None when it is not what send_admission writes for a Hosted mail: a region, and a connection of a kind known here.
-    /// Then 500, and nothing admitted, deliberately stricter than TypeScript, which reads no kind, or one it does not know,
-    /// as not shared (front-door.ts screenOutgoingAtAccept: `conn?.kind === 'shared'`) and admits such a mail unscreened.
+    /// Then 500, and nothing admitted, deliberately.
     /// No database writes one (send_admission refuses a Hosted mail without a connection, CONNECTION_REQUIRED, and
-    /// provider_connections.kind is checked shared or byo). Not a difference to fix toward TypeScript without a decision.
+    /// provider_connections.kind is checked shared or byo). Not to be changed without a decision.
     fn of(decision: &'a Map<String, Value>) -> Option<Self> {
         let mail = decision.get("mails")?.as_array()?.first()?.as_object()?;
         let connection = mail.get("connection")?.as_object()?;

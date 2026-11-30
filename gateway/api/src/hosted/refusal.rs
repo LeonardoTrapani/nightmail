@@ -2,8 +2,8 @@
 //! Retry-After and whether it is retryable (gateway/api/fixtures/hosted/refusals.json has TypeScript's own answers). The
 //! codes the self-hosted mode reaches, and one TypeScript does not know, are admit.rs's. A refusal whose facts are not
 //! what send_admission writes is a 500, written down: nothing was admitted. An allowing decision whose connection is
-//! missing or of a kind not known is a 500 too (hosted.rs Route::of), where TypeScript would admit it unscreened: stricter
-//! on purpose, not to be made TypeScript's without a decision (PARITY.md).
+//! missing or of a kind not known is a 500 too (hosted.rs Route::of): strict on
+//! purpose, not to be changed without a decision (PARITY.md).
 
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};

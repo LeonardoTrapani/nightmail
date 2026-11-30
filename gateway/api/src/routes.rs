@@ -907,8 +907,8 @@ and the daily limit's notice included: the minute budget is charged once. Its st
   may still take effect, as when the connection is lost. A claim that cannot be freed in its 2 s stays pending, as when
   TypeScript's release fails: 409 IDEMPOTENCY_IN_PROGRESS for 10 minutes from its start, then IDEMPOTENCY_OUTCOME_UNKNOWN.
   What follows the admission never changes its 202.
-- A mail admitted on no connection, or on one of a kind other than shared or byo, is answered 500 and not admitted;
-  TypeScript would admit it unscreened. The database's own rules leave no such connection.
+- A mail admitted on no connection, or on one of a kind other than shared or byo, is answered 500 and not admitted.
+  The database's own rules leave no such connection.
 - Its statements are TypeScript's own text, so without the 5-second lock limit above: a lock is waited for within the
   request's 12 s.
 - The call records of one request are written together, its own and no other request's; records not written within 2.5
@@ -939,8 +939,8 @@ and the daily limit's notice included: the minute budget is charged once. Its st
   Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
   (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'
   sends are TypeScript's to answer, as without this server.
-- Reproduced as TypeScript has it, deliberately: a request that was not charged because another held its Idempotency-Key's
-  lock goes on to its own claim, so it is admitted uncharged if the other has released its claim by then.
+- A request that could not be charged because another holds its Idempotency-Key's lock is answered from its key's claim: 409
+  IDEMPOTENCY_IN_PROGRESS while the key is held.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
