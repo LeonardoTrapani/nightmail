@@ -220,6 +220,12 @@ impl Hosted {
         Ok(Some(Self::of(settings, Screener::Client(Box::new(client)))))
     }
 
+    /// A test's own classifier client, at its fake.
+    #[cfg(test)]
+    pub(crate) fn asking(settings: Settings, client: Client) -> Self {
+        Self::of(settings, Screener::Client(Box::new(client)))
+    }
+
     /// A test's own screen answers.
     #[cfg(test)]
     pub(crate) fn scripted(settings: Settings, script: tests::Script) -> Self {

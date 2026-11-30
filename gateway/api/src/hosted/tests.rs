@@ -323,14 +323,7 @@ fn each_rule_that_stops_the_start_names_its_variable() {
         ),
         (
             "JEV_MESSAGE_LIMIT_BYTES",
-            &[
-                Some("4095"),
-                Some("262145"),
-                Some("65536.0"),
-                Some("0x10000"),
-                Some("065536"),
-                Some("many"),
-            ],
+            &[Some("4095"), Some("262145"), Some("4096.5")],
         ),
         ("JEV_SCREEN_MODE", &[Some("strict")]),
         ("JEV_SCREEN_THRESHOLD", &[Some("1.5")]),
@@ -559,6 +552,11 @@ fn each_rendered_setting_changes_the_policy_as_typescript_renders_it() {
     assert_eq!(settings.public_url, "https://mail.example.org:8443");
     assert!(settings.operator_card);
     assert_eq!(settings.limit_bytes, 4096);
+    // As the classifier's settings read it (classify.rs), and nothing owned where they do not.
+    for (written, bytes) in [("065536", 65_536), ("8e3", 8000), ("0x10000", 65_536)] {
+        let settings = with(&[("JEV_MESSAGE_LIMIT_BYTES", Some(written))]);
+        assert_eq!(settings.unwrap().unwrap().limit_bytes, bytes, "{written}");
+    }
     let empty = with(&[("OPERATOR_SLACK_WEBHOOK_URL", Some(""))]);
     assert!(!empty.unwrap().unwrap().operator_card);
 }

@@ -9,7 +9,7 @@ use std::ffi::OsString;
 
 use serde_json::{Map, Value};
 
-use crate::classify;
+use crate::classify::{self, Loaded};
 use crate::config::Invalid;
 use std::net::IpAddr;
 use tokio_postgres::config::Host;
@@ -82,7 +82,7 @@ const LEGACY_SCREEN: [&str; 2] = ["BANE_HOSTED_SCREEN", "MX_HOSTED_SCREEN"];
 pub(crate) const HOSTED_ACCOUNTS: [&str; 2] = ["009882681002", "905840579680"];
 const ACCOUNT: &str = "NIGHTMAIL_PLATFORM_AWS_ACCOUNT";
 
-/// JEV_MESSAGE_LIMIT_BYTES's default (limits.ts SEND_LIMITS.screen.messageBytes).
+/// Where nothing is screened here: JEV_MESSAGE_LIMIT_BYTES's default (limits.ts SEND_LIMITS.screen.messageBytes).
 const MESSAGE_LIMIT: usize = 65_536;
 
 /// What the mode is started with.
@@ -202,20 +202,11 @@ impl Settings {
                 return Err(Invalid("NIGHTMAIL_BUILTIN_DOMAIN"));
             }
         }
-        let limit_bytes = match text(env, "JEV_MESSAGE_LIMIT_BYTES")?.as_deref() {
-            None | Some("") => MESSAGE_LIMIT,
-            // Its range is classify.rs's to check, with the rest of the classifier's settings.
-            Some(digits)
-                if digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0') =>
-            {
-                digits
-                    .parse()
-                    .map_err(|_| Invalid("JEV_MESSAGE_LIMIT_BYTES"))?
-            }
-            Some(_) => return Err(Invalid("JEV_MESSAGE_LIMIT_BYTES")),
-        };
         // Invalid as TypeScript finds it; one Rust does not read only passes every send through (Hosted::start).
-        classify::load(env)?;
+        let limit_bytes = match classify::load(env)? {
+            Loaded::Rust(classifier) => classifier.limit_bytes(),
+            Loaded::NotRusts(_) => MESSAGE_LIMIT,
+        };
 
         let owner = workspace.clone().filter(|_| regional);
         policy.insert(

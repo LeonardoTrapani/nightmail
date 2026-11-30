@@ -1,8 +1,8 @@
 //! POST /v1/emails/send with NIGHTMAIL_RS_SENDS=hosted-screened, over HTTP against the Postgres and upstream stand-ins:
 //! TypeScript's recorded runs statement by statement and parameter by parameter (gateway/api/fixtures/hosted), every
 //! refusal, the daily limit's side effects, the claim's states, a database failing at each position, and what passes
-//! through before any statement. The screen's answers are scripted (hosted/tests.rs Script) or, for held mail, the
-//! classifier client's own against a closed port.
+//! through before any statement. The recorded runs' screens are the classifier client's own, at its loopback fake; where
+//! the answer is not what a test is about they are scripted (hosted/tests.rs Script).
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -17,6 +17,7 @@ use tokio_postgres::types::Type;
 
 use super::tests::{Cells, Options, Server, jsonb, nothing, read, row, sent_as, serve_on, text};
 use crate::auth::digest;
+use crate::classify;
 use crate::db::Statement;
 use crate::db::hosted::{grants, side_effects, statements};
 use crate::db::tests::{Connected, Reply, Seen, stand_in, stand_in_each};
@@ -346,15 +347,29 @@ async fn every_recorded_run_is_reproduced() {
             };
             let decision = allowed(kind, tier, account, region);
             let sequence_expected = expected.as_array().unwrap();
-            let mut script = Script::new(case.mode, &case.scores);
-            script.cached = run.cached;
             let replies = replies(sequence_expected, workspace, &decision, None, run.fails);
-            let mut server = serving(replies, production(), script).await;
+            let (client, fake) =
+                classify::tests::answering(case.mode, case.scores.first().copied()).await;
+            // A hit is scripted: the client's own cache is its tests'.
+            let hosted = if run.cached {
+                let mut script = Script::new(case.mode, &case.scores);
+                script.cached = true;
+                Hosted::scripted(production(), script)
+            } else {
+                Hosted::asking(production(), client)
+            };
+            let mut server = serving_as(replies, hosted).await;
             let answer = exchange(server.address, &post(body, key)).await;
             let (status, head, answered) = read(&answer);
             let all = seen(&mut server, sequence_expected.len()).await;
             let names: Vec<Value> = all.iter().map(|seen| name(seen).into()).collect();
             assert_eq!(&names, sequence_expected, "{context}");
+            let asked = !run.cached && run.outcome != "byoUnscreened";
+            match run.outcome {
+                // The first failure ends the asking.
+                "held" => assert!((1..=windows).contains(&fake.asked()), "{context}"),
+                _ => assert_eq!(fake.asked(), if asked { windows } else { 0 }, "{context}"),
+            }
             none_left(&mut server).await;
             runs += 1;
 
@@ -557,7 +572,7 @@ async fn a_probation_senders_verdict_names_the_probation_rules() {
 
 // ----- Held, by the classifier client itself -------------------------------------------------------------------------
 
-/// The real client against a port that closes every connection: the mail is held, stored screened false without a
+/// The real client against a fake that closes every connection: the mail is held, stored screened false without a
 /// verdict, answered 202 without a screen, and no one is woken; its call is recorded.
 #[tokio::test]
 async fn a_classifier_that_cannot_be_reached_holds_the_mail() {
@@ -571,8 +586,10 @@ async fn a_classifier_that_cannot_be_reached_holds_the_mail() {
         admission(&shared(), None),
         nothing(),
     ];
-    let mut server = serving(replies, production(), Script::new("reject", &[])).await;
+    let (client, fake) = classify::tests::answering("reject", None).await;
+    let mut server = serving_as(replies, Hosted::asking(production(), client)).await;
     let answer = exchange(server.address, &post(BODY, Some("k"))).await;
+    assert_eq!(fake.asked(), 1);
     let (status, _, body) = read(&answer);
     assert_eq!(status, 202);
     let id = &body[7..45];
