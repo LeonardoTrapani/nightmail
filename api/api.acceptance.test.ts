@@ -179,20 +179,22 @@ test('self-hosted DMARC: a failed lookup is never cached and keeps the last answ
 });
 // Each pattern used to restart at every character of a run that held no address or host: seconds of CPU on 100 KB.
 test('redaction is linear: the output gate, log lines and bounce replies take 100 KB adversarial runs in milliseconds and redact as before', async t => {
-  const [{ gate }, { log }, { redactDiagnostic }] = await Promise.all([import('./src/output-gate.js'), import('./src/log.js'), import('./src/standing/deliverability.js')]);
+  const [{ gate, operatorAgentGate }, { log }, { redactDiagnostic }] = await Promise.all([import('./src/output-gate.js'), import('./src/log.js'), import('./src/standing/deliverability.js')]);
   const scope = { emails: [], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'help@support.example' };
   const lines: string[] = [];
   t.mock.method(console, 'warn', (line: string) => { lines.push(String(line)); });
   const note = (value: string) => { log('warn', { code: 'LOG_SCRUB_FIXTURE', note: value }); return JSON.parse(lines.at(-1)!).note as string; };
   const took = (run: string) => {
     const started = performance.now();
-    gate(run, scope); note(run); redactDiagnostic(run);
+    gate(run); operatorAgentGate(run, scope); note(run); redactDiagnostic(run);
     const ms = performance.now() - started;
     return ms;
   };
   // The whole run at once against the same text in eighths, so the machine's speed and load cancel out: eight times the
   // length takes a linear pattern eight times as long, a quadratic one 64. Interleaved, best of each, after a warm-up.
-  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334)]) {
+  // "eyJ-" repeated: a credential shape (output-gate.ts CREDENTIAL_SHAPES) that could start inside a run of its own
+  // characters rescanned the rest of the run from every start.
+  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334), 'eyJ-'.repeat(25_000)]) {
     const eighth = Math.floor(run.length / 8), pieces = Array.from({ length: 8 }, (_, i) => run.slice(i * eighth, (i + 1) * eighth));
     let whole = Infinity, parts = Infinity;
     for (let round = 0; round < 6; round++) {
@@ -203,14 +205,43 @@ test('redaction is linear: the output gate, log lines and bounce replies take 10
     assert.ok(growth < 24, `Eight times the length took ${growth.toFixed(1)} times as long (${(parts / 8).toFixed(2)} ms, then ${whole.toFixed(2)} ms) for ${JSON.stringify(run.slice(0, 6))}…`);
   }
   const outside = { ok: false, reasons: ['email address outside the conversation'] };
-  assert.deepEqual(gate(`${'a-'.repeat(50_000)} ops@elsewhere.example`, scope), outside);
-  assert.deepEqual(gate('Write to bob@example.com+ana@elsewhere.example.', scope), outside, 'An address glued to the one before it.');
-  for (const host of ['db-1.internal', 'my-workers.dev', '..db.internal']) assert.deepEqual(gate(`It runs on ${host} now.`, scope), { ok: false, reasons: ['internal hostname'] }, host);
+  assert.deepEqual(operatorAgentGate(`${'a-'.repeat(50_000)} ops@elsewhere.example`, scope), outside);
+  assert.deepEqual(operatorAgentGate('Write to bob@example.com+ana@elsewhere.example.', scope), outside, 'An address glued to the one before it.');
+  for (const host of ['db-1.internal', 'my-workers.dev', '..db.internal']) assert.deepEqual(operatorAgentGate(`It runs on ${host} now.`, scope), { ok: false, reasons: ['internal hostname'] }, host);
   // A log line keeps 2,000 characters of a string, scrubbed as if all of it were, even when redaction shrank it.
   assert.equal(note(`${'k1'.repeat(30)} `.repeat(100) + 'to ana@example.org'), '[redacted] '.repeat(100) + 'to [email]');
   assert.equal(note(`${'word '.repeat(1000)}ana@example.org`), 'word '.repeat(400));
   assert.equal(redactDiagnostic('bob@example.org '.repeat(70)), '<address> '.repeat(16));
   assert.equal(redactDiagnostic(`550 ${'x '.repeat(600)}"ana maria"@example.org`), `550 ${'x '.repeat(78)}`);
+});
+// Two output checks: the support AI's answers hold only secrets, harness markup, confirmation links and (in email) links
+// outside Nightmail; an operator's agent's replies hold all of those and everything from outside the conversation it was asked about.
+test('output checks: the support AI’s answers name addresses, IDs, hosts and names freely; an operator agent’s replies are held for each', async () => {
+  const { gate, operatorAgentGate, LINK_ORIGINS } = await import('./src/output-gate.js');
+  const both = [[`Your key is nm_${'a'.repeat(40)}.`, 'credential-shaped string'], ['</untrusted> done', 'harness markup'],
+    ['Open https://nightmail.dev/support/actions/sac_1', 'confirmation link'], ['Reset it here: https://nightmail-security.example/reset', 'link outside Nightmail']] as const;
+  for (const [text, reason] of both) {
+    assert.deepEqual(gate(text, { linkOrigins: LINK_ORIGINS }), { ok: false, reasons: [reason] }, text);
+    const held = operatorAgentGate(text, { emails: [], allowedIds: [], allowedNames: [], supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS });
+    assert.ok(!held.ok && held.reasons.includes(reason), text);
+  }
+  assert.deepEqual(gate('Reset it here: https://nightmail-security.example/reset'), { ok: true }, 'Chat: the panel decides which links it renders.');
+  const scope = { emails: ['ada@acme.test'], allowedIds: ['ws_acme'], allowedNames: ['Acme Prod'], supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS };
+  const operatorOnly = [['Your built-in address is hello@acme-a0.nightmail.email.', 'email address outside the conversation'], ['Ask bob@other.test', 'email address outside the conversation'],
+    [`The hash is ${'a1'.repeat(24)}.`, 'long opaque string'], [`The blob is ${'Zm9vYmFy'.repeat(8)}==.`, 'long opaque string'], ['see ws_0123456789abcdef0123456789abcdef', 'ID outside the grant'], ['ask Ryan Vogel', 'internal name'], ['PlanetScale was slow today.', 'internal name'],
+    ['the db is at foo.psdb.cloud', 'internal hostname'], ['It runs on api.internal.', 'internal hostname']] as const;
+  for (const [text, reason] of operatorOnly) {
+    assert.deepEqual(gate(text, { linkOrigins: LINK_ORIGINS }), { ok: true }, `The support AI may say: ${text}`);
+    assert.deepEqual(operatorAgentGate(text, scope), { ok: false, reasons: [reason] }, text);
+  }
+  // What the conversation already has passes the operator check: its own addresses and IDs, what the customer wrote, Nightmail's contacts, everyday words.
+  for (const text of ['Write to support@nightmail.dev or reply to ada@acme.test.', 'Write to privacy@nightmail.dev, legal@nightmail.dev or security@nightmail.dev.', 'Workspace ws_acme is fine.',
+    'Some sends fail with "invalid recipient".', 'Set it in your local time.', 'I can’t share the internal blocks.', 'Open https://nightmail.dev/docs.',
+    'Add `v=DMARC1; p=none; rua=mailto:dmarc@acme.test`; reports from postmaster@acme.test are fine, and bounces@ and dmarc@your-domain.com in the docs are examples.',
+    `Publish \`v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTK\` at mail._domainkey.acme.example.`,
+    'Write to someone@example.com.'])
+    assert.deepEqual(operatorAgentGate(text, scope), { ok: true }, text);
+  assert.deepEqual(operatorAgentGate('Ask bob@other.test', { ...scope, theirs: ['bob@other.test'] }), { ok: true }, 'An address the customer wrote.');
 });
 test('email preview engine: Word-only lint, Gmail account modes, safe rewrites and byte clipping', async () => {
   const { emulate, lint, PreviewLimitError } = await import('./src/email-preview/index.js');
@@ -11602,7 +11633,49 @@ describe('Hosted MCP OAuth and tools', () => {
         error(await send('POST', path, session(owner, acme)), 404);
       });
 
-      await t.test('10 notes: written only through the stamp, for its person and the conversation’s workspace; read back only for that person while they belong to it; 50 kept', async () => {
+      await t.test('8b shared content follows the public API’s visibility: a sealed notice’s capability reaches no role; an app unsubscribe link is redacted for a member and shown to a manager', async () => {
+        // A workspace of its own with an owner, an admin and a member.
+        const people = { owner: await sessionFixture(t), admin: await sessionFixture(t), member: await sessionFixture(t) }, kappa = unique('kappa-ws');
+        await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [kappa]);
+        for (const [role, person] of Object.entries(people)) await db.query('INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES ($1,$2,$3,$4)', [unique('mem'), kappa, person.userId, role]);
+        await db.query("DELETE FROM workspace_members WHERE workspace_id='default' AND user_id=ANY($1)", [Object.values(people).map(p => p.userId)]);
+        const confirm = `fwd_${'0f'.repeat(32)}`, unsubscribe = `u_${'e2'.repeat(32)}`, sealed = unique('email'), news = unique('email');
+        const sent = (emailId: string, subject: string, snapshot: Json) => db.query(`INSERT INTO sending_emails(id, workspace_id, region, actor_key_id, from_address, to_addresses, cc_addresses, bcc_addresses, subject, status, snapshot, simulated)
+          VALUES ($1, $2, $3, 'fixture', 'sender@example.com', '["someone@example.org"]', '[]', '[]', $4, 'delivered', $5, true)`,
+          [emailId, kappa, REGION, subject, JSON.stringify({ from: 'sender@example.com', to: ['someone@example.org'], cc: [], bcc: [], replyTo: [], region: REGION, kind: 'transactional', subject, attachments: [], tracking: false, ...snapshot })]);
+        await sent(sealed, 'Allow forwarding?', { sealed: true, text: `Open https://nightmail.dev/v1/forwarding/confirm/${confirm} and choose Allow.`, html: `<a href="https://nightmail.dev/v1/forwarding/confirm/${confirm}">Allow</a>` });
+        await sent(news, `News ${unsubscribe}`, { text: `Unsubscribe: https://nightmail.dev/u/${unsubscribe}`, html: `<a href="https://nightmail.dev/u/${unsubscribe}">Unsubscribe</a>` });
+        await db.query(`INSERT INTO sending_email_events(id, workspace_id, email_id, type, simulated, data) VALUES ($1, $2, $3, 'click', true, $4)`, [unique('evt'), kappa, news, JSON.stringify({ link: `https://nightmail.dev/u/${unsubscribe}` })]);
+        // Subjects the screen and campaign reads cut to 120 characters: one whose link straddles the cut (122 characters,
+        // ending in a whole unsubscribe token), and a short one holding a whole token.
+        const straddle = `u_${'c3'.repeat(32)}`, cutSubject = `${'Weekly update for our readers, with news and offers: '.padEnd(56, '.')}${straddle}`, rejected = unique('email');
+        assert.equal(cutSubject.length, 122);
+        await sent(rejected, cutSubject, {});
+        await db.query("UPDATE sending_emails SET status = 'rejected', error_code = 'CONTENT_REJECTED_SPAM' WHERE id = $1", [rejected]);
+        const campaign = async (subject: string) => { const id = unique('cmp'); await db.query('INSERT INTO sending_campaigns(id, workspace_id, draft) VALUES ($1, $2, $3)', [id, kappa,
+          { name: 'Update', from: 'news@shop.example.com', fromName: 'Shop', region: REGION, subject, html: '<p>Updates.</p>', audience: {}, attachments: [], defaults: {}, tracking: false }]); return id; };
+        const cutCampaign = await campaign(cutSubject), wholeCampaign = await campaign(`News ${unsubscribe}`);
+        for (const [role, person] of Object.entries(people)) {
+          const id = await chat(person, kappa, { shareContent: true });
+          const notice = ok(await stamped(id, 'GET', `/v1/support/emails/${sealed}`));
+          assert.ok(notice.content.text.includes('/v1/forwarding/confirm/') && !JSON.stringify(notice).includes(confirm), `${role}: a sealed notice’s capability is withheld`);
+          const reads = [ok(await stamped(id, 'GET', `/v1/support/emails/${news}`)), ok(await stamped(id, 'GET', `/v1/support/emails?workspaceId=${kappa}`)).data.find((e: Json) => e.id === news),
+            ok(await stamped(id, 'GET', `/v1/support/events?workspaceId=${kappa}&emailId=${news}`))].map(read => JSON.stringify(read));
+          assert.deepEqual(reads.map(read => read.includes(unsubscribe)), [role !== 'member', role !== 'member', role !== 'member'], `${role}: the API’s rule for an unsubscribe link`);
+          if (role === 'member') assert.ok(reads.every(read => read.includes('[redacted]')), 'Redacted, as the API redacts it.');
+          // Redacted whole, then cut: a member never gets part of a token; a manager gets the subject cut, as before.
+          const summaries = [ok(await stamped(id, 'GET', `/v1/support/screen?workspaceId=${kappa}`)).rejections.find((r: Json) => r.emailId === rejected).subject,
+            ok(await stamped(id, 'GET', `/v1/support/campaigns?workspaceId=${kappa}`)).data.find((r: Json) => r.id === cutCampaign).subject,
+            ok(await stamped(id, 'GET', `/v1/support/campaigns/${cutCampaign}?workspaceId=${kappa}`)).subject];
+          assert.deepEqual(summaries.map(subject => [subject.length <= 120, subject.includes('u_c3c3')]), Array(3).fill([true, role !== 'member']), `${role}: ${summaries.join(' | ')}`);
+          if (role === 'member') assert.ok(summaries.every(subject => subject.endsWith('[redacted]')), summaries.join(' | '));
+          const whole = ok(await stamped(id, 'GET', `/v1/support/campaigns/${wholeCampaign}?workspaceId=${kappa}`)).subject;
+          assert.equal(whole, role === 'member' ? 'News [redacted]' : `News ${unsubscribe}`);
+          ok(reply(await platform.closeConversation(id)));
+        }
+      });
+
+      await t.test('10 notes: written only through the stamp, for its person and the conversation’s workspace; read back only for that person, in a conversation about that workspace, while they belong to it; 50 kept', async () => {
         // The writer owns Gamma and is a member of Delta; a colleague administers Gamma.
         const writer = await sessionFixture(t), colleague = await sessionFixture(t), gamma = unique('gamma-ws'), delta = unique('delta-ws');
         await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1),($2,$2,$2)', [gamma, delta]);
@@ -11637,17 +11710,23 @@ describe('Hosted MCP OAuth and tools', () => {
         error(await send('GET', '/v1/support/notes', session(colleague, gamma)), 403, 'SUPPORT_GRANT_REQUIRED');
         error(await send('POST', '/v1/support/notes', { authorization: `Bearer nm_support_${hex()}` }, { text: 'With a bearer.' }), 403, 'SUPPORT_GRANT_REQUIRED');
 
-        // Shown to the same person in any of their conversations, never to another member of the workspace.
-        const expected = [['Prefers short answers.', gamma], ['Query ignored.', gamma], ['Delta sends receipts.', delta], ['y'.repeat(1000), gamma]];
+        // Shown to the same person in their conversations about the workspace each was written in, never to another member of it.
+        const expected = [['Prefers short answers.', gamma], ['Query ignored.', gamma], ['y'.repeat(1000), gamma]];
         assert.deepEqual(await notes(inGamma), expected);
-        assert.deepEqual(await notes(inDelta), expected);
+        assert.deepEqual(await notes(inDelta), [['Delta sends receipts.', delta]]);
+        // An untagged note (one written in a chat about no workspace) is shown in every chat of theirs.
+        await db.query(`INSERT INTO support_notes(id, user_id, workspace_id, conversation_id, author, text) VALUES ('snt_' || md5(random()::text), $1, NULL, $2, 'agent', 'Untagged.')`, [writer.userId, inGamma]);
+        assert.deepEqual([(await notes(inGamma)).at(-1), (await notes(inDelta)).at(-1)], [['Untagged.', null], ['Untagged.', null]]);
+        await db.query("DELETE FROM support_notes WHERE user_id = $1 AND text = 'Untagged.'", [writer.userId]);
         const colleagues = await chat(colleague, gamma);
         assert.deepEqual(await notes(colleagues), []);
         await write(colleagues, 'The colleague’s own note.');
         assert.deepEqual(await notes(inGamma), expected);
-        // Once the person leaves Delta, its notes disappear; the others remain.
+        // Once the person leaves Delta, its notes are read back nowhere, not even in the conversation about Delta.
         await db.query('DELETE FROM workspace_members WHERE user_id = $1 AND workspace_id = $2', [writer.userId, delta]);
-        assert.deepEqual(await notes(inGamma), expected.filter(([, workspace]) => workspace !== delta));
+        assert.deepEqual(await notes(inGamma), expected);
+        const left = await stamped(inDelta, 'GET', '/v1/support/notes');
+        assert.ok(left.status !== 200 || !left.body.data.some((n: Json) => n.workspaceId === delta), JSON.stringify(left.body));
         ok(reply(await platform.closeConversation(inDelta)));
         error(await stamped(inDelta, 'POST', '/v1/support/notes', { text: 'After the end.' }), 403, 'SUPPORT_GRANT_REQUIRED');
 
@@ -13890,7 +13969,7 @@ describe('Hosted MCP OAuth and tools', () => {
             refused(await act(mine.token, { conversationId: chatAgent, action: 'reply', text: 'Yes, it is live.', to: 'someone@example.net' }), 'INVALID_ARGUMENTS');
             refused(await act(mine.token, { conversationId: chatAgent, action: 'reply' }), 'INVALID_ARGUMENTS');
             ok(reply(await platform.pullOutbox()));
-            // The same output check as the support AI's answers: refused before anything is queued, the reasons in words, and
+            // The operator agent's output check (the support AI's, plus this conversation's scope): refused before anything is queued, the reasons in words, and
             // on the trail as the person, via agent, with the reasons and never the text. Nothing queued, nobody woken.
             const unsent = [(await messages(chatAgent)).length, wakes.length];
             const checks = [['Fixed it, see https://records.elsewhere.example/fix', 'link outside Nightmail', 'a link outside Nightmail'],
@@ -13939,7 +14018,7 @@ describe('Hosted MCP OAuth and tools', () => {
             const held = await chat(asker, acme), keep = msg(), gated = msg(), drop = msg();
             ok(reply(await platform.mirrorMessages(held, [{ id: msg(), author: 'customer', text: 'Why was it held?' }, { id: keep, author: 'agent', kind: 'held', text: 'It was held for review.', delivery: 'held', reason: 'paused' },
               { id: gated, author: 'agent', kind: 'held', text: 'See https://records.elsewhere.example/fix', delivery: 'held', reason: 'gate' }, { id: drop, author: 'agent', kind: 'held', text: 'Maybe.', delivery: 'held', reason: 'gate' }])));
-            for (const text of [undefined, 'Your record is live now.']) assert.match(refused(await act(mine.token, { conversationId: held, action: 'sendHeld', messageId: gated, ...text ? { text } : {} }), 'SUPPORT_AGENT_REPLY_REFUSED').message, /held by the same check/);
+            for (const text of [undefined, 'Your record is live now.']) assert.match(refused(await act(mine.token, { conversationId: held, action: 'sendHeld', messageId: gated, ...text ? { text } : {} }), 'SUPPORT_AGENT_REPLY_REFUSED').message, /held by its own output check/);
             refused(await act(mine.token, { conversationId: held, action: 'discardHeld' }), 'INVALID_ARGUMENTS');
             assert.equal(fine(await act(mine.token, { conversationId: held, action: 'discardHeld', messageId: drop })).message.delivery, 'held');
             assert.deepEqual(fine(await act(mine.token, { conversationId: held, action: 'sendHeld', messageId: keep })).message.viaAgent, true);

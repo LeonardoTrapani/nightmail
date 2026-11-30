@@ -375,7 +375,7 @@ export class Chat {
         log('warn', { event: 'chat', code: 'MODEL_REFUSAL', conversation: meta.conversationId });
         final = DECLINE;
       } else {
-        const checked = gate(final, this.a.gateScope(meta));
+        const checked = gate(final);
         if (!checked.ok) {
           // What the agent wrote is the team's: a held entry for the staff inbox only (never in the panel's history).
           this.s.record({ id: newId('msg'), role: 'assistant', kind: 'held', text: final, at: new Date().toISOString(), tools: [], reason: 'gate' });

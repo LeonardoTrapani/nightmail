@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import type { MiddlewareHandler } from 'hono';
-import { ApiError, denied, errors, notFound } from '../core/errors.js';
+import { ApiError, denied, errors, notFound, redactCapabilityData, redactCapabilityText } from '../core/errors.js';
 import { hasSessionCookie, id, json, response, timed } from '../core/http.js';
 import { webhookUrlHint } from '../core/access.js';
 import { withoutVerdict, type App, type AppEnv, type Ctx, type DbExecutor, type SupportScope } from '../core/types.js';
@@ -14,7 +14,7 @@ import { registerSupportReceiving } from './receiving.js';
 import { registerSupportSmtp } from '../protocol/smtp-refusals.js';
 import { ERROR_CODE, groupLines, LOG_RETENTION_DAYS, LOG_ROWS, LogsUnavailable, requestLines, ROUTE_TEMPLATE, type RequestLine } from './logs.js';
 import { CONVERSATION_ID, keyId, signSupportToken } from './platform.js';
-import { admitPerson, ceilingFor, fileChatTicket, routedOnly, sectionIds } from './conversations.js';
+import { admitPerson, ceilingFor, fileChatTicket, manages, routedOnly, sectionIds } from './conversations.js';
 import { productName } from '../brand.js';
 
 // Support integration (api/README.md "Support integration"). Internal: these routes are for Nightmail's operators and its
@@ -186,6 +186,13 @@ function scoped(c: Ctx, roles?: ('owner' | 'admin' | 'member')[]) {
   return { scope, ids: workspaces.map(w => w.id), workspaces };
 }
 const ids = (list: string[]) => sql`${sql.param(list)}::text[]`;
+/**
+ * Sent mail as the customer's role reads it in the public API: owners and admins have manage and see app-owned
+ * capabilities; members see them redacted (core/errors.ts). Received mail is shown as the public API shows it, unchanged.
+ */
+const sentSubject = (scope: SupportScope, workspaceId: string, subject: string) => manages(scope.workspaces, workspaceId) ? subject : redactCapabilityText(subject);
+const sentEventDetail = (scope: SupportScope, workspaceId: string, detail: Record<string, unknown> | null) =>
+  withRedactedReply(withoutVerdict(manages(scope.workspaces, workspaceId) ? detail ?? {} : redactCapabilityData(detail ?? {})));
 const DAY = 86_400_000, RECENT_REQUEST_HOURS = 6;
 /**
  * What Nightmail recorded for one request in these workspaces: its request lines from Workers Logs (the last
@@ -460,7 +467,7 @@ export function registerSupport(app: App) {
     const { rows } = await c.env.db.execute<z.infer<typeof EmailSummary> & { at_text: string; key: string }>(!seek || list.length === 1 ? page : sql`
       SELECT p.* FROM unnest(${ids(list)}) AS granted(wid) CROSS JOIN LATERAL (${page}) p
       ORDER BY p.at_text::timestamptz DESC, p.key DESC LIMIT ${q.limit + 1}`);
-    return c.json({ data: rows.slice(0, q.limit).map(r => ({ ...strip(r), at: new Date(r.at).toISOString() })), nextCursor: nextCursor(rows, q.limit) }, 200);
+    return c.json({ data: rows.slice(0, q.limit).map(r => ({ ...strip(r), subject: r.direction === 'sent' ? sentSubject(scope, r.workspaceId, r.subject) : r.subject, at: new Date(r.at).toISOString() })), nextCursor: nextCursor(rows, q.limit) }, 200);
   });
   const EmailDetail = EmailSummary.extend({
     events: z.array(DeliveryEvent).describe('Delivery events for a sent email, oldest first.'),
@@ -469,16 +476,18 @@ export function registerSupport(app: App) {
   }).openapi('SupportEmailDetail');
   app.openapi(createRoute({ ...meta('getSupportEmail', 'One sent or received email with its delivery events; its body only when the customer shared message content with this request.'), path: '/v1/support/emails/{id}', request: { query: WorkspaceFilter, params: z.object({ id: z.string().max(120) }) }, responses: { 200: response(EmailDetail), ...errors } }), async c => {
     const { scope, ids: list, workspaces } = scoped(c), emailId = c.req.valid('param').id, db = c.env.db, routed = receivedAsMember(workspaces), shared = (workspace: SQL) => scope.contentWorkspaceId ? sql`${workspace} = ${scope.contentWorkspaceId}` : sql`false`;
-    const { rows: [sent] } = await db.execute<z.infer<typeof EmailSummary> & { snapshot: { subject?: string; text?: string; html?: string } }>(sql`SELECT workspace_id AS "workspaceId", id, 'sent' AS direction,
+    const { rows: [sent] } = await db.execute<z.infer<typeof EmailSummary> & { snapshot: { subject?: string; text?: string; html?: string; sealed?: boolean } }>(sql`SELECT workspace_id AS "workspaceId", id, 'sent' AS direction,
         created_at::text AS at, from_address AS "from", to_addresses AS "to", subject, status, error_code AS "errorCode", suppression_reason AS "suppressionReason", campaign_id AS "campaignId",
-        snapshot ->> 'kind' AS kind, simulated, provider_id AS "providerMessageId", CASE WHEN ${shared(sql`workspace_id`)} THEN jsonb_build_object('subject', snapshot -> 'subject', 'text', snapshot -> 'text', 'html', snapshot -> 'html') END AS snapshot
+        snapshot ->> 'kind' AS kind, simulated, provider_id AS "providerMessageId", CASE WHEN ${shared(sql`workspace_id`)} THEN jsonb_build_object('subject', snapshot -> 'subject', 'text', snapshot -> 'text', 'html', snapshot -> 'html', 'sealed', snapshot -> 'sealed') END AS snapshot
       FROM sending_emails WHERE id = ${emailId} AND workspace_id = ANY(${ids(list)})`);
     if (sent) {
       const { rows: events } = await db.execute<z.infer<typeof DeliveryEvent>>(sql`SELECT workspace_id AS "workspaceId", id, email_id AS "emailId", type, created_at::text AS at, data AS detail
         FROM sending_email_events WHERE workspace_id = ${sent.workspaceId} AND email_id = ${sent.id} ORDER BY created_at, id LIMIT 100`);
-      const { snapshot, ...rest } = sent;
-      return c.json({ ...rest, at: new Date(sent.at).toISOString(), events: events.map(e => ({ ...e, at: new Date(e.at).toISOString(), detail: withRedactedReply(withoutVerdict(e.detail ?? {})) })), authentication: null,
-        content: snapshot ? { subject: snapshot.subject ?? sent.subject, text: snapshot.text ?? null, html: snapshot.html ?? null } : null }, 200);
+      // Content as the public API shows it to the customer's role (campaigns/materialize.ts visibleParts): a sealed notice's capability to nobody.
+      const { snapshot, ...rest } = sent, manage = manages(scope.workspaces, sent.workspaceId);
+      const content = snapshot ? await (await import('../campaigns/materialize.js')).visibleParts({ ...snapshot, subject: snapshot.subject ?? sent.subject }, !!snapshot.sealed, manage) : null;
+      return c.json({ ...rest, subject: sentSubject(scope, sent.workspaceId, sent.subject), at: new Date(sent.at).toISOString(), events: events.map(e => ({ ...e, at: new Date(e.at).toISOString(), detail: sentEventDetail(scope, e.workspaceId, e.detail) })), authentication: null,
+        content: content ? { subject: content.subject ?? '', text: content.text, html: content.html } : null }, 200);
     }
     // Email reads sending only: an email conversation opens no received message.
     if (scope.conversation.channel === 'email') notFound('Email');
@@ -494,13 +503,13 @@ export function registerSupport(app: App) {
   });
   app.openapi(createRoute({ ...meta('listSupportEvents', 'Delivery events of sent mail (send, delivery, bounce, complaint, reject, open, click), newest first.'), path: '/v1/support/events', request: { query: WorkspaceFilter.extend(Page.shape).extend(Since.shape).extend({
     emailId: z.string().max(120).optional(), type: z.string().max(40).optional() }) }, responses: { 200: response(z.object({ data: z.array(DeliveryEvent), nextCursor: z.string().nullable() })), ...errors } }), async c => {
-    const q = c.req.valid('query'), list = scoped(c).ids, cursor = keyset(q.cursor);
+    const q = c.req.valid('query'), { scope, ids: list } = scoped(c), cursor = keyset(q.cursor);
     if (!list.length) return c.json({ data: [], nextCursor: null }, 200);
     const { rows } = await c.env.db.execute<z.infer<typeof DeliveryEvent> & { at_text: string; key: string }>(sql`SELECT workspace_id AS "workspaceId", id, email_id AS "emailId", type, created_at::text AS at,
         created_at::text AS at_text, id AS key, data AS detail FROM sending_email_events
       WHERE workspace_id = ANY(${ids(list)}) AND created_at >= ${sinceOf(q.since)}::timestamptz ${q.emailId ? sql`AND email_id = ${q.emailId}` : sql``} ${q.type ? sql`AND type = ${q.type}` : sql``}
         ${cursor ? sql`AND (created_at, id) < (${cursor.at}::timestamptz, ${cursor.key})` : sql``} ORDER BY created_at DESC, id DESC LIMIT ${q.limit + 1}`);
-    return c.json({ data: rows.slice(0, q.limit).map(r => ({ ...strip(r), at: new Date(r.at).toISOString(), detail: withRedactedReply(withoutVerdict(r.detail ?? {})) })), nextCursor: nextCursor(rows, q.limit) }, 200);
+    return c.json({ data: rows.slice(0, q.limit).map(r => ({ ...strip(r), at: new Date(r.at).toISOString(), detail: sentEventDetail(scope, r.workspaceId, r.detail) })), nextCursor: nextCursor(rows, q.limit) }, 200);
   });
   app.openapi(createRoute({ ...meta('listSupportWebhookDeliveries', 'Webhook deliveries (sending events and received mail), newest first, with attempts, the last HTTP status and error. Never payloads or URLs.'), path: '/v1/support/webhook-deliveries', request: { query: WorkspaceFilter.extend(Page.shape).extend(Since.shape).extend({
     status: z.enum(['pending', 'delivered', 'failed', 'paused']).optional(), webhookId: z.string().max(120).optional() }) }, responses: { 200: response(z.object({ data: z.array(WebhookDelivery), nextCursor: z.string().nullable() })), ...errors } }), async c => {

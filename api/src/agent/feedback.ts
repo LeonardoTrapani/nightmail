@@ -4,8 +4,8 @@ import { actor } from '../core/access.js';
 import { ApiError, denied, errors } from '../core/errors.js';
 import { json, response, security } from '../core/http.js';
 import type { Actor, App, Runtime } from '../core/types.js';
-import { ownSecretPattern, productName } from '../brand.js';
-import { capabilityPattern, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN, UNSUBSCRIBE_TOKEN } from '../core/capabilities.js';
+import { productName } from '../brand.js';
+import { CREDENTIAL_SHAPES } from '../output-gate.js';
 import { maskedAddress } from '../support/conversations.js';
 
 // Agent feedback (POST /v1/feedback): an agent tells us what in Nightmail got in its way and what would have made it
@@ -31,17 +31,9 @@ export const FEEDBACK_ANSWERS = { credential: 5, workspace: 10, total: 200 } as 
 export const answersToday = sql`answer_state IN ('due', 'started') AND created_at >= date_trunc('day', now(), 'UTC')`;
 const CREDENTIALS = { apiKey: 'API key', agentToken: 'agent token', mcp: 'MCP sign-in', dashboard: 'dashboard session' } as const;
 
-// Credentials as they appear in text, most specific first: Nightmail's own secrets (src/brand.ts ownSecretPattern: nm_…
-// and the earlier bane_… and os_… keys, which still work; and every capability link, src/core/capabilities.ts), private keys, JWTs (an MCP access token is one) and common providers' keys.
-const SECRETS: RegExp[] = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
-  ownSecretPattern,
-  capabilityPattern(UNSUBSCRIBE_TOKEN, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN),
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/g, /\bwhsec_[A-Za-z0-9+/=]{16,}/g, /\bsk-[A-Za-z0-9_-]{20,}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}/g, /\bgithub_pat_[A-Za-z0-9_]{30,}/g, /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, /\bAIza[0-9A-Za-z_-]{35}/g,
-];
+// Credentials as they appear in text (src/output-gate.ts CREDENTIAL_SHAPES, which the support AI's answers are held for), and
+// an AWS access key ID: on its own it opens nothing, so an answer may name one, but a report keeps none.
+const SECRETS: RegExp[] = [...CREDENTIAL_SHAPES, /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g];
 // A value given to a label (password=…, api_key: …), and the credential after an Authorization scheme (Bearer …), which
 // has a digit in it: "basic authentication" stays.
 const ASSIGNED = /\b(api[_-]?key|apikey|x-api-key|client[_-]?secret|secret|password|passwd|pwd|authorization|access[_-]?token|refresh[_-]?token|token)(\s*[:=]\s*)(["']?)(?!(?:bearer|basic|dpop)\s)[^\s"',;]{6,}/gi;

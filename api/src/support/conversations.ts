@@ -110,6 +110,8 @@ export function sectionIds(section: keyof typeof CONTEXT_SECTIONS, workspaces: {
 }
 /** A conversation's workspaces where it reads received mail as a member does: only mail on receiving addresses. */
 export const routedOnly = (workspaces: { id: string; role: SupportRole }[]) => workspaces.filter(w => w.role === 'member').map(w => w.id);
+/** Whether the person's role in a workspace has manage, as their dashboard session does (support/actions.ts personActor): owners and admins. */
+export const manages = (workspaces: readonly { id: string; role: SupportRole }[], workspaceId: string) => workspaces.some(w => w.id === workspaceId && w.role !== 'member');
 
 /** Open chats per person, checked when a handoff opens one. */
 export const OPEN_CONVERSATIONS = 10;

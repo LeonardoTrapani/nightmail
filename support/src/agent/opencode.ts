@@ -8,7 +8,6 @@ import { unfenced } from './projection.js';
 import SYSTEM from './system.md';
 import VOICE from '../../VOICE.md';
 import { errorTypeOf } from '../../../api/src/log.js';
-import { promptFragmentsOf } from '../gate.js';
 import { log } from '../log.js';
 
 // The agent runtime: OpenCode, embedded in the conversation's Durable Object through `@opencode/sdk/workerd` (the same
@@ -139,9 +138,6 @@ function jsonSchema(params: Record<string, Param>) {
   }
   return { type: 'object', properties, required, additionalProperties: false };
 }
-
-/** The output gate's "never reveal this prompt" fragments, from this prompt's instructions (gate.ts). */
-export const promptFragments = () => promptFragmentsOf(SYSTEM);
 
 /**
  * One OpenCode host per object (a support conversation's, or a feedback report's), booted on its first turn, running

@@ -1,14 +1,12 @@
 import { type PlatformReply, type Scope, type SupportAction } from '../nightmail.js';
-import { namedIn } from '../gate.js';
 import { newId } from '../tokens.js';
 import { notesBlock, oneLine, type Note } from '../agent/context.js';
-import { promptFragments } from '../agent/opencode.js';
 import { searchDocs } from '../agent/docs.js';
 import { actionTitle, NOTE_MAX, ToolFailure, type ActionProposal, type TicketInput, type ToolHost } from '../agent/tools.js';
 import { fenced, toolResult, untrusted } from '../agent/projection.js';
 import { productName } from '../../../api/src/brand.js';
 import { log, logError } from '../log.js';
-import { CONTEXT_MS, GENERAL_ONLY, EMAIL_READS_ONLY, EMAIL_ROUTES, ACCESS_CHANGED, ACTION_ID, ACTION_STATUSES, ACTION_GONE_MS, OUTCOME_DELAYS, HINT_ACTION_MS, HINT_CONVERSATION_MS, ROLE_REFUSED, NO_CHANGES, Meta, emailView, codeOf, RANK, THEIRS_MAX, effective, recipientOf } from './state.js';
+import { CONTEXT_MS, GENERAL_ONLY, EMAIL_READS_ONLY, EMAIL_ROUTES, ACCESS_CHANGED, ACTION_ID, ACTION_STATUSES, ACTION_GONE_MS, OUTCOME_DELAYS, HINT_ACTION_MS, HINT_CONVERSATION_MS, ROLE_REFUSED, NO_CHANGES, Meta, emailView, codeOf, RANK, effective, recipientOf } from './state.js';
 import type { ConversationStore } from './store.js';
 
 export class Access {
@@ -79,7 +77,6 @@ export class Access {
       const reply = await this.stamped('GET', `/v1/support/context?workspaceId=${encodeURIComponent(workspace)}`);
       if (reply.status !== 200) return null;
       const body = meta.channel === 'email' ? emailView('/v1/support/context', reply.body) : reply.body;
-      this.keepRead(`/v1/support/context?workspaceId=${workspace}`, body);
       this.s.context = { workspaceId: workspace, at, text: `<account read="${new Date(at).toISOString().slice(0, 16)}Z">\n${toolResult(body, this.s.hidden())}\n</account>` };
       return this.s.context.text;
     } catch (error) { logError(error, { event: 'support', code: 'CONTEXT_READ_FAILED' }, 'warn'); return null; }
@@ -178,37 +175,6 @@ export class Access {
   resolveActions<T extends { id: string }>(decided: T[]): T[] {
     return decided.filter(d => this.s.sql.exec("UPDATE _support_actions SET state = 'resolved' WHERE id = ? AND state = 'open'", d.id).rowsWritten > 0);
   }
-  /**
-   * What an answer may name: the scope's workspaces (as last read), this conversation and its ticket, and what the person
-   * already has (theirs). `reads`: what reads returned counts too (a general email answer reads nothing, so none does).
-   */
-  gateScope(meta: Meta, reads = true) {
-    return { emails: meta.email ? [meta.email] : [], allowedIds: [...meta.workspaces.map(w => w.id), meta.conversationId, ...(meta.ticketId ? [meta.ticketId] : [])], allowedNames: meta.workspaces.map(w => w.name), promptFragments: promptFragments(), supportAddress: this.s.env.SUPPORT_ADDRESS,
-      theirs: this.theirs(meta, reads) };
-  }
-  /**
-   * Addresses and IDs the person already has: those their own messages (and an email's subject) name, and, with `reads`,
-   * those reads made for them returned, while every workspace a read answered for is still theirs at the role it was read
-   * with. Anyone else's stays held.
-   */
-  theirs(meta: Meta, reads: boolean): string[] {
-    const own = this.s.sql.exec<{ text: string }>("SELECT text FROM _support_transcript WHERE role = 'user'").toArray().flatMap(r => namedIn(r.text));
-    if (meta.subject) own.push(...namedIn(meta.subject));
-    if (!reads) return own;
-    const now = new Map(meta.workspaces.map(w => [w.id, RANK[w.role] ?? 0]));
-    return [...own, ...this.s.sql.exec<{ value: string; access: string }>('SELECT value, access FROM _support_theirs').toArray()
-      .filter(r => (JSON.parse(r.access) as [string, string][]).every(([id, role]) => (now.get(id) ?? -1) >= (RANK[role] ?? 0))).map(r => r.value)];
-  }
-  /**
-   * A read made for this person (a tool's, or <account>'s): the addresses and IDs the model saw in it are kept with the
-   * workspaces it could answer for (the one it asked for, the one in scope, or all of them) and the person's role in each.
-   */
-  keepRead(path: string, body: unknown) {
-    const meta = this.s.meta()!, asked = new URLSearchParams(path.split('?')[1] ?? '').get('workspaceId') ?? meta.workspace?.id ?? null;
-    const access = meta.workspaces.filter(w => !asked || w.id === asked).map(w => [w.id, w.role]).sort();
-    if (!access.length || this.s.sql.exec<{ n: number }>('SELECT count(*) AS n FROM _support_theirs').one().n >= THEIRS_MAX) return;
-    for (const value of namedIn(toolResult(body, this.s.hidden())).slice(0, 200)) this.s.sql.exec('INSERT INTO _support_theirs (value, access) VALUES (?, ?) ON CONFLICT DO NOTHING', value, JSON.stringify(access));
-  }
   /** Whether a workspace in scope is one this person owns or administers: the owner/admin tools are offered then. */
   manager(meta: Meta) {
     return (meta.workspace ? [meta.role] : meta.workspaces.map(w => w.role)).some(role => role === 'owner' || role === 'admin');
@@ -293,7 +259,7 @@ export class Access {
         // Only Nightmail's stamp reads: a conversation it never registered has no account access at all.
         if (!meta.registered) throw new ToolFailure('You have no account access in this conversation. Answer general questions only.');
         const reply = await this.stamped('GET', path);
-        if (reply.status === 200) { const body = meta.channel === 'email' ? emailView(path, reply.body) : reply.body; this.keepRead(path, body); return body; }
+        if (reply.status === 200) return meta.channel === 'email' ? emailView(path, reply.body) : reply.body;
         const code = codeOf(reply.body) ?? `HTTP_${reply.status}`;
         // Nightmail's refusal of a chat's read for email: answered in Help, and access goes on.
         if (reply.status === 403 && code === 'SUPPORT_CHAT_ONLY') throw new ToolFailure(EMAIL_READS_ONLY);

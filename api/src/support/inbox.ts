@@ -20,7 +20,7 @@ import { EVENT_KINDS, HELD_REASONS, TICKET_TYPES, TRIAGE_REASONS, type Brief as 
 export { TRIAGE_REASONS };
 import { EXPIRES_MS, heldWhy, isKind, KINDS, validToken } from './approvals.js';
 import { agentOperator, SUPPORT_AGENT_CLOSES_PER_HOUR, SUPPORT_AGENT_REPLIES_PER_HOUR } from './agents.js';
-import { gate, LINK_ORIGINS, namedIn } from '../output-gate.js';
+import { LINK_ORIGINS, namedIn, operatorAgentGate } from '../output-gate.js';
 import { addresses, productName } from '../brand.js';
 
 // The support inbox (api/README.md "Support integration"): every support conversation, its transcript and the staff
@@ -779,8 +779,8 @@ export function registerSupportInbox(app: App) {
     if (used!.count >= allowance.limit) throw Object.assign(new ApiError(429, allowance.code, allowance.message), { retryAfterSeconds: Math.max(1, used!.wait ?? 60) });
   }
   /**
-   * What an agent sends a customer passes the support AI's own output check (src/output-gate.ts) before anything is
-   * queued, scoped to this conversation: its customer's addresses; its ID, its ticket and the workspaces (IDs and names)
+   * What an agent sends a customer passes the operator agent's output check (src/output-gate.ts `operatorAgentGate`,
+   * stricter than the support AI's own) before anything is queued, scoped to this conversation: its customer's addresses; its ID, its ticket and the workspaces (IDs and names)
    * staff see on it, the one in scope and the customer's own; what the customer wrote in it (their messages and the
    * subject); links only to Nightmail's own sites; no prompt to leak. The staff member's own name is theirs to sign with.
    */
@@ -793,7 +793,7 @@ export function registerSupportInbox(app: App) {
         concat_ws(E'\n', c.subject, (SELECT string_agg(m.text, E'\n' ORDER BY m.seq) FROM support_messages m WHERE m.conversation_id = c.id AND m.author = 'customer')) AS written,
         (SELECT name FROM nightmail_users WHERE id = ${operator.userId}) AS own
       FROM c`);
-    const checked = gate(text, { emails: scope!.emails, allowedIds: scope!.ids, allowedNames: scope!.names, theirs: namedIn(scope!.written), promptFragments: [], supportAddress: addresses.support,
+    const checked = operatorAgentGate(text, { emails: scope!.emails, allowedIds: scope!.ids, allowedNames: scope!.names, theirs: namedIn(scope!.written), supportAddress: addresses.support,
       linkOrigins: LINK_ORIGINS, ownName: scope!.own });
     if (!checked.ok) throw new CheckRefusal(checked.reasons, `Nothing was sent. The reply has ${listed(checked.reasons.map(reason => CHECK_WORDS[reason] ?? reason))}. Send it from the dashboard if it is intended.`);
   }
@@ -839,7 +839,7 @@ export function registerSupportInbox(app: App) {
     const draft = await heldDraft(tx, id, messageId), written = draft.text.trim(), asWritten = conversation.channel === 'email' ? plainText(written) : written;
     // What the check held stays held for an agent, as written or edited: a person sends it from the dashboard.
     if (operator.agent && draft.reason === 'gate') throw new CheckRefusal(['held by the output check'],
-      'Nothing was sent. The support AI’s answer was held by the same check, so only a person can send it, from the dashboard. Write a fresh reply instead.');
+      'Nothing was sent. The support AI’s answer was held by its own output check, so only a person can send it, from the dashboard. Write a fresh reply instead.');
     const unchanged = edited === undefined || edited === written || edited === asWritten, fresh = draft.reason ? FRESH_REPLY[draft.reason] : undefined;
     if (fresh && unchanged) throw new ApiError(409, 'SUPPORT_DRAFT_FRESH_REPLY', `${fresh}, so it can’t be sent. Write a fresh reply.`, 'text');
     // As written, it would answer an earlier moment than a reply the customer already has: staff edit it, or discard it.

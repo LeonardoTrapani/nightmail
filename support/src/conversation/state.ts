@@ -484,8 +484,6 @@ export const bodyOf = (message: Snapshot) => (message.replyText || message.text 
 /** A thread key of its own for a new conversation a message is handed to (D1 conversations.thread_id is unique). */
 export const freshKey = async (threadId: string, sender: string) => `${threadId}#${await addressHash(sender)}#${newId('msg').slice(4, 12)}`;
 export const RANK: Record<string, number> = { member: 1, admin: 2, owner: 3 };
-/** Addresses and IDs kept from reads per conversation (keepRead): past this, later reads add none. */
-export const THEIRS_MAX = 5000;
 /** The access a chat's scope gives, as the next turn compares it: workspaces and roles, content access, and its workspace. */
 export function effective(scope: Scope): Effective {
   return { workspaces: scope.workspaces.map(w => ({ id: w.id, role: w.role })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0), content: scope.contentWorkspaceId ?? null, bound: scope.workspace?.id ?? null };

@@ -460,8 +460,9 @@ export async function screenActivity(db: DbExecutor, wid: string, since: string)
     FROM hosted_screen_hourly WHERE workspace_id = ${wid} AND hour >= date_trunc('hour', ${since}::timestamptz, 'UTC') GROUP BY 1 ORDER BY 1`);
   // Every screen refusal, by its code and in words. This is read by the support agent, which writes to the sender, so it
   // never reads the verdict (the score, the model, the threshold): that is the operator timeline's alone (src/operator/routes.ts).
+  // The whole subject: the support read redacts it for the reader's role, then cuts it (support/deliverability.ts shownSubject).
   const { rows: refused } = await db.execute<{ emailId: string; campaignId: string | null; at: string; subject: string; errorCode: string }>(sql`SELECT e.id AS "emailId",
-      e.campaign_id AS "campaignId", e.created_at::text AS at, left(e.subject, ${LIMITS.subject}) AS subject, e.error_code AS "errorCode"
+      e.campaign_id AS "campaignId", e.created_at::text AS at, e.subject, e.error_code AS "errorCode"
     FROM sending_emails e
     WHERE e.workspace_id = ${wid} AND e.created_at >= ${since}::timestamptz AND e.status = 'rejected' AND e.error_code = ANY(${texts(SCREEN_CODES)})
     ORDER BY e.created_at DESC, e.id DESC LIMIT ${LIMITS.rows}`);

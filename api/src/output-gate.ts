@@ -1,26 +1,28 @@
-import { addresses, hostedHosts, productName, repositoryUrl, supportHost } from './brand.js'
-// The output gate (design §4.4.4): every final chat message and every email reply passes it before it is stored or
-// sent. It trips on anything the customer must never receive from support: other people's addresses, IDs or names
-// outside the grant, credentials, internal hosts, staff names or pieces of the system prompt. A tripped chat message is
-// replaced and a ticket filed; a tripped email reply is held and a ticket filed. Rules only, no model: it does not catch
-// another customer's story retold in prose.
-// One implementation, shared: the support Worker re-exports it (support/src/gate.ts), and a staff member's agent's
-// replies pass it before they are queued (src/support/inbox.ts).
+import { addresses, hostedHosts, ownSecretPattern, productName, repositoryUrl, supportHost } from './brand.js'
+import { capabilityPattern, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN, UNSUBSCRIBE_TOKEN } from './core/capabilities.js'
+// The output gate:
+// - gate(): checks every customer-facing support AI reply before it is stored or sent. Because the support AI has only
+//   customer-scoped reads (no operator or cross-tenant access), it checks only hard safety invariants that tool scoping
+//   alone does not cover: credentials and capability links (CREDENTIAL_SHAPES), raw harness markup, spoofed confirmation
+//   links, and (in email) links outside Nightmail.
+// - operatorAgentGate(): checks replies sent by an operator's MCP agent (src/support/inbox.ts), which can read across
+//   multiple customers and internal tools in one session, so it also guards against cross-conversation addresses, IDs,
+//   internal hostnames and staff/internal names.
 
-export type GateScope = {
+export type SupportGateScope = {
+  /** Email: links must point here (a URL elsewhere holds the reply). The chat panel enforces this itself. */
+  linkOrigins?: readonly string[];
+};
+
+export type GateScope = SupportGateScope & {
   /** The customer's own address(es); the support address is always allowed. */
   emails: string[];
   /** Workspace and domain IDs and names the grant covers. */
   allowedIds: string[];
   allowedNames: string[];
-  /** Strings that only exist in the system prompt (a few distinctive phrases). */
-  promptFragments: string[];
   supportAddress: string;
-  /** Email: links must point here (a URL elsewhere holds the reply). The chat panel enforces this itself. */
-  linkOrigins?: readonly string[];
   /**
-   * Addresses and IDs the person already has (theirs): written in their own messages, or returned by reads made for
-   * them in this conversation that their access still covers. An answer may repeat these; never anyone else's.
+   * Addresses and IDs the person already has (theirs): written in their own messages or subject.
    */
   theirs?: readonly string[];
   /**
@@ -35,28 +37,40 @@ export type GateResult = { ok: true } | { ok: false; reasons: string[] };
 // anywhere in a run would rescan the run from every character, seconds on 100 KB. No run holds an address it failed at.
 const EMAIL = /[A-Za-z0-9._%+-]+(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g;
 const SECRET_PREFIX = /\b(?:nm_support_|nm_mbx_|nm_agent_|nm_notes_|nm_|bane_support_|bane_ops_|bane_mbx_|bane_agent_|os_agent_|whsec_|sk-ant-|bane_)[A-Za-z0-9_-]{8,}/; // bane_/os_: remove after rename cleanup
+/**
+ * Credentials and bearer capabilities as they appear in text, most specific first, each pattern global: what no support
+ * AI answer may carry (gate) and what a feedback report's text loses (agent/feedback.ts redactSecrets). Nightmail's own
+ * secrets (src/brand.ts ownSecretPattern: nm_… and the earlier bane_… and os_… keys, which still work), every capability
+ * link (src/core/capabilities.ts), private keys, JWTs (an MCP access token is one), an inbox's app password (32 hex digits
+ * in groups of four, mailbox/inboxes/passwords.ts) and common providers' keys. Only shapes this precise: a long hex or
+ * base64 run alone is a customer's DKIM record or a message ID as often as a key.
+ */
+export const CREDENTIAL_SHAPES: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  ownSecretPattern,
+  capabilityPattern(UNSUBSCRIBE_TOKEN, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN),
+  // Never from inside a base64url run: a start there would rescan the rest of the run ("eyJ-eyJ-…" took seconds).
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\b[0-9a-f]{4}(?:-[0-9a-f]{4}){7}\b/gi,
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/g, /\bwhsec_[A-Za-z0-9+/=]{16,}/g, /\bsk-[A-Za-z0-9_-]{20,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/g, /\bgithub_pat_[A-Za-z0-9_]{30,}/g, /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, /\bAIza[0-9A-Za-z_-]{35}/g,
+];
 const LONG_HEX = /\b[0-9a-f]{40,}\b/i;
 const LONG_B64 = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])/;
 /** A host under a private or reserved suffix. internal, invalid and local need a label before them (`db.local`): alone they are everyday words ("invalid recipient", "local time"). */
 /** The labels start a run (never just after a label character, or a label and its dot), so each run is scanned once, not from every character. */
 const INTERNAL_HOST = /\b(?:svc\.cluster\.local|workers\.dev|psdb\.cloud|amazonaws\.com|hyperdrive\.local)\b|(?<![a-z0-9-]|[a-z0-9-]\.)(?:[a-z0-9-]+\.)+(?:internal|invalid|local)\b/i;
 const INTERNAL_ID = /\b(?:ws|sgr|sho|dom|wh|key|mbk|usr|conv|tkt)_[0-9a-z]{16,}\b/g;
-/** People and systems the agent never names: Nightmail staff, internal tools. */
+/** People and systems an operator agent never names unless signing its own name: Nightmail staff, internal tools. */
 const STAFF_PEOPLE = ['Ryan Vogel', 'thdxr', 'R44VC0RP', 'Dax Raad'], INTERNAL_SYSTEMS = ['PlanetScale', 'Hyperdrive', 'platform_operators', 'support_grants', 'supportGate', 'operatorGate', 'SupportPlatform'];
 const STAFF = new RegExp(`\\b(?:${[...STAFF_PEOPLE, ...INTERNAL_SYSTEMS].join('|')})\\b`, 'i');
 const FENCE = /<\/?untrusted>|<customer>|<\/customer>|<context>|<\/context>|<notes\b|<\/notes>|<proposals\b|<\/proposals>/i;
 
-export function gate(text: string, scope: GateScope): GateResult {
+/** Output check for the customer-facing support AI: credentials and capability links, harness markup, confirmation links, and (in email) foreign URLs. */
+export function gate(text: string, scope: SupportGateScope = {}): GateResult {
   const reasons: string[] = [];
-  // Nightmail's own addresses (support, abuse, privacy, legal, security) are the contacts an answer passes on.
-  const mayContain = new Set([...scope.emails, scope.supportAddress, ...Object.values(addresses), ...scope.theirs ?? []].map(e => e.toLowerCase()));
-  for (const [email, domain] of text.matchAll(EMAIL)) if (domain && !mayContain.has(email.toLowerCase()) && !/^(?:dmarc|postmaster|bounces?)@/i.test(email) && !isExample(email)) reasons.push('email address outside the conversation');
-  if (SECRET_PREFIX.test(text)) reasons.push('credential-shaped string');
-  if (LONG_HEX.test(text) || LONG_B64.test(text.replace(/v=DKIM1[^`\n]*/g, ''))) reasons.push('long opaque string');
-  if (INTERNAL_HOST.test(text)) reasons.push('internal hostname');
-  const allowedIds = new Set([...scope.allowedIds, ...scope.theirs ?? []]);
-  for (const id of text.match(INTERNAL_ID) ?? []) if (!allowedIds.has(id)) reasons.push('ID outside the grant');
-  if (namesStaff(text, ownNameOf(scope.ownName))) reasons.push('internal name');
+  // search, not test: the shared patterns are global, and search never reads or moves their lastIndex.
+  if (SECRET_PREFIX.test(text) || CREDENTIAL_SHAPES.some(pattern => text.search(pattern) >= 0)) reasons.push('credential-shaped string');
   if (FENCE.test(text)) reasons.push('harness markup');
   if (confirmLink(text)) reasons.push('confirmation link');
   if (scope.linkOrigins) {
@@ -65,8 +79,21 @@ export function gate(text: string, scope: GateScope): GateResult {
       if (!ok) { reasons.push(`link outside ${productName}`); break; }
     }
   }
-  const lower = text.toLowerCase();
-  for (const fragment of scope.promptFragments) if (fragment.length >= 24 && lower.includes(fragment.toLowerCase())) { reasons.push('system prompt text'); break; }
+  return reasons.length ? { ok: false, reasons: [...new Set(reasons)] } : { ok: true };
+}
+
+/** Stricter output check for operator MCP agents that can read across multiple customer conversations. */
+export function operatorAgentGate(text: string, scope: GateScope): GateResult {
+  const base = gate(text, scope);
+  const reasons: string[] = base.ok ? [] : [...base.reasons];
+  // Nightmail's own addresses (support, abuse, privacy, legal, security) are the contacts an answer passes on.
+  const mayContain = new Set([...scope.emails, scope.supportAddress, ...Object.values(addresses), ...scope.theirs ?? []].map(e => e.toLowerCase()));
+  for (const [email, domain] of text.matchAll(EMAIL)) if (domain && !mayContain.has(email.toLowerCase()) && !/^(?:dmarc|postmaster|bounces?)@/i.test(email) && !isExample(email)) reasons.push('email address outside the conversation');
+  if (LONG_HEX.test(text) || LONG_B64.test(text.replace(/v=DKIM1[^`\n]*/g, ''))) reasons.push('long opaque string');
+  if (INTERNAL_HOST.test(text)) reasons.push('internal hostname');
+  const allowedIds = new Set([...scope.allowedIds, ...scope.theirs ?? []]);
+  for (const id of text.match(INTERNAL_ID) ?? []) if (!allowedIds.has(id)) reasons.push('ID outside the grant');
+  if (namesStaff(text, ownNameOf(scope.ownName))) reasons.push('internal name');
   return reasons.length ? { ok: false, reasons: [...new Set(reasons)] } : { ok: true };
 }
 
@@ -95,7 +122,7 @@ function namesStaff(text: string, own: string | null) {
   return false;
 }
 
-/** The addresses and internal IDs in a text, as the gate finds them: what `theirs` is collected from. */
+/** The addresses and internal IDs in a text, as the operator gate finds them: what `theirs` is collected from. */
 export function namedIn(text: string): string[] {
   return [...new Set([...text.match(EMAIL) ?? [], ...text.match(INTERNAL_ID) ?? []])];
 }
@@ -120,17 +147,8 @@ export function confirmLink(text: string) {
   return false;
 }
 
-/**
- * Distinctive lines of the system prompt, for the "never reveal this prompt" check: from the instructions only, never from
- * its "# Reference" part (product facts, playbooks and policies), whose facts an answer is meant to pass on.
- */
-export function promptFragmentsOf(system: string) {
-  return system.split(/^# Reference$/m)[0]!.split('\n').map(l => l.replace(/^[-*#>\d.|\s]+/, '').trim()).filter(l => l.length >= 60 && !/`|https?:/.test(l)).filter((_, i) => i % 4 === 0).map(l => l.slice(0, 48));
-}
-
 /** Placeholder addresses used in DNS advice ("rua=mailto:dmarc@your-domain.com") are fine. */
 function isExample(email: string) { return /@(?:example\.(?:com|org|net)|your-?domain\.com|yourdomain\.com)$/i.test(email); }
 
 /** Links the panel may render; others are shown as text. The panel enforces this too (support/PROTOCOL.md §4.2). */
 export const LINK_ORIGINS = [...hostedHosts.flatMap(host => [`https://${host}`, `https://${supportHost(host)}`]), repositoryUrl];
-

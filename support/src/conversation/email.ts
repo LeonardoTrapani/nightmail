@@ -417,7 +417,7 @@ export class Email {
     if (!this.s.env.CONSOLE_GATEWAY_KEY) throw new MissingSecret('CONSOLE_GATEWAY_KEY');
     if (meta.email !== answer.sender) throw new Error('An answer goes only to the address that wrote');
     // Email gets the link rule too: any URL outside Nightmail's own sites holds the reply.
-    const gateScope = () => ({ ...this.a.gateScope(this.s.meta()!, progress.mode === 'verified'), emails: [answer.sender], linkOrigins: LINK_ORIGINS });
+    const gateScope = { linkOrigins: LINK_ORIGINS };
     if (progress.model === undefined) {
       // A claim that came while this waited on Nightmail (signIns) is in the stored row, never in this copy: taken now,
       // before whom it is written for is decided.
@@ -501,7 +501,7 @@ export class Email {
           if (progress.model !== undefined) throw new ToolFailure(ALREADY_REPLIED);
           const plain = plainText(draft.trim());
           if (!plain) throw new ToolFailure('That reply is empty. Call reply with the whole email.');
-          const checked = gate(plain, gateScope());
+          const checked = gate(plain, gateScope);
           // What the gate held is the team's: a held entry in the staff inbox, never in the email.
           if (!checked.ok) this.s.record({ id: progress.gatedDraft ??= newId('msg'), role: 'assistant', kind: 'held', text: plain, at: new Date().toISOString(), tools: [], channel: 'email', reason: 'gate' });
           // Frozen: from here on this answer is this email (a general one with the Help line added after the gate, by the
@@ -565,7 +565,7 @@ export class Email {
     } else {
       // Free text the general build before the reply tool wrote (marked general; unmarked text was held at load): gated
       // now, then the Help line.
-      const checked = gate(reply, gateScope());
+      const checked = gate(reply, gateScope);
       if (!checked.ok || !reply) {
         if (reply) { this.s.record({ id: progress.gatedDraft ??= newId('msg'), role: 'assistant', kind: 'held', text: reply, at: new Date().toISOString(), tools: [], channel: 'email', reason: 'gate' }); save(); }
         await this.heldTicket(progress, save, checked.ok ? ['empty'] : checked.reasons, body, answer.messageId, dmarc); reply = HELD;
