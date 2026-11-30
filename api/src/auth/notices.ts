@@ -57,15 +57,19 @@ export async function heldNotice(db: DbExecutor, table: NoticeTable, noticeId: s
   const { rows: [held] } = await db.execute<{ seconds: number }>(sql`SELECT extract(epoch FROM lease_until-now())::float AS seconds FROM ${sql.identifier(table)} WHERE id=${noticeId} AND status='sending' AND lease_until>now()`);
   if (held) throw new JobDeferred(new Date(Date.now() + Math.ceil(held.seconds * 1000) + 1000).toISOString(), undefined, true);
 }
+/** Whether a send that threw is given up on: the error is not retryable, or the job's attempts are used. */
+export const lastAttempt = (error: unknown, job: { attempts: number }) => !(error instanceof ModuleLoadError) && ((error instanceof ApiError && !error.retryable) || job.attempts >= MAX_ATTEMPTS);
+/** A notice nobody got. It alerts at its first line (src/operator/health/thresholds.ts errorLinesFirst). */
+export const logNoticeFailed = (job: { attempts: number; workspaceId: string }, notice: 'account' | 'billing' | 'standing', kind: string, noticeId: string, error: unknown) =>
+  log('error', { code: 'NOTICE_SEND_FAILED', workspaceId: job.workspaceId, notice, kind, noticeId, attempts: job.attempts, error: error instanceof ApiError ? error.code : 'JOB_INTERNAL_ERROR' });
 /**
  * A send that threw. While the runner will try again the row goes back to pending; on the last attempt (the error is not
  * retryable, or the attempts are used) it is settled failed and logged as an error, so an email nobody got is visible.
  */
 export async function noticeFailed(runtime: Runtime, table: NoticeTable, noticeId: string, job: { attempts: number; workspaceId: string }, error: unknown, kind: string) {
-  const retryable = !(error instanceof ApiError) || error.retryable;
-  const last = !(error instanceof ModuleLoadError) && (!retryable || job.attempts >= MAX_ATTEMPTS);
+  const last = lastAttempt(error, job);
   await runtime.db.execute(sql`UPDATE ${sql.identifier(table)} SET status=${last ? 'failed' : 'pending'},lease_until=NULL WHERE id=${noticeId} AND status='sending'`).catch(() => {});
-  if (last) log('error', { code: 'NOTICE_SEND_FAILED', workspaceId: job.workspaceId, notice: table === 'billing_notices' ? 'billing' : 'account', kind, noticeId, attempts: job.attempts, error: error instanceof ApiError ? error.code : 'JOB_INTERNAL_ERROR' });
+  if (last) logNoticeFailed(job, table === 'billing_notices' ? 'billing' : 'account', kind, noticeId, error);
 }
 
 /** A workspace's owners and admins with a verified address, at most 20: who an account email goes to. */

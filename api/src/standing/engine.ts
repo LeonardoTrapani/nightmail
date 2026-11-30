@@ -5,7 +5,7 @@ import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import type { DbExecutor, JobHandler, Runtime } from '../core/types.js';
 import { enqueue, JobDeferred, retryDatabaseFailures } from '../core/jobs.js';
-import { deliverNotice, evaluationFinished, noticeRecipients } from '../auth/notices.js';
+import { deliverNotice, evaluationFinished, lastAttempt, logNoticeFailed, noticeRecipients } from '../auth/notices.js';
 import { customerNotice, type NoticeInput } from '../auth/customer-notices.js';
 import { queueTenantStatus, resumeHostedConnection, tenantStatusDrift, terminalColumns, terminalEvents, type HostedCaps } from '../core/states.js';
 import { dailyLimit, ESTABLISHED, GOOD_STANDING, establishedBy, EVALUATION, evaluated, FREEZE_FLOOR, GROWTH, moveScore, nextGrowth, nextStanding, noticeReasons, quality, stepRank, type DayEvidence, type GrowthHour, type DomainAuth, type Factor, type LadderInput, type Reason, type ScoreState, type Step, type TrackRecord, type Window } from '../standing-model.js';
@@ -536,7 +536,10 @@ export const notifyJob: JobHandler = retryDatabaseFailures(async (runtime, paylo
   const input: NoticeInput = resumed ? { kind: 'resumed', workspace, limit: !event.exempt, marketingHeld: event.marketing_held }
     : event.kind === 'quarantine' ? { kind: 'campaign_paused', workspace, campaign: { id: String(event.details.campaignId ?? ''), name: String(event.details.campaignName ?? '') } }
     : { kind: event.to_step === 'pause' ? 'paused' : event.to_step === 'restrict' ? 'restricted' : 'warned', workspace };
-  if (await deliverNotice(runtime, event.recipients, customerNotice(runtime.config.publicUrl, input), { standingEvent: eventId }) === 'unconfigured') return skip('NIGHTMAIL_NOTIFY_FROM or the platform workspace is not configured');
+  let delivered: Awaited<ReturnType<typeof deliverNotice>>;
+  try { delivered = await deliverNotice(runtime, event.recipients, customerNotice(runtime.config.publicUrl, input), { standingEvent: eventId }); }
+  catch (error) { if (lastAttempt(error, job)) logNoticeFailed(job, 'standing', input.kind, eventId, error); throw error; }
+  if (delivered === 'unconfigured') return skip('NIGHTMAIL_NOTIFY_FROM or the platform workspace is not configured');
   log('info', { code: 'STANDING_NOTIFIED', workspaceId: job.workspaceId, notice: input.kind, recipients: event.recipients.length, simulated: isSimulatedSes(runtime) });
 });
 export const standingJobs: Record<string, JobHandler> = { 'standing.notify': notifyJob };

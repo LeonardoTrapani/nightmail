@@ -237,6 +237,8 @@ dispatcher's lines count after every run, not only a failed one; `INTERRUPTED_PR
 finding sends whose SES answer was never recorded (their outcome is unknown).
 `MAILBOX_STAGING_UNDELIVERED` alerts at its first line, critical (and as a failed job's error, at the first
 job): mail arrived for a real workspace and its arrival notice was lost, so nobody would otherwise know (#625).
+`NOTICE_SEND_FAILED` also alerts at its first line, critical: an account, billing or standing email (a pause, a hold, a
+warning, a resume, a paused campaign) was given up on (`notice`, `kind` and `error` on the line say which and why). It is not sent again by itself.
 
 **An agent checks first**
 1. Workers Logs, `code = <CODE>`, last 15 minutes: `service`, `operation`, `jobId` or `campaignId`, `databaseCode`, `stack`.

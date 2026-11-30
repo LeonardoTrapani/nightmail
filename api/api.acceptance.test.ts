@@ -42511,6 +42511,69 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // What no account email may print: a rate, a threshold, a provider's name, an error code.
   const HOW_IT_WORKS = /\d\s*%|line is|threshold|\bSES\b|AWS|Amazon|Stripe|\b[A-Z]{3,}_[A-Z_]+\b/;
 
+  test('account notices: one that is given up on alerts operators at its first error line; one that will be retried does not', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { platform } = await noticeFixture(runtime, db), address = 'waiting@given-up.example';
+      await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','notice alert acceptance fixture') ON CONFLICT DO NOTHING", [manager!.userId]);
+      const [{ accountNoticeJobs, waitlistAdmitted }, { processJobs }, counters, { healthTick }] = await Promise.all([import('./src/auth/notices.js'), import('./src/core/jobs.js'), import('./src/operator/health/counters.js'), import('./src/operator/health/routes.js')]);
+      await db.query(`CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP;
+        CREATE TEMP TABLE health_alerts (LIKE public.health_alerts INCLUDING ALL) ON COMMIT DROP`);
+      counters.resetCounters(); t.after(counters.resetCounters);
+      const lines: string[] = []; t.mock.method(console, 'error', (line: string) => lines.push(String(line)));
+      assert.equal(await waitlistAdmitted(runtime, runtime.db, address), true);
+      const [job] = (await db.query("SELECT id,payload->>'noticeId' AS notice FROM jobs WHERE type='account.notify' AND workspace_id=$1 AND status='pending'", [platform])).rows;
+      // The job runner, on this notice alone, as the queue runs it; then the health tick.
+      const run = async () => {
+        await db.query("UPDATE jobs SET available_at=CASE WHEN id=$1 THEN now() ELSE now()+interval '1 day' END WHERE status='pending'", [job.id]);
+        await processJobs(runtime, accountNoticeJobs, 1);
+        await counters.flushCounters(runtime.db); await healthTick(runtime, {}, { force: true });
+      };
+      const state = async () => (await db.query('SELECT n.status AS notice,j.status AS job FROM account_notices n JOIN jobs j ON j.id=$1 WHERE n.id=$2', [job.id, job.notice])).rows[0];
+      const counted = async () => (await db.query("SELECT n FROM health_minutes WHERE kind='error' AND key='NOTICE_SEND_FAILED'")).rows;
+      const alert = async () => ok(await local('GET', '/v1/operator/health')).alerts.find((a: Json) => a.key === 'errors:NOTICE_SEND_FAILED');
+      // A failure the runner retries: nothing is given up on, so nothing is said.
+      runtime.config.notifyFrom = 'not an address'; await run();
+      assert.deepEqual([await state(), await counted(), await alert()], [{ notice: 'pending', job: 'pending' }, [], undefined]);
+      // A refusal no retry changes, as the content screen's is: failed for good at once, one line, one critical alert.
+      runtime.config.notifyFrom = 'notices@unverified.example'; await run();
+      assert.deepEqual([await state(), await counted()], [{ notice: 'failed', job: 'failed' }, [{ n: 1 }]]);
+      const found = await alert();
+      assert.deepEqual([found?.severity, found?.value], ['critical', 1]);
+      const failures = lines.flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }).filter(line => line.code === 'NOTICE_SEND_FAILED');
+      assert.deepEqual(failures.map(line => [line.kind, line.notice, line.noticeId]), [['waitlist_admitted', 'account', job.notice]]);
+      assert.ok(!lines.some(line => line.includes(address)), 'No line names the recipient.');
+    });
+  });
+
+  for (const [kind, event, notice] of [['paused', { kind: 'step', to: 'pause' }], ['restricted', { kind: 'step', to: 'restrict' }], ['warned', { kind: 'step', to: 'warn' }], ['resumed', { kind: 'step', to: 'ok' }, 'resumed'],
+    ['campaign_paused', { kind: 'quarantine', to: 'ok' }]] as const) test(`account notices: a standing email (${kind}) that is given up on alerts operators at its first error line; one that will be retried does not`, async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { wid } = await noticeFixture(runtime, db), eventId = unique('stev'), jobId = unique('job');
+      await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','notice alert acceptance fixture') ON CONFLICT DO NOTHING", [manager!.userId]);
+      const [{ standingJobs }, { processJobs }, counters, { healthTick }] = await Promise.all([import('./src/standing/engine.js'), import('./src/core/jobs.js'), import('./src/operator/health/counters.js'), import('./src/operator/health/routes.js')]);
+      await db.query(`CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP;
+        CREATE TEMP TABLE health_alerts (LIKE public.health_alerts INCLUDING ALL) ON COMMIT DROP`);
+      counters.resetCounters(); t.after(counters.resetCounters);
+      const lines: string[] = []; t.mock.method(console, 'error', (line: string) => lines.push(String(line)));
+      await db.query(`INSERT INTO standing_events(id,workspace_id,sequence,kind,from_step,to_step,actor,details) VALUES($1,$2,1000000,$3,'ok',$4,'{"kind":"system"}','{"campaignId":"cmp_fixture","campaignName":"Autumn"}')`, [eventId, wid, event.kind, event.to]);
+      await db.query("INSERT INTO jobs(id,type,workspace_id,payload) VALUES($1,'standing.notify',$2,$3)", [jobId, wid, { eventId, ...(notice ? { notice } : {}) }]);
+      const run = async () => {
+        await db.query("UPDATE jobs SET available_at=CASE WHEN id=$1 THEN now() ELSE now()+interval '1 day' END WHERE status='pending'", [jobId]);
+        await processJobs(runtime, standingJobs, 1);
+        await counters.flushCounters(runtime.db); await healthTick(runtime, {}, { force: true });
+      };
+      const status = async () => (await db.query('SELECT status FROM jobs WHERE id=$1', [jobId])).rows[0].status;
+      const failures = () => lines.flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }).filter(line => line.code === 'NOTICE_SEND_FAILED').map(line => [line.notice, line.kind, line.noticeId]);
+      const alert = async () => ok(await local('GET', '/v1/operator/health')).alerts.find((a: Json) => a.key === 'errors:NOTICE_SEND_FAILED');
+      runtime.config.notifyFrom = 'not an address'; await run();
+      assert.deepEqual([await status(), failures(), await alert()], ['pending', [], undefined]);
+      runtime.config.notifyFrom = 'notices@unverified.example'; await run();
+      assert.deepEqual([await status(), failures()], ['failed', [['standing', kind, eventId]]]);
+      const found = await alert();
+      assert.deepEqual([found?.severity, found?.value], ['critical', 1]);
+    });
+  });
+
   test('owner notices: a standing change emails owners and admins once, from the platform workspace, in plain words with no rates, thresholds or provider names', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { wid, name, platform, pool, sent: emails } = await noticeFixture(runtime, db);

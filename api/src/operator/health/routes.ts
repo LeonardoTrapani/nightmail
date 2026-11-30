@@ -460,6 +460,7 @@ function openLine(f: Finding) {
       : subject === 'SES_CREDENTIALS_INVALID' ? 'SES rejected platform AWS credentials'
       : subject === 'LINK_HOST_AUTH_FAILED' ? 'Cloudflare rejected NIGHTMAIL_LINK_SAAS_TOKEN (401/403)'
       : subject === 'SUPPORT_LOGS_AUTH_FAILED' ? 'Cloudflare rejected CF_OBSERVABILITY_TOKEN (401/403)'
+      : subject === 'NOTICE_SEND_FAILED' ? 'An email about a customer’s account could not be sent'
       : `Critical error ${subject}: ${count(f.value)} in 5 min`;
     case 'database-errors': return `Database: ${SQLSTATES[subject]?.label ?? subject} (${subject})`;
     case 'database-disk': return `Database disk is ${percent(f.value)} full`;
