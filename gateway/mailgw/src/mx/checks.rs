@@ -19,7 +19,7 @@ pub enum Checked {
     Verdicts(Verdicts),
     /// The run took too long. These are recorded, but say nothing about whether the checks work.
     CutOff(Verdicts),
-    /// An official signature matched: the one refusal for good that is based on content.
+    /// An official signature matched: the one refusal for good that the server makes of content by itself.
     Virus,
     /// The scanners aren't working, which is not the same as slow: the sender keeps the message.
     Unavailable,
@@ -451,7 +451,7 @@ pub mod tests {
         for (act, spam) in [
             (action("no action"), "PASS"),
             (action("greylist"), "GRAY"),
-            (action("soft reject"), "GRAY"),
+            (action("soft reject"), FAILED),
             (action("add header"), "FAIL"),
             (action("rewrite subject"), "FAIL"),
             (action("reject"), "FAIL"),

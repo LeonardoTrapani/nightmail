@@ -1,6 +1,7 @@
 /** Private RPC for our own inbound mail server. No OpenAPI/MCP registration. The server has already written the message to
  * staging/<id> in the pool's receiving bucket; this records it as an SES receipt is recorded. The caller names no
- * workspace, bucket or topic: they come from the pool's own row and from the recipients' claims. */
+ * workspace, bucket or topic: they come from the pool's own row and from the recipients' claims. Before that it asks
+ * whether a recipient's host is claimed and, for a host that wants it, whether the message would be dropped. */
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -10,7 +11,7 @@ import { poolReceives } from '../core/states.js';
 import type { App, Config, Runtime } from '../core/types.js';
 import { builtinApex } from '../domains/builtin-limits.js';
 import { log } from '../log.js';
-import { acceptInboundNotification, MX_STORE_MS, mxIdPattern, mxIdTime, wakeReceivedMail } from '../mailbox/ingest/receipts.js';
+import { acceptInboundNotification, MX_STORE_MS, mxIdPattern, mxIdTime, takenIn, wakeReceivedMail } from '../mailbox/ingest/receipts.js';
 import { storageBinding } from '../mailbox/ingest/input.js';
 import { mailboxS3, STAGING_PREFIX } from '../mailbox/setup.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
@@ -32,7 +33,9 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const verdict = z.enum(['PASS', 'FAIL', 'GRAY', 'PROCESSING_FAILED']);
 // No control characters: the server removes them, and cuts to these lengths.
 const text = (max: number) => z.string().max(max).regex(/^[^\x00-\x1f\x7f]*$/);
+const recipients = z.array(z.string().max(320).regex(/^[!-?A-~]+@[!-?A-~]+$/)).min(1).max(100);
 const host = z.object({ op: z.literal('host'), host: z.string().max(255).regex(/^[!-~]+$/) });
+const drops = z.object({ op: z.literal('drops'), recipients, spam: verdict, virus: verdict });
 const commit = z.object({
   op: z.literal('commit'),
   id: z.string().regex(mxIdPattern),
@@ -40,7 +43,7 @@ const commit = z.object({
   sha256: digest,
   bodySha256: digest,
   mailFrom: text(320),
-  recipients: z.array(z.string().max(320).regex(/^[!-?A-~]+@[!-?A-~]+$/)).min(1).max(100),
+  recipients,
   receivedAt: z.iso.datetime().refine(at => Math.abs(Date.now() - Date.parse(at)) <= CLOCK_SKEW_MS),
   verdicts: z.object({ spf: verdict, dkim: verdict, dmarc: verdict, spam: verdict, virus: verdict }),
   headers: z.object({ from: z.array(text(998)).max(8), subject: text(998).optional(), messageId: text(998).optional() }),
@@ -48,17 +51,27 @@ const commit = z.object({
   helo: text(255),
   tls: z.boolean(),
 });
-const rpc = z.discriminatedUnion('op', [host, commit]);
+const rpc = z.discriminatedUnion('op', [host, drops, commit]);
 const hostOf = (address: string) => address.split('@')[1]!;
 
 /** Whether any workspace has any claim on the name: the owners route() holds mail for (mailbox/ingest/receipts.ts), in any
- * region or state, and the built-in names. False is the only answer that lets the server refuse a recipient for good. */
+ * region or state, and the built-in names while they are on. False is the only answer that lets the server refuse a
+ * recipient for good, so it is given only for a name whose mail route() keeps for nobody. ask: some mail for the name is
+ * dropped (takenIn), so the server asks before it stores a message (dropped). */
 async function claimed(runtime: Runtime, name: string) {
-  const { rows: [row] } = await runtime.db.execute<{ claimed: boolean }>(sql`SELECT EXISTS(SELECT FROM mailbox_domains m WHERE m.name=${name} OR m.receiving_host=${name})
-    OR EXISTS(SELECT FROM domain_claims dc WHERE dc.name=${name} OR dc.receiving_host=${name})
-    OR EXISTS(SELECT FROM builtin_domains b WHERE b.name=${name})
-    OR coalesce(${builtinApex(runtime.config).parent}::text=${name},false) AS claimed`);
-  return row!.claimed;
+  const { rows: [row] } = await runtime.db.execute<{ claimed: boolean; ask: boolean }>(sql`SELECT b.ask,CASE WHEN b.ask THEN b.open ELSE EXISTS(SELECT FROM mailbox_domains m WHERE m.name=${name} OR m.receiving_host=${name})
+    OR EXISTS(SELECT FROM domain_claims dc WHERE (dc.name=${name} OR dc.receiving_host=${name}) AND dc.claim_scope<>'account') END AS claimed
+    FROM (SELECT EXISTS(SELECT FROM builtin_domains b WHERE b.name=${name}) OR coalesce(${builtinApex(runtime.config).parent}::text=${name},false) AS ask,${!!runtime.config.builtinDomain}::boolean AS open) b`);
+  return row!.claimed && row!.ask ? { claimed: true, ask: true } : { claimed: row!.claimed };
+}
+
+/** Whether route() drops a message for every one of its recipients. The server asks before it stores one, because it can't
+ * remove what it has stored. A quoted address at the built-in parent may spell one of its role addresses, which route()
+ * doesn't read it as, so it is no clear drop. */
+async function dropped(runtime: Runtime, p: z.infer<typeof drops>) {
+  const { rows: [row] } = await runtime.db.execute<{ dropped: boolean }>(sql`SELECT NOT EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(p.recipients.map(r => r.toLowerCase()))}::jsonb) e(addr)
+    WHERE (${takenIn(runtime.config, sql`addr`, sql`${p.spam}::text`, sql`${p.virus}::text`)}) OR starts_with(addr,'"') AND split_part(addr,'@',2)=${builtinApex(runtime.config).parent}::text) AS dropped`);
+  return { dropped: row!.dropped };
 }
 
 async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, caller: AbortSignal) {
@@ -118,6 +131,6 @@ export function registerMxInbound(app: App) {
     if (!q.success) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
     const p = q.data, name = (p.op === 'host' ? p.host : hostOf(p.recipients[0]!)).toLowerCase();
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
-    return c.json(p.op === 'host' ? { claimed: await claimed(runtime, name) } : await record(runtime, on, p, content, caller));
+    return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, caller));
   });
 }

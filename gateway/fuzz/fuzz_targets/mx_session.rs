@@ -126,9 +126,10 @@ fuzz_target!(|input: &[u8]| {
                     assert!(going && !failed && told == size && size <= limits.max_size);
                     assert!(!mx.recipients().is_empty());
                     going = false;
-                    let step = mx.finish(match choose() % 3 {
+                    let step = mx.finish(match choose() % 4 {
                         0 => Outcome::Accepted("mx-1".into()),
                         1 => Outcome::Temporary,
+                        2 => Outcome::Refused,
                         _ => Outcome::Virus,
                     });
                     assert!(mx.recipients().is_empty() && mx.mail_from().is_empty());

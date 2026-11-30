@@ -113,6 +113,8 @@ pub enum Outcome {
     Accepted(String),
     Temporary,
     Virus,
+    /// The API keeps it for nobody, whoever sends it again.
+    Refused,
 }
 
 struct Body {
@@ -274,6 +276,7 @@ impl Mx {
             Outcome::Accepted(id) => format!("250 2.0.0 Ok: {id}"),
             Outcome::Temporary => "451 4.3.0 Try again later".into(),
             Outcome::Virus => "550 5.7.1 Message refused: it contains a virus".into(),
+            Outcome::Refused => "550 5.7.1 Message refused".into(),
         })
     }
 
@@ -1308,16 +1311,19 @@ mod tests {
                 outcomes: vec![
                     Outcome::Temporary,
                     Outcome::Virus,
+                    Outcome::Refused,
                     Outcome::Accepted("mx-2".into()),
                 ],
                 ..plain.clone()
             },
-            &[&format!("{START}.\r\n").repeat(3)],
+            &[&format!("{START}.\r\n").repeat(4)],
             &[
                 STARTED,
                 &["end 0", LATER],
                 STARTED,
                 &["end 0", "550 5.7.1 Message refused: it contains a virus"],
+                STARTED,
+                &["end 0", "550 5.7.1 Message refused"],
                 STARTED,
                 &["end 0", "250 2.0.0 Ok: mx-2"],
             ]

@@ -49062,7 +49062,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);
   });
-  test('own MX: a host is claimed when any workspace claims it, routing or not, and for a built-in name', async t => {
+  test('own MX: a host is claimed when a workspace receives or may receive on it, routing or not, and for a built-in name while those are on', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), other = unique('ws-mx'), parent = `${unique('builtin')}.email`, label = 'acme-' + mxHash(other).slice(0, 8), builtin = `${label}.${parent}`;
       const claimed = async (host: string) => { const r = await f.rpc({ op: 'host', host }); assert.equal(r.status, 200); return r.body; };
@@ -49072,11 +49072,91 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
       await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES($1,$2,$2)', [only, other]);
       await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES($1,$2,$3)', [other, label, builtin]);
-      for (const host of [f.host, f.host.toUpperCase(), waiting, only, builtin]) assert.deepEqual(await claimed(host), { claimed: true }, host);
-      for (const host of ['unclaimed.invalid', `sub.${f.host}`, 'example', parent]) assert.deepEqual(await claimed(host), { claimed: false }, host);
-      Object.assign(runtime.config, { builtinDomain: parent, platformDomainWorkspace: other });
-      assert.deepEqual(await claimed(parent), { claimed: true });
+      await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,$4)', [unique('mdom'), other, unique('dom'), builtin, f.region, 'active']);
+      // A name some account only sends with: nobody receives its mail, in any workspace, until one claims it.
+      const sends = `${unique('mx-sends')}.example`, both = `${unique('mx-both')}.example`;
+      for (const name of [sends, both]) await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,claim_scope) VALUES($1,$2,$2,'account')", [name, f.wid]);
+      await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES($1,$2,$2)', [both, other]);
+      for (const host of [f.host, f.host.toUpperCase(), waiting, only, both]) assert.deepEqual(await claimed(host), { claimed: true }, host);
+      // Built-in domains are off: a name of one is like any name nobody has, whatever rows it has.
+      for (const host of ['unclaimed.invalid', `sub.${f.host}`, 'example', parent, builtin, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
+      // On: some of their mail is dropped, so the server asks first.
+      runtime.config.builtinDomain = parent;
+      assert.deepEqual([await claimed(builtin), await claimed(builtin.toUpperCase()), await claimed(parent)], [{ claimed: true, ask: true }, { claimed: true, ask: true }, { claimed: false }]);
+      // Turned off for abuse, it is still a built-in name (route() holds its mail as for any removed host).
+      await db.query("UPDATE builtin_domains SET revoked_at=now(),revoked_reason='fixture' WHERE workspace_id=$1", [other]);
+      assert.deepEqual(await claimed(builtin), { claimed: true, ask: true });
+      runtime.config.builtinDomain = undefined;
+      assert.deepEqual(await claimed(builtin), { claimed: false });
+      runtime.config.builtinDomain = parent;
+      // A name's receiving row counts whatever its claim is, as it does for route()'s hold.
+      await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,NULL)', [unique('mdom'), f.wid, unique('dom'), sends, f.region, 'disabled']);
+      assert.deepEqual(await claimed(sends), { claimed: true });
+      await db.query('DELETE FROM mailbox_domains WHERE name=$1', [sends]);
+      runtime.config.platformDomainWorkspace = other;
+      assert.deepEqual(await claimed(parent), { claimed: true, ask: true });
+      for (const host of [f.host, only]) assert.deepEqual(await claimed(host), { claimed: true }, host);
+      for (const host of ['unclaimed.invalid', `sub.${builtin}`, `other.${parent}`, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
       for (const host of ['', 'a b.example', 'é.example', 'a'.repeat(256)]) assert.equal((await f.rpc({ op: 'host', host })).status, 422, JSON.stringify(host));
+    });
+  });
+  test('own MX: a message is dropped exactly when a commit of it would be, for every recipient', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`, other = unique('ws-mx'), parent = `${unique('builtin')}.email`, label = 'acme-' + mxHash(other).slice(0, 8), builtin = `${label}.${parent}`;
+      ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201);
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+      await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES($1,$2,$3)', [other, label, builtin]);
+      await f.domain(builtin, true, other);
+      // The parent's own name receives through the platform workspace's built-in domain.
+      await db.query(`UPDATE domain_claims SET identity='{"builtin":true}' WHERE workspace_id=$1 AND name=$2`, [other, builtin]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host,parent_id) SELECT $1,workspace_id,domain_id,$1,region,'active',$2,id FROM mailbox_domains WHERE workspace_id=$3 AND name=$4", [unique('mdom'), parent, other, builtin]);
+      Object.assign(runtime.config, { builtinDomain: parent, platformDomainWorkspace: other });
+      const before = { ...runtime.config };
+      const check = async (label: string, recipients: string[], change: Json, expected: boolean, kept = expected ? 0 : 1) => {
+        const clean = f.stage(mxMessage(to), recipients), p = f.seal({ ...clean, verdicts: { ...clean.verdicts, ...change } });
+        const rows = await f.written(), asked = await f.rpc({ op: 'drops', recipients, spam: p.verdicts.spam, virus: p.verdicts.virus });
+        assert.deepEqual(asked, { status: 200, body: { dropped: expected } }, label);
+        assert.deepEqual(await f.written(), rows, `${label}: asking writes nothing`);
+        const committed = await f.rpc(p);
+        assert.deepEqual([committed.status, committed.body.recorded], [200, kept], label);
+      };
+      const spam = { spam: 'FAIL' }, b = `x@${builtin}`;
+      await check('clean', [b], {}, false);
+      await check('spam', [b], spam, true);
+      await check('spam, in capitals', [b.toUpperCase()], spam, true);
+      await check('spam not determined', [b], { spam: 'GRAY' }, true);
+      for (const virus of ['FAIL', 'GRAY']) await check('virus ' + virus, [b], { virus }, true);
+      // What our own scanners didn't finish is never a reason.
+      for (const change of [{ spam: 'PROCESSING_FAILED' }, { virus: 'PROCESSING_FAILED' }, { spam: 'PROCESSING_FAILED', virus: 'PROCESSING_FAILED' }]) await check(JSON.stringify(change), [b], change, false);
+      for (const change of [{ spf: 'FAIL', dkim: 'FAIL', dmarc: 'FAIL' }]) await check('unauthenticated', [b], change, false);
+      await check('two built-in recipients', [b, `y@${builtin}`], spam, true);
+      // A domain of a workspace's own keeps its spam, and keeps the message of a mixed transaction.
+      await check('own domain', [to], spam, false);
+      await check('both', [b, to], spam, false);
+      // The parent's own name: its role addresses only, their spam too.
+      await check('role address', [`postmaster@${parent}`], {}, false);
+      await check('spam to a role address', [`postmaster@${parent}`], spam, false);
+      await check('role address, in capitals', [`ABUSE@${parent.toUpperCase()}`], {}, false);
+      for (const local of ['inbox', 'postmasters', 'postmaster+x']) await check(local, [`${local}@${parent}`], {}, true);
+      // A quoted one may spell a role address. It is recorded for nobody, but that is no clear drop.
+      for (const local of ['"postmaster"', '"inbox"']) await check(local, [`${local}@${parent}`], {}, false, 0);
+      await check('quoted, spam to a built-in recipient', [`"x"@${builtin}`], spam, true);
+      await check('another and a role address', [`inbox@${parent}`, `abuse@${parent}`], {}, false);
+      await check('another and a built-in recipient', [`inbox@${parent}`, b], {}, false);
+      await check('another and spam to a built-in recipient', [`inbox@${parent}`, b], spam, true);
+      // Nobody's host isn't a drop: whatever the reason, the server answers for now.
+      await check('nobody', ['a@unclaimed.invalid'], spam, false, 0);
+      await check('nobody and a built-in recipient', ['a@unclaimed.invalid', b], spam, false, 0);
+      // Off: everything to a built-in name.
+      Object.assign(runtime.config, { builtinDomain: undefined });
+      await check('off', [b], {}, true);
+      await check('off, and one kept', [b, to], {}, false);
+      Object.assign(runtime.config, before);
+      for (const [label, change] of [['no recipient', { recipients: [] }], ['101 recipients', { recipients: Array.from({ length: 101 }, (_, i) => `r${i}@${builtin}`) }], ['not an address', { recipients: [b, 'nobody'] }], ['no such verdict', { spam: 'OK' }], ['no verdict', { virus: undefined }]] as [string, Json][])
+        assert.deepEqual((await f.rpc({ op: 'drops', recipients: [b], spam: 'PASS', virus: 'PASS', ...change }, builtin)).status, 422, label);
+      const raw = JSON.stringify({ op: 'drops', recipients: [b], spam: 'PASS', virus: 'PASS' });
+      for (const headers of [mxHeaders(raw, builtin, randomUUID()), mxHeaders(raw, f.host, f.key)]) assert.equal((await f.post(raw, headers)).status, 403);
     });
   });
   test('own MX: a dot between bare line breaks is body text, and the stored message is the bytes sent', async t => {

@@ -23,6 +23,16 @@ export const MX_STORE_MS=60*60_000;
 /** When our own mail server made an ID: its first 10 characters are a ULID's milliseconds. Null for any other ID. */
 export const mxIdTime=(id:string)=>mxIdPattern.test(id)?[...id.slice(3,13)].reduce((ms,c)=>ms*32+'0123456789ABCDEFGHJKMNPQRSTVWXYZ'.indexOf(c),0):null;
 
+/** Whether a Hosted installation takes in mail for an address at all. route() drops the rest, leaving neither a receipt nor
+ *  a hold, and our own mail server refuses a message that is all such mail (protocol/mx.ts).
+ *  Spam and viruses to a built-in domain (builtin-domain.ts) are dropped before a receipt takes a slot of the workspace's
+ *  receive budget or is metered: anyone can write to any address at it (the wildcard MX), wanted or not. With built-in
+ *  domains off (NIGHTMAIL_BUILTIN_DOMAIN unset, the kill switch) everything to them is dropped. The parent's own name
+ *  receives only its role addresses (builtinApex), for the platform workspace: anything else to it is dropped. */
+export const takenIn=(config:Runtime['config'],addr:SQL,spam:SQL,virus:SQL)=>{const apex=builtinApex(config);return sql`(NOT EXISTS (SELECT FROM builtin_domains bd WHERE bd.name=split_part(${addr},'@',2))
+      OR (${!!config.builtinDomain} AND NOT (coalesce(${spam},'') IN ('FAIL','GRAY') OR coalesce(${virus},'') IN ('FAIL','GRAY'))))
+      AND NOT coalesce(lower(split_part(${addr},'@',2))=${apex.parent}::text AND lower(split_part(${addr},'@',1))<>ALL(${sql.param(apex.locals)}::text[]),false)`;};
+
 // Both live SNS and held envelopes pass through exactly the same ownership and receipt fences.
 // One statement can create receipts in several workspaces (and a replay, several messages). Its
 // receipts are written in workspace then message order, and each takes its workspace's window row
@@ -38,13 +48,7 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
       WHERE c.kind='byo' AND c.template_version<>'v5' AND ${connectionReady(sql`c`)} AND c.region=s.region AND c.aws_account_id=split_part(s.topic_arn,':',5) AND r.topic_arn=s.topic_arn AND r.bucket=s.bucket` : sql`SELECT workspace_id AS wid,'self' AS kind FROM mailbox_regions r WHERE r.workspace_id=${runtime.config.workspaceId} AND r.region=s.region AND r.topic_arn=s.topic_arn AND r.bucket=s.bucket`}) b
     WHERE NOT s.fenced OR s.binding_workspace IS NOT DISTINCT FROM b.wid
   ), env AS (SELECT b.*,addr,split_part(addr,'@',2) AS host FROM bound b CROSS JOIN jsonb_array_elements_text(b.recipients) e(addr)
-    -- Spam and viruses to a built-in domain (builtin-domain.ts) are dropped here, before a receipt takes a slot of the
-    -- workspace's receive budget or is metered: anyone can write to any address at it (the wildcard MX), wanted or not.
-    -- With built-in domains off (NIGHTMAIL_BUILTIN_DOMAIN unset, the kill switch) everything to them is dropped.
-    -- The parent's own name receives only its role addresses (builtinApex), for the platform workspace: anything else to it is dropped.
-    ${hosted ? sql`WHERE (NOT EXISTS (SELECT FROM builtin_domains bd WHERE bd.name=split_part(addr,'@',2))
-      OR (${!!runtime.config.builtinDomain} AND NOT (coalesce(b.notification#>>'{receipt,spamVerdict,status}','') IN ('FAIL','GRAY') OR coalesce(b.notification#>>'{receipt,virusVerdict,status}','') IN ('FAIL','GRAY'))))
-      AND NOT coalesce(lower(split_part(addr,'@',2))=${apex.parent}::text AND lower(split_part(addr,'@',1))<>ALL(${sql.param(apex.locals)}::text[]),false)` : sql``}), matched AS MATERIALIZED (
+    ${hosted ? sql`WHERE ${takenIn(runtime.config,sql`addr`,sql`b.notification#>>'{receipt,spamVerdict,status}'`,sql`b.notification#>>'{receipt,virusVerdict,status}'`)}` : sql``}), matched AS MATERIALIZED (
     SELECT e.bucket,e.mid,m.workspace_id,e.addr FROM env e CROSS JOIN LATERAL (SELECT * FROM mailbox_domains m WHERE ${hosted?sql`m.receiving_host`:sql`m.name`}=e.host AND m.region=e.region AND (e.wid=m.workspace_id OR e.kind='shared') OFFSET 0) m
     WHERE ${replay?sql`e.expires_at>now() AND (e.owners->e.addr) ? m.workspace_id` : sql`NOT EXISTS (SELECT FROM mail_receipt_holds h WHERE h.bucket=e.bucket AND h.ses_message_id=e.mid AND h.binding_workspace IS NOT DISTINCT FROM e.wid AND h.topic_arn=e.topic_arn AND h.recipients ? e.addr AND (h.expires_at<=now() OR NOT (h.owners->e.addr) ? m.workspace_id))`} AND ${hosted ? sql`
       -- The recipient's host routes (each host of a domain on its own row, unique while it routes: mailbox_domains_routing_host),

@@ -328,8 +328,11 @@ fn head_object(objects: &Objects, key: &str) -> Apply {
 pub struct FakeApi {
     pub url: String,
     pub host: Script,
+    pub drops: Script,
     pub commit: Script,
     claimed: Arc<Mutex<HashSet<String>>>,
+    asked: Arc<Mutex<HashSet<String>>>,
+    dropped: Arc<Mutex<HashSet<String>>>,
     commits: Commits,
     refused: Log,
     server: Server,
@@ -341,11 +344,15 @@ impl FakeApi {
     /// the API does.
     pub async fn start(store: Option<&FakeStore>) -> Self {
         let (host, commit) = (Script::default(), Script::default());
+        let drops = Script::default();
         let claimed = Arc::<Mutex<HashSet<String>>>::default();
+        let asked = Arc::<Mutex<HashSet<String>>>::default();
+        let dropped = Arc::<Mutex<HashSet<String>>>::default();
         let (commits, refused) = (Commits::default(), Log::default());
         let objects = store.map(|store| store.objects.clone());
         let handler = {
             let (host, commit, claimed) = (host.clone(), commit.clone(), claimed.clone());
+            let (drops, asked, dropped) = (drops.clone(), asked.clone(), dropped.clone());
             let (commits, refused) = (commits.clone(), refused.clone());
             move |request: &Request| {
                 let body = match check_signed(request) {
@@ -354,9 +361,22 @@ impl FakeApi {
                 };
                 let hosts = claimed.lock().unwrap().clone();
                 if body["op"] == "host" {
-                    let claimed = hosts.contains(body["host"].as_str().unwrap_or_default());
-                    let apply: Apply = Box::new(move |_| Reply::json(json!({"claimed":claimed})));
+                    let name = body["host"].as_str().unwrap_or_default();
+                    let mut answer = json!({"claimed":hosts.contains(name)});
+                    if asked.lock().unwrap().contains(name) {
+                        answer["ask"] = json!(true);
+                    }
+                    let apply: Apply = Box::new(move |_| Reply::json(answer));
                     return (host.call(&request.body), apply);
+                }
+                let gone = dropped.lock().unwrap().clone();
+                if body["op"] == "drops" {
+                    if let Err(why) = check_drops(&body) {
+                        return refuse(&refused, 422, why);
+                    }
+                    let all = recipients(&body).all(|address| gone.contains(address));
+                    let apply: Apply = Box::new(move |_| Reply::json(json!({"dropped":all})));
+                    return (drops.call(&request.body), apply);
                 }
                 if let Err(why) = check_commit(&body) {
                     return refuse(&refused, 422, why);
@@ -377,6 +397,7 @@ impl FakeApi {
                     }
                     let recorded = recipients(&body)
                         .filter(|address| hosts.contains(&host_of(address)))
+                        .filter(|address| !gone.contains(*address))
                         .count();
                     let mut commits = commits.lock().unwrap();
                     if recorded > 0 {
@@ -396,8 +417,11 @@ impl FakeApi {
         Self {
             url: server.url.clone(),
             host,
+            drops,
             commit,
             claimed,
+            asked,
+            dropped,
             commits,
             refused,
             server,
@@ -408,6 +432,17 @@ impl FakeApi {
     }
     pub fn unclaim(&self, host: &str) {
         self.claimed.lock().unwrap().remove(host);
+    }
+    /// The API wants to be asked before a message for this host is stored.
+    pub fn ask(&self, host: &str) {
+        self.asked.lock().unwrap().insert(host.to_owned());
+    }
+    /// The API drops mail for this address on purpose.
+    pub fn drop(&self, address: &str) {
+        self.dropped.lock().unwrap().insert(address.to_owned());
+    }
+    pub fn keep(&self, address: &str) {
+        self.dropped.lock().unwrap().remove(address);
     }
     /// The recorded messages by ID, each once however often it was sent.
     pub fn commits(&self) -> HashMap<String, Value> {
@@ -476,7 +511,7 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
     let body: Value = serde_json::from_slice(&request.body).map_err(|_| "not JSON")?;
     let host = match body["op"].as_str() {
         Some("host") => body["host"].as_str().unwrap_or_default().to_owned(),
-        Some("commit") => host_of(recipients(&body).next().unwrap_or_default()),
+        Some("commit" | "drops") => host_of(recipients(&body).next().unwrap_or_default()),
         _ => return Err("an unknown operation"),
     };
     if scope != hex::encode(Sha256::digest(host.to_ascii_lowercase())) {
@@ -502,6 +537,17 @@ fn check_commit(body: &Value) -> Result<(), &'static str> {
         return Err("not 1 to 100 recipients");
     }
     Ok(())
+}
+fn check_drops(body: &Value) -> Result<(), &'static str> {
+    if !(1..=100).contains(&recipients(body).count()) {
+        return Err("not 1 to 100 recipients");
+    }
+    let verdict = |name: &str| {
+        let verdict = body[name].as_str().unwrap_or_default();
+        ["PASS", "FAIL", "GRAY", "PROCESSING_FAILED"].contains(&verdict)
+    };
+    let known = verdict("spam") && verdict("virus") && body.as_object().unwrap().len() == 4;
+    known.then_some(()).ok_or("not the agreed question")
 }
 fn refuse(log: &Log, status: u16, why: &str) -> (Fault, Apply) {
     log.lock().unwrap().push(why.to_owned());

@@ -177,6 +177,8 @@ struct Message {
     id: String,
     /// The recipients' hosts, for the log.
     hosts: String,
+    /// The API wants to be asked before it is stored.
+    ask: bool,
     /// The length of the `Received:` line its file starts with.
     line: usize,
     /// Its file and its share of the disk budget and of its network's. Gone once a write failed.
@@ -194,6 +196,7 @@ struct Took {
     data: u64,
     slot: u64,
     checks: u64,
+    ask: u64,
     store: u64,
     commit: u64,
 }
@@ -225,6 +228,8 @@ pub async fn serve(
     let mut body = vec![];
     let mut message: Option<Message> = None;
     let mut messages = 0;
+    // Whether a recipient's host of this transaction is one the API wants to be asked about.
+    let mut ask = false;
     loop {
         let until = message.as_ref().map_or(deadline, Message::deadline);
         let read = tokio::select! {
@@ -255,9 +260,19 @@ pub async fn serve(
                 return Ok(());
             }
             let step = match mx.next(&mut src, &mut body) {
-                Step::Rcpt(address) => mx.rcpt(server.recipient(&address, peer.ip).await),
+                Step::Rcpt(address) => {
+                    let host = server.recipient(&address, peer.ip).await;
+                    // The first accepted recipient is a new transaction's.
+                    ask &= !mx.recipients().is_empty();
+                    ask |= host == Host::Claimed { ask: true };
+                    mx.rcpt(match host {
+                        Host::Claimed { .. } => RcptDecision::Accept,
+                        Host::Unclaimed => RcptDecision::Unclaimed,
+                        Host::Unknown => RcptDecision::Temporary,
+                    })
+                }
                 Step::Data => {
-                    message = server.begin(&mx, &peer).await;
+                    message = server.begin(&mx, &peer, ask).await;
                     mx.data(match message {
                         Some(_) => {
                             messages += 1;
@@ -329,19 +344,15 @@ pub async fn serve(
 }
 
 impl Server {
-    async fn recipient(&self, address: &str, from: IpAddr) -> RcptDecision {
+    async fn recipient(&self, address: &str, from: IpAddr) -> Host {
         let host = address.rsplit_once('@').map_or("", |(_, host)| host);
         if !recordable(address) {
-            return RcptDecision::Unclaimed;
+            return Host::Unclaimed;
         }
-        match self.api.host(host, from).await {
-            Host::Claimed => RcptDecision::Accept,
-            Host::Unclaimed => RcptDecision::Unclaimed,
-            Host::Unknown => RcptDecision::Temporary,
-        }
+        self.api.host(host, from).await
     }
     /// A place for one more message, when there is one.
-    async fn begin(&self, mx: &Mx, peer: &Peer) -> Option<Message> {
+    async fn begin(&self, mx: &Mx, peer: &Peer, ask: bool) -> Option<Message> {
         let upload = self.uploads.begin(peer.ip)?;
         let now = Utc::now();
         let id = spool::new_id(now).ok()?;
@@ -365,6 +376,7 @@ impl Server {
         Some(Message {
             id,
             hosts: hosts.into_iter().collect::<Vec<_>>().join(","),
+            ask,
             line,
             kept: Some((spool, all, ours)),
             network,
@@ -442,6 +454,15 @@ impl Server {
             Checked::Virus => return ("virus", Outcome::Virus),
             Checked::Unavailable => return ("checks unavailable", Outcome::Temporary),
         };
+        // Before it is stored, so that nothing of a refused message is left.
+        if message.ask {
+            let start = Instant::now();
+            let dropped = self.api.drops(mx.recipients(), &verdicts).await;
+            took.ask = ms(start);
+            if dropped {
+                return ("refused", Outcome::Refused);
+            }
+        }
 
         let commit = Commit {
             id: message.id.clone(),
@@ -547,6 +568,7 @@ impl Message {
             data_ms = took.data,
             slot_ms = took.slot,
             checks_ms = took.checks,
+            ask_ms = took.ask,
             store_ms = took.store,
             commit_ms = took.commit,
             hosts = self.hosts,
@@ -696,6 +718,7 @@ pub mod tests {
     pub const REFUSED: &str = "421 4.3.2 Service not available";
     pub const LATER: &str = "451 4.3.0 Try again later";
     const LOOKUP_LATER: &str = "451 4.4.3 Try again later";
+    const NOT_KEPT: &str = "550 5.7.1 Message refused";
 
     pub struct Settings {
         pub scans: usize,
@@ -2174,6 +2197,148 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
+    async fn a_message_the_api_drops_is_refused_for_good_and_not_stored() {
+        let lab = Lab::start().await;
+        lab.api.ask(HOST);
+        lab.api.drop(TO);
+        lab.checks
+            .script([Scan::Found(Verdict::Fail, Verdict::Pass)]);
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        assert_eq!(client.data(BODY).await, NOT_KEPT);
+        // Nothing is stored or recorded, and what the API was asked is all it needs to decide.
+        assert_eq!((lab.store.put.calls(), lab.store.objects()), (0, 0));
+        assert_eq!(lab.api.commit.calls(), 0);
+        let asked = lab.api.drops.bodies();
+        let asked: Vec<Value> = asked
+            .iter()
+            .map(|body| serde_json::from_slice(body).unwrap())
+            .collect();
+        assert_eq!(
+            asked,
+            [json!({"op":"drops","recipients":[TO],"spam":"FAIL","virus":"PASS"})]
+        );
+        // The connection takes the next message, and nothing of the refused one is held.
+        lab.api.keep(TO);
+        client.envelope(&[TO]).await.unwrap();
+        let reply = client.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        assert_eq!(lab.server.scans.available_permits(), 32);
+        assert_eq!(lab.server.spool.available_permits(), 1 << 30);
+        assert!(lab.no_network_holds_anything());
+        lab.holds(&[NOT_KEPT]);
+    }
+    #[tokio::test]
+    async fn one_kept_recipient_makes_a_message_accepted() {
+        let lab = Lab::start().await;
+        lab.api.ask(HOST);
+        lab.api.claim("t2.example.net");
+        lab.api.drop(TO);
+        for kept in ["b@t1.example.net", "b@t2.example.net"] {
+            let mut client = lab.open().await;
+            client.envelope(&[TO, kept]).await.unwrap();
+            let reply = client.data(BODY).await;
+            assert!(accepted(&reply).is_some(), "{reply}");
+        }
+        assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 2));
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn only_a_clear_answer_refuses_a_message() {
+        let lab = Lab::start().await;
+        lab.api.ask(HOST);
+        for fault in [
+            Fault::Status(302),
+            Fault::Status(400),
+            Fault::Status(403),
+            Fault::Status(404),
+            Fault::Status(422),
+            Fault::Status(429),
+            Fault::Status(500),
+            Fault::Status(503),
+            Fault::Close,
+            Fault::Hang,
+            Fault::ApplyThenCut,
+            Fault::Answer(200, vec![]),
+            Fault::Answer(200, b"{}".to_vec()),
+            Fault::Answer(200, b"\xff".to_vec()),
+            Fault::Answer(200, b"{\"dropped\":1}".to_vec()),
+            Fault::Answer(200, b"{\"dropped\":null}".to_vec()),
+            Fault::Answer(200, b"{\"dropped\":\"true\"}".to_vec()),
+            Fault::Answer(201, b"{\"dropped\":true}".to_vec()),
+            Fault::Answer(422, b"{\"dropped\":true}".to_vec()),
+            Fault::Answer(503, b"{\"dropped\":true}".to_vec()),
+        ] {
+            // Kept after all: accepted.
+            lab.api.drops.script([fault.clone()]);
+            let reply = fast(lab.deliver(BODY)).await;
+            assert!(accepted(&reply).is_some(), "{fault:?} {reply}");
+            // Recorded nowhere: the sender keeps the message.
+            lab.api.drop(TO);
+            lab.api.drops.script([fault.clone()]);
+            assert_eq!(fast(lab.deliver(BODY)).await, LATER, "{fault:?}");
+            lab.api.keep(TO);
+        }
+        assert_eq!(lab.api.drops.calls(), 40);
+        // Nor does a commit that recorded nothing, whatever else it says.
+        lab.api.commit.script([Fault::Answer(
+            200,
+            b"{\"recorded\":0,\"queued\":0,\"dropped\":true}".to_vec(),
+        )]);
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_failing_api_is_never_a_refusal_for_good() {
+        for fault in [Fault::Status(500), Fault::Close, Fault::Hang] {
+            let lab = Lab::start().await;
+            lab.api.ask(HOST);
+            lab.api.drop(TO);
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            lab.api.drops.always(fault.clone());
+            lab.api.commit.always(fault.clone());
+            let start = Instant::now();
+            assert_eq!(fast(client.data(BODY)).await, LATER, "{fault:?}");
+            assert!(start.elapsed() < Duration::from_secs(20), "{fault:?}");
+            assert_eq!((lab.api.drops.calls(), lab.store.objects()), (1, 1));
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn the_api_is_asked_only_about_hosts_it_wants_to_be() {
+        let lab = Lab::start().await;
+        lab.api.drop(TO);
+        lab.checks
+            .script([Scan::Found(Verdict::Fail, Verdict::Pass)]);
+        // Recorded nothing without saying why: not a refusal.
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        assert_eq!(lab.api.drops.calls(), 0);
+        // Nor about the later messages of a connection that had a recipient of such a host.
+        lab.api.claim("t2.example.net");
+        lab.api.ask("t2.example.net");
+        let mut client = lab.open().await;
+        let (one, asked) = ("b@t1.example.net", "b@t2.example.net");
+        for (to, reset, calls) in [
+            (vec![asked], false, 1),
+            (vec![one], false, 1),
+            (vec![one, asked], false, 2),
+            (vec![asked, one], false, 3),
+            (vec![asked], true, 3),
+            (vec![one], false, 3),
+        ] {
+            client.envelope(&to).await.unwrap();
+            if reset {
+                assert_eq!(client.say("RSET").await, "250 2.0.0 Ok");
+                continue;
+            }
+            let reply = client.data(BODY).await;
+            assert!(accepted(&reply).is_some(), "{reply}");
+            assert_eq!(lab.api.drops.calls(), calls, "{to:?}");
+        }
+        lab.holds(&[]);
+    }
+    #[tokio::test]
     async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
         let (log, _guard, lab) = Log::lab().await;
         lab.api.claim("t2.example.net");
@@ -2192,7 +2357,14 @@ pub mod tests {
         assert_eq!(lines[0]["outcome"], "accepted");
         assert_eq!(lines[0]["hosts"], "t1.example.net,t2.example.net");
         assert_eq!(lines[0]["size"], lab.store.object(id).unwrap().bytes.len());
-        for stage in ["data_ms", "slot_ms", "checks_ms", "store_ms", "commit_ms"] {
+        for stage in [
+            "data_ms",
+            "slot_ms",
+            "checks_ms",
+            "ask_ms",
+            "store_ms",
+            "commit_ms",
+        ] {
             assert!(lines[0][stage].is_u64());
         }
         for private in ["secret", "Hello", "s@example.org"] {

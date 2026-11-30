@@ -1,4 +1,5 @@
-//! The signed client of `POST /internal/v1/mx`: is a host claimed, and record a message that is already stored.
+//! The signed client of `POST /internal/v1/mx`: is a host claimed, would a message be dropped, and record a message that
+//! is already stored.
 use super::ready::{Dependency, Ready};
 use crate::admission::network_block;
 use anyhow::{Result, ensure};
@@ -49,7 +50,10 @@ const BODY: usize = 128 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Host {
-    Claimed,
+    Claimed {
+        /// The API may drop mail for it, and wants to be asked before a message is stored.
+        ask: bool,
+    },
     /// The only answer that lets the server refuse a recipient for good.
     Unclaimed,
     Unknown,
@@ -162,7 +166,7 @@ pub struct Api {
     client: reqwest::Client,
     url: String,
     key: Zeroizing<String>,
-    hosts: Mutex<HashMap<String, (Instant, bool)>>,
+    hosts: Mutex<HashMap<String, (Instant, Host)>>,
     lookups: Semaphore,
     /// Each client address's share of them, while it has lookups waiting or in flight.
     addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
@@ -196,12 +200,8 @@ impl Api {
     /// `Unknown`, which is never remembered.
     pub async fn host(&self, name: &str, from: IpAddr) -> Host {
         let name = name.to_ascii_lowercase();
-        if let Some(claimed) = self.remembered(&name) {
-            return if claimed {
-                Host::Claimed
-            } else {
-                Host::Unclaimed
-            };
+        if let Some(host) = self.remembered(&name) {
+            return host;
         }
         // First come, first served: a waiting lookup gets the next free place.
         let place = timeout(WAIT, async {
@@ -216,15 +216,36 @@ impl Api {
             return Host::Unknown;
         };
         match self.lookup(&name).await {
-            Some(claimed) => {
-                self.remember(name, claimed);
-                if claimed {
-                    Host::Claimed
-                } else {
-                    Host::Unclaimed
-                }
+            Some(host) => {
+                self.remember(name, host);
+                host
             }
             None => Host::Unknown,
+        }
+    }
+    /// Whether the API drops this message on purpose, for every recipient. Only a clear yes is true, and nothing that
+    /// fails is one: the message is then stored and recorded like any other, and refused for now if that fails too.
+    pub async fn drops(&self, recipients: &[String], verdicts: &Verdicts) -> bool {
+        #[derive(Deserialize)]
+        struct Drops {
+            dropped: bool,
+        }
+        let Some((_, host)) = recipients.first().and_then(|to| to.rsplit_once('@')) else {
+            return false;
+        };
+        let (spam, virus) = (verdicts.spam, verdicts.virus);
+        let body = json!({"op":"drops","recipients":recipients,"spam":spam,"virus":virus});
+        let (host, body) = (host.to_ascii_lowercase(), body.to_string());
+        // Reported as nothing: the server takes mail without this answer.
+        match self.call(&host, body.as_bytes(), LOOKUP).await {
+            Answer::Http(200, answer) => {
+                serde_json::from_slice(&answer).is_ok_and(|Drops { dropped }| dropped)
+            }
+            Answer::Http(status, _) => {
+                tracing::warn!(status, "MX_API_REFUSED");
+                false
+            }
+            Answer::Nothing => false,
         }
     }
     /// A signed lookup of the server's own name, to see whether the API answers again; an answer clears the failures of
@@ -283,16 +304,23 @@ impl Api {
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
-    async fn lookup(&self, name: &str) -> Option<bool> {
+    async fn lookup(&self, name: &str) -> Option<Host> {
         #[derive(Deserialize)]
         struct Claim {
             claimed: bool,
+            #[serde(default)]
+            ask: bool,
         }
         let body = json!({"op":"host","host":name}).to_string();
-        let claimed = match self.call(name, body.as_bytes(), LOOKUP).await {
-            Answer::Http(200, answer) => serde_json::from_slice(&answer)
-                .ok()
-                .map(|claim: Claim| claim.claimed),
+        let host = match self.call(name, body.as_bytes(), LOOKUP).await {
+            Answer::Http(200, answer) => {
+                serde_json::from_slice(&answer)
+                    .ok()
+                    .map(|claim: Claim| match claim {
+                        Claim { claimed: true, ask } => Host::Claimed { ask },
+                        Claim { claimed: false, .. } => Host::Unclaimed,
+                    })
+            }
             Answer::Http(status, _) => {
                 self.refused(Dependency::Lookup, status);
                 return None;
@@ -300,8 +328,8 @@ impl Api {
             Answer::Nothing => None,
         };
         // Lookups only: they may work while commits don't, and mustn't hide that.
-        self.ready.report(Dependency::Lookup, claimed.is_some());
-        claimed
+        self.ready.report(Dependency::Lookup, host.is_some());
+        host
     }
     /// A refusal of this one request, or a throttle of its host's lane, says nothing about the API: one message or host
     /// can't turn the server not ready, and can't hide that the rest fail.
@@ -311,17 +339,17 @@ impl Api {
         }
         tracing::warn!(status, "MX_API_REFUSED");
     }
-    fn remembered(&self, name: &str) -> Option<bool> {
+    fn remembered(&self, name: &str) -> Option<Host> {
         let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         hosts.get(name).filter(|answer| fresh(answer)).map(|a| a.1)
     }
-    fn remember(&self, name: String, claimed: bool) {
+    fn remember(&self, name: String, host: Host) {
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         if hosts.len() >= HOSTS {
             hosts.retain(|_, answer| fresh(answer));
         }
         if hosts.len() < HOSTS || hosts.contains_key(&name) {
-            hosts.insert(name, (Instant::now(), claimed));
+            hosts.insert(name, (Instant::now(), host));
         }
     }
     /// One signed call. The signature is as `remote.rs` makes it, for this path.
@@ -377,8 +405,12 @@ pub fn place(
     places.insert(key, Arc::downgrade(&place));
     place
 }
-fn fresh((at, claimed): &(Instant, bool)) -> bool {
-    at.elapsed() < if *claimed { CLAIMED } else { UNCLAIMED }
+fn fresh((at, host): &(Instant, Host)) -> bool {
+    at.elapsed()
+        < match host {
+            Host::Claimed { .. } => CLAIMED,
+            Host::Unclaimed | Host::Unknown => UNCLAIMED,
+        }
 }
 
 #[cfg(test)]
@@ -390,6 +422,8 @@ mod tests {
     };
     use super::*;
     use futures_util::future::join_all;
+
+    const CLAIMED_HOST: Host = Host::Claimed { ask: false };
 
     impl Api {
         fn no_place_is_held(&self) -> bool {
@@ -480,14 +514,56 @@ mod tests {
     async fn a_claimed_host_is_remembered_for_a_minute() {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
-        assert_eq!(api.host("T1.Example.net", ip(1)).await, Host::Claimed);
+        assert_eq!(api.host("T1.Example.net", ip(1)).await, CLAIMED_HOST);
         pass(Duration::from_secs(59)).await;
-        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
         assert_eq!(fake.host.calls(), 1);
         pass(Duration::from_secs(2)).await;
-        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
         assert_eq!(fake.host.calls(), 2);
         assert_eq!(fake.refused(), Vec::<String>::new());
+    }
+    #[tokio::test]
+    async fn a_host_that_is_asked_about_is_remembered_as_one() {
+        let fake = claimed().await;
+        fake.ask("t1.example.net");
+        let api = client(&fake, &Arc::default());
+        for _ in 0..2 {
+            let host = api.host("T1.example.net", ip(1)).await;
+            assert_eq!(host, Host::Claimed { ask: true });
+        }
+        assert_eq!(fake.host.calls(), 1);
+    }
+    #[tokio::test]
+    async fn a_message_is_dropped_only_for_every_recipient() {
+        let fake = claimed().await;
+        let ready = Arc::new(Ready::default());
+        let api = client(&fake, &ready);
+        let message = message();
+        for (dropped, all) in [("a@T1.example.net", false), ("b@t2.example.net", true)] {
+            fake.drop(dropped);
+            let drops = api.drops(&message.recipients, &message.verdicts).await;
+            assert_eq!(drops, all);
+        }
+        assert!(!api.drops(&[], &message.verdicts).await);
+        assert_eq!((fake.drops.calls(), fake.commit.calls()), (2, 0));
+        assert_eq!(fake.refused(), Vec::<String>::new());
+        // The server takes mail without an answer, and an answer says nothing about the lookups.
+        for fault in [Fault::Status(503), Fault::Close, Fault::Answer(200, vec![])] {
+            fake.drops.always(fault);
+            for _ in 0..2 {
+                assert!(!api.drops(&message.recipients, &message.verdicts).await);
+                pass(Duration::from_secs(30)).await;
+            }
+            assert!(ready.ready());
+        }
+        fake.drops.always(Fault::None);
+        fake.host.always(Fault::Status(503));
+        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        pass(Duration::from_secs(30)).await;
+        assert!(api.drops(&message.recipients, &message.verdicts).await);
+        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        assert!(!ready.ready());
     }
     #[tokio::test]
     async fn an_unclaimed_host_is_remembered_for_two_seconds() {
@@ -497,7 +573,7 @@ mod tests {
         fake.claim("t1.example.net");
         assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unclaimed);
         pass(Duration::from_secs(2)).await;
-        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
         assert_eq!(fake.host.calls(), 2);
     }
     #[tokio::test]
@@ -528,7 +604,7 @@ mod tests {
             );
             assert_eq!(
                 api.host("t1.example.net", ip(1)).await,
-                Host::Claimed,
+                CLAIMED_HOST,
                 "{fault:?}"
             );
             assert_eq!(fake.host.calls(), 2);
@@ -592,7 +668,7 @@ mod tests {
         };
         let (answers, (answer, took)) = within(async { tokio::join!(held, other) }).await;
         assert!(answers.iter().all(|a| *a == Host::Unclaimed));
-        assert_eq!(answer, Host::Claimed);
+        assert_eq!(answer, CLAIMED_HOST);
         assert!(took > Duration::from_millis(300) && took < WAIT, "{took:?}");
         assert_eq!(api.lookups.available_permits(), LOOKUPS);
     }
@@ -669,7 +745,7 @@ mod tests {
         // Another network is answered at once.
         fake.host.always(Fault::None);
         let answer = within(api.host("t1.example.net", net(1, 1))).await;
-        assert_eq!(answer, Host::Claimed);
+        assert_eq!(answer, CLAIMED_HOST);
         for task in &tasks {
             task.abort();
         }
@@ -717,7 +793,7 @@ mod tests {
     fn the_hosts_remembered_are_bounded() {
         let api = Api::new("https://api.example.net", KEY.into(), Arc::default()).unwrap();
         for i in 0..HOSTS + 100 {
-            api.remember(format!("h{i}"), true);
+            api.remember(format!("h{i}"), CLAIMED_HOST);
         }
         assert_eq!(api.hosts.lock().unwrap().len(), HOSTS);
     }
@@ -986,7 +1062,7 @@ mod tests {
         assert_eq!(fake.host.calls(), looked);
         assert!(start.elapsed() >= Duration::from_secs(30));
         // Nor do they turn it ready again; only the probe does.
-        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
         assert!(!ready.ready());
         assert!(api.probe("mx1.example.net").await);
         assert!(ready.ready());

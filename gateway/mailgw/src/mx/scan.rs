@@ -138,14 +138,15 @@ impl Scanner {
         let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
         scan.context("rspamd")
     }
-    /// rspamd's action, in SES's meanings. Spam never refuses a message during SMTP.
+    /// rspamd's action, in SES's meanings. It doesn't refuse a message during SMTP by itself, but the API drops mail for
+    /// some hosts by it (`Api::drops`), which does.
     ///
     /// | rspamd | verdict |
     /// |---|---|
     /// | `no action` | PASS |
-    /// | `greylist`, `soft reject` | GRAY |
+    /// | `greylist` | GRAY |
     /// | `add header`, `rewrite subject`, `reject` | FAIL |
-    /// | another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
+    /// | `soft reject`, which is about now; another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
     ///
     /// A deployment must set rspamd's `max_message`, and clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, to at
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
@@ -193,7 +194,7 @@ impl Scanner {
         let action = answer.map(|answer: Answer| answer.action);
         Ok(match action.as_deref() {
             Some("no action") => Verdict::Pass,
-            Some("greylist" | "soft reject") => Verdict::Gray,
+            Some("greylist") => Verdict::Gray,
             Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
             action => {
                 let (id, status) = (meta.id, status.as_u16());
@@ -1101,7 +1102,7 @@ pub mod tests {
         for (act, verdict) in [
             (action("no action"), "Pass"),
             (action("greylist"), "Gray"),
-            (action("soft reject"), "Gray"),
+            (action("soft reject"), "ProcessingFailed"),
             (action("add header"), "Fail"),
             (action("rewrite subject"), "Fail"),
             (action("reject"), "Fail"),
