@@ -2,11 +2,11 @@
   "configuration": "the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)",
   "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
   "notRecorded": [
-    "SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)",
+    "the jobs the SEND_LIMIT_REACHED side effects queue (account.notify, operator.alert) when they run; the side effects themselves are in recordedSideEffects",
     "a built-in sender's pre-queries before the claim (front-door.ts:572-575) are recorded but not owned (recordedNotOwned); not recorded: their refusals (OWN_DOMAIN_VERIFIED, BUILTIN_DOMAIN_RECIPIENT, BUILTIN_DOMAIN_UNSUPPORTED) and awaitBuiltinSetup's polling while the domain is set up",
     "the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself",
     "an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new",
-    "every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them"
+    "the decisions send_admission reaches by itself: the fake database answers the refusals it is told to (refusals.json has each one, and the ineligible recipient)"
   ],
   "prodDev": "identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)",
   "recorded": {
@@ -211,6 +211,722 @@
         "when": "as builtin-still-sends: awaitBuiltinSetup; waits (polling) while the built-in domain is still being set up"
       }
     ]
+  },
+  "recordedSideEffects": {
+    "before": "checked: every statement of every run below had run when app.fetch answered, and none followed",
+    "failure": "a statement that fails is swallowed: the same 429 is answered, the other one still runs, and one warn line is logged (logs: NOTICE_NOT_QUEUED, OPERATOR_ALERT_NOT_QUEUED)",
+    "note": "a SEND_LIMIT_REACHED refusal of the day window (admission.ts admitted sets limitReachedFor; the hour window, marketing only, does not) runs these in app.onError (app.ts:490-493), awaited one after the other before the response is written, on the Worker and on Node alike; with a key the claim is released first",
+    "prodDev": "identical statement texts with the prod and dev vars (checked)",
+    "runs": {
+      "no webhook, key": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": true,
+        "logs": [],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "claim-release",
+          "limit-notice"
+        ],
+        "status": 429,
+        "webhook": false
+      },
+      "no webhook, no key": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": false,
+        "logs": [],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential",
+          "precheck",
+          "limit-notice"
+        ],
+        "status": 429,
+        "webhook": false
+      },
+      "no webhook, no key, limit-notice fails": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "failing": [
+          "limit-notice"
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": false,
+        "logs": [
+          {
+            "code": "NOTICE_NOT_QUEUED",
+            "kind": "limit_reached",
+            "level": "warn"
+          }
+        ],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential",
+          "precheck",
+          "limit-notice"
+        ],
+        "status": 429,
+        "webhook": false
+      },
+      "webhook, key": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": true,
+        "logs": [],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "claim-release",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      },
+      "webhook, key, both fail": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "failing": [
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": true,
+        "logs": [
+          {
+            "code": "NOTICE_NOT_QUEUED",
+            "kind": "limit_reached",
+            "level": "warn"
+          },
+          {
+            "code": "OPERATOR_ALERT_NOT_QUEUED",
+            "kind": "daily_limit",
+            "level": "warn"
+          }
+        ],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "claim-release",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      },
+      "webhook, key, limit-notice fails": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "failing": [
+          "limit-notice"
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": true,
+        "logs": [
+          {
+            "code": "NOTICE_NOT_QUEUED",
+            "kind": "limit_reached",
+            "level": "warn"
+          }
+        ],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "claim-release",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      },
+      "webhook, key, limit-operator-card fails": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "failing": [
+          "limit-operator-card"
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": true,
+        "logs": [
+          {
+            "code": "OPERATOR_ALERT_NOT_QUEUED",
+            "kind": "daily_limit",
+            "level": "warn"
+          }
+        ],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "claim-release",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      },
+      "webhook, key, more recipients than the limit": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":[\"a@example.net\",\"b@example.net\"],\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 1,
+            "exemptHostedQuotas": false,
+            "marketingCap": 1,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": null,
+            "step": "ok",
+            "used": 0
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 2,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "headers": {
+          "content-type": "application/json"
+        },
+        "key": true,
+        "logs": [],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 1 recipients per rolling 24 hours; 0 are used. This submission exceeds the available limit.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}",
+        "sequence": [
+          "credential-key",
+          "claim",
+          "precheck",
+          "claim-release",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      },
+      "webhook, no key": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": "2026-11-30T10:00:00+00:00",
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "Mon, 30 Nov 2026 10:00:00 GMT"
+        },
+        "key": false,
+        "logs": [],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used. Rolling usage expires at 2026-11-30T10:00:00.000Z.\",\"requestId\":\"req_<ID>\",\"retryable\":true,\"resetAt\":\"2026-11-30T10:00:00.000Z\"}}",
+        "sequence": [
+          "credential",
+          "precheck",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      },
+      "webhook, no key, nothing expires (resetAt null)": {
+        "body": "{\"from\":\"sender@hosted.example\",\"to\":\"reader@example.net\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\"}",
+        "decision": {
+          "allowance": {
+            "cap": 500,
+            "exemptHostedQuotas": false,
+            "marketingCap": 450,
+            "marketingDayCap": 450,
+            "marketingHeld": false,
+            "marketingHoldReason": null,
+            "marketingHourCap": 125,
+            "marketingHourResetAt": "2026-11-29T16:00:00+00:00",
+            "marketingHourUsed": 0,
+            "nextCap": null,
+            "nextCapAt": null,
+            "nextChangeAt": "2026-11-30T10:00:00+00:00",
+            "pauseReason": null,
+            "pendingCapOverride": null,
+            "resetAt": null,
+            "step": "ok",
+            "used": 500
+          },
+          "allowed": false,
+          "billing": null,
+          "code": "SEND_LIMIT_REACHED",
+          "incoming": 1,
+          "marketing": 0,
+          "reserved": false,
+          "window": "day"
+        },
+        "headers": {
+          "content-type": "application/json"
+        },
+        "key": false,
+        "logs": [],
+        "requestLog": {
+          "code": "SEND_LIMIT_REACHED",
+          "level": "warn",
+          "status": 429
+        },
+        "response": "{\"error\":{\"code\":\"SEND_LIMIT_REACHED\",\"message\":\"Hosted sending is limited to 500 recipients per rolling 24 hours; 500 are used.\",\"requestId\":\"req_<ID>\",\"retryable\":true}}",
+        "sequence": [
+          "credential",
+          "precheck",
+          "limit-notice",
+          "limit-operator-card"
+        ],
+        "status": 429,
+        "webhook": true
+      }
+    },
+    "statements": [
+      {
+        "file": "statements/limit-notice.sql",
+        "name": "limit-notice",
+        "placeholders": [
+          {
+            "carries": "the notice id: 'ant_' and 32 lower-case hex digits (a random UUID without hyphens)",
+            "cast": null,
+            "from": "random, per statement (core/http.ts id)",
+            "n": 1
+          },
+          {
+            "carries": "workspace id",
+            "cast": null,
+            "from": "credential result: workspace_id",
+            "n": 2
+          },
+          {
+            "carries": "kind",
+            "cast": null,
+            "from": "constant: limit_reached",
+            "n": 3
+          },
+          {
+            "carries": "dedupe_key: 'limit:<workspace id>:<YYYY-MM-DD>', the server clock's UTC date",
+            "cast": null,
+            "from": "credential result: workspace_id, and the server clock",
+            "n": 4
+          },
+          {
+            "carries": "data: {}",
+            "cast": "jsonb",
+            "from": "constant: {}",
+            "n": 5
+          },
+          {
+            "carries": "workspace id again (the condition: graded, a daily limit, not exempt, not paused)",
+            "cast": null,
+            "from": "credential result: workspace_id",
+            "n": 6
+          },
+          {
+            "carries": "workspace id again (no such notice in 24 hours)",
+            "cast": null,
+            "from": "credential result: workspace_id",
+            "n": 7
+          },
+          {
+            "carries": "kind again",
+            "cast": null,
+            "from": "constant: limit_reached",
+            "n": 8
+          }
+        ],
+        "when": "limitReached (auth/notices.ts): a SEND_LIMIT_REACHED refusal of the day window, MULTI_TENANT only; awaited, best effort"
+      },
+      {
+        "file": "statements/limit-operator-card.sql",
+        "name": "limit-operator-card",
+        "placeholders": [
+          {
+            "carries": "the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()",
+            "cast": null,
+            "from": "constant: operator-alert:daily_limit:",
+            "n": 1
+          },
+          {
+            "carries": "an interval taken off the database's now() for the date in the job id",
+            "cast": "interval",
+            "from": "constant: 0",
+            "n": 2
+          },
+          {
+            "carries": "the job type",
+            "cast": null,
+            "from": "constant: operator.alert",
+            "n": 3
+          },
+          {
+            "carries": "the card kind",
+            "cast": "text",
+            "from": "constant: daily_limit",
+            "n": 4
+          },
+          {
+            "carries": "hosted_allowance_read wid: workspace id",
+            "cast": null,
+            "from": "credential result: workspace_id",
+            "n": 5
+          },
+          {
+            "carries": "hosted_allowance_read incoming: always 1, not the request's recipients",
+            "cast": null,
+            "from": "constant 1",
+            "n": 6
+          },
+          {
+            "carries": "hosted_allowance_read marketing",
+            "cast": null,
+            "from": "constant 0",
+            "n": 7
+          },
+          {
+            "carries": "hosted_allowance_read first_week: hostedSendCaps.firstWeek, the policy's caps.firstWeek",
+            "cast": null,
+            "from": "configuration: the code constant EVALUATION.limit (src/standing-model.ts)",
+            "n": 8
+          },
+          {
+            "carries": "hosted_allowance_read headroom: dispatch.dailyHeadroomPercent, the policy's headroom",
+            "cast": null,
+            "from": "configuration: DISPATCH_DAILY_HEADROOM_PERCENT",
+            "n": 9
+          },
+          {
+            "carries": "workspace id again",
+            "cast": "text",
+            "from": "credential result: workspace_id",
+            "n": 10
+          },
+          {
+            "carries": "the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()",
+            "cast": null,
+            "from": "constant: operator-alert:daily_limit:",
+            "n": 11
+          },
+          {
+            "carries": "an interval taken off the database's now() for the date in the job id",
+            "cast": "interval",
+            "from": "constant: 0",
+            "n": 12
+          },
+          {
+            "carries": "the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()",
+            "cast": null,
+            "from": "constant: operator-alert:daily_limit:",
+            "n": 13
+          },
+          {
+            "carries": "an interval taken off the database's now() for the date in the job id",
+            "cast": "interval",
+            "from": "constant: 1 day",
+            "n": 14
+          }
+        ],
+        "when": "dailyLimitAlert (operator/alerts.ts): the same refusal, only with OPERATOR_SLACK_WEBHOOK_URL (and MULTI_TENANT); awaited after limit-notice, best effort"
+      }
+    ],
+    "webhook": "OPERATOR_SLACK_WEBHOOK_URL only decides whether limit-operator-card runs: neither it nor anything derived from it is in a statement or a parameter (checked)"
   },
   "singleSendTail": {
     "admission": "equal to statement-nokey.sql's text after renumbering",

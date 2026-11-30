@@ -21,7 +21,7 @@ import { resolveHostedContentPolicy, formattedSender } from '../src/sending/mime
 import { dispatchWakeKey } from '../src/sending/dispatcher.js';
 import { measureScreen } from '../src/screening/classifier.js';
 import { SingleSendInput, normalizeSender } from '../src/sending/schemas.js';
-import { peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
+import { RISKS, peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
 import { isBuiltinHost } from '../src/domains/builtin-domain.js';
 import { screenSnapshot } from '../src/screening/classifier.js';
 import type { EmailSnapshot } from '../src/db/sending.js';
@@ -85,7 +85,9 @@ type Statement = { name: string; sql: string; params: unknown[] };
 // poolTier: as provider_pool_regions.pool_tier, 'probation', 'trusted' or NULL (067_regional_bindings.sql:4); with legacy_names
 // false, 'trusted' only in us-east-1 and 'probation' only in us-east-2 (its CHECK). region: the connection's (default: the first
 // configured, us-east-2 on prod). failAdmission: the admission statement throws, as a failure inside the admit transaction does.
-type Scenario = { workspace: string; kind: 'shared' | 'byo'; poolTier: string | null; legacyNames: boolean; probation: string | null; region?: string; failAdmission?: boolean };
+type Scenario = { workspace: string; kind: 'shared' | 'byo'; poolTier: string | null; legacyNames: boolean; probation: string | null; region?: string; failAdmission?: boolean;
+  /** The refusal send_admission answers, in the precheck or only in the admission; the eligibility statement's rows; statements that throw. */
+  decision?: { at: 'precheck' | 'admission'; value: J }; ineligible?: { at: 'eligibility' | 'admission'; rows: J[] }; failOn?: string[] };
 const KEY_ID = 'key_hostedfixture', PERMISSIONS = ['send'], DOMAINS: string[] = [];
 const ACCOUNT = (config: Config) => config.platformAccount ?? '000000000000';
 function connectionOf(config: Config, s: Scenario) {
@@ -112,6 +114,8 @@ function nameOf(text: string): string {
   if (text.includes('FROM builtin_domains b WHERE b.workspace_id=') && text.includes('AS own')) return 'builtin-still-sends';
   if (text.includes('FROM workspace_members wm JOIN nightmail_users u')) return 'builtin-recipients';
   if (text.includes('builtin_parent p') && text.includes('AS waiting')) return 'builtin-setup';
+  if (text.includes('INSERT INTO account_notices')) return 'limit-notice';
+  if (text.includes('INSERT INTO jobs(id,type,workspace_id,payload)') && text.includes('hosted_allowance_read')) return 'limit-operator-card';
   throw new Error('A statement of the Hosted send that rust-hosted-fixtures.ts does not know: ' + text.slice(0, 120));
 }
 function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
@@ -121,8 +125,10 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
       const q = dialect.sqlToQuery(query), name = nameOf(q.sql);
       record(name, q.sql, q.params);
       if (s.failAdmission && name.startsWith('admission')) throw new Error('fixture: the admission statement fails');
+      if (s.failOn?.includes(name)) throw new Error('fixture: the ' + name + ' statement fails');
       const connection = connectionOf(config, s), region = connection.region;
       const decided = (policy: J) => {
+        if (s.decision && s.decision.at === (name === 'precheck' ? 'precheck' : 'admission')) return s.decision.value;
         // send_admission refuses an oversize mail on a shared connection after every other rule (501:483-485).
         const item = (policy.mails ?? []).findIndex((m: J) => m.oversize);
         if (item >= 0 && s.kind === 'shared') return { allowed: false, code: 'CONTENT_TOO_LARGE_TO_SCREEN', item, billing: null };
@@ -136,7 +142,8 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
           expires_at: null, revoked_at: null, revoked_via: null, ended: false, max_requests: config.apiRateLimitPerMinute, used: 1 }] };
         case 'claim': return { rows: [{ state: null }] };
         case 'precheck': return { rows: [{ s: decided(policy()), probation: s.probation }] };
-        case 'admission': case 'admission-counted': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, permissions: PERMISSIONS, domains: DOMAINS, used: 0, max_requests: 0, s: decided(policy()), ineligible: null, max_send_rate: 14 }] };
+        case 'admission': case 'admission-counted': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, permissions: PERMISSIONS, domains: DOMAINS, used: 0, max_requests: 0, s: decided(policy()), ineligible: s.ineligible?.at === 'admission' ? s.ineligible.rows : null, max_send_rate: 14 }] };
+        case 'eligibility': return { rows: s.ineligible?.at === 'eligibility' ? s.ineligible.rows : [] };
         case 'screen-calls-settings': return { rows: [{ statement: '0', lock: '0' }] };
         // A built-in sender's workspace: its built-in domain, no domain of its own, every recipient a member, set up.
         case 'builtin-still-sends': return { rows: [{ builtin: (q.params.find(Array.isArray) as string[])[0], own: [] }] };
@@ -153,7 +160,7 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
   return db;
 }
 // ----- A fake classifier ---------------------------------------------------------------------------------------------
-type Answer = { score: number } | { status: number; body?: string } | { fail: 'network' | 'timeout' | 'body-timeout' } | { raw: string };
+type Answer = { score: number } | { status: number; body?: string } | { fail: 'network' | 'timeout' | 'body-timeout' } | { raw: string } | { bytes: Buffer };
 // headers: names lower-cased; headerEntries: [name, value] in the order and casing TypeScript passed them.
 // deadlineMs: the AbortSignal.timeout the request was made with (send() wraps it).
 type Request = { method: string; url: string; headers: Record<string, string>; headerEntries: [string, string][]; body: string; deadlineMs: number | null };
@@ -181,6 +188,7 @@ async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> 
     return new Response(new ReadableStream({ start(controller) { controller.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError')); } }), { status: 200 });
   }
   if ('raw' in answer) return new Response(answer.raw, { status: 200, headers: { 'content-type': 'application/json' } });
+  if ('bytes' in answer) return new Response(new Uint8Array(answer.bytes), { status: 200, headers: { 'content-type': 'application/json' } });
   if ('status' in answer) return new Response(answer.body ?? null, { status: answer.status });
   return Response.json({ answers: { harm: { noul: answer.score } } });
 }
@@ -189,7 +197,9 @@ async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> 
 const TOKEN = 'nm_' + 'a1'.repeat(32), PATH = '/v1/emails/send';
 // logs: the CONTENT_* lines TypeScript logged (deterministic fields only); hashed: every text sha256'd through crypto.subtle (the
 // verdict cache key among them).
-type Run = { status: number; body: string; statements: Statement[]; requests: Request[]; timing: string | null; logs: J[]; hashed: string[] };
+type Run = { status: number; body: string; statements: Statement[]; requests: Request[]; timing: string | null; logs: J[]; hashed: string[];
+  /** Every JSON log line; the response's headers; how many statements had run when app.fetch answered. */
+  lines: J[]; headers: Record<string, string>; statementsAtResponse: number };
 const LOG_KEYS = ['level', 'code', 'classifier', 'model', 'outcome', 'phase', 'httpStatus', 'failoverReason', 'score', 'threshold', 'required', 'window', 'windows', 'message', 'errorType', 'errorMessage'];
 const apps = new Map<Config, ReturnType<typeof createApp>>();
 async function send(config: Config, scenario: Scenario, body: string, key: string | null, answer: typeof answering): Promise<Run> {
@@ -200,22 +210,23 @@ async function send(config: Config, scenario: Scenario, body: string, key: strin
   let app = apps.get(config);
   if (!app) apps.set(config, app = createApp());
   seen.length = 0; answering = answer;
-  const logs: J[] = [], hashed: string[] = [];
-  const restore = instrument(logs, hashed);
+  const logs: J[] = [], hashed: string[] = [], lines: J[] = [];
+  const restore = instrument(logs, hashed, lines);
   try {
     const headers: Record<string, string> = { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key }) };
     const response = await app.fetch(new Request(config.publicUrl + PATH, { method: 'POST', headers, body }), runtime);
-    return { status: response.status, body: await response.text(), statements, requests: [...seen], timing: response.headers.get('server-timing'), logs, hashed };
+    const statementsAtResponse = statements.length;
+    return { status: response.status, body: await response.text(), statements, requests: [...seen], timing: response.headers.get('server-timing'), logs, hashed, lines, headers: Object.fromEntries(response.headers), statementsAtResponse };
   } finally { restore(); }
 }
 /** Swaps in the fake classifier and records the run's deadlines, CONTENT_* log lines and sha256 inputs; returns the undo. */
-function instrument(logs: J[], hashed: string[]) {
+function instrument(logs: J[], hashed: string[], lines: J[] = []) {
   const previous = globalThis.fetch, timeout = AbortSignal.timeout, subtle = crypto.subtle, digestOf = subtle.digest, consoles = { info: console.info, warn: console.warn, error: console.error };
   globalThis.fetch = fakeFetch as typeof fetch;
   AbortSignal.timeout = (ms: number) => { lastDeadline = ms; return timeout.call(AbortSignal, ms); };
   (subtle as J).digest = function (algorithm: J, data: J) { hashed.push(new TextDecoder().decode(data)); return digestOf.call(subtle, algorithm, data); };
   for (const level of ['info', 'warn', 'error'] as const) console[level] = (line: unknown) => {
-    try { const v = JSON.parse(String(line)); if (typeof v.code === 'string' && v.code.startsWith('CONTENT_')) logs.push(Object.fromEntries(LOG_KEYS.filter(k => k in v).map(k => [k, v[k]]))); } catch { /* not a JSON line */ }
+    try { const v = JSON.parse(String(line)); lines.push(v); if (typeof v.code === 'string' && v.code.startsWith('CONTENT_')) logs.push(Object.fromEntries(LOG_KEYS.filter(k => k in v).map(k => [k, v[k]]))); } catch { /* not a JSON line */ }
   };
   return () => { globalThis.fetch = previous; AbortSignal.timeout = timeout; (subtle as J).digest = digestOf; Object.assign(console, consoles); lastDeadline = null; };
 }
@@ -267,6 +278,26 @@ const PLACES: Record<string, (c: Context) => Place[]> = {
   wake: c => [{ carries: "dispatchWakeKey: '<aws account>:<region>' of the admitted mail's connection", from: 'admission result: s.mails[0].connection.aws_account_id and s.mails[0].region', check: is(c.account + ':' + c.region) }],
 };
 PLACES['admission-counted'] = PLACES.admission!;
+// The daily-limit refusal's two statements (LIMIT_STATEMENTS). c.limit: hostedSendCaps.firstWeek and c.account: the headroom percent, as text.
+PLACES['limit-notice'] = c => [
+  { carries: "the notice id: 'ant_' and 32 lower-case hex digits (a random UUID without hyphens)", from: 'random, per statement (core/http.ts id)', check: v => typeof v === 'string' && /^ant_[0-9a-f]{32}$/.test(v) },
+  { carries: 'workspace id', from: 'credential result: workspace_id', check: is(c.workspace) }, { carries: 'kind', from: 'constant: limit_reached', check: is('limit_reached') },
+  { carries: "dedupe_key: 'limit:<workspace id>:<YYYY-MM-DD>', the server clock's UTC date", from: 'credential result: workspace_id, and the server clock', check: v => typeof v === 'string' && v.startsWith('limit:' + c.workspace + ':') && /^\d{4}-\d\d-\d\d$/.test(v.slice(('limit:' + c.workspace + ':').length)) },
+  { carries: 'data: {}', from: 'constant: {}', check: is('{}') }, { carries: 'workspace id again (the condition: graded, a daily limit, not exempt, not paused)', from: 'credential result: workspace_id', check: is(c.workspace) },
+  { carries: 'workspace id again (no such notice in 24 hours)', from: 'credential result: workspace_id', check: is(c.workspace) }, { carries: 'kind again', from: 'constant: limit_reached', check: is('limit_reached') }];
+PLACES['limit-operator-card'] = c => {
+  const key = { carries: "the job id's prefix; the statement appends the workspace id, ':' and the UTC date (YYYYMMDD) of the database's now()", from: 'constant: operator-alert:daily_limit:', check: is('operator-alert:daily_limit:') };
+  const ago = (value: string) => ({ carries: 'an interval taken off the database\'s now() for the date in the job id', from: 'constant: ' + value, check: is(value) });
+  return [key, ago('0'), { carries: 'the job type', from: 'constant: operator.alert', check: is('operator.alert') }, { carries: 'the card kind', from: 'constant: daily_limit', check: is('daily_limit') },
+    { carries: 'hosted_allowance_read wid: workspace id', from: 'credential result: workspace_id', check: is(c.workspace) }, { carries: 'hosted_allowance_read incoming: always 1, not the request\'s recipients', from: 'constant 1', check: is(1) }, { carries: 'hosted_allowance_read marketing', from: 'constant 0', check: is(0) },
+    { carries: 'hosted_allowance_read first_week: hostedSendCaps.firstWeek, the policy\'s caps.firstWeek', from: 'configuration: the code constant EVALUATION.limit (src/standing-model.ts)', check: is(c.limit) },
+    { carries: 'hosted_allowance_read headroom: dispatch.dailyHeadroomPercent, the policy\'s headroom', from: 'configuration: DISPATCH_DAILY_HEADROOM_PERCENT', check: v => String(v) === c.account },
+    { carries: 'workspace id again', from: 'credential result: workspace_id', check: is(c.workspace) }, key, ago('0'), key, ago('1 day')];
+};
+const LIMIT_STATEMENTS: Record<string, string> = {
+  'limit-notice': 'limitReached (auth/notices.ts): a SEND_LIMIT_REACHED refusal of the day window, MULTI_TENANT only; awaited, best effort',
+  'limit-operator-card': 'dailyLimitAlert (operator/alerts.ts): the same refusal, only with OPERATOR_SLACK_WEBHOOK_URL (and MULTI_TENANT); awaited after limit-notice, best effort',
+};
 const castOf = (text: string, n: number) => new RegExp('\\$' + n + '(?![0-9])(::[a-z_]+(?:\\[\\])?)').exec(text)?.[1]?.slice(2) ?? null;
 // The path, in order. when: the condition for it to run at all; tx: the transaction it runs in; worker: where the Worker runs it.
 const MANIFEST: { name: string; step: string; when: string; tx: string | null; worker: string; node: string }[] = [
@@ -330,6 +361,46 @@ async function stageStatements(stage: Stage) {
   if (config.builtinDomain) await record('builtin sender, key', scenario(ws(stage, 'j')), 'hosted-key-j', score(0.01), JSON.stringify({ ...JSON.parse(BODY), from: 'sender@acme.' + config.builtinDomain }));
   return { config, texts, runs };
 }
+const HOOK = 'https://hooks.slack.com/made-up-fixture-webhook';
+/** A daily limit as hosted_allowance answers it (400_new_sender_start.sql hosted_allowance_read's keys): 500 recipients, all used. */
+const allowance = (more: J = {}) => ({ cap: 500, marketingCap: 450, marketingDayCap: 450, used: 500, resetAt: '2026-11-30T10:00:00+00:00', nextChangeAt: '2026-11-30T10:00:00+00:00', marketingHourCap: 125, marketingHourUsed: 0, marketingHourResetAt: '2026-11-29T16:00:00+00:00',
+  pauseReason: null, pendingCapOverride: null, exemptHostedQuotas: false, nextCap: null, nextCapAt: null, marketingHeld: false, marketingHoldReason: null, step: 'ok', ...more });
+const dayLimit = (more: J = {}, incoming = 1) => ({ allowed: false, code: 'SEND_LIMIT_REACHED', window: 'day', reserved: false, allowance: allowance(more), incoming, marketing: 0, billing: null });
+const statusHeaders = (run: Run) => Object.fromEntries(Object.entries(run.headers).filter(([k]) => ['content-type', 'retry-after', 'allow'].includes(k) || k.endsWith('-required-permission')));
+const requestLine = (run: Run) => { const found = run.lines.filter(l => l.event === 'request'); if (found.length !== 1) throw new Error(found.length + ' request log lines.'); return { level: found[0].level, code: found[0].code ?? null, status: found[0].status }; };
+/** The daily-limit refusal: what it answers and the statements its two side effects run, before the response is written. */
+async function limitSideEffects(stage: Stage) {
+  const texts = new Map<string, Statement>(), runs: Record<string, J> = {};
+  let webhookSeen = false, n = 0;
+  const record = async (label: string, webhook: boolean, key: boolean, more: Partial<Scenario> = {}, value: J = dayLimit(), body = BODY) => {
+    const config = loadConfig(stageEnv(stage, webhook ? { OPERATOR_SLACK_WEBHOOK_URL: HOOK } : {}));
+    if ((config.operatorSlackWebhookUrl === HOOK) !== webhook) throw new Error('the webhook setting did not take.');
+    const s = scenario(ws(stage, 'limit', String(n++)), { decision: { at: 'precheck', value }, ...more }), run = await send(config, s, body, key ? 'hosted-limit-' + n : null, score(0.01));
+    for (let turn = 0; turn < 50; turn++) await new Promise<void>(resolve => setImmediate(resolve));
+    if (run.statementsAtResponse !== run.statements.length) throw new Error(label + ': a statement ran after the response.');
+    for (const st of run.statements) if (LIMIT_STATEMENTS[st.name]) {
+      if (st.params.some(v => String(v).includes('hooks.slack') || String(v).includes('made-up-fixture')) || st.sql.includes('hooks.slack')) webhookSeen = true;
+      const before = texts.get(st.name), places = PLACES[st.name]!({ workspace: s.workspace, key: null, hash: '', account: String(config.dispatch.dailyHeadroomPercent), region: '', limit: config.hostedSendCaps.firstWeek });
+      if (before && before.sql !== st.sql) throw new Error(st.name + ' has two texts.');
+      if (places.length !== st.params.length) throw new Error(st.name + ' has ' + st.params.length + ' parameters, described ' + places.length + '.');
+      places.forEach((x, i) => { if (!x.check!(st.params[i])) throw new Error(st.name + ' $' + (i + 1) + ' is not ' + x.carries + ': ' + JSON.stringify(st.params[i])); });
+      texts.set(st.name, st);
+    }
+    runs[label] = { webhook, key, decision: value, body, status: run.status, response: placeheld(run.body, []), headers: statusHeaders(run), sequence: sequence(run), logs: run.lines.filter(l => ['NOTICE_NOT_QUEUED', 'OPERATOR_ALERT_NOT_QUEUED'].includes(l.code)).map(l => ({ level: l.level, code: l.code, kind: l.kind })),
+      requestLog: requestLine(run), ...(more.failOn ? { failing: more.failOn } : {}) };
+  };
+  for (const webhook of [false, true]) for (const key of [false, true]) await record((webhook ? 'webhook' : 'no webhook') + ', ' + (key ? 'key' : 'no key'), webhook, key);
+  await record('webhook, key, limit-notice fails', true, true, { failOn: ['limit-notice'] });
+  await record('webhook, key, limit-operator-card fails', true, true, { failOn: ['limit-operator-card'] });
+  await record('webhook, key, both fail', true, true, { failOn: ['limit-notice', 'limit-operator-card'] });
+  await record('no webhook, no key, limit-notice fails', false, false, { failOn: ['limit-notice'] });
+  await record('webhook, no key, nothing expires (resetAt null)', true, false, {}, dayLimit({ resetAt: null }));
+  await record('webhook, key, more recipients than the limit', true, true, {}, dayLimit({ cap: 1, used: 0, marketingCap: 1, resetAt: null }, 2), JSON.stringify({ ...JSON.parse(BODY), to: ['a@example.net', 'b@example.net'] }));
+  if (webhookSeen) throw new Error('the webhook URL reached a statement.');
+  const same = (a: string, b: string) => JSON.stringify([runs[a].status, runs[a].response, runs[a].headers]) === JSON.stringify([runs[b].status, runs[b].response, runs[b].headers]);
+  for (const label of ['no webhook, no key', 'no webhook, key', 'webhook, no key', 'webhook, key, limit-notice fails', 'webhook, key, limit-operator-card fails', 'webhook, key, both fail']) if (!same(label, 'webhook, key')) throw new Error(label + ' answers differently from webhook, key.');
+  return { texts, runs };
+}
 async function statementFiles(singleNoKey: string) {
   const prod = await stageStatements('prod'), dev = await stageStatements('dev'), differs: string[] = [];
   for (const [name, st] of prod.texts) if (!NOT_OWNED[name] && dev.texts.get(name)?.sql !== st.sql) differs.push(name);
@@ -361,7 +432,24 @@ async function statementFiles(singleNoKey: string) {
       ...placeholders.map(p => '-- $' + p.n + ' ' + (p.cast ? '::' + p.cast : '(no cast: sent as text)')), st.sql].join('\n') + '\n';
     return { name, when, file: 'statements/' + name + '.sql', placeholders };
   });
+  const limits = await limitSideEffects('prod'), limitsDev = await limitSideEffects('dev');
+  const sideEffects = Object.entries(LIMIT_STATEMENTS).map(([name, when]) => {
+    const st = limits.texts.get(name)!, places = PLACES[name]!({ workspace: '', key: null, hash: '', account: '', region: '', limit: 0 });
+    if (limitsDev.texts.get(name)?.sql !== st.sql) throw new Error(name + ' differs between the prod and dev vars.');
+    const placeholders = places.map((x, i) => ({ n: i + 1, cast: castOf(st.sql, i + 1), carries: x.carries, from: x.from }));
+    files[DIR + '/statements/' + name + '.sql'] = ['-- Generated by \'' + COMMAND + "' (in api/) from TypeScript's daily-limit refusal on the production vars; do not edit.",
+      '-- ' + name + ' (a side effect): ' + when + '. Transaction: none (autocommit), before the response is written.',
+      ...placeholders.map(x => '-- $' + x.n + ' ' + (x.cast ? '::' + x.cast : '(no cast: sent as text)') + ': ' + x.carries + ' (from ' + x.from + ')'), st.sql].join('\n') + '\n';
+    return { name, when, file: 'statements/' + name + '.sql', placeholders };
+  });
   files[DIR + '/manifest.json'] = stable({
+    recordedSideEffects: {
+      note: 'a SEND_LIMIT_REACHED refusal of the day window (admission.ts admitted sets limitReachedFor; the hour window, marketing only, does not) runs these in app.onError (app.ts:490-493), awaited one after the other before the response is written, on the Worker and on Node alike; with a key the claim is released first',
+      before: 'checked: every statement of every run below had run when app.fetch answered, and none followed',
+      failure: 'a statement that fails is swallowed: the same 429 is answered, the other one still runs, and one warn line is logged (logs: NOTICE_NOT_QUEUED, OPERATOR_ALERT_NOT_QUEUED)',
+      webhook: 'OPERATOR_SLACK_WEBHOOK_URL only decides whether limit-operator-card runs: neither it nor anything derived from it is in a statement or a parameter (checked)',
+      prodDev: 'identical statement texts with the prod and dev vars (checked)', statements: sideEffects, runs: limits.runs,
+    },
     recordedNotOwned: { note: "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)", statements: notOwned },
     generated: COMMAND + ' (in api/); do not edit',
     configuration: 'the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)',
@@ -371,11 +459,11 @@ async function statementFiles(singleNoKey: string) {
     singleSendTail: { admission: "equal to statement-nokey.sql's text after renumbering", 'admission-counted': 'the same plus the screen_counted CTE (INSERT INTO hosted_screen_hourly), same parameters' },
     prodDev: 'identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)',
     notRecorded: [
-      'SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)',
+      'the jobs the SEND_LIMIT_REACHED side effects queue (account.notify, operator.alert) when they run; the side effects themselves are in recordedSideEffects',
       'a built-in sender\'s pre-queries before the claim (front-door.ts:572-575) are recorded but not owned (recordedNotOwned); not recorded: their refusals (OWN_DOMAIN_VERIFIED, BUILTIN_DOMAIN_RECIPIENT, BUILTIN_DOMAIN_UNSUPPORTED) and awaitBuiltinSetup\'s polling while the domain is set up',
       'the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself',
       'an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new',
-      'every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them',
+      'the decisions send_admission reaches by itself: the fake database answers the refusals it is told to (refusals.json has each one, and the ineligible recipient)',
     ],
   });
   return { files, prod: prod.config, dev: dev.config };
@@ -659,11 +747,23 @@ async function responseTable(prod: Config) {
   for (const [i, r] of RESPONSES.entries()) {
     const run = await send(prod, scenario(ws('response', String(i))), BODY, 'hosted-response-' + i, () => r.answer);
     if (run.requests.length !== 1) throw new Error(r.name + ': ' + run.requests.length + ' classifier requests with Jev alone.');
+    noteBodies(r.name, run, () => 'jev');
     const v = rowsOf(run)?.[0]?.snapshot.screenVerdict ?? null;
     out.push({ name: r.name, answer: r.answer, outcome: outcomeOf(run), verdict: v && { spam: v.spam, model: v.model }, status: run.status, response: placeheld(run.body, (rowsOf(run) ?? []).map(x => x.id)),
       call: callsOf(run), sequence: sequence(run), logs: run.logs });
   }
   return out;
+}
+// The classifier request body of every responses.table, failover.cases and failover.breaker run, by classifier; its length is the
+// call record's request_bytes, request by request.
+const tableBodies: Record<'jev' | 'jevf', Set<string>> = { jev: new Set(), jevf: new Set() };
+function noteBodies(label: string, run: Run, who: (r: Request) => 'jev' | 'jevf') {
+  const calls = callsOf(run);
+  run.requests.forEach((r, i) => { tableBodies[who(r)].add(r.body); if (calls[i]?.request_bytes !== Buffer.byteLength(r.body)) throw new Error(label + ': request_bytes ' + calls[i]?.request_bytes + ' is not the request body\'s length.'); });
+}
+function requestBody() {
+  const one = (which: 'jev' | 'jevf') => { const [body, ...rest] = [...tableBodies[which]]; if (body === undefined || rest.length) throw new Error('the table runs sent ' + (rest.length + 1) + ' ' + which + ' bodies.'); return { body, bytes: Buffer.byteLength(body) }; };
+  return { send: BODY, classifier: { jev: one('jev'), jevf: one('jevf') }, checked: 'every responses.table, failover.cases and failover.breaker run (the resets between them included) sends this body with an Idempotency-Key of its own, and each classifier request it makes is exactly classifier.jev.body or classifier.jevf.body, whose bytes is the call record\'s request_bytes' };
 }
 const PRIMARY_FAILS: { name: string; answer: Answer }[] = [
   { name: 'timeout', answer: { fail: 'timeout' } }, { name: 'body timeout', answer: { fail: 'body-timeout' } }, { name: 'network', answer: { fail: 'network' } },
@@ -673,10 +773,11 @@ const PRIMARY_FAILS: { name: string; answer: Answer }[] = [
 async function failoverTable() {
   // With a JevF key: JevF first (JEV_SCREEN_PRIMARY's default), Jev as its fallback.
   const config = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key' }));
-  const jevf = config.screen!.jevf!.endpoint, who = (r: Request) => r.url === jevf ? 'jevf' : 'jev';
+  const jevf = config.screen!.jevf!.endpoint, who = (r: Request) => r.url === jevf ? 'jevf' as const : 'jev' as const;
   let n = 0;
   const run = async (primary: Answer, backup: Answer = { raw: harm('0.01') }) => {
     const r = await send(config, scenario(ws('failover', String(n++))), BODY, 'hosted-failover-' + n, request => who(request) === 'jevf' ? primary : backup);
+    noteBodies('failover', r, who);
     return { classifiers: r.requests.map(who), outcome: outcomeOf(r), status: r.status, calls: callsOf(r).map(c => c.outcome), callRecords: callsOf(r), logs: r.logs };
   };
   const reset = () => run({ raw: harm('0.01') }); // a JevF success closes the breaker and clears its count
@@ -762,6 +863,16 @@ async function measureClassifierRuns(prod: Config) {
   if (!(await read(lo)) || await read(hi)) throw new Error('the response cap is not between ' + lo + ' and ' + hi + ' bytes');
   while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (await read(mid)) lo = mid; else hi = mid; }
   const responseCapBytes = lo;
+  // The windows of text mail without link signals: the longest text in one request, and how much of it the next one repeats.
+  const letters = (bytes: number) => Array.from({ length: Math.ceil(bytes / 5) }, (_, i) => i.toString(36).padStart(5, 'z')).join('').slice(0, bytes); // no two stretches alike, so a window's place in it is certain
+  const windowsOf = async (text: string) => (await go(prod, () => ok, JSON.stringify({ ...JSON.parse(BODY), text }))).requests.map(r => JSON.parse(r.body).state.email.body as string);
+  let fits = 1000, splits = 60_000;
+  if ((await windowsOf(letters(fits))).length !== 1 || (await windowsOf(letters(splits))).length < 2) throw new Error('the window is not between ' + fits + ' and ' + splits + ' bytes');
+  while (splits - fits > 1) { const mid = (fits + splits) >> 1; if ((await windowsOf(letters(mid))).length === 1) fits = mid; else splits = mid; }
+  const windowBytes = fits, long3 = letters(Math.floor(windowBytes * 3.5)), parts = await windowsOf(long3);
+  const places = parts.map(x => { const i = long3.indexOf(x); if (i < 0 || long3.indexOf(x, i + 1) >= 0) throw new Error('a window is not one place of the text'); return i; });
+  const overlapBytes = one('the overlap', places.slice(1).map((x, i) => places[i]! + parts[i]!.length - x));
+  if (places[0] !== 0 || parts.slice(0, -1).some(x => Buffer.byteLength(x) !== windowBytes) || places.at(-1)! + parts.at(-1)!.length !== long3.length || parts.length < 4) throw new Error('the windows do not cover the text');
   // The breaker and the verdict cache, on a frozen clock moved by hand.
   const realNow = Date.now;
   let at = realNow() + 1e9;
@@ -803,6 +914,7 @@ async function measureClassifierRuns(prod: Config) {
     if (entries < 1 || entries >= CAP) throw new Error('the verdict cache size is not under ' + CAP + ': ' + entries);
     return { jevUrl, jevfUrl, withJevf, numbers: {
       primaryDeadlineMs: { jevAlone, jevfFirst, jevFirst }, fallbackDeadlineMs: { jev: jevAfter, jevf: jevfAfter },
+      windowBytes, overlapBytes, measuredByWindows: 'windowBytes: the longest text (ASCII, text-only mail, so no link signals) sent as one request (binary search); overlapBytes: how many bytes of each window of a text 3.5 windows long the next one repeats, found by place in a text no two stretches of which are alike; every window but the last is exactly windowBytes and together they cover the text. Multi-byte text may make a window a few bytes shorter (a window ends, and the next begins, on a character)',
       windowConcurrency, failoverConcurrency: { jevAsFallback, jevfAsFallback }, responseCapBytes,
       breaker: { failuresToOpen, cooldownMs }, verdictCache: { ttlMs, entries },
       measuredBy: 'runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests held unanswered at once by a barrier that releases them only once no request has arrived for 50 event-loop turns (a 60,000-byte mail; no clock); responseCapBytes the longest answer body still read (binary search); the breaker\'s failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache\'s shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones',
@@ -831,8 +943,222 @@ function requestFacts(m: Awaited<ReturnType<typeof measureClassifier>>) {
   }));
   return { questions, questionsJson, classifiers, checked: 'every classifier request of this generation carries exactly questionsJson and its classifier\'s configured model, at sent.url with sent.headerNames' };
 }
+// ----- 5. How TypeScript reads an answer (classifier.json responses.parse) ------------------------------------------------
+// Each body is the HTTP 200 answer of a real run (Jev alone). A body is text (its UTF-8 bytes), bytes, or a recipe (pieces, each
+// text repeated), which every body over 2 KiB must be.
+type Piece = [text: string, times: number];
+type ParseRow = { name: string; body: string | Buffer | Piece[] };
+const bytesOf = (body: ParseRow['body']) => typeof body === 'string' ? Buffer.from(body) : Array.isArray(body) ? Buffer.concat(body.map(([text, times]) => Buffer.from(text.repeat(times)))) : body;
+/** The exact decimal digits of k / 2^e, for 0 <= k / 2^e < 10 (the rounding rows' halfway points). */
+function exactDecimal(k: bigint, e: number) { const digits = (k * 5n ** BigInt(e)).toString().padStart(e + 1, '0'); return digits.slice(0, digits.length - e) + '.' + digits.slice(digits.length - e); }
+function parseRows(): ParseRow[] {
+  // Two groups may reach the same bytes: the first name stays.
+  const rows: ParseRow[] = [], had = new Set<string>(), add = (name: string, body: ParseRow['body']) => { const hex = bytesOf(body).toString('hex'); if (!had.has(hex)) { had.add(hex); rows.push({ name, body }); } };
+  const raw = (...parts: (string | number[])[]) => Buffer.concat(parts.map(x => typeof x === 'string' ? Buffer.from(x) : Buffer.from(x)));
+  const V = harm('0.1'), K = '"answers":{"harm":{"noul":0.1}}', beside = (x: string) => '{' + x + ',' + K + '}', value = (s: string) => beside('"x":' + s);
+  // Whitespace: space, tab, LF and CR only.
+  const everywhere = (c: string) => ['{', '"answers"', ':', '{', '"harm"', ':', '{', '"noul"', ':', '0.1', '}', '}', ',', '"a"', ':', '[', '1', ',', 'null', ']', '}'].map(t => c + t).join('') + c;
+  const between = (c: string) => '{"answers"' + c + ':' + c + '{"harm":{"noul":' + c + '0.1' + c + '}}' + c + '}';
+  for (const [n, c] of [['space', ' '], ['tab', '\t'], ['LF', '\n'], ['CR', '\r'], ['CRLF', '\r\n']] as const) {
+    add('whitespace: ' + n + ' before the text', c + V); add('whitespace: ' + n + ' after the text', V + c); add('whitespace: ' + n + ' between some tokens', between(c)); add('whitespace: ' + n + ' between all tokens', everywhere(c));
+  }
+  for (const [n, c] of [['VT', '\v'], ['FF', '\f'], ['NUL', '\0'], ['BS', '\b'], ['ESC', '\u001b'], ['U+0085', '\u0085'], ['NBSP', '\u00a0'], ['U+1680', '\u1680'], ['U+2003', '\u2003'], ['U+200B', '\u200b'], ['U+2028', '\u2028'], ['U+2029', '\u2029'], ['U+3000', '\u3000'], ['U+FEFF (a UTF-8 BOM)', '\ufeff']] as const) {
+    add('whitespace: ' + n + ' before the text', c + V); add('whitespace: ' + n + ' after the text', V + c); add('whitespace: ' + n + ' between tokens', between(c));
+  }
+  add('whitespace: 1,000 spaces before and after', [[' ', 1000], [V, 1], [' ', 1000]]);
+  add('BOM: then a space', '\ufeff ' + V); add('BOM: after a space', ' \ufeff' + V); add('BOM: two', '\ufeff\ufeff' + V); add('BOM: alone', '\ufeff');
+  add('BOM: UTF-16LE text with its BOM', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(V, 'utf16le')])); add('BOM: UTF-16LE text without one', Buffer.from(V, 'utf16le'));
+  add('BOM: UTF-16BE text with its BOM', Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(V, 'utf16le').swap16()])); add('BOM: the first two bytes only', raw([0xef, 0xbb], V));
+  // Trailing data; empty bodies; top-level values.
+  for (const t of ['x', ',', '}', ']', '{}', ' {}', V, '\n' + V, ' null', '0', '"', ';', '//', '/**/', '\0', ' \n\t\r x']) add('trailing: ' + JSON.stringify(t === V ? 'the same text' : t === '\n' + V ? 'LF and the same text' : t), V + t);
+  add('trailing: all four whitespace characters', V + ' \t\r\n');
+  for (const t of ['', ' ', '\t', '\n', '\r', ' \t\r\n ', '\0', '\u00a0']) add('empty: ' + JSON.stringify(t), t);
+  for (const t of ['null', 'true', 'false', '0', '0.1', '-1', '1e400', '""', '"0.1"', '"answers"', '[]', '{}', '[0.1]', '[' + V + ']', '[1,' + V + ']', '[' + V + ',' + V + ']', '[["answers",{"harm":{"noul":0.1}}]]', '{"harm":{"noul":0.1}}', '{"noul":0.1}', JSON.stringify(V), 'nul', 'nulll', 'NULL', 'True', 'tru', 'undefined', 'NaN', 'Infinity', '(' + V + ')', 'a', '{', '}', '[', ']', '"', ':', ',', '-', '()']) add('top level: ' + t, t);
+  // Duplicate keys: the last one wins, at every level.
+  const ANS = '"answers":{"harm":{"noul":0.1}}', H = '"harm":{"noul":0.1}', N = '"noul":0.1';
+  for (const [n, t] of [
+    ['answers: 0.1 then 0.2', '{' + ANS + ',"answers":{"harm":{"noul":0.2}}}'], ['answers: valid first, then 1', '{' + ANS + ',"answers":1}'], ['answers: 1, then valid', '{"answers":1,' + ANS + '}'],
+    ['answers: valid first, then null', '{' + ANS + ',"answers":null}'], ['answers: null, then valid', '{"answers":null,' + ANS + '}'], ['answers: valid first, then {}', '{' + ANS + ',"answers":{}}'],
+    ['answers: {}, then valid', '{"answers":{},' + ANS + '}'], ['answers: not merged', '{' + ANS + ',"answers":{"other":1}}'], ['answers: three, the last valid', '{"answers":1,"answers":[],' + ANS + '}'],
+    ['answers: the second one escaped', '{' + ANS + ',"\\u0061nswers":{"harm":{"noul":0.3}}}'], ['answers: the first one escaped', '{"\\u0061nswers":{"harm":{"noul":0.3}},' + ANS + '}'], ['answers: the second one in another case', '{' + ANS + ',"Answers":1}'],
+    ['harm: 0.1 then 0.2', '{"answers":{' + H + ',"harm":{"noul":0.2}}}'], ['harm: valid first, then null', '{"answers":{' + H + ',"harm":null}}'], ['harm: null, then valid', '{"answers":{"harm":null,' + H + '}}'],
+    ['harm: valid first, then {}', '{"answers":{' + H + ',"harm":{}}}'], ['harm: a number, then valid', '{"answers":{"harm":5,' + H + '}}'], ['harm: the second one escaped', '{"answers":{' + H + ',"h\\u0061rm":{"noul":0.3}}}'],
+    ['noul: 0.1 then 0.2', '{"answers":{"harm":{' + N + ',"noul":0.2}}}'], ['noul: valid first, then "0.1"', '{"answers":{"harm":{' + N + ',"noul":"0.1"}}}'], ['noul: "0.1", then valid', '{"answers":{"harm":{"noul":"0.1",' + N + '}}}'],
+    ['noul: valid first, then 2', '{"answers":{"harm":{' + N + ',"noul":2}}}'], ['noul: 1e400, then valid', '{"answers":{"harm":{"noul":1e400,' + N + '}}}'], ['noul: valid first, then 1e400', '{"answers":{"harm":{' + N + ',"noul":1e400}}}'],
+    ['noul: null, then valid', '{"answers":{"harm":{"noul":null,' + N + '}}}'], ['noul: valid first, then null', '{"answers":{"harm":{' + N + ',"noul":null}}}'], ['noul: the second one escaped', '{"answers":{"harm":{' + N + ',"nou\\u006c":0.3}}}'],
+    ['noul: three, the last valid', '{"answers":{"harm":{"noul":true,"noul":[],' + N + '}}}'],
+    ['model: two, the last wins', '{"model":"first","model":"second",' + K + '}'], ['model: valid, then 1', '{"model":"first","model":1,' + K + '}'], ['model: 1, then valid', '{"model":1,"model":"second",' + K + '}'],
+    ['an unrelated key', '{"x":1,"x":2,' + K + '}'], ['__proto__ twice', '{"__proto__":null,"__proto__":1,' + K + '}'],
+  ] as const) add('duplicate key: ' + n, t);
+  // Key names.
+  for (const [n, t] of [
+    ['answers with \\u0061', '{"\\u0061nswers":{"harm":{"noul":0.1}}}'], ['answers all escaped', '{"\\u0061\\u006e\\u0073\\u0077\\u0065\\u0072\\u0073":{"harm":{"noul":0.1}}}'], ['harm with \\u0068', '{"answers":{"\\u0068arm":{"noul":0.1}}}'],
+    ['noul with \\u006C (upper hex)', '{"answers":{"harm":{"nou\\u006C":0.1}}}'], ['noul with \\u006c (lower hex)', '{"answers":{"harm":{"nou\\u006c":0.1}}}'], ['all three escaped', '{"answer\\u0073":{"har\\u006d":{"\\u006eoul":0.1}}}'],
+    ['Answers', '{"Answers":{"harm":{"noul":0.1}}}'], ['ANSWERS', '{"ANSWERS":{"harm":{"noul":0.1}}}'], ['Harm', '{"answers":{"Harm":{"noul":0.1}}}'], ['Noul', '{"answers":{"harm":{"Noul":0.1}}}'],
+    ['answers with a trailing space', '{"answers ":{"harm":{"noul":0.1}}}'], ['answers with a leading space', '{" answers":{"harm":{"noul":0.1}}}'], ['harm with a trailing space', '{"answers":{"harm ":{"noul":0.1}}}'], ['noul with a trailing space', '{"answers":{"harm":{"noul ":0.1}}}'],
+    ['noul with a trailing NUL escape', '{"answers":{"harm":{"noul\\u0000":0.1}}}'], ['answers with U+200B', '{"answers\u200b":{"harm":{"noul":0.1}}}'], ['answers with a fullwidth a', '{"\uff41nswers":{"harm":{"noul":0.1}}}'],
+    ['answers with a solidus escape', '{"answers\\/":{"harm":{"noul":0.1}}}'], ['an empty key beside', '{"":1,' + K + '}'], ['answers.harm as one key', '{"answers.harm":{"noul":0.1}}'],
+    ['answers, harm and noul at the wrong levels', '{"harm":{"answers":{"noul":0.1}}}'],
+  ] as const) add('key: ' + n, t);
+  for (const k of ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'toJSON', 'length', 'hasOwnProperty']) {
+    add('key: ' + k + ' beside answers', '{"' + k + '":1,' + K + '}'); add('key: ' + k + ' beside harm', '{"answers":{"' + k + '":{"noul":0.2},"harm":{"noul":0.1}}}'); add('key: ' + k + ' beside noul', '{"answers":{"harm":{"' + k + '":0.2,"noul":0.1}}}');
+    add('key: ' + k + ' holding the answer at the top', '{"' + k + '":{"answers":{"harm":{"noul":0.1}}}}'); add('key: ' + k + ' holding harm', '{"answers":{"' + k + '":{"harm":{"noul":0.1}}}}'); add('key: ' + k + ' holding noul', '{"answers":{"harm":{"' + k + '":{"noul":0.1}}}}');
+  }
+  // Shapes.
+  for (const t of ['null', 'undefined', 'true', 'false', '1', '"harm"', '""', '[]', '{}', '["x"]', '["harm"]', '[{"harm":{"noul":0.1}}]', '[["harm",{"noul":0.1}]]']) add('answers is ' + t, '{"answers":' + t + '}');
+  for (const t of ['null', 'undefined', 'true', '0.1', '"x"', '"noul"', '[]', '[0.1]', '{}', '[{"noul":0.1}]']) add('harm is ' + t, '{"answers":{"harm":' + t + '}}');
+  for (const t of ['"0.1"', '""', '"NaN"', 'null', 'true', 'false', '[]', '[0.1]', '{}', '{"noul":0.1}', '{"valueOf":0.1}', 'undefined']) add('noul is ' + t, harm(t));
+  // Numbers.
+  const valid = ['0', '-0', '0.0', '-0.0', '0e0', '-0e0', '0E+5', '0e400', '-0e400', '0e-400', '0.0e99999999999999999999', '1', '1.0', '1.00', '1E0', '1e0', '1e+0', '1e-0', '1e00', '1e000000000000000000000', '10e-1', '0.1e1', '0.01E2', '100000e-5', '1.0000000000000001', '1.0000000000000002', '1.00000000000000011', '1.00000000000000012', '0.9999999999999999', '0.99999999999999994', '0.99999999999999995', '0.3', '0.1', '1e-1', '0.30000000000000004', '3e-1',
+    '0.7', '0.70', '0.700000', '7e-1', '7E-1', '7.0e-1', '70e-2', '0.07e1', '0.007e+2', '700e-3', '7000000000000000000000e-22', '0.7000000000000001', '0.70000000000000001', '0.6999999999999999', '0.69999999999999995559', '0.70000000000000001110', '0.7000000000000000666', '0.69999999999999990', '0.5', '0.50', '5e-1', '50e-2', '0.05e1', '0.5000000000000001', '0.49999999999999994', '0.50000000000000001', '0.499999999999999999999',
+    '1e-400', '-1e-400', '1e-324', '2e-324', '2.4703282292062327e-324', '2.4703282292062328e-324', '3e-324', '5e-324', '4.9e-324', '-5e-324', '2.2250738585072011e-308', '2.2250738585072014e-308', '2.225073858507201e-308', '1e-99999999999999999999', '1.7976931348623157e308', '1.7976931348623159e308', '1e308', '1e309', '1e400', '-1e400', '1e99999999999999999999', '2', '-1', '-0.1', '1.1', '123456789012345678901234567890', '1e-5', '0.000001', '1e-7', '1.5e-10', '0.123456789012345678901234567890'];
+  const bad = ['01', '00', '00.5', '-01', '-00', '+0.1', '+1', '.5', '-.5', '5.', '0.', '1.e1', '0.e1', '1e', '1e+', '1e-', '1E', '1e1.0', '1e 1', '1 e1', '0. 1', '- 0.1', '--0.1', '0x1', '0X0', '0b1', '0o1', '0x0.8p0', '1_0', '0,1', '0.1f', '1n', 'Infinity', '-Infinity', 'NaN', '-NaN', '-', '-a', '0..1', '0.1.2', '\uff10', '\u0660', '1\u00a0', '1e\u0661'];
+  for (const n of [...valid, ...bad]) add('number: ' + JSON.stringify(n).slice(1, -1), harm(n));
+  const dec = (digits: number, lead: string, fill: string) => lead + fill.repeat(digits - (lead.length - 2));
+  add('number: 0.7 with 400 digits (zeros)', harm(dec(400, '0.7', '0'))); add('number: 0.7 with 400 digits (0.69…9)', harm(dec(400, '0.6', '9'))); add('number: 400 nines after the point', harm(dec(400, '0.', '9'))); add('number: 400 zeros then 1', harm('0.' + '0'.repeat(400) + '1'));
+  add('number: 400 zeros then 1, brought back by e401', harm('0.' + '0'.repeat(400) + '1e401')); add('number: 1 and 400 zeros, brought back by e-400', harm('1' + '0'.repeat(400) + 'e-400')); add('number: 1 and 400 zeros', harm('1' + '0'.repeat(400))); add('number: 400 leading zeros', harm('0'.repeat(400) + '.7'));
+  // Exact values and halfway points of doubles (ties to even), and one unit in the 400th digit off them.
+  // (e, below: the doubles' spacing above and below is 2^-e and 2^-below; a power of two has the finer spacing below it.)
+  for (const [n, x, e, below2] of [['0.7', 0.7, 53, 53], ['0.5', 0.5, 53, 54], ['0.1', 0.1, 56, 56], ['1', 1, 52, 53], ['0.6999999999999999', 0.6999999999999999, 53, 53]] as const) {
+    const m = BigInt(x * 2 ** e), up = exactDecimal(2n * m + 1n, e + 1), down = exactDecimal(2n * BigInt(x * 2 ** below2) - 1n, below2 + 1), long = (t: string) => t + '0'.repeat(400 - (t.length - 2));
+    const below = (t: string) => { const digits = (BigInt(long(t).replace('.', '')) - 1n).toString().padStart(401, '0'); return digits.slice(0, -400) + '.' + digits.slice(-400); };
+    add('number: the exact digits of ' + n, harm(exactDecimal(m, e))); add('number: halfway above ' + n, harm(up)); add('number: halfway above ' + n + ', 400 digits, one more', harm(long(up).slice(0, -1) + '1')); add('number: halfway above ' + n + ', 400 digits, one less', harm(below(up)));
+    add('number: halfway below ' + n, harm(down)); add('number: halfway below ' + n + ', 400 digits, one more', harm(long(down).slice(0, -1) + '1')); add('number: halfway below ' + n + ', 400 digits, one less', harm(below(down)));
+  }
+  // Numbers beside the score.
+  for (const n of ['1e400', '-1e400', '1e-400', '-1e-400', '1e99999999999999999999', '[1e400]', '{"y":1e400}', '123456789012345678901234567890', '18446744073709551616', '-9223372036854775809', '-0', '01', '1.', '+1', 'NaN', '-']) add('number beside: ' + n, value(n));
+  // Strings: escapes, control characters, surrogates.
+  for (const [n, s] of [['\\"', '\\"'], ['\\\\', '\\\\'], ['\\/', '\\/'], ['\\b', '\\b'], ['\\f', '\\f'], ['\\n', '\\n'], ['\\r', '\\r'], ['\\t', '\\t'], ['all eight', '\\"\\\\\\/\\b\\f\\n\\r\\t'], ['\\u00e9', '\\u00e9'], ['\\u00E9', '\\u00E9'], ['\\uABCD', '\\uABCD'], ['\\uabCd', '\\uabCd'], ['\\u0000', '\\u0000'], ['\\u001f', '\\u001f'], ['\\u0022', '\\u0022'], ['\\u005c', '\\u005c'], ['\\u2028', '\\u2028'], ['\\ufeff', '\\ufeff'], ['\\uffff', '\\uffff'], ['\\ufdd0', '\\ufdd0'],
+    ['a short \\u12', '\\u12'], ['\\u', '\\u'], ['\\u123', '\\u123'], ['\\u12g4', '\\u12g4'], ['\\u 123', '\\u 123'], ['\\u+123', '\\u+123'], ['\\u-123', '\\u-123'], ['\\u{41}', '\\u{41}'], ['\\U0041', '\\U0041'], ['\\x41', '\\x41'], ["\\'", "\\'"], ['\\a', '\\a'], ['\\v', '\\v'], ['\\0', '\\0'], ['\\1', '\\1'], ['\\ and a space', '\\ '], ['\\ and a newline', '\\\n'], ['\\N', '\\N'], ['a lone \\ at the end', '\\'],
+    ['\\u with fullwidth digits', '\\u\uff10\uff10\uff14\uff11']] as const) add('string: ' + n, value('"' + s + '"'));
+  for (const [n, s] of [['0x00', '\0'], ['0x01', '\u0001'], ['a tab', '\t'], ['a newline', '\n'], ['a CR', '\r'], ['0x1f', '\u001f'], ['0x20 (a space)', ' '], ['0x7f', '\u007f'], ['U+0080', '\u0080'], ['U+0085', '\u0085'], ['U+00A0', '\u00a0'], ['U+2028', '\u2028'], ['U+2029', '\u2029'], ['U+FEFF', '\ufeff'], ['U+FFFD', '\ufffd'], ['U+FFFF', '\uffff'], ['U+1F600', '\u{1f600}'], ['U+10FFFF', '\u{10ffff}'], ["a single quote", "'"], ['a solidus', '/']] as const) {
+    add('string: raw ' + n, value('"a' + s + 'b"')); if (['0x00', '0x01', 'a tab', 'a newline', 'U+2028'].includes(n)) add('string: raw ' + n + ' in a key', beside('"a' + s + 'b":1'));
+  }
+  for (const [n, s] of [['a lone high', '\\ud83d'], ['a lone low', '\\ude00'], ['a reversed pair', '\\ude00\\ud83d'], ['two highs', '\\ud83d\\ud83d'], ['a high then a letter', '\\ud83dx'], ['a high then \\n', '\\ud83d\\n'], ['a high then \\u0041', '\\ud83d\\u0041'], ['a high, then a pair', '\\ud83d\\ud83d\\ude00'], ['a pair, then a low', '\\ud83d\\ude00\\ude00'], ['a valid pair', '\\ud83d\\ude00'], ['a valid pair, upper hex', '\\uD83D\\uDE00'], ['the last pair', '\\udbff\\udfff'], ['a high and a truncated low', '\\ud83d\\ude0'], ['a high at the end, unterminated', '\\ud83d']] as const) {
+    const end = n.endsWith('unterminated') ? '' : '"';
+    add('surrogates: ' + n + ' in a value', value('"' + s + end)); add('surrogates: ' + n + ' in model', beside('"model":"jev' + s + end)); add('surrogates: ' + n + ' in a key', beside('"' + s + end + ':1'));
+  }
+  add('surrogates: a lone high in a key beside noul', '{"answers":{"harm":{"\\ud83d":1,"noul":0.1}}}'); add('surrogates: two different lone highs as keys', beside('"\\ud83d":1,"\\ud83e":2')); add('surrogates: answers and a lone low in the key', '{"answers\\ude00":{"harm":{"noul":0.1}}}'); add('surrogates: a lone high in an array', value('["\\ud800"]'));
+  // Invalid UTF-8: Buffer.toString reads each maximal ill-formed part as U+FFFD.
+  for (const [n, b] of [['a lone 0x80', [0x80]], ['a lone 0xBF', [0xbf]], ['0xFF', [0xff]], ['0xFE', [0xfe]], ['0xC3 alone', [0xc3]], ['a truncated three-byte sequence', [0xe2, 0x82]], ['a truncated four-byte sequence', [0xf0, 0x9f, 0x98]], ['an overlong /', [0xc0, 0xaf]], ['an overlong NUL', [0xc0, 0x80]], ['an overlong quote', [0xc0, 0xa2]], ['an overlong three-byte', [0xe0, 0x80, 0xaf]], ['a CESU-8 high surrogate', [0xed, 0xa0, 0xbd]], ['a CESU-8 pair', [0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]], ['past U+10FFFF', [0xf4, 0x90, 0x80, 0x80]], ['a five-byte sequence', [0xf8, 0x88, 0x80, 0x80, 0x80]]] as const) {
+    add('UTF-8: ' + n + ' in a string', raw('{"x":"a', [...b], 'b",' + K + '}')); add('UTF-8: ' + n + ' as a key', raw('{"', [...b], '":1,' + K + '}')); add('UTF-8: ' + n + ' between tokens', raw('{', [...b], K + '}'));
+  }
+  for (const [n, b] of [['a lone 0x80', [0x80]], ['a truncated sequence', [0xe2, 0x82]]] as const) {
+    add('UTF-8: ' + n + ' at the start', raw([...b], V)); add('UTF-8: ' + n + ' at the end', raw(V, [...b])); add('UTF-8: ' + n + ' in model', raw('{"model":"jev', [...b], '",' + K + '}')); add('UTF-8: ' + n + ' before the closing quote of model', raw('{"model":"', [...b], '",' + K + '}'));
+    add('UTF-8: ' + n + ' in the answers key', raw('{"answers', [...b], '":{"harm":{"noul":0.1}}}')); add('UTF-8: ' + n + ' in the score', raw('{"answers":{"harm":{"noul":0.', [...b], '1}}}'));
+  }
+  add('UTF-8: two ill-formed keys that become the same key', raw('{"', [0x80], '":1,"', [0xff], '":2,' + K + '}')); add('UTF-8: a Latin-1 e acute in a string', raw('{"x":"caf', [0xe9], '",' + K + '}')); add('UTF-8: valid two, three and four bytes', value('"\u00e9\u20ac\u{1f600}"'));
+  // The model the verdict names.
+  for (const [n, t] of [['absent', null], ['a valid name', '"jev-2026.11"'], ['every class of character', '"aZ09._:/-"'], ['one character', '"a"'], ['100 characters', '"' + 'm'.repeat(100) + '"'], ['101 characters', '"' + 'm'.repeat(101) + '"'], ['empty', '""'], ['a space', '"jev 2"'], ['a trailing newline escape', '"jev\\n"'], ['a leading newline escape', '"\\njev"'], ['an @', '"jev@2"'], ['a plus', '"jev+2"'], ['a tilde', '"jev~"'], ['a comma', '"jev,2"'], ['a backslash', '"jev\\\\2"'], ['an e acute', '"j\u00e9v"'], ['a Cyrillic e', '"j\u0435v"'], ['a fullwidth digit', '"jev\uff11"'], ['the Kelvin sign', '"\u212a"'], ['a long s', '"\u017f"'], ['U+0000 escape', '"jev\\u0000"'], ['a number', '1'], ['null', 'null'], ['true', 'true'], ['an array', '["jev"]'], ['an object', '{"toString":"jev"}'],
+    ['an escaped valid name', '"\\u006aev-latest"'], ['a valid name all escaped', '"\\u006a\\u0065\\u0076"'], ['an escaped solidus', '"a\\/b"'], ['an escaped character outside the pattern', '"jev\\u0020"'], ['100 characters, escaped', '"' + '\\u006d'.repeat(100) + '"'], ['101 characters, escaped', '"' + '\\u006d'.repeat(101) + '"'], ['only dots', '"..."'], ['__proto__', '"__proto__"'], ['undefined', 'undefined']] as const)
+    add('model: ' + n, t === null ? '{' + K + '}\n\n' : beside('"model":' + t));
+  add('model: after the answers', '{' + K + ',"model":"later"}'); add('model: key escaped', beside('"mod\\u0065l":"escaped"')); add('model: Model', beside('"Model":"jev-2"')); add('model: inside answers', '{"answers":{"model":"inner","harm":{"noul":0.1}}}'); add('model: valid, the score invalid', '{"model":"jev-2","answers":{"harm":{"noul":2}}}');
+  // Structure.
+  for (const [n, t] of [
+    ['a trailing comma in the top object', '{' + K + ',}'], ['a trailing comma in harm', '{"answers":{"harm":{"noul":0.1,}}}'], ['a trailing comma in an array', value('[1,]')], ['a leading comma in the object', '{,' + K + '}'], ['a leading comma in an array', value('[,1]')], ['two commas in the object', '{"x":1,,' + K + '}'], ['two commas in an array', value('[1,,2]')], ['only a comma in an array', value('[,]')], ['only a comma in an object', value('{,}')],
+    ['a missing colon', '{"answers"{"harm":{"noul":0.1}}}'], ['two colons', '{"answers"::{"harm":{"noul":0.1}}}'], ['a missing comma in the object', '{"x":1 ' + K + '}'], ['a missing comma in an array', value('[1 2]')], ['a key without a value', '{"x",' + K + '}'], ['a key and colon without a value', '{"x":,' + K + '}'], ['a colon in an array', value('[1:2]')], ['an equals sign', '{"answers"={"harm":{"noul":0.1}}}'], ['a semicolon', '{"x":1;' + K + '}'],
+    ['single-quoted keys', "{'answers':{'harm':{'noul':0.1}}}"], ['a single-quoted value', value("'a'")], ['backticks', value('\u0060a\u0060')], ['an unquoted key', '{answers:{"harm":{"noul":0.1}}}'], ['an unquoted noul', '{"answers":{"harm":{noul:0.1}}}'], ['a number as a key', '{1:1,' + K + '}'], ['null as a key', '{null:1,' + K + '}'], ['an array as a key', '{[]:1,' + K + '}'],
+    ['a line comment', '{//x\n' + K + '}'], ['a block comment', '{/*x*/' + K + '}'], ['a hash comment', '{#x\n' + K + '}'], ['a comment before the text', '/**/' + V], ['a comment after the score', '{"answers":{"harm":{"noul":0.1/**/}}}'],
+    ['an unterminated string', '{"x":"a,' + K + '}'], ['an unterminated key', '{"x:1'], ['an unterminated top object', V.slice(0, -1)], ['two objects unterminated', V.slice(0, -2)], ['an unterminated array', value('[1')], ['cut after the colon', '{"answers":'], ['cut in the score', '{"answers":{"harm":{"noul":0.'], ['cut after the score', '{"answers":{"harm":{"noul":0.1'], ['cut in null', value('nul').slice(0, 8)],
+    ['a bracket for a brace', '{"answers":{"harm":{"noul":0.1]}}'], ['a brace for a bracket', value('[1}')], ['an extra closing brace inside', '{"answers":{"harm":{"noul":0.1}}},"x":1}'], ['parentheses', value('(1)')], ['a regex', value('/a/')], ['two values', '{"answers":{"harm":{"noul":0.1 0.2}}}'], ['adjacent strings', value('"a""b"')], ['literals in another case', value('TRUE')], ['literals run together', value('truefalse')], ['true, false and null beside', value('[true,false,null]')], ['empty object and array beside', value('[{},[],""]')], ['a spread', value('[...[]]')], ['undefined beside', value('undefined')], ['NaN in an array', value('[NaN]')],
+    [')]}\' prefix', ")]}'\n" + V], ['a JSON text sequence (RS)', '\u001e' + V], ['a data: prefix', 'data: ' + V], ['two lines of JSON', V + '\n{}'],
+  ] as const) add('structure: ' + n, t);
+  // Nesting. A level of objects ({"":…}) is 5 bytes, so 10,000 do not fit the 32,768-byte cap and 5,000 stand in.
+  for (const n of [10, 127, 128, 129, 1000, 10_000]) {
+    add('nesting: ' + n + ' arrays beside the answer', [['{"x":', 1], ['[', n], [']', n], [',' + K + '}', 1]]); add('nesting: ' + n + ' arrays after the answer', [['{' + K + ',"x":', 1], ['[', n], [']', n], ['}', 1]]); add('nesting: ' + n + ' arrays around the answer', [['[', n], [V, 1], [']', n]]); add('nesting: ' + n + ' arrays, one not closed', [['{"x":', 1], ['[', n], [']', n - 1], [',' + K + '}', 1]]); add('nesting: ' + n + ' arrays never closed', [['[', n]]);
+    add('nesting: ' + n + ' arrays in all, the object among them, beside the answer', [['{"x":', 1], ['[', n - 1], [']', n - 1], [',' + K + '}', 1]]);
+    const k = Math.min(n, 5000);
+    add('nesting: ' + k + ' objects beside the answer', [['{"x":', 1], ['{"":', k], ['1', 1], ['}', k], [',' + K + '}', 1]]); add('nesting: ' + k + ' objects around the answer', [['{"":', k], [V, 1], ['}', k]]);
+    if (n <= 1000) add('nesting: ' + n + ' answers objects, the innermost one the answer', [['{"answers":', n], ['{"harm":{"noul":0.1}}', 1], ['}', n]]);
+    add('nesting: ' + n + ' arrays as noul', [['{"answers":{"harm":{"noul":', 1], ['[', n], [']', n], ['}}}', 1]]);
+  }
+  add('nesting: 2,000 arrays, then a trailing comma', [['{"x":', 1], ['[', 2000], ['1,', 1], [']', 2000], [',' + K + '}', 1]]); add('nesting: 2,000 arrays and an object mixed', [['{"x":', 1], ['[{"":', 2000], ['0', 1], ['}]', 2000], [',' + K + '}', 1]]); add('nesting: 10,000 siblings, not nested', [['{"x":[', 1], ['[],', 9999], ['[]', 1], ['],' + K + '}', 1]]);
+  // The deepest the cap allows, beside and around a valid answer, and unterminated openings filling it.
+  const CAP = 32_768, room = (around: string, open: string, close: string) => Math.floor((CAP - Buffer.byteLength(around)) / (open.length + close.length));
+  const side = '{"x":,' + K + '}', deepest = (open: string, inner: string) => ({ beside: room(side + inner, open, open === '[' ? ']' : '}'), around: room(V, open, open === '[' ? ']' : '}') });
+  for (const [what, open, close, inner] of [['arrays', '[', ']', ''], ['objects', '{"":', '}', '0'], ['objects with a one-letter key', '{"a":', '}', '0']] as const) {
+    const d = deepest(open, inner);
+    add('nesting: ' + d.beside + ' ' + what + ' beside the answer, the most the cap allows', [['{"x":', 1], [open, d.beside], [inner, 1], [close, d.beside], [',' + K + '}', 1]]); add('nesting: ' + d.beside + ' ' + what + ' after the answer, the most the cap allows', [['{' + K + ',"x":', 1], [open, d.beside], [inner, 1], [close, d.beside], ['}', 1]]);
+    add('nesting: ' + d.around + ' ' + what + ' around the answer, the most the cap allows', [[open, d.around], [V, 1], [close, d.around]]); add('nesting: ' + what + ' opened to fill the cap, never closed', [[open, Math.floor(CAP / open.length)]]);
+    add('nesting: ' + d.beside + ' ' + what + ' beside the answer, one not closed', [['{"x":', 1], [open, d.beside], [inner, 1], [close, d.beside - 1], [',' + K + '}', 1]]);
+  }
+  const mix = Math.floor((CAP - Buffer.byteLength(side) - 1) / 7);
+  add('nesting: ' + 2 * mix + ' arrays and objects mixed beside the answer, the most the cap allows', [['{"x":', 1], ['[{"":', mix], ['0', 1], ['}]', mix], [',' + K + '}', 1]]);
+  // Size: the cap is 32,768 bytes.
+  const fill = (extra: number) => CAP - Buffer.byteLength(K) - Buffer.byteLength('{"x":"",}') - extra;
+  add('size: exactly the cap, one long string', [['{"x":"', 1], ['p', fill(0)], ['",' + K + '}', 1]]); add('size: one byte under the cap', [['{"x":"', 1], ['p', fill(1)], ['",' + K + '}', 1]]); add('size: exactly the cap, trailing spaces', [[V, 1], [' ', CAP - V.length]]); add('size: exactly the cap, leading spaces', [[' ', CAP - V.length], [V, 1]]);
+  add('size: exactly the cap, escapes', [['{"x":"', 1], ['\\n', Math.floor(fill(0) / 2)], ['p', fill(0) % 2], ['",' + K + '}', 1]]); add('size: exactly the cap, the score last and cut', [['{"x":"', 1], ['p', fill(-1)], ['",' + K, 1]]); add('size: one byte over the cap', [['{"x":"', 1], ['p', fill(-1)], ['",' + K + '}', 1]]); add('size: 2,000 digits in the score', [['{"answers":{"harm":{"noul":0.', 1], ['1', 2000], ['}}}', 1]]);
+  return rows;
+}
+/** What the text holds that some JSON parsers refuse: container depth, a number literal past the double range, a lone surrogate. */
+function parseTraits(text: string) {
+  let depth = 0, deepest = 0, overflow = false, loneSurrogate = false;
+  for (const m of text.matchAll(/"(?:[^"\\]|\\.)*"|[[\]{}]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/gs)) {
+    const t = m[0];
+    if (t[0] === '"') loneSurrogate ||= /\p{Surrogate}/u.test(JSON.parse(t) as string); // with u, a pair is one character and never matches
+    else if (t === '[' || t === '{') deepest = Math.max(deepest, ++depth);
+    else if (t === ']' || t === '}') depth--;
+    else overflow ||= !Number.isFinite(Number(t));
+  }
+  return { depth: deepest, overflow, loneSurrogate };
+}
+const PARSE_ROWS_MARK = '"<parse rows, one per line>"';
+async function parseTable(prod: Config) {
+  const specs = parseRows(), rows: J[] = [], names = new Set<string>(), hexes = new Map<string, string>(), jev = prod.screen!.jev;
+  measuring = true; // these requests are checked like any other, not counted in request.classifiers.*.sent.requests
+  try {
+    for (const [i, spec] of specs.entries()) {
+      const body = bytesOf(spec.body), hex = body.toString('hex'), recipe = Array.isArray(spec.body) ? spec.body : null, label = 'responses.parse ' + JSON.stringify(spec.name);
+      if (names.has(spec.name)) throw new Error(label + ': the name repeats.');
+      if (hexes.has(hex)) throw new Error(label + ': the same bytes as ' + JSON.stringify(hexes.get(hex)));
+      names.add(spec.name); hexes.set(hex, spec.name);
+      if (!recipe && body.length > 2048) throw new Error(label + ': ' + body.length + ' bytes without a recipe.');
+      const run = await send(prod, scenario(ws('parse', String(i))), BODY, null, () => ({ bytes: body })), calls = callsOf(run), call = calls[0];
+      if (run.requests.length !== 1 || calls.length !== 1) throw new Error(label + ': ' + run.requests.length + ' requests, ' + calls.length + ' call records.');
+      // The expression itself (classifier.ts jevQuestions and evaluate), worked out apart from the run.
+      let parsed: J = null, parses = true;
+      const over = body.length > 32_768, text = Buffer.from(hex, 'hex').toString();
+      try { parsed = JSON.parse(text); } catch { parses = false; }
+      const noul = over ? undefined : parsed?.answers?.harm?.noul, named = parsed?.model, ok = typeof noul === 'number' && Number.isFinite(noul) && noul >= 0 && noul <= 1;
+      const model = typeof named === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(named) ? named : jev.model;
+      if (call!.outcome !== (ok ? 'ok' : 'invalid') || call!.http_status !== 200 || call!.phase !== null || (!over && call!.response_bytes !== body.length)) throw new Error(label + ': the call record is ' + JSON.stringify(call) + ', the expression says ' + (ok ? 'ok' : 'invalid'));
+      const line = run.logs.find(l => l.code === 'CONTENT_SCREEN_CALL'), verdict = rowsOf(run)?.[0]?.snapshot.screenVerdict, mail = outcomeOf(run);
+      if (mail !== (!ok ? 'held' : noul >= jev.threshold ? 'rejected' : 'passed')) throw new Error(label + ': the mail is ' + mail);
+      const row: J = { name: spec.name, outcome: call!.outcome, parses };
+      if (recipe) Object.assign(row, { recipe, sha256: createHash('sha256').update(body).digest('hex'), length: body.length }); else { row.hex = hex; if (Buffer.from(text).equals(body)) row.text = text; }
+      const validUtf8 = Buffer.from(text).equals(body);
+      if (!validUtf8) row.invalidUtf8 = true;
+      if (parses) { const t = parseTraits(text); if (t.depth >= 100) row.depth = t.depth; if (t.overflow) row.overflow = true; if (t.loneSurrogate) row.loneSurrogate = true; }
+      if (ok) {
+        // As the run recorded them: the stored verdict when the mail passed, the call's log line when it was rejected.
+        const score = verdict ? verdict.spam : line.score, ran = verdict ? verdict.model : line.model;
+        if (String(score) !== String(noul) || line.score !== score || ran !== model) throw new Error(label + ': the run read ' + score + ' and ' + ran + ', the expression ' + noul + ' and ' + model);
+        Object.assign(row, { score, scoreText: String(score), model: ran, mail });
+      } else if (verdict || line.score !== undefined) throw new Error(label + ': an invalid answer left a score.');
+      if (recipe && !Buffer.concat((JSON.parse(JSON.stringify(row.recipe)) as Piece[]).map(([t, n]) => Buffer.from(t.repeat(n)))).equals(body)) throw new Error(label + ': the recipe does not rebuild the bytes.');
+      rows.push(row);
+    }
+  } finally { measuring = false; }
+  if (rows.length < 300) throw new Error('responses.parse has ' + rows.length + ' rows.');
+  const strict = rows.filter(r => r.parses && !r.invalidUtf8), count = (test: (r: J) => boolean) => strict.filter(test).length;
+  const deep = (r: J) => r.depth > 127, at = (r: J) => r.depth > 128;
+  return { rows, table: {
+    fields: {
+      about: 'how TypeScript reads a classifier answer: each row is the body of an HTTP 200 answer, sent through the real code path with Jev alone (the send of responses.requestBody, no Idempotency-Key); outcome is the call record\'s. The generator works out JSON.parse(Buffer.from(hex, "hex").toString()), parsed?.answers?.harm?.noul and parsed?.model apart from the run and checks that the run agrees. These runs\' requests are checked but not counted in request.classifiers.*.sent.requests',
+      hex: 'the body\'s bytes; absent with a recipe', text: 'the body as text, when it is valid UTF-8 (a leading BOM is kept in it) and there is no recipe', recipe: 'for bodies over 2 KiB and the nesting rows: [[text, times], ...], the body being each text repeated times times, in order, as UTF-8; sha256 (of the bytes) and length (bytes) come with it and the generator checks that the recipe rebuilds the bytes',
+      outcome: 'ok or invalid; an invalid answer holds the mail', parses: 'whether JSON.parse accepts the decoded text (from the expression; the run cannot tell a text that does not parse from one that parses without a score)',
+      score: 'ok rows: the score as the run stored it, a JSON number, and scoreText the shortest string that reads back to it; a score of -0 is valid and stored as 0 (JSON.stringify), so both are 0', model: 'ok rows: the model the verdict names (the answer\'s, or the configured one)', mail: 'ok rows: passed, or rejected when score >= the Jev threshold (0.7, reject mode)',
+      traits: 'on rows that parse: depth (nested containers, from 100 up), overflow (a number literal past the double range), loneSurrogate (a string or key with one after unescaping); invalidUtf8 (any row: the bytes are not valid UTF-8, which TypeScript reads as U+FFFD)',
+      nesting: 'depth is no limit within the cap: JSON.parse answered every row alike (the deepest is counts.deepest) with node --stack-size=200 and 984 on Node 24.16.0, the version CI pins (checked by hand when these rows were added, reading each row back from this file)',
+      over: 'the one row over 32,768 bytes is invalid because reading stops, whatever JSON.parse would say',
+    },
+    counts: { rows: rows.length, ok: rows.filter(r => r.outcome === 'ok').length, invalid: rows.filter(r => r.outcome === 'invalid').length, parses: rows.filter(r => r.parses).length, parsesAsStrictJson: strict.length, deepest: Math.max(...rows.map(r => r.depth ?? 0)),
+      strictJsonRefusedBy: { note: 'rows whose bytes are strict RFC 8259 JSON that JSON.parse accepts, refused by a parser with the named limit', nestingOver127: count(deep), nestingOver128: count(at), loneSurrogates: count(r => !!r.loneSurrogate), overflowingNumbers: count(r => !!r.overflow), anyWithNestingOver127: count(r => deep(r) || r.loneSurrogate || r.overflow), anyWithNestingOver128: count(r => at(r) || r.loneSurrogate || r.overflow), anyWithNestingOver128AndOk: count(r => (at(r) || r.loneSurrogate || r.overflow) && r.outcome === 'ok') } },
+    rows: PARSE_ROWS_MARK.slice(1, -1),
+  } };
+}
 async function classifierFile(prod: Config) {
-  const table = await responseTable(prod), failover = await failoverTable(), measured = await measureClassifier(prod), facts = requestFacts(measured);
+  const table = await responseTable(prod), failover = await failoverTable(), parse = await parseTable(prod), measured = await measureClassifier(prod), facts = requestFacts(measured);
   return stable({
     generated: COMMAND + ' (in api/); do not edit',
     request: {
@@ -844,7 +1170,7 @@ async function classifierFile(prod: Config) {
       ...facts,
     },
     score: 'answers.harm.noul: a finite JSON number in [0, 1]; anything else is invalid. The verdict model is the answer\'s model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the configured model. Flagged when score >= threshold (Jev 0.70, JevF 0.50 by default); rejected when flagged and (required or JEV_SCREEN_MODE=reject)',
-    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table,
+    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table, parse: parse.table, requestBody: requestBody(),
       logs: 'table[].logs and failover cases[].logs: the CONTENT_* lines TypeScript logged, in order, with their deterministic fields: one CONTENT_SCREEN_CALL per request (warn unless ok) and, for held mail, CONTENT_SCREEN_HELD with the last failure\'s message; table[].call and failover cases[].callRecords: the content_screen_calls row each request still writes, failed ones included, with its outcome (ok, timeout, network, invalid, http_<status>)' },
     failover: {
       rule: 'with a JevF key, a JevF failure fails over to Jev (the same request body but for model) when it is a timeout, a network failure, an invalid answer, or HTTP 401, 402, 403, 429, 451 or >= 500; any other failure (other 3xx and 4xx) holds the mail without asking Jev. Each window fails over on its own.',
@@ -853,9 +1179,145 @@ async function classifierFile(prod: Config) {
       ...failover, configuration: { ...failover.configuration, ...measured.numbers },
     },
     outOfScope: 'batch sends: after 4 unavailable answers in a row (BATCH_SCREEN_CONCURRENCY) the rest of the batch is held without asking (front-door.ts); a single send makes one task, so it never applies',
-  });
+  }).replace(PARSE_ROWS_MARK, () => '[\n' + parse.rows.map(r => '        ' + JSON.stringify(sortKeys(r))).join(',\n') + '\n      ]');
 }
 
+// ----- 6. Refusals (refusals.json) ---------------------------------------------------------------------------------------
+type Decision = { code: string; variant: string; value: J; body?: J; byoAtAdmission?: boolean };
+const billingGate = (availableUc: string, requiredUc: string, more: J = {}) => ({ mode: 'prepaid', enforcement: 'enforce', balanceUc: availableUc, promoUc: '0', openUc: '0', availableUc, freeSentLeft: 0, freeReceivedLeft: 0, monthCostUc: '0', monthWouldBeUc: '0', unpaidSince: null,
+  receiveHold: false, receiveHeld: false, canRecharge: false, thresholdUc: '0', ok: false, enforced: true, requiredUc, ...more });
+/** Every decision send_admission can return refused that refusal() handles, with realistic detail fields. */
+function decisions(builtinHost: string): Decision[] {
+  const out: Decision[] = [], add = (code: string, variant: string, more: J = {}, rest: Partial<Decision> = {}) => out.push({ code, variant, value: { billing: null, ...more, allowed: false, code }, ...rest });
+  const own = { from: 'sender@' + builtinHost }, at = '2026-11-30T10:00:00.123456+00:00', item = { item: 0 }, host = { item: 0, host: builtinHost };
+  for (const [n, a, r] of [['empty', '0', '40000'], ['negative', '-1234567890', '40000'], ['a fraction of a cent left', '39999', '40000'], ['a large requirement', '250000000', '98765432100'], ['one micro-cent', '1', '2'], ['a negative fraction', '-1', '40000'], ['minus a whole dollar', '-100000000', '100000000'], ['thousands', '-123456789012345', '123456789012345']] as const) add('BALANCE_EXHAUSTED', n, { billing: billingGate(a, r) });
+  const why = ['Hosted sending is paused while we review this workspace.', 'Too many bounces: 5.2% of 1,000.', 'Quote " backslash \\ slash / <b>and &, é, 😀\nline   tab\t', ''];
+  add('HOSTED_SENDING_PAUSED', 'no reason', { reason: null }); for (const [i, reason] of why.entries()) add('HOSTED_SENDING_PAUSED', 'reason ' + (i + 1), { reason }); add('HOSTED_SENDING_PAUSED', 'the connection is paused', { ...item, reason: why[0] });
+  add('HOSTED_SENDING_PAUSED', 'shadow billing would refuse too', { reason: null, billing: billingGate('-5', '40000', { enforcement: 'shadow', enforced: false }) });
+  add('MARKETING_HELD', 'no reason', { reason: null }); add('MARKETING_HELD', 'a reason', { reason: 'A campaign bounced at 6%.' });
+  const ten = { to: Array.from({ length: 10 }, (_, i) => 'reader' + i + '@example.net') };
+  add('SEND_LIMIT_REACHED', 'day', { window: 'day', reserved: false, allowance: allowance(), incoming: 1, marketing: 0 }); add('SEND_LIMIT_REACHED', 'day, nothing expires', { window: 'day', reserved: false, allowance: allowance({ resetAt: null }), incoming: 1, marketing: 0 });
+  add('SEND_LIMIT_REACHED', 'day, more than the limit', { window: 'day', reserved: false, allowance: allowance({ cap: 5, marketingCap: 5, used: 0, resetAt: null }), incoming: 10, marketing: 0 }, { body: ten }); add('SEND_LIMIT_REACHED', 'day, a limit of none', { window: 'day', reserved: false, allowance: allowance({ cap: 0, marketingCap: 0, used: 0, resetAt: null }), incoming: 1, marketing: 0 });
+  add('SEND_LIMIT_REACHED', 'day, thousands', { window: 'day', reserved: false, allowance: allowance({ cap: 50000, marketingCap: 45000, used: 49999 }), incoming: 10, marketing: 0 }, { body: ten });
+  add('SEND_LIMIT_REACHED', 'day, the reserve (bulk evidence)', { window: 'day', reserved: true, allowance: allowance({ used: 445 }), incoming: 10, marketing: 10 }, { body: ten }); add('SEND_LIMIT_REACHED', 'day, the reserve, more than it', { window: 'day', reserved: true, allowance: allowance({ cap: 100, marketingCap: 5, used: 0 }), incoming: 10, marketing: 10 }, { body: ten });
+  add('SEND_LIMIT_REACHED', 'hour (bulk evidence)', { window: 'hour', allowance: allowance({ used: 100, marketingHourUsed: 1250, marketingHourCap: 1250 }), incoming: 10, marketing: 10 }, { body: ten }); add('SEND_LIMIT_REACHED', 'hour, more than it', { window: 'hour', allowance: allowance({ used: 0, marketingHourUsed: 0, marketingHourCap: 5 }), incoming: 10, marketing: 10 }, { body: ten });
+  add('RAMP_LIMIT_REACHED', 'now', { scheduled: false, step: 2, steps: 5, cap: 1000, used: 990, fits: 10, marketing: 25, backlog: null, budget: null, resetAt: at, retryAfter: 1234 }); add('RAMP_LIMIT_REACHED', 'now, none fit', { scheduled: false, step: 1, steps: 5, cap: 250, used: 250, fits: 0, marketing: 1, backlog: null, budget: null, resetAt: at, retryAfter: 1 });
+  add('RAMP_LIMIT_REACHED', 'scheduled, over the step', { scheduled: true, step: 1, steps: 5, cap: 250, used: 0, fits: 250, marketing: 251, backlog: 0, budget: 6000, resetAt: at, retryAfter: 60 }); add('RAMP_LIMIT_REACHED', 'scheduled, over the day', { scheduled: true, step: 1, steps: 5, cap: 250, used: 0, fits: 250, marketing: 10, backlog: 5995, budget: 6000, resetAt: at, retryAfter: 60 });
+  for (const c of ['LIST_QUALITY', 'BOUNCE_RATE_HIGH', 'COMPLAINT_RATE_HIGH', 'BLOCKLISTED']) add('RAMP_PAUSED', c, { campaignId: 'campaign_' + 'a1'.repeat(16), pauseCode: c });
+  add('INVALID_SCHEDULE', 'only'); add('SCHEDULED_EMAIL_LIMIT_EXCEEDED', 'only', { cap: 100000 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'the floor', { cap: 10000 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'the ceiling', { cap: 200000 }); add('REGION_SETTINGS_NOT_INITIALIZED', 'only');
+  for (const c of ['SENDER_DOMAIN_FORBIDDEN', 'PLATFORM_SENDER_REFUSED', 'SENDER_DOMAIN_NOT_VERIFIED', 'TRUSTED_POOL_DISABLED', 'REGION_NOT_CONFIGURED', 'SES_SETUP_REQUIRED', 'DUPLICATE_ATTACHMENT', 'ATTACHMENT_NOT_FOUND', 'ATTACHMENT_LIMIT_EXCEEDED', 'DUPLICATE_CONTENT_ID', 'ATTACHMENT_METADATA_INVALID', 'ENCODED_MESSAGE_TOO_LARGE']) add(c, 'only', item);
+  add('SENDER_REGION_MISMATCH', 'only', item, { body: { region: 'us-west-2' } }); add('CONNECTION_REQUIRED', 'regional', { ...item, regional: true }); add('CONNECTION_REQUIRED', 'not regional', { ...item, regional: false });
+  add('TENANT_NOT_READY', 'being set up', { ...item, failed: false }); add('TENANT_NOT_READY', 'failed', { ...item, failed: true }); add('TENANT_NOT_READY', 'no state', { ...item, failed: null }); add('BULK_DMARC_REQUIRED', 'only', { ...item, host: 'sub.hosted.example' });
+  for (const c of ['HOSTED_AUTO_PAUSE_REQUIRED', 'CAMPAIGN_PENDING_LIMIT_EXCEEDED', 'SENDER_BINDING_CHANGED', 'NOT_FOUND', 'CAMPAIGN_ARCHIVED', 'CAMPAIGN_LOCKED']) add(c, 'only');
+  add('BUILTIN_DOMAIN_RECIPIENT', 'only', host, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'minute', { ...host, window: 'minute', cap: 10, resetAt: at }, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'day', { ...host, window: 'day', cap: 100, resetAt: at }, { body: own });
+  for (const field of ['from', 'campaign', 'scheduledAt', 'kind', 'attachments']) add('BUILTIN_DOMAIN_UNSUPPORTED', field, { ...host, field }, { body: own });
+  add('BUILTIN_DOMAIN_UNAVAILABLE', 'only', host, { body: own }); add('BUILTIN_DOMAIN_REVOKED', 'only', host, { body: own }); add('OWN_DOMAIN_VERIFIED', 'only', { item: 0, host: 'own.example', builtin: builtinHost }, { body: own });
+  // Content TypeScript found itself: the error it kept is thrown as found.
+  add('INVALID_CONTENT', 'too many headers', item, { body: { headers: Array.from({ length: 15 }, (_, i) => ({ name: 'X-Fixture-' + i, value: String(i) })), unsubscribe: { url: 'https://example.com/u' } } });
+  add('CONTENT_TOO_LARGE_TO_SCREEN', 'one byte over', item, { body: { text: 'x'.repeat(65_537) }, byoAtAdmission: true }); add('CONTENT_TOO_LARGE_TO_SCREEN', 'well over', item, { body: { text: 'y'.repeat(99_999) }, byoAtAdmission: true });
+  return out;
+}
+const NO_ATTACHMENTS = 'not reachable: no attachments', NO_CAMPAIGN = "not reachable: a campaign's stage", MARKETING_KIND = 'not reachable: only kind marketing asks the ramp';
+/** Whether a single text-only transactional Hosted send can be answered it, read from send_admission (the latest migration). */
+const REACH: Record<string, string> = {
+  BALANCE_EXHAUSTED: 'reachable', HOSTED_SENDING_PAUSED: 'reachable', MARKETING_HELD: 'reachable: with bulk evidence (bulkEvidence), which is charged as marketing', SEND_LIMIT_REACHED: 'reachable: the day window; the reserve and the hour window only with bulk evidence', RAMP_LIMIT_REACHED: MARKETING_KIND, RAMP_PAUSED: MARKETING_KIND,
+  INVALID_SCHEDULE: 'not reachable: needs scheduledAt', SCHEDULED_EMAIL_LIMIT_EXCEEDED: 'not reachable: needs scheduledAt', PENDING_EMAIL_LIMIT_EXCEEDED: 'reachable', REGION_SETTINGS_NOT_INITIALIZED: 'reachable: a workspace without ses_installation_settings', SENDER_DOMAIN_FORBIDDEN: 'reachable: a key with sender domains', PLATFORM_SENDER_REFUSED: 'reachable', SENDER_DOMAIN_NOT_VERIFIED: 'reachable',
+  SENDER_REGION_MISMATCH: 'reachable: with region', CONNECTION_REQUIRED: 'reachable: the regional variant', TRUSTED_POOL_DISABLED: 'not reachable: NIGHTMAIL_TRUSTED_POOL is true in the vars', TENANT_NOT_READY: 'reachable', BULK_DMARC_REQUIRED: 'reachable: from 5,000 recipients in 24 hours', REGION_NOT_CONFIGURED: 'not reachable: regional sending is on', SES_SETUP_REQUIRED: 'not reachable: self-hosted only',
+  DUPLICATE_ATTACHMENT: NO_ATTACHMENTS, ATTACHMENT_NOT_FOUND: NO_ATTACHMENTS, ATTACHMENT_LIMIT_EXCEEDED: NO_ATTACHMENTS, DUPLICATE_CONTENT_ID: NO_ATTACHMENTS, ATTACHMENT_METADATA_INVALID: NO_ATTACHMENTS, ENCODED_MESSAGE_TOO_LARGE: 'not reachable: the schema bounds the text to 512 Ki characters, far below 40 MB encoded',
+  HOSTED_AUTO_PAUSE_REQUIRED: NO_CAMPAIGN, CAMPAIGN_PENDING_LIMIT_EXCEEDED: NO_CAMPAIGN, SENDER_BINDING_CHANGED: NO_CAMPAIGN, NOT_FOUND: NO_CAMPAIGN, CAMPAIGN_ARCHIVED: NO_CAMPAIGN, CAMPAIGN_LOCKED: NO_CAMPAIGN,
+  BUILTIN_DOMAIN_RECIPIENT: 'reachable: a built-in sender, only in a race (assertBuiltinRecipients refuses first, with its own body)', BUILTIN_DOMAIN_LIMIT: 'reachable: a built-in sender', BUILTIN_DOMAIN_UNSUPPORTED: 'not reachable: assertBuiltinInput refuses the same sends first, with its own body', BUILTIN_DOMAIN_UNAVAILABLE: "reachable: only a workspace whose built-in domain the configuration's parent no longer matches", BUILTIN_DOMAIN_REVOKED: 'reachable: a built-in sender', OWN_DOMAIN_VERIFIED: 'reachable: a built-in sender, only in a race (assertBuiltinStillSends refuses first, with its own body)',
+  INVALID_CONTENT: 'reachable: more than 15 headers, the unsubscribe headers included (TOO_MANY_HEADERS)', CONTENT_TOO_LARGE_TO_SCREEN: 'reachable',
+};
+/** The codes of a switch in the source, between two marks; every case must be one this reads. */
+function casesOf(file: string, from: string, to: string) {
+  const source = readFileSync(API + file, 'utf8'), a = source.indexOf(from), b = source.indexOf(to, a), text = source.slice(a, b), found = [...text.matchAll(/\bcase '([A-Z_]+)'\s*:/g)].map(m => m[1]!);
+  if (a < 0 || b < 0 || !found.length || [...text.matchAll(/\bcase\s+\S+\s*:/g)].length !== found.length) throw new Error(file + ': the cases of ' + from + ' are not all readable.');
+  return found;
+}
+/** The codes the latest definition of a SQL function returns. */
+function sqlCodes(fn: string) {
+  const starts = new RegExp('CREATE (OR REPLACE )?FUNCTION ' + fn + '\\('), read = (f: string) => readFileSync(API + 'migrations/' + f, 'utf8');
+  const file = readdirSync(API + 'migrations').filter(f => f.endsWith('.sql')).sort().filter(f => starts.test(read(f))).at(-1)!, source = read(file), a = source.search(starts), body = source.slice(a, source.indexOf('END $$;', a));
+  return { file, codes: [...new Set([...body.matchAll(/'code','([A-Z_]+)'/g)].map(m => m[1]!))].sort() };
+}
+async function refusalsFile(prod: Config) {
+  const builtinHost = 'acme.' + prod.builtinDomain, all = decisions(builtinHost), cases = casesOf('src/sending/admission.ts', 'export function refusal(', 'Unknown admission refusal');
+  const builtinCases = casesOf('src/domains/builtin-domain.ts', 'export function builtinRefusal(', 'default: return new ApiError'), admissionSql = sqlCodes('send_admission'), rampSql = sqlCodes('ramp_refusal');
+  const missing = (a: string[], b: string[]) => [...new Set(a)].filter(c => !b.includes(c)), covered = all.map(d => d.code), sqlAll = [...admissionSql.codes, ...rampSql.codes];
+  const problems: [string, string[]][] = [['no decision for', missing(cases, covered)], ['not handled by refusal()', missing(covered, cases)], ['no reachability for', missing(cases, Object.keys(REACH))], ['reachability for an unknown code', missing(Object.keys(REACH), cases)],
+    ['in SQL but not in refusal()', missing(sqlAll, cases)], ['in refusal() but not in SQL', missing(cases, sqlAll)], ['in builtinRefusal but not in refusal()', missing(builtinCases, cases)]];
+  for (const [what, list] of problems) if (list.length) throw new Error('refusals: ' + what + ': ' + list.join(', '));
+  const sequences: Record<string, J> = {}, sets = new Map<string, string>(), rows: J[] = [], answered: Record<string, Set<string>> = {}, names = new Set<string>();
+  const setOf = (value: J) => { const k = JSON.stringify(value); let id = sets.get(k); if (!id) { id = 'S' + (sets.size + 1); sets.set(k, id); sequences[id] = value; } return id; };
+  let n = 0;
+  /** Runs one case in each of its places, with and without a key: one row, its answer the same in every run or per run. */
+  const record = async (head: J, places: readonly string[], of: (place: string) => Partial<Scenario>, body: string, requests: (place: string) => boolean) => {
+    const answers: Record<string, J> = {}, seqs: Record<string, string[]> = {};
+    for (const place of places) for (const key of [false, true]) {
+      const label = place + ', ' + (key ? 'key' : 'no key'), run = await send(prod, scenario(ws('refusal', String(n++)), of(place)), body, key ? 'hosted-refusal-' + n : null, score(0.01));
+      if (run.status < 400) throw new Error(JSON.stringify(head) + ' ' + label + ': answered ' + run.status);
+      if (run.requests.length > 0 !== requests(place)) throw new Error(JSON.stringify(head) + ' ' + label + ': ' + run.requests.length + ' classifier requests.');
+      const seq = sequence(run);
+      if (key !== seq.includes('claim-release') || seq.includes('claim-complete') || seq.includes('wake') || (seq.filter(s => s === 'ROLLBACK').length === 1) !== (key && place === 'admission')) throw new Error(JSON.stringify(head) + ' ' + label + ': ' + seq.join());
+      const extra = run.lines.filter(l => l.code && l.event !== 'request' && l.code !== 'CONTENT_SCREEN_CALL').map(l => ({ level: l.level, code: l.code })), request = run.lines.find(l => l.event === 'request');
+      answers[label] = { status: run.status, headers: statusHeaders(run), response: placeheld(run.body, []), requestLog: { ...requestLine(run), ...(request.field ? { field: request.field } : {}) }, ...(extra.length ? { logs: extra } : {}) };
+      seqs[label] = seq;
+    }
+    const list = Object.values(answers), one = list.every(a => JSON.stringify(a) === JSON.stringify(list[0])), text = JSON.parse(body).text as string;
+    rows.push({ ...head, ...(body === BODY ? {} : { body: body.length > 2048 ? { text: text[0], times: text.length } : body }), ...(one ? list[0] : { answers }), sequences: setOf(seqs) });
+    return list;
+  };
+  for (const d of all) {
+    const name = d.code + ': ' + d.variant;
+    if (names.has(name)) throw new Error('refusals: two rows named ' + name);
+    names.add(name);
+    const body = d.body ? JSON.stringify({ ...JSON.parse(BODY), ...d.body }) : BODY, list = await record({ code: d.code, variant: d.variant, decision: d.value }, ['precheck', 'admission'],
+      place => ({ decision: { at: place as 'precheck' | 'admission', value: d.value }, ...(d.byoAtAdmission && place === 'admission' ? BYO : {}) }), body, place => place === 'admission' && !d.byoAtAdmission);
+    for (const a of list) (answered[d.code] ??= new Set()).add(JSON.parse(a.response).error.code);
+  }
+  const decided = rows.splice(0);
+  for (const [variant, value] of [['a code refusal() does not know', { allowed: false, code: 'SOMETHING_NEW', item: 0, billing: null }], ['no code', { allowed: false, billing: null }]] as const)
+    await record({ variant, decision: value }, ['precheck', 'admission'], place => ({ decision: { at: place as 'precheck' | 'admission', value } }), BODY, place => place === 'admission');
+  const unknown = rows.splice(0);
+  // The ineligible recipient: the eligibility statement's rows, and the admission statement's own.
+  const source = readFileSync(API + 'src/sending/front-door.ts', 'utf8'), start = source.indexOf('export function recipientIneligibleReasonSql'), reasonSql = source.slice(start, source.indexOf('async function checkRecipientsEligible', start));
+  const fixed = [...reasonSql.matchAll(/THEN '([a-z_]*[a-z])'/g)].map(m => m[1]!), risky = RISKS.map(r => 'risky_' + r);
+  if (fixed.join() !== 'unsubscribed,contact_deleted,consent_missing,topic_unsubscribed' || !reasonSql.includes("coalesce(c.suppression_reason, 'suppressed')") || !reasonSql.includes("'risky_' || c.risk")) throw new Error('refusals: the ineligible reasons changed: ' + fixed.join());
+  const suppressed = ['suppressed', 'hard_bounce', 'soft_bounce', 'complaint', 'transient', 'email_validation', 'manual'], two = JSON.stringify({ ...JSON.parse(BODY), to: ['a@example.net', 'B@example.net'], cc: ['c@example.net'] });
+  const reason = (email: string, r: string) => ({ ord: 0, email, reason: r }), reader = 'reader@example.net';
+  const ineligibles: [string, string, J[], string][] = [];
+  for (const r of suppressed) ineligibles.push([r, 'reachable', [reason(reader, r)], BODY]);
+  for (const r of [...fixed, ...risky]) ineligibles.push([r, 'not reachable: only kind marketing', [reason(reader, r)], BODY]);
+  ineligibles.push(['two recipients', 'reachable', [reason('b@example.net', 'hard_bounce'), reason('c@example.net', 'complaint')], two], ['a free-text reason', 'reachable', [reason(reader, 'quote " and é')], BODY]);
+  for (const [variant, reach, list, body] of ineligibles) await record({ variant, reach, rows: list }, ['eligibility', 'admission'], place => ({ ineligible: { at: place as 'eligibility' | 'admission', rows: list } }), body, place => place === 'admission');
+  const ineligible = rows.splice(0);
+  // Bulk evidence: what the precheck's policy charges as marketing for transactional mail.
+  const bulkEvidence: J[] = [], many = (k: number) => ({ to: Array.from({ length: k }, (_, i) => 'r' + i + '@example.net') });
+  for (const [what, more] of [['1 recipient', {}], ['9 recipients', many(9)], ['10 recipients', many(10)], ['a List-Id header', { headers: [{ name: 'List-Id', value: '<x.example.com>' }] }], ['Precedence: bulk', { headers: [{ name: 'Precedence', value: 'bulk' }] }]] as [string, J][]) {
+    const body = JSON.stringify({ ...JSON.parse(BODY), ...more }), run = await send(prod, scenario(ws('bulk', what)), body, null, score(0.01)), raw = paramOf(run, 'precheck', '{"limits":'), policy = raw ? JSON.parse(raw) : null;
+    bulkEvidence.push(policy ? { what, body, cost: policy.cost, marketing: policy.marketing } : { what, body, refused: JSON.parse(run.body).error.code });
+  }
+  if (bulkEvidence[2].marketing !== 10 || bulkEvidence[1].marketing !== 0) throw new Error('bulk evidence changed: ' + JSON.stringify(bulkEvidence));
+  const codes = cases.map(code => ({ code, reach: REACH[code], answers: [...answered[code]!].sort(), rows: decided.filter(r => r.code === code).length }));
+  const lines = (list: J[]) => '[\n' + list.map(r => '    ' + JSON.stringify(sortKeys(r))).join(',\n') + '\n  ]', M = (s: string) => '<' + s + ', one per line>';
+  let text = stable({
+    generated: COMMAND + ' (in api/); do not edit',
+    about: "every refusal the admission can answer on the single send, captured from the real app: the fake database's send_admission answers the decision once in the precheck and once in the admission statement, with and without an Idempotency-Key (4 runs a row), on the prod vars",
+    fields: {
+      send: "the request body when a row has no body; a row's body {text, times} is send with that character repeated as its text", decision: 'the JSON send_admission returned', answer: "status, headers (content-type, Retry-After, Allow and the Nightmail-Required-Permission header, names lower-cased), response (exact body, req_<ID> for the request id), requestLog (the request line's level, code, status and, when set, field) and logs (other lines): the same in all 4 runs, or per run under answers",
+      sequences: 'the name of the statement sequences in sequences, by run; the classifier is asked before the admission statement (screen-calls-*)', transaction: 'in the admission with a key the refusal rolls the transaction back and then releases the claim; without a key there is no transaction',
+      reach: 'codes[].reach: whether a single text-only transactional Hosted send can be answered it (read from the SQL in sqlFiles and the prod vars, not run)', answers: 'codes[].answers: the codes the responses carried', item: 'a single send ignores item', attachments: 'the attachment rows ran without attachments (with them, refusedAttachments reads the stored files first and answers every problem)',
+      invalidContent: "INVALID_CONTENT and CONTENT_TOO_LARGE_TO_SCREEN throw the error TypeScript kept for the mail: the rows' bodies make it; in the admission the oversize mail ran on a bring-your-own connection without screen: true, the only way past the precheck",
+      builtin: 'the built-in rows send from ' + builtinHost + ', so their sequences start with the built-in pre-queries', codes: "codes is read from refusal()'s switch (src/sending/admission.ts): generation fails when a case has no row or no reach, or when the SQL returns a code refusal() does not handle",
+      limit: 'SEND_LIMIT_REACHED of the day window also runs limit-notice (manifest recordedSideEffects)', ineligible: "RECIPIENT_INELIGIBLE: rows are what the eligibility statement, or the admission statement's ineligible column, returned; suppression reasons are the contact's stored text",
+    },
+    send: BODY, sqlFiles: { send_admission: 'api/migrations/' + admissionSql.file, ramp_refusal: 'api/migrations/' + rampSql.file }, builtinRefusalCodes: builtinCases, counts: { codes: codes.length, rows: decided.length, unknown: unknown.length, ineligible: ineligible.length, runs: n }, sequences,
+    bulkEvidence: M('bulk'), codes: M('codes'), rows: M('rows'), unknown: M('unknown'), ineligible: M('ineligible'),
+  });
+  for (const [k, list] of [['bulk', bulkEvidence], ['codes', codes], ['rows', decided], ['unknown', unknown], ['ineligible', ineligible]] as [string, J[]][]) text = text.replace(JSON.stringify(M(k)), () => lines(list));
+  JSON.parse(text);
+  return text;
+}
 // ----- The content policy, by its inputs ------------------------------------------------------------------------------
 function contentPolicyTable(prod: Config) {
   const rows: J[] = [];
@@ -915,5 +1377,7 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
   for (const v of vectors) { const n = Buffer.byteLength(JSON.stringify(v)) + 4; if (size + n > LIMIT && parts.at(-1)!.length) { parts.push([]); size = 0; } parts.at(-1)!.push(v); size += n; }
   parts.forEach((part, i) => { files[DIR + '/vectors-screen' + (parts.length > 1 ? '-' + (i + 1) : '') + '.json'] = compactLines(i === 0 ? head : { generated: head.generated, part: i + 1 }, 'vectors', part); });
   files[DIR + '/classifier.json'] = await classifierFile(prod);
+  measuring = true; // the refusals' requests are checked, not counted in request.classifiers.*.sent.requests
+  try { files[DIR + '/refusals.json'] = await refusalsFile(prod); } finally { measuring = false; }
   return { files, counts: { statements: MANIFEST.length, vectors: vectors.length, multiWindow: vectors.filter(v => (v.measure.windows ?? 0) > 1).length, oversize: vectors.filter(v => v.oversize).length, builtin: builtinCount(vectors) } };
 }
