@@ -552,7 +552,7 @@ export async function claimedSend(call: SendCall, a: Actor, body: unknown, work:
   const admit = (db?: DbExecutor) => admitSends({ ...call, key: undefined, db, timings: db ? undefined : call.timings }, body, prepared!.out, { actor: a }, { batch: options.batch, campaign: prepared!.campaign, scheduledAt: options.scheduledAt });
   if (call.key === undefined) { prepared = await work(); return admit(); }
   return idempotent<SendReceipt | { data: SendReceipt[] }>(call.runtime.db, { path: call.path, key: call.key, workspaceId: a.workspaceId, actorKeyId: a.keyId }, body, admit,
-    { prepare: async () => { prepared = await work(); }, replayed: options.replayed && ((db, receipt) => 'id' in receipt ? options.replayed!(db, receipt) : Promise.resolve()), timings: call.timings });
+    { prepare: async () => { prepared = await work(); }, fence: call.runtime.config.claimFence, replayed: options.replayed && ((db, receipt) => 'id' in receipt ? options.replayed!(db, receipt) : Promise.resolve()), timings: call.timings });
 }
 /** Renders each stored template through SES in the region a check-only decision resolves (no lock is held). */
 async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean) {

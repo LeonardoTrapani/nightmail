@@ -73,23 +73,33 @@ const oversizedResultError = (id?: string | null) => {
   if (id) err.details = [{ id }];
   return err;
 };
-const complete = (db: DbExecutor, s: IdempotencyScope, result: unknown) => {
+/** What a key stores: the result itself, or only what it made when the result is too large to replay. */
+const stored = (result: unknown) => {
   const serialized = JSON.stringify(result);
-  if (utf8Bytes(serialized) > MAX_IDEMPOTENT_RESULT_BYTES) {
-    const rec = result && typeof result === 'object' ? result as { status?: unknown; id?: unknown; body?: unknown } : null;
-    const bodyId = rec?.body && typeof rec.body === 'object' && typeof (rec.body as { id?: unknown }).id === 'string' ? (rec.body as { id: string }).id : null;
-    const id = typeof rec?.id === 'string' ? rec.id : bodyId;
-    const compact = typeof rec?.status === 'number' ? { status: rec.status, oversized: true, id } : { oversized: true, id };
-    return db.execute(sql`UPDATE sending_idempotency SET result = ${JSON.stringify(compact)}::jsonb WHERE ${where(s)}`);
-  }
-  return db.execute(sql`UPDATE sending_idempotency SET result = ${serialized}::jsonb WHERE ${where(s)}`);
+  if (utf8Bytes(serialized) <= MAX_IDEMPOTENT_RESULT_BYTES) return serialized;
+  const rec = result && typeof result === 'object' ? result as { status?: unknown; id?: unknown; body?: unknown } : null;
+  const bodyId = rec?.body && typeof rec.body === 'object' && typeof (rec.body as { id?: unknown }).id === 'string' ? (rec.body as { id: string }).id : null;
+  const id = typeof rec?.id === 'string' ? rec.id : bodyId;
+  return JSON.stringify(typeof rec?.status === 'number' ? { status: rec.status, oversized: true, id } : { oversized: true, id });
 };
+const complete = (db: DbExecutor, s: IdempotencyScope, result: unknown) => db.execute(sql`UPDATE sending_idempotency SET result = ${stored(result)}::jsonb WHERE ${where(s)}`);
+/**
+ * complete() for a claim committed before its request's work (idempotent's prepare): it takes the claim only while it is
+ * still this request's, pending and with its hash, and the transaction that writes the request's rows ends with it. A claim
+ * another connection has closed meanwhile (it stored a result under the key) fails the request and rolls its rows back, and
+ * whichever commits first wins: each writes the one row, so the second waits and then sees what the first stored.
+ */
+async function completeHeld(db: DbExecutor, s: IdempotencyScope, hash: string, result: unknown) {
+  const { rows } = await db.execute(sql`UPDATE sending_idempotency SET result = ${stored(result)}::jsonb WHERE ${where(s)} AND result IS NULL AND request_hash = ${hash} RETURNING 1`);
+  if (rows.length !== 1) throw new ApiError(500, 'IDEMPOTENCY_CLAIM_LOST', 'This request lost its Idempotency-Key before it finished, so it wrote nothing. Retry with the same key.', undefined, true);
+}
 // Frees a claim that has no result: one whose request was refused or never wrote.
 // Requests whose handler failed inside a transaction that rolled back: nothing was committed, so their key is
 // released like a refusal's, and a retry runs again (rolledBack). A failure that may follow a commit keeps the unknown outcome.
 const rolledBackRequests = new WeakSet<Request>();
 export const rolledBack = (c: Ctx) => { rolledBackRequests.add(c.req.raw); };
-const release = (db: DbExecutor, s: IdempotencyScope) => db.execute(sql`DELETE FROM sending_idempotency WHERE ${where(s)} AND result IS NULL`);
+// `held` (the fence): only a claim that is still this request's, by its hash.
+const release = (db: DbExecutor, s: IdempotencyScope, held?: string) => db.execute(sql`DELETE FROM sending_idempotency WHERE ${where(s)} AND result IS NULL${held === undefined ? sql`` : sql` AND request_hash = ${held}`}`);
 
 const inProgress = () => new ApiError(409, 'IDEMPOTENCY_IN_PROGRESS', 'Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.', undefined, true);
 /** The replay rule. Returns the stored result of a finished request; throws for every other state. */
@@ -112,12 +122,14 @@ export function replay<T>(state: ClaimState, hash: string): T {
  * - prepare: I/O that must run outside the transaction (an object upload). Only the request that owns the key runs
  *   it: the claim commits first, pending, and the transaction stores the result with the write. A failure leaves no
  *   result, so it frees the key; a commit whose acknowledgement was lost keeps its result and replays.
+ * - fence (Config.claimFence): with prepare, the write commits only while the claim is still this request's (completeHeld),
+ *   and a failure frees only that claim.
  * - replayed: rechecks that the caller may still read a replayed result.
  * - timings: a send's request timings (claimedSend, always with prepare): the claim, the transaction and the release.
  */
 export async function idempotent<T extends Record<string, unknown>>(db: Database, request: IdempotentRequest & { workspaceId: string; actorKeyId: string }, body: unknown, work: (tx: DbExecutor) => Promise<T>,
-  options: { prepare?: () => Promise<void>; replayed?: (db: DbExecutor, result: T) => Promise<void>; timings?: ServerTimings } = {}): Promise<T> {
-  const { prepare, replayed, timings } = options;
+  options: { prepare?: () => Promise<void>; fence?: boolean; replayed?: (db: DbExecutor, result: T) => Promise<void>; timings?: ServerTimings } = {}): Promise<T> {
+  const { prepare, fence, replayed, timings } = options;
   if (request.key === undefined) { await prepare?.(); return db.transaction(work); }
   const scope = { workspaceId: request.workspaceId, actorKeyId: request.actorKeyId, path: request.path, key: request.key };
   const hash = await requestHash(body);
@@ -127,8 +139,8 @@ export async function idempotent<T extends Record<string, unknown>>(db: Database
     if (state) return answer(db, state);
     try {
       await prepare();
-      return await timedStep(timings, 'admit-db', () => db.transaction(async tx => { const result = await work(tx); await complete(tx, scope, result); return result; }));
-    } catch (error) { await timedStep(timings, 'release-db', () => release(db, scope)).catch(() => {}); throw error; }
+      return await timedStep(timings, 'admit-db', () => db.transaction(async tx => { const result = await work(tx); await (fence ? completeHeld(tx, scope, hash, result) : complete(tx, scope, result)); return result; }));
+    } catch (error) { await timedStep(timings, 'release-db', () => release(db, scope, fence ? hash : undefined)).catch(() => {}); throw error; }
   }
   return db.transaction(async tx => {
     const state = await claim(tx, scope, hash);

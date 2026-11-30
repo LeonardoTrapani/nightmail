@@ -84,7 +84,9 @@ const SECRETS: Record<string, { value: string; decides: string }> = {
   AWS_SECRET_ACCESS_KEY: { value: 'fixture-hosted-secret-not-a-real-key', decides: 'as AWS_ACCESS_KEY_ID' },
   ACCOUNT_CLIENT_PRIVATE_KEY: { value: 'fixture-account-client-key', decides: 'nothing on this path; configuration requires it beside ACCOUNT_CLIENT_ID (config.ts:347)' },
 };
-const stageEnv = (stage: Stage, extra: Record<string, string> = {}) => ({ ...stageVars(stage), ...Object.fromEntries(Object.entries(SECRETS).map(([k, v]) => [k, v.value])), ...extra });
+// The claim fence stays off here whatever a stage runs: the Rust server completes and frees a claim without it (no request it
+// answers has a key anything else closes), so these are the statements it follows.
+const stageEnv = (stage: Stage, extra: Record<string, string> = {}) => ({ ...stageVars(stage), NIGHTMAIL_CLAIM_FENCE: 'off', ...Object.fromEntries(Object.entries(SECRETS).map(([k, v]) => [k, v.value])), ...extra });
 const GAPS = [
   { name: 'JEVF_API_KEY', kind: 'secret, optional', decides: 'whether JevF is the primary classifier with Jev as its fallback (and its 500 ms primary deadline, breaker and failover) or Jev is the only one; not determinable from the repository. These fixtures use Jev alone, except classifier.json\'s failover table.' },
   { name: 'JEV_* / JEVF_* (endpoints, models, thresholds, deadlines, mode, primary)', kind: 'not in the vars files', decides: 'the classifier settings; the config.ts defaults apply unless set by hand as secrets (spec 0)' },

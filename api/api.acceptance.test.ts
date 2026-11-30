@@ -16406,6 +16406,12 @@ describe('Flows inputs', () => {
     assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'yes' }).flows, false, 'a bad value: off');
   });
 
+  test('the claim fence is on only with NIGHTMAIL_CLAIM_FENCE=on, and a bad value turns it off without failing', async () => {
+    const { loadConfig } = await import('./src/config.js');
+    const fence = (setting?: string) => loadConfig({ PUBLIC_URL: 'https://app.example.org', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', MULTI_TENANT: 'true', ...setting ? { NIGHTMAIL_CLAIM_FENCE: setting } : {} }).claimFence;
+    assert.deepEqual([fence('on'), fence('off'), fence(), fence('yes')], [true, false, false, false]);
+  });
+
   test('switched on, MCP refuses identify without confirm and describes it with its schema and permission', async t => {
     await flowsOn(t, async ({ request, db, runtime }) => {
       const made = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('flows-mcp-confirm'), permissions: ['read', 'send', 'manage'] }), 201), secret = made.secret as string;
@@ -18532,6 +18538,11 @@ describe('Flows test email', () => {
       error(await send({ ...body, node: 'welcome' }, key), 409, 'IDEMPOTENCY_CONFLICT');
     });
   });
+
+  test('claim fence: a flow test email', async t => {
+    await testOn(t, async ({ runtime, db, send, flow }) => assertClaimFenced(t, runtime, db, `/v1/flows/${flow.id}/test-email`,
+      key => send({ revision: 1, node: 'welcome', to: 'team@flows.invalid' }, { 'Idempotency-Key': key })));
+  });
 });
 
 describe('Lists, compound segments, imports and exports', () => {
@@ -20202,6 +20213,36 @@ describe('Import property boundaries', () => {
   });
 });
 
+// The claim fence (core/idempotency.ts completeHeld, Config.claimFence): one keyed sender run in-process on runtime, the same
+// request each time. The closing UPDATE matches only a committed pending claim and is tried before every transaction the
+// request opens, so it lands after the claim and before the transaction that writes. db is an independent connection, or the
+// rolled-back fixture's one client.
+async function closingClaim(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, path: string, key: string, post: () => Promise<Reply>): Promise<Reply> {
+  const transaction = runtime.db.transaction.bind(runtime.db) as (...args: unknown[]) => Promise<unknown>; let closed = 0;
+  const spy = t.mock.method(runtime.db as unknown as { transaction: typeof transaction }, 'transaction', async (...args: unknown[]) => {
+    closed += (await db.query(`UPDATE sending_idempotency SET request_hash='flow-step-closed', result='{"closed":true}' WHERE workspace_id=$1 AND path=$2 AND request_key=$3 AND result IS NULL`, [runtime.config.workspaceId, path, key])).rowCount!;
+    return transaction(...args);
+  });
+  let reply: Reply; try { reply = await post(); } finally { spy.mock.restore(); }
+  assert.equal(closed, 1, 'The request held one pending claim, and it was closed while it prepared.');
+  return reply;
+}
+const claimRows = async (db: pg.Client, workspaceId: string, path: string, key: string): Promise<{ hash: string; result: Json }[]> =>
+  (await db.query('SELECT request_hash AS hash,result FROM sending_idempotency WHERE workspace_id=$1 AND path=$2 AND request_key=$3', [workspaceId, path, key])).rows;
+const CLOSED_CLAIM = [{ hash: 'flow-step-closed', result: { closed: true } }];
+async function assertClaimFenced(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, path: string, post: (key: string) => Promise<Reply>, status = 202) {
+  const w = runtime.config.workspaceId, tables = ['sending_emails', 'sending_attachments', 'sending_attachment_links', 'sending_upload_reservations', 'mailbox_threads', 'mail_messages', 'mailbox_messages', 'mail_attachments'];
+  const written = async () => (await db.query(`SELECT ${tables.map(table => `(SELECT count(*)::int FROM ${table} WHERE workspace_id=$1) AS ${table}`).join(',')}`, [w])).rows[0];
+  const made = (v: Json) => v.data?.map((r: Json) => r.id) ?? v.emailId ?? v.id, [kept, lost] = [unique('fence-kept'), unique('fence-lost')];
+  runtime.config.claimFence = true;
+  try {
+    const empty = await written(), first = ok(await post(kept), status), after = await written(), held = await claimRows(db, w, path, kept);
+    assert.notDeepEqual(after, empty); assert.equal(held.length, 1); assert.ok(made(first)); assert.deepEqual(made(held[0]!.result), made(first), 'The key holds its result.');
+    assert.deepEqual(ok(await post(kept), status), first); assert.deepEqual(await written(), after, 'The repeat replayed it.');
+    error(await closingClaim(t, runtime, db, path, lost, () => post(lost)), 500, 'IDEMPOTENCY_CLAIM_LOST');
+    assert.deepEqual(await written(), after, 'A request that lost its claim leaves nothing of it.'); assert.deepEqual(await claimRows(db, w, path, lost), CLOSED_CLAIM);
+  } finally { runtime.config.claimFence = false; }
+}
 describe('Transactional sending, idempotency and scoped authorization', () => {
   test('checkEmail scores drafts and scoped stored content offline without sending, resolving URLs or invoking the screen', async t => {
     await simulatedSesFixture(t,async ({runtime,db,local,request})=>{
@@ -20444,7 +20485,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     // From an independent connection: the claims with no result yet.
     const pending = async () => (await db.query('SELECT count(*)::int AS n FROM sending_idempotency WHERE workspace_id=$1 AND result IS NULL', [w])).rows[0].n as number;
     const promptly = (reply: Promise<Reply>) => Promise.race([reply, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('no answer within 2 s')), 2_000))]);
-    return { db, w, appName, gate, post, pending, promptly };
+    return { db, w, runtime, appName, gate, post, pending, promptly };
   }
   test('a stored-template send claims its Idempotency-Key before SES renders: a duplicate is IN_PROGRESS and renders nothing', async t => {
     const { gate, post, pending, promptly } = await claimFirstFixture(t);
@@ -20483,6 +20524,68 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     assert.equal(ok(await post(path, body, key), 202).id, queued.id);
     error(await post(path, { to: 'other@example.invalid' }, key), 409, 'IDEMPOTENCY_CONFLICT');
     assert.equal((await db.query(`SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1 AND snapshot->>'testCampaignId'=$2`, [w, draft.id])).rows[0].n, 1);
+  });
+  test('claim fence: a stored-template send', async t => {
+    const { db, runtime, gate, post } = await claimFirstFixture(t), path = '/v1/emails/send'; gate.release();
+    const body = { from: 'orders@example.com', to: 'customer@example.invalid', region: REGION, template: { name: 'fixture', data: {} } };
+    await assertClaimFenced(t, runtime, db, path, key => post(path, body, key));
+  });
+  test('claim fence: off, a stored-template send stores its result over a closed claim and goes out', async t => {
+    const { db, w, runtime, gate, post } = await claimFirstFixture(t), path = '/v1/emails/send', key = unique('fence-off'); gate.release();
+    runtime.config.claimFence = false;
+    const body = { from: 'orders@example.com', to: 'customer@example.invalid', region: REGION, template: { name: 'fixture', data: {} } };
+    const sent = ok(await closingClaim(t, runtime, db, path, key, () => post(path, body, key)), 202);
+    assert.equal((await db.query('SELECT 1 FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, sent.id])).rowCount, 1);
+    assert.deepEqual((await claimRows(db, w, path, key)).map(row => [row.hash, row.result.id]), [['flow-step-closed', sent.id]]);
+  });
+  test('claim fence: a campaign test', async t => {
+    const { db, runtime, post } = await claimFirstFixture(t);
+    const draft = ok(await post('/v1/campaigns', { name: 'Fence', from: 'orders@example.com', subject: 'Fence', html: '<p>Fence</p>' }), 201), path = `/v1/campaigns/${draft.id}/test`;
+    await assertClaimFenced(t, runtime, db, path, key => post(path, { to: 'tester@example.invalid' }, key));
+  });
+  // Uploads, and mail from a receiving address with a file attached: self-hosted and simulated, with the files in memory.
+  async function fenceFiles(t: TestContext, scenario: (f: { runtime: import('./src/core/types.js').Runtime; db: pg.Client; post: (path: string, body: Json, key?: string, headers?: Record<string, string>) => Promise<Reply>;
+    box: () => Promise<{ id: string; address: string; file: string }> }) => Promise<void>) {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const [{ S3Client }, { createMailbox }] = await Promise.all([import('@aws-sdk/client-s3'), import('./src/mailbox/store.js')]);
+      const files = new Map<string, { body: Uint8Array; contentType: string }>(), wid = runtime.config.workspaceId;
+      runtime.storage = { async put(k, body, contentType) { files.set(k, { body, contentType }); }, async get(k) { return files.get(k) ?? null; }, async delete(k) { files.delete(k); } };
+      runtime.config.aws = { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' }; t.mock.method(S3Client.prototype, 'send', async () => ({}));
+      const post = (path: string, body: Json, key?: string, headers: Record<string, string> = {}) => local('POST', path, body, 'live', { ...headers, ...key ? { 'Idempotency-Key': key } : {} });
+      await scenario({ runtime, db, post, box: async () => {
+        const domainId = unique('mdom'), address = 'support@fence.example';
+        await db.query(`INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,'fixture-inbox',$3)`, [wid, REGION, `arn:aws:sns:${REGION}:111122223333:fence`]);
+        await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$3,'fence.example',$4,'active')`, [domainId, wid, unique('domain'), REGION]);
+        const { id } = await createMailbox(runtime.db, { workspaceId: wid }, { domainId, domainName: 'fence.example', address, origin: 'api' });
+        return { id, address, file: ok(await post('/v1/attachments', { filename: 'fence.txt', content: 'YQ==' }), 201).id };
+      } });
+    });
+  }
+  test('claim fence: POST /v1/attachments', async t => {
+    await fenceFiles(t, ({ runtime, db, post }) => assertClaimFenced(t, runtime, db, '/v1/attachments', key => post('/v1/attachments', { filename: 'fence.txt', contentType: 'text/plain', content: 'YQ==' }, key), 201));
+  });
+  test('claim fence: POST /v1/attachments/upload', async t => {
+    const path = '/v1/attachments/upload', bytes = { fence: 'bytes' }, headers = { 'content-type': 'text/plain', 'content-length': String(JSON.stringify(bytes).length), 'x-nightmail-filename': 'fence.txt' };
+    await fenceFiles(t, ({ runtime, db, post }) => assertClaimFenced(t, runtime, db, path, key => post(path, bytes, key, headers), 201));
+  });
+  test('claim fence: a replyAddressId send with an attachment', async t => {
+    await fenceFiles(t, async ({ runtime, db, post, box }) => {
+      const { id, address, file } = await box(), path = '/v1/emails/send';
+      await assertClaimFenced(t, runtime, db, path, key => post(path, { from: address, to: 'customer@example.net', subject: 'Fence', text: 'Attached.', replyAddressId: id, attachments: [file] }, key));
+    });
+  });
+  test('claim fence: createInboundThread with an attachment', async t => {
+    await fenceFiles(t, async ({ runtime, db, post, box }) => {
+      const { id, file } = await box(), path = '/v1/inbound/threads';
+      await assertClaimFenced(t, runtime, db, path, key => post(path, { addressId: id, to: ['customer@example.net'], subject: 'Fence', text: 'Attached.', attachments: [{ id: file }] }, key));
+    });
+  });
+  test('claim fence: replyToInboundThread with an attachment', async t => {
+    await fenceFiles(t, async ({ runtime, db, post, box }) => {
+      const { id, file } = await box(), parent = ok(await post('/v1/inbound/threads', { addressId: id, to: ['customer@example.net'], subject: 'Fence', text: 'Parent.' }), 202), path = `/v1/inbound/threads/${parent.threadId}/reply`;
+      await db.query("UPDATE mail_messages SET message_id='fence-parent@example.net' WHERE id=$1", [parent.id]);
+      await assertClaimFenced(t, runtime, db, path, key => post(path, { addressId: id, replyToMessageId: parent.id, text: 'Attached.', attachments: [{ id: file }] }, key));
+    });
   });
   // Retention (maintenance.ts SEND_KEYS): a finished send's key goes with its email log after 30 days, and nothing else does.
   // Retention (maintenance.ts SEND_PATH): which Idempotency-Keys expire. Every route that takes a key is classified here, so
@@ -38682,6 +38785,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         ok(await send(over, '/v1/emails/send', headers), 202);
         error(await send({ ...over, screen: true }, '/v1/emails/send', headers), 422, 'CONTENT_TOO_LARGE_TO_SCREEN');
       }
+    }));
+  });
+  for (const [kind, path, body] of [
+    ['single', '/v1/emails/send', () => ({ from: 'a@fence.invalid', to: 'r@example.net', subject: 'Fence', text: 'Your order shipped.' })],
+    ['batch', '/v1/emails/batch', () => ({ emails: [1, 2].map(n => ({ from: 'a@fence.invalid', to: `r${n}@example.net`, subject: `Fence ${n}`, text: `Order ${n} shipped.` })) })],
+    ['scheduled', '/v1/emails/send', () => ({ from: 'a@fence.invalid', to: 'r@example.net', subject: 'Fence', text: 'Your order shipped.', scheduledAt: new Date(Date.now() + 3_600_000).toISOString() })],
+  ] as const) test(`claim fence: a screened ${kind} send`, async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifier', async t => {
+      const { screened } = await hostedScreenFixture(t, runtime, db, '112223330077', 'fence.invalid'), request = body();
+      const key = ok(await local('POST', '/v1/api-keys', { name: 'fence', permissions: ['send', 'read'] }), 201).secret;
+      await assertClaimFenced(t, runtime, db, path, idem => local('POST', path, request, 'live', { authorization: `Bearer ${key}`, 'Idempotency-Key': idem }));
+      assert.ok(screened.length, 'The sends were screened.');
     }));
   });
   // Campaigns through the public routes, the campaign job and the dispatcher, against hostedScreenFixture.
@@ -61077,7 +61192,7 @@ const hostedOutran = (r: HostedReply) => r.status === 202 && !r.raw.includes('"s
 type HostedRustMode = 'pass' | 'answer';
 /** The largest body the Rust server reads (gateway/api/src/send.rs MAX_BODY): a larger one passes through. */
 const HOSTED_RUST_BODY = 64 * 1024;
-async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null) {
+async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null, settings: Record<string, string> = {}) {
   // It creates and drops a database, with the admin login where the fixture role may not: only ever on a loopback server.
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(fixtureUrl).hostname), 'The hosted harness runs only against a loopback database.');
   const started = Date.now(), timings: Record<string, number> = {};
@@ -61106,7 +61221,7 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
     t = lap('createDb', t);
     // The server's environment: hosted.env, then what this run sets. Nothing else from this process's environment.
     const hostedEnv = Object.fromEntries(readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
-    const base: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: work, TMPDIR: work, ...hostedEnv, DATABASE_URL: dbUrl.href };
+    const base: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: work, TMPDIR: work, ...hostedEnv, ...settings, DATABASE_URL: dbUrl.href };
     const exited = (child: import('node:child_process').ChildProcess) => new Promise<number | null>(resolve => child.once('exit', code => resolve(code)));
     {
       const migrate = spawn(process.execPath, ['--import', 'tsx', 'src/migrate.ts'], { cwd: apiDir, env: base as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'] as const });
@@ -61624,4 +61739,157 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     const other = await h.send(key.token, mail('Not owned ' + n, { html: '<p>Html</p>' }));
     assert.equal(other.status, 503, other.raw); assert.equal(other.body.error.code, 'UPSTREAM_UNAVAILABLE'); assert.equal(other.headers.get('retry-after'), '1');
   }));
+});
+
+// The claim fence (NIGHTMAIL_CLAIM_FENCE=on, core/idempotency.ts completeHeld) on a Hosted server of its own: keyed, screened sends
+// over HTTP, each on the server's own connections, while other connections close their claims, as a flow will close a step's key.
+describe('hosted screened send over HTTP: the claim fence', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
+  let h: HostedHarness, side: pg.Pool;
+  before(async () => {
+    h = await hostedHarness(FIXTURE_DATABASE_URL!, null, { NIGHTMAIL_CLAIM_FENCE: 'on' });
+    const url = new URL(FIXTURE_DATABASE_URL!); url.pathname = '/' + h.database;
+    side = new pg.Pool({ connectionString: url.href, max: 16, connectionTimeoutMillis: 5_000, statement_timeout: 20_000 });
+  });
+  after(async () => { const harness = h; await side?.end().catch(() => {}); await harness?.stop(); if (harness) assert.deepEqual(harness.refused(), []); });
+  type Key = Awaited<ReturnType<HostedHarness['key']>>;
+  const mail = (subject: string, more: Record<string, unknown> = {}) => ({ from: 'sender@example.com', to: 'reader@example.net', subject, text: 'Text of ' + subject, ...more });
+  const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
+  const send = (key: Key, subject: string, idem: string, more: Record<string, unknown> = {}) => h.send(key.token, mail(subject, more), { 'idempotency-key': idem });
+  const sentAs = async (subject: string) => (await q('SELECT id FROM sending_emails WHERE subject=$1', [subject])).map(r => r.id as string);
+  const claim = async (key: Key, idem: string) => (await q('SELECT request_hash, result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key=$3', [key.workspaceId, key.id, idem]))[0];
+  const charged = async (key: Key) => (await q('SELECT coalesce(sum(recipients),0)::int AS n FROM hosted_usage_hourly WHERE workspace_id=$1', [key.workspaceId]))[0].n as number;
+  // A flow's close: a claim with no result becomes a finished one that holds nothing. Says whether it closed it.
+  const CLOSED = { request_hash: 'flow-step-closed', result: { closed: true } };
+  const close = async (client: pg.Pool | pg.PoolClient, key: Key, idem: string) => (await client.query(`UPDATE sending_idempotency SET request_hash='flow-step-closed', result='{"closed":true}'::jsonb
+    WHERE workspace_id=$1 AND actor_key_id=$2 AND path='/v1/emails/send' AND request_key=$3 AND result IS NULL RETURNING 1`, [key.workspaceId, key.id, idem])).rows.length === 1;
+  const lost = (r: HostedReply) => {
+    assert.equal(r.status, 500, r.raw);
+    const { requestId, ...body } = r.body.error; assert.equal(requestId, r.headers.get('x-request-id'));
+    assert.deepEqual(body, { code: 'IDEMPOTENCY_CLAIM_LOST', message: 'This request lost its Idempotency-Key before it finished, so it wrote nothing. Retry with the same key.', retryable: true });
+  };
+  const accepted = (r: HostedReply) => { assert.equal(r.status, 202, r.raw); return r.body.id as string; };
+  const transaction = async <T>(run: (client: pg.PoolClient, pid: number) => Promise<T>) => {
+    const client = await side.connect();
+    try { return await run(client, (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid); } finally { await client.query('ROLLBACK').catch(() => {}); client.release(); }
+  };
+  // Until a backend waits for a lock this one holds (30 s at most): which.
+  const waiter = async (pid: number) => {
+    for (const until = Date.now() + 30_000; Date.now() < until; await new Promise(r => setTimeout(r, 10))) {
+      const [row] = await q('SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
+      if (row) return row.pid as number;
+    }
+    throw new Error('Nothing waited for ' + pid);
+  };
+  // A keyed send stopped inside its own transaction, its claim committed and pending: it waits to write its email. look runs
+  // there; then the send goes on.
+  const midway = async (key: Key, subject: string, idem: string, look: (go: () => Promise<void>) => Promise<void>) => transaction(async (holder, pid) => {
+    await holder.query('BEGIN'); await holder.query('LOCK TABLE sending_emails IN EXCLUSIVE MODE');
+    const reply = send(key, subject, idem);
+    const go = async () => { await holder.query('ROLLBACK'); };
+    try { await waiter(pid); assert.equal((await claim(key, idem)).result, null); await look(go); } finally { await go(); }
+    return reply;
+  });
+
+  test('a claim closed while its send is mid-transaction: the send answers 500 IDEMPOTENCY_CLAIM_LOST, writes, charges and wakes nothing, and the closed key stays', async () => {
+    const key = await h.key('main'), before = await charged(key), wakes = h.wakes.length;
+    lost(await midway(key, 'Closed', 'fence-closed', async () => { assert.equal(await close(side, key, 'fence-closed'), true); }));
+    assert.deepEqual([await sentAs('Closed'), await charged(key), await claim(key, 'fence-closed')], [[], before, CLOSED]);
+    // The key answers as a finished one of another request: it never sends.
+    const again = await send(key, 'Closed', 'fence-closed');
+    assert.deepEqual([again.status, again.body.error.code], [409, 'IDEMPOTENCY_CONFLICT']);
+    await new Promise(r => setTimeout(r, 400));
+    assert.deepEqual([await sentAs('Closed'), h.wakes.length], [[], wakes]);
+  });
+
+  test('a claim that is no longer the send\'s own, another request\'s, finished under its own hash or gone, is lost the same way', async () => {
+    const key = await h.key('main'), w = [key.workspaceId, key.id];
+    lost(await midway(key, 'Finished', 'fence-finished', async () => { await q("UPDATE sending_idempotency SET result='{\"closed\":true}' WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key='fence-finished'", w); }));
+    assert.deepEqual((await claim(key, 'fence-finished')).result, { closed: true });
+    lost(await midway(key, 'Taken', 'fence-taken', async () => { await q("UPDATE sending_idempotency SET request_hash='another-request' WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key='fence-taken'", w); }));
+    lost(await midway(key, 'Gone', 'fence-gone', async () => { await q("DELETE FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key='fence-gone'", w); }));
+    assert.deepEqual(await claim(key, 'fence-taken'), { request_hash: 'another-request', result: null }, 'The other request keeps its claim.');
+    assert.deepEqual([...await sentAs('Finished'), ...await sentAs('Taken'), ...await sentAs('Gone')], []);
+  });
+
+  test('a close that holds the key when the send ends: the send waits for it, and is lost if it commits or goes out if it rolls back', async () => {
+    const key = await h.key('main');
+    for (const [end, idem] of [['COMMIT', 'fence-first-commit'], ['ROLLBACK', 'fence-first-rollback']] as const) await transaction(async (closer, pid) => {
+      await closer.query('BEGIN');
+      const reply = await midway(key, idem, idem, async go => {
+        assert.equal(await close(closer, key, idem), true);
+        await go(); await waiter(pid); await closer.query(end);
+      });
+      if (end === 'COMMIT') { lost(reply); assert.deepEqual([await sentAs(idem), await claim(key, idem)], [[], CLOSED]); }
+      else { const id = accepted(reply); assert.deepEqual([await sentAs(idem), (await claim(key, idem)).result], [[id], reply.body]); }
+    });
+  });
+
+  test('a send that holds its key when a close comes: the close waits for it, closes nothing and reads the email it sent', async () => {
+    const key = await h.key('main'), gate = 4_815_162;
+    // Holds the send between its last statement, which completes its claim, and its commit.
+    await side.query(`CREATE FUNCTION fence_hold() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_advisory_xact_lock_shared(${gate}); RETURN NULL; END';
+      CREATE CONSTRAINT TRIGGER fence_hold AFTER UPDATE ON sending_idempotency DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fence_hold()`);
+    try {
+      await transaction(async (holder, pid) => {
+        await holder.query('BEGIN'); await holder.query('SELECT pg_advisory_xact_lock($1)', [gate]);
+        const reply = send(key, 'Sent first', 'fence-sent-first'), server = await waiter(pid);
+        const closing = close(side, key, 'fence-sent-first');
+        await waiter(server);
+        await holder.query('ROLLBACK');
+        assert.equal(await closing, false);
+        const id = accepted(await reply);
+        assert.deepEqual([await sentAs('Sent first'), (await claim(key, 'fence-sent-first')).result.id], [[id], id]);
+      });
+    } finally { await side.query('DROP TRIGGER fence_hold ON sending_idempotency; DROP FUNCTION fence_hold()'); }
+  });
+
+  test('unclosed, a keyed send is as before: it goes out and replays, and a refused one frees its key', async () => {
+    const key = await h.key('main'), first = await send(key, 'Open', 'fence-open'), id = accepted(first), again = await send(key, 'Open', 'fence-open');
+    assert.deepEqual([again.status, again.body, await sentAs('Open')], [202, first.body, [id]]);
+    const refused = await send(key, 'Refused', 'fence-refused', { to: 'suppressed@example.net' });
+    assert.deepEqual([refused.status, refused.body.error.code, await claim(key, 'fence-refused')], [422, 'RECIPIENT_INELIGIBLE', undefined]);
+    accepted(await send(key, 'Refused', 'fence-refused'));
+  });
+
+  // Every send races a close that keeps trying, as a flow ending a step would, from a transaction that holds its recipient's
+  // contact first, as a deletion does. CLAIM_FENCE_RACES runs more of them.
+  test('sends racing closes: exactly one of the two happens, each side knows which, and nothing deadlocks', async () => {
+    const races = Number(process.env.CLAIM_FENCE_RACES ?? 48), keys = await Promise.all(Array.from({ length: 4 }, () => h.key('main'))), w = keys[0]!.workspaceId;
+    const recipients = Array.from({ length: 4 }, (_, i) => 'racer' + i + '@example.net');
+    for (const to of recipients) await q("INSERT INTO audience_contacts(id,workspace_id,email) VALUES($1,$2,$3)", [unique('con'), w, to]);
+    const deadlocks = async () => { await new Promise(r => setTimeout(r, 1_100)); return Number((await q('SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()'))[0].deadlocks); };
+    const cycles = await deadlocks(), wins: string[] = []; let closes = 0;
+    // How long a send takes with eleven others, so that closes land all over it, and after it.
+    const began = Date.now(); await Promise.all(Array.from({ length: 12 }, async (_, i) => accepted(await send(keys[i % keys.length]!, 'Pace ' + i, 'fence-pace-' + i))));
+    let latency = Date.now() - began; const paced = await charged(keys[0]!);
+    const race = async (i: number) => {
+      const key = keys[i % keys.length]!, idem = 'fence-race-' + i, subject = 'Race ' + i, to = recipients[i % recipients.length]!, started = Date.now();
+      const reply = send(key, subject, idem, { to }).then(r => { latency = latency * 0.9 + (Date.now() - started) * 0.1; return r; });
+      let over = false; void reply.finally(() => { over = true; });
+      const closer = async (): Promise<{ closed: boolean; result: { id?: string } }> => {
+        await new Promise(r => setTimeout(r, Math.random() * 2 * latency));
+        for (;;) {
+          const ended = over, seen = await transaction(async client => {
+            await client.query('BEGIN'); await client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND email=$2 FOR UPDATE', [w, to]);
+            const closed = await close(client, key, idem);
+            const [row] = (await client.query('SELECT result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key=$3', [key.workspaceId, key.id, idem])).rows;
+            await client.query('COMMIT');
+            return row?.result ? { closed, result: row.result as { id?: string } } : null;
+          });
+          if (seen) return seen;
+          if (ended) throw new Error(subject + ' ended without a key: ' + (await reply).raw);
+          await new Promise(r => setTimeout(r, 2));
+        }
+      };
+      const [r, seen] = await Promise.all([reply, closer()]);
+      if (seen.closed) { closes++; lost(r); assert.deepEqual([await sentAs(subject), await claim(key, idem)], [[], CLOSED], subject); }
+      else { const id = accepted(r); wins.push(id); assert.deepEqual([seen.result.id, await sentAs(subject), (await claim(key, idem)).result.id], [id, [id], id], subject); }
+    };
+    let next = 0;
+    await Promise.all(Array.from({ length: 12 }, async () => { while (next < races) await race(next++); }));
+    console.log('hosted screened send over HTTP: the claim fence: ' + races + ' races, ' + closes + ' closed, ' + wins.length + ' sent');
+    assert.equal(closes + wins.length, races); assert.equal(new Set(wins).size, wins.length);
+    assert.equal(await charged(keys[0]!), paced + wins.length, 'Only the sends that went out are charged.');
+    assert.equal(await deadlocks(), cycles);
+  });
 });

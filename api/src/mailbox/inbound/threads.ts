@@ -604,7 +604,7 @@ export async function queueInboundThreadMessage(c: Ctx, actor: Actor, prepare: (
     const queued = await sendFromMailbox(c.env, db, { ...outgoing, actor });
     runnable = queued.runnable;
     return messageView(queued.message, [outgoing.mailbox.id]);
-  },{prepare:body.attachments?.length ? async()=>{prepared=await prepare(c.env.db);} : undefined});
+  },{prepare:body.attachments?.length ? async()=>{prepared=await prepare(c.env.db);} : undefined,fence:c.env.config.claimFence});
   if(fileSent||result.attachmentCount) await finishMailboxArchive(c.env,actor.workspaceId,result.id);
   await wakeMailboxSend(c, actor, runnable);
   return result;

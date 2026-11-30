@@ -416,7 +416,7 @@ export async function saveAttachment(c: Ctx, a: Actor, metadata: AttachmentMetad
   const input = validateAttachment(metadata, bytes, max);
   const checksum = await bytesDigest(bytes);
   const upload=attachmentUpload(c.env,a,input,bytes,checksum,a.tokenId ?? a.keyId);
-  try { return await idempotent(c.env.db,keyed(c,a),{...input,size:bytes.length,checksum},async db=>AttachmentInfo.parse(await upload.finish(db)),{prepare:upload.put}); }
+  try { return await idempotent(c.env.db,keyed(c,a),{...input,size:bytes.length,checksum},async db=>AttachmentInfo.parse(await upload.finish(db)),{prepare:upload.put,fence:c.env.config.claimFence}); }
   finally { await upload.refund(); }
 }
 function attachmentUpload(runtime:Runtime,a:Pick<Actor,'workspaceId'>,input:ReturnType<typeof validateAttachment>,bytes:Uint8Array,checksum:string,uploadedBy?:string){
