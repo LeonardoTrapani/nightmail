@@ -663,7 +663,7 @@ pub mod tests {
     use super::super::{
         api::Verdict,
         checks::tests::{Scan, Scripted},
-        fake::{FakeApi, FakeStore, Fault, KEY, fast},
+        fake::{FakeApi, FakeStore, Fault, KEY, fast, really, still, until, within},
         listen, store,
     };
     use super::*;
@@ -1030,14 +1030,6 @@ pub mod tests {
         tokio::time::advance(time).await;
         tokio::time::resume();
     }
-    /// Until something is true that another task is about to make so.
-    async fn until(what: impl Fn() -> bool) {
-        let start = std::time::Instant::now();
-        while !what() {
-            assert!(start.elapsed() < Duration::from_secs(20), "it never was");
-            sleep(Duration::from_millis(5)).await;
-        }
-    }
 
     #[tokio::test]
     async fn a_message_is_stored_recorded_and_answered() {
@@ -1309,14 +1301,17 @@ pub mod tests {
         let mut ninth = lab.open().await;
         ninth.envelope(&[TO]).await.unwrap();
         assert_eq!(ninth.say("DATA").await, busy);
-        let start = Instant::now();
-        let mut other = lab.connect_from("192.0.2.2").await;
-        other.hello().await;
-        other.envelope(&[TO]).await.unwrap();
-        let reply = other.data(BODY).await;
-        let commit = lab.arrived(&reply, BODY);
+        // It waits for none of them: the clock stands still.
+        let clock = still();
+        let reply = within(async {
+            let mut other = lab.connect_from("192.0.2.2").await;
+            other.hello().await;
+            other.envelope(&[TO]).await.unwrap();
+            other.data(BODY).await
+        });
+        let commit = lab.arrived(&reply.await, BODY);
         assert_eq!(commit["peer"], "192.0.2.2");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(clock);
         // A message that ends, or whose client goes away, makes room again.
         let first = &mut slow[0];
         first.send(b".\r\n").await;
@@ -1364,6 +1359,7 @@ pub mod tests {
         let lab = Lab::start().await;
         lab.checks
             .script([Scan::Delay(Duration::from_secs(5)); SLOTS_PER_ADDRESS]);
+        let clock = still();
         let mut checking = vec![];
         for _ in 0..UPLOADS {
             let mut client = lab.open().await;
@@ -1373,7 +1369,7 @@ pub mod tests {
             checking.push(client);
         }
         until(|| lab.server.scans.available_permits() == 32 - SLOTS_PER_ADDRESS).await;
-        sleep(Duration::from_millis(100)).await;
+        really(Duration::from_millis(100)).await;
         assert_eq!(lab.server.scans.available_permits(), 32 - SLOTS_PER_ADDRESS);
         // Its messages in progress are still eight, so a ninth isn't begun.
         let mut ninth = lab.open().await;
@@ -1382,15 +1378,16 @@ pub mod tests {
         // Another address is checked at once, also one of the same network: the address's queued messages wait on its
         // own share before they take any of the network's.
         for other in ["192.0.2.2", "127.0.0.9"] {
-            let start = Instant::now();
-            let mut other = lab.connect_from(other).await;
-            other.hello().await;
-            other.envelope(&[TO]).await.unwrap();
-            let reply = other.data(BODY).await;
-            lab.arrived(&reply, BODY);
-            let took = start.elapsed();
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            // It waits for none of the checks: the clock stands still.
+            let reply = within(async {
+                let mut other = lab.connect_from(other).await;
+                other.hello().await;
+                other.envelope(&[TO]).await.unwrap();
+                other.data(BODY).await
+            });
+            lab.arrived(&reply.await, BODY);
         }
+        drop(clock);
         // The rest of the first address's messages wait their turn, within the ten seconds.
         for mut client in checking {
             let reply = fast(client.reply()).await;
@@ -1407,6 +1404,7 @@ pub mod tests {
         let lab = Lab::start().await;
         // Longer than the wait for a slot: the messages that don't get one in time are answered 451.
         lab.checks.script([Scan::Delay(Duration::from_secs(12)); 8]);
+        let clock = still();
         let mut checking = vec![];
         for i in 1..=8 {
             for _ in 0..2 {
@@ -1419,16 +1417,17 @@ pub mod tests {
             }
         }
         until(|| lab.server.scans.available_permits() == 24).await;
-        sleep(Duration::from_millis(100)).await;
+        really(Duration::from_millis(100)).await;
         assert_eq!(lab.server.scans.available_permits(), 24);
-        // A sender in another network is checked at once.
-        let start = Instant::now();
-        let mut other = lab.connect_from("198.51.100.1").await;
-        other.hello().await;
-        other.envelope(&[TO]).await.unwrap();
-        let reply = other.data(BODY).await;
-        lab.arrived(&reply, BODY);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // A sender in another network is checked at once: the clock stands still.
+        let reply = within(async {
+            let mut other = lab.connect_from("198.51.100.1").await;
+            other.hello().await;
+            other.envelope(&[TO]).await.unwrap();
+            other.data(BODY).await
+        });
+        lab.arrived(&reply.await, BODY);
+        drop(clock);
         let replies = fast(futures_util::future::join_all(
             checking.iter_mut().map(|client| client.reply()),
         ))
@@ -1985,6 +1984,8 @@ pub mod tests {
     #[tokio::test]
     async fn a_message_that_stalls_or_trickles_is_closed_without_a_reply() {
         let lab = Lab::start().await;
+        // Only these steps move the clock: what the machine takes for the rest counts against none of the limits.
+        let (_clock, pass) = (still(), tokio::time::advance);
         let begin = || async {
             let mut client = lab.open().await;
             client.envelope(&[TO]).await.unwrap();
@@ -1993,16 +1994,17 @@ pub mod tests {
         };
         let mut client = begin().await;
         pass(Duration::from_secs(181)).await;
-        assert_eq!(client.reply().await, "");
+        assert_eq!(within(client.reply()).await, "");
         // A line every 170 seconds is not enough after 600.
         let mut client = begin().await;
         for _ in 0..3 {
             pass(Duration::from_secs(170)).await;
+            let before = lab.server.spool.available_permits();
             client.send(b"x\r\n").await;
-            sleep(Duration::from_millis(20)).await;
+            until(|| lab.server.spool.available_permits() < before).await;
         }
         pass(Duration::from_secs(91)).await;
-        assert_eq!(client.reply().await, "");
+        assert_eq!(within(client.reply()).await, "");
         // But a message that keeps coming gets a second more for each 64 KiB.
         let mut client = begin().await;
         let part = [&vec![b'x'; 4 << 20][..], b"\r\n"].concat();
@@ -2010,11 +2012,12 @@ pub mod tests {
         until(|| lab.server.spool.available_permits() < (1 << 30) - (4 << 20)).await;
         for _ in 0..4 {
             pass(Duration::from_secs(160)).await;
+            let before = lab.server.spool.available_permits();
             client.send(b"x\r\n").await;
-            sleep(Duration::from_millis(20)).await;
+            until(|| lab.server.spool.available_permits() < before).await;
         }
         client.send(b".\r\n").await;
-        let reply = client.reply().await;
+        let reply = within(client.reply()).await;
         lab.arrived(&reply, &[&part[..], &b"x\r\n".repeat(4)].concat());
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (1, 1));
         lab.holds(&[]);
