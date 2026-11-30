@@ -23,7 +23,7 @@ import { LegalFooterLinks } from './LegalLinks'
 import { PrivacyToggle } from './PrivacyToggle'
 import { NightmailWordmark } from './NightmailLogo'
 import { togglePrivacy } from '../lib/privacy'
-import { SupportHost, supportTriggerProps, useSupportChat, type SupportChat } from './SupportChat'
+import { SupportHost, SupportLauncher, useSupportChat } from './SupportChat'
 import { notesModifierLabel, useUiNotesMode, useUiNotesShortcut } from '../lib/ui-notes-mode'
 import { productName } from '../../../api/src/brand'
 import { newsletterLinks, useNewsletters, useShownNewsletter } from '../features/newsletters/shared'
@@ -83,8 +83,8 @@ export function AppShell() {
   const mailGateway = Boolean(session?.identity?.mailServers)
   const pages = navigation.filter(([path]) => path !== '/smtp-imap' || mailGateway)
   const scoreAbout = useScoreAbout()
-  // The support chat, hosted only: Help at the foot of the sidebar (in More on a phone or tablet, and ⌘K),
-  // one conversation for the whole visit that stays open across pages. A self-hosted installation has no Help.
+  // The support chat, hosted only: Help is the launcher in the page's bottom-right corner (also in More on a phone or
+  // tablet, and ⌘K), one conversation for the whole visit that stays open across pages. A self-hosted installation has no Help.
   const support = useSupportChat({ hosted: access.multiTenant, staff: Boolean(session?.identity?.operator) })
   const help = support.mode ? () => support.setOpen(true) : null
   const signOut = access.multiTenant && session?.identity ? () => void session.logout() : null
@@ -301,7 +301,7 @@ export function AppShell() {
   const grouped = groups.map(([name]) => ({ name, links: links.filter(([path]) => groupOf(path) === name) })).filter(group => group.links.length)
   const section = [...links, ...unlisted].find(([path]) => on(path) ?? (location.pathname === path || location.pathname.startsWith(`${path}/`)))?.[1] ?? 'Overview'
   const workspaceName = access.multiTenant ? session?.identity?.workspaces?.find(item => item.id === session?.identity?.workspaceId)?.name ?? 'Workspace' : regionId || productName
-  const overlays = <><AgentWaiting />{connectHost}{support.mode && <SupportHost chat={support} />}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
+  const overlays = <><AgentWaiting />{connectHost}{support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
   const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}
     <Notices />
     <ChunkFallback.Provider value={<RouteSkeleton />}><Suspense fallback={<RouteSkeleton />}>
@@ -311,7 +311,9 @@ export function AppShell() {
         : <PageErrorBoundary resetKey={location.key}><Outlet /></PageErrorBoundary>}
     </Suspense></ChunkFallback.Provider>
   </main>
-  if (compact) return <div className="app-shell app-shell--compact">
+  // `app-shell--support`: pages keep their last line clear of the corner's launcher (styles/app.css).
+  const shellClass = support.mode ? 'app-shell app-shell--support' : 'app-shell'
+  if (compact) return <div className={`${shellClass} app-shell--compact`}>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <header className="mobile-bar">
       <NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink>
@@ -323,7 +325,7 @@ export function AppShell() {
     <TabBar links={links} intent={intent} footer={footer} locked={locked} on={on} actions={{ help, preloadHelp: support.preload, signOut }} />
     {overlays}
   </div>
-  return <div className="app-shell">
+  return <div className={shellClass}>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <aside className="sidebar">
       <div className="sidebar-head"><NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink></div>
@@ -336,7 +338,7 @@ export function AppShell() {
           {locked(path) ? <Icon icon={Lock} size="xs" label="Owners and admins only" /> : goKeys[path] && <span className="ui-shortcut" aria-hidden="true">G {goKeys[path]}</span>}
         </Nav>)}
       </div>)}</nav>
-      <div className="sidebar-footer"><SidebarActions support={support} />{footer}</div>
+      <div className="sidebar-footer"><SidebarActions />{footer}</div>
     </aside>
     <header className="topbar">
       <nav className="topbar__crumbs" aria-label="Breadcrumb"><span className="topbar__workspace" data-private title={workspaceName}>{workspaceName}</span><span className="topbar__sep" aria-hidden="true">/</span><span className="topbar__section" aria-current="page">{section}</span></nav>
@@ -352,12 +354,11 @@ export function AppShell() {
   </div>
 }
 
-// Connect your agent and Help, pinned at the foot of the sidebar above the legal links: rows like the navigation's.
-// Help toggles the support chat, docked in the page's bottom-right corner.
-function SidebarActions({ support }: { support: SupportChat }) {
+// Connect your agent, pinned at the foot of the sidebar above the legal links: a row like the navigation's. Help is not
+// here: it is the launcher in the page's bottom-right corner, one way to open the chat on a desktop.
+function SidebarActions() {
   return <div className="sidebar-actions">
     <button type="button" className="sidebar-action" aria-haspopup="dialog" onPointerEnter={preloadConnectAgent} onFocus={preloadConnectAgent} onClick={openConnectAgent}><Icon icon={Bot} size="sm" /><span className="sidebar-action__title">Connect your agent</span></button>
-    {support.mode && <button type="button" {...supportTriggerProps(support)} className="sidebar-action support-trigger"><Icon icon={MessageCircleQuestionMark} size="sm" /><span className="sidebar-action__title">Help</span></button>}
   </div>
 }
 
