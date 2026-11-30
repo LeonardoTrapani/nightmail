@@ -3,7 +3,7 @@
   "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
   "notRecorded": [
     "SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)",
-    "a built-in sender's pre-queries before the claim (front-door.ts:572-575): assertBuiltinStillSends, assertBuiltinRecipients and awaitBuiltinSetup; every sender here is outside the built-in domain",
+    "a built-in sender's pre-queries before the claim (front-door.ts:572-575) are recorded but not owned (recordedNotOwned); not recorded: their refusals (OWN_DOMAIN_VERIFIED, BUILTIN_DOMAIN_RECIPIENT, BUILTIN_DOMAIN_UNSUPPORTED) and awaitBuiltinSetup's polling while the domain is set up",
     "the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself",
     "an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new",
     "every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them"
@@ -23,6 +23,24 @@
       "admission-counted",
       "ROLLBACK",
       "claim-release"
+    ],
+    "builtin sender, key": [
+      "credential-key",
+      "builtin-still-sends",
+      "builtin-recipients",
+      "builtin-setup",
+      "claim",
+      "precheck",
+      "eligibility",
+      "BEGIN",
+      "screen-calls-settings",
+      "screen-calls-insert",
+      "COMMIT",
+      "BEGIN",
+      "admission-counted",
+      "claim-complete",
+      "COMMIT",
+      "wake"
     ],
     "byo screen: true oversize, key": [
       "credential-key",
@@ -122,6 +140,76 @@
       "screen-calls-insert",
       "COMMIT",
       "claim-release"
+    ]
+  },
+  "recordedNotOwned": {
+    "note": "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)",
+    "statements": [
+      {
+        "file": "statements/builtin-still-sends.sql",
+        "name": "builtin-still-sends",
+        "placeholders": [
+          {
+            "cast": null,
+            "n": 1
+          },
+          {
+            "cast": "text[]",
+            "n": 2
+          },
+          {
+            "cast": null,
+            "n": 3
+          }
+        ],
+        "when": "a sender at a subdomain of the built-in domain (isBuiltinHost): assertBuiltinStillSends; refuses 409 OWN_DOMAIN_VERIFIED once a domain of its own verifies"
+      },
+      {
+        "file": "statements/builtin-recipients.sql",
+        "name": "builtin-recipients",
+        "placeholders": [
+          {
+            "cast": null,
+            "n": 1
+          },
+          {
+            "cast": "text[]",
+            "n": 2
+          }
+        ],
+        "when": "as builtin-still-sends, while NIGHTMAIL_BUILTIN_SEND_SCOPE=members: assertBuiltinRecipients; a recipient who is not a member is 422 BUILTIN_DOMAIN_RECIPIENT"
+      },
+      {
+        "file": "statements/builtin-setup.sql",
+        "name": "builtin-setup",
+        "placeholders": [
+          {
+            "cast": null,
+            "n": 1
+          },
+          {
+            "cast": null,
+            "n": 2
+          },
+          {
+            "cast": null,
+            "n": 3
+          },
+          {
+            "cast": null,
+            "n": 4
+          },
+          {
+            "cast": null,
+            "n": 5
+          },
+          {
+            "cast": null,
+            "n": 6
+          }
+        ],
+        "when": "as builtin-still-sends: awaitBuiltinSetup; waits (polling) while the built-in domain is still being set up"
+      }
     ]
   },
   "singleSendTail": {

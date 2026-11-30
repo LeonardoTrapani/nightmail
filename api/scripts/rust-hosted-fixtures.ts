@@ -9,7 +9,7 @@
 // statement and returns crafted rows (send_admission's answers are the fake's, not Postgres's), and the classifier is a fake
 // globalThis.fetch. No database, no network. Configuration: the checked-in vars with made-up secrets (gaps, policy files).
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sql, type SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -22,6 +22,9 @@ import { dispatchWakeKey } from '../src/sending/dispatcher.js';
 import { measureScreen } from '../src/screening/classifier.js';
 import { SingleSendInput, normalizeSender } from '../src/sending/schemas.js';
 import { peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
+import { isBuiltinHost } from '../src/domains/builtin-domain.js';
+import { screenSnapshot } from '../src/screening/classifier.js';
+import type { EmailSnapshot } from '../src/db/sending.js';
 
 type J = any; // eslint-disable-line @typescript-eslint/no-explicit-any -- generated data, checked by the generator's own assertions
 const COMMAND = 'node --import tsx scripts/rust-send-fixtures.ts';
@@ -35,8 +38,12 @@ function sortKeys(value: unknown): unknown {
   return value;
 }
 const stable = (value: unknown) => JSON.stringify(sortKeys(value), null, 2) + '\n';
+// The head as JSON with one-space indents, but a contentPolicy table's rows one per line (as the vectors are).
+const ROWS = '"<rows, one per line>"';
+const prettyHead = (head: Record<string, J>) => !head.contentPolicy ? JSON.stringify(head, null, 1)
+  : JSON.stringify({ ...head, contentPolicy: { ...head.contentPolicy, rows: ROWS.slice(1, -1) } }, null, 1).replace(ROWS, () => '[\n' + head.contentPolicy.rows.map((r: J) => '   ' + JSON.stringify(r)).join(',\n') + '\n  ]');
 const compactLines = (head: Record<string, unknown>, key: string, items: unknown[]) =>
-  JSON.stringify(head, null, 1).replace(/\n}$/, ',\n ' + JSON.stringify(key) + ': [\n' + items.map(item => '  ' + JSON.stringify(item)).join(',\n') + '\n ]\n}\n');
+  prettyHead(head).replace(/\n}$/, ',\n ' + JSON.stringify(key) + ': [\n' + items.map(item => '  ' + JSON.stringify(item)).join(',\n') + '\n ]\n}\n');
 
 // ----- Configuration: the checked-in vars, and what they cannot hold ------------------------------------------------------
 /** A wrangler .jsonc file as JSON: comments and trailing commas removed, strings kept. */
@@ -102,6 +109,9 @@ function nameOf(text: string): string {
   if (text.includes("current_setting('statement_timeout')")) return 'screen-calls-settings';
   if (text.includes('INSERT INTO content_screen_calls')) return 'screen-calls-insert';
   if (text.includes('pg_notify')) return 'wake';
+  if (text.includes('FROM builtin_domains b WHERE b.workspace_id=') && text.includes('AS own')) return 'builtin-still-sends';
+  if (text.includes('FROM workspace_members wm JOIN nightmail_users u')) return 'builtin-recipients';
+  if (text.includes('builtin_parent p') && text.includes('AS waiting')) return 'builtin-setup';
   throw new Error('A statement of the Hosted send that rust-hosted-fixtures.ts does not know: ' + text.slice(0, 120));
 }
 function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
@@ -128,6 +138,10 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
         case 'precheck': return { rows: [{ s: decided(policy()), probation: s.probation }] };
         case 'admission': case 'admission-counted': return { rows: [{ id: KEY_ID, workspace_id: s.workspace, permissions: PERMISSIONS, domains: DOMAINS, used: 0, max_requests: 0, s: decided(policy()), ineligible: null, max_send_rate: 14 }] };
         case 'screen-calls-settings': return { rows: [{ statement: '0', lock: '0' }] };
+        // A built-in sender's workspace: its built-in domain, no domain of its own, every recipient a member, set up.
+        case 'builtin-still-sends': return { rows: [{ builtin: (q.params.find(Array.isArray) as string[])[0], own: [] }] };
+        case 'builtin-recipients': return { rows: [{ members: q.params.find(Array.isArray) }] };
+        case 'builtin-setup': return { rows: [{ name: 'builtin', pending: false, waiting: false, parent_ok: true }] };
         default: return { rows: [] };
       }
     },
@@ -141,7 +155,12 @@ function fakeDb(config: Config, s: Scenario, statements: Statement[]) {
 // ----- A fake classifier ---------------------------------------------------------------------------------------------
 type Answer = { score: number } | { status: number; body?: string } | { fail: 'network' | 'timeout' | 'body-timeout' } | { raw: string };
 // headers: names lower-cased; headerEntries: [name, value] in the order and casing TypeScript passed them.
-type Request = { method: string; url: string; headers: Record<string, string>; headerEntries: [string, string][]; body: string };
+// deadlineMs: the AbortSignal.timeout the request was made with (send() wraps it).
+type Request = { method: string; url: string; headers: Record<string, string>; headerEntries: [string, string][]; body: string; deadlineMs: number | null };
+// Every request of the generation (the self-checks of classifier.json's request), the last AbortSignal.timeout asked for (the
+// fetch that follows it in the same tick is its request), and, with delayMs, the most requests in flight at once by URL.
+const everyRequest: Request[] = [], maxInFlight = new Map<string, number>(), inFlightNow = new Map<string, number>();
+let lastDeadline: number | null = null, delayMs = 0;
 let answering: (request: Request, index: number) => Answer = () => ({ score: 0.01 });
 const seen: Request[] = [];
 async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> {
@@ -149,9 +168,15 @@ async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> 
   const headerEntries: [string, string][] = given instanceof Headers ? [...given.entries()] : Array.isArray(given) ? given.map(([k, v]) => [String(k), String(v)])
     : Object.entries(given as Record<string, string>).map(([k, v]) => [k, String(v)]);
   const headers = Object.fromEntries(headerEntries.map(([k, v]) => [k.toLowerCase(), v]));
-  const request: Request = { method: init?.method ?? 'GET', url: String(input), headers, headerEntries, body: String(init?.body ?? '') };
-  seen.push(request);
+  const request: Request = { method: init?.method ?? 'GET', url: String(input), headers, headerEntries, body: String(init?.body ?? ''), deadlineMs: lastDeadline };
+  seen.push(request); everyRequest.push(request);
   const answer = answering(request, seen.length - 1);
+  if (delayMs) {
+    const now = (inFlightNow.get(request.url) ?? 0) + 1;
+    inFlightNow.set(request.url, now); maxInFlight.set(request.url, Math.max(now, maxInFlight.get(request.url) ?? 0));
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+    inFlightNow.set(request.url, inFlightNow.get(request.url)! - 1);
+  }
   if ('fail' in answer) {
     if (answer.fail === 'network') throw new TypeError('fetch failed');
     if (answer.fail === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
@@ -165,7 +190,10 @@ async function fakeFetch(input: unknown, init?: RequestInit): Promise<Response> 
 
 // ----- Driving the real app --------------------------------------------------------------------------------------------
 const TOKEN = 'nm_' + 'a1'.repeat(32), PATH = '/v1/emails/send';
-type Run = { status: number; body: string; statements: Statement[]; requests: Request[]; timing: string | null };
+// logs: the CONTENT_* lines TypeScript logged (deterministic fields only); hashed: every text sha256'd through crypto.subtle (the
+// verdict cache key among them).
+type Run = { status: number; body: string; statements: Statement[]; requests: Request[]; timing: string | null; logs: J[]; hashed: string[] };
+const LOG_KEYS = ['level', 'code', 'classifier', 'model', 'outcome', 'phase', 'httpStatus', 'failoverReason', 'score', 'threshold', 'required', 'window', 'windows', 'message', 'errorType', 'errorMessage'];
 const apps = new Map<Config, ReturnType<typeof createApp>>();
 async function send(config: Config, scenario: Scenario, body: string, key: string | null, answer: typeof answering): Promise<Run> {
   const statements: Statement[] = [], db = fakeDb(config, scenario, statements);
@@ -175,13 +203,24 @@ async function send(config: Config, scenario: Scenario, body: string, key: strin
   let app = apps.get(config);
   if (!app) apps.set(config, app = createApp());
   seen.length = 0; answering = answer;
-  const previous = globalThis.fetch;
-  globalThis.fetch = fakeFetch as typeof fetch;
+  const logs: J[] = [], hashed: string[] = [];
+  const restore = instrument(logs, hashed);
   try {
     const headers: Record<string, string> = { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key }) };
     const response = await app.fetch(new Request(config.publicUrl + PATH, { method: 'POST', headers, body }), runtime);
-    return { status: response.status, body: await response.text(), statements, requests: [...seen], timing: response.headers.get('server-timing') };
-  } finally { globalThis.fetch = previous; }
+    return { status: response.status, body: await response.text(), statements, requests: [...seen], timing: response.headers.get('server-timing'), logs, hashed };
+  } finally { restore(); }
+}
+/** Swaps in the fake classifier and records the run's deadlines, CONTENT_* log lines and sha256 inputs; returns the undo. */
+function instrument(logs: J[], hashed: string[]) {
+  const previous = globalThis.fetch, timeout = AbortSignal.timeout, subtle = crypto.subtle, digestOf = subtle.digest, consoles = { info: console.info, warn: console.warn, error: console.error };
+  globalThis.fetch = fakeFetch as typeof fetch;
+  AbortSignal.timeout = (ms: number) => { lastDeadline = ms; return timeout.call(AbortSignal, ms); };
+  (subtle as J).digest = function (algorithm: J, data: J) { hashed.push(new TextDecoder().decode(data)); return digestOf.call(subtle, algorithm, data); };
+  for (const level of ['info', 'warn', 'error'] as const) console[level] = (line: unknown) => {
+    try { const v = JSON.parse(String(line)); if (typeof v.code === 'string' && v.code.startsWith('CONTENT_')) logs.push(Object.fromEntries(LOG_KEYS.filter(k => k in v).map(k => [k, v[k]]))); } catch { /* not a JSON line */ }
+  };
+  return () => { globalThis.fetch = previous; AbortSignal.timeout = timeout; (subtle as J).digest = digestOf; Object.assign(console, consoles); lastDeadline = null; };
 }
 const scenario = (workspace: string, more: Partial<Scenario> = {}): Scenario => ({ workspace, kind: 'shared', poolTier: 'probation', legacyNames: false, probation: null, ...more });
 // Hosted trusted-pool mail: shared, pool tier trusted, new names, in us-east-1 (067's CHECK); not required when transactional.
@@ -249,6 +288,13 @@ const MANIFEST: { name: string; step: string; when: string; tx: string | null; w
   { name: 'wake', step: 'after admit-db', when: 'a 202 with at least one transactional mail not held (Node only: the Worker wakes a Durable Object instead)', tx: null, worker: 'not run: a Durable Object fetch after the response', node: 'awaited after the handler, before the response is written (app.ts:352)' },
 ];
 
+// Statements recorded on the path but not owned by the Hosted send: a built-in sender's pre-queries (front-door.ts:572-575),
+// before the claim and outside any transaction. The fake answers them as a set-up built-in domain whose recipients are members.
+const NOT_OWNED: Record<string, string> = {
+  'builtin-still-sends': 'a sender at a subdomain of the built-in domain (isBuiltinHost): assertBuiltinStillSends; refuses 409 OWN_DOMAIN_VERIFIED once a domain of its own verifies',
+  'builtin-recipients': 'as builtin-still-sends, while NIGHTMAIL_BUILTIN_SEND_SCOPE=members: assertBuiltinRecipients; a recipient who is not a member is 422 BUILTIN_DOMAIN_RECIPIENT',
+  'builtin-setup': 'as builtin-still-sends: awaitBuiltinSetup; waits (polling) while the built-in domain is still being set up',
+};
 // Each run's statements, with the classifier requests where they happen, by manifest name.
 const sequence = (run: Run) => run.statements.map(s => s.name);
 const CUT_START = 'submitted_rows AS MATERIALIZED', FINAL_SELECT = 'SELECT k.id,k.workspace_id,k.permissions,k.domains,k.used,k.max_requests,k.s,';
@@ -264,7 +310,8 @@ async function stageStatements(stage: Stage) {
       if (['BEGIN', 'COMMIT', 'ROLLBACK', 'classifier'].includes(st.name)) continue;
       const before = texts.get(st.name);
       if (before && before.sql !== st.sql) throw new Error(stage + ': statement ' + st.name + ' has two texts.');
-      if (!before) {
+      if (!before && NOT_OWNED[st.name]) texts.set(st.name, st);
+      else if (!before) {
         const places = PLACES[st.name]!({ workspace: s.workspace, key, hash: sha256(TOKEN), account: ACCOUNT(config), region: config.regions[0]!, limit: config.apiRateLimitPerMinute });
         if (places.length !== st.params.length) throw new Error(stage + ': ' + st.name + ' has ' + st.params.length + ' parameters; rust-hosted-fixtures.ts describes ' + places.length + '.');
         places.forEach((p, i) => { if (p.check && !p.check(st.params[i])) throw new Error(stage + ': ' + st.name + ' $' + (i + 1) + ' is not ' + p.carries + ': ' + JSON.stringify(st.params[i]).slice(0, 80)); });
@@ -283,15 +330,17 @@ async function stageStatements(stage: Stage) {
   await record('byo unscreened, key', scenario(ws(stage, 'g'), BYO), 'hosted-key-g', score(0.01));
   await record('byo screen: true oversize, key', scenario(ws(stage, 'h'), BYO), 'hosted-key-h', score(0.01), JSON.stringify({ ...JSON.parse(BODY), screen: true, text: 'x'.repeat(65_537) }));
   await record('admission throws, key', scenario(ws(stage, 'i'), { failAdmission: true }), 'hosted-key-i', score(0.01));
+  if (config.builtinDomain) await record('builtin sender, key', scenario(ws(stage, 'j')), 'hosted-key-j', score(0.01), JSON.stringify({ ...JSON.parse(BODY), from: 'sender@acme.' + config.builtinDomain }));
   return { config, texts, runs };
 }
 async function statementFiles(singleNoKey: string) {
   const prod = await stageStatements('prod'), dev = await stageStatements('dev'), differs: string[] = [];
-  for (const [name, st] of prod.texts) if (dev.texts.get(name)?.sql !== st.sql) differs.push(name);
+  for (const [name, st] of prod.texts) if (!NOT_OWNED[name] && dev.texts.get(name)?.sql !== st.sql) differs.push(name);
+  if (Object.keys(NOT_OWNED).some(name => !prod.texts.has(name))) throw new Error('A built-in pre-query was not recorded on the prod vars.');
   if (differs.length) throw new Error('The statement texts differ between the prod and dev vars: ' + differs.join(', '));
   const names = MANIFEST.map(m => m.name);
   if (new Set(names).size !== names.length) throw new Error('A manifest name repeats.');
-  for (const label of Object.keys(prod.runs)) for (const name of prod.runs[label]!) if (!['BEGIN', 'COMMIT', 'ROLLBACK', 'classifier'].includes(name) && !names.includes(name)) throw new Error(name + ' is recorded but not in the manifest.');
+  for (const label of Object.keys(prod.runs)) for (const name of prod.runs[label]!) if (!['BEGIN', 'COMMIT', 'ROLLBACK', 'classifier'].includes(name) && !names.includes(name) && !NOT_OWNED[name]) throw new Error(name + ' is recorded but not in the manifest.');
   for (const name of names) if (!prod.texts.has(name)) throw new Error(name + ' is in the manifest but no run recorded it.');
   // The admission with the actor principal, against the one-statement fixture's tail (statement-nokey.sql), renumbered.
   const single = renumbered(singleNoKey.split('\n').slice(1).join('\n').replace(/\s+$/, ''));
@@ -308,7 +357,15 @@ async function statementFiles(singleNoKey: string) {
       '-- ' + m.name + ' (' + m.step + '): ' + m.when + '. Transaction: ' + (m.tx ?? 'none (autocommit)') + '. Worker: ' + m.worker + '; Node: ' + m.node + '.',
       ...placeholders.map(p => '-- $' + p.n + ' ' + (p.cast ? '::' + p.cast : '(no cast: sent as text)') + ': ' + p.carries + ' (from ' + p.from + ')'), st.sql].join('\n') + '\n';
   });
+  const notOwned = Object.entries(NOT_OWNED).map(([name, when]) => {
+    const st = prod.texts.get(name)!, placeholders = st.params.map((_, n) => ({ n: n + 1, cast: castOf(st.sql, n + 1) }));
+    files[DIR + '/statements/' + name + '.sql'] = ['-- Generated by \'' + COMMAND + "' (in api/) from TypeScript's Hosted send of a built-in sender on the production vars; do not edit.",
+      '-- ' + name + ' (recorded, not owned by the Hosted send): ' + when + '. Transaction: none (autocommit), before the claim.',
+      ...placeholders.map(p => '-- $' + p.n + ' ' + (p.cast ? '::' + p.cast : '(no cast: sent as text)')), st.sql].join('\n') + '\n';
+    return { name, when, file: 'statements/' + name + '.sql', placeholders };
+  });
   files[DIR + '/manifest.json'] = stable({
+    recordedNotOwned: { note: "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)", statements: notOwned },
     generated: COMMAND + ' (in api/); do not edit',
     configuration: 'the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)',
     statements: entries,
@@ -318,7 +375,7 @@ async function statementFiles(singleNoKey: string) {
     prodDev: 'identical statement texts; only parameter values differ (the policy JSON, the platform account in the wake)',
     notRecorded: [
       'SEND_LIMIT_REACHED side effects, awaited before the 429 is written (app.ts:490-493): limitReached inserts an account_notices row (auth/notices.ts) and dailyLimitAlert queues an operator card (operator/alerts.ts, only with OPERATOR_SLACK_WEBHOOK_URL)',
-      'a built-in sender\'s pre-queries before the claim (front-door.ts:572-575): assertBuiltinStillSends, assertBuiltinRecipients and awaitBuiltinSetup; every sender here is outside the built-in domain',
+      'a built-in sender\'s pre-queries before the claim (front-door.ts:572-575) are recorded but not owned (recordedNotOwned); not recorded: their refusals (OWN_DOMAIN_VERIFIED, BUILTIN_DOMAIN_RECIPIENT, BUILTIN_DOMAIN_UNSUPPORTED) and awaitBuiltinSetup\'s polling while the domain is set up',
       'the billing recharge job (jobs row billing.recharge:<wid>) that billing_gate writes inside send_admission, in the precheck and the admission, when an auto-recharge account is below its threshold (593_billing_rate_single_source.sql:33-36); the fake database answers send_admission itself',
       'an existing claim: claim returning a non-null state replays the stored result or answers 409 (IDEMPOTENCY_IN_PROGRESS, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_OUTCOME_UNKNOWN; idempotency.ts replay); the fake claim is always new',
       'every send_admission refusal other than CONTENT_TOO_LARGE_TO_SCREEN on a shared connection, and the ineligible-recipient refusal: the fake database allows them',
@@ -411,10 +468,20 @@ function screenCorpus(): Vector[] {
 const placeheld = (text: string, ids: string[]) => text.replace(/email_[0-9a-f]{32}/g, id => { const i = ids.indexOf(id); return i < 0 ? 'email_<ID?>' : ids.length > 1 ? 'email_<ID' + i + '>' : 'email_<ID>'; }).replace(/req_[0-9a-f]{32}/g, 'req_<ID>');
 const paramOf = (run: Run, name: string, prefix: string) => run.statements.find(s => s.name === name)?.params.find((p): p is string => typeof p === 'string' && p.startsWith(prefix));
 const rowsOf = (run: Run) => { const raw = paramOf(run, run.statements.some(s => s.name === 'admission-counted') ? 'admission-counted' : 'admission', '[{"ord":0,'); return raw ? JSON.parse(raw) as J[] : null; };
+/** The verdict cache key the run computed (screenSnapshot's digest input, captured from crypto.subtle), checked against the
+ *  digest the run stored in its verdict when it stored one. Null when the run asked no classifier. */
+function cacheKeyOf(label: string, run: Run) {
+  const keys = run.hashed.filter(text => { try { const v = JSON.parse(text); return Array.isArray(v) && Array.isArray(v[1]) && v[1][0] === 'harm-v1'; } catch { return false; } });
+  if (!keys.length) { if (run.requests.length) throw new Error(label + ': classifier requests without a verdict cache key.'); return null; }
+  if (keys.length !== 1) throw new Error(label + ': ' + keys.length + ' verdict cache keys in one run.');
+  const preimage = keys[0]!, digest = sha256(preimage), stored = rowsOf(run)?.[0]?.snapshot.screenVerdict?.digest;
+  if (stored !== undefined && stored !== digest) throw new Error(label + ': the stored verdict digest is not sha256 of the captured cache key.');
+  return { workspace: JSON.parse(preimage)[0] as string, preimage, sha256: digest };
+}
 function summary(run: Run, ids: string[]) {
-  const rows = rowsOf(run), receipt = paramOf(run, 'claim-complete', '{'), wake = run.statements.find(s => s.name === 'wake');
+  const rows = rowsOf(run), receipt = paramOf(run, 'claim-complete', '{'), wake = run.statements.find(s => s.name === 'wake'), cacheKey = cacheKeyOf('summary', run);
   return { status: run.status, response: placeheld(run.body, ids), sequence: sequence(run), rowFlags: rows ? rows.map(r => ({ screened: r.screened, count_screened: r.count_screened })) : null,
-    screenVerdict: rows ? rows[0].snapshot.screenVerdict ?? null : null, receipt: receipt ? JSON.parse(placeheld(receipt, ids)) : null, wake: wake ? String(wake.params[0]) : null };
+    screenVerdict: rows ? rows[0].snapshot.screenVerdict ?? null : null, receipt: receipt ? JSON.parse(placeheld(receipt, ids)) : null, wake: wake ? String(wake.params[0]) : null, ...(cacheKey ? { cacheKey } : {}) };
 }
 /** Whether a passing verdict counts the mail toward the Hosted screen counts (count_screened): the contentPolicy table's counted. */
 const countedOf = (p: Pick<ReturnType<typeof resolveHostedContentPolicy>, 'hosted' | 'screened'>) => p.hosted && p.screened;
@@ -449,8 +516,10 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     const measure = await measureScreen({ text: mail.text, html: mail.html }), oversize = measure.screenedBytes > limit;
     if (measure.signals.length) throw new Error(vector.name + ': text mail with link signals.');
     const key = vector.idempotencyKey, runOf = async (outcome: string, s: Scenario, answer: typeof answering, config = prod, body = vector.body) => {
-      const run = await send(config, s, body, key, answer);
-      rowsMatchPolicy(vector.name + ': ' + outcome, run, policyOf(config, s, body));
+      const run = await send(config, s, body, key, answer), policy = policyOf(config, s, body);
+      rowsMatchPolicy(vector.name + ': ' + outcome, run, policy);
+      const k = cacheKeyOf(vector.name + ': ' + outcome, run), pre = k && JSON.parse(k.preimage);
+      if (pre && (pre[0] !== s.workspace || pre[2] !== policy.required)) throw new Error(vector.name + ': ' + outcome + "'s cache key is not for its workspace and required flag.");
       return run;
     };
     const withScreen = JSON.stringify({ ...JSON.parse(vector.body), screen: true }), { screen: _screen, ...unscreenedBody } = JSON.parse(vector.body), unscreened = JSON.stringify(unscreenedBody);
@@ -488,6 +557,7 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     entry.cacheKey = { workspace: ws(vector.name, 'pass'), preimage, sha256: pv.digest };
     entry.decides = 'with one score for every window, the first (decisiveVerdict keeps the earlier of equal verdicts); a flagged window wins over clean ones';
     const outcomes: J = { pass: { ...summary(pass, ids), rows: JSON.parse(placeheld(JSON.stringify(rowsOf(pass)), ids)) } };
+    if (outcomes.pass.cacheKey.preimage !== preimage) throw new Error(vector.name + ': the captured pass cache key is not the reconstructed one.');
     // One at a time: the fake classifier's answer is global.
     const others: [string, () => Promise<Run>][] = [
       ['reject', () => runOf('reject', scenario(ws(vector.name, 'reject')), score(0.99))],
@@ -529,16 +599,42 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     const ps = rowsOf(probation)![0].snapshot, plain = rowsOf(pass)![0].snapshot, changed: J = {};
     for (const field of ['subject', 'text', 'fromName']) if (ps[field] !== plain[field]) changed[field] = ps[field];
     outcomes.probation = { ...summary(probation, (rowsOf(probation) ?? []).map(r => r.id as string)), copyChanges: Object.keys(changed).length ? changed : null };
+    // A built-in sender (a subdomain of the built-in domain): its three pre-queries, then required and the probation copy.
+    if (BUILTIN_VECTORS.includes(vector.name) && prod.builtinDomain) {
+      const body = JSON.stringify({ ...JSON.parse(vector.body), from: 'sender@acme.' + prod.builtinDomain });
+      if (!isBuiltinHost(prod, 'acme.' + prod.builtinDomain)) throw new Error('acme.<built-in domain> is not a built-in host.');
+      const run = await runOf('builtin', scenario(ws(vector.name, 'builtin')), score(0.01), prod, body);
+      if (sequence(run).slice(1, 4).join() !== Object.keys(NOT_OWNED).join() || run.status !== 202) throw new Error(vector.name + ': the built-in run is not credential, its three pre-queries, then a 202: ' + run.status + ' ' + sequence(run).join(','));
+      outcomes.builtin = { body, requestBodies: run.requests.map(r => r.body), ...summary(run, (rowsOf(run) ?? []).map(r => r.id as string)) };
+    }
     for (const [name, o] of Object.entries<J>(outcomes)) {
       if (['reject', 'rejectLastWindowOnly', 'trustedReject'].includes(name) && (o.rowFlags || o.status !== 422)) throw new Error(vector.name + ': ' + name + ' wrote a row or did not refuse: ' + JSON.stringify(o).slice(0, 1500));
     }
     if (outcomes.held.rowFlags.some((f: J) => f.screened) || outcomes.held.wake !== null) throw new Error(vector.name + ': the held mail is screened or woken.');
+    // Each outcome's cache key as its differences from entry.cacheKey.preimage (the JSON array positions that differ, with their
+    // values); rebuilt here and checked to give exactly the text the code hashed.
+    const base = JSON.parse(entry.cacheKey.preimage) as unknown[];
+    for (const [name, o] of Object.entries<J>(outcomes)) if (o.cacheKey) {
+      const text = o.cacheKey.preimage as string, v = JSON.parse(text) as unknown[];
+      if (v.length !== base.length) throw new Error(vector.name + ': ' + name + "'s cache key has " + v.length + ' positions.');
+      const preimageDiffers = Object.fromEntries(v.flatMap((x, i) => JSON.stringify(x) === JSON.stringify(base[i]) ? [] : [[String(i), x]]));
+      const rebuilt = JSON.stringify(base.map((x, i) => String(i) in preimageDiffers ? preimageDiffers[String(i)] : x));
+      if (rebuilt !== text || sha256(rebuilt) !== o.cacheKey.sha256) throw new Error(vector.name + ': ' + name + "'s cache key does not rebuild from its differences.");
+      if (v[0] !== o.cacheKey.workspace || typeof v[2] !== 'boolean') throw new Error(vector.name + ': ' + name + "'s cache key positions 0 and 2 are not its workspace and required.");
+      delete preimageDiffers['0']; delete preimageDiffers['2']; // carried by workspace and required
+      o.cacheKey = { workspace: o.cacheKey.workspace, required: v[2], sha256: o.cacheKey.sha256, preimageDiffers };
+      const again = JSON.stringify(base.map((x, i) => i === 0 ? o.cacheKey.workspace : i === 2 ? o.cacheKey.required : String(i) in preimageDiffers ? preimageDiffers[String(i)] : x));
+      if (again !== text || sha256(again) !== o.cacheKey.sha256) throw new Error(vector.name + ': ' + name + "'s compact cache key does not rebuild the hashed text.");
+    }
     entry.outcomes = outcomes;
     out.push(entry);
   }
   return out;
 }
 
+// The vectors that also run from a built-in sender (outcomes.builtin): short, multi-window, folding, a sender name, recipients.
+const BUILTIN_VECTORS = ['screen-text-16000-bytes', 'screen-nfkc-subject', 'screen-fromName-repeated-sentences', 'screen-format-controls-subject', 'screen-recipients-cc-bcc'];
+const builtinCount = (vectors: J[]) => { const n = vectors.filter(v => v.outcomes?.builtin).length; if (n !== BUILTIN_VECTORS.length) throw new Error('outcomes.builtin on ' + n + ' vectors, not ' + BUILTIN_VECTORS.length + '.'); return n; };
 // ----- 4. Classifier responses, failures and failover ---------------------------------------------------------------------
 const CALL_KEYS = ['outcome', 'phase', 'http_status', 'request_bytes', 'response_bytes', 'window_index', 'windows', 'kind', 'required', 'region', 'sample_rate'];
 const callsOf = (run: Run) => { const raw = paramOf(run, 'screen-calls-insert', '[{'); return raw ? (JSON.parse(raw) as J[]).map(c => Object.fromEntries(CALL_KEYS.filter(k => k in c).map(k => [k, c[k]]))) : []; };
@@ -568,7 +664,7 @@ async function responseTable(prod: Config) {
     if (run.requests.length !== 1) throw new Error(r.name + ': ' + run.requests.length + ' classifier requests with Jev alone.');
     const v = rowsOf(run)?.[0]?.snapshot.screenVerdict ?? null;
     out.push({ name: r.name, answer: r.answer, outcome: outcomeOf(run), verdict: v && { spam: v.spam, model: v.model }, status: run.status, response: placeheld(run.body, (rowsOf(run) ?? []).map(x => x.id)),
-      call: callsOf(run), sequence: sequence(run) });
+      call: callsOf(run), sequence: sequence(run), logs: run.logs });
   }
   return out;
 }
@@ -584,7 +680,7 @@ async function failoverTable() {
   let n = 0;
   const run = async (primary: Answer, backup: Answer = { raw: harm('0.01') }) => {
     const r = await send(config, scenario(ws('failover', String(n++))), BODY, 'hosted-failover-' + n, request => who(request) === 'jevf' ? primary : backup);
-    return { classifiers: r.requests.map(who), outcome: outcomeOf(r), status: r.status, calls: callsOf(r).map(c => c.outcome) };
+    return { classifiers: r.requests.map(who), outcome: outcomeOf(r), status: r.status, calls: callsOf(r).map(c => c.outcome), callRecords: callsOf(r), logs: r.logs };
   };
   const reset = () => run({ raw: harm('0.01') }); // a JevF success closes the breaker and clears its count
   const cases: J[] = [];
@@ -600,7 +696,8 @@ async function failoverTable() {
   Date.now = () => base + skew;
   const steps: J[] = [];
   try {
-    const step = async (label: string, primary: Answer) => steps.push({ step: label, ...(await run(primary)) });
+    // The steps keep their outcome per call (calls); the cases carry the full call records and log lines.
+    const step = async (label: string, primary: Answer) => { const { callRecords: _c, logs: _l, ...r } = await run(primary); steps.push({ step: label, ...r }); };
     await reset();
     for (const k of [1, 2, 3]) await step('JevF HTTP 500 #' + k, { status: 500 });
     await step('breaker open: JevF not asked', { raw: harm('0.01') });
@@ -617,7 +714,107 @@ async function failoverTable() {
   } finally { Date.now = realNow; }
   return { configuration: redactScreen(config.screen), cases, breaker: steps };
 }
+/** The classifier client's numbers, read through behaviour (classifier.ts exports none of its constants: DEADLINE_MS,
+ *  WINDOW_CONCURRENCY, the 32768-byte cap, PRIMARY_FAILURES, PRIMARY_COOLDOWN_MS, TTL_MS, MAX_ENTRIES), each asserted by a run. */
+async function measureClassifier(prod: Config) {
+  const withJevf = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key' })), jevPrimary = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key', JEV_SCREEN_PRIMARY: 'jev' }));
+  const jevUrl = withJevf.screen!.jev.endpoint, jevfUrl = withJevf.screen!.jevf!.endpoint, ok: Answer = { raw: harm('0.01') }, fail: Answer = { status: 500 };
+  const per = (jevf: Answer, jev: Answer) => (r: Request) => r.url === jevfUrl ? jevf : jev;
+  let n = 0;
+  const go = (config: Config, answer: typeof answering, body = BODY) => send(config, scenario(ws('measure', String(n++))), body, null, answer);
+  const one = (label: string, values: unknown[]) => { const s = [...new Set(values)]; if (s.length !== 1 || typeof s[0] !== 'number') throw new Error(label + ': ' + JSON.stringify(s)); return s[0] as number; };
+  const deadlines = (r: Run, url: string) => r.requests.filter(x => x.url === url).map(x => x.deadlineMs);
+  const jevAlone = one('Jev alone', deadlines(await go(prod, () => ok), jevUrl));
+  const jevfFirst = one('JevF as primary', deadlines(await go(withJevf, () => ok), jevfUrl));
+  const jevAfter = one('Jev as fallback', deadlines(await go(withJevf, per(fail, ok)), jevUrl));
+  const jevFirst = one('Jev as primary', deadlines(await go(jevPrimary, () => ok), jevUrl));
+  const jevfAfter = one('JevF as fallback', deadlines(await go(jevPrimary, per(ok, fail)), jevfUrl));
+  // Concurrency: a long mail, every answer 5 ms late, the most requests in flight at once at each endpoint.
+  const long = JSON.stringify({ ...JSON.parse(BODY), text: 'x'.repeat(60_000) }), most = async (config: Config, answer: typeof answering, url: string) => {
+    maxInFlight.clear(); delayMs = 5;
+    try { const r = await go(config, answer, long), m = maxInFlight.get(url)!, windows = r.requests.filter(x => x.url === url).length;
+      if (!(m >= 1 && m < windows)) throw new Error('concurrency at ' + url + ': ' + m + ' of ' + windows + ' windows'); return m; }
+    finally { delayMs = 0; }
+  };
+  const windowConcurrency = await most(prod, () => ok, jevUrl), jevAsFallback = await most(withJevf, per(fail, ok), jevUrl), jevfAsFallback = await most(jevPrimary, per(ok, fail), jevfUrl);
+  // The response cap: the longest answer body read as an answer (binary search on the body's byte length).
+  const padded = (bytes: number) => { const t = harm('0.1', '"pad":"",'); return harm('0.1', '"pad":"' + 'p'.repeat(bytes - Buffer.byteLength(t)) + '",'); };
+  const read = async (bytes: number) => outcomeOf(await go(prod, () => ({ raw: padded(bytes) }))) === 'passed';
+  let lo = 100, hi = 1 << 20;
+  if (!(await read(lo)) || await read(hi)) throw new Error('the response cap is not between ' + lo + ' and ' + hi + ' bytes');
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (await read(mid)) lo = mid; else hi = mid; }
+  const responseCapBytes = lo;
+  // The breaker and the verdict cache, on a frozen clock moved by hand.
+  const realNow = Date.now;
+  let at = realNow() + 1e9;
+  Date.now = () => at;
+  try {
+    const asked = async (answer: Answer) => (await go(withJevf, per(answer, ok))).requests.some(x => x.url === jevfUrl);
+    const fresh = async () => { at += 1e9; if (!(await asked(ok))) throw new Error('the breaker did not close after a long wait'); };
+    await fresh();
+    // Thresholds as the verdict applies them (the breaker closed): flagged at the threshold, not just under it (reject mode, required mail).
+    for (const [config, model] of [[prod, prod.screen!.jev], [withJevf, withJevf.screen!.jevf!]] as const) {
+      const flagged = outcomeOf(await go(config, () => ({ score: model.threshold }))), under = outcomeOf(await go(config, () => ({ score: model.threshold - 1e-9 })));
+      if (flagged !== 'rejected' || under !== 'passed') throw new Error(model.model + ' is not flagged at its threshold ' + model.threshold);
+    }
+    let failuresToOpen = 0;
+    while (await asked(fail)) if (++failuresToOpen > 50) throw new Error('the breaker never opens');
+    const openAfter = async (ms: number) => { await fresh(); for (let k = 0; k < failuresToOpen; k++) await asked(fail); at += ms; return !(await asked(ok)); };
+    let open = 1, closed = 864e5;
+    if (!(await openAfter(open)) || await openAfter(closed)) throw new Error('the breaker cooldown is not between 1 ms and a day');
+    while (closed - open > 1) { const mid = Math.floor((open + closed) / 2); if (await openAfter(mid)) open = mid; else closed = mid; }
+    const cooldownMs = closed;
+    // TTL: the same mail in the same workspace d ms later is a hit until d reaches it.
+    let probe = 0;
+    const hitAfter = async (ms: number) => { const s = scenario(ws('ttl', String(probe))), body = JSON.stringify({ ...JSON.parse(BODY), subject: 'ttl ' + probe++ });
+      await send(prod, s, body, null, () => ok); at += ms; return !(await send(prod, s, body, null, () => ok)).requests.length; };
+    let hit = 1, miss = 30 * 864e5;
+    if (!(await hitAfter(hit)) || await hitAfter(miss)) throw new Error('the verdict cache TTL is not between 1 ms and 30 days');
+    while (miss - hit > 1) { const mid = Math.floor((hit + miss) / 2); if (await hitAfter(mid)) hit = mid; else miss = mid; }
+    const ttlMs = miss;
+    // Size: CAP distinct verdicts through screenSnapshot itself, then the newest ones looked up newest first until one misses
+    // (a hit does not reorder the cache; the first miss re-inserts and evicts one already counted).
+    const CAP = 12_000, runtime = { config: { ...prod, workspaceId: 'ws_cachesize' }, db: {}, storage: {} } as unknown as Runtime, restore = instrument([], []);
+    const snap = (i: number) => ({ from: 's@example.com', to: ['r@example.net'], cc: [], bcc: [], subject: 'size ' + i, text: 't', kind: 'transactional', attachments: [], headers: [] }) as unknown as EmailSnapshot;
+    let entries = 0;
+    try {
+      answering = () => ok;
+      for (let i = 0; i < CAP; i++) await screenSnapshot(runtime, snap(i), true);
+      for (let i = CAP - 1; i >= 0; i--) { const before = everyRequest.length; await screenSnapshot(runtime, snap(i), true); if (everyRequest.length > before) break; entries++; }
+    } finally { restore(); }
+    if (entries < 1 || entries >= CAP) throw new Error('the verdict cache size is not under ' + CAP + ': ' + entries);
+    return { jevUrl, jevfUrl, withJevf, numbers: {
+      primaryDeadlineMs: { jevAlone, jevfFirst, jevFirst }, fallbackDeadlineMs: { jev: jevAfter, jevf: jevfAfter },
+      windowConcurrency, failoverConcurrency: { jevAsFallback, jevfAsFallback }, responseCapBytes,
+      breaker: { failuresToOpen, cooldownMs }, verdictCache: { ttlMs, entries },
+      measuredBy: 'runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests in flight at once with every answer 5 ms late (a 60,000-byte mail); responseCapBytes the longest answer body still read (binary search); the breaker\'s failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache\'s shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones',
+    } };
+  } finally { Date.now = realNow; }
+}
+/** classifier.json's request: the questions and each classifier as configured and as sent, checked on every request made. */
+function requestFacts(m: Awaited<ReturnType<typeof measureClassifier>>) {
+  const MARK = ',"questions":', first = everyRequest[0]!.body, questionsJson = first.slice(first.lastIndexOf(MARK) + MARK.length, -1), questions = JSON.parse(questionsJson);
+  if (JSON.stringify(questions) !== questionsJson) throw new Error('the questions do not re-serialise byte-identically');
+  const s = m.withJevf.screen!, configured = { jev: { endpoint: s.jev.endpoint, model: s.jev.model, threshold: s.jev.threshold }, jevf: { endpoint: s.jevf!.endpoint, model: s.jevf!.model, threshold: s.jevf!.threshold } };
+  const sent: Record<string, { urls: Set<string>; models: Set<string>; headerNames: Set<string>; requests: number }> = {};
+  for (const r of everyRequest) {
+    const which = r.url === m.jevfUrl ? 'jevf' : r.url === m.jevUrl ? 'jev' : null, body = JSON.parse(r.body);
+    if (!which) throw new Error('a classifier request to ' + r.url);
+    if (!r.body.endsWith(MARK + questionsJson + '}') || JSON.stringify(body.questions) !== questionsJson) throw new Error('a request with other questions');
+    if (body.model !== configured[which].model) throw new Error('a ' + which + ' request with model ' + body.model);
+    if (typeof r.deadlineMs !== 'number') throw new Error('a request without a deadline');
+    const t = sent[which] ??= { urls: new Set(), models: new Set(), headerNames: new Set(), requests: 0 };
+    t.urls.add(r.url); t.models.add(body.model); t.headerNames.add(JSON.stringify(r.headerEntries.map(([k]) => k))); t.requests++;
+  }
+  const classifiers = Object.fromEntries((['jev', 'jevf'] as const).map(c => {
+    const t = sent[c]!;
+    if (t.headerNames.size !== 1 || t.urls.size !== 1) throw new Error(c + ' requests differ in their URL or header names');
+    return [c, { configured: configured[c], sent: { url: [...t.urls][0], model: [...t.models][0], headerNames: JSON.parse([...t.headerNames][0]!), requests: t.requests }, thresholdApplied: 'flagged at configured.threshold, not just under it (checked)' }];
+  }));
+  return { questions, questionsJson, classifiers, checked: 'every classifier request of this generation carries exactly questionsJson and its classifier\'s configured model, at sent.url with sent.headerNames' };
+}
 async function classifierFile(prod: Config) {
+  const table = await responseTable(prod), failover = await failoverTable(), measured = await measureClassifier(prod), facts = requestFacts(measured);
   return stable({
     generated: COMMAND + ' (in api/); do not edit',
     request: {
@@ -626,14 +823,16 @@ async function classifierFile(prod: Config) {
       body: 'JSON.stringify({model, state, questions}) in that key order: see vectors-screen*.json requests for exact bytes',
       deadline: 'AbortSignal.timeout over the whole exchange, body read included: 500 ms for Jev, alone or as the fallback; JevF as primary min(500, JEVF_DEADLINE_MS); JevF as the fallback JEVF_DEADLINE_MS',
       responseCap: 'over 32768 body bytes: read stops, the answer is no score (invalid)',
+      ...facts,
     },
     score: 'answers.harm.noul: a finite JSON number in [0, 1]; anything else is invalid. The verdict model is the answer\'s model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the configured model. Flagged when score >= threshold (Jev 0.70, JevF 0.50 by default); rejected when flagged and (required or JEV_SCREEN_MODE=reject)',
-    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table: await responseTable(prod) },
+    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table,
+      logs: 'table[].logs and failover cases[].logs: the CONTENT_* lines TypeScript logged, in order, with their deterministic fields: one CONTENT_SCREEN_CALL per request (warn unless ok) and, for held mail, CONTENT_SCREEN_HELD with the last failure\'s message; table[].call and failover cases[].callRecords: the content_screen_calls row each request still writes, failed ones included, with its outcome (ok, timeout, network, invalid, http_<status>)' },
     failover: {
       rule: 'with a JevF key, a JevF failure fails over to Jev (the same request body but for model) when it is a timeout, a network failure, an invalid answer, or HTTP 401, 402, 403, 429, 451 or >= 500; any other failure (other 3xx and 4xx) holds the mail without asking Jev. Each window fails over on its own.',
       breakerRule: 'one breaker per (primary, endpoint, model) per process: 3 tripping failures in a row (every failover failure but HTTP 451) open it; while open (60 s) windows go straight to Jev; then one probe: success closes it, failure opens it for 60 s more. A non-failover failure counts as a success (resets the count); HTTP 451 leaves the count as it was.',
       concurrency: 'JevF as primary: Jev as the fallback keeps the window concurrency (4 per message); with Jev primary and JevF fallback, at most min(2, JEVF_MAX_CONCURRENCY) failover requests at once per runtime',
-      ...(await failoverTable()),
+      ...failover, configuration: { ...failover.configuration, ...measured.numbers },
     },
     outOfScope: 'batch sends: after 4 unavailable answers in a row (BATCH_SCREEN_CONCURRENCY) the rest of the batch is held without asking (front-door.ts); a single send makes one task, so it never applies',
   });
@@ -650,11 +849,26 @@ function contentPolicyTable(prod: Config) {
           rows.push({ in: { shared, poolTier, legacyNames, probation, screen: screen ?? 'absent', simulated, from }, out: { hosted: p.hosted, trusted: p.trusted, rules: p.rules, screened: p.screened, required: p.required,
             counted: countedOf(p) } });
         }
+  // A built-in sender is one at a subdomain of the built-in domain (isBuiltinHost); the apex rows above are not built-in.
+  const sub = prod.builtinDomain && 'sender@acme.' + prod.builtinDomain;
+  if (sub && (!isBuiltinHost(prod, sub.split('@')[1]!) || isBuiltinHost(prod, prod.builtinDomain!))) throw new Error('isBuiltinHost does not count the subdomain and not the apex.');
+  if (sub) for (const shared of [true, false]) for (const poolTier of shared ? ['trusted', 'probation', null] : [null]) for (const legacyNames of shared ? [false, true] : [false])
+    for (const probation of [null, 'evaluation', 'growth', 'standing']) for (const screen of [undefined, true, false]) for (const simulated of [false, true]) {
+      const p = resolveHostedContentPolicy(prod, { shared, poolTier, legacyNames, from: sub, probation: probation !== null, simulated, kind: 'transactional', screen });
+      rows.push({ in: { shared, poolTier, legacyNames, probation, screen: screen ?? 'absent', simulated, from: sub }, out: { hosted: p.hosted, trusted: p.trusted, rules: p.rules, screened: p.screened, required: p.required, counted: countedOf(p) } });
+    }
   return { rule: "resolveHostedContentPolicy (mime.ts:364-370) on the prod vars; probation is the precheck's probation reason not null; counted: a passing verdict sets count_screened (the screen_counted CTE) only for Hosted (shared) mail; every vector run checks its rows against it (rowsMatchPolicy)", rows };
 }
 
 // ----- Everything -----------------------------------------------------------------------------------------------------
-const LIMIT = 700_000;
+/** The vectors' part files on disk (under root) that this generation does not write: stale once the parts shrink. Writing
+ *  deletes them; --check reports the first as stale. */
+export function extraHostedParts(generated: Record<string, string>, root: string) {
+  let names: string[] = [];
+  try { names = readdirSync(root + DIR); } catch { /* no directory yet */ }
+  return names.filter(n => /^vectors-screen(-\d+)?\.json$/.test(n)).map(n => DIR + '/' + n).filter(path => !(path in generated)).sort();
+}
+const LIMIT = 900_000; // a part's bytes before the next starts (a single vector may exceed it)
 export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: Vector[]; owned: (v: Vector) => string | null; settings: J }) {
   const { files, prod } = await statementFiles(input.singleNoKey);
   Object.assign(files, await policyFiles(input.settings));
@@ -672,6 +886,9 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
       outcomes: 'pass 0.01, reject 0.99, held (network failure), flagged (BYO, screen: true, JEV_SCREEN_MODE=flag, 0.99), rejectLastWindowOnly, probation (evaluation): status, response, sequence (manifest names), rowFlags, screenVerdict, receipt, wake',
       outcomesAdded: 'trustedReject (Hosted trusted pool: shared, pool tier trusted, legacy_names false, us-east-1; 0.99, reject mode), trustedFlagged (the same in JEV_SCREEN_MODE=flag: passed, screened and counted), byoUnscreened (bring-your-own without screen: true, body when it differs: never asked, screened=true, count_screened=false, no screen field)',
       screenedRule: 'TypeScript stores screened = true with a passed verdict, or with no verdict for mail that is not screened (bring-your-own without screen: true); false only when held (front-door.ts:397-408, 456). A high score passes only in flag mode for mail that is not required (bring-your-own with screen: true, Hosted trusted-pool transactional). count_screened = passed and contentPolicy counted.',
+      outcomeCacheKey: 'outcomes.<name>.cacheKey on every outcome whose run asked a classifier: workspace, required, sha256 and preimageDiffers. The preimage is the vector\'s cacheKey.preimage parsed as a JSON array with position 0 set to workspace, position 2 to required and each position named in preimageDiffers (a decimal index; {} when none) to its value, then JSON.stringify: exactly the text screenSnapshot hashed (captured from the running code; the generator rebuilds every one and checks it, and sha256 against the stored verdict digest where the run stored one). Position 0 is the workspace and 2 required (false for flagged, trustedFlagged and bring-your-own); the probation run hashes its probation copy and the built-in run its own sender',
+      builtinSender: 'a sender at a subdomain of the built-in domain (isBuiltinHost: the host ends in .<NIGHTMAIL_BUILTIN_DOMAIN>, here acme.nightmail.email); the apex itself is not built-in. Its mail is never trusted, always under the probation rules, and its send first runs three pre-queries (manifest recordedNotOwned)',
+      outcomesBuiltin: 'outcomes.builtin on ' + BUILTIN_VECTORS.length + ' vectors: the body from sender@acme.<built-in domain> (body), its classifier request bodies (requestBodies) and the outcome at 0.01; the fake database answers its pre-queries as a set-up built-in domain whose recipients are members',
     },
     contentPolicy: contentPolicyTable(prod),
   };
@@ -680,5 +897,5 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
   for (const v of vectors) { const n = Buffer.byteLength(JSON.stringify(v)) + 4; if (size + n > LIMIT && parts.at(-1)!.length) { parts.push([]); size = 0; } parts.at(-1)!.push(v); size += n; }
   parts.forEach((part, i) => { files[DIR + '/vectors-screen' + (parts.length > 1 ? '-' + (i + 1) : '') + '.json'] = compactLines(i === 0 ? head : { generated: head.generated, part: i + 1 }, 'vectors', part); });
   files[DIR + '/classifier.json'] = await classifierFile(prod);
-  return { files, counts: { statements: MANIFEST.length, vectors: vectors.length, multiWindow: vectors.filter(v => (v.measure.windows ?? 0) > 1).length, oversize: vectors.filter(v => v.oversize).length } };
+  return { files, counts: { statements: MANIFEST.length, vectors: vectors.length, multiWindow: vectors.filter(v => (v.measure.windows ?? 0) > 1).length, oversize: vectors.filter(v => v.oversize).length, builtin: builtinCount(vectors) } };
 }
