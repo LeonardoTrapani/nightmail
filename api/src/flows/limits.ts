@@ -36,6 +36,8 @@ export const FLOW_LIMITS = {
  * requestFlowActivation's, createFlow's and getFlowVersion's descriptions say what stays true then, and may speak of sending.
  */
 export const FLOW_SENDS_NOTHING_YET = 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.';
+/** The path every flow step's send keeps its retry key under (no request can use it: no route has it). Nothing writes one yet. */
+export const FLOW_STEP_PATH = '/v1/flows/steps';
 export const FLOW_INPUT_LIMITS = {
   /** identifyContact calls per workspace per minute. */
   identifyPerMinute: 300,

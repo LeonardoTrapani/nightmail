@@ -18281,9 +18281,11 @@ describe('Flows activation', () => {
   });
 
   test('only erasing a workspace removes its flows and versions, every one of them and no other workspace\'s, and only in that transaction', async t => {
+    const { FLOW_STEP_PATH } = await import('./src/flows/limits.js');
     const { db, spaces } = await committedActivation(t);
     const tables = ['flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities'];
     const counts = async (w: string) => Object.fromEntries(await Promise.all(tables.map(async table => [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [w])).rows[0].count)])));
+    const paths = async (w: string) => (await db.query('SELECT path FROM sending_idempotency WHERE workspace_id=$1 ORDER BY path', [w])).rows.map(row => row.path as string);
     for (const space of spaces) {
       const flow = await space.created(), first = ok(await space.ask(flow.id, { revision: 1 }), 202); ok(await space.confirm(space.owner, flow.id, first));
       const email = address();
@@ -18291,6 +18293,10 @@ describe('Flows activation', () => {
       ok(await space.as('POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-erase') }), 202);
       // One more open review, so every table has a row.
       ok(await space.as('POST', `/v1/flows/${(await space.created('Open')).id}/activate`, { revision: 1 }), 202);
+      // A step's retry key (a finished one) and an email's: only the step's, under its own path, goes with the workspace.
+      const key = unique('flows-step');
+      await db.query("INSERT INTO sending_idempotency(workspace_id,actor_key_id,path,request_key,request_hash,result) VALUES($1,'flow-step',$2,$3,'h',$4)", [space.w, FLOW_STEP_PATH, key, { closed: true }]);
+      await db.query("INSERT INTO sending_idempotency(workspace_id,actor_key_id,path,request_key,request_hash,result) VALUES($1,'flow-send','/v1/emails/send',$2,'h',$3)", [space.w, key, { id: 'fixture' }]);
       assert.deepEqual(Object.entries(await counts(space.w)).filter(([, n]) => !n), [], space.w);
     }
     const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
@@ -18298,12 +18304,75 @@ describe('Flows activation', () => {
     await db.query('BEGIN');
     try { await eraseWorkspaceFlows(drizzle(db), spaces[0].w); await db.query('COMMIT'); } catch (cause) { await db.query('ROLLBACK'); throw cause; }
     assert.deepEqual(await counts(spaces[0].w), Object.fromEntries(tables.map(table => [table, 0])));
+    assert.deepEqual(await paths(spaces[0].w), ['/v1/emails/send']);
+    assert.deepEqual(await paths(spaces[1].w), ['/v1/emails/send', FLOW_STEP_PATH]);
     assert.deepEqual(await counts(spaces[1].w), kept);
     // The setting ended with that transaction: on the same connection the other workspace's versions are refused.
     assert.ok(['', null].includes((await db.query("SELECT current_setting('nightmail.erasing_workspace', true) AS s")).rows[0].s));
     await assert.rejects(db.query('DELETE FROM flow_versions WHERE workspace_id=$1', [spaces[1].w]), /never changed or deleted/);
     await assert.rejects(db.query('DELETE FROM flows WHERE workspace_id=$1', [spaces[1].w]), /foreign key/);
     assert.deepEqual(await counts(spaces[1].w), kept);
+  });
+
+  test('concurrently, erasing a workspace waits for a decision, an event and a contact deletion under way and deadlocks with none of them', async t => {
+    const { db, spaces: [space], holder, waiting } = await committedActivation(t);
+    const [{ drizzle }, { eraseWorkspaceFlows, eraseContactFlowData }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
+    const flow = await space.created(), asked = ok(await space.ask(flow.id, { revision: 1 }), 202); ok(await space.confirm(space.owner, flow.id, asked));
+    const email = address(), contactId = ok(await space.as('POST', '/v1/contacts/identify', { email, externalId: 'usr_erased', addTags: ['trial'] })).contactId as string;
+    ok(await space.as('POST', `/v1/contacts/${contactId}/consent`, { status: 'subscribed' }));
+    assert.deepEqual(ok(await space.as('POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-erase') }), 202).enrollments.map((entry: Json) => entry.flowId), [flow.id]);
+    // Every connection is fixtureDatabase's, with its 5-second statement_timeout: a lock wait that cannot finish fails
+    // this test instead of holding the shard.
+    const tables = ['flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_workspace_usage', 'audience_contact_tags', 'audience_contact_identities'];
+    const counts = async (w: string) => Object.fromEntries(await Promise.all(tables.map(async table => [table, Number((await db.query(`SELECT count(*) FROM ${table} WHERE workspace_id=$1`, [w])).rows[0].count)])));
+    assert.deepEqual(Object.entries(await counts(space.w)).filter(([, n]) => !n), [], space.w);
+    // Each part: the holder holds the rows an event, a decision or a contact deletion takes, in its order; the eraser
+    // starts on its own connection, is seen waiting on it, and finishes once it lets go. Parts a and b roll back; c
+    // commits both.
+    // a. A decision (runner.ts decideStep): the contact and the flow held FOR SHARE, then the enrollment and the step.
+    {
+      const held = await holder(), client = await fixtureDatabase(t), eraser = drizzle(client);
+      await client.query('BEGIN');
+      await held.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR SHARE', [space.w, contactId]);
+      await held.client.query('SELECT 1 FROM flows WHERE workspace_id=$1 AND id=$2 FOR SHARE', [space.w, flow.id]);
+      const erased = eraseWorkspaceFlows(eraser, space.w);
+      await waiting(held.pid);
+      assert.equal((await held.client.query('SELECT 1 FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2 FOR UPDATE', [space.w, contactId])).rowCount, 1);
+      assert.equal((await held.client.query('SELECT 1 FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2 FOR UPDATE SKIP LOCKED', [space.w, contactId])).rowCount, 1);
+      await held.client.query('ROLLBACK');
+      await erased;
+      await client.query('ROLLBACK');
+    }
+    // b. An event (events.ts): the contact held FOR SHARE, the day's usage row updated, then the flows.
+    {
+      const held = await holder(), client = await fixtureDatabase(t), eraser = drizzle(client);
+      await client.query('BEGIN');
+      await held.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR SHARE', [space.w, contactId]);
+      await held.client.query('UPDATE flow_input_usage SET events = events WHERE workspace_id=$1', [space.w]);
+      const erased = eraseWorkspaceFlows(eraser, space.w);
+      await waiting(held.pid);
+      assert.equal((await held.client.query('SELECT 1 FROM flows WHERE workspace_id=$1 ORDER BY id FOR SHARE', [space.w])).rowCount, 1);
+      await held.client.query('ROLLBACK');
+      await erased;
+      await client.query('ROLLBACK');
+    }
+    // c. A contact deletion (deleteContact): the contact held FOR UPDATE, its identities and tags deleted, the rest of
+    // eraseContactFlowData while the eraser waits, then a commit both finish on. Its receipt statement is NOWAIT, and a
+    // receipt the eraser has already deleted is a row it holds: that fails with 55P03 (deleteContact answers it as a
+    // retry) instead of waiting, which is not the row order this part proves, so the tracked event's receipt goes first.
+    await db.query('DELETE FROM flow_input_receipts WHERE workspace_id=$1', [space.w]);
+    const held = await holder(), client = await fixtureDatabase(t), eraser = drizzle(client);
+    await client.query('BEGIN');
+    await held.client.query('SELECT 1 FROM audience_contacts WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [space.w, contactId]);
+    await held.client.query('DELETE FROM audience_contact_identities WHERE workspace_id=$1 AND contact_id=$2', [space.w, contactId]);
+    await held.client.query('DELETE FROM audience_contact_tags WHERE workspace_id=$1 AND contact_id=$2', [space.w, contactId]);
+    const erased = eraseWorkspaceFlows(eraser, space.w);
+    await waiting(held.pid);
+    await eraseContactFlowData(drizzle(held.client), space.w, contactId);
+    await held.client.query('COMMIT');
+    await erased;
+    await client.query('COMMIT');
+    assert.deepEqual(await counts(space.w), Object.fromEntries(tables.map(table => [table, 0])));
   });
 });
 

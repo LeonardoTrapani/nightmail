@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { DbExecutor } from '../core/types.js';
+import { FLOW_STEP_PATH } from './limits.js';
 
 /** The transaction-local setting that lets a transaction delete its workspace's flow versions (migration 602). */
 const ERASING = 'nightmail.erasing_workspace';
@@ -7,12 +8,22 @@ const ERASING = 'nightmail.erasing_workspace';
  * For the workspace eraser only: every flows row a workspace has, deleted inside the caller's transaction. A version is
  * what a person approved and what enrolled people are sent, so the database refuses to change or delete one; this names
  * the workspace in a transaction-local setting (it ends with the transaction, so it never outlives it on a pooled
- * connection), which lets exactly that workspace's versions go. No route, job or MCP tool calls it. Tables are deleted
- * in dependency order; a later table that holds flows data is added here.
+ * connection), which lets exactly that workspace's versions go. No route, job or MCP tool calls it.
+ * Tables are taken in the order an app event, a decision and an identify take them (events.ts, runner.ts decideStep,
+ * inputs.ts), so it waits for one of those under way and the two never wait for each other across tables. A contact's
+ * deletion takes its receipts after its identities and tags, and never waits for them (NOWAIT): one under way may fail, to
+ * be retried. The caller stops the workspace's requests and jobs before calling it: one still running can write rows again
+ * while it runs or after it commits. A later table that holds flows data is added at its place in that order.
  */
 export async function eraseWorkspaceFlows(tx: DbExecutor, workspaceId: string) {
   await tx.execute(sql`SELECT set_config(${ERASING}, ${workspaceId}, true)`);
-  for (const table of ['flow_step_runs', 'flow_enrollments', 'flow_people', 'flow_workspace_usage', 'flow_reviews', 'flow_versions', 'flows', 'flow_events', 'flow_input_usage', 'flow_input_receipts', 'audience_contact_tags', 'audience_contact_identities'])
+  for (const table of ['flow_input_receipts', 'audience_contact_identities', 'audience_contact_tags', 'flow_input_usage', 'flow_events'])
+    await tx.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE workspace_id = ${workspaceId}`);
+  await tx.execute(sql`SELECT 1 FROM flows WHERE workspace_id = ${workspaceId} ORDER BY id FOR UPDATE`);
+  for (const table of ['flow_step_runs', 'flow_enrollments', 'flow_people', 'flow_workspace_usage'])
+    await tx.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE workspace_id = ${workspaceId}`);
+  await tx.execute(sql`DELETE FROM sending_idempotency WHERE workspace_id = ${workspaceId} AND path = ${FLOW_STEP_PATH}`);
+  for (const table of ['flow_reviews', 'flow_versions', 'flows'])
     await tx.execute(sql`DELETE FROM ${sql.identifier(table)} WHERE workspace_id = ${workspaceId}`);
 }
 
