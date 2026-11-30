@@ -5271,10 +5271,10 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         });
         await providerTest.test('Domain Connect: inline cached discovery, sorted signature and workspace-bound dashboard return',async dc=>{
           const { operationJobs }=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/core/jobs.js');
-          const { domainConnectProviderIds }=await import('./src/brand.js');
+          const { domainConnectProviderIds, linkHostTarget }=await import('./src/brand.js');
           const zone=`${unique('dc')}.co.uk`, name=`mail.${zone}`, pathFor=(id:string)=>`/v2/domainTemplates/providers/${id}/services/mail`, providerPath=pathFor('nightmail.dev');
           const cf='https://api.cloudflare.com/client/v4/dns/domainconnect';
-          let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, alias=false, existingMx=false;
+          let settingsHost=cf, api=cf, sync='https://dash.cloudflare.com/domainconnect', providerId='cloudflare.com', providerName='Cloudflare', supportStatus=200, supportBody:string|null=null, alias=false, existingMx=false;
           let listed:string[]=[...domainConnectProviderIds];
           const requests:string[]=[];
           dc.mock.method(globalThis,'fetch',async (input:RequestInfo|URL,init?:RequestInit)=>{
@@ -5294,7 +5294,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(init?.redirect,'manual');
             if(url.href===`${settingsHost}/v2/${zone}/settings`) return Response.json({providerId,providerName,urlAPI:api,urlSyncUX:sync});
             const id=domainConnectProviderIds.find(id=>url.href===api+pathFor(id)); assert.ok(id,url.href);
-            return new Response(null,{status:listed.includes(id) ? supportStatus : 404});
+            return new Response(listed.includes(id) ? supportBody : null,{status:listed.includes(id) ? supportStatus : 404});
           });
           const created=ok(await add(b.cookie,name),201), detail=`/v1/domains/${created.id}`, setup=detail+'/dns-setup';
           dc.after(async()=>{runtime.config.domainConnect=undefined; await local('DELETE',detail,undefined,b.cookie,select(b.org.id));});
@@ -5404,10 +5404,39 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           assert.equal(applied.pathname,'/sync'+providerPath+'/apply');
           assert.equal(signed.get('region'),region); assert.equal(signed.get('inboundRegion'),region);
           assert.ok(!signed.get('groupId')!.includes('tracking'));
-          const {pendingGroups}=await import('./src/domains/connect.js');
+          const {pendingGroups, discover, signedApply}=await import('./src/domains/connect.js');
           const split={...manual,region:'us-east-1',dns:manual.dns.map((r:Json)=>r.type==='MX'?{...r,value:r.purpose==='receiving'?'inbound-smtp.us-east-2.amazonaws.com':'feedback-smtp.us-east-1.amazonses.com'}:r)};
           assert.deepEqual(pendingGroups(split,true,true,['receivingReply','mailfrom']),{groups:['receivingReply','mailfrom'],vars:{inboundRegion:'us-east-2',region:'us-east-1'}});
           assert.ok(!template.records.some((r:Json)=>r.host==='_dmarc'));
+          // A provider listing an older template than this repository's (v2 added 'links') is asked only for the groups it
+          // has, and only for the link target the template writes: the links record stays a manual step otherwise, and a
+          // body that is empty, oversized or a redirect never makes it any other group. Nothing to apply is no apply URL.
+          const withLinks={...manual,region,dns:[...manual.dns,{name:`links.${name}`,type:'CNAME',value:linkHostTarget,purpose:'links',status:'pending'}]};
+          const linksOnly=(value:string)=>({...manual,region,dns:[{name:`links.${name}`,type:'CNAME',value,purpose:'links',status:'pending'}]});
+          const applyFor=async(version:number|null)=>{
+            supportBody=version===null?null:JSON.stringify({version}); clock+=301_000;
+            const found=(await discover(name))!, selection=pendingGroups(withLinks,true,true,undefined,found.version), parameters=new URL(signedApply(runtime.config,found,{id:created.id,name},selection,b.org.id,me.id)!).searchParams;
+            const wire=new URLSearchParams(parameters); wire.delete('key'); wire.delete('sig'); wire.sort();
+            return {version:found.version, groups:selection.groups, parameters, valid:verifySignature('RSA-SHA256',Buffer.from(wire.toString()),publicKey,Buffer.from(parameters.get('sig')!,'base64'))};
+          };
+          const v1=await applyFor(1);
+          assert.equal(v1.version,1,'The version is cached with the rest of the discovery.');
+          assert.deepEqual(v1.groups,['sending','ownership','receivingReply','mailfrom'],'A v1 provider is not asked for the group a later template added.');
+          assert.ok(!v1.parameters.has('linkTarget') && !v1.parameters.get('groupId')!.includes('links')); assert.ok(v1.valid,'The signature covers exactly what is sent.');
+          const hits=requests.length; assert.equal((await discover(name))?.version,1); assert.equal(requests.length,hits,'A cached discovery answers with its version and makes no request.');
+          const v2=await applyFor(2);
+          assert.deepEqual(v2.groups,['sending','links','ownership','receivingReply','mailfrom']); assert.equal(v2.parameters.get('linkTarget'),null); assert.ok(v2.valid);
+          const unknown=await applyFor(null);
+          assert.equal(unknown.version,undefined); assert.deepEqual(unknown.groups,v1.groups,'An unknown version is asked only for the groups every version has.');
+          supportBody='{"version":2}'; clock+=301_000;
+          const later=(await discover(name))!;
+          assert.deepEqual(pendingGroups(linksOnly('cname.example.invalid'),true,true,undefined,later.version).groups,[],'The template writes one name: any other target stays a manual record.');
+          assert.deepEqual(pendingGroups(linksOnly(linkHostTarget.toUpperCase()+'.'),true,true,undefined,later.version).groups,['links'],'Case and a trailing dot still match the template’s name.');
+          assert.equal(signedApply(runtime.config,later,{id:created.id,name},pendingGroups(linksOnly(linkHostTarget),true,true,undefined,1),b.org.id,me.id),null,'A record the provider cannot apply is left to the person, never signed as an empty apply.');
+          supportBody=`{"version":2,"description":"${'x'.repeat(3_000_000)}"}`; clock+=301_000;
+          const oversized=await discover(name); assert.ok(oversized,'A 3 MB template still lists the template.'); assert.equal(oversized.version,undefined,'Only 64 KiB of the body is read, so its version is unknown.');
+          supportBody=null; supportStatus=302; clock+=301_000;
+          assert.equal(await discover(name),null,'A redirect is never followed: the provider is unsupported for that answer.'); supportStatus=200;
         });
         // B owns a shared identity; later A connects BYO, and its discovery must skip B's claim.
         await providerTest.test('MX domains: exclusive claims, SES provenance, tenant binding and DNS proof', async dt => {
