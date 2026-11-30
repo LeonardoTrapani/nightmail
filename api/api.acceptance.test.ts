@@ -36990,6 +36990,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         '<img src="https://x.invalid/p.png" width="300" height="300"><p>Your order of the blue chair has shipped and arrives on Monday, track it from your account page today.</p>']) assert.ok(screenedHtml(html).includes('<img'),html);
       assert.equal(screenedHtml('<img src="https://x.invalid/l.png" width="140" height="40" style="min-width:600px;min-height:400px;max-width:100%;height:auto"><p>Hi</p>'),doc('<img src="https://x.invalid/l.png" width="140" height="40" style="max-width:100%;height:auto"><p>Hi</p>'));
       assert.deepEqual([visibleWords('a b \u115F \u3164 c1 \u200B d'),visibleWords('\u115F\u1160\u3164\uFFA0'),visibleWords('日本語 テスト')],[4,0,2]);
+      // The refusal says how many words the message has beside its images and the fewest that let them through, and that
+      // minimum is exact: a message with that many words passes and one with a word fewer is refused, in the probation
+      // copy and in markup kept as written alike.
+      {
+        const {assertKeptImages}=await import('./src/screening/screened-html.js');
+        const said=(check:()=>unknown)=>{try{check();return undefined;}catch(e){const {code,message,details}=e as {code:string;message:string;details:unknown};return {code,message,details};}};
+        const some=(count:number)=>Array.from({length:count},(_,i)=>`word${i}`).join(' ');
+        // 600 x 400 is 200,000 px past the free logo, 27.8 times 7,200 px, so 28 words; 600 x 300 beside a 200 x 200 logo is 25 exactly.
+        for (const [pictures,needed] of [['<img src="https://x.invalid/hero.png" width="600" height="400">',28],['<img src="https://x.invalid/logo.png" width="200" height="200"><img src="https://x.invalid/hero.png" width="600" height="300">',25]] as const)
+          for (const check of [screenedHtml,assertKeptImages]) {
+            assert.deepEqual(said(()=>check(`${pictures}<p>${some(needed-1)}</p>`)),{code:'CONTENT_IMAGE_ONLY',message:`This message has ${needed-1} words beside its images and needs at least ${needed}. Add body text or use smaller images.`,details:[{words:needed-1,wordsNeeded:needed}]},`${pictures}: ${needed-1} words`);
+            assert.equal(said(()=>check(`${pictures}<p>${some(needed)}</p>`)),undefined,`${pictures}: ${needed} words pass`);
+          }
+        assert.deepEqual([said(()=>screenedHtml('<img src="https://x.invalid/hero.png"><p>Hi</p>'))?.message,said(()=>screenedHtml('<img src="https://x.invalid/hero.png">'))?.message],
+          ['This message has 1 word beside its images and needs at least 28. Add body text or use smaller images.','This message has no words beside its images and needs at least 28. Add body text or use smaller images.']);
+      }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
       assert.equal(screenedHtml('<html dir="rtl"><body dir="rtl"><table dir="rtl" style="direction:rtl"><tr dir="rtl"><td dir="rtl" style="direction:rtl;text-align:right">o</td><td>n</td></tr></table><p dir="rtl" style="direction:rtl;float:left;writing-mode:vertical-rl;order:2;flex-direction:row-reverse;display:flex">x <bdi>y</bdi> <bdo dir="rtl">z</bdo></p></body></html>'),
@@ -37181,11 +37197,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         {subject:'fillerWords',html:`<img src="https://cdn.brand.example/hero.png"><p>${'\u115F '.repeat(25)}</p>`},
         {subject:'logoShort',html:'<img src="cid:logo3" width="140" height="40"><p>Your code is 123456.</p>',text:'Your code is 123456.',attachments:[png,pdf]},
         ...Object.entries(screenCorpus()).map(([subject,{html}])=>({subject,html:html.replace(/data:image\/png;base64,[A-Za-z0-9+/=]+/,'https://cdn.brand.example/chart.png')}))];
-      const outcome:Record<string,string>={}, ids:string[]=[], idToSubject=new Map<string,string>();
+      const outcome:Record<string,string>={}, ids:string[]=[], idToSubject=new Map<string,string>(), refusals=new Map<string,Json>();
       for (const m of mail) {
         const r=await local('POST','/v1/emails/send',{from:'a@screened.invalid',to:'success@simulator.amazonses.com',...m},'live',{authorization:`Bearer ${key.secret}`});
-        if (r.status===202) { ids.push(r.body.id); idToSubject.set(r.body.id,m.subject); } else outcome[m.subject]=r.body.error.code;
+        if (r.status===202) { ids.push(r.body.id); idToSubject.set(r.body.id,m.subject); } else { outcome[m.subject]=r.body.error.code; refusals.set(m.subject,r.body.error); }
       }
+      // An image refusal says, in its message and details, the words the message has beside its images and the fewest it needs.
+      assert.deepEqual(['imageOnly','banner','fillerWords'].map(s=>[refusals.get(s)?.message,refusals.get(s)?.details]),[
+        ['This message has 2 words beside its images and needs at least 28. Add body text or use smaller images.',[{words:2,wordsNeeded:28}]],
+        ['This message has 2 words beside its images and needs at least 20. Add body text or use smaller images.',[{words:2,wordsNeeded:20}]],
+        ['This message has no words beside its images and needs at least 28. Add body text or use smaller images.',[{words:0,wordsNeeded:28}]]]);
       const report=await runDispatcher(runtime,{region:REGION,accountId:acct,batchSize:24,lanes:1,gate:initialGate()});
       const rows=(await db.query('SELECT id,subject,status,error_code FROM sending_emails WHERE id=ANY($1)',[ids])).rows as {id:string;subject:string;status:string;error_code:string|null}[];
       for (const r of rows) outcome[idToSubject.get(r.id) ?? r.subject]=r.error_code??r.status;

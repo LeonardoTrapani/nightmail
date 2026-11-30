@@ -29,7 +29,7 @@ export type ApiError = {
          */
         resetAt?: string;
         /**
-         * Every problem found, when there is more than one part, such as rule diagnostics with rule, line, column, message and hint, or a measurement, such as CONTENT_TOO_LARGE_TO_SCREEN with screenedBytes and limitBytes (and index in a batch).
+         * Every problem found, when there is more than one part, such as rule diagnostics with rule, line, column, message and hint, or a measurement, such as CONTENT_TOO_LARGE_TO_SCREEN with screenedBytes and limitBytes (and index in a batch) or CONTENT_IMAGE_ONLY with words, the words beside the images, and wordsNeeded, the fewest that let them through (null when no amount of text could).
          */
         details?: Array<{
             [key: string]: unknown;
