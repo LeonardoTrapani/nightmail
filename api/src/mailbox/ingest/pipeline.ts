@@ -489,9 +489,18 @@ async function parkHeld(runtime:Runtime,s3:S3,receipt:IngestInput,sourceKey:stri
     WHERE workspace_id=${workspaceId} AND ses_message_id=${sesMessageId} AND ${claimedBy(receipt.recipients)}`);
   log('info',{code:'BILLING_RECEIVE_HELD',workspaceId});
 }
-/** After a released receipt is stored, its parked copy goes (best effort; the row keeps no reference to it). */
-async function dropHeld(s3:S3,receipt:IngestInput,workspaceId:string,key:string){
+/** After a released receipt is stored, its row points back at its usual key and its parked copy goes (best effort). One
+ *  message to several workspaces parks one copy for all of them (held/<id> in the pool bucket), so the same statement
+ *  decides: while another workspace's receipt for the message is pending or held (for any reason: any of them can still
+ *  be parked onto the copy), or an envelope for it still waits for its recipient's domain, the copy stays, and the last
+ *  receipt stored removes it. */
+async function dropHeld(runtime:Runtime,s3:S3,receipt:IngestInput,workspaceId:string,sesMessageId:string,key:string){
   try {
+    const {rows:[mine]}=await runtime.db.execute<{last:boolean}>(sql`WITH mine AS (UPDATE mail_receipts SET object_key='workspaces/'||workspace_id||'/raw/'||ses_message_id||'.eml'
+      WHERE workspace_id=${workspaceId} AND ses_message_id=${sesMessageId} AND bucket=${receipt.bucket} AND object_key=${key} AND status='processed' RETURNING 1)
+      SELECT EXISTS(SELECT FROM mine) AND NOT EXISTS(SELECT FROM mail_receipts WHERE bucket=${receipt.bucket} AND ses_message_id=${sesMessageId} AND workspace_id<>${workspaceId} AND status IN ('pending','held'))
+        AND NOT EXISTS(SELECT FROM mail_receipt_holds WHERE bucket=${receipt.bucket} AND ses_message_id=${sesMessageId} AND status='held') AS last`);
+    if(!mine?.last)return;
     const {DeleteObjectCommand}=await loadIngestS3(); await s3.send(new DeleteObjectCommand({Bucket:receipt.bucket,Key:key}));
   } catch (error) { if (error instanceof ModuleLoadError) throw error; log('warn',{code:'BILLING_HELD_OBJECT_LEFT',workspaceId}); }
 }
@@ -517,9 +526,10 @@ const mapS3ReadError = (error: unknown) => {
   return new ApiError(503, 'MAILBOX_RAW_UNAVAILABLE', 'The stored message could not be read from S3; retrying.', undefined, true);
 };
 /** Settles a receipt that stores nothing with its job's own lease-fenced completion (settled), so a claim whose lease
- * was retired writes nothing; called outside the job runner, it settles on its own. */
+ * was retired writes nothing; called outside the job runner, it settles on its own. The receipt points back at its usual
+ * key: a parked copy it named may be removed once another workspace's receipt is stored. */
 async function settleUnstored(runtime:Runtime,job:JobContext,sesMessageId:string,recipients:string[],set:SQL){
-  const update=sql`unstored AS (UPDATE mail_receipts SET status='processed',processed_at=now(),${set} WHERE workspace_id=${job.workspaceId} AND ses_message_id=${sesMessageId} AND ${claimedBy(recipients)} AND EXISTS(SELECT FROM settled))`;
+  const update=sql`unstored AS (UPDATE mail_receipts SET status='processed',processed_at=now(),object_key='workspaces/'||workspace_id||'/raw/'||ses_message_id||'.eml',${set} WHERE workspace_id=${job.workspaceId} AND ses_message_id=${sesMessageId} AND ${claimedBy(recipients)} AND EXISTS(SELECT FROM settled))`;
   if(job.recordWithSettlement)job.recordWithSettlement(update);else await runtime.db.execute(sql`WITH settled AS (SELECT 1),${update} SELECT 1`);
 }
 const keptRoute=(receipt:IngestInput,plan:RoutingPlan)=>plan ? plan.recipients.some(r=>r.inboxes.some(id=>receipt.routing?.boxes?.[id]?.kept)) : receipt.delivery?.lifecycle==='kept';
@@ -827,7 +837,7 @@ async function ingestBatch(runtime: Runtime, items: JobBatchItem[]): Promise<Job
         logIngested(st.p!, st.prepared!, st.headMs! + st.prepared!.rawMs, row, batch);
         settle(st);
         stored.push(st);
-        if (st.p!.sourceKey.startsWith(HELD_PREFIX)) await dropHeld(st.p!.s3, st.p!.receipt, workspaceId, st.p!.sourceKey);
+        if (st.p!.sourceKey.startsWith(HELD_PREFIX)) await dropHeld(runtime, st.p!.s3, st.p!.receipt, workspaceId, st.p!.sesMessageId, st.p!.sourceKey);
       };
       let rows: { queued_count: number; wait_ms: number; hold_ms: number }[] | undefined;
       if (ready.length > 1) try {

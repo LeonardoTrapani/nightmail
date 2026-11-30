@@ -19,7 +19,7 @@ const delays: Record<string, string> = {
 // A refusal before sending, by the email's error code, in the sender's terms: what to change, never how it was judged.
 const rejections: Record<string, string> = {
   CONTENT_REJECTED_SPAM: 'The content reads as spam, so it wasn’t sent.',
-  CONTENT_IMAGE_ONLY: 'It has images but no text, so it wasn’t sent.',
+  CONTENT_IMAGE_ONLY: 'It’s mostly images with too little text, so it wasn’t sent.',
   CONTENT_TOO_LARGE_TO_SCREEN: 'It’s too long to check, so it wasn’t sent.', CONTENT_SCREEN_BUDGET_EXCEEDED: 'It’s too long to check, so it wasn’t sent.',
   ATTACHMENT_TYPE_UNSCREENABLE: 'An attachment is a file type we can’t send, so it wasn’t sent.', UNSUPPORTED_ATTACHMENT_TYPE: 'An attachment is a file type we can’t send, so it wasn’t sent.',
   ATTACHMENT_CONTENT_MISMATCH: 'An attachment isn’t the file type its name says, so it wasn’t sent.',

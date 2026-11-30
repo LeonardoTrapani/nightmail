@@ -356,10 +356,14 @@ async fn rspamd_answer(mut response: Response) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::{fake::fast, spool::Spool};
+    use super::super::{
+        fake::{fast, really, still, until},
+        spool::Spool,
+    };
     use super::*;
     use futures_util::stream;
     use reqwest::dns::{Name, Resolve, Resolving};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::{
         collections::VecDeque,
         future::pending,
@@ -416,6 +420,8 @@ pub mod tests {
         calls: Arc<Mutex<Vec<Call>>>,
         /// Told about every call that arrived whole.
         whole: Arc<Notify>,
+        /// The connections taken.
+        taken: Arc<AtomicUsize>,
     }
     impl Script {
         fn new(then: Act) -> Self {
@@ -424,6 +430,7 @@ pub mod tests {
                 then: Arc::new(Mutex::new(then)),
                 calls: Arc::default(),
                 whole: Arc::default(),
+                taken: Arc::default(),
             }
         }
         pub fn script(&self, acts: impl IntoIterator<Item = Act>) {
@@ -434,6 +441,7 @@ pub mod tests {
             *self.then.lock().unwrap() = act;
         }
         fn act(&self) -> Act {
+            self.taken.fetch_add(1, SeqCst);
             let next = self.next.lock().unwrap().pop_front();
             next.unwrap_or_else(|| self.then.lock().unwrap().clone())
         }
@@ -455,31 +463,35 @@ pub mod tests {
         pub rspamd: Script,
         pub clamd_addr: String,
         pub rspamd_url: String,
+        /// While set, clamd's port takes each connection and closes it unanswered. Its listener stays bound for the
+        /// whole test, so no other test can take the port in between.
+        clamd_down: Arc<AtomicBool>,
         servers: [JoinHandle<()>; 2],
     }
     impl Fakes {
         pub async fn start() -> Self {
-            let any = "127.0.0.1:0";
             let clamd = Script::new(clamd_says("stream: OK"));
             let rspamd = Script::new(action("no action"));
-            let (clamd_addr, clamd_server) = serve(any, clamd.clone(), serve_clamd).await;
-            let (rspamd_addr, rspamd_server) = serve(any, rspamd.clone(), serve_rspamd).await;
+            let clamd_down = Arc::<AtomicBool>::default();
+            let (clamd_addr, clamd_server) = serve(clamd.clone(), &clamd_down, serve_clamd).await;
+            let rspamd_down = Arc::<AtomicBool>::default();
+            let (rspamd_addr, rspamd_server) =
+                serve(rspamd.clone(), &rspamd_down, serve_rspamd).await;
             Self {
                 clamd,
                 rspamd,
+                clamd_down,
                 clamd_addr,
                 rspamd_url: format!("http://{rspamd_addr}"),
                 servers: [clamd_server, rspamd_server],
             }
         }
-        /// From now on nothing listens on clamd's port.
+        /// From now on clamd closes every connection without an answer, as one that is gone.
         pub async fn stop_clamd(&mut self) {
-            self.servers[0].abort();
-            (&mut self.servers[0]).await.ok();
+            self.clamd_down.store(true, Relaxed);
         }
         pub async fn start_clamd(&mut self) {
-            let (_, server) = serve(&self.clamd_addr, self.clamd.clone(), serve_clamd).await;
-            self.servers[0] = server;
+            self.clamd_down.store(false, Relaxed);
         }
         fn scanner(&self) -> Scanner {
             self.scanner_on(&Arc::default())
@@ -495,14 +507,19 @@ pub mod tests {
     }
 
     async fn serve<F: Future<Output = io::Result<()>> + Send + 'static>(
-        addr: &str,
         script: Script,
+        down: &Arc<AtomicBool>,
         call: impl Fn(Script, Act, TcpStream) -> F + Send + 'static,
     ) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let down = down.clone();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                if down.load(Relaxed) {
+                    drop(stream);
+                    continue;
+                }
                 // A broken call shows in what was recorded.
                 drop(tokio::spawn(call(script.clone(), script.act(), stream)));
             }
@@ -619,9 +636,20 @@ pub mod tests {
             ),
         )
     }
-    async fn refusing() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().to_string()
+    /// An address where nothing answers: each connection is closed at once. The port stays bound while the guard
+    /// lives, so no other test can take it. (A bound socket that doesn't listen would do on Linux, but macOS lets a
+    /// connection to one wait for its timeout.)
+    async fn refusing() -> (String, Held) {
+        let down = Arc::new(AtomicBool::new(true));
+        let (addr, server) = serve(Script::new(Hang), &down, serve_clamd).await;
+        (addr, Held(server))
+    }
+    /// Stops its server when dropped.
+    struct Held(JoinHandle<()>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
     }
     async fn message(size: usize) -> (Stored, Vec<u8>) {
         let line = "Received: x\r\n";
@@ -832,7 +860,8 @@ pub mod tests {
             assert_eq!(fakes.clamd.calls().len(), 1);
         }
         let mut fakes = Fakes::start().await;
-        fakes.clamd_addr = refusing().await;
+        let (refused, _held) = refusing().await;
+        fakes.clamd_addr = refused;
         let result = scan(&fakes.scanner(), &stored).await;
         assert_eq!(result.unwrap_err(), Unavailable);
     }
@@ -889,31 +918,94 @@ pub mod tests {
             assert_eq!(script.calls()[0].body.len(), CHUNKS * CHUNK);
         }
     }
+    // In memory: how much more of a message a socket takes, and when, is up to the kernel.
+    #[tokio::test(start_paused = true)]
+    async fn a_clamd_that_stops_taking_the_message_is_a_failure() {
+        for taken in [CHUNK, 20 * CHUNK] {
+            let (mut read, write) = tokio::io::duplex(CHUNK);
+            let (answers, _answer) = tokio::io::duplex(CHUNK);
+            let (pulled, chunks) = counted();
+            let start = Instant::now();
+            let clamd = async {
+                read.read_exact(&mut vec![0; taken]).await.unwrap();
+                pending::<()>().await;
+            };
+            let scan = tokio::select! {
+                scan = timeout(4 * STALL, exchange(answers, write, chunks, ID)) => scan.unwrap(),
+                () = clamd => unreachable!(),
+            };
+            assert_eq!(scan.unwrap_err().to_string(), "stalled");
+            assert!(start.elapsed().abs_diff(STALL) < Duration::from_millis(50));
+            assert!(pulled.load(SeqCst) < CHUNKS / 2);
+        }
+    }
+    #[tokio::test]
+    async fn an_rspamd_that_stops_taking_the_message_is_a_failure() {
+        let fakes = Fakes::start().await;
+        fakes.rspamd.script([Wait(Arc::default(), Box::new(Hang))]);
+        let scanner = fakes.scanner();
+        let (pulled, chunks) = counted();
+        let last = Arc::new(Mutex::new(None));
+        let chunks = chunks.inspect({
+            let last = last.clone();
+            move |_| *last.lock().unwrap() = Some(Instant::now())
+        });
+        let recipients = ["a@example.com".to_owned()];
+        let meta = meta(&recipients);
+        let clock = still();
+        let mut scan = pin!(scanner.checkv2(chunks, (CHUNKS * CHUNK) as u64, &meta));
+        tokio::select! {
+            () = until(|| pulled.load(SeqCst) > 0) => (),
+            result = &mut scan => panic!("{result:?} before the message was begun"),
+        }
+        drop(clock);
+        let error = fast(timeout(4 * STALL, scan)).await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "stalled");
+        // From when it last took something, whenever that was: the socket holds some of the message.
+        let since = last.lock().unwrap().unwrap().elapsed();
+        assert!(
+            since >= STALL && since < STALL + Duration::from_secs(1),
+            "{since:?}"
+        );
+        assert!(pulled.load(SeqCst) < CHUNKS);
+    }
     #[tokio::test]
     async fn a_scanner_that_hangs_is_a_failure_before_the_caller_gives_up() {
         let never = || Wait(Arc::default(), Box::new(Hang));
         let cut = http("200 OK", br#"{"action":"no action"}"#);
         let cut = cut[..cut.len() - 5].to_vec();
-        for (clamd, act, size) in [
-            // Accepts and reads nothing: the answer stalls, or the message does.
-            (true, never(), 1000),
-            (true, never(), 12 << 20),
-            (true, Hang, 1000),
-            (true, Stall(usize::MAX, b"stream: O".to_vec()), 1000),
-            (false, never(), 1000),
-            (false, never(), 12 << 20),
-            (false, Hang, 1000),
-            (false, Stall(usize::MAX, cut), 1000),
+        for (clamd, act) in [
+            // Accepts and reads nothing, reads it all, or answers in part. A message too large for the socket, so that
+            // sending it stalls, has tests of its own.
+            (true, never()),
+            (true, Hang),
+            (true, Stall(usize::MAX, b"stream: O".to_vec())),
+            (false, never()),
+            (false, Hang),
+            (false, Stall(usize::MAX, cut)),
         ] {
             let fakes = Fakes::start().await;
-            let (stored, _) = message(size).await;
+            let (stored, _) = message(1000).await;
             let ready = Arc::new(Ready::default());
             let scanner = fakes.scanner_on(&ready);
             let script = if clamd { &fakes.clamd } else { &fakes.rspamd };
             script.script([act, Say(vec![])]);
+            // Until both have the message the clock stands still, however long that really takes.
+            let clock = still();
             let start = Instant::now();
             // The caller's budget.
-            let budget = timeout(Duration::from_secs(15), scan(&scanner, &stored));
+            let mut budget = pin!(timeout(Duration::from_secs(15), scan(&scanner, &stored)));
+            let other = if clamd { &fakes.rspamd } else { &fakes.clamd };
+            let moved = async {
+                let whole = || other.calls().iter().any(|call| call.end);
+                until(|| whole() && script.taken.load(SeqCst) > 0).await;
+                really(Duration::from_millis(200)).await;
+            };
+            tokio::select! {
+                () = moved => (),
+                result = &mut budget => panic!("{result:?} before the message was moved"),
+            }
+            drop(clock);
             let result = fast(budget)
                 .await
                 .expect("no answer within the caller's budget");
@@ -1061,7 +1153,8 @@ pub mod tests {
             assert_eq!(fakes.rspamd.calls().len(), 1);
         }
         let mut fakes = Fakes::start().await;
-        fakes.rspamd_url = format!("http://{}", refusing().await);
+        let (refused, _held) = refusing().await;
+        fakes.rspamd_url = format!("http://{refused}");
         let result = scan(&fakes.scanner(), &stored).await;
         assert_eq!(result.unwrap_err(), Unavailable);
     }
@@ -1243,10 +1336,11 @@ pub mod tests {
             let mut fakes = Fakes::start().await;
             fakes.clamd.script([pong.clone()]);
             fakes.rspamd.script([ping.clone()]);
+            let (refused, _held) = refusing().await;
             if clamd_down {
-                fakes.clamd_addr = refusing().await;
+                fakes.clamd_addr = refused;
             } else {
-                fakes.rspamd_url = format!("http://{}", refusing().await);
+                fakes.rspamd_url = format!("http://{refused}");
             }
             assert!(!fakes.scanner().probe().await);
         }

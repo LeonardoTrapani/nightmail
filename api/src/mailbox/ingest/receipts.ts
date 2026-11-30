@@ -67,6 +67,9 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
   receipts AS (INSERT INTO mail_receipts AS r(workspace_id,ses_message_id,region,bucket,object_key,recipients,notification)
     SELECT g.workspace_id,s.mid,s.region,s.bucket,'workspaces/'||g.workspace_id||'/raw/'||s.mid||'.eml',g.recipients,s.notification FROM groups g JOIN source s USING(bucket,mid) ORDER BY g.workspace_id,s.mid
     ON CONFLICT(workspace_id,ses_message_id) DO UPDATE SET recipients=(SELECT jsonb_agg(DISTINCT a ORDER BY a) FROM jsonb_array_elements_text(r.recipients||excluded.recipients) v(a)),status=CASE WHEN r.status='held' THEN 'held' ELSE 'pending' END,processed_at=NULL,
+      -- A processed receipt reads the message from where this delivery names it; a held or pending one keeps its key (a
+      -- parked copy). Every delivery that can reopen one comes while the staged object is kept.
+      object_key=CASE WHEN r.status='processed' THEN excluded.object_key ELSE r.object_key END,
       -- A processed receipt reopened for new recipients is not in recovery: its job gets a full retry sequence (205).
       last_recovered_at=CASE WHEN r.status='processed' THEN NULL ELSE r.last_recovered_at END
     WHERE r.bucket=excluded.bucket AND r.region=excluded.region AND r.status<>'failed' AND NOT r.recipients @> excluded.recipients

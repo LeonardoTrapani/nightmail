@@ -29,7 +29,7 @@ const WORKING = 'Working on it…'
 const down = (state: ChatState) => state.connection === 'offline' || state.connection === 'unavailable'
 
 // The support chat (hosted): Nightmail's AI support agent in a panel docked in the page's bottom-right corner on a desktop,
-// opened from the sidebar's Help, which leaves the page readable beside it, and a sheet above the tab bar on a phone. It is not
+// right above Help's launcher, which leaves the page readable beside it, and a sheet above the tab bar on a phone. It is not
 // modal: on a desktop the page stays usable while the agent works, and the conversation carries on across pages.
 type PanelProps = { mode: 'demo' | 'live'; open: boolean; onClose: () => void; onUnread: (unread: boolean) => void; resume: string | null }
 type Demo = typeof import('./demo')

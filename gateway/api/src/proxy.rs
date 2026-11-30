@@ -408,7 +408,8 @@ pub(crate) mod tests {
         let never = std::future::pending();
         tokio::spawn(async move {
             let router = crate::routes::router(Proxy::new(&config), None);
-            crate::server::serve(listener, router, never, Duration::ZERO).await;
+            let limits = crate::server::Limits::new(1024);
+            crate::server::serve(listener, router, never, Duration::ZERO, limits).await;
         });
         address
     }

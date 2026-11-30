@@ -1,14 +1,17 @@
 import { createHmac, hkdfSync, sign, timingSafeEqual } from 'node:crypto';
 import { z } from '@hono/zod-openapi';
 import type { Config } from '../core/types.js';
-import { domainConnectProviderIds } from '../brand.js';
+import { domainConnectProviderIds, linkHostTarget } from '../brand.js';
 import { isProofRecord } from '../core/states.js';
 
 // The mail template under each provider ID, preferred first. A DNS provider applies only a template it lists.
 const templates = domainConnectProviderIds.map(id => `/v2/domainTemplates/providers/${id}/services/mail`);
 export const groupIds = ['sending', 'links', 'ownership', 'receiving', 'receivingReply', 'mailfrom'] as const;
 type Group = typeof groupIds[number];
-type Discovery = { zone: string; name: string; id: string; sync: string; template: string };
+// The template version that introduced each group (domain-connect/nightmail.dev.mail.json): v2 added 'links'. A provider
+// listing an older template is asked only for the groups it has.
+const groupSince: Record<Group, number> = { sending:1, links:2, ownership:1, receiving:1, receivingReply:1, mailfrom:1 };
+type Discovery = { zone: string; name: string; id: string; sync: string; template: string; version?: number };
 
 // The TXT value is user-controlled (and may include a path, notably on Cloudflare).
 // Pin both ends of discovery, not just the advertised providerId. Never follow redirects.
@@ -40,6 +43,28 @@ function txtAt(answers: z.infer<typeof rr>[], name: string) {
   return '';
 }
 
+// A provider answering 200 with the template lists one; read at most 64 KiB of its body for its integer version. Empty,
+// not JSON, no version or a body that fails mid-read leaves it unknown, which is asked only for groups every version has.
+const supportBytes=64*1024;
+async function templateVersion(res:Response):Promise<number|undefined> {
+  const reader=res.body?.getReader();
+  if(!reader) return undefined;
+  const chunks:Uint8Array[]=[]; let size=0;
+  try {
+    while(size<supportBytes) {
+      const {done,value}=await reader.read();
+      if(done) break;
+      const kept=value.subarray(0,supportBytes-size);
+      chunks.push(kept); size+=kept.byteLength;
+    }
+  } catch { /* A body that fails mid-read is read as unknown. */ }
+  await reader.cancel().catch(()=>undefined);
+  try {
+    const {version}=JSON.parse(Buffer.concat(chunks).toString('utf8')) as {version?:unknown};
+    return typeof version==='number' && Number.isInteger(version) ? version : undefined;
+  } catch { return undefined; }
+}
+
 // undefined: no marker at this label, keep walking. null: definitive lack of support.
 async function probe(zone:string, signal:AbortSignal): Promise<Discovery|null|undefined> {
   const get=async (url:string,accept='application/json')=>{
@@ -66,11 +91,12 @@ async function probe(zone:string, signal:AbortSignal): Promise<Discovery|null|un
   const api=urlAPI.replace(/\/$/,''), sync=urlSyncUX.replace(/\/$/,'');
   const legacy=base===ionosApi[1] && !providerId && providerName==='1and1';
   if ((!legacy && providerId!==trusted.id) || !trusted.api.includes(api) || !trusted.sync.includes(sync)) return null;
-  // The first template this provider lists. A 200 may be empty or carry the template; only the status counts.
+  // The first template this provider lists. A 200 may be empty or carry the template: only the status says it lists one,
+  // the body only says which version.
   for (const template of templates) {
     const support=await get(api+template);
+    if (support.status===200) return {zone,id:trusted.id,name:providerDisplayName ?? (legacy?'IONOS':providerName),sync,template,version:await templateVersion(support)};
     await support.body?.cancel();
-    if (support.status===200) return {zone,id:trusted.id,name:providerDisplayName ?? (legacy?'IONOS':providerName),sync,template};
   }
   return null;
 }
@@ -101,10 +127,11 @@ export async function discover(name:string):Promise<Discovery|null> {
 }
 
 type RecordSet = { name:string; region:string; dns:{name:string;type:string;purpose:string;status:string;value:string}[] };
-export function pendingGroups(domain:RecordSet, shared:boolean, safeReceiving:boolean, requested:readonly string[]=groupIds) {
+// version: the template the provider lists (discover), 1 when unknown, so a group is asked only of a version that has it.
+export function pendingGroups(domain:RecordSet, shared:boolean, safeReceiving:boolean, requested:readonly string[]=groupIds, version:number=1) {
   const groups:Group[]=[], vars:Record<string,string>={};
   const pending=domain.dns.filter(r=>r.status==='pending');
-  const add=(group:Group, fields:Record<string,string>)=>{ if(requested.includes(group)) {groups.push(group); Object.assign(vars,fields);} };
+  const add=(group:Group, fields:Record<string,string>={})=>{ if(requested.includes(group) && version>=groupSince[group]) {groups.push(group); Object.assign(vars,fields);} };
   const keys=pending.filter(r=>r.purpose==='sending' && r.type==='CNAME');
   if (keys.length===3) {
     const selectors=keys.map(r=>r.name.split('.')[0]!);
@@ -114,9 +141,10 @@ export function pendingGroups(domain:RecordSet, shared:boolean, safeReceiving:bo
       add('sending',{dkim1:selectors[0]!,dkim2:selectors[1]!,dkim3:selectors[2]!,dkimZone:zone.slice(0,-'.amazonses.com'.length)});
     }
   }
-  // The link record (src/domains/link-domains.ts): links.<domain> as a CNAME to the installation's target.
+  // The link record (src/domains/link-domains.ts): links.<domain> as a CNAME to the installation's target. The template
+  // writes the one name this repository's hosted service uses, so the group is offered only when the record is that name.
   const link=pending.find(r=>r.purpose==='links' && r.type==='CNAME' && r.name===`links.${domain.name}`);
-  if(link && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(link.value)) add('links',{linkTarget:link.value});
+  if(link && link.value.replace(/\.$/,'').toLowerCase()===linkHostTarget) add('links');
   // The templates publish the token as _nightmail, which proves a claim shown with any accepted label.
   const proof=pending.find(r=>r.purpose==='sending' && r.type==='TXT' && isProofRecord(r.name,domain.name));
   if(shared && proof) add('ownership',{ownership:proof.value});

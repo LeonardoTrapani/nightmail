@@ -6,6 +6,12 @@
 .onboarding-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: 48px; padding: var(--space-8) var(--space-12) var(--space-8) var(--space-16); }
 /* What a new customer is told about our own email, at the foot's left. */
 .onboarding-news { flex: none; margin: 0; padding: var(--space-8) var(--space-16) var(--space-12); color: var(--color-faint); font-size: var(--text-sm); line-height: var(--leading-sm); }
+/* Help's launcher (styles/app.css) stands in the news line, at its right end, the words beside it. On a desktop the line
+   is tall enough to hold it with the corner's 16px around it, the words centred on it. On a phone the line keeps its own
+   height (two lines of words beside the launcher, as without it), so the steps above get the same room; the launcher
+   sits in it, 6px from its foot (app.css). */
+.onboarding-shell--support .onboarding-news { padding-right: calc(var(--help-right) + var(--help-width) + var(--space-12)); }
+@media (min-width: 641px) { .onboarding-shell--support .onboarding-news { display: flex; align-items: center; min-height: calc(var(--help-size) + 2 * var(--launcher-inset)); padding-block: var(--space-8); } }
 .onboarding-header .wordmark, .onboarding-header .theme-toggle { position: relative; inset: auto; }
 .onboarding-signout > svg { display: none; }
 .onboarding-header-actions { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }

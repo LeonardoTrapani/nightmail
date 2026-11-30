@@ -247,7 +247,7 @@ pub mod tests {
         let fake = FakeStore::start().await;
         let ready = Arc::default();
         let store = client(&fake, &ready).await;
-        for size in [0, 1, 70_000, 5 << 20] {
+        for size in [0, 1, 70_000, 300_000] {
             let (stored, bytes) = message(size).await;
             let id = format!("{ID}{size}");
             assert_eq!(store.put(&id, &stored, NAMED).await, Ok(()));

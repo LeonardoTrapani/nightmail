@@ -9,7 +9,7 @@ import { ThemeToggle } from '../../components/ThemeToggle'
 import { AccountSwitcher } from '../../components/AccountSwitcher'
 import { AgentWaiting } from '../../components/AgentWaiting'
 import { AwsLogo } from '../../components/AwsLogo'
-import { SupportHost, useSupportChat } from '../../components/SupportChat'
+import { SupportHost, SupportLauncher, useSupportChat } from '../../components/SupportChat'
 import { useApiMutation, useApiQuery, useSession, useWorkspaceAccess } from '../../data/context'
 import { connectionApi, retryableConnectionErrors, useConnectionCache } from '../../data/connections'
 import { finishedStep, readDomainStep, readRegionalDomain, setDomainStep, setRegionalDomain, startStep, storedStage, useDomainStep, type OnboardingStage } from '../../data/onboarding'
@@ -72,14 +72,15 @@ function useConnectionMutation<T>(write: (input: T) => Promise<ProviderConnectio
   })
 }
 
-// Full-page shell for /onboarding: no dashboard navigation or dashboard data. Help is in the workspace menu, and opens the
-// support chat docked in the corner (a sheet on a phone), as in the dashboard.
+// Full-page shell for /onboarding: no dashboard navigation or dashboard data. Help is the launcher in the bottom-right corner,
+// beside the product-news line, and in the workspace menu; it opens the support chat docked above it (a sheet on a phone),
+// as in the dashboard.
 export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> }) {
   const session = useSession()
   const access = useWorkspaceAccess()
   const support = useSupportChat({ hosted: access.multiTenant, staff: Boolean(session?.identity?.operator) })
   useEffect(() => { document.title = `Get started · ${productName.toLowerCase()}` }, [])
-  return <div className="onboarding-shell">
+  return <div className={support.mode ? 'onboarding-shell onboarding-shell--support' : 'onboarding-shell'}>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <header className="onboarding-header">
       <span className="wordmark"><NightmailWordmark title={productName.toLowerCase()} /></span>
@@ -95,7 +96,7 @@ export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> 
     </main>
     <p className="onboarding-news">We’ll email you product news and service status. Unsubscribe any time.</p>
     <AgentWaiting />
-    {support.mode && <SupportHost chat={support} />}
+    {support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}
   </div>
 }
 

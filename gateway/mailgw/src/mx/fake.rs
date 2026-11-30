@@ -109,6 +109,52 @@ pub async fn fast<F: Future>(work: F) -> F::Output {
     output
 }
 
+/// The clock stands still while this lives, so that setting something up takes none of it, however long that really
+/// takes. Tokio doesn't move a paused clock by itself while a blocking task is in flight.
+pub struct Still {
+    _held: std::sync::mpsc::Sender<()>,
+}
+pub fn still() -> Still {
+    tokio::time::pause();
+    let (held, gone) = std::sync::mpsc::channel::<()>();
+    drop(spawn_blocking(move || gone.recv()));
+    Still { _held: held }
+}
+impl Drop for Still {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
+}
+/// Really waits, also while the clock stands still.
+pub async fn really(time: Duration) {
+    spawn_blocking(move || std::thread::sleep(time))
+        .await
+        .unwrap();
+}
+/// Until something is true that another task is about to make so.
+pub async fn until(what: impl Fn() -> bool) {
+    within(async {
+        while !what() {
+            really(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+/// Work that has nothing to wait for but the machine, also while the clock stands still.
+pub async fn within<F: Future>(work: F) -> F::Output {
+    let mut work = pin!(work);
+    let start = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut work => return output,
+            () = really(Duration::from_millis(20)) => {
+                assert!(start.elapsed() < Duration::from_secs(60), "it never was");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Object {
     /// All of them, or only the first of them after `FakeStore::forget`.

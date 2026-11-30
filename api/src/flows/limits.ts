@@ -15,6 +15,12 @@ export const FLOW_LIMITS = {
   reviewMs: 24 * 3_600_000,
   /** Activation requests a workspace may make a minute (each keeps a review). */
   reviewsPerMinute: 10,
+  /** What an enrollment keeps of its event (the properties its bindings read), in bytes of compact JSON. */
+  triggerContextBytes: 3 * 1024,
+  /** A send step does not send yet: a person who reaches one waits there, and is decided again this often, so that a tag,
+   *  an unsubscribe or a deletion since still skips the email or ends the run. Hourly is soon enough for that and costs
+   *  one short transaction an hour for each person waiting. */
+  parkMs: 3_600_000,
 } as const;
 export const FLOW_INPUT_LIMITS = {
   /** identifyContact calls per workspace per minute. */

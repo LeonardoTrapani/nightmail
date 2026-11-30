@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::config::SslMode;
@@ -26,6 +26,12 @@ use crate::respond::Failure;
 
 /// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request waits for its statement's answer. Past it the request is answered 503 and the statement left to
+/// finish: nothing this server can send stops it without a second connection (see `abandon`). Above every statement's
+/// 5 s lock wait. TypeScript waits for as long as the statement runs.
+pub(crate) const STATEMENT_DEADLINE: Duration = Duration::from_secs(15);
+/// How long an abandoned statement may keep its connection out of the pool before the connection is closed regardless.
+const ABANDONED: Duration = Duration::from_secs(60);
 
 pub struct Statement {
     pub name: &'static str,
@@ -86,12 +92,13 @@ pub static KEY_GET_EMAIL: Statement = Statement {
     name: "key_get_email",
     params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT],
     sql: concat!(
-        r#"WITH credential AS MATERIALIZED (
+        r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+credential AS MATERIALIZED (
   SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
     k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
   AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
       (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
-  FROM api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
   WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
       SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended
     ), budget_charge AS (
@@ -149,7 +156,8 @@ pub static GRANT_GET_EMAIL: Statement = Statement {
         Type::JSONB,
     ],
     sql: concat!(
-        r#"WITH locked AS MATERIALIZED (SELECT m.workspace_id, m.role, g.permissions, i.user_id, g.expires_at, nightmail_approval_active(g) AS active FROM nightmail_resource_grants g
+        r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+locked AS MATERIALIZED (SELECT m.workspace_id, m.role, g.permissions, i.user_id, g.expires_at, nightmail_approval_active(g) AS active FROM deadline, nightmail_resource_grants g
 JOIN nightmail_oidc_identities i ON (g.issuer, g.subject, g.user_id) = (i.issuer, i.subject, i.user_id)
 JOIN nightmail_users u ON u.id=i.user_id
 JOIN workspace_members m ON m.workspace_id = $1 AND m.user_id = i.user_id
@@ -321,11 +329,13 @@ const SEND_NOKEY_PARAMS: &[Type] = &[
 /// S2, api/src/server.ts runtime.dispatch: the dispatcher's wake for a newly queued transactional send. Parameter:
 /// dispatchWakeKey (api/src/sending/dispatcher.ts), the account or nothing, a colon and the region.
 /// One row, so one notification, per key, in the order given: a single send's one region, or each region of a batch
-/// (app.ts calls dispatch once per region). One statement, so one round trip, whatever the count.
+/// (app.ts calls dispatch once per region). One statement, so one round trip, whatever the count. Its commit waits for
+/// the database's one notification lock, which every notifying transaction takes in turn: 5 s at most.
 pub static SEND_WAKE: Statement = Statement {
     name: "send_wake",
     params: &[Type::TEXT_ARRAY],
-    sql: "SELECT pg_notify('bane_priority', key) FROM unnest($1::text[]) AS key",
+    sql: "WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout) \
+          SELECT pg_notify('bane_priority', key) FROM deadline, unnest($1::text[]) AS key",
 };
 
 /// Postgres's jit setting, read once at start when sends are on (admit.rs check_jit). A JIT-compiled S1 costs about 50 ms
@@ -373,6 +383,11 @@ pub struct Database {
     statements: Statements,
     /// How long a request waits for a connection.
     checkout: Duration,
+    /// How long a connection may idle, and be used at all from its start, before it is closed.
+    idle: Duration,
+    lifetime: Duration,
+    /// How long a request waits for its statement's answer.
+    deadline: Duration,
 }
 
 impl Database {
@@ -395,18 +410,56 @@ impl Database {
         } else {
             Manager::from_config(postgres, NoTls, recycling)
         };
-        let pool = Pool::builder(manager).max_size(connection.pool);
+        let (idle, lifetime) = (connection.idle, connection.lifetime);
+        // Checked as a connection is taken: one past either limit is closed and the next (or a new one) taken instead.
+        let fresh = Hook::sync_fn(move |_, metrics| {
+            if metrics.last_used() < idle && metrics.age() < lifetime {
+                Ok(())
+            } else {
+                Err(HookError::message("expired"))
+            }
+        });
+        let pool = Pool::builder(manager)
+            .max_size(connection.pool)
+            .pre_recycle(fresh);
         Some(Self {
             pool: pool.build().ok()?,
             statements: connection.statements,
             checkout: CHECKOUT_TIMEOUT,
+            idle,
+            lifetime,
+            deadline: STATEMENT_DEADLINE,
         })
+    }
+
+    /// Closes the idle connections past either limit, so none is held open long after its last use: in the background,
+    /// for as long as the process runs.
+    pub async fn sweep_every(&self) {
+        let every = (self.idle.min(self.lifetime) / 2).max(Duration::from_secs(1));
+        loop {
+            tokio::time::sleep(every).await;
+            self.sweep();
+        }
+    }
+
+    fn sweep(&self) {
+        let (idle, lifetime) = (self.idle, self.lifetime);
+        let swept = self
+            .pool
+            .retain(|_, metrics| metrics.last_used() < idle && metrics.age() < lifetime);
+        drop(swept.removed);
     }
 
     /// The same with a shorter wait for a connection: a test's.
     #[cfg(test)]
     pub fn with_checkout(self, checkout: Duration) -> Self {
         Self { checkout, ..self }
+    }
+
+    /// The same with a shorter wait for a statement's answer: a test's.
+    #[cfg(test)]
+    pub fn with_deadline(self, deadline: Duration) -> Self {
+        Self { deadline, ..self }
     }
 
     async fn connection(&self) -> Result<Object, Failure> {
@@ -419,39 +472,50 @@ impl Database {
     }
 
     /// Unnamed: parse, bind and execute in one round trip, safe behind a transaction pooler. Prepared: prepared once on this
-    /// connection with the declared types, then executed by name.
+    /// connection with the declared types, then executed by name. Sent once, never again, whatever the outcome.
     async fn query(
         &self,
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Failure> {
         let connection = self.connection().await?;
-        let rows = match self.statements {
-            Statements::Unnamed => {
-                let typed: Vec<_> = values
-                    .iter()
-                    .copied()
-                    .zip(statement.params.iter().cloned())
-                    .collect();
-                connection.query_typed(statement.sql, &typed).await
-            }
-            Statements::Prepared => {
-                let prepared = connection
-                    .prepare_typed_cached(statement.sql, statement.params)
-                    .await;
-                let rows = match prepared {
-                    Ok(prepared) => connection.query(&prepared, values).await,
-                    Err(error) => Err(error),
-                };
-                // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
-                // every later use of the connection would fail the same way.
-                let unknown = rows.as_ref().err().and_then(Error::code);
-                if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-                    drop(Object::take(connection));
+        let sent = async {
+            match self.statements {
+                Statements::Unnamed => {
+                    let typed: Vec<_> = values
+                        .iter()
+                        .copied()
+                        .zip(statement.params.iter().cloned())
+                        .collect();
+                    connection.query_typed(statement.sql, &typed).await
                 }
-                rows
+                Statements::Prepared => {
+                    let prepared = connection
+                        .prepare_typed_cached(statement.sql, statement.params)
+                        .await;
+                    match prepared {
+                        Ok(prepared) => connection.query(&prepared, values).await,
+                        Err(error) => Err(error),
+                    }
+                }
             }
         };
+        let Ok(rows) = timeout(self.deadline, sent).await else {
+            tracing::warn!(
+                code = "DATABASE_STATEMENT_DEADLINE",
+                statement = statement.name
+            );
+            abandon(connection);
+            return Err(unavailable());
+        };
+        // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
+        // every later use of the connection would fail the same way. Any other refusal of a statement sent outside a
+        // transaction (57014 cancelled, 55P03 a lock wait cut short, ...) leaves the connection as it was: Postgres ends
+        // the statement's implicit transaction with it and is ready for the next. A lost connection is never taken again.
+        let unknown = rows.as_ref().err().and_then(Error::code);
+        if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
+            drop(Object::take(connection));
+        }
         rows.map_err(|error| failure(&error))
     }
 
@@ -590,6 +654,18 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// A connection whose statement is still running past its deadline, which may yet commit (a send it admits stays
+/// admitted, as when a connection is lost mid-statement). Its answer is never read. The connection stays out of the pool
+/// until Postgres has answered an empty query sent behind the statement, so the pool never opens more connections than
+/// its size while abandoned statements run, and is then closed, never reused. Cancelling the statement would take a
+/// second connection, and a cancel through a transaction pooler can reach another client's statement.
+fn abandon(connection: Object) {
+    tokio::spawn(async move {
+        timeout(ABANDONED, connection.simple_query("")).await.ok();
+        drop(Object::take(connection));
+    });
 }
 
 /// The server's chain verified against `roots` and its host name always, no client certificate, on the crypto provider
@@ -1279,6 +1355,8 @@ pub(crate) mod tests {
             postgres: url.parse().unwrap(),
             pool: 1,
             statements: Statements::Unnamed,
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(1800),
         })
         .unwrap()
     }
@@ -1492,5 +1570,85 @@ pub(crate) mod tests {
         assert_eq!(seen.recv().await.unwrap().tags, "PDS");
         assert_eq!(seen.recv().await.unwrap().tags, "BES");
         assert_eq!(database.connections(), 1);
+    }
+    fn limited(address: SocketAddr, idle: Duration, lifetime: Duration) -> Database {
+        let url = format!("postgres://api@{address}/test");
+        Database::new(&Connection {
+            postgres: url.parse().unwrap(),
+            pool: 1,
+            statements: Statements::Unnamed,
+            idle,
+            lifetime,
+        })
+        .unwrap()
+    }
+
+    impl Database {
+        /// When the connection a request would be given now was made.
+        async fn made(&self) -> std::time::Instant {
+            Object::metrics(&self.pool.get().await.unwrap()).created
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_idle_past_its_limit_is_replaced() {
+        let (address, _seen) = stand_in(vec![]).await;
+        let database = limited(address, Duration::from_secs(1), Duration::from_secs(60));
+        let first = database.made().await;
+        assert_eq!(database.made().await, first, "used again within the limit");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        // The stand-in serves one connection at a time: the new one is answered only once the old one has closed.
+        let second = database.made().await;
+        assert_ne!(second, first);
+        assert_eq!(database.connections(), 1);
+        // The sweep closes an idle one without waiting for a request.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        database.sweep();
+        assert_eq!(database.connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_its_lifetime_is_replaced_however_busy() {
+        let (address, _seen) = stand_in(vec![]).await;
+        let database = limited(address, Duration::from_secs(60), Duration::from_secs(2));
+        let born = tokio::time::Instant::now();
+        let first = database.made().await;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(database.made().await, first);
+        }
+        tokio::time::sleep_until(born + Duration::from_millis(2300)).await;
+        database.sweep();
+        assert_eq!(database.connections(), 0);
+        assert_ne!(database.made().await, first);
+    }
+
+    #[tokio::test]
+    async fn a_refused_statement_leaves_a_usable_connection_and_an_unknown_name_none() {
+        let replies = vec![
+            Reply::Error("55P03", "canceling statement due to lock timeout"),
+            Reply::Error("57014", "canceling statement due to user request"),
+            Reply::Rows(vec![], None),
+            Reply::Error("26000", "prepared statement \"s9\" does not exist"),
+        ];
+        let (address, mut seen) = stand_in(replies).await;
+        let database = database(address);
+        let get = || database.key_get_email(1200, "hash", "em_1");
+        let first = database.made().await;
+        for code in ["55P03", "57014"] {
+            let failed = get().await.unwrap_err();
+            assert_eq!(code_of(&failed).0, 503);
+            assert_eq!(failed.database_code.as_deref(), Some(code));
+            assert_eq!(database.made().await, first, "kept after {code}");
+        }
+        assert!(get().await.unwrap().is_none());
+        assert_eq!(
+            get().await.unwrap_err().database_code.as_deref(),
+            Some("26000")
+        );
+        assert_eq!(database.connections(), 0, "closed after 26000");
+        for _ in 0..4 {
+            assert_eq!(seen.recv().await.unwrap().tags, "PBDES");
+        }
     }
 }
