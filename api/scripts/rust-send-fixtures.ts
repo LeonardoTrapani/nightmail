@@ -10,7 +10,7 @@
 // which the acceptance test calls) runs that part in a child process.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sql, type SQL } from 'drizzle-orm';
@@ -27,7 +27,7 @@ import { sesHeaders } from '../src/sending/mime.js';
 import { regionPattern } from '../src/ses/region-state.js';
 import { dispatchWakeKey } from '../src/sending/dispatcher.js';
 import { peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
-import { hostedFixtureFiles } from './rust-hosted-fixtures.js';
+import { extraHostedParts, hostedFixtureFiles } from './rust-hosted-fixtures.js';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Env = Record<string, string>;
@@ -932,7 +932,7 @@ export function staleRustSendFixture(generated: Record<string, string>) {
     try { current = readFileSync(ROOT + path, 'utf8'); } catch { /* A missing file is stale. */ }
     if (current !== content) return path;
   }
-  return null;
+  return extraHostedParts(generated, ROOT)[0] ?? null; // a vectors part beyond the current count
 }
 export const RUST_SEND_FIXTURES_COMMAND = COMMAND;
 
@@ -954,6 +954,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     say.log('The Rust send fixtures are current.');
   } else {
     for (const [path, content] of Object.entries(generated)) { mkdirSync(dirname(ROOT + path), { recursive: true }); writeFileSync(ROOT + path, content, 'utf8'); }
+    const extra = extraHostedParts(generated, ROOT);
+    for (const path of extra) unlinkSync(ROOT + path);
+    if (extra.length) say.log('Deleted ' + extra.join(', ') + ' (vectors parts beyond the current count).');
     say.log('Wrote ' + Object.keys(generated).join(', ') + '.');
     say.log('Hosted: ' + JSON.stringify(facts.hosted.counts));
   }
