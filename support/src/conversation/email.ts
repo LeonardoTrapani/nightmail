@@ -242,6 +242,16 @@ export class Email {
     // (signIns). One whose sender passed the checks a general answer needs gets a general answer if nobody claims it
     // within CLAIM_WAIT_MS. Closing holds it. A follow-up (`followup`) had its sign-in reply already.
     if (job.kind === 'signin' && !progress.challenged) {
+      // Staff took the conversation over: a person is answering them, so no sign-in reply goes (it would promise an answer
+      // nothing writes while staff hold it: compose). It ends here with nothing, as compose's paused answer does, and nothing
+      // waits to answer it later. Asked again before every try of that reply, as before any send (a reply whose first try
+      // failed may meet a take-over on the next); once skipped, it stays skipped. When Nightmail can't say, it waits and is
+      // retried. A ticket's pause is not a take-over: its sign-in reply still goes.
+      if (progress.paused || await this.i.pausedBy(meta, true) === 'staff') {
+        progress.paused = true; progress.text = null; save();
+        log('info', { event: 'email', code: 'SIGNIN_REPLY_SKIPPED_PAUSED', conversation: meta.conversationId });
+        return { result: progress };
+      }
       const origin = new URL(this.s.env.NIGHTMAIL_ORIGIN).origin;
       await external(nightmailApi(this.s.env).reply(answer.threadId, { replyToMessageId: answer.messageId, text: FIXED.signin(origin, this.claimLink(answer.messageId), receivedOn(message.receivedAt)), to: answer.sender, subject: FIXED_SUBJECT, addressId: answer.route.addressId }, `${answer.route.key}:signin`));
       this.s.record({ id: newId('msg'), role: 'assistant', kind: 'waiting', text: FIXED_LABEL.signin!, at: new Date().toISOString(), tools: [], channel: 'email' });

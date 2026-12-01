@@ -588,6 +588,16 @@ const MESSAGES = {
   msg_uj_2: ['thr_uj', 'ujo@acme.test', 'PASS', null, 'Re: My bounces', 'Reply probe: and why does my DKIM fail?'],
   msg_uc_forged: ['thr_uc_forged', 'ursa@acme.test', 'FAIL', null, 'Refund', 'Unclaimed probe: refund my top-up please.'],
   msg_uc_auto: ['thr_uc_auto', 'ugo@acme.test', 'PASS', null, 'Out of office', 'I am away until Monday.'],
+  // Mail that proves nothing while staff hold the conversation (paused the agent): an account's address without a DMARC
+  // pass (no general answer), one that passed but binds nobody (a general answer after the claim wait), one while
+  // Nightmail can't say whether the agent is paused, one whose sign-in reply fails before staff take over, and two around a
+  // hand back.
+  msg_ts_1: ['thr_ts', 'tess@acme.test', 'FAIL', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
+  msg_to_1: ['thr_to', 'tove@acme.test', 'FAIL', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
+  msg_tg_1: ['thr_tg', 'tilda@acme.test', 'PASS', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
+  msg_tq_1: ['thr_tq', 'tomas@acme.test', 'FAIL', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
+  msg_tr_1: ['thr_tr', 'tara@acme.test', 'PASS', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
+  msg_tr_2: ['thr_tr', 'tara@acme.test', 'PASS', null, 'Re: My bounces', 'Takeover probe again: one more question about DKIM.'],
   // The same sender writes again while the first waits on its claim, and again after its general answer; another address
   // (no DMARC pass) replies in the thread.
   msg_ur_1: ['thr_ur', 'ula@acme.test', 'PASS', null, 'My bounces', 'Unclaimed probe: why are my Gmail bounces up?'],

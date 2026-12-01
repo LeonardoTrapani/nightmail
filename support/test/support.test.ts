@@ -3076,6 +3076,91 @@ describe('support Worker', () => {
       assert.equal(recorded.length, from);
     }, 180_000);
 
+    test('staff took the conversation over: an email that proved nothing gets no sign-in reply, with or without a general answer due after the wait; it is in the staff inbox, owed a reply, and nothing waits to answer it, even after a claim', async () => {
+      // An account's address without a DMARC pass (no general answer), and one that passed but binds nobody (the account
+      // spells it with a capital: a general answer would follow the claim wait).
+      await fakeHook('/__account', { userId: 'usr_tove', email: 'tove@acme.test', role: 'owner' }, instance);
+      await fakeHook('/__account', { userId: 'usr_tilda', email: 'Tilda@acme.test', role: 'owner' }, instance);
+      for (const [message, thread, from, user] of [['msg_to_1', 'thr_to', 'tove@acme.test', 'usr_tove'], ['msg_tg_1', 'thr_tg', 'tilda@acme.test', 'usr_tilda']] as const) {
+        await hook(message, thread, from);
+        const id = await conversationOf(thread);
+        await setInbox({ id, channel: 'email', paused: true });
+        const models = recorded.length;
+        let run = await drive(id, { tick: true });
+        assert.equal(states(run)[`answer:${message}`], 'done', 'It ends: nothing parked for a sign-in.');
+        assert.deepEqual(await sentKeys(thread), [], 'No sign-in reply, and nothing else.');
+        // The claim wait's end, then a claim of that very email: nothing answers it.
+        run = await drive(id, { claimWait: `answer:${message}`, tick: true });
+        assert.equal(await claim(id, message, user, instance), 200);
+        await wake(id);
+        run = await drive(id, { tick: true });
+        assert.equal(states(run)[`answer:${message}`], 'done');
+        assert.deepEqual(await sentKeys(thread), []);
+        assert.equal(recorded.length, models, 'No model turn.');
+        // In the staff inbox as it arrived, and nothing that reached them (no sign-in reply line): staff still owe the reply.
+        const box = await eventually(async () => { const b = await inboxOf(id); return b?.messages.length ? b : undefined; });
+        assert.deepEqual([box.paused, box.messages.map((m: any) => [m.author, m.kind ?? null, m.source ?? null])], ['staff', [['customer', null, message]]]);
+      }
+    }, 180_000);
+
+    test('staff took the conversation over: while Nightmail can’t say whether the agent is paused, an email that proved nothing waits and is retried, and never gets a sign-in reply on a guess', async () => {
+      await fakeHook('/__account', { userId: 'usr_tomas', email: 'tomas@acme.test', role: 'owner' }, instance);
+      await hook('msg_tq_1', 'thr_tq', 'tomas@acme.test');
+      const id = await conversationOf('thr_tq');
+      await setInbox({ id, channel: 'email', paused: true });
+      await setInbox({ down: true });
+      try {
+        const run = await drive(id, { tick: true });
+        const row = run.rows.find(r => r.id === 'answer:msg_tq_1')!;
+        assert.deepEqual([row.state, row.last_error?.split(':').slice(0, 2).join(':')], ['pending', 'transient:503'], 'Waits, to be retried.');
+        assert.deepEqual(await sentKeys('thr_tq'), []);
+      } finally { await setInbox({ down: false }); }
+      // Nightmail answers again: staff hold it, so it ends with nothing.
+      const run = await drive(id, { expire: 'answer:msg_tq_1', tick: true });
+      assert.equal(states(run)['answer:msg_tq_1'], 'done');
+      assert.deepEqual(await sentKeys('thr_tq'), []);
+    }, 180_000);
+
+    test('staff took the conversation over after a sign-in reply’s first try failed: the retry sends nothing, records no sign-in reply line and ends', async () => {
+      await fakeHook('/__account', { userId: 'usr_tess', email: 'tess@acme.test', role: 'owner' }, instance);
+      const path = '/v1/inbound/threads/thr_ts/reply';
+      await hook('msg_ts_1', 'thr_ts', 'tess@acme.test');
+      const id = await conversationOf('thr_ts');
+      await setInbox({ id, channel: 'email' });
+      // Nobody has paused: its sign-in reply is tried, and refused before anything is sent.
+      await outage(path, 503);
+      let run = await drive(id, { tick: true });
+      assert.equal(states(run)['answer:msg_ts_1'], 'pending', 'Refused: to be retried.');
+      // Staff see the message and take over before the retry.
+      await setInbox({ id, paused: true });
+      await outage(path);
+      run = await drive(id, { expire: 'answer:msg_ts_1', tick: true });
+      assert.equal(states(run)['answer:msg_ts_1'], 'done');
+      assert.deepEqual((await sends('reply-msg_ts_1:signin')).map(c => c[6]), [503], 'Only the refused first try: nothing sent.');
+      const box = await eventually(async () => { const b = await inboxOf(id); return b?.messages.length ? b : undefined; });
+      assert.deepEqual(box.messages.map((m: any) => [m.author, m.kind ?? null, m.source ?? null]), [['customer', null, 'msg_ts_1']], 'No sign-in reply line.');
+    }, 180_000);
+
+    test('staff took the conversation over, then handed it back: the email that came while they held it stays unanswered, as any email then does, and the next one gets its sign-in reply as before', async () => {
+      await fakeHook('/__account', { userId: 'usr_tara', email: 'Tara@acme.test', role: 'owner' }, instance);
+      await hook('msg_tr_1', 'thr_tr', 'tara@acme.test');
+      const id = await conversationOf('thr_tr');
+      await setInbox({ id, channel: 'email', paused: true });
+      let run = await drive(id, { tick: true });
+      assert.equal(states(run)['answer:msg_tr_1'], 'done');
+      // Handed back: the claim wait's end answers nothing.
+      await setInbox({ id, paused: false });
+      await drive(id, { claimWait: 'answer:msg_tr_1', tick: true });
+      assert.deepEqual(await sentKeys('thr_tr'), []);
+      // The next email: its own sign-in reply, and its answer waits for the claim.
+      await hook('msg_tr_2', 'thr_tr', 'tara@acme.test');
+      run = await drive(id, { tick: true });
+      assert.equal(states(run)['answer:msg_tr_2'], 'parked');
+      assert.deepEqual(await sentKeys('thr_tr'), ['reply-msg_tr_2:signin']);
+      const box = await eventually(async () => { const b = await inboxOf(id); return b?.messages.some((m: any) => m.kind === 'waiting') ? b : undefined; });
+      assert.deepEqual(box.messages.map((m: any) => [m.author, m.kind ?? null, m.source ?? null]), [['customer', null, 'msg_tr_1'], ['customer', null, 'msg_tr_2'], ['system', 'waiting', null]]);
+    }, 180_000);
+
     test('an unclaimed email over the answering limits at 8 minutes gets nothing and no ticket, and the inbox owes it no reply; its claim still gets the one answer', async () => {
       const { id } = await waitingOnClaim('usr_uri', 'uri@acme.test', 'msg_uc_cap', 'thr_uc_cap');
       const d1 = await db(), today = new Date().toISOString().slice(0, 10);
