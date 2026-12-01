@@ -1186,6 +1186,22 @@ mod tests {
 
     /// The record shape, in the one file infra's checks read too.
     const SCHEMA: &str = include_str!("records.schema.json");
+    #[test]
+    fn gateway_schema_matches_the_private_intake() {
+        type Shape = std::collections::BTreeMap<String, Vec<String>>;
+        let mut schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        schema.as_object_mut().unwrap().remove("_");
+        let mut gateway: Shape = serde_json::from_value(schema).unwrap();
+        for fields in gateway.values_mut() {
+            fields.sort();
+        }
+        let intake: Shape =
+            serde_json::from_str(include_str!("../../../../mx-infra/intake-shape.json")).unwrap();
+        for path in gateway.keys().chain(intake.keys()) {
+            assert_eq!(gateway.get(path), intake.get(path), "intake shape: {path}");
+        }
+    }
+
     fn fields(path: &str) -> Vec<String> {
         let schema: Value = serde_json::from_str(SCHEMA).unwrap();
         let fields = schema[path]

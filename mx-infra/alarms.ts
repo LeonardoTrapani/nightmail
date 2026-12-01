@@ -52,11 +52,13 @@ export function monitor(stage: string, email: string, hosts: aws.ec2.Instance[],
     filter("Heartbeat", '{ $.code = "MX_HOST" }', "Heartbeat-"+z, "1", "0");
     alarm("heartbeat-"+z, "Gateway heartbeat missing; compare the slot's journal with its NLB health.", ns, "Heartbeat-"+z,
       "Sum", 1, 60, 2, {}, true, "breaching");
+    filter("ProjectionLoss", '{ $.code = "MX_HOST_OS" && $.projection_loss_total >= 1 }', "ProjectionLoss", "$.projection_loss_total");
     filter("Illegal5xx", '{ $.code = "MX_HOST" && $.illegal_5xx >= 1 }', "Illegal5xx", "$.illegal_5xx");
     filter("Restart", '{ $.code = "MX_HOST" && $.unplanned_restart IS TRUE }', "UnplannedRestart", "1");
     filter("ScanAttempts", '{ $.message = "MX_MESSAGE" && $.scanAttempted IS TRUE }', "ScanAttempts", "1");
     for (const [name,pattern] of Object.entries(events)) filter(name, pattern, name, "1");
   });
+  alarm("ProjectionLoss", "Inspect the slot’s OS tick for rejected record types; compare shipper and intake versions.", ns, "ProjectionLoss", "Sum", 1, 60, 1);
   alarm("Illegal5xx", "Inspect the slot’s minute reply counters and drain an offender.", ns, "Illegal5xx", "Maximum", 1, 60, 1);
   for (const name of ["DependencyDown", "CommitFailed", "UnplannedRestart"])
     alarm(name, "Inspect the final outcome and dependency transitions for the affected host.", ns, name, "Sum", 1, 60, 1);
