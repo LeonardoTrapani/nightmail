@@ -125,12 +125,25 @@ struct Failures {
 }
 const WINDOW: Duration = Duration::from_secs(600);
 const LOCKOUT: Duration = Duration::from_secs(900);
+/// Why a connection has no place: the cap it would exceed, or limits that can't be read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Full {
+    Total,
+    Network,
+    Address,
+    /// The limits' lock is poisoned.
+    Fault,
+}
 impl Limits {
     pub fn new(caps: Caps) -> Self {
         Self {
             caps,
             ..Self::default()
         }
+    }
+    /// Connections open now.
+    pub fn open(&self) -> u32 {
+        self.anonymous
     }
     /// The sign-in RPCs one login name runs at once: two, the rest wait their turn. Only the sign-in RPC holds a
     /// permit. Keep at most one live pool per login name.
@@ -266,9 +279,15 @@ pub struct Slot {
 }
 impl Slot {
     pub fn take(limits: Arc<Mutex<Limits>>, ip: IpAddr, now: Instant) -> Option<Self> {
+        Self::try_take(limits, ip, now).ok()
+    }
+    /// A place, or which cap refused it, decided under the one lock.
+    pub fn try_take(limits: Arc<Mutex<Limits>>, ip: IpAddr, now: Instant) -> Result<Self, Full> {
         let ip = ip.to_canonical();
         let block = network_block(ip);
-        let mut l = limits.lock().ok()?;
+        let Ok(mut l) = limits.lock() else {
+            return Err(Full::Fault);
+        };
         let Caps {
             total,
             per_subnet,
@@ -279,18 +298,21 @@ impl Slot {
             l.accepts
                 .retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(60));
             if l.accepts.len() >= 8192 {
-                return None;
+                return Err(Full::Total);
             }
         }
-        if l.anonymous >= total || l.blocks.get(&block).copied().unwrap_or(0) >= per_subnet {
-            return None;
+        if l.anonymous >= total {
+            return Err(Full::Total);
+        }
+        if l.blocks.get(&block).copied().unwrap_or(0) >= per_subnet {
+            return Err(Full::Network);
         }
         let (count, tls) = l
             .ips
             .entry(ip)
             .or_insert_with(|| (0, Arc::new(tokio::sync::Semaphore::new(4))));
         if *count >= per_ip {
-            return None;
+            return Err(Full::Address);
         }
         *count += 1;
         let tls = tls.clone();
@@ -306,7 +328,7 @@ impl Slot {
             now
         };
         drop(l);
-        Some(Self {
+        Ok(Self {
             ip,
             limits,
             after,

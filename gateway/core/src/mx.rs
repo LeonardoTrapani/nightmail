@@ -22,7 +22,9 @@
 //!
 //! `rcpt()`, `data()` and `finish()` answer a Step (`Reply` or `Close`) that is carried out like any other, and each must
 //! be called before `next()` is called again. Calling one at another time, or `next()` too early, answers `421` and Close.
-//! `mail_from()`, `recipients()` and `helo()` describe the current transaction until `finish()` is called.
+//! `mail_from()`, `recipients()` and `helo()` describe the current transaction until `finish()` is called. `answer()` says
+//! why the last `Reply`, `Close` or `StartTls` was what it is: its stage, code and reason. A decision the shell makes
+//! (`RcptDecision`, `DataDecision`, `Outcome`, `fail_body()`) names its reason, so no refusal is without one.
 //!
 //! `Close` and `StartTls` from `next()` also empty `src`, and the session ignores whatever it is given after a Close and
 //! while a handshake is due, so nothing sent before a handshake or after a close is executed even if the shell didn't
@@ -48,7 +50,10 @@
 //!
 //! The session holds the current command line (at most MAX_LINE bytes), the HELO name, and the envelope (at most
 //! `max_recipients` addresses). It never holds message bytes.
-use crate::data::{Decoder, Stop};
+use crate::{
+    data::{Decoder, Stop},
+    reason::{Answer, Reason, Stage},
+};
 
 /// The longest command line, with its CRLF.
 pub const MAX_LINE: usize = 4096;
@@ -99,22 +104,23 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RcptDecision {
     Accept,
-    Unclaimed,
-    Temporary,
+    /// Refused for good: 550, or the close of the `max_unclaimed`th.
+    Unclaimed(Reason),
+    Temporary(Reason),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataDecision {
     Go,
-    Busy,
+    Busy(Reason),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Stored and committed under this ID.
     Accepted(String),
-    Temporary,
+    Temporary(Reason),
     Virus,
     /// The API keeps it for nobody, whoever sends it again.
-    Refused,
+    Refused(Reason),
 }
 
 struct Body {
@@ -123,6 +129,8 @@ struct Body {
     size: u64,
     /// False once the rest is only read to its end.
     keep: bool,
+    /// Why the shell couldn't keep it.
+    failed: Option<Reason>,
 }
 enum Phase {
     Command,
@@ -155,6 +163,9 @@ pub struct Mx {
     commands: u16,
     /// The 503s that follow a refused MAIL don't count.
     mail_refused: bool,
+    answer: Option<Answer>,
+    /// Decoded bytes of the current or last message.
+    body_size: u64,
 }
 impl Mx {
     pub fn new(hostname: &str, limits: Limits, tls_active: bool, tls_offered: bool) -> Self {
@@ -173,6 +184,8 @@ impl Mx {
             errors: 0,
             commands: 0,
             mail_refused: false,
+            answer: None,
+            body_size: 0,
         }
     }
     pub fn greeting(&self) -> Vec<u8> {
@@ -190,6 +203,14 @@ impl Mx {
     pub fn helo(&self) -> &str {
         &self.helo
     }
+    /// Why the last reply was what it is.
+    pub fn answer(&self) -> Option<Answer> {
+        self.answer
+    }
+    /// The decoded bytes of the message being received, or of the last one: kept or not.
+    pub fn body_size(&self) -> u64 {
+        self.body_size
+    }
     /// Consumes from `src`. Decoded message bytes are appended to `body`.
     pub fn next(&mut self, src: &mut &[u8], body: &mut Vec<u8>) -> Step {
         let step = match self.phase {
@@ -198,10 +219,12 @@ impl Mx {
                 Step::More
             }
             // The shell did not take the bytes of the last Body.
-            _ if !body.is_empty() => self.misused(),
+            _ if !body.is_empty() => self.misused(Stage::Body),
             Phase::Command => self.command(src),
             Phase::Body(_) => self.body(src, body),
-            Phase::Rcpt(_) | Phase::Data | Phase::Finish => self.misused(),
+            Phase::Rcpt(_) => self.misused(Stage::Rcpt),
+            Phase::Data => self.misused(Stage::Data),
+            Phase::Finish => self.misused(Stage::Eod),
         };
         if matches!(step, Step::Close(_) | Step::StartTls(_)) {
             *src = &[];
@@ -222,27 +245,34 @@ impl Mx {
     /// Answers `Step::Rcpt`.
     pub fn rcpt(&mut self, decision: RcptDecision) -> Step {
         let Phase::Rcpt(address) = std::mem::replace(&mut self.phase, Phase::Command) else {
-            return self.misused();
+            return self.misused(Stage::Rcpt);
         };
         match decision {
             RcptDecision::Accept => {
                 self.rcpt.push(address);
-                reply("250 2.1.5 Recipient ok")
+                self.say(Stage::Rcpt, Reason::Ok, "250 2.1.5 Recipient ok")
             }
-            RcptDecision::Unclaimed => {
+            RcptDecision::Unclaimed(reason) => {
                 self.unclaimed = self.unclaimed.saturating_add(1);
                 if self.unclaimed >= self.limits.max_unclaimed {
-                    return self.close("421 4.7.0 Too many unknown recipients");
+                    let text = "421 4.7.0 Too many unknown recipients";
+                    return self.close(Stage::Rcpt, Reason::UnknownLimit, text);
                 }
-                reply("550 5.7.1 No mail is received here for that domain")
+                self.say(
+                    Stage::Rcpt,
+                    reason,
+                    "550 5.7.1 No mail is received here for that domain",
+                )
             }
-            RcptDecision::Temporary => reply("451 4.4.3 Try again later"),
+            RcptDecision::Temporary(reason) => {
+                self.say(Stage::Rcpt, reason, "451 4.4.3 Try again later")
+            }
         }
     }
     /// Answers `Step::Data`.
     pub fn data(&mut self, decision: DataDecision) -> Step {
         if !matches!(self.phase, Phase::Data) {
-            return self.misused();
+            return self.misused(Stage::Data);
         }
         match decision {
             DataDecision::Go => {
@@ -250,41 +280,49 @@ impl Mx {
                     decoder: Decoder::default(),
                     size: 0,
                     keep: true,
+                    failed: None,
                 });
-                reply("354 End data with <CRLF>.<CRLF>")
+                self.body_size = 0;
+                self.say(Stage::Data, Reason::Ok, "354 End data with <CRLF>.<CRLF>")
             }
             // The envelope stays, so the client can try DATA again.
-            DataDecision::Busy => {
+            DataDecision::Busy(reason) => {
                 self.phase = Phase::Command;
-                reply("452 4.3.1 Busy, try again later")
+                self.say(Stage::Data, reason, "452 4.3.1 Busy, try again later")
             }
         }
     }
-    /// The shell could not keep the body: the rest is read without Body steps and the end of data answers 451.
-    /// Has no effect outside a message (after `Step::EndOfData`, answer `Outcome::Temporary`).
-    pub fn fail_body(&mut self) {
+    /// The shell could not keep the body, for this reason: the rest is read without Body steps and the end of data
+    /// answers 451 with it (552 for size when it also turns out too large). Has no effect outside a message (after
+    /// `Step::EndOfData`, answer `Outcome::Temporary`). The first reason given is kept.
+    pub fn fail_body(&mut self, reason: Reason) {
         if let Phase::Body(body) = &mut self.phase {
             body.keep = false;
+            body.failed.get_or_insert(reason);
         }
     }
     /// Answers `Step::EndOfData`. The envelope is cleared.
     pub fn finish(&mut self, outcome: Outcome) -> Step {
         if !matches!(self.phase, Phase::Finish) {
-            return self.misused();
+            return self.misused(Stage::Eod);
         }
-        self.end(&match outcome {
-            Outcome::Accepted(id) => format!("250 2.0.0 Ok: {id}"),
-            Outcome::Temporary => "451 4.3.0 Try again later".into(),
-            Outcome::Virus => "550 5.7.1 Message refused: it contains a virus".into(),
-            Outcome::Refused => "550 5.7.1 Message refused".into(),
-        })
+        let (reason, text) = match outcome {
+            Outcome::Accepted(id) => (Reason::Accepted, format!("250 2.0.0 Ok: {id}")),
+            Outcome::Temporary(reason) => (reason, "451 4.3.0 Try again later".into()),
+            Outcome::Virus => (
+                Reason::OfficialVirus,
+                "550 5.7.1 Message refused: it contains a virus".into(),
+            ),
+            Outcome::Refused(reason) => (reason, "550 5.7.1 Message refused".into()),
+        };
+        self.end(Stage::Eod, reason, &text)
     }
 
     fn body(&mut self, src: &mut &[u8], out: &mut Vec<u8>) -> Step {
         let max = self.limits.max_size;
         loop {
             let Phase::Body(body) = &mut self.phase else {
-                return self.misused();
+                return self.misused(Stage::Body);
             };
             let limit = if body.keep {
                 max
@@ -297,6 +335,7 @@ impl Mx {
                 .decoder
                 .decode(src, room, body.keep.then_some(&mut *out));
             body.size += kept as u64;
+            self.body_size = body.size;
             if body.keep && kept > 0 {
                 return Step::Body;
             }
@@ -305,9 +344,14 @@ impl Mx {
                 Stop::Full if kept > 0 => (),
                 // Not one more byte fits.
                 Stop::Full if body.keep => body.keep = false,
-                Stop::Full => return self.close(TOO_LARGE),
-                Stop::End if body.size > max => return self.end(TOO_LARGE),
-                Stop::End if !body.keep => return self.end("451 4.3.0 Try again later"),
+                Stop::Full => return self.close(Stage::Body, Reason::SizeExcessClose, TOO_LARGE),
+                Stop::End if body.size > max => {
+                    return self.end(Stage::Body, Reason::SizeBody, TOO_LARGE);
+                }
+                Stop::End if !body.keep => {
+                    let reason = body.failed.unwrap_or(Reason::SpoolWrite);
+                    return self.end(Stage::Body, reason, "451 4.3.0 Try again later");
+                }
                 Stop::End => {
                     let size = body.size;
                     self.phase = Phase::Finish;
@@ -324,7 +368,8 @@ impl Mx {
             self.discarded += self.line.len() + n;
             self.line.clear();
             if self.discarded >= MAX_DISCARD {
-                return self.close("500 5.5.2 Line too long");
+                let text = "500 5.5.2 Line too long";
+                return self.close(Stage::Command, Reason::LineDiscardLimit, text);
             }
         } else {
             self.line.extend_from_slice(chunk);
@@ -335,15 +380,20 @@ impl Mx {
         let bytes = std::mem::take(&mut self.line);
         let discarded = std::mem::take(&mut self.discarded);
         if self.commands >= MAX_COMMANDS {
-            return self.close("421 4.7.0 Too many commands");
+            let text = "421 4.7.0 Too many commands";
+            return self.close(Stage::Command, Reason::CommandLimit, text);
         }
         self.commands += 1;
         if discarded > 0 {
-            return self.refuse("500 5.5.2 Line too long");
+            return self.refuse(Stage::Command, Reason::LineLong, "500 5.5.2 Line too long");
         }
         match bytes.strip_suffix(b"\r\n") {
             Some(command) => self.execute(command),
-            None => self.refuse("500 5.5.2 Lines end with CRLF"),
+            None => self.refuse(
+                Stage::Command,
+                Reason::LineEnding,
+                "500 5.5.2 Lines end with CRLF",
+            ),
         }
     }
     fn execute(&mut self, command: &[u8]) -> Step {
@@ -358,11 +408,11 @@ impl Mx {
             _ => (),
         }
         if command.iter().any(u8::is_ascii_control) {
-            return self.refuse("500 5.5.2 Syntax error");
+            return self.refuse(Stage::Command, Reason::SyntaxControl, SYNTAX);
         }
         match (verb.as_slice(), args) {
             (b"EHLO", [_, ..]) if args.len() <= MAX_HELO => {
-                self.hello(args);
+                let reason = self.hello(args);
                 let mut r = line(&format!("250-{}", self.hostname));
                 r.extend(line("250-PIPELINING"));
                 r.extend(line(&format!("250-SIZE {}", self.limits.max_size)));
@@ -373,52 +423,73 @@ impl Mx {
                 } else {
                     r.extend(line("250 ENHANCEDSTATUSCODES"));
                 }
+                self.answer = Some(Answer::of(Stage::Command, reason, &r));
                 Step::Reply(r)
             }
             (b"HELO", [_, ..]) if args.len() <= MAX_HELO => {
-                self.hello(args);
-                reply(&format!("250 {}", self.hostname))
+                let reason = self.hello(args);
+                let text = format!("250 {}", self.hostname);
+                self.say(Stage::Command, reason, &text)
             }
             (b"STARTTLS", []) => {
                 if !self.tls_offered || self.tls_active {
-                    return reply("454 4.7.0 TLS not available");
+                    let reason = match self.tls_active {
+                        true => Reason::TlsAlreadyActive,
+                        false => Reason::TlsNotOffered,
+                    };
+                    return self.say(Stage::Tls, reason, "454 4.7.0 TLS not available");
                 }
                 self.phase = Phase::Tls;
-                Step::StartTls(line("220 2.0.0 Ready to start TLS"))
+                let text = line("220 2.0.0 Ready to start TLS");
+                self.answer = Some(Answer::of(Stage::Tls, Reason::Ok, &text));
+                Step::StartTls(text)
             }
             (b"MAIL", _) => self.mail(args),
             (b"RCPT", _) => self.recipient(args),
             (b"DATA", []) => {
                 if self.rcpt.is_empty() {
-                    return self.out_of_order("503 5.5.1 Send RCPT first");
+                    let text = "503 5.5.1 Send RCPT first";
+                    return self.out_of_order(Stage::Data, Reason::NeedRcpt, text);
                 }
                 self.phase = Phase::Data;
                 Step::Data
             }
             (b"RSET", []) => {
                 self.reset();
-                reply("250 2.0.0 Ok")
+                self.say(Stage::Command, Reason::Reset, "250 2.0.0 Ok")
             }
-            (b"NOOP", _) => reply("250 2.0.0 Ok"),
-            (b"QUIT", []) => self.close("221 2.0.0 Bye"),
-            (b"VRFY", _) => reply("252 2.5.2 Send the message to find out"),
+            (b"NOOP", _) => self.say(Stage::Command, Reason::Ok, "250 2.0.0 Ok"),
+            (b"QUIT", []) => self.close(Stage::Command, Reason::Quit, "221 2.0.0 Bye"),
+            (b"VRFY", _) => {
+                let text = "252 2.5.2 Send the message to find out";
+                self.say(Stage::Command, Reason::Vrfy, text)
+            }
             (
                 b"AUTH" | b"EXPN" | b"HELP" | b"BDAT" | b"TURN" | b"ETRN" | b"ATRN" | b"BURL"
                 | b"SEND" | b"SOML" | b"SAML" | b"LHLO",
                 _,
-            ) => self.refuse("502 5.5.1 Command not supported"),
-            _ => self.refuse("500 5.5.2 Syntax error"),
+            ) => {
+                let text = "502 5.5.1 Command not supported";
+                self.refuse(Stage::Command, Reason::UnsupportedCommand, text)
+            }
+            // The verb is one the session knows, with arguments it doesn't take.
+            (b"EHLO" | b"HELO", _) => self.refuse(Stage::Command, Reason::SyntaxHelo, SYNTAX),
+            (b"STARTTLS" | b"DATA" | b"RSET" | b"QUIT", _) => {
+                self.refuse(Stage::Command, Reason::SyntaxArgs, SYNTAX)
+            }
+            _ => self.refuse(Stage::Command, Reason::SyntaxVerb, SYNTAX),
         }
     }
     fn mail(&mut self, args: &[u8]) -> Step {
         if self.helo.is_empty() {
-            return self.refuse("503 5.5.1 Send EHLO first");
+            return self.refuse(Stage::Mail, Reason::NeedHelo, "503 5.5.1 Send EHLO first");
         }
         if self.from.is_some() {
-            return self.refuse("503 5.5.1 A transaction is already open");
+            let text = "503 5.5.1 A transaction is already open";
+            return self.refuse(Stage::Mail, Reason::NestedMail, text);
         }
         let Some((path, params)) = path(args, b"FROM:") else {
-            return self.refuse("500 5.5.2 Syntax error");
+            return self.refuse(Stage::Mail, Reason::SyntaxMail, SYNTAX);
         };
         for param in params.split(|&b| b == b' ').filter(|p| !p.is_empty()) {
             let (name, value) = match memchr::memchr(b'=', param) {
@@ -430,13 +501,13 @@ impl Mx {
                     // Digits that don't fit a u64 are over any limit.
                     let size = str::from_utf8(value).ok().and_then(|v| v.parse().ok());
                     if size.is_none_or(|n: u64| n > self.limits.max_size) {
-                        return reply(TOO_LARGE);
+                        return self.say(Stage::Mail, Reason::SizeDeclared, TOO_LARGE);
                     }
                 }
                 b"BODY"
                     if value.eq_ignore_ascii_case(b"7BIT")
                         || value.eq_ignore_ascii_case(b"8BITMIME") => {}
-                _ => return reply("555 5.5.4 Parameter not supported"),
+                _ => return self.say(Stage::Mail, Reason::MailParam, PARAMETER),
             }
         }
         let sender = if path.is_empty() {
@@ -445,38 +516,44 @@ impl Mx {
             address(path)
         };
         let Some(sender) = sender else {
-            return reply("553 5.1.7 Invalid sender address");
+            let text = "553 5.1.7 Invalid sender address";
+            return self.say(Stage::Mail, Reason::SenderInvalid, text);
         };
         self.from = Some(sender.to_owned());
         self.mail_refused = false;
-        reply("250 2.1.0 Sender ok")
+        self.say(Stage::Mail, Reason::Ok, "250 2.1.0 Sender ok")
     }
     fn recipient(&mut self, args: &[u8]) -> Step {
         if self.from.is_none() {
-            return self.out_of_order("503 5.5.1 Send MAIL first");
+            return self.out_of_order(Stage::Rcpt, Reason::NeedMail, "503 5.5.1 Send MAIL first");
         }
         let Some((path, params)) = path(args, b"TO:") else {
-            return self.refuse("500 5.5.2 Syntax error");
+            return self.refuse(Stage::Rcpt, Reason::SyntaxRcpt, SYNTAX);
         };
         if !params.is_empty() {
-            return reply("555 5.5.4 Parameter not supported");
+            return self.say(Stage::Rcpt, Reason::RcptParam, PARAMETER);
         }
         let Some(address) = address(path) else {
-            return reply("553 5.1.3 Invalid recipient address");
+            let text = "553 5.1.3 Invalid recipient address";
+            return self.say(Stage::Rcpt, Reason::RcptInvalid, text);
         };
         if self.rcpt.len() >= self.limits.max_recipients {
-            return reply("452 4.5.3 Too many recipients");
+            let text = "452 4.5.3 Too many recipients";
+            return self.say(Stage::Rcpt, Reason::RcptLimit, text);
         }
         let address = address.to_ascii_lowercase();
         self.phase = Phase::Rcpt(address.clone());
         Step::Rcpt(address)
     }
-    fn hello(&mut self, name: &[u8]) {
+    /// Ok for the first, rehello for any after it.
+    fn hello(&mut self, name: &[u8]) -> Reason {
         self.reset();
+        let again = !self.helo.is_empty();
         self.helo = name
             .iter()
             .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
             .collect();
+        if again { Reason::Rehello } else { Reason::Ok }
     }
     /// Ends the transaction. The connection's counts stay.
     fn reset(&mut self) {
@@ -484,41 +561,49 @@ impl Mx {
         self.rcpt = vec![];
     }
     /// The reply to a message; the next command follows.
-    fn end(&mut self, text: &str) -> Step {
+    fn end(&mut self, stage: Stage, reason: Reason, text: &str) -> Step {
         self.phase = Phase::Command;
         self.reset();
-        reply(text)
+        self.say(stage, reason, text)
     }
     /// A 500, 502 or 503, or the end of the connection when it has had too many.
-    fn refuse(&mut self, text: &str) -> Step {
+    fn refuse(&mut self, stage: Stage, reason: Reason, text: &str) -> Step {
         self.errors = self.errors.saturating_add(1);
         if self.errors >= MAX_ERRORS {
-            return self.close("421 4.7.0 Too many errors");
+            return self.close(stage, Reason::ErrorLimit, "421 4.7.0 Too many errors");
         }
-        reply(text)
+        self.say(stage, reason, text)
     }
     /// The 503 of RCPT or DATA.
-    fn out_of_order(&mut self, text: &str) -> Step {
+    fn out_of_order(&mut self, stage: Stage, reason: Reason, text: &str) -> Step {
         if self.mail_refused {
-            return reply(text);
+            return self.say(stage, reason, text);
         }
-        self.refuse(text)
+        self.refuse(stage, reason, text)
     }
-    fn close(&mut self, text: &str) -> Step {
+    fn close(&mut self, stage: Stage, reason: Reason, text: &str) -> Step {
         self.phase = Phase::Closed;
-        Step::Close(line(text))
+        let text = line(text);
+        self.answer = Some(Answer::of(stage, reason, &text));
+        Step::Close(text)
     }
     /// The shell called a method out of turn: a temporary failure, whatever the client sent.
-    fn misused(&mut self) -> Step {
-        self.close("421 4.3.0 Try again later")
+    fn misused(&mut self, stage: Stage) -> Step {
+        self.close(stage, Reason::CoreState, "421 4.3.0 Try again later")
+    }
+    /// A reply, and why.
+    fn say(&mut self, stage: Stage, reason: Reason, text: &str) -> Step {
+        let text = line(text);
+        self.answer = Some(Answer::of(stage, reason, &text));
+        Step::Reply(text)
     }
 }
 
+const SYNTAX: &str = "500 5.5.2 Syntax error";
+const PARAMETER: &str = "555 5.5.4 Parameter not supported";
+
 fn line(text: &str) -> Vec<u8> {
     [text.as_bytes(), b"\r\n"].concat()
-}
-fn reply(text: &str) -> Step {
-    Step::Reply(line(text))
 }
 /// The path between angle brackets after `keyword`, and the parameters after it. Only a quoted local part may hold a `>`.
 fn path<'a>(args: &'a [u8], keyword: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
@@ -664,6 +749,8 @@ mod tests {
         left: Vec<usize>,
         /// The longest command line buffer seen.
         line: usize,
+        /// Why each reply was what it is.
+        answers: Vec<Answer>,
     }
     impl Shell {
         /// Writes are handed over in pieces of the sizes in `pieces`, then whole. A handshake drops what is left of its
@@ -689,8 +776,12 @@ mod tests {
                         let step = match asked {
                             Step::Rcpt(a) => {
                                 let d = match a.split_once('@') {
-                                    Some((_, "none.test")) => RcptDecision::Unclaimed,
-                                    Some((_, "later.test")) => RcptDecision::Temporary,
+                                    Some((_, "none.test")) => {
+                                        RcptDecision::Unclaimed(Reason::Unclaimed)
+                                    }
+                                    Some((_, "later.test")) => {
+                                        RcptDecision::Temporary(Reason::LookupTimeout)
+                                    }
                                     _ => RcptDecision::Accept,
                                 };
                                 log.steps.push(format!("rcpt {a}"));
@@ -700,12 +791,12 @@ mod tests {
                                 log.steps.push("data".into());
                                 let busy = |r: &String| r.ends_with("@busy.test");
                                 let step = if mx.recipients().iter().any(busy) {
-                                    mx.data(DataDecision::Busy)
+                                    mx.data(DataDecision::Busy(Reason::UploadIp))
                                 } else {
                                     mx.data(data.next().unwrap_or(DataDecision::Go))
                                 };
                                 if self.fail == Fail::AtGo {
-                                    mx.fail_body();
+                                    mx.fail_body(Reason::SpoolWrite);
                                 }
                                 step
                             }
@@ -725,6 +816,13 @@ mod tests {
                             let r = str::from_utf8(r).unwrap().strip_suffix("\r\n").unwrap();
                             r.replace("\r\n", "|")
                         };
+                        // Every reply has its reason, and a permanent refusal is one of the allowlist.
+                        if let Step::Reply(r) | Step::Close(r) | Step::StartTls(r) = &step {
+                            let answer = mx.answer().unwrap();
+                            assert_eq!(answer.code.to_string().as_bytes(), &r[..3], "{answer:?}");
+                            assert!(answer.allowed(), "{answer:?} {}", text(r));
+                            log.answers.push(answer);
+                        }
                         match step {
                             Step::More => {
                                 assert!(src.is_empty());
@@ -754,7 +852,7 @@ mod tests {
                                     log.steps.push("body".into());
                                 }
                                 if self.fail == Fail::AtBody {
-                                    mx.fail_body();
+                                    mx.fail_body(Reason::SpoolBytesNet);
                                 }
                             }
                             step => panic!("{step:?}"),
@@ -1286,7 +1384,10 @@ mod tests {
         check(
             "busy at DATA, then more commands",
             &Shell {
-                data: vec![DataDecision::Busy, DataDecision::Busy],
+                data: vec![
+                    DataDecision::Busy(Reason::SpoolBytesGlobal),
+                    DataDecision::Busy(Reason::UploadIp),
+                ],
                 ..plain.clone()
             },
             &[&format!("{START}DATA\r\nNOOP\r\nDATA\r\nx\r\n.\r\n")],
@@ -1309,9 +1410,9 @@ mod tests {
             "every outcome",
             &Shell {
                 outcomes: vec![
-                    Outcome::Temporary,
+                    Outcome::Temporary(Reason::CommitZero),
                     Outcome::Virus,
-                    Outcome::Refused,
+                    Outcome::Refused(Reason::BuiltinSpam),
                     Outcome::Accepted("mx-2".into()),
                 ],
                 ..plain.clone()
@@ -1530,7 +1631,10 @@ mod tests {
         );
         let mut src: &[u8] = b"EHLO c\r\nMAIL FROM:<>\r\nRCPT TO:<a@d.test>\r\nNOOP\r\n";
         while !matches!(m.next(&mut src, &mut body), Step::Rcpt(_)) {}
-        assert!(matches!(m.rcpt(RcptDecision::Unclaimed), Step::Close(_)));
+        assert!(matches!(
+            m.rcpt(RcptDecision::Unclaimed(Reason::Unclaimed)),
+            Step::Close(_)
+        ));
         assert_eq!((m.next(&mut src, &mut body), src), (Step::More, &b""[..]));
         // No handshake is due: the transaction goes on, and a closed session stays closed.
         m.tls_established();
@@ -1546,6 +1650,206 @@ mod tests {
             panic!()
         };
         assert!(r.ends_with(b"250 STARTTLS\r\n"));
+    }
+    /// Each refusal and deferral says why, at the stage it was decided.
+    #[test]
+    fn every_refusal_names_its_reason() {
+        use Reason::*;
+        use Stage::*;
+        let hello = "EHLO c.test\r\n";
+        let mail = "EHLO c.test\r\nMAIL FROM:<s@c.test>\r\n";
+        let long = format!("{}\r\n", "x".repeat(MAX_LINE));
+        let endless = "x".repeat(MAX_DISCARD + MAX_LINE);
+        let oversize = format!("{START}{}\r\n.\r\n", "x".repeat(1_100));
+        let excess = format!("{START}{}", "x".repeat(1_000 + (8 << 20) + 10));
+        let tls = Shell {
+            tls_offered: true,
+            ..Shell::default()
+        };
+        let errors = "NOOP\0\r\n".repeat(usize::from(MAX_ERRORS));
+        let commands = "NOOP\r\n".repeat(usize::from(MAX_COMMANDS) + 1);
+        let unknown = format!("{mail}{}", "RCPT TO:<a@none.test>\r\n".repeat(3));
+        let plain = Shell::default();
+        let failing = Shell {
+            fail: Fail::AtBody,
+            ..Shell::default()
+        };
+        let finished = |outcome: Outcome| Shell {
+            outcomes: vec![outcome],
+            ..Shell::default()
+        };
+        let cases: Vec<(Shell, String, (Stage, u16, Reason))> = vec![
+            (plain.clone(), long.clone(), (Command, 500, LineLong)),
+            (plain.clone(), endless, (Command, 500, LineDiscardLimit)),
+            (plain.clone(), "NOOP\n".into(), (Command, 500, LineEnding)),
+            (
+                plain.clone(),
+                "NOOP\0\r\n".into(),
+                (Command, 500, SyntaxControl),
+            ),
+            (
+                plain.clone(),
+                "HELLO\r\n".into(),
+                (Command, 500, SyntaxVerb),
+            ),
+            (plain.clone(), "EHLO\r\n".into(), (Command, 500, SyntaxHelo)),
+            (
+                plain.clone(),
+                format!("HELO {}\r\n", "h".repeat(256)),
+                (Command, 500, SyntaxHelo),
+            ),
+            (
+                plain.clone(),
+                "RSET now\r\n".into(),
+                (Command, 500, SyntaxArgs),
+            ),
+            (
+                plain.clone(),
+                format!("{hello}MAIL FROM:x\r\n"),
+                (Mail, 500, SyntaxMail),
+            ),
+            (
+                plain.clone(),
+                format!("{mail}RCPT TO:x\r\n"),
+                (Rcpt, 500, SyntaxRcpt),
+            ),
+            (
+                plain.clone(),
+                "AUTH LOGIN\r\n".into(),
+                (Command, 502, UnsupportedCommand),
+            ),
+            (
+                plain.clone(),
+                "MAIL FROM:<>\r\n".into(),
+                (Mail, 503, NeedHelo),
+            ),
+            (
+                plain.clone(),
+                format!("{mail}MAIL FROM:<>\r\n"),
+                (Mail, 503, NestedMail),
+            ),
+            (
+                plain.clone(),
+                format!("{hello}RCPT TO:<a@d.test>\r\n"),
+                (Rcpt, 503, NeedMail),
+            ),
+            (
+                plain.clone(),
+                format!("{mail}DATA\r\n"),
+                (Data, 503, NeedRcpt),
+            ),
+            (
+                plain.clone(),
+                format!("{hello}MAIL FROM:<a b@c>\r\n"),
+                (Mail, 553, SenderInvalid),
+            ),
+            (
+                plain.clone(),
+                format!("{mail}RCPT TO:<a>\r\n"),
+                (Rcpt, 553, RcptInvalid),
+            ),
+            (
+                plain.clone(),
+                format!("{hello}MAIL FROM:<> X=1\r\n"),
+                (Mail, 555, MailParam),
+            ),
+            (
+                plain.clone(),
+                format!("{mail}RCPT TO:<a@d.test> X=1\r\n"),
+                (Rcpt, 555, RcptParam),
+            ),
+            (
+                plain.clone(),
+                format!("{hello}MAIL FROM:<> SIZE=1001\r\n"),
+                (Mail, 552, SizeDeclared),
+            ),
+            (plain.clone(), oversize, (Body, 552, SizeBody)),
+            (plain.clone(), excess, (Body, 552, SizeExcessClose)),
+            (
+                plain.clone(),
+                format!("{mail}RCPT TO:<a@none.test>\r\n"),
+                (Rcpt, 550, Unclaimed),
+            ),
+            (plain.clone(), unknown, (Rcpt, 421, UnknownLimit)),
+            (
+                plain.clone(),
+                format!("{mail}RCPT TO:<a@later.test>\r\n"),
+                (Rcpt, 451, LookupTimeout),
+            ),
+            (
+                plain.clone(),
+                format!("{mail}RCPT TO:<a@busy.test>\r\nDATA\r\n"),
+                (Data, 452, UploadIp),
+            ),
+            (
+                failing.clone(),
+                format!("{START}x\r\n.\r\n"),
+                (Body, 451, SpoolBytesNet),
+            ),
+            (
+                finished(Outcome::Virus),
+                format!("{START}.\r\n"),
+                (Eod, 550, OfficialVirus),
+            ),
+            (
+                finished(Outcome::Refused(BuiltinVirus)),
+                format!("{START}.\r\n"),
+                (Eod, 550, BuiltinVirus),
+            ),
+            (
+                finished(Outcome::Temporary(StoreTimeout)),
+                format!("{START}.\r\n"),
+                (Eod, 451, StoreTimeout),
+            ),
+            (plain.clone(), format!("{START}.\r\n"), (Eod, 250, Accepted)),
+            (
+                plain.clone(),
+                "STARTTLS\r\n".into(),
+                (Tls, 454, TlsNotOffered),
+            ),
+            (tls.clone(), "STARTTLS\r\n".into(), (Tls, 220, Ok)),
+            (plain.clone(), errors, (Command, 421, ErrorLimit)),
+            (plain.clone(), commands, (Command, 421, CommandLimit)),
+            (plain.clone(), "QUIT\r\n".into(), (Command, 221, Quit)),
+            (plain.clone(), "RSET\r\n".into(), (Command, 250, Reset)),
+            (plain.clone(), "VRFY a\r\n".into(), (Command, 252, Vrfy)),
+            (
+                plain.clone(),
+                format!("{hello}{hello}"),
+                (Command, 250, Rehello),
+            ),
+        ];
+        let mut permanent = std::collections::HashSet::new();
+        for (shell, wire, (stage, code, reason)) in cases {
+            let log = shell.run(&[wire.as_bytes()], |_| usize::MAX);
+            let last = *log.answers.last().unwrap();
+            assert_eq!(
+                last,
+                Answer {
+                    stage,
+                    code,
+                    reason
+                },
+                "{}",
+                &wire[..wire.len().min(60)]
+            );
+            if code >= 500 {
+                permanent.insert((stage, code, reason));
+            }
+        }
+        // TLS already active, and every permanent refusal the core decides by itself was seen.
+        let active = Shell {
+            tls_offered: true,
+            tls_active: true,
+            ..Shell::default()
+        };
+        let log = active.run(&[b"STARTTLS\r\n"], |_| usize::MAX);
+        assert_eq!(log.answers[0].reason, TlsAlreadyActive);
+        let shell_decides = [RcptUnrecordable, BuiltinSpam, BuiltinNonrole, BuiltinMixed];
+        for (stage, code, reason) in crate::reason::PERMANENT {
+            let seen = permanent.contains(&(*stage, *code, *reason));
+            assert!(seen || shell_decides.contains(reason), "{reason:?}");
+        }
     }
     /// A shell that doesn't take the bytes of a Body can't go on: the vector never grows past one Body step.
     #[test]
@@ -1826,7 +2130,7 @@ mod tests {
     proptest! {
         #[test]
         fn chunks_do_not_matter(script in script(), sizes in prop::collection::vec(1..40usize, 1..20), max_size in 0..60u64) {
-            let shell = Shell { limits: Limits { max_size, ..limits() }, data: vec![DataDecision::Go, DataDecision::Busy], ..Shell::default() };
+            let shell = Shell { limits: Limits { max_size, ..limits() }, data: vec![DataDecision::Go, DataDecision::Busy(Reason::UploadIp)], ..Shell::default() };
             let whole = shell.run(&[&script], |_| usize::MAX);
             let cut = shell.run(&[&script], |n| sizes[n % sizes.len()]);
             prop_assert_eq!(whole.steps, cut.steps);

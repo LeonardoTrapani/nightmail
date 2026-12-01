@@ -8,6 +8,7 @@ pub mod config;
 pub mod fake;
 pub mod listen;
 pub mod ready;
+pub mod records;
 pub mod scan;
 pub mod session;
 pub mod spool;

@@ -38,6 +38,7 @@ use mail_auth::{
     spf::verify::SpfParameters,
     stream::{MessageStream, StreamedMessage},
 };
+use mailgw_core::reason::Reason;
 use std::{
     borrow::Borrow, cmp::Reverse, hash::Hash, net::IpAddr, ops::Range, pin::pin, slice, sync::Arc,
     time::Duration,
@@ -120,6 +121,12 @@ impl<C: DnsCache> Auth<C> {
             cache,
         })
     }
+    /// Bytes of messages being verified now, and the most there may be.
+    pub fn bytes(&self) -> (u64, u64) {
+        let free = self.budget.available_permits() as u64;
+        let size = u64::from(self.size);
+        (size.saturating_sub(free), size)
+    }
 
     /// `received` is the length of the gateway's own `Received:` field, which the object starts with and the sender
     /// never signed.
@@ -166,7 +173,9 @@ impl<C: DnsCache> Auth<C> {
         };
         let mut chunks = pin!(stored.chunks());
         while let Some(chunk) = chunks.try_next().await.map_err(|error| {
-            tracing::warn!(%error, "a message couldn't be read back to verify it");
+            // Never the error's words: a kind is bounded.
+            let kind = format!("{:?}", error.kind());
+            tracing::warn!(reason = Reason::AuthRead.as_str(), kind, "MX_AUTH_UNREAD");
             Unread
         })? {
             let read = spawn_blocking(move || reading.write(&chunk)).await;
@@ -1135,6 +1144,38 @@ pub mod tests {
         let other = key.sign("other.example", SIGNED, MESSAGE);
         let records = [("s._domainkey.other.example", "servfail"), REJECT];
         assert_eq!(check(&records, &other).await[1..], ["GRAY", "FAIL"]);
+    }
+    /// A message that can't be read back is no verdict, and its line says why without the error's words.
+    #[tokio::test]
+    async fn a_message_that_cannot_be_read_back_is_a_line_without_its_words() {
+        let (log, _guard) = crate::mx::session::tests::Log::capture();
+        let (_socket, auth) = auth(Zone::new(&[]), SMALL);
+        let mut stored = stored(MESSAGE.as_bytes()).await;
+        // Longer than its file: reading it fails at the end.
+        stored.size += 64;
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope("ann@example.org", "x"))
+            .await;
+        assert_eq!(
+            names(&verdicts)[1..],
+            ["PROCESSING_FAILED", "PROCESSING_FAILED"]
+        );
+        let lines = log.lines("MX_AUTH_UNREAD");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (&lines[0]["reason"], &lines[0]["kind"]),
+            (
+                &serde_json::json!("auth_read"),
+                &serde_json::json!("UnexpectedEof")
+            )
+        );
+        let mut keys: Vec<_> = lines[0].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        // The test's log has the target too; the gateway's doesn't.
+        assert_eq!(
+            keys,
+            ["kind", "level", "message", "reason", "target", "timestamp"]
+        );
     }
     #[tokio::test]
     async fn the_gateways_own_received_line_is_not_part_of_the_message() {

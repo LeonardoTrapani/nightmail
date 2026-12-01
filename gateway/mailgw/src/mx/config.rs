@@ -1,6 +1,7 @@
 //! The MX mode's configuration: everything from the environment, checked before anything starts.
 use super::{auth, store};
 use anyhow::{Context, Result, anyhow, ensure};
+use chrono::{DateTime, NaiveDate, Utc};
 use std::{
     env::VarError,
     fs,
@@ -20,6 +21,10 @@ pub struct Config {
     pub health_port: u16,
     /// Without a certificate STARTTLS isn't offered.
     pub tls: Option<ServerConfig>,
+    /// When the certificate stops being valid.
+    pub cert_expires: Option<DateTime<Utc>>,
+    /// Which of the two hosts this is, A or B, for the records.
+    pub slot: Option<String>,
     pub api_url: String,
     pub api_token: String,
     pub store: store::Config,
@@ -63,12 +68,12 @@ impl Config {
             hostname.len() <= 253 && hostname.bytes().all(name),
             invalid("MAILGW_MX_HOSTNAME")
         );
-        let tls = match (
+        let (tls, cert_expires) = match (
             pem("MAILGW_CERT_PEM", "MAILGW_CERT")?,
             pem("MAILGW_KEY_PEM", "MAILGW_KEY")?,
         ) {
-            (Some(cert), Some(key)) => Some(tls(&cert, &key)?),
-            (None, None) => None,
+            (Some(cert), Some(key)) => tls(&cert, &key)?,
+            (None, None) => (None, None),
             _ => {
                 return Err(anyhow!(
                     "a certificate needs its key, and a key its certificate"
@@ -106,6 +111,12 @@ impl Config {
             (1..=Semaphore::MAX_PERMITS).contains(&spool_bytes),
             invalid("MAILGW_MX_SPOOL_BYTES")
         );
+        let slot = optional("MAILGW_MX_SLOT")?;
+        ensure!(
+            slot.as_deref()
+                .is_none_or(|slot| ["A", "B"].contains(&slot)),
+            invalid("MAILGW_MX_SLOT")
+        );
         let bind = number("MAILGW_BIND", optional("MAILGW_BIND")?, Ipv4Addr::LOCALHOST)?;
         let health_bind = optional("MAILGW_HEALTH_BIND")?;
         Ok(Self {
@@ -115,6 +126,8 @@ impl Config {
             port: number("MAILGW_MX_PORT", optional("MAILGW_MX_PORT")?, 25)?,
             health_port: number("MAILGW_HEALTH_PORT", optional("MAILGW_HEALTH_PORT")?, 8080)?,
             tls,
+            cert_expires,
+            slot,
             api_url,
             api_token,
             store: store::Config {
@@ -190,13 +203,73 @@ fn local_address(address: &str) -> bool {
     let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
     host && digits && port.parse::<NonZero<u16>>().is_ok()
 }
-fn tls(cert: &[u8], key: &[u8]) -> Result<ServerConfig> {
+fn tls(cert: &[u8], key: &[u8]) -> Result<(Option<ServerConfig>, Option<DateTime<Utc>>)> {
     let (cert, key) = crate::tls_materials(cert, key)?;
+    let expires = cert.first().and_then(|leaf| not_after(leaf));
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(cert, key)?;
     config.send_tls13_tickets = 0;
-    Ok(config)
+    Ok((Some(config), expires))
+}
+/// When a certificate (DER) stops being valid: its validity's notAfter, read without a parser of all of X.509. Nothing
+/// when it isn't shaped as RFC 5280 says.
+fn not_after(der: &[u8]) -> Option<DateTime<Utc>> {
+    /// The content of the element `data` starts with, if it has this tag, and what follows it.
+    fn element(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+        let (&found, rest) = data.split_first()?;
+        if found != tag {
+            return None;
+        }
+        let (&first, mut rest) = rest.split_first()?;
+        let length = if first < 0x80 {
+            usize::from(first)
+        } else {
+            let bytes = usize::from(first & 0x7f);
+            if !(1..=4).contains(&bytes) || rest.len() < bytes {
+                return None;
+            }
+            let (size, after) = rest.split_at(bytes);
+            rest = after;
+            size.iter().fold(0, |n, &b| n << 8 | usize::from(b))
+        };
+        (rest.len() >= length).then(|| rest.split_at(length))
+    }
+    fn skip(data: &[u8]) -> Option<&[u8]> {
+        element(data, *data.first()?).map(|(_, rest)| rest)
+    }
+    let (certificate, _) = element(der, 0x30)?;
+    let (mut tbs, _) = element(certificate, 0x30)?;
+    // The version, when it is there; the serial number, the signature's algorithm and the issuer.
+    if tbs.first() == Some(&0xa0) {
+        tbs = skip(tbs)?;
+    }
+    for _ in 0..3 {
+        tbs = skip(tbs)?;
+    }
+    let (validity, _) = element(tbs, 0x30)?;
+    let after = skip(validity)?;
+    let tag = *after.first()?;
+    let (time, _) = element(after, tag)?;
+    let time = str::from_utf8(time).ok()?.strip_suffix('Z')?;
+    // UTCTime has two digits of the year, 1950 to 2049; GeneralizedTime four.
+    let (year, rest) = match tag {
+        0x17 => {
+            let year: i32 = time.get(..2)?.parse().ok()?;
+            (
+                if year < 50 { 2000 + year } else { 1900 + year },
+                time.get(2..)?,
+            )
+        }
+        0x18 => (time.get(..4)?.parse().ok()?, time.get(4..)?),
+        _ => return None,
+    };
+    if rest.len() != 10 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let two = |at: usize| rest.get(at..at + 2)?.parse::<u32>().ok();
+    let day = NaiveDate::from_ymd_opt(year, two(0)?, two(2)?)?;
+    Some(day.and_hms_opt(two(4)?, two(6)?, two(8)?)?.and_utc())
 }
 
 #[cfg(test)]
@@ -248,7 +321,35 @@ mod tests {
         assert_eq!(config.api_token, token);
         assert_eq!(error(&[setting]), "MAILGW_MX_API_TOKEN_FILE can't be read");
     }
-
+    #[test]
+    fn the_slot_is_a_or_b_and_the_certificate_says_when_it_expires() {
+        assert_eq!(read(&[]).unwrap().slot, None);
+        for slot in ["A", "B"] {
+            assert_eq!(
+                read(&[("MAILGW_MX_SLOT", slot)]).unwrap().slot.as_deref(),
+                Some(slot)
+            );
+        }
+        for slot in ["a", "C", "", "AB"] {
+            assert_eq!(error(&[("MAILGW_MX_SLOT", slot)]), "Invalid MAILGW_MX_SLOT");
+        }
+        for (year, month, day) in [(2049, 12, 31), (2050, 1, 2), (2031, 6, 30)] {
+            let mut params = rcgen::CertificateParams::new(["mx1.example.net".to_owned()]).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, month, day);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let config = read(&[
+                ("MAILGW_CERT_PEM", &cert.pem()),
+                ("MAILGW_KEY_PEM", &key.serialize_pem()),
+            ])
+            .unwrap();
+            let expires = NaiveDate::from_ymd_opt(year, month.into(), day.into()).unwrap();
+            let expires = expires.and_hms_opt(0, 0, 0).unwrap().and_utc();
+            assert_eq!(config.cert_expires, Some(expires));
+        }
+        assert_eq!(not_after(b"\x30\x03\x30\x01"), None);
+        assert_eq!(not_after(&[]), None);
+    }
     #[test]
     fn what_is_set_is_used() {
         let config = read(&[

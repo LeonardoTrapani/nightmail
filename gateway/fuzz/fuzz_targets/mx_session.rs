@@ -2,7 +2,10 @@
 //! Arbitrary bytes, cut at arbitrary places, through an MX session with a scripted shell. The input is a count, that many
 //! control bytes (the size of each piece and every decision, repeated as needed), and then what the client sends.
 use libfuzzer_sys::fuzz_target;
-use mailgw_core::mx::{BODY_STEP, DataDecision, Limits, Mx, Outcome, RcptDecision, Step};
+use mailgw_core::{
+    mx::{BODY_STEP, DataDecision, Limits, Mx, Outcome, RcptDecision, Step},
+    reason::Reason,
+};
 
 fn reply(bytes: &[u8]) {
     assert!(bytes.ends_with(b"\r\n"));
@@ -102,8 +105,8 @@ fuzz_target!(|input: &[u8]| {
                     );
                     let before = mx.recipients().len();
                     let (d, more) = match choose() % 4 {
-                        0 => (RcptDecision::Unclaimed, 0),
-                        1 => (RcptDecision::Temporary, 0),
+                        0 => (RcptDecision::Unclaimed(Reason::Unclaimed), 0),
+                        1 => (RcptDecision::Temporary(Reason::LookupTimeout), 0),
                         _ => (RcptDecision::Accept, 1),
                     };
                     let step = mx.rcpt(d);
@@ -119,7 +122,7 @@ fuzz_target!(|input: &[u8]| {
                     mx.data(if going {
                         DataDecision::Go
                     } else {
-                        DataDecision::Busy
+                        DataDecision::Busy(Reason::UploadIp)
                     })
                 }
                 Step::EndOfData { size: told } => {
@@ -128,8 +131,8 @@ fuzz_target!(|input: &[u8]| {
                     going = false;
                     let step = mx.finish(match choose() % 4 {
                         0 => Outcome::Accepted("mx-1".into()),
-                        1 => Outcome::Temporary,
-                        2 => Outcome::Refused,
+                        1 => Outcome::Temporary(Reason::CommitZero),
+                        2 => Outcome::Refused(Reason::BuiltinSpam),
                         _ => Outcome::Virus,
                     });
                     assert!(mx.recipients().is_empty() && mx.mail_from().is_empty());
@@ -146,6 +149,12 @@ fuzz_target!(|input: &[u8]| {
                     step
                 }
             };
+            // Every reply says why, and a permanent refusal is one of the allowlist.
+            if let Step::Reply(r) | Step::Close(r) | Step::StartTls(r) = &step {
+                let answer = mx.answer().unwrap();
+                assert_eq!(answer.code.to_string().as_bytes(), &r[..3]);
+                assert!(answer.allowed(), "{answer:?}");
+            }
             match step {
                 Step::More => {
                     assert!(src.is_empty() && commands == replies);
@@ -176,7 +185,7 @@ fuzz_target!(|input: &[u8]| {
                     assert!(size <= limits.max_size);
                     body.clear();
                     if choose() % 16 == 15 {
-                        mx.fail_body();
+                        mx.fail_body(Reason::SpoolWrite);
                         failed = true;
                     }
                 }

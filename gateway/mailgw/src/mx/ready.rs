@@ -49,6 +49,17 @@ impl Ready {
             .iter()
             .all(|state| !state.borrow().down)
     }
+    /// The names of the dependencies that are down.
+    pub fn down(&self) -> Vec<&'static str> {
+        let all = [
+            ("lookup", &self.lookup),
+            ("commit", &self.commit),
+            ("store", &self.store),
+            ("scanner", &self.scanner),
+        ];
+        let down = all.into_iter().filter(|(_, state)| state.borrow().down);
+        down.map(|(name, _)| name).collect()
+    }
     /// One real call's result, however long it took. Only a failure can turn the server not ready, so a single one
     /// followed by a quiet half minute doesn't.
     pub fn report(&self, dependency: Dependency, ok: bool) {

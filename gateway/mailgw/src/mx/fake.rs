@@ -44,6 +44,8 @@ pub enum Fault {
     ApplyThenClose,
     /// Apply, answer `200` and close the connection before the end of the answer.
     ApplyThenCut,
+    /// Answer with this status, not applied, and never send the rest of the body.
+    StallBody(u16),
     /// Store: keep the object under another object's checksum, and answer success.
     WrongChecksum,
     /// Store: keep the object as naming another commit, and answer success.
@@ -658,6 +660,12 @@ async fn answer(
             apply(&fault);
             let head = b"HTTP/1.1 200 Scripted\r\ncontent-length: 64\r\n\r\n{";
             stream.write_all(head).await.ok()?;
+            return None;
+        }
+        Fault::StallBody(status) => {
+            let head = format!("HTTP/1.1 {status} Scripted\r\ncontent-length: 64\r\n\r\n{{");
+            stream.write_all(head.as_bytes()).await.ok()?;
+            std::future::pending::<()>().await;
             return None;
         }
     };

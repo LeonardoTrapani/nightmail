@@ -1,10 +1,14 @@
 //! The signed client of `POST /internal/v1/mx`: is a host claimed, would a message be dropped, and record a message that
 //! is already stored.
-use super::ready::{Dependency, Ready};
+use super::{
+    ready::{Dependency, Ready},
+    records::{Count, Records},
+};
 use crate::admission::network_block;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
+use mailgw_core::reason::Reason;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -15,8 +19,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{AcquireError, Semaphore},
-    time::{Instant, sleep_until, timeout},
+    sync::Semaphore,
+    time::{Instant, sleep_until, timeout_at},
 };
 use zeroize::Zeroizing;
 
@@ -43,8 +47,9 @@ const LAST_START: Duration = COMMIT.saturating_sub(LAST_TRY);
 /// Between tries, doubling up to the second.
 const BACKOFF: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
-/// The most of an answer that is read.
+/// The most of an answer that is read, and of a refusal's.
 const ANSWER: usize = 64 << 10;
+const ERROR: usize = 4 << 10;
 /// The most the API takes.
 const BODY: usize = 128 << 10;
 
@@ -56,12 +61,128 @@ pub enum Host {
     },
     /// The only answer that lets the server refuse a recipient for good.
     Unclaimed,
-    Unknown,
+    /// No clear answer, for this reason.
+    Unknown(Reason),
 }
 
-/// The message isn't known to be recorded; the sender keeps it and tries again.
+/// What recording a message came to.
 #[derive(Debug, PartialEq)]
-pub struct NotRecorded;
+pub struct Committed {
+    /// Calls made.
+    pub tries: u32,
+    /// The receipts and holds that now exist for it, and how many of its recipients they cover when the API says; or why
+    /// it isn't known to be recorded, so that the sender keeps it and tries again.
+    pub result: Result<(u64, Option<u64>), Reason>,
+}
+impl Committed {
+    /// recorded, zero, refused (the API answered no) or unknown (it may or may not have recorded it).
+    pub fn state(&self) -> &'static str {
+        match self.result {
+            Ok((0, _)) => "zero",
+            Ok(_) => "recorded",
+            Err(Reason::CommitDenied | Reason::CommitBadRequest) => "refused",
+            Err(_) => "unknown",
+        }
+    }
+}
+
+impl Answer {
+    /// The reason of a refusal whose error code is one the server knows: only these, never the API's words.
+    fn code(&self) -> Option<Reason> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: Code,
+        }
+        #[derive(Deserialize)]
+        struct Code {
+            code: String,
+        }
+        let Answer::Http(400.., body) = self else {
+            return None;
+        };
+        let Envelope { error } = serde_json::from_slice(body).ok()?;
+        match error.code.as_str() {
+            "MX_OBJECT_UNAVAILABLE" => Some(Reason::ObjectUnavailable),
+            "MX_REGION_UNAVAILABLE" => Some(Reason::RegionUnavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Why a call has no answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Silence {
+    Timeout,
+    Transport,
+}
+/// What a call was for, which its causes are named by.
+#[derive(Clone, Copy)]
+enum Op {
+    Lookup,
+    Drops,
+    Commit,
+}
+impl Op {
+    /// Whether a refusal of this call with this status may name a code the server knows (`Answer::code`): the API's
+    /// object and region checks are a commit's, and both are 503.
+    fn names(self, status: u16) -> bool {
+        matches!((self, status), (Op::Commit, 503))
+    }
+    /// The cause of an answer that is no clear one, or of none.
+    fn cause(self, answer: &Answer) -> Reason {
+        use Reason::*;
+        let [
+            timeout,
+            transport,
+            denied,
+            throttled,
+            bad_request,
+            bad_response,
+            server_error,
+        ] = match self {
+            Op::Lookup => [
+                LookupTimeout,
+                LookupTransport,
+                LookupDenied,
+                LookupThrottled,
+                LookupBadRequest,
+                LookupBadResponse,
+                LookupServerError,
+            ],
+            Op::Drops => [
+                DropsTimeout,
+                DropsTransport,
+                DropsDenied,
+                DropsThrottled,
+                DropsBadRequest,
+                DropsBadResponse,
+                DropsServerError,
+            ],
+            Op::Commit => [
+                CommitTimeout,
+                CommitTransport,
+                CommitDenied,
+                CommitThrottled,
+                CommitBadRequest,
+                CommitBadResponse,
+                CommitServerError,
+            ],
+        };
+        if let Some(reason) = answer.code() {
+            return reason;
+        }
+        match answer {
+            Answer::Nothing(Silence::Timeout) => timeout,
+            Answer::Nothing(Silence::Transport) => transport,
+            Answer::Http(401 | 403, _) => denied,
+            Answer::Http(429, _) => throttled,
+            Answer::Http(400..500, _) => bad_request,
+            Answer::Http(500.., _) => server_error,
+            // A success that can't be read, or a status that is no answer of this API.
+            Answer::Http(..) => bad_response,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -130,10 +251,9 @@ impl Commit {
         })
         .ok()
         .filter(|body| body.len() <= BODY);
-        if body.is_none() {
-            tracing::warn!(id = self.id, "MX_COMMIT_TOO_LARGE");
-        }
         let body = body?;
+        // The gateway's record of this message is (boot_id, seq) in MX_MESSAGE. Sending that beside the ID, so that support
+        // can find the record from the API's side, is the API contract's next change (F2), not this one's.
         Some(Request {
             scope: scope.to_ascii_lowercase(),
             sha256: Sha256::digest(&body).into(),
@@ -159,7 +279,7 @@ enum Answer {
     /// The status and body of a complete answer. A body past the limit is left out, so it can't parse.
     Http(u16, Vec<u8>),
     /// No connection, no answer in time, or one that broke off.
-    Nothing,
+    Nothing(Silence),
 }
 
 pub struct Api {
@@ -172,9 +292,10 @@ pub struct Api {
     addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     networks: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     ready: Arc<Ready>,
+    records: Arc<Records>,
 }
 impl Api {
-    pub fn new(url: &str, key: String, ready: Arc<Ready>) -> Result<Self> {
+    pub fn new(url: &str, key: String, ready: Arc<Ready>, records: Arc<Records>) -> Result<Self> {
         let url = reqwest::Url::parse(url)?;
         ensure!(
             key.len() >= 32
@@ -194,6 +315,7 @@ impl Api {
             addresses: Mutex::default(),
             networks: Mutex::default(),
             ready,
+            records,
         })
     }
     /// Whether any workspace claims the host, asked for a client at this address. Anything but a clear answer is
@@ -201,51 +323,69 @@ impl Api {
     pub async fn host(&self, name: &str, from: IpAddr) -> Host {
         let name = name.to_ascii_lowercase();
         if let Some(host) = self.remembered(&name) {
+            self.records.count(Count::LookupHit);
             return host;
         }
-        // First come, first served: a waiting lookup gets the next free place.
-        let place = timeout(WAIT, async {
-            let from = from.to_canonical();
-            let own = place(&self.addresses, from, PER_ADDRESS);
-            let own = own.acquire_owned().await?;
-            let network = place(&self.networks, network_block(from), PER_NETWORK);
-            let network = network.acquire_owned().await?;
-            Ok::<_, AcquireError>((own, network, self.lookups.acquire().await?))
-        });
-        let Ok(Ok(_place)) = place.await else {
-            return Host::Unknown;
+        self.records.count(Count::LookupMiss);
+        // First come, first served: a waiting lookup gets the next free place, the address's, its network's and then one
+        // of all, in the one wait.
+        let until = Instant::now() + WAIT;
+        let from = from.to_canonical();
+        let own = place(&self.addresses, from, PER_ADDRESS);
+        let Ok(Ok(_own)) = timeout_at(until, own.acquire_owned()).await else {
+            return Host::Unknown(Reason::LookupSlotIp);
+        };
+        let network = place(&self.networks, network_block(from), PER_NETWORK);
+        let Ok(Ok(_network)) = timeout_at(until, network.acquire_owned()).await else {
+            return Host::Unknown(Reason::LookupSlotNet);
+        };
+        let Ok(Ok(_all)) = timeout_at(until, self.lookups.acquire()).await else {
+            return Host::Unknown(Reason::LookupSlotGlobal);
         };
         match self.lookup(&name).await {
-            Some(host) => {
+            Ok(host) => {
                 self.remember(name, host);
                 host
             }
-            None => Host::Unknown,
+            Err(reason) => Host::Unknown(reason),
         }
     }
-    /// Whether the API drops this message on purpose, for every recipient. Only a clear yes is true, and nothing that
-    /// fails is one: the message is then stored and recorded like any other, and refused for now if that fails too.
-    pub async fn drops(&self, recipients: &[String], verdicts: &Verdicts) -> bool {
+    /// Whether the API drops this message on purpose, for every recipient: `Ok(Some(reason))` only for a clear yes, and
+    /// nothing that fails is one. A call that fails is `Err` with its cause, for the record: the message is then stored and
+    /// recorded like any other, and refused for now if that fails too.
+    pub async fn drops(
+        &self,
+        recipients: &[String],
+        verdicts: &Verdicts,
+    ) -> Result<Option<Reason>, Reason> {
         #[derive(Deserialize)]
         struct Drops {
             dropped: bool,
+            #[serde(default)]
+            reason: Option<String>,
         }
         let Some((_, host)) = recipients.first().and_then(|to| to.rsplit_once('@')) else {
-            return false;
+            return Ok(None);
         };
         let (spam, virus) = (verdicts.spam, verdicts.virus);
         let body = json!({"op":"drops","recipients":recipients,"spam":spam,"virus":virus});
         let (host, body) = (host.to_ascii_lowercase(), body.to_string());
         // Reported as nothing: the server takes mail without this answer.
-        match self.call(&host, body.as_bytes(), LOOKUP).await {
-            Answer::Http(200, answer) => {
-                serde_json::from_slice(&answer).is_ok_and(|Drops { dropped }| dropped)
-            }
+        let answer = self.call(Op::Drops, &host, body.as_bytes(), LOOKUP).await;
+        match &answer {
+            Answer::Http(200, body) => match serde_json::from_slice(body) {
+                Ok(Drops { dropped: false, .. }) => Ok(None),
+                Ok(Drops {
+                    dropped: true,
+                    reason,
+                }) => Ok(Some(dropped(reason.as_deref(), verdicts))),
+                Err(_) => Err(Op::Drops.cause(&answer)),
+            },
             Answer::Http(status, _) => {
                 tracing::warn!(status, "MX_API_REFUSED");
-                false
+                Err(Op::Drops.cause(&answer))
             }
-            Answer::Nothing => false,
+            Answer::Nothing(_) => Err(Op::Drops.cause(&answer)),
         }
     }
     /// A signed lookup of the server's own name, to see whether the API answers again; an answer clears the failures of
@@ -253,7 +393,7 @@ impl Api {
     /// here and not ready again 30 seconds of failures later. Closing that needs a probe of the commit path, which the API
     /// doesn't offer.
     pub async fn probe(&self, hostname: &str) -> bool {
-        let answered = self.lookup(&hostname.to_ascii_lowercase()).await.is_some();
+        let answered = self.lookup(&hostname.to_ascii_lowercase()).await.is_ok();
         if answered {
             self.ready.report(Dependency::Commit, true);
         }
@@ -262,10 +402,18 @@ impl Api {
     /// Records a stored message: the number of receipts and holds that now exist for it, which is zero when the API
     /// answered that it recorded nothing. The API repeats its answer for a repeated ID, so a try whose answer was lost is
     /// sent again as it was.
-    pub async fn commit(&self, request: &Request) -> Result<u64, NotRecorded> {
+    #[cfg(test)]
+    pub async fn commit(&self, request: &Request) -> Committed {
+        let mut tries = 0;
+        self.commit_counting(request, &mut tries).await
+    }
+    /// The same, counting each try in `tries` as it is sent, so that a caller cut off meanwhile knows one may be durable.
+    pub async fn commit_counting(&self, request: &Request, tries: &mut u32) -> Committed {
         #[derive(Deserialize)]
         struct Counted {
             recorded: u64,
+            #[serde(default)]
+            covered: Option<u64>,
         }
         let start = Instant::now();
         let mut backoff = BACKOFF;
@@ -273,23 +421,29 @@ impl Api {
             // Waiting the usual time would leave none for another try.
             let last = start.elapsed() + TRY + backoff >= LAST_START;
             let within = if last { LAST_TRY } else { TRY };
-            match self.call(&request.scope, &request.body, within).await {
-                Answer::Http(200, answer) => {
+            *tries += 1;
+            let answer = (self.call(Op::Commit, &request.scope, &request.body, within)).await;
+            // The last try's cause is the one that counts.
+            let cause = Op::Commit.cause(&answer);
+            let tries = *tries;
+            let done = |result| Committed { tries, result };
+            match &answer {
+                Answer::Http(200, body) => {
                     // An answer that can't be read isn't from a working API, whatever its status.
-                    let counted = serde_json::from_slice(&answer).ok();
+                    let counted = serde_json::from_slice(body).ok();
                     self.ready.report(Dependency::Commit, counted.is_some());
-                    return match counted {
-                        Some(Counted { recorded }) => Ok(recorded),
-                        None => Err(NotRecorded),
-                    };
+                    return done(match counted {
+                        Some(Counted { recorded, covered }) => Ok((recorded, covered)),
+                        None => Err(cause),
+                    });
                 }
                 // A throttle of this host's lane, not an outage: tried again, and reported as nothing.
                 Answer::Http(429, _) => (),
-                Answer::Http(status, _) if status < 500 => {
-                    self.refused(Dependency::Commit, status);
-                    return Err(NotRecorded);
+                Answer::Http(status, _) if *status < 500 => {
+                    self.refused(Dependency::Commit, *status);
+                    return done(Err(cause));
                 }
-                Answer::Http(..) | Answer::Nothing => {
+                Answer::Http(..) | Answer::Nothing(_) => {
                     self.ready.report(Dependency::Commit, false);
                 }
             }
@@ -299,12 +453,12 @@ impl Api {
             }
             // Also when the pause itself ran late.
             if next.max(Instant::now()) >= start + LAST_START {
-                return Err(NotRecorded);
+                return done(Err(cause));
             }
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
-    async fn lookup(&self, name: &str) -> Option<Host> {
+    async fn lookup(&self, name: &str) -> Result<Host, Reason> {
         #[derive(Deserialize)]
         struct Claim {
             claimed: bool,
@@ -312,23 +466,22 @@ impl Api {
             ask: bool,
         }
         let body = json!({"op":"host","host":name}).to_string();
-        let host = match self.call(name, body.as_bytes(), LOOKUP).await {
-            Answer::Http(200, answer) => {
-                serde_json::from_slice(&answer)
-                    .ok()
-                    .map(|claim: Claim| match claim {
-                        Claim { claimed: true, ask } => Host::Claimed { ask },
-                        Claim { claimed: false, .. } => Host::Unclaimed,
-                    })
-            }
+        let answer = self.call(Op::Lookup, name, body.as_bytes(), LOOKUP).await;
+        let host = match &answer {
+            Answer::Http(200, body) => serde_json::from_slice(body)
+                .map(|claim: Claim| match claim {
+                    Claim { claimed: true, ask } => Host::Claimed { ask },
+                    Claim { claimed: false, .. } => Host::Unclaimed,
+                })
+                .map_err(|_| Op::Lookup.cause(&answer)),
             Answer::Http(status, _) => {
-                self.refused(Dependency::Lookup, status);
-                return None;
+                self.refused(Dependency::Lookup, *status);
+                return Err(Op::Lookup.cause(&answer));
             }
-            Answer::Nothing => None,
+            Answer::Nothing(_) => Err(Op::Lookup.cause(&answer)),
         };
         // Lookups only: they may work while commits don't, and mustn't hide that.
-        self.ready.report(Dependency::Lookup, host.is_some());
+        self.ready.report(Dependency::Lookup, host.is_ok());
         host
     }
     /// A refusal of this one request, or a throttle of its host's lane, says nothing about the API: one message or host
@@ -353,9 +506,9 @@ impl Api {
         }
     }
     /// One signed call. The signature is as `remote.rs` makes it, for this path.
-    async fn call(&self, scope: &str, body: &[u8], within: Duration) -> Answer {
+    async fn call(&self, op: Op, scope: &str, body: &[u8], within: Duration) -> Answer {
         let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()) else {
-            return Answer::Nothing;
+            return Answer::Nothing(Silence::Transport);
         };
         let scope = hex::encode(Sha256::digest(scope));
         let content = hex::encode(Sha256::digest(body));
@@ -370,26 +523,59 @@ impl Api {
             .header("x-bane-timestamp", at)
             .header("x-bane-signature", hex::encode(mac.finalize().into_bytes()))
             .body(body.to_vec());
-        timeout(within, async {
-            let mut answer = request.send().await.ok()?;
-            let status = answer.status().as_u16();
-            let mut body = vec![];
-            while status == 200
-                && let Some(chunk) = answer.chunk().await.ok()?
-            {
-                if body.len() + chunk.len() > ANSWER {
-                    return Some(Answer::Http(status, vec![]));
-                }
-                body.extend_from_slice(&chunk);
+        let until = Instant::now() + within;
+        let mut answer = match timeout_at(until, request.send()).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return Answer::Nothing(Silence::Transport),
+            Err(_) => return Answer::Nothing(Silence::Timeout),
+        };
+        let status = answer.status().as_u16();
+        // A refusal is its status once its headers are here. Its body is read only where a code the server knows can be
+        // in it, bounded in size and time: one that is slow, breaks off or is longer leaves the status alone.
+        if status != 200 {
+            if !op.names(status) {
+                return Answer::Http(status, vec![]);
             }
-            Some(Answer::Http(status, body))
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(Answer::Nothing)
+            let body = timeout_at(until, read(&mut answer, ERROR)).await;
+            return Answer::Http(status, body.ok().flatten().unwrap_or_default());
+        }
+        match timeout_at(until, read(&mut answer, ANSWER)).await {
+            Ok(Some(body)) => Answer::Http(status, body),
+            Ok(None) => Answer::Nothing(Silence::Transport),
+            Err(_) => Answer::Nothing(Silence::Timeout),
+        }
     }
 }
+/// The body of an answer up to `most` bytes: empty when it is longer, so that it can't parse; nothing when it breaks off.
+async fn read(answer: &mut reqwest::Response, most: usize) -> Option<Vec<u8>> {
+    let mut body = vec![];
+    while let Some(chunk) = answer.chunk().await.ok()? {
+        if body.len() + chunk.len() > most {
+            return Some(vec![]);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+/// Why the API drops a message: the reason it gave when it is one of a dropped message's, or else what the verdicts say
+/// (an API that doesn't give one yet drops for content, or for the recipients themselves when the content is clean).
+fn dropped(reason: Option<&str>, verdicts: &Verdicts) -> Reason {
+    use Reason::{BuiltinMixed, BuiltinNonrole, BuiltinSpam, BuiltinVirus};
+    if let Some(given) = [BuiltinSpam, BuiltinVirus, BuiltinNonrole, BuiltinMixed]
+        .into_iter()
+        .find(|known| reason == Some(known.as_str()))
+    {
+        return given;
+    }
+    let bad = |verdict| matches!(verdict, Verdict::Fail | Verdict::Gray);
+    match (bad(verdicts.spam), bad(verdicts.virus)) {
+        (true, true) => BuiltinMixed,
+        (false, true) => BuiltinVirus,
+        (true, false) => BuiltinSpam,
+        (false, false) => BuiltinNonrole,
+    }
+}
+
 /// The places of one address or network, while any of them is held or waited for.
 pub fn place(
     places: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
@@ -409,7 +595,7 @@ fn fresh((at, host): &(Instant, Host)) -> bool {
     at.elapsed()
         < match host {
             Host::Claimed { .. } => CLAIMED,
-            Host::Unclaimed | Host::Unknown => UNCLAIMED,
+            Host::Unclaimed | Host::Unknown(_) => UNCLAIMED,
         }
 }
 
@@ -422,6 +608,7 @@ mod tests {
     };
     use super::*;
     use futures_util::future::join_all;
+    use tokio::time::timeout;
 
     const CLAIMED_HOST: Host = Host::Claimed { ask: false };
 
@@ -435,7 +622,7 @@ mod tests {
         }
     }
     fn client(fake: &FakeApi, ready: &Arc<Ready>) -> Api {
-        Api::new(&fake.url, KEY.into(), ready.clone()).unwrap()
+        Api::new(&fake.url, KEY.into(), ready.clone(), Arc::default()).unwrap()
     }
     async fn pass(time: Duration) {
         tokio::time::pause();
@@ -504,7 +691,7 @@ mod tests {
     }
     #[test]
     fn the_configuration_is_checked() {
-        let new = |url: &str, key: &str| Api::new(url, key.into(), Arc::default());
+        let new = |url: &str, key: &str| Api::new(url, key.into(), Arc::default(), Arc::default());
         assert!(new("https://api.example.net", KEY).is_ok());
         assert!(new("http://api.example.net", KEY).is_err());
         assert!(new("not a url", KEY).is_err());
@@ -543,26 +730,37 @@ mod tests {
         for (dropped, all) in [("a@T1.example.net", false), ("b@t2.example.net", true)] {
             fake.drop(dropped);
             let drops = api.drops(&message.recipients, &message.verdicts).await;
-            assert_eq!(drops, all);
+            assert_eq!(drops.unwrap().is_some(), all);
         }
-        assert!(!api.drops(&[], &message.verdicts).await);
+        assert_eq!(api.drops(&[], &message.verdicts).await, Ok(None));
         assert_eq!((fake.drops.calls(), fake.commit.calls()), (2, 0));
         assert_eq!(fake.refused(), Vec::<String>::new());
         // The server takes mail without an answer, and an answer says nothing about the lookups.
         for fault in [Fault::Status(503), Fault::Close, Fault::Answer(200, vec![])] {
             fake.drops.always(fault);
             for _ in 0..2 {
-                assert!(!api.drops(&message.recipients, &message.verdicts).await);
+                assert!(
+                    api.drops(&message.recipients, &message.verdicts)
+                        .await
+                        .is_err()
+                );
                 pass(Duration::from_secs(30)).await;
             }
             assert!(ready.ready());
         }
         fake.drops.always(Fault::None);
         fake.host.always(Fault::Status(503));
-        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        assert!(matches!(
+            api.host("a.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
         pass(Duration::from_secs(30)).await;
-        assert!(api.drops(&message.recipients, &message.verdicts).await);
-        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        let drops = api.drops(&message.recipients, &message.verdicts).await;
+        assert_eq!(drops, Ok(Some(Reason::BuiltinNonrole)));
+        assert!(matches!(
+            api.host("a.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
         assert!(!ready.ready());
     }
     #[tokio::test]
@@ -597,9 +795,8 @@ mod tests {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
             fake.host.script([fault.clone()]);
-            assert_eq!(
-                api.host("t1.example.net", ip(1)).await,
-                Host::Unknown,
+            assert!(
+                matches!(api.host("t1.example.net", ip(1)).await, Host::Unknown(_)),
                 "{fault:?}"
             );
             assert_eq!(
@@ -610,13 +807,173 @@ mod tests {
             assert_eq!(fake.host.calls(), 2);
         }
     }
+    /// A lookup, a question about dropping and a commit that fail each say why, by what the API answered or didn't.
+    #[tokio::test]
+    async fn a_failed_call_names_its_cause() {
+        use Reason::*;
+        for (fault, lookup, drops, commit) in [
+            (Fault::Status(403), LookupDenied, DropsDenied, CommitDenied),
+            (Fault::Status(401), LookupDenied, DropsDenied, CommitDenied),
+            (
+                Fault::Status(429),
+                LookupThrottled,
+                DropsThrottled,
+                CommitThrottled,
+            ),
+            (
+                Fault::Status(422),
+                LookupBadRequest,
+                DropsBadRequest,
+                CommitBadRequest,
+            ),
+            (
+                Fault::Status(500),
+                LookupServerError,
+                DropsServerError,
+                CommitServerError,
+            ),
+            (
+                Fault::Status(503),
+                LookupServerError,
+                DropsServerError,
+                CommitServerError,
+            ),
+            (
+                Fault::Status(302),
+                LookupBadResponse,
+                DropsBadResponse,
+                CommitBadResponse,
+            ),
+            (
+                Fault::Answer(200, vec![]),
+                LookupBadResponse,
+                DropsBadResponse,
+                CommitBadResponse,
+            ),
+            (
+                Fault::Close,
+                LookupTransport,
+                DropsTransport,
+                CommitTransport,
+            ),
+            (Fault::Hang, LookupTimeout, DropsTimeout, CommitTimeout),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.host.always(fault.clone());
+            fake.drops.always(fault.clone());
+            fake.commit.always(fault.clone());
+            let message = message();
+            let host = fast(api.host("t1.example.net", ip(1))).await;
+            assert_eq!(host, Host::Unknown(lookup), "{fault:?}");
+            let asked = fast(api.drops(&message.recipients, &message.verdicts)).await;
+            assert_eq!(asked, Err(drops), "{fault:?}");
+            let committed = fast(api.commit(&request())).await;
+            assert_eq!(committed.result, Err(commit), "{fault:?}");
+            // A refusal ends at once; the rest is tried again, and the last try's cause is the one given.
+            let refused = matches!(commit, CommitDenied | CommitBadRequest | CommitBadResponse);
+            assert_eq!(committed.tries == 1, refused, "{fault:?}");
+            assert_eq!(committed.tries, fake.commit.calls() as u32);
+            let state = if refused && commit != CommitBadResponse {
+                "refused"
+            } else {
+                "unknown"
+            };
+            assert_eq!(committed.state(), state, "{fault:?}");
+        }
+        // The places of a lookup that waits too long.
+        let fake = claimed().await;
+        let api = Arc::new(client(&fake, &Arc::default()));
+        fake.host.always(Fault::Hang);
+        let _clock = still();
+        let held: Vec<_> = (0..PER_ADDRESS)
+            .map(|i| {
+                let api = api.clone();
+                tokio::spawn(async move { api.host(&format!("h{i}.example.net"), ip(1)).await })
+            })
+            .collect();
+        until(|| fake.host.calls() == PER_ADDRESS).await;
+        let waited = within(async {
+            let waiting = api.host("w.example.net", ip(1));
+            let pass = async {
+                really(Duration::from_millis(50)).await;
+                // Timers are rounded up to the millisecond.
+                tokio::time::advance(WAIT + Duration::from_millis(1)).await;
+            };
+            tokio::join!(waiting, pass).0
+        });
+        assert_eq!(waited.await, Host::Unknown(LookupSlotIp));
+        for task in held {
+            task.abort();
+        }
+    }
+    /// A refusal whose body is slow is its status: a known refusal stays one and isn't tried again, and a commit's 503
+    /// keeps its status when its body never comes.
+    #[tokio::test]
+    async fn a_refusal_whose_body_stalls_is_its_status() {
+        use Reason::*;
+        for (status, reason, once) in [
+            (403, CommitDenied, true),
+            (422, CommitBadRequest, true),
+            (503, CommitServerError, false),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.always(Fault::StallBody(status));
+            let start = Instant::now();
+            let committed = fast(api.commit(&request())).await;
+            assert_eq!(committed.result, Err(reason), "{status}");
+            assert_eq!(committed.tries == 1, once, "{status}");
+            if once {
+                assert!(start.elapsed() < TRY, "{status}");
+            }
+        }
+        // A lookup's refusal too.
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        fake.host.always(Fault::StallBody(403));
+        assert_eq!(
+            fast(api.host("t1.example.net", ip(1))).await,
+            Host::Unknown(LookupDenied)
+        );
+    }
+    /// A refusal the API names by one of the codes the server knows has a reason of its own; any other is its status's,
+    /// and so is one whose body is past the limit.
+    #[tokio::test]
+    async fn a_named_refusal_of_a_commit_has_its_own_reason() {
+        use Reason::*;
+        let named = |code: &str| {
+            format!(r#"{{"error":{{"code":"{code}","message":"x","retryable":true}}}}"#)
+        };
+        let long = format!(
+            r#"{{"error":{{"code":"MX_REGION_UNAVAILABLE","message":"{}"}}}}"#,
+            "x".repeat(5_000)
+        );
+        for (body, reason) in [
+            (named("MX_REGION_UNAVAILABLE"), RegionUnavailable),
+            (named("MX_OBJECT_UNAVAILABLE"), ObjectUnavailable),
+            (named("SOMETHING_ELSE"), CommitServerError),
+            ("not json".into(), CommitServerError),
+            (long, CommitServerError),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.always(Fault::Answer(503, body.into_bytes()));
+            let committed = fast(api.commit(&request())).await;
+            assert_eq!(committed.result, Err(reason));
+            assert!(committed.tries > 1);
+        }
+    }
     #[tokio::test]
     async fn a_lookup_is_given_up_after_two_seconds() {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
         fake.host.script([Fault::Hang]);
         let start = Instant::now();
-        assert_eq!(fast(api.host("t1.example.net", ip(1))).await, Host::Unknown);
+        assert!(matches!(
+            fast(api.host("t1.example.net", ip(1))).await,
+            Host::Unknown(_)
+        ));
         let took = start.elapsed();
         assert!(
             took >= LOOKUP && took < LOOKUP + Duration::from_secs(1),
@@ -637,7 +994,10 @@ mod tests {
         let lookups = lookups.map(|(i, name)| api.host(name, net(i as u32 / 16, i as u32 % 16)));
         let answers = join_all(lookups).await;
         // The ones that found the cap full waited a second for a place.
-        let unknown = answers.iter().filter(|a| **a == Host::Unknown).count();
+        let unknown = answers
+            .iter()
+            .filter(|a| matches!(a, Host::Unknown(_)))
+            .count();
         assert_eq!((unknown, fake.host.calls()), (6, LOOKUPS));
         fake.host.always(Fault::None);
         assert_eq!(api.host("h69.example.net", ip(1)).await, Host::Unclaimed);
@@ -767,10 +1127,14 @@ mod tests {
             let api = client(&fake, &ready);
             fake.commit.always(Fault::Answer(200, answer.to_vec()));
             // A readable answer of nothing recorded is a count, not a failure.
-            let answered = if works { Ok(0) } else { Err(NotRecorded) };
-            assert_eq!(api.commit(&request()).await, answered);
+            let answered = if works {
+                Ok((0, None))
+            } else {
+                Err(Reason::CommitBadResponse)
+            };
+            assert_eq!(api.commit(&request()).await.result, answered);
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.commit(&request()).await, answered);
+            assert_eq!(api.commit(&request()).await.result, answered);
             assert_eq!(ready.ready(), works, "{answer:?}");
         }
     }
@@ -780,18 +1144,30 @@ mod tests {
         let ready = Arc::new(Ready::default());
         let api = client(&fake, &ready);
         fake.host.always(Fault::Status(503));
-        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        assert!(matches!(
+            api.host("a.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
         pass(Duration::from_secs(30)).await;
         fake.host.always(Fault::Status(429));
         fake.commit.always(Fault::Status(429));
-        assert_eq!(api.host("b.example.net", ip(1)).await, Host::Unknown);
-        assert!(fast(api.commit(&request())).await.is_err());
+        assert!(matches!(
+            api.host("b.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
+        assert!(fast(api.commit(&request())).await.result.is_err());
         assert!(fake.commit.calls() > 1);
         assert!(ready.ready());
     }
     #[test]
     fn the_hosts_remembered_are_bounded() {
-        let api = Api::new("https://api.example.net", KEY.into(), Arc::default()).unwrap();
+        let api = Api::new(
+            "https://api.example.net",
+            KEY.into(),
+            Arc::default(),
+            Arc::default(),
+        );
+        let api = api.unwrap();
         for i in 0..HOSTS + 100 {
             api.remember(format!("h{i}"), CLAIMED_HOST);
         }
@@ -802,7 +1178,7 @@ mod tests {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
         // One of the two recipients' hosts is claimed.
-        assert_eq!(api.commit(&request()).await, Ok(1));
+        assert_eq!(api.commit(&request()).await.result, Ok((1, None)));
         assert_eq!(fake.commit.calls(), 1);
         assert_eq!(fake.commits().len(), 1);
         assert_eq!(fake.refused(), Vec::<String>::new());
@@ -811,9 +1187,12 @@ mod tests {
     async fn a_request_signed_with_another_key_is_refused() {
         let fake = claimed().await;
         let key = KEY.replace("test", "fake");
-        let api = Api::new(&fake.url, key, Arc::default()).unwrap();
-        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
-        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+        let api = Api::new(&fake.url, key, Arc::default(), Arc::default()).unwrap();
+        assert!(matches!(
+            api.host("t1.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
+        assert!(api.commit(&request()).await.result.is_err());
         assert_eq!(fake.refused(), ["a wrong signature"; 2]);
         assert!(fake.commits().is_empty());
     }
@@ -835,7 +1214,7 @@ mod tests {
         let request = commit.request().unwrap();
         // Not stored at all, under another checksum, and naming another commit. An object is written once, so each of
         // these is in a store of its own.
-        assert_eq!(api.commit(&request).await, Err(NotRecorded));
+        assert!(api.commit(&request).await.result.is_err());
         for fault in [Fault::WrongChecksum, Fault::WrongCommit] {
             let objects = FakeStore::start().await;
             let store = store::tests::client(&objects, &Arc::default()).await;
@@ -845,15 +1224,17 @@ mod tests {
             store
                 .put(&commit.id, &stored, request.sha256)
                 .await
+                .result
                 .unwrap();
             let api = client(&fake, &Arc::default());
-            assert_eq!(api.commit(&request).await, Err(NotRecorded));
+            assert!(api.commit(&request).await.result.is_err());
             assert!(fake.commits().is_empty());
         }
         assert!(fake.commits().is_empty());
         store
             .put(&commit.id, &stored, request.sha256)
             .await
+            .result
             .unwrap();
         // The right object, for a body one byte away: another recipient.
         let mut other = message();
@@ -863,11 +1244,11 @@ mod tests {
         let other = other.request().unwrap();
         let changed = request.body.iter().zip(&other.body);
         assert_eq!(changed.filter(|(a, b)| a != b).count(), 1);
-        assert_eq!(api.commit(&other).await, Err(NotRecorded));
+        assert!(api.commit(&other).await.result.is_err());
         assert!(fake.commits().is_empty());
-        assert_eq!(api.commit(&request).await, Ok(1));
+        assert_eq!(api.commit(&request).await.result, Ok((1, None)));
         // Recorded once, it still can't be recorded for anyone else.
-        assert_eq!(api.commit(&other).await, Err(NotRecorded));
+        assert!(api.commit(&other).await.result.is_err());
         assert_eq!(fake.commits().len(), 1);
         assert_eq!(fake.applied(&commit.id), Some(hex::encode(request.sha256)));
         assert_eq!(fake.refused(), Vec::<String>::new());
@@ -884,7 +1265,7 @@ mod tests {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
             fake.commit.script([fault.clone(), fault]);
-            assert_eq!(api.commit(&request()).await, Ok(1));
+            assert_eq!(api.commit(&request()).await.result, Ok((1, None)));
             let bodies = fake.commit.bodies();
             assert_eq!(bodies.len(), 3);
             assert!(bodies.iter().all(|body| *body == bodies[0]));
@@ -898,7 +1279,7 @@ mod tests {
         let api = client(&fake, &Arc::default());
         // The first try is applied after its client has gone.
         fake.commit.script([Fault::Delay(Duration::from_secs(6))]);
-        assert_eq!(fast(api.commit(&request())).await, Ok(1));
+        assert_eq!(fast(api.commit(&request())).await.result, Ok((1, None)));
         assert_eq!(fake.commit.calls(), 2);
         assert_eq!(fake.commits().len(), 1);
     }
@@ -906,7 +1287,7 @@ mod tests {
     async fn an_answer_that_records_nothing_ends_at_once() {
         let unclaimed = FakeApi::start(None).await;
         let api = client(&unclaimed, &Arc::default());
-        assert_eq!(api.commit(&request()).await, Ok(0));
+        assert_eq!(api.commit(&request()).await.result, Ok((0, None)));
         assert_eq!(unclaimed.commit.calls(), 1);
         for fault in [
             Fault::Status(302),
@@ -928,7 +1309,7 @@ mod tests {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
             fake.commit.script([fault.clone()]);
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded), "{fault:?}");
+            assert!(api.commit(&request()).await.result.is_err(), "{fault:?}");
             assert_eq!(fake.commit.calls(), 1, "{fault:?}");
         }
     }
@@ -938,7 +1319,7 @@ mod tests {
         let api = client(&fake, &Arc::default());
         let huge = 10 << 20;
         fake.commit.script([Fault::Answer(200, vec![b'x'; huge])]);
-        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+        assert!(api.commit(&request()).await.result.is_err());
         assert_eq!(fake.commit.calls(), 1);
         drop(api);
         // The fake couldn't send all of it, because the client closed the connection.
@@ -952,7 +1333,7 @@ mod tests {
             let api = client(&fake, &ready);
             fake.commit.always(fault.clone());
             let start = Instant::now();
-            assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
+            assert!(fast(api.commit(&request())).await.result.is_err());
             let took = start.elapsed();
             let calls = fake.commit.calls();
             match fault {
@@ -978,7 +1359,7 @@ mod tests {
         // Cut off after 5 seconds and repeated; the last try hears an answer that takes 6.
         fake.commit
             .script([Fault::Hang, Fault::Delay(Duration::from_secs(6))]);
-        assert_eq!(fast(api.commit(&request())).await, Ok(1));
+        assert_eq!(fast(api.commit(&request())).await.result, Ok((1, None)));
         assert_eq!((fake.commit.calls(), fake.commits().len()), (2, 1));
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
@@ -986,7 +1367,7 @@ mod tests {
         fake.commit.script(vec![Fault::Status(503); 10]);
         fake.commit.always(Fault::Hang);
         let start = Instant::now();
-        assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
+        assert!(fast(api.commit(&request())).await.result.is_err());
         let took = start.elapsed();
         assert_eq!(fake.commit.calls(), 11);
         assert!(took > LAST_TRY * 2 && took < COMMIT, "{took:?}");
@@ -999,7 +1380,10 @@ mod tests {
         commit.headers.from = vec!["x".repeat(BODY)];
         assert!(commit.request().is_none());
         commit.headers.from = vec!["x".repeat(BODY - 1_000)];
-        assert_eq!(api.commit(&commit.request().unwrap()).await, Ok(1));
+        assert_eq!(
+            api.commit(&commit.request().unwrap()).await.result,
+            Ok((1, None))
+        );
         assert_eq!(fake.refused(), Vec::<String>::new());
     }
     #[tokio::test]
@@ -1009,9 +1393,15 @@ mod tests {
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
             fake.host.always(fault);
-            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
+            assert!(matches!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Unknown(_)
+            ));
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
+            assert!(matches!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Unknown(_)
+            ));
             assert!(!ready.ready());
             assert!(!api.probe("mx1.example.net").await);
             assert!(!ready.ready());
@@ -1032,15 +1422,24 @@ mod tests {
             let api = client(&fake, &ready);
             fake.commit.always(Fault::Status(status));
             fake.host.always(Fault::Status(503));
-            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
+            assert!(matches!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Unknown(_)
+            ));
             pass(Duration::from_secs(25)).await;
-            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert!(matches!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Unknown(_)
+            ));
+            assert!(api.commit(&request()).await.result.is_err());
             assert!(ready.ready());
             pass(Duration::from_secs(5)).await;
-            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
+            assert!(matches!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Unknown(_)
+            ));
             assert!(!ready.ready(), "{status}");
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert!(api.commit(&request()).await.result.is_err());
             assert!(!ready.ready(), "{status}");
         }
     }
@@ -1053,7 +1452,7 @@ mod tests {
         let start = Instant::now();
         let mut looked = 0;
         while ready.ready() {
-            assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
+            assert!(fast(api.commit(&request())).await.result.is_err());
             looked += 1;
             let host = format!("h{looked}.example.net");
             assert_eq!(api.host(&host, ip(1)).await, Host::Unclaimed);
@@ -1074,12 +1473,18 @@ mod tests {
         let ready = Arc::new(Ready::default());
         let api = client(&fake, &ready);
         fake.host.script([Fault::Status(503)]);
-        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        assert!(matches!(
+            api.host("a.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
         pass(Duration::from_secs(20)).await;
         assert_eq!(api.host("b.example.net", ip(1)).await, Host::Unclaimed);
         pass(Duration::from_secs(20)).await;
         fake.host.script([Fault::Status(503)]);
-        assert_eq!(api.host("c.example.net", ip(1)).await, Host::Unknown);
+        assert!(matches!(
+            api.host("c.example.net", ip(1)).await,
+            Host::Unknown(_)
+        ));
         assert!(ready.ready());
 
         // Lookups failing for 30 seconds, with nothing else, or while commits are recorded.
@@ -1093,12 +1498,12 @@ mod tests {
             let start = Instant::now();
             let mut tries = 0;
             while ready.ready() {
-                assert_eq!(
+                assert!(matches!(
                     api.host(&format!("h{tries}.example.net"), ip(1)).await,
-                    Host::Unknown
-                );
+                    Host::Unknown(_)
+                ));
                 if commits {
-                    assert_eq!(api.commit(&commit).await, Ok(1));
+                    assert_eq!(api.commit(&commit).await.result, Ok((1, None)));
                 }
                 pass(Duration::from_secs(10)).await;
                 tries += 1;
@@ -1117,9 +1522,9 @@ mod tests {
         let api = client(&fake, &ready);
         for status in [409, 422] {
             fake.commit.always(Fault::Status(status));
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert!(api.commit(&request()).await.result.is_err());
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert!(api.commit(&request()).await.result.is_err());
             assert!(ready.ready());
         }
     }

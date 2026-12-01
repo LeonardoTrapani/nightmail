@@ -626,10 +626,16 @@ fn snapshot_bye(e: mailgw_core::store::Error) -> Reply {
 /// A last reply before the server closes. Unread input at close would reset the connection and could
 /// lose the reply, so the write side closes first and what the client still sends is read and dropped.
 async fn refuse(stream: &mut Stream, reply: &[u8]) {
-    if write(stream, reply).await.is_ok()
-        && timeout(Duration::from_secs(1), stream.shutdown())
-            .await
-            .is_ok()
+    if write(stream, reply).await.is_ok() {
+        close_gently(stream).await;
+    }
+}
+/// After a last reply was written: half-closes and reads what the peer still sends, for a while, so that the reply isn't
+/// lost to a reset.
+async fn close_gently(stream: &mut Stream) {
+    if timeout(Duration::from_secs(1), stream.shutdown())
+        .await
+        .is_ok()
     {
         let mut sink = [0u8; 4096];
         let drain = async { while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {} };
@@ -679,19 +685,25 @@ fn api_backend(token: Option<String>, url: Option<String>) -> Result<Option<Arc<
 async fn main() -> Result<()> {
     // One JSON object per line, like the API's logs (api/src/log.ts): CloudWatch Logs Insights reads the fields and
     // the nightly report (api/scripts/nightly-report.ts) counts `code` per day. Never log addresses or credentials.
-    tracing_subscriber::fmt()
+    let mx = match env::var("MAILGW_MODE").as_deref() {
+        Err(env::VarError::NotPresent) => false,
+        Ok("mx") => true,
+        _ => return Err(anyhow!("Invalid MAILGW_MODE")),
+    };
+    let lines = tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
         .with_current_span(false)
         .with_span_list(false)
         .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
-    match env::var("MAILGW_MODE").as_deref() {
-        Err(env::VarError::NotPresent) => (),
-        Ok("mx") => return mx::listen::run().await,
-        _ => return Err(anyhow!("Invalid MAILGW_MODE")),
+        // The MX's records are written as they are (mx/records.rs).
+        .map_event_format(mx::records::Lines);
+    if mx {
+        // Nothing of the MX waits for the log: one writer thread behind a bounded queue.
+        lines.with_writer(mx::records::Sink::global()).init();
+        return mx::listen::run().await;
     }
+    lines.with_writer(std::io::stderr).init();
     fn pem(value: &str, file: &str) -> Result<Box<dyn std::io::Read>> {
         if let Ok(s) = env::var(value) {
             return Ok(Box::new(std::io::Cursor::new(s.into_bytes())));

@@ -6,7 +6,7 @@ use super::{
 use aws_config::{BehaviorVersion, Region, SdkConfig, retry::RetryConfig};
 use aws_sdk_s3::{
     Client,
-    error::DisplayErrorContext,
+    error::ProvideErrorMetadata,
     primitives::{ByteStream, SdkBody},
 };
 use aws_smithy_http_client::{
@@ -14,6 +14,7 @@ use aws_smithy_http_client::{
     tls::{Provider, rustls_provider::CryptoMode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use mailgw_core::reason::Reason;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
@@ -47,9 +48,16 @@ enum Written {
     Unknown,
 }
 
-/// The message isn't stored; the sender keeps it and tries again.
+/// What storing a message came to.
 #[derive(Debug, PartialEq)]
-pub struct Temporary;
+pub struct Put {
+    /// Writes made.
+    pub tries: u32,
+    /// stored, exists (the key is taken by another object), refused or unknown (it may have landed).
+    pub state: &'static str,
+    /// Stored, or why not: the sender keeps the message and tries again.
+    pub result: Result<(), Reason>,
+}
 
 pub struct Store {
     client: Client,
@@ -83,22 +91,53 @@ impl Store {
     }
     /// Writes the message to `staging/<id>` once, with the SHA-256 of the one commit that may record it. The API reads the
     /// object again after the commit, so a write never replaces an object (`If-None-Match: *`).
-    pub async fn put(&self, id: &str, message: &Stored, commit: [u8; 32]) -> Result<(), Temporary> {
+    #[cfg(test)]
+    pub async fn put(&self, id: &str, message: &Stored, commit: [u8; 32]) -> Put {
+        let mut tries = 0;
+        self.put_counting(id, message, commit, &mut tries).await
+    }
+    /// The same, counting each write in `tries` as it starts, so that a caller cut off meanwhile knows it was sent.
+    pub async fn put_counting(
+        &self,
+        id: &str,
+        message: &Stored,
+        commit: [u8; 32],
+        tries: &mut u32,
+    ) -> Put {
         let start = Instant::now();
-        let first = self.put_once(id, message, commit, start + FIRST).await;
+        let stored = |tries| Put {
+            tries,
+            state: "stored",
+            result: Ok(()),
+        };
+        *tries += 1;
+        let (first, cause) = self.put_once(id, message, commit, start + FIRST).await;
         match first {
-            Written::Stored => return Ok(()),
+            Written::Stored => return stored(1),
             // The key isn't ours to use; the sender's next attempt has another ID.
-            Written::Exists => return taken(id),
+            Written::Exists => return taken(1),
             Written::Refused | Written::Unknown => (),
         }
         sleep(PAUSE).await;
-        match self.put_once(id, message, commit, start + BUDGET).await {
-            Written::Stored => Ok(()),
+        *tries += 1;
+        let (second, last) = self.put_once(id, message, commit, start + BUDGET).await;
+        // The last write's cause is the one given, the first's when the last has none.
+        let cause = last.or(cause).unwrap_or(Reason::StoreUnknown);
+        match second {
+            Written::Stored => stored(2),
             // The first write landed after all. The API checks the object's size, checksum and commit before it records it.
-            Written::Exists if first == Written::Unknown => Ok(()),
-            Written::Exists => taken(id),
-            Written::Refused | Written::Unknown => Err(Temporary),
+            Written::Exists if first == Written::Unknown => stored(2),
+            Written::Exists => taken(2),
+            Written::Refused => Put {
+                tries: 2,
+                state: "refused",
+                result: Err(cause),
+            },
+            Written::Unknown => Put {
+                tries: 2,
+                state: "unknown",
+                result: Err(cause),
+            },
         }
     }
     async fn put_once(
@@ -107,7 +146,7 @@ impl Store {
         message: &Stored,
         commit: [u8; 32],
         until: Instant,
-    ) -> Written {
+    ) -> (Written, Option<Reason>) {
         let body = SdkBody::from_body_1_x(reqwest::Body::wrap_stream(message.chunks()));
         self.write(
             id,
@@ -123,7 +162,7 @@ impl Store {
     /// refusal to replace it is as good an answer.
     pub async fn probe(&self) -> bool {
         let body = b"1";
-        let written = self
+        let (written, _) = self
             .write(
                 "mx-probe",
                 ByteStream::from_static(body),
@@ -144,9 +183,9 @@ impl Store {
         sha256: [u8; 32],
         commit: Option<[u8; 32]>,
         until: Instant,
-    ) -> Written {
+    ) -> (Written, Option<Reason>) {
         let Ok(size) = i64::try_from(size) else {
-            return Written::Refused;
+            return (Written::Refused, Some(Reason::StoreRefused));
         };
         let write = self
             .client
@@ -159,35 +198,46 @@ impl Store {
             .if_none_match("*")
             .body(body)
             .send();
-        let (written, error) = match timeout_at(until, write).await {
+        let (written, cause) = match timeout_at(until, write).await {
             Ok(Ok(_)) => (Written::Stored, None),
             Ok(Err(error)) => {
                 let status = error.raw_response().map(|answer| answer.status().as_u16());
-                let written = match status {
-                    Some(412) => Written::Exists,
+                // S3's own code, which tells a request to slow down from a service that is unavailable.
+                let slow_down = error.code() == Some("SlowDown");
+                match status {
+                    Some(412) => (Written::Exists, Some(Reason::StoreExists)),
                     // A success whose answer broke off: the object may well be there.
-                    Some(200..=299) | None => Written::Unknown,
-                    Some(_) => Written::Refused,
-                };
-                (written, Some(DisplayErrorContext(error).to_string()))
+                    Some(200..=299) => (Written::Unknown, Some(Reason::StoreUnknown)),
+                    None => (Written::Unknown, Some(Reason::StoreTransport)),
+                    Some(401 | 403) => (Written::Refused, Some(Reason::StoreDenied)),
+                    Some(503) if slow_down => (Written::Refused, Some(Reason::StoreThrottled)),
+                    Some(429) => (Written::Refused, Some(Reason::StoreThrottled)),
+                    Some(500..) => (Written::Refused, Some(Reason::StoreServerError)),
+                    Some(_) => (Written::Refused, Some(Reason::StoreRefused)),
+                }
             }
-            Err(_) => (Written::Unknown, Some("timed out".into())),
+            Err(_) => (Written::Unknown, Some(Reason::StoreTimeout)),
         };
         // An object that is there already is an answer from a working store.
         let answered = matches!(written, Written::Stored | Written::Exists);
         self.ready.report(Dependency::Store, answered);
         // Whether an object that is there already is a failure is for the caller to say.
-        if let Some(error) = error.filter(|_| written != Written::Exists) {
-            tracing::warn!(id, error, ?written, "MX_STORE_FAILED");
+        if let Some(reason) = cause.filter(|_| written != Written::Exists) {
+            tracing::warn!(reason = reason.as_str(), ?written, "MX_STORE_FAILED");
         }
-        written
+        (written, cause)
     }
 }
 
 /// A message whose key is taken by an object that isn't its own.
-fn taken(id: &str) -> Result<(), Temporary> {
-    tracing::warn!(id, written = ?Written::Exists, "MX_STORE_FAILED");
-    Err(Temporary)
+fn taken(tries: u32) -> Put {
+    let reason = Reason::StoreExists;
+    tracing::warn!(reason = reason.as_str(), written = ?Written::Exists, "MX_STORE_FAILED");
+    Put {
+        tries,
+        state: "exists",
+        result: Err(reason),
+    }
 }
 
 /// The SDK on the ring-based rustls the rest of the gateway uses.
@@ -209,6 +259,8 @@ pub mod tests {
 
     const ID: &str = "mx-01JDK4Z0000000000000000000";
     const NAMED: [u8; 32] = [0xab; 32];
+    /// What S3 answers a client that writes too fast.
+    const SLOW_DOWN: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>";
 
     /// A store client on the fake, with credentials made up here rather than this machine's.
     /// It writes only new objects, so the fake refuses any write that could replace one.
@@ -250,7 +302,7 @@ pub mod tests {
         for size in [0, 1, 70_000, 300_000] {
             let (stored, bytes) = message(size).await;
             let id = format!("{ID}{size}");
-            assert_eq!(store.put(&id, &stored, NAMED).await, Ok(()));
+            assert_eq!(store.put(&id, &stored, NAMED).await.result, Ok(()));
             let object = fake.object(&id).unwrap();
             assert!(object.bytes == bytes);
             assert_eq!(object.sha256, STANDARD.encode(Sha256::digest(&bytes)));
@@ -281,7 +333,7 @@ pub mod tests {
             let store = client(&fake, &Arc::default()).await;
             let (stored, bytes) = message(200_000).await;
             fake.put.script([fault]);
-            assert_eq!(store.put(ID, &stored, NAMED).await, Ok(()));
+            assert_eq!(store.put(ID, &stored, NAMED).await.result, Ok(()));
             assert_eq!(fake.put.calls(), 2);
             assert!(fake.object(ID).unwrap().bytes == bytes);
             assert_eq!(fake.named(), vec!["ab".repeat(32); 2]);
@@ -295,12 +347,16 @@ pub mod tests {
         let store = client(&fake, &Arc::default()).await;
         let (stored, bytes) = message(200_000).await;
         fake.put.script([Fault::ApplyThenClose]);
-        assert_eq!(store.put(ID, &stored, NAMED).await, Ok(()));
+        assert_eq!(store.put(ID, &stored, NAMED).await.result, Ok(()));
         assert_eq!((fake.put.calls(), fake.objects()), (2, 1));
         assert!(fake.object(ID).unwrap().bytes == bytes);
         // Any other write to a key that is taken fails, and nothing is replaced.
         let (other, _) = message(10).await;
-        assert_eq!(store.put(ID, &other, NAMED).await, Err(Temporary));
+        let put = store.put(ID, &other, NAMED).await;
+        assert_eq!(
+            (put.result, put.state, put.tries),
+            (Err(Reason::StoreExists), "exists", 1)
+        );
         assert_eq!(fake.put.calls(), 3);
         assert!(fake.object(ID).unwrap().bytes == bytes);
         for faults in [
@@ -311,8 +367,9 @@ pub mod tests {
             let store = client(&fake, &Arc::default()).await;
             let tries = faults.len();
             fake.put.script(faults);
-            assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
-            assert_eq!(fake.put.calls(), tries);
+            let put = store.put(ID, &stored, NAMED).await;
+            assert_eq!(put.result, Err(Reason::StoreExists));
+            assert_eq!((fake.put.calls(), put.tries as usize), (tries, tries));
         }
         assert_eq!(fake.refused(), Vec::<String>::new());
     }
@@ -323,13 +380,21 @@ pub mod tests {
         let store = client(&fake, &Arc::default()).await;
         let (stored, bytes) = message(200_000).await;
         fake.put.script([Fault::ApplyThenCut]);
-        assert_eq!(store.put(ID, &stored, NAMED).await, Ok(()));
+        assert_eq!(store.put(ID, &stored, NAMED).await.result, Ok(()));
         assert_eq!((fake.put.calls(), fake.objects()), (2, 1));
         assert!(fake.object(ID).unwrap().bytes == bytes);
         // The first write's lost answer is a failure in the log; the second's 412, which is the message stored, isn't.
         let failed = log.lines("MX_STORE_FAILED");
         let written: Vec<_> = failed.iter().map(|line| line["written"].clone()).collect();
         assert_eq!(written, ["Unknown"]);
+        // Why, and nothing of the message or the store's words.
+        assert_eq!(failed[0]["reason"], "store_unknown");
+        let keys: Vec<_> = failed[0].as_object().unwrap().keys().cloned().collect();
+        assert!(
+            keys.iter()
+                .all(|key| !["id", "error"].contains(&key.as_str())),
+            "{keys:?}"
+        );
     }
     #[tokio::test]
     async fn only_a_write_that_failed_is_logged_as_one() {
@@ -343,7 +408,8 @@ pub mod tests {
         // A key taken on the first write is a failure.
         let (stored, _) = message(10).await;
         fake.put.script([Fault::Status(412)]);
-        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+        let put = store.put(ID, &stored, NAMED).await;
+        assert_eq!(put.result, Err(Reason::StoreExists));
         let failed = log.lines("MX_STORE_FAILED");
         let written: Vec<_> = failed.iter().map(|line| line["written"].clone()).collect();
         assert_eq!(written, ["Exists"]);
@@ -376,12 +442,24 @@ pub mod tests {
     }
     #[tokio::test]
     async fn two_failed_writes_are_a_temporary_failure() {
-        for fault in [Fault::Status(503), Fault::Status(403), Fault::Close] {
+        for (fault, reason, state) in [
+            (Fault::Status(503), Reason::StoreServerError, "refused"),
+            (
+                Fault::Answer(503, SLOW_DOWN.to_vec()),
+                Reason::StoreThrottled,
+                "refused",
+            ),
+            (Fault::Status(500), Reason::StoreServerError, "refused"),
+            (Fault::Status(403), Reason::StoreDenied, "refused"),
+            (Fault::Status(400), Reason::StoreRefused, "refused"),
+            (Fault::Close, Reason::StoreTransport, "unknown"),
+        ] {
             let fake = FakeStore::start().await;
             let store = client(&fake, &Arc::default()).await;
             let (stored, _) = message(200_000).await;
             fake.put.always(fault);
-            assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+            let put = store.put(ID, &stored, NAMED).await;
+            assert_eq!((put.result, put.state, put.tries), (Err(reason), state, 2));
             assert_eq!(fake.put.calls(), 2);
             assert!(fake.object(ID).is_none());
         }
@@ -393,7 +471,11 @@ pub mod tests {
         let (stored, bytes) = message(200_000).await;
         fake.put.script([Fault::Hang, Fault::Hang, Fault::Hang]);
         let start = Instant::now();
-        assert_eq!(fast(store.put(ID, &stored, NAMED)).await, Err(Temporary));
+        let put = fast(store.put(ID, &stored, NAMED)).await;
+        assert_eq!(
+            (put.result, put.state),
+            (Err(Reason::StoreTimeout), "unknown")
+        );
         let took = start.elapsed();
         assert!(
             took >= BUDGET && took < BUDGET + Duration::from_secs(1),
@@ -401,7 +483,7 @@ pub mod tests {
         );
         assert_eq!(fake.put.calls(), 2);
         // A first write that hangs still leaves time for the second.
-        assert_eq!(fast(store.put(ID, &stored, NAMED)).await, Ok(()));
+        assert_eq!(fast(store.put(ID, &stored, NAMED)).await.result, Ok(()));
         assert!(fake.object(ID).unwrap().bytes == bytes);
     }
     #[tokio::test]
@@ -411,12 +493,12 @@ pub mod tests {
         let store = client(&fake, &ready).await;
         let (stored, _) = message(10).await;
         fake.put.always(Fault::Status(500));
-        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+        assert!(store.put(ID, &stored, NAMED).await.result.is_err());
         assert!(ready.ready());
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::time::resume();
-        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+        assert!(store.put(ID, &stored, NAMED).await.result.is_err());
         assert!(!ready.ready());
         assert!(!store.probe().await);
         assert!(!ready.ready());
@@ -427,11 +509,11 @@ pub mod tests {
         assert_eq!((probe.bytes.len(), &*probe.commit), (1, ""));
         // The probe's object is there now: the store refusing to replace it is an answer too, and brings it back.
         fake.put.always(Fault::Status(500));
-        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+        assert!(store.put(ID, &stored, NAMED).await.result.is_err());
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::time::resume();
-        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+        assert!(store.put(ID, &stored, NAMED).await.result.is_err());
         assert!(!ready.ready());
         fake.put.always(Fault::None);
         assert!(store.probe().await);
