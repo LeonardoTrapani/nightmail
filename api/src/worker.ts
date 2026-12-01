@@ -306,7 +306,7 @@ export class SupportPlatform extends WorkerEntrypoint<Env> implements SupportPla
     const config = () => configFor(this.env, CONFIG_KEYS, loadConfig);
     // The conversation of a request() call rides on the runtime, like the caller: no HTTP request can set either.
     return supportPlatform(async (request, conversation) => {
-      if (!(await this.env.ADMISSION.limit({ key: 'bane:support-platform' })).success) return core.admissionDenied();
+      if (!(await this.env.ADMISSION.limit({ key: 'bane:support-platform' })).success) return core.admissionDenied({ limiter: 'worker' });
       return withRuntime(this.env, async runtime => app.fetch(request, { ...runtime, ...platformRuntime(conversation) }), SUPPORT_POOL, this.ctx);
     }, config);
   }
@@ -418,7 +418,7 @@ export default {
       const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
         ?? mxLane(request.method,pathname,request.headers,mxInboundKey(env));
-      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied();
+      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied({ limiter: 'worker' });
       const admissionMs = performance.now() - admissionStarted;
       const headers = new Headers(request.headers);
       for (const name of legacyClientIpHeaders) headers.delete(name);

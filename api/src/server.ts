@@ -1,4 +1,4 @@
-import {gatewayLane,mxLane} from './protocol/admission.js';
+import {gatewayLane,laneAdmission,minuteCounter,mxLane} from './protocol/admission.js';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getPath } from 'hono/utils/url';
@@ -107,20 +107,16 @@ try {
     });
   } });
   // Coarse per-process admission guard; trusted proxy/WAF controls remain necessary for distributed abuse.
-  const peers = new Map<string, number>(), protocol = new Map<string,number>(); let minute = Math.floor(Date.now() / 60000);
+  // Callers by address: past the first 1024 of a minute they share one counter. Signed lanes: protocol/admission.ts.
+  const peers = minuteCounter({ slots: 1 }), lanes = laneAdmission();
   const server = serve({ fetch: async (request, connection) => {
-    const current = Math.floor(Date.now() / 60000);
-    if (current !== minute) { peers.clear(); protocol.clear(); minute = current; }
     const client = clientAddress(front, connection.incoming.socket.remoteAddress, request.headers.get(clientIpHeader));
     const address = admissionPeer(client ?? 'unknown');
     const lane = gatewayLane(request.method,getPath(request),request.headers,runtime.config.mailGatewayToken)
       ?? mxLane(request.method,getPath(request),request.headers,runtime.config.mxInbound?.token);
-    const buckets = lane ? protocol : peers;
     if (!(snsIngress(getPath(request)) && request.method==='POST')) {
-      const key = lane ?? address;
-      const bucket = buckets.size < 1024 || buckets.has(key) ? key : 'overflow';
-      const count = (buckets.get(bucket) ?? 0) + 1; buckets.set(bucket, count);
-      if (count > 6000) return admissionDenied();
+      const refused = lane ? lanes(lane) : peers(address);
+      if (refused) return typeof refused === 'string' ? admissionDenied({ map: 'peer', limiter: refused }) : admissionDenied({ map: refused.map, limiter: refused.limiter }, refused.logged);
     }
     const headers = new Headers(request.headers);
     for (const name of legacyClientIpHeaders) headers.delete(name);
