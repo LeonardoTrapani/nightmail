@@ -1,9 +1,9 @@
-// Pre-merge invariants that broke dev only after merge. Fast and offline except the quarantine issue check.
+// Pre-merge invariants that broke dev only after merge. Offline except for package installation and GitHub metadata checks.
 //   node --import tsx scripts/check-premerge.ts [--base <sha>]
 // --base is the commit this change lands on (the PR's base tip, the merge group's base, or the previous dev tip).
 // Locally it defaults to the merge-base with dev. docs/ci.md explains each failure and how to fix it.
-import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { register } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
@@ -639,6 +639,53 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
   }
   for (const opId of Object.keys(optOut)) if (!seen.has(opId)) fail('Create idempotency', `${opId} in the opt-out list is not a non-internal POST 201 operation. Remove it from api/scripts/check-premerge.ts.`, 'api/scripts/check-premerge.ts');
   if (failed === before) console.log(`Create idempotency: ${covered} POST 201 routes accept Idempotency-Key (${opted} documented opt-outs).`);
+}
+
+// 16. The manually applied MX project: execute its program with Pulumi mocks and its host checks with OS doubles.
+// The registry install is the only step that needs network access. The Rust token tests belong to gateway-work.
+{
+  const mx = new URL('mx-infra/', root), manifest = 'mx-infra/package.json';
+  if (!existsSync(new URL(manifest, root))) {
+    fail('MX infrastructure', 'Cannot find mx-infra/package.json. Restore the project or update this check for its new path.', manifest);
+  } else {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (!['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'BUN_INSTALL_CACHE_DIR'].includes(key)) delete env[key];
+    }
+    const seconds = (start: number) => ((performance.now() - start) / 1000).toFixed(1);
+    const run = (cmd: string, args: string[], optional = false) => {
+      const result = spawnSync(cmd, args, { cwd: mx, env, encoding: 'utf8', maxBuffer: 16 << 20 });
+      if (optional && (result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        console.log('::notice title=MX infrastructure::ShellCheck skipped: shellcheck is not installed.');
+        return;
+      }
+      if (result.stdout) console.log(result.stdout.trimEnd());
+      if (result.stderr) console.error(result.stderr.trimEnd());
+      if (result.error || result.status !== 0)
+        throw new Error(`${cmd} ${args.join(' ')}: ${result.error?.message ?? result.signal ?? 'exit ' + result.status}. See the verifier output above.`);
+    };
+    try {
+      const install = performance.now();
+      run('bun', ['install', '--frozen-lockfile', '--ignore-scripts']);
+      console.log(`MX dependency install: ${seconds(install)}s.`);
+      const suite = performance.now();
+      run('bun', ['run', 'tsc', '--noEmit']);
+      for (const stage of [[], ['--production']]) {
+        run('bun', ['--no-install', 'verify.ts', ...stage]);
+        run('bun', ['--no-install', 'verify.ts', '--on', ...stage]);
+      }
+      run('python3', ['-B', 'verify_host.py']);
+      run('shellcheck', readdirSync(new URL('host/', mx)).filter(f => f.endsWith('.sh')).map(f => 'host/' + f), true);
+      console.log(`MX offline suite: passed in ${seconds(suite)}s.`);
+      if (!base || git('diff', '--name-only', '--no-renames', base, '--', 'mx-infra/')) {
+        const start = performance.now();
+        run('python3', ['-B', 'verify_reversions.py']);
+        console.log(`MX non-Rust reversions: passed in ${seconds(start)}s.`);
+      } else console.log('MX non-Rust reversions: skipped (no mx-infra/ changes against base).');
+    } catch (error) {
+      fail('MX infrastructure', String(error), manifest);
+    }
+  }
 }
 
 if (failed) {

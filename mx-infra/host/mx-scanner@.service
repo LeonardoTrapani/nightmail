@@ -1,0 +1,16 @@
+[Unit]
+Description=MX scanner %i
+Requires=mx-network.service
+After=mx-network.service mx-resolver.service
+PartOf=mx-network.service
+
+[Service]
+ExecStartPre=-/usr/bin/docker rm -f mx-%i
+ExecStart=/opt/nightmail/mx-infra/host/scanner.sh %i
+ExecStop=/usr/bin/docker stop mx-%i
+TimeoutStartSec=0
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,76 @@
+"""Draft-4 model for the private log method. Use the shipper's projection registry, not arbitrary journal JSON."""
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "host"))
+import facts as f
+
+
+def obj(properties, *required):
+    result = {"type":"object", "properties":properties, "additionalProperties":False}
+    if required:
+        result["required"] = list(required)
+    return result
+
+
+def choices(values):
+    return {"enum":sorted(values)}
+
+
+def nullable(schema):
+    return {"anyOf":[schema, {"type":"null"}]}
+
+
+def array(items, limit):
+    return {"type":"array", "items":items, "maxItems":limit}
+
+
+integer = {"type":"integer", "minimum":0}
+number = {"type":"number"}
+boolean = {"type":"boolean"}
+count = nullable(integer)
+tuple_counts = {"type":"object", "patternProperties":{
+    r"^[a-z]+/[2-5][0-9]{2}:[a-z0-9_]+:(written|failed|none)$":integer}, "additionalProperties":False}
+minute = obj({**dict.fromkeys(f.MINUTE,count), "replies":tuple_counts, "closed":boolean,
+              "at":{"type":"string","pattern":r"^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$"}})
+common = {**dict.fromkeys(f.NUMBERS,count), **dict.fromkeys(
+    ("reason","last_rpc_reason","spool_reason","close_reason"),nullable(choices(f.REASONS))),
+    "slot":nullable(choices(["A","B"])), "stage":nullable(choices(f.STAGES)), "write_state":nullable(choices(f.WRITE)),
+    "reply_counts":tuple_counts, "working":boolean, "ready":boolean,
+    "outcome":nullable(choices(f.SCANNED | {"spool failed","no free slot","too large"})),
+    "store_state":nullable(choices("stored exists failed unknown not_stored refused not_attempted".split())),
+    "commit_state":nullable(choices("recorded refused accepted failed unknown zero partial not_recorded not_attempted".split())),
+    "dependency":nullable(choices(["Lookup","Commit","Store","Scanner"])),
+    "verdicts":nullable(obj(dict.fromkeys(("spf","dkim","dmarc","spam","virus"),
+                                         nullable(choices(["PASS","FAIL","GRAY","PROCESSING_FAILED"]))))),
+}
+for key, values in (("check_causes",f.REASONS),("incomplete_stages",f.TIMINGS),("reasons",f.REASONS | f.PROBES)):
+    common[key] = array(choices(values),len(values))
+
+clock = {"clock_error_ms":nullable(number), "ack_clock_known":boolean}
+gauge = obj(dict.fromkeys(f.PROBES | f.BUDGETS | {"sessions","data","checks","commits"},count))
+host = {**clock, "minutes":array(minute,2), "boot_id":{"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "illegal_5xx":integer, "unplanned_restart":boolean, "cert_days":nullable(number),
+        **dict.fromkeys(("used","limit","in_flight"),nullable(gauge)),
+        **dict.fromkeys(("probe_age_s","probe_ms"),{"anyOf":[count,gauge]}),
+        "budgets":obj(dict.fromkeys(f.BUDGETS,obj({"used":count,"limit":count}))),
+        "probe_state":nullable({"anyOf":[obj(dict.fromkeys(f.PROBES,{"enum":[True,False,None,"up","down","unknown","ready","failed"]})),
+                                         choices(f.REASONS | {"ok","store_failed","commit_failed","commit_unreadable",
+                                                 "object_mismatch","object_check_failed","db_write_failed","commit_refused"})]})}
+os_sample = {**clock,"memoryPct":number,"diskPct":number,"at":integer,"clock_warning":integer,
+             **dict.fromkeys(("fd_free","conntrack_free","dnssec_good","dnssec_bogus","signature_age_s"),count)}
+extra = {"MX_HOST":host, "MX_MESSAGE":{**clock,"spamNotScanned":boolean,"scanAttempted":boolean,"commitFailed":boolean},
+         "MX_SPAM_NOT_SCANNED":{"mailScan":boolean},"MX_SPAM_SCAN_UNFINISHED":{"mailScan":boolean}}
+
+# Reference common fields once. Validate the discriminator pair separately so a heartbeat cannot masquerade as an OS tick.
+codes = f.CODES | {"MX_HOST_OS"}
+fields = {**common, **host, **os_sample, **extra["MX_MESSAGE"], "mailScan":boolean,
+          "code":choices(codes), "message":choices(codes)}
+fact = obj(fields,"code","message")
+fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else {})
+                      for key in ({"code","message"} | (set(os_sample) if code == "MX_HOST_OS" else set(common) | set(extra.get(code,{}))))},
+                     "code","message",*(sorted(os_sample) if code == "MX_HOST_OS" else ())) for code in sorted(codes)]
+event = obj({"timestamp":integer, "fact":fact},"timestamp","fact")
+schema = obj({"logEvents":{**array(event,256),"minItems":1}},"logEvents")
+print(json.dumps(schema, sort_keys=True, separators=(",",":")))

@@ -77,7 +77,12 @@ impl Config {
         };
         let api_url = required("MAILGW_MX_API_URL")?;
         ensure!(private(&api_url), invalid("MAILGW_MX_API_URL"));
-        let api_token = required("MAILGW_MX_API_TOKEN")?;
+        let api_token = match optional("MAILGW_MX_API_TOKEN_FILE")? {
+            Some(path) => {
+                fs::read_to_string(path).context("MAILGW_MX_API_TOKEN_FILE can't be read")?
+            }
+            None => required("MAILGW_MX_API_TOKEN")?,
+        };
         ensure!(api_token.len() >= 32, invalid("MAILGW_MX_API_TOKEN"));
         let endpoint = optional("MAILGW_MX_S3_ENDPOINT")?;
         ensure!(
@@ -231,6 +236,19 @@ mod tests {
         assert_eq!(config.spool_bytes, 2 << 30);
         assert_eq!(config.auth_bytes, 256 << 20);
     }
+    #[test]
+    fn token_file_is_read_at_start_and_never_falls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let setting = ("MAILGW_MX_API_TOKEN_FILE", path.to_str().unwrap());
+        let token = "local-file-only-synthetic-token-for-test";
+        fs::write(&path, token).unwrap();
+        let config = read(&[setting, ("MAILGW_MX_API_TOKEN", "")]).unwrap();
+        fs::remove_file(path.as_path()).unwrap();
+        assert_eq!(config.api_token, token);
+        assert_eq!(error(&[setting]), "MAILGW_MX_API_TOKEN_FILE can't be read");
+    }
+
     #[test]
     fn what_is_set_is_used() {
         let config = read(&[

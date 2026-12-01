@@ -1,0 +1,3 @@
+name: nightmail-mx
+description: Standalone inbound SMTP entry, operated by hand
+runtime: bun

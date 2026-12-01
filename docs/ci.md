@@ -75,7 +75,13 @@ Production stays blocked, as before: it deploys only a commit whose dev E2E pass
 
 ## Pre-merge invariants (`build`)
 
-`api/scripts/check-premerge.ts` runs in about five seconds. Run it locally from `api/` with `node --import tsx scripts/check-premerge.ts` (it compares against your merge-base with `dev`). Each failure is an annotation on the PR's Files tab.
+`api/scripts/check-premerge.ts` also runs the manual MX project’s offline suite. Run it locally from `api/` with `node --import tsx scripts/check-premerge.ts` (it compares against your merge-base with `dev`). Each failure is an annotation on the PR's Files tab.
+
+### MX infrastructure
+
+Every `build-work` premerge run installs the frozen `mx-infra/` dependencies, type-checks the project, exercises both stages off and on with Pulumi mocks, and runs the host checks. ShellCheck runs when installed; otherwise the job emits a notice. An MX project change also runs the non-Rust reversions in disposable copies. An ordinary MX-only queue diff without a lockfile change does not select `build-work` on its own. The gateway job runs the Rust config tests.
+
+**Fix:** reproduce from `mx-infra/` with the commands in its README. If a reversion fails, run `python3 -B verify_reversions.py <case-number>` to see which guard or assertion no longer works.
 
 ### E2E coverage
 

@@ -1,0 +1,5 @@
+config:
+  aws:region: us-east-2
+  aws:allowedAccountIds: ['905840579680']
+  nightmail-mx:enabled: false
+  nightmail-mx:entryName: inbound.mx-lab.dev.nightmail.dev

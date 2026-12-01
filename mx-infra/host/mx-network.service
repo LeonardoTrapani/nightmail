@@ -1,0 +1,13 @@
+[Unit]
+Description=MX scanner network and metadata isolation
+Requires=docker.service
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/nightmail/mx-infra/host/network.sh
+
+[Install]
+WantedBy=multi-user.target

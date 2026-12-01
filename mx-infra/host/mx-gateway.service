@@ -1,0 +1,22 @@
+[Unit]
+Description=Nightmail inbound SMTP
+Requires=docker.service mx-network.service
+Wants=mx-resolver.service mx-scanner@clamd.service mx-scanner@rspamd.service
+After=docker.service mx-network.service mx-resolver.service mx-scanner@clamd.service mx-scanner@rspamd.service
+PartOf=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+RuntimeDirectory=mx-gateway
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=-/usr/bin/docker rm -f mx-gateway
+ExecStart=/opt/nightmail/mx-infra/host/gateway.sh
+ExecStartPost=/usr/bin/python3 -I /opt/nightmail/mx-infra/host/sensors.py check-nofile
+ExecStop=/opt/nightmail/mx-infra/host/stop.sh
+TimeoutStopSec=125
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
