@@ -9,11 +9,50 @@ import smtplib
 import sys
 import time
 import tempfile
+import urllib.error
 import runpy
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 host = Path(__file__).parent / "host"
+def split_heartbeat():
+    sys.path.insert(0, str(host.resolve()))
+    import ship
+    with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
+        ship.STATE, ship.PLANNED = Path(d)/"cursor", Path(d)/"planned"
+        stamp = str(time.time_ns()//1000)
+        def row(cursor, message, **more):
+            return json.dumps({"__CURSOR":str(cursor),"__REALTIME_TIMESTAMP":stamp,"MESSAGE":message,**more}).encode()+b"\n"
+        raw = sys.stdin.buffer.read()
+        chunk = 16384
+        assert len(raw) > chunk
+        parts = []
+        for i,start in enumerate(range(0,len(raw),chunk)):
+            last = start+chunk >= len(raw)
+            meta = {"CONTAINER_PARTIAL_ID":"beat","CONTAINER_PARTIAL_ORDINAL":str(i+1),"CONTAINER_PARTIAL_LAST":str(last).lower()}
+            if not last:
+                meta["CONTAINER_PARTIAL_MESSAGE"] = "true"
+            parts.append(row(256+i,raw[start:start+chunk].decode(),**meta))
+        proc = spawn.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+        reader = ship.JournalReader()
+        with patch.object(ship,"publish") as sent:
+            proc.stdout = io.BytesIO(b"".join(row(i,"{}") for i in range(1,256))+parts[0])
+            assert ship.batch("unused",reader=reader) == 256
+            assert json.loads(ship.STATE.read_text())["cursor"] == "255", "checkpoint inside a fragment"
+            sent.assert_not_called()
+            proc.stdout = io.BytesIO(b"".join(parts[1:]))
+            ship.batch("unused",reader=reader)
+            assert "--after-cursor" in spawn.call_args.args[0] and "256" in spawn.call_args.args[0]
+            assert sent.call_count == 1, "split heartbeat never delivered"
+            print(json.dumps(sent.call_args.args[1][0]["fact"]))
+            assert json.loads(ship.STATE.read_text())["cursor"] == str(255+len(parts))
+
+
+if sys.argv[1:] == ["--split-heartbeat"]:
+    split_heartbeat()
+    sys.exit(0)
+
 # Independent Python processes must generate identical deployment inputs (including a saved audit plan).
 def intake_schema(seed):
     return subprocess.check_output([sys.executable,"-B",str(host.parent/"intake.py")],
@@ -66,7 +105,12 @@ for code in ("MX_SPAM_NOT_SCANNED","MX_SPAM_SCAN_UNFINISHED"):
 assert project({"code":"MX_MESSAGE","verdicts":{"spam":"PROCESSING_FAILED"}})["spamNotScanned"] is True
 assert "spamNotScanned" not in project({"code":"MX_MESSAGE","verdicts":{"spam":"GRAY"}})
 assert project({"code":"MX_MESSAGE","commit_state":"refused","commit_tries":1})["commitFailed"] is True
-assert "commitFailed" not in project({"code":"MX_MESSAGE","commit_state":"recorded","commit_tries":1})
+legacy_attempt = {"message":"MX_MESSAGE","commit_tries":1,"reason":"commit_timeout"}
+assert project(legacy_attempt).get("commitFailed") is True, "legacy commit attempt without a state must signal failure"
+for success in ("accepted","recorded","partial"):
+    assert "commitFailed" not in project({**legacy_attempt,"commit_state":success})
+for tries in (None,0,-1,True,2**32):
+    assert "commitFailed" not in project({**legacy_attempt,"commit_tries":tries})
 
 legal = "rcpt/550:unclaimed:written"
 illegal = "rcpt/550:db_unavailable:written"
@@ -134,7 +178,7 @@ with tempfile.TemporaryDirectory() as d:
             raise AssertionError("retry a transport failure")
         assert json.loads(state.read_text()) == saved
 
-# A byte-limited batch leaves the first unsent cursor for the following read.
+# A byte-limited page is sent in multiple acknowledged batches.
 with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
     state = Path(d)/"cursor"
     with patch.dict(ship["batch"].__globals__, {"STATE":state,"PLANNED":Path(d)/"marker","publish":MagicMock(),"MAX_BATCH":135}):
@@ -143,10 +187,104 @@ with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
         rows = [json.dumps({"__CURSOR":str(i),"__REALTIME_TIMESTAMP":str(time.time_ns()//1000),
                             "MESSAGE":json.dumps({"message":"MX_DEPENDENCY","working":False})}) for i in range(2)]
         proc.stdout = io.BytesIO("\n".join(rows).encode())
-        assert ship["batch"]("unused") == 1 and json.loads(state.read_text())["cursor"] == "0"
-        proc.stdout = io.BytesIO(rows[1].encode())
-        assert ship["batch"]("unused") == 1 and json.loads(state.read_text())["cursor"] == "1"
+        assert ship["batch"]("unused") == 2 and json.loads(state.read_text())["cursor"] == "1"
+        assert [len(call.args[1]) for call in ship["batch"].__globals__["publish"].call_args_list] == [1,1]
         assert "--all" in spawn.call_args.args[0]
+
+# A partial which grows beyond the cap never parses a trailing fragment as a standalone row.
+reader = ship["JournalReader"]()
+part = {"CONTAINER_PARTIAL_ID":"abc","CONTAINER_PARTIAL_ORDINAL":"1","CONTAINER_PARTIAL_MESSAGE":"true"}
+with patch.dict(ship["batch"].__globals__, {"MAX_BATCH":8}):
+    assert reader.message({**part,"MESSAGE":"12345678"}) is None
+    assert reader.message({**part,"CONTAINER_PARTIAL_ORDINAL":"2","CONTAINER_PARTIAL_LAST":"true","MESSAGE":"9"}) is None, "partial reassembly exceeded byte limit"
+    assert reader.loss == {"other":1}, "oversized partial not counted"
+    assert reader.message({**part,"MESSAGE":"123"}) is None
+    assert reader.message({**part,"CONTAINER_PARTIAL_ORDINAL":"3","CONTAINER_PARTIAL_LAST":"true","MESSAGE":"4"}) is None
+    assert reader.loss == {"other":2}, "missing fragment not counted"
+
+# A bad projection or validator-rejected row cannot pin its good neighbours. Loss is
+# atomic with the cursor and survives a shipper restart and an unacknowledged OS tick.
+with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
+    state = Path(d)/"cursor"
+    delivered = []
+    def endpoint(url, records):
+        if any(r["fact"]["code"] == "MX_STORE_FAILED" for r in records):
+            raise urllib.error.HTTPError(url,400,"Bad Request",{},io.BytesIO(b'{"message":"Invalid request body"}'))
+        delivered.extend(r["fact"] for r in records)
+    # Authorization or throttling can also surface as HTTP 400 through the integration.
+    with patch.dict(ship["batch"].__globals__, {"publish":MagicMock(side_effect=urllib.error.HTTPError(
+            "unused",400,"Bad Request",{},io.BytesIO(b'{"__type":"ThrottlingException"}')))}):
+        try:
+            ship["deliver"]("unused", [ship["envelope"](1, {"code":"MX_HOST"})], {})
+        except urllib.error.HTTPError:
+            pass
+        else:
+            raise AssertionError("an ambiguous downstream error must retry")
+    events = [{"code":"MX_DEPENDENCY"},{"code":"MX_MESSAGE","v":2},{"code":"MX_STORE_FAILED"},
+              {"code":"MX_HOST","v":1},{"code":"MX_SESSION","v":1,"id":"probe"},{"code":"MX_DEPENDENCY"}]
+    rows = [json.dumps({"__CURSOR":str(i),"__REALTIME_TIMESTAMP":str(time.time_ns()//1000),"MESSAGE":json.dumps(e)}) for i,e in enumerate(events)]
+    with patch.dict(ship["batch"].__globals__, {"STATE":state,"PLANNED":Path(d)/"marker","publish":endpoint}):
+        proc = spawn.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+        proc.stdout = io.BytesIO("\n".join(rows).encode())
+        assert ship["batch"]("unused") == len(events)
+        saved = json.loads(state.read_text())
+        assert [f["code"] for f in delivered] == ["MX_DEPENDENCY"]*2, "validator must isolate one bad row"
+        assert saved["cursor"] == "5" and saved["projection_loss"] == {"MX_STORE_FAILED":1,"MX_HOST":1,"MX_MESSAGE":1}, "persist losses with cursor"
+        with patch.dict(ship["batch"].__globals__, {"publish":MagicMock(side_effect=OSError("transient"))}):
+            try:
+                ship["publish_sample"]("unused", {"code":"MX_HOST_OS","at":1})
+            except OSError:
+                pass
+            else:
+                raise AssertionError("retry OS tick")
+        assert json.loads(state.read_text()) == saved
+        ship["publish_sample"]("unused", {"code":"MX_HOST_OS","at":2})
+        ship["publish_sample"]("unused", {"code":"MX_HOST_OS","at":3})
+        assert delivered[-2]["projection_loss"] == saved["projection_loss"] and delivered[-2]["projection_loss_total"] == 3, "OS tick must report per-type losses"
+        assert delivered[-1]["projection_loss_total"] == 0 and json.loads(state.read_text())["cursor"] == "5"
+
+# Keep one slot's Docker line open while unrelated records arrive on the other stream.
+# The OS tick drains losses before a final fragment exists, including after a replay.
+with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
+    state = Path(d)/"cursor"
+    proc = spawn.return_value.__enter__.return_value
+    proc.wait.return_value = 0
+    stamp = str(time.time_ns()//1000)
+    def page(reader, rows):
+        entries = [{**row,"__CURSOR":str(cursor),"__REALTIME_TIMESTAMP":stamp} for cursor,row in rows]
+        proc.stdout = io.BytesIO(b"\n".join(json.dumps(e).encode() for e in entries))
+        assert ship["batch"]("unused", reader=reader) == len(entries)
+    def tick():
+        sample = {"code":"MX_HOST_OS","at":1}
+        ship["publish_sample"]("unused", sample)
+        return sample["projection_loss"]
+    with patch.dict(ship["batch"].__globals__, {"STATE":state, "PLANNED":Path(d)/"marker",
+                                               "publish":MagicMock(), "MAX_FRAGMENT_ROWS":3, "MAX_BATCH":8}):
+        reader = ship["JournalReader"]()
+        opening = [(1,{**part,"MESSAGE":"1234"}), (2,{"PRIORITY":"3","MESSAGE":'{"code":"MX_MESSAGE","v":2}'})]
+        page(reader, opening)
+        assert tick() == {"MX_MESSAGE":1}, "unfinished fragment must not hold back projection loss"
+        assert "cursor" not in json.loads(state.read_text()), "partial-only progress cannot create a delivery cursor"
+
+        # Restart after the tick: the counted prefix is replayed, but not reported twice.
+        reader = ship["JournalReader"]()
+        page(reader, opening)
+        assert tick() == {}, "replayed partial span must not repeat reported losses"
+        page(reader, [(3,{"PRIORITY":"3","MESSAGE":"{}"}),(4,{"PRIORITY":"3","MESSAGE":"{}"})])
+        assert tick() == {"other":1}, "expire a partial even when only the other stream advances"
+        final = {**part,"CONTAINER_PARTIAL_LAST":"true","CONTAINER_PARTIAL_ORDINAL":"2","MESSAGE":"{}"}
+        page(reader, [(5,final)])
+        assert tick() == {}, "a discarded fragment must not be counted again at LAST"
+        assert json.loads(state.read_text()) == {"cursor":"5","micros":int(stamp),"gateway":{}}
+
+        page(reader, [(6,{**part,"MESSAGE":"12345678"}),(7,{**part,"CONTAINER_PARTIAL_ORDINAL":"2","MESSAGE":"9"})])
+        assert tick() == {"other":1}, "count an oversized fragment immediately, before LAST"
+        assert json.loads(state.read_text())["cursor"] == "5"
+        page(reader, [(8,{**part,"CONTAINER_PARTIAL_ORDINAL":"3","MESSAGE":"x"}),(9,{"PRIORITY":"3","MESSAGE":"{}"})])
+        page(reader, [(10,{**final,"CONTAINER_PARTIAL_ORDINAL":"4"})])
+        assert tick() == {}, "a discarded fragment must not be counted again at expiry or LAST"
+        assert json.loads(state.read_text())["cursor"] == "10"
 
 # Two OS ticks trigger one warning; a good tick clears it without an SMTP request.
 with patch.object(Path,"read_text",return_value="https://example.invalid/"), patch("time.monotonic",side_effect=range(0,500,31)), \

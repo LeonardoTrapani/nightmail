@@ -337,7 +337,9 @@ if (incident) {
   const os = {timestamp:124,fact:{message:"MX_HOST_OS",code:"MX_HOST_OS",fd_free:32760,clock_error_ms:null,ack_clock_known:false,
     at:124,clock_warning:1,memoryPct:35,diskPct:12,dnssec_good:1,dnssec_bogus:1,conntrack_free:5000,signature_age_s:60}};
   const valid = (logEvents: unknown[]) => checker.validate({logEvents},schema).valid;
-  assert.ok(valid([sample,os]));
+  const withLoss = (projection_loss: Record<string,number>) => ({...os,fact:{...os.fact,projection_loss,projection_loss_total:3}});
+  assert.ok(valid([sample,os,withLoss({MX_MESSAGE:2,other:1})]),"intake must accept old and new OS ticks");
+  assert.ok(!valid([withLoss({unregistered:1})]) && !valid([withLoss({MX_SESSION:-1})]),"loss vocabulary and counts must be bounded");
   for (const bad of [[],Array(257).fill(sample),[{message:"raw",timestamp:1}],[{...sample,timestamp:"123"}],[{timestamp:1,fact:{code:"MX_HOST_OS",message:"MX_HOST_OS"}}],
     [{...sample,fact:{...sample.fact,raw:"private"}}],[{...os,fact:{...os.fact,message:"MX_HOST"}}],
     [{...sample,fact:{...sample.fact,minutes:[{replies:{"raw address":3}}]}}]]) assert.equal(valid(bad),false);
@@ -415,6 +417,10 @@ if (incident) {
       assert.equal(g.metricTransformation.value,"$."+field);
     }
   }
+  const loss = alarms.find(a => a.metricName === "ProjectionLoss");
+  assert.deepEqual([loss?.statistic,loss?.threshold,loss?.period,loss?.evaluationPeriods],["Sum",1,60,1],"projection loss must page on increase");
+  assert.deepEqual(patterns("ProjectionLoss"),Array(2).fill('{ $.code = "MX_HOST_OS" && $.projection_loss_total >= 1 }'));
+  assert.ok(filters.filter(f => f.metricTransformation.name === "ProjectionLoss").every(f => f.metricTransformation.value === "$.projection_loss_total"));
   const illegal = alarms.find(a => a.metricName === "Illegal5xx");
   assert.deepEqual([illegal.statistic, illegal.threshold], ["Maximum",1]);
   assert.deepEqual(patterns("Illegal5xx"),Array(2).fill('{ $.code = "MX_HOST" && $.illegal_5xx >= 1 }'));
@@ -423,8 +429,8 @@ if (incident) {
   assert.deepEqual(patterns("UnplannedRestart"),Array(2).fill('{ $.code = "MX_HOST" && $.unplanned_restart IS TRUE }'));
   assert.ok(patterns("SpamNotScanned").every(p => ["MX_SPAM_SCAN_UNFINISHED","mailScan","spamNotScanned"].every(k => p.includes(k))));
   assert.ok(patterns("CommitFailed").every(p => p.includes("commitFailed")));
-  assert.equal(new Set(filters.map(f => f.metricTransformation.name)).size,27);
-  assert.equal(alarms.length,21);
+  assert.equal(new Set(filters.map(f => f.metricTransformation.name)).size,28);
+  assert.equal(alarms.length,22);
   const skipped = alarms.find(a => a.name.endsWith("SpamNotScanned"));
   assert.equal(skipped.threshold, 2);
   assert.ok(skipped.metricQueries.some((q:any) => q.expression?.includes("errors >= 3")));

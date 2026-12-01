@@ -79,7 +79,7 @@ Production stays blocked, as before: it deploys only a commit whose dev E2E pass
 
 ### MX infrastructure
 
-Every `build-work` premerge run installs the frozen `mx-infra/` dependencies, type-checks the project, exercises both stages off and on with Pulumi mocks, and runs the host checks. ShellCheck runs when installed; otherwise the job emits a notice. An MX project change also runs the non-Rust reversions in disposable copies. An ordinary MX-only queue diff without a lockfile change does not select `build-work` on its own. The gateway job runs the Rust config tests.
+Every `build-work` premerge run installs the frozen `mx-infra/` dependencies, type-checks the project, exercises both stages off and on with Pulumi mocks, and runs the host checks. It also compares the working-tree gateway record schema with the deployed intake model in both directions and sends complete examples through the journal projection. ShellCheck runs when installed; otherwise the job emits a notice. An MX project change also runs the non-Rust reversions in disposable copies. An ordinary MX-only queue diff without a lockfile change does not select `build-work` on its own. The gateway job runs the Rust config tests.
 
 **Fix:** reproduce from `mx-infra/` with the commands in its README. If a reversion fails, run `python3 -B verify_reversions.py <case-number>` to see which guard or assertion no longer works.
 

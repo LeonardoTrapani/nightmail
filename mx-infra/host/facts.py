@@ -1,6 +1,8 @@
 """Bounded projection of the gateway's v1 wire registry. Unknown strings never leave the host."""
 import re
 
+from record_model import ATTEMPT_FIELDS, U32, RECORDS, REASONS as WIRE_REASONS, project_value
+
 PERMANENT = {
     ("command",500): "line_long line_discard_limit line_ending syntax_control syntax_verb syntax_helo syntax_args",
     ("mail",500): "syntax_mail", ("rcpt",500): "syntax_rcpt", ("command",502): "unsupported_command",
@@ -37,7 +39,7 @@ CODES = set("""MX_SESSION MX_MESSAGE MX_HOST MX_DEPENDENCY MX_SPAM_NOT_SCANNED M
 MX_SCAN_FAILED MX_STORE_FAILED MX_COMMIT_TOO_LARGE MX_DRAIN_CUT_OFF""".split())
 SCANNED = {"accepted", "not_recorded", "commit failed", "commit too large", "checks unavailable", "not stored", "refused", "virus"}
 TIMINGS = set("connect greeting tls_wait tls mail rcpt data eod slot checks spf dkim dmarc rspamd clamd ask store commit reply mail_to_250 dot_to_250 connect_to_250 session".split())
-NUMBERS = set("""v seq open size commands mail_n rcpt_n data_n accepted_n rcpt_kept body_bytes store_tries commit_tries
+NUMBERS = set("""seq open size commands mail_n rcpt_n data_n accepted_n rcpt_kept body_bytes
 session reply_class reply_code uptime_s config_version config_age_s""".split()) | {t+"_ms" for t in TIMINGS}
 BUDGETS = set("connections spool_bytes check_slots auth_bytes handshakes rss_bytes filesystem_bytes filesystem_inodes arriving_bytes".split())
 PROBES = set("lookup commit recording store scanner clamd rspamd resolver dns draining".split())
@@ -55,26 +57,70 @@ def fields(d, keys):
 def illegal(stage, code, reason):
     return type(code) is int and 500 <= code <= 599 and not one(reason, PERMANENT.get((stage, code), "").split())
 
-def counts(d):
+def counts(d, registry=REASONS):
     safe, bad = {}, 0
     for k, v in d.items():
-        if not integer(v) or not v:
+        if type(v) is not int or not 0 < v < 2**64:
             continue
         match = re.fullmatch(r"([^/:]*)/([2-5][0-9]{2}):([^:]*):([^:]*)", k)
         if not match:
             continue
         stage, code, reason, written = match.groups()
-        if illegal(stage, int(code), reason):
+        if illegal(stage, int(code), reason) or (code.startswith("5") and reason not in registry):
             bad += v
-        if stage in STAGES and reason in REASONS and written in WRITE:
+        if stage in STAGES and reason in registry and written in WRITE:
             safe[k] = v
     return safe, bad
 
-def project(event):
+# F1 can return an official-virus refusal before populating verdicts. These are the
+# rspamd causes that produce PROCESSING_FAILED; connection failures have their own alarm.
+RSPAMD_NOT_SCANNED = set("rspamd_skipped rspamd_error rspamd_oversize rspamd_unreadable rspamd_soft_reject rspamd_action".split())
+
+
+def message_signals(result):
+    spam = (result.get("verdicts") or {}).get("spam")
+    skipped = spam == "PROCESSING_FAILED" or not RSPAMD_NOT_SCANNED.isdisjoint(result.get("check_causes", ()))
+    if skipped or result.get("outcome") in SCANNED or result.get("checks_ms") is not None or spam is not None:
+        result["scanAttempted"] = True
+    if skipped:
+        result["spamNotScanned"] = True
+    state = result.get("commit_state")
+    # Both projections bound non-null tries to u32. The wire uses "recorded"; the legacy model also accepts "accepted" and "partial".
+    attempted = (result.get("commit_tries") or 0) > 0
+    unconfirmed_attempt = attempted and state not in ("recorded","accepted","partial")
+    if state in ("refused","zero","unknown","failed","not_recorded") or unconfirmed_attempt or result.get("reason") == "commit_encode":
+        result["commitFailed"] = True
+
+def count_loss(loss, code, amount=1):
+    key = code if isinstance(code, str) and code in CODES else "other"
+    loss[key] = min(2**53-1, loss.get(key, 0) + amount)
+
+def project(event, losses=None):
     code = event.get("code", event.get("message"))
     if not one(code, CODES) or event.get("id") == "probe" or event.get("probe") is True:
         return None
+    if code in RECORDS and ("v" in event or {"timestamp","level","boot_id","seq"} <= event.keys()):
+        try:
+            result = project_value(event, RECORDS[code])
+        except (KeyError, ValueError):
+            if losses is not None:
+                count_loss(losses, code)
+            # Never fall back to the partial legacy projection on a malformed wire record.
+            return None
+        result["message"] = code
+        if code == "MX_MESSAGE":
+            message_signals(result)
+        elif code == "MX_HOST":
+            # Include unexpected permanent reasons in the alarm count without exporting their text.
+            result["illegal_5xx"] = max(counts(bucket["replies"], WIRE_REASONS)[1] for bucket in event["minutes"])
+        return result
+
     result = {"code": code, "message": code, **fields(event, NUMBERS)}
+    for key in ATTEMPT_FIELDS:
+        if key in event:
+            value = event[key]
+            if value is None or type(value) is int and 0 <= value <= U32["maximum"]:
+                result[key] = value
     # Older scanner diagnostics identify the message; newer unlabelled diagnostics can be probes.
     if code in {"MX_SPAM_NOT_SCANNED","MX_SPAM_SCAN_UNFINISHED"} and event.get("id"):
         result["mailScan"] = True
@@ -102,14 +148,7 @@ def project(event):
     if verdicts is None and "verdicts" in event:
         result["verdicts"] = None
     if code == "MX_MESSAGE":
-        spam = (result.get("verdicts") or {}).get("spam")
-        if result.get("outcome") in SCANNED or result.get("checks_ms") is not None or spam is not None:
-            result["scanAttempted"] = True
-        if spam == "PROCESSING_FAILED":
-            result["spamNotScanned"] = True
-        if (integer(result.get("commit_tries")) and result["commit_tries"] > 0 and result.get("commit_state") not in ("accepted","recorded","partial")
-                or result.get("reason") == "commit_encode"):
-            result["commitFailed"] = True
+        message_signals(result)
     if code != "MX_HOST":
         return result
     boot = event.get("boot_id")

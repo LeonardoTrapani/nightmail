@@ -675,6 +675,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
         run('bun', ['--no-install', 'verify.ts', '--on', ...stage]);
       }
       run('python3', ['-B', 'verify_host.py']);
+      run('bun', ['--no-install', 'verify_records.ts']);
       run('shellcheck', readdirSync(new URL('host/', mx)).filter(f => f.endsWith('.sh')).map(f => 'host/' + f), true);
       console.log(`MX offline suite: passed in ${seconds(suite)}s.`);
       if (!base || git('diff', '--name-only', '--no-renames', base, '--', 'mx-infra/')) {
