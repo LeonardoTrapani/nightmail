@@ -9,10 +9,9 @@
 .app-shell--compact .sinbox-chat__column { max-width: none; padding-inline: var(--page-pad); }
 .sinbox-raised { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); --color-well: var(--color-surface); }
 
-/* The header: back, who (opens Details) and where it stands, then Details, Done and the menu. On a wide window back sits
-   in the margin, so who lines up with the thread. On a phone who is two lines with a chevron, and Details is that tap. */
+/* The header: back, who (opens Details) and where it stands, then Details, Done and the menu, all inside the thread's
+   column at every width. On a phone who is two lines with a chevron, and Details is that tap. */
 .sinbox-chat__header { display: flex; flex: none; align-items: center; gap: var(--space-12); min-width: 0; padding-block: var(--space-12); }
-@media (min-width: 1080px) { .app-shell:not(.app-shell--compact) .sinbox-chat__header > :first-child { margin-left: calc(-1 * (var(--control-height) + var(--space-12))); } }
 .sinbox-chat__who { display: flex; flex: 1 1 auto; align-items: center; gap: var(--space-12); min-width: 0; padding: 0; border: 0; background: none; color: var(--color-text); font: inherit; text-align: left; cursor: pointer; }
 .sinbox-chat__who:disabled { cursor: default; }
 /* One line's height, loaded or not (the skeleton's bar is shorter than the name). */
@@ -38,14 +37,16 @@
   -webkit-mask-image: linear-gradient(to bottom, transparent, #000 var(--space-16), #000 calc(100% - var(--space-16)), transparent); mask-image: linear-gradient(to bottom, transparent, #000 var(--space-16), #000 calc(100% - var(--space-16)), transparent); }
 .sinbox-chat__scroll > .ui-loading-layout { display: contents; }
 .sinbox-chat__thread { display: flex; flex-direction: column; min-height: 100%; padding-block: var(--space-16) var(--space-24); }
-/* An email's subject is part of what was said: it heads the thread. */
-.sinbox-chat__subject { margin: 0 0 var(--space-16); font-size: var(--text-lg); line-height: var(--leading-lg); font-weight: var(--font-weight-semibold); text-align: center; text-wrap: balance; overflow-wrap: anywhere; }
+/* An email's subject heads the thread, quietly, on one line (the whole of it in its tooltip). */
+.sinbox-chat__subject { margin: 0 0 var(--space-8); overflow: hidden; color: var(--color-muted); font-size: var(--text-section); line-height: var(--leading-section); font-weight: var(--font-weight-medium); text-align: center; text-overflow: ellipsis; white-space: nowrap; }
 .sinbox-chat__day { display: flex; justify-content: center; margin: 0; padding: var(--space-16) 0 var(--space-8); color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); }
 .sinbox-chat__event { display: flex; justify-content: center; margin: 0; padding: var(--space-8) var(--space-24); color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); text-align: center; }
 .sinbox-chat__event { text-wrap: balance; }
 /* A proposal waiting for approval: one centred line with a mark, since it needs a decision. */
 .sinbox-chat__proposal { margin: 0; padding: var(--space-8) var(--space-24); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); text-align: center; text-wrap: balance; }
 .sinbox-chat__proposal > span { display: inline-block; width: 6px; height: 6px; margin-right: var(--space-8); border-radius: 50%; background: var(--color-warning-marker); vertical-align: 1px; }
+/* An automatic email the support platform sent (the sign-in email and its siblings): an event's quiet line, with its time. */
+.sinbox-chat__auto { margin: 0; padding: var(--space-8) var(--space-24); color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); text-align: center; text-wrap: balance; }
 .sinbox-chat__empty { margin: auto; padding: var(--space-40) 0; color: var(--color-faint); font-size: var(--text-md); text-align: center; }
 .sinbox-chat__time { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
@@ -54,7 +55,7 @@
 .sinbox-msg { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-6); min-width: 0; }
 .sinbox-msg + .sinbox-msg { margin-top: var(--space-6); }
 .sinbox-msg[data-first]:not(:first-child) { margin-top: var(--space-20); }
-:is(.sinbox-chat__event, .sinbox-chat__day, .sinbox-chat__proposal, .sinbox-chat__subject) + .sinbox-msg[data-first] { margin-top: var(--space-8); }
+:is(.sinbox-chat__event, .sinbox-chat__day, .sinbox-chat__proposal, .sinbox-chat__auto, .sinbox-chat__subject) + .sinbox-msg[data-first] { margin-top: var(--space-8); }
 .sinbox-msg[data-pending] { opacity: .7; }
 .sinbox-msg__meta { display: flex; align-items: center; gap: var(--space-8); min-width: 0; max-width: 100%; margin: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .sinbox-mark { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--color-chip); color: var(--color-text); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 1; }

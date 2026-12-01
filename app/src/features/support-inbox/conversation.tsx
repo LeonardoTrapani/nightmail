@@ -21,8 +21,9 @@ import './conversation.css'
 // One support conversation (/support/:id), as a chat: one column, the newest message at the bottom and the reply box
 // docked under it, always in view (above the tab bar and the keyboard on a phone). The customer's words are bubbles;
 // ours (the agent's and staff's) are plain text under a small mark and name; a note or the agent's held answer is a card.
-// Events are quiet centred lines, days are separated, and a message's time sits beside its name. The customer's details
-// and the agent's summary are behind Details (a panel from the right, a sheet on a phone).
+// Events and the automatic emails the support platform sent are quiet centred lines, days are separated, and a message's
+// time sits beside its name. The customer's details and the agent's summary are behind Details (a panel from the right, a
+// sheet on a phone).
 
 /** The conversations around this one, in the list it was opened from. One that left the list (marked done, answered) keeps its place, so j and k still go on from it. */
 function useNeighbors(id: string, rows: SupportConversation[]) {
@@ -159,7 +160,8 @@ function ApprovalPrompt({ conversationId, canAct }: { conversationId: string; ca
 type Role = 'customer' | 'agent' | 'staff' | 'note' | 'draft'
 /** `filedNext`: the next message of its run was filed too, and carries the run's one Filed mark. */
 type ChatMessage = { type: 'message'; key: string; m: SupportMessage; role: Role; author: string; first: boolean; last: boolean; filedNext?: boolean }
-type ChatRow = { type: 'day'; key: string; label: string } | { type: 'proposal'; key: string; at: string; text: string } | ChatMessage
+/** A proposal waiting for approval, or an automatic email the support platform sent by itself: one quiet line each. */
+type ChatRow = { type: 'day'; key: string; label: string } | { type: 'proposal'; key: string; at: string; text: string } | { type: 'automatic'; key: string; at: string; text: string } | ChatMessage
 
 const day = (iso: string) => new Date(iso).toISOString().slice(0, 10)
 const dayFormat = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
@@ -180,6 +182,28 @@ const Mark = ({ name, agent }: { name: string; agent: boolean }) => <span classN
  *  conversation; its records (a choice they made, an email it won't answer yet, an agent report's provenance) are
  *  Activity. */
 const toCustomer = (m: SupportMessage) => m.author === 'system' && (m.kind === 'notice' || m.kind === 'waiting')
+/**
+ * The fixed emails the support platform sends by itself (support/src/conversation/state.ts FIXED), as it records them
+ * (FIXED_LABEL, the same words in every stored conversation), in plain words: what the customer was told.
+ */
+const automaticWords: Record<string, string> = {
+  'Sent the sign-in reply': 'asked them to sign in',
+  'Sent the sign-in-and-Help reply': 'asked them to sign in and use Help',
+  'Sent the access-changed reply': 'told them their account access changed',
+  'Sent the busy reply': 'said the team will reply',
+  'Sent the decline reply': 'said we can’t help with this',
+}
+/** One of those, or any other record of what the platform sent an email conversation by itself (shown as it is). A
+ *  chat's notices are the sentences the customer read in their chat, so they stay messages. */
+const automatic = (m: SupportMessage, c: SupportConversation) => toCustomer(m) && (Object.hasOwn(automaticWords, m.text.trim()) || c.channel !== 'chat')
+const automaticText = (m: SupportMessage) => Object.hasOwn(automaticWords, m.text.trim()) ? `Automatic email: ${automaticWords[m.text.trim()]}` : m.text
+const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
+/** An email's subject that is only the opening of its first message (an agent's report answered by email takes its first
+ *  200 characters): heading the thread with it would say the same words twice. */
+function repeatsOpening(subject: string, detail: SupportDetail) {
+  const first = detail.earlierMessages ? undefined : detail.messages.find(m => m.author === 'customer'), words = squash(subject).replace(/(…|\.\.\.)$/, '')
+  return Boolean(first && words && [first.text, first.email?.text ?? ''].some(text => squash(text).startsWith(words)))
+}
 /** The agent filed again on a conversation that has its ticket (support/src/conversation.ts): a note in the thread, from the AI. */
 const ticketNote = (m: SupportMessage) => m.author === 'system' && m.kind === 'ticket_note'
 function describe(m: SupportMessage, c: SupportConversation) {
@@ -214,7 +238,9 @@ function chatRows(detail: SupportDetail): ChatRow[] {
   for (const entry of entries) {
     if (days && day(entry.at) !== lastDay) { lastDay = day(entry.at); rows.push({ type: 'day', key: `day:${lastDay}`, label: dayLabel(entry.at) }); previous = null }
     if (entry.event) { rows.push({ type: 'proposal', key: entry.key, at: entry.at, text: `Waiting for approval: ${sentenceCase(String(entry.event.details.label ?? 'a change'))}` }); previous = null; continue }
-    const m = entry.message!, { author, role } = describe(m, c)
+    const m = entry.message!
+    if (automatic(m, c)) { rows.push({ type: 'automatic', key: entry.key, at: m.at, text: automaticText(m) }); previous = null; continue }
+    const { author, role } = describe(m, c)
     const row: ChatMessage = { type: 'message', key: entry.key, m, role, author, first: true, last: true }
     if (previous && previous.author === author && previous.role === role && !previous.m.staff?.viaAgent === !m.staff?.viaAgent && role !== 'draft' && !m.email && !previous.m.email && Date.parse(m.at) - Date.parse(previous.m.at) < GROUP_MS) { previous.last = false; row.first = false; previous.filedNext = m.kind === 'filed' && previous.m.kind === 'filed' }
     rows.push(row)
@@ -265,10 +291,11 @@ function Thread({ detail, canAct, actions, composer, onConfirm }: { detail: Supp
   return <>
     <div className="sinbox-chat__scroll" ref={scroller}>
       <div className="sinbox-chat__column sinbox-chat__thread" ref={content}>
-        {c.channel === 'email' && c.subject && <p className="sinbox-chat__subject">{c.subject}</p>}
+        {c.channel === 'email' && c.subject && !repeatsOpening(c.subject, detail) && <p className="sinbox-chat__subject" title={c.subject}>{c.subject}</p>}
         {detail.earlierMessages > 0 && <p className="sinbox-chat__event">{number(detail.earlierMessages)} earlier {detail.earlierMessages === 1 ? 'message isn’t' : 'messages aren’t'} shown.</p>}
         {rows.map(row => row.type === 'day' ? <p key={row.key} className="sinbox-chat__day">{row.label}</p>
           : row.type === 'proposal' ? <p key={row.key} className="sinbox-chat__proposal"><span aria-hidden="true" />{row.text} · <Time at={row.at} /></p>
+          : row.type === 'automatic' ? <p key={row.key} className="sinbox-chat__auto">{row.text} · <Time at={row.at} /></p>
           : <Message key={row.key} row={row} c={c} canAct={canAct} actions={actions} onEdit={edit} />)}
         {!rows.some(row => row.type === 'message') && <p className="sinbox-chat__empty">No messages yet</p>}
       </div>
