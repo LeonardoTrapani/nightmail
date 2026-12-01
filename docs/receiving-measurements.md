@@ -1,5 +1,22 @@
 # Receiving audit fix: measurements and release evidence
 
+## Single-message filing on default PostgreSQL
+
+PostgreSQL 17.11 (Alpine arm64) used its default JIT threshold of 100,000, with LLVM available. The Node API took alternating SES-shaped notifications and signed MX commits, claimed each job immediately and read the message through the customer API. Each arm started with 200 synthetic messages across four inboxes; 25 measured ~10 KiB messages per source followed one warm-up. Storage was in memory. Times below are nearest-rank p50 / p95 / p99 in milliseconds, with p99 the sample maximum.
+
+| Mailbox / source | Filing hold before | Filing hold with 611 | Receipt → GET before | Receipt → GET with 611 |
+|---|---:|---:|---:|---:|
+| Plain / SES | 2.7 / 7.7 / 7.9 | 3.0 / 7.4 / 8.1 | 11.8 / 17.5 / 18.6 | 12.0 / 16.5 / 17.9 |
+| Plain / signed MX | 2.8 / 8.0 / 8.4 | 2.9 / 7.4 / 8.1 | 11.7 / 18.0 / 18.1 | 11.6 / 15.9 / 16.9 |
+| Routed / SES | 230.6 / 244.0 / 244.5 | 2.9 / 7.1 / 7.4 | 241.2 / 254.4 / 254.8 | 11.5 / 16.5 / 17.9 |
+| Routed / signed MX | 231.2 / 242.3 / 242.6 | 2.8 / 7.3 / 7.9 | 240.7 / 251.8 / 252.3 | 11.5 / 17.1 / 18.0 |
+
+The plain filing plan cost about 65,644; neither arm compiled it. With an inbox route to a subscribed webhook and 512 unrelated grant-object rows, the planner estimated 10,000 routed rows and returned one. The filing plan cost 194,268, and LLVM reported 218.7 ms for 756 functions. Migration 611 suppresses compilation only around that filing statement; the measured candidate plan still cost 191,750, with no JIT section. The full routed runs (including three-recipient deliveries and four-message mixed batches) each processed 319 receipts into 421 inbox memberships, 193 threads and 190 fanout jobs.
+
+A second run applied the candidate first, then the baseline, with fresh databases and 25 more single-message trials per source and arm. Routed median filing hold was 218.9 → 2.7 ms (SES) and 220.6 → 2.7 ms (MX); the plain medians were 2.5 → 2.5 ms for both. The routed baseline again compiled 756 functions (214.3 ms). All four acceptance shards passed: 1,467 passed, 7 skipped. The scope test observed the caller’s JIT setting on the ingest-lane write, JIT off on the message write, and the original setting afterward, for callers starting both on and off.
+
+The receipt clock starts when the local API returns and ends on a successful message GET. The measurements exclude SMTP, network storage and webhook delivery; they do not establish a hosted latency improvement.
+
 ## Review 5.1 / 5.2 follow-up (base `5f4060a`)
 
 Local PostgreSQL 17.11 and Node's Worker entry-point harness; no hosted service contacted. Measurements below are milliseconds, not production SLOs.

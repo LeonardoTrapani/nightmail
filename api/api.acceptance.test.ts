@@ -48757,15 +48757,38 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       signedBytes: !!c.signed, verified: c.verdicts.dmarc === 'PASS', spamLabel: false });
     const own = (id: string, c: Copy) => ({ delivery: id, ...looks(c) });
     const replyTo = (row: Json) => replyRecipients({ direction: 'inbound', replyTo: row.reply_to, fromName: row.from_name, fromAddress: row.from_address, to: row.to, cc: row.cc } as never, [inbox, second], false).to;
-    // Runs what follows with the store function as it was before migration 603 (392's), then puts 603's back.
+    // Run with the pre-603 store, then restore the definition installed by this database's migrations.
     const asBefore = async (run: () => Promise<unknown>) => {
       const definition = async (file: string) => { const sql = await readFile(`migrations/${file}`, 'utf8'), at = sql.indexOf('CREATE OR REPLACE FUNCTION public.mail_store_ritual_plan('), end = 'END $function$;'; return sql.slice(at, sql.indexOf(end, at) + end.length); };
+      const current = (await db.query("SELECT pg_get_functiondef('public.mail_store_ritual_plan(jsonb,jsonb,jsonb,jsonb,boolean,boolean,jsonb)'::regprocedure) AS ddl")).rows[0].ddl;
       await db.query(await definition('392_time_ordered_ids.sql'));
       await run();
-      await db.query(await definition('603_inbound_keep_deliveries_apart.sql'));
+      await db.query(current);
     };
     return { f, inbox, second, third, boxes, author, pass, signed, unsigned, sole, doubled, message, looks, own, replyTo, asBefore };
   }
+  test('received mail: only the filing statement runs without JIT, and the caller keeps its setting', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { inbox, signed, message } = await deliveriesFixture(t, runtime, db, local, fetch);
+      await db.query(`CREATE TEMP TABLE filing_settings (step text, jit text) ON COMMIT DROP;
+        CREATE FUNCTION pg_temp.note_filing_setting() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN INSERT INTO pg_temp.filing_settings VALUES (TG_ARGV[0], current_setting('jit')); RETURN NEW; END $$;
+        CREATE TRIGGER note_ingest_lane BEFORE INSERT ON mailbox_write_lanes FOR EACH ROW WHEN (NEW.lane='ingest')
+          EXECUTE FUNCTION pg_temp.note_filing_setting('lane');
+        CREATE TRIGGER note_stored_message BEFORE INSERT ON mail_messages FOR EACH ROW
+          EXECUTE FUNCTION pg_temp.note_filing_setting('message')`);
+      for (const setting of ['on', 'off']) {
+        await db.query("SELECT set_config('jit', $1, true)", [setting]);
+        await db.query('TRUNCATE pg_temp.filing_settings');
+        const m = message();
+        await m.deliver('ses', signed, [inbox]);
+        assert.equal((await m.seen('inbox')).length, 1);
+        assert.deepEqual((await db.query('SELECT DISTINCT step,jit FROM pg_temp.filing_settings ORDER BY step')).rows,
+          [{ step: 'lane', jit: setting }, { step: 'message', jit: 'off' }]);
+        assert.equal((await db.query('SHOW jit')).rows[0].jit, setting, 'The enclosing transaction keeps its JIT setting');
+      }
+    });
+  });
   for (const via of ['ses', 'mx'] as const) {
     const source = via === 'ses' ? 'SES' : 'our own mail server';
     test(`received mail through ${source}: a later delivery of a stored Message-ID is kept apart unless it agrees on who it is from, where replies go and how it was authenticated`, async t => {
