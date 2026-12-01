@@ -9635,6 +9635,24 @@ describe('Hosted MCP OAuth and tools', () => {
     await db.query('INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,email_id) VALUES($1,$2,$3,$4)', [w, message, queued.hook, email]);
     const check = async () => (await runtime.db.execute<{ ok: boolean }>(sql`SELECT ${forwardStillAllowed(runtime, sql`x`)} AS ok FROM (SELECT ${email}::text AS id,${w}::text AS workspace_id,${'forward:' + queued.hook}::text AS actor_key_id) x`)).rows[0]!.ok;
     assert.equal(await check(), true);
+    // A claim also waits for the original inbound receipt, even when both its old and new verdict permit forwarding.
+    let current: Promise<boolean> | undefined;
+    await inTransaction(first.c, async () => {
+      await first.c.query(`UPDATE mail_messages SET verdicts=verdicts||'{"dmarc":"GRAY"}' WHERE workspace_id=$1 AND id=$2`, [w, message]);
+      current = started(check());
+      await waitingOn(first.pid);
+    });
+    assert.equal(await current!, true);
+    const { dmarcForwardable, dmarcForwardableSql } = await import('./src/mailbox/ingest/receipts.js');
+    for (const scope of ['all', 'own-mx'] as const) {
+      const matrix = await runtime.db.execute<{ verdict: string | null; receipt: string | null; ok: boolean }>(sql`
+        SELECT verdict,receipt,${dmarcForwardableSql(sql`verdict`, sql`receipt`, scope)} AS ok
+        FROM unnest(ARRAY['PASS','GRAY','NONE','FAIL','PROCESSING_FAILED',NULL]::text[]) verdict
+        CROSS JOIN unnest(ARRAY['mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W','ses-fixture',NULL]::text[]) receipt`);
+      for (const { verdict, receipt, ok } of matrix.rows) {
+        assert.equal(ok, dmarcForwardable(verdict ?? undefined, receipt, scope), `${scope}: ${receipt}: ${verdict}`);
+      }
+    }
     let decided: Promise<boolean> | undefined;
     await inTransaction(decliner.c, async () => {
       await decliner.c.query('UPDATE mailbox_webhooks SET verified=false,proof_hash=NULL,declined_at=now() WHERE workspace_id=$1 AND id=$2', [w, queued.hook]);
@@ -51050,7 +51068,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // Within one workspace, a forward to one of its own receiving hosts is refused when it is made.
         error(await local('POST','/v1/endpoints',{type:'forward',name:'self',address:'back@receive.example',from:box.id}),422,'FORWARD_LOOP');
       });
-      await t.test('forwards: mail without a DMARC policy (GRAY, or no verdict) is forwarded; one whose DMARC failed or was not evaluated is not, also when its forward was queued before; a forward already sent is redelivered as before',async()=>{
+      await t.test('forwards: mail without a DMARC policy stays eligible; the provider claim checks queued forwards and redelivery never repeats an uncertain send',async it=>{
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
         const ingest=async(mid:string,status:string|undefined)=>{
           raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\nSubject: DMARC ${status}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`));
@@ -51066,18 +51084,33 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const early=await ingest('fwd-dmarc-early','GRAY');
         await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE id=$1",[early.id]);
         assert.deepEqual(await forwardDelivery(hookId,early.id),{status:'failed',last_error:'FORWARD_BLOCKED',routed:true});
-        // A forward sent before the rule changed and redelivered after it answers as before: delivered, nothing sent again.
-        const sent=await ingest('fwd-dmarc-sent','GRAY');
-        assert.equal((await forwardDelivery(hookId,sent.id)).status,'delivered');
-        await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE id=$1",[sent.id]);
+        // Two completed endpoint handoffs: one still in the outbound queue, the other with an ambiguous provider outcome.
+        const outbound=async(mid:string)=>{
+          const m=await ingest(mid,'GRAY');
+          assert.equal((await forwardDelivery(hookId,m.id)).status,'delivered');
+          const row=(await db.query(`SELECT e.id,e.status FROM mail_forward_once f JOIN sending_emails e ON e.workspace_id=f.workspace_id AND e.id=f.email_id
+            WHERE f.workspace_id=$1 AND f.message_id=$2 AND f.endpoint=$3`,[wid,m.id,hookId])).rows[0];
+          assert.equal(row.status,'queued');
+          return {message:m.id,email:row.id};
+        };
+        const queued=await outbound('fwd-dmarc-queued'), uncertain=await outbound('fwd-dmarc-uncertain');
+        await db.query("UPDATE sending_emails SET status='acceptance_unknown',error_code='SES_ACCEPTANCE_UNKNOWN',attempt_started_at=now() WHERE workspace_id=$1 AND id=$2",[wid,uncertain.email]);
+        await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE workspace_id=$1 AND id=ANY($2::text[])",[wid,[queued.message,uncertain.message]]);
         // Requeued as a redelivery requeues it (endpoints.ts requeue), without the charge the fixture's workspace has used up.
         const {mailboxEventJobs}=await import('./src/mailbox/events.js');
-        const again=(await db.query(`UPDATE mailbox_webhook_deliveries SET last_redelivery_at=now(),status='pending',generation=generation+1,last_error=NULL,updated_at=now()
-          WHERE webhook_id=$1 AND payload->>'messageId'=$2 AND status='delivered' RETURNING id,generation`,[hookId,sent.id])).rows[0];
-        await db.query("DELETE FROM mail_action_attempts WHERE delivery_id=$1 AND state='delivered'",[again.id]);
-        await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:again.id,generation:again.generation},{id:unique('job'),workspaceId:wid,attempts:1}).catch(()=>{});
-        assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[again.id])).rows[0],{status:'delivered',last_error:null});
-        assert.equal((await db.query('SELECT FROM mail_forward_once WHERE message_id=$1',[sent.id])).rowCount,1);
+        for(const original of [queued,uncertain]){
+          const again=(await db.query(`UPDATE mailbox_webhook_deliveries SET last_redelivery_at=now(),status='pending',generation=generation+1,last_error=NULL,updated_at=now()
+            WHERE webhook_id=$1 AND payload->>'messageId'=$2 AND status='delivered' RETURNING id,generation`,[hookId,original.message])).rows[0];
+          await db.query("DELETE FROM mail_action_attempts WHERE delivery_id=$1 AND state='delivered'",[again.id]);
+          await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:again.id,generation:again.generation},{id:unique('job'),workspaceId:wid,attempts:1});
+          assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[again.id])).rows[0],{status:'delivered',last_error:null});
+          assert.deepEqual((await db.query('SELECT email_id FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2 AND endpoint=$3',[wid,original.message,hookId])).rows,[{email_id:original.email}]);
+        }
+        assert.deepEqual(await dispatchedForward(it,queued.message,hookId),[]);
+        const state=async(id:string)=>(await db.query('SELECT status,error_code FROM sending_emails WHERE workspace_id=$1 AND id=$2',[wid,id])).rows[0];
+        assert.deepEqual(await state(queued.email),{status:'canceled',error_code:'ORIGIN_KEY_REVOKED'});
+        assert.deepEqual(await state(uncertain.email),{status:'acceptance_unknown',error_code:'SES_ACCEPTANCE_UNKNOWN'});
+        assert.equal((await db.query("SELECT FROM sending_email_events WHERE workspace_id=$1 AND email_id=ANY($2::text[]) AND type='dispatch_attempt'",[wid,[queued.email,uncertain.email]])).rowCount,0);
       });
       await t.test('forwards: attachments go along up to one message’s limits (100 files, 25 MiB); the rest are named in the forward',async it=>{
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;

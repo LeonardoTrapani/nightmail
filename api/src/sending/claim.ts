@@ -12,6 +12,7 @@ import { materializeCampaignEmail } from '../campaigns/materialize.js';
 import { recipientIneligibleReasonSql } from './front-door.js';
 import { type TenantState, pauseCampaign, terminalColumns, terminalEvents, finishCampaigns, reopenQueuedCampaigns, operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../core/states.js';
 import { receivingPolicy } from '../mailbox/ingest/input.js';
+import { dmarcForwardableSql } from '../mailbox/ingest/receipts.js';
 import { tieAllows } from '../mcp/approval-ties.js';
 import { principal } from '../protocol/gateway.js';
 import { sendingConnections, regionalSender, verifiedClaim } from '../domains/claims.js';
@@ -383,15 +384,18 @@ export async function claimGroup(runtime: Runtime, prepared: Prepared[], origins
 }
 /**
  * A forward's email is sent only while its endpoint is still a confirmed, unpaused forward and every approval behind it
- * is active. It share-locks the forward-once row, then the endpoint row, so a decline or an edit committing now is either
- * seen or waits for this decision. `x` has id, workspace_id and actor_key_id.
+ * is active. The forward-once row links a queued email to its original inbound message; it is not evidence of provider
+ * acceptance. Lock the mapping, endpoint and original while checking their current policy. Only a queued email can
+ * become attempting here; an attempt with unknown acceptance is never resubmitted by this claim.
  */
 export function forwardStillAllowed(runtime: Pick<Runtime, 'config'>, x: SQL) {
   return sql`EXISTS (
     SELECT FROM mail_forward_once f JOIN mailbox_webhooks h ON h.workspace_id=f.workspace_id AND h.id=f.endpoint
+    JOIN mail_messages m ON m.workspace_id=f.workspace_id AND m.id=f.message_id AND m.direction='inbound'
     WHERE f.email_id=${x}.id AND f.workspace_id=${x}.workspace_id AND ${x}.actor_key_id='forward:'||f.endpoint AND h.type='forward'
+    AND ${dmarcForwardableSql(sql`m.verdicts->>'dmarc'`, sql`m.ses_message_id`)}
     AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(f.grants) gid WHERE NOT mail_receiving_grant(f.workspace_id,gid,${receivingPolicy(runtime.config)}::jsonb))
-    FOR SHARE OF f, h)`;
+    FOR SHARE OF f, h, m)`;
 }
 function claimCtes(runtime: Runtime, region: string, input: SQL) {
   return sql`input AS MATERIALIZED (${input}

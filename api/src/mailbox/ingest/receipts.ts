@@ -17,20 +17,29 @@ export type ReceivedNotification = {
 export const sesIdPattern=/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
 /** The ID of a message our own mail server recorded (protocol/mx.ts). */
 export const mxIdPattern=/^mx-[0-9A-HJKMNP-TV-Z]{26}$/;
+type ForwardScope = 'all' | 'own-mx';
 /** Which received mail a DMARC verdict that wasn't evaluated (PROCESSING_FAILED) keeps from being forwarded: all of it,
- *  or only our own mail server's. The one switch for it (dmarcForwardable). */
-export const NOT_EVALUATED_FORWARDS: 'all' | 'own-mx' = 'all';
+ *  or only our own mail server's. Applies at ingest, forward enqueue and provider claim. */
+export const NOT_EVALUATED_FORWARDS: ForwardScope = 'all';
+const failedDmarc = ['FAIL'];
+const notPassedDmarc = [...failedDmarc, 'PROCESSING_FAILED'];
 /**
- * Whether a message's DMARC verdict lets it be forwarded, at ingest (forwardEligibility) and again when a forward is
- * sent (endpoints.ts), so mail stored before a change follows it too. A failure never; one that wasn't evaluated may be
+ * Whether a message's DMARC verdict lets it be forwarded, at ingest and again when its forward is queued. The claim
+ * uses the SQL equivalent below. A failure never; one that wasn't evaluated may be
  * a failure, so not for the mail NOT_EVALUATED_FORWARDS names; GRAY (no policy, or one that asks for nothing), none
  * and no verdict at all do. The source is the receipt's ID: an mx- one (mxIdPattern) is only ever made by our own mail
  * server's signed commit (protocol/mx.ts), and SES assigns every other; no sender chooses either.
  */
-export function dmarcForwardable(dmarc: string | undefined, receipt: string | null | undefined, scope: 'all' | 'own-mx' = NOT_EVALUATED_FORWARDS) {
-  if (dmarc === 'FAIL') return false;
-  if (dmarc === 'PROCESSING_FAILED') return scope === 'own-mx' && !mxIdPattern.test(receipt ?? '');
-  return true;
+export function dmarcForwardable(dmarc: string | undefined, receipt: string | null | undefined, scope: ForwardScope = NOT_EVALUATED_FORWARDS) {
+  const blocked = scope === 'all' || mxIdPattern.test(receipt ?? '') ? notPassedDmarc : failedDmarc;
+  return !blocked.includes(dmarc ?? '');
+}
+/** The same verdicts and receipt source at the outbound queue's atomic pre-provider claim. */
+export function dmarcForwardableSql(dmarc: SQL, receipt: SQL, scope: ForwardScope = NOT_EVALUATED_FORWARDS) {
+  const blocked = sql`${sql.param(notPassedDmarc)}::text[]`;
+  const bySource = scope === 'all' ? blocked : sql`CASE WHEN ${receipt} COLLATE "C" ~ ${mxIdPattern.source}
+    THEN ${blocked} ELSE ${sql.param(failedDmarc)}::text[] END`;
+  return sql`coalesce(${dmarc}, '') <> ALL(${bySource})`;
 }
 /** How long after making an ID our own mail server may have stored its object. A later write to the key is another object
  *  (the first expired), so nothing records or reads it. */
