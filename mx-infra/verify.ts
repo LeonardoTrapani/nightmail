@@ -60,7 +60,7 @@ const slots: Slot[] = ["a","b"].map((zone,i) => ({revision:String(i+1).repeat(40
   instanceType:stage === "production" ? "m7g.xlarge" : "m7g.large", apiOrigin:`https://${zone}.example.org`,
   bucket:"example-mx-"+zone, tokenParameter:"/example/"+zone}));
 const cfg = { enabled: String(enabled), entryName: stage === "dev" ? "inbound.mx-lab.dev.nightmail.dev" : "inbound.mx.nightmail.dev", drillRecipient:"drill@example.org",
-  healthSubscriber:slots[0].apiOrigin+"/health-targets", alarmEmail:"operator@example.org", slots:JSON.stringify(slots) };
+  healthSubscriber:slots[0].apiOrigin+"/v1/events/mx", alarmEmail:"operator@example.org", slots:JSON.stringify(slots) };
 // Exercise omitted, explicitly empty and populated config in separate full mock stacks.
 const testSenders = ["192.0.2.9/32","198.51.100.17/32"];
 const sources = stage === "production" || incident === "b" ? undefined : incident === "a" ? [] : testSenders;
@@ -401,7 +401,12 @@ if (incident) {
     [25, 8080]);
   assert.equal(rules.find(r => r.type === "ingress" && r.fromPort === 8080)?.sourceSecurityGroupId, "entry-id");
   assert.equal(rules.find(r => r.securityGroupId === "hosts-id" && r.type === "ingress" && r.fromPort === 25)?.sourceSecurityGroupId, "entry-id");
-  const [sampler] = all("aws:lambda/function:Function");
+  const receivers = all("aws:sns/topicSubscription:TopicSubscription").filter(s => s.protocol === "https");
+  assert.deepEqual(receivers.map(s => [s.endpoint,s.topic,s.rawMessageDelivery]), [[cfg.healthSubscriber,"arn:mock:target-health",false]]);
+  const subscriptions = all("aws:cloudwatch/logSubscriptionFilter:LogSubscriptionFilter");
+  assert.deepEqual(subscriptions.map(s => s.logGroup).sort(), [`/nightmail/mx/${stage}/a`, `/nightmail/mx/${stage}/b`]);
+  assert.ok(subscriptions.every(s => s.filterPattern === '{ $.code = "MX_HOST" }' && s.destinationArn === 'arn:mock:forward-host-minutes'));
+  const sampler = all("aws:lambda/function:Function").find(fn => fn.handler === "targets.handler");
   const group = all("aws:cloudwatch/logGroup:LogGroup").find(g => g.name === "/aws/lambda/"+sampler.name);
   assert.equal(group?.retentionInDays, 14);
   const policy = all("aws:iam/rolePolicy:RolePolicy").flatMap(r => JSON.parse(r.policy).Statement);

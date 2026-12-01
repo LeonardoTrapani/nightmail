@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { DataTable, EmptyState, ErrorState, StatusBadge, type Column } from '../../components/ui'
-import { operatorApi, type OperatorHealth } from '../../data/operator'
+import { operatorApi, type HealthMxHost, type OperatorHealth } from '../../data/operator'
 import { ago, label, number, shortDateTime } from '../../lib/format'
 import { HealthFacts, healthColumnDefs } from './skeletons'
 import { columnDef } from '../../lib/columns'
@@ -16,6 +16,30 @@ const perSecond = (rate: number) => `${rate >= 10 ? Math.round(rate) : Math.roun
 const size = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(bytes < 10 * 1024 ** 3 ? 1 : 0)} GB`
 const measuredAgo = (at: string) => { const text = ago(at); return !text || text === '0m' ? 'Just now' : `${text} ago` }
 const errorKind = { code: 'Failed requests', sqlstate: 'Database', error: 'Log lines' } as const
+// Budgets are counts, except the ones in bytes.
+const amount = (name: string, value: number) => name.endsWith('_bytes') ? (value >= 1024 ** 3 ? size(value) : `${Math.round(value / 1024 ** 2)} MB`) : number(value)
+
+// Our own inbound mail server: each host as it reports itself, as the load balancer sees it, its last minutes and its budgets.
+// Its alerts are keyed by slot, so a host's rows take the tone of its own alerts.
+function mxRows(host: HealthMxHost, open: Map<string, string>, state: (is: boolean, ...keys: string[]) => Row['state']): Row[] {
+  const s = host.slot, mine = (...kinds: string[]) => [...open.keys()].filter(key => kinds.some(kind => key === `${kind}:${s}` || key.startsWith(`${kind}:${s}:`)))
+  const self = mine('mx-host-unknown', 'mx-not-ready', 'mx-clock', 'mx-certificate'), traffic = mine('mx-illegal-5xx', 'mx-service-refusals', 'mx-reason-surge', 'mx-not-scanned', 'mx-staged-unconfirmed')
+  const w = host.window, flight = host.inFlight
+  return [
+    { id: `mx:${s}:self`, area: 'Own MX', what: `Slot ${s}`, now: host.state === 'unknown' ? 'Unknown' : host.state === 'ready' ? 'Ready' : `Not ready${host.reasons.length ? `: ${host.reasons.join(', ')}` : ''}`,
+      detail: [host.ageSeconds === null ? 'no usable record time' : `record ${span(host.ageSeconds)} ago`, host.uptimeSeconds !== null && `up ${span(host.uptimeSeconds)}`, host.clockErrorMs !== null && `clock uncertainty ±${number(Math.abs(host.clockErrorMs))} ms`,
+        host.certDays !== null && `certificate ${host.certDays} d`, host.probe.state && `probe ${label(host.probe.state).toLowerCase()}${host.probe.ageSeconds !== null ? ` ${span(host.probe.ageSeconds)} ago` : ''}`,
+        host.probe.ms !== null && `probe took ${took(host.probe.ms)}`, host.configVersion !== null && `config v${host.configVersion}`, host.configAgeSeconds !== null && `config ${span(host.configAgeSeconds)} old`].filter(Boolean).join(' · '), state: state(host.state !== 'ready' || self.length > 0, ...self) },
+    { id: `mx:${s}:target`, area: 'Own MX', what: `Slot ${s} load balancer`, now: label(host.target.state),
+      detail: [host.target.reason, host.target.ageSeconds === null ? 'no usable sample time' : `sampled ${span(host.target.ageSeconds)} ago`].filter(Boolean).join(' · '),
+      state: host.target.state === 'healthy' ? 'ok' : 'warning' },
+    ...(w ? [{ id: `mx:${s}:window`, area: 'Own MX', what: `Slot ${s} last 10 min`, now: `${number(w.sessions)} sessions, ${number(w.messages)} messages`,
+      detail: [w.complete !== true && 'incomplete minute counts', `${number(w.deferred)} deferred`, w.illegal > 0 && `${number(w.illegal)} illegal 5xx`, w.notScanned === null ? 'scan counts unknown' : w.notScanned > 0 && `${number(w.notScanned)} checks undecided`, w.stagedUnconfirmed === null ? 'storage count unknown' : w.stagedUnconfirmed > 0 && `${number(w.stagedUnconfirmed)} stored unconfirmed`,
+        w.top[0] && `mostly ${w.top[0].reply}`].filter(Boolean).join(' · '), state: state(w.complete !== true || traffic.length > 0, ...traffic) }] : []),
+    ...(flight ? [{ id: `mx:${s}:budgets`, area: 'Own MX', what: `Slot ${s} budgets`, now: `${number(flight.sessions)} sessions, ${number(flight.data)} bodies, ${number(flight.checks)} checks, ${number(flight.commits)} commits in flight`,
+      detail: host.budgets.filter(b => b.used !== null).map(b => `${label(b.name).toLowerCase()} ${amount(b.name, b.used!)}${b.limit !== null ? ` of ${amount(b.name, b.limit)}` : ''}`).join(' · '), state: 'ok' as const }] : []),
+  ]
+}
 
 function rows(health: OperatorHealth): Row[] {
   const open = new Map(health.alerts.map(alert => [alert.key, alert.severity]))
@@ -45,6 +69,7 @@ function rows(health: OperatorHealth): Row[] {
     ] : []),
     // Dev only: names under the lab suffix are claimable by any workspace (NIGHTMAIL_DEV_CLAIM_SUFFIX).
     ...(health.devClaimSuffix ? [{ id: 'setting:devClaims', area: 'Setting', what: 'NIGHTMAIL_DEV_CLAIM_SUFFIX', now: 'On (dev only)', detail: `Any workspace may claim names under ${health.devClaimSuffix}`, state: 'ok' as const }] : []),
+    ...(health.mx?.hosts ?? []).flatMap(host => mxRows(host, open, state)),
     // A setting that was set but not valid (OPTIONAL_FEATURE_DISABLED), or valid but not supported by this build yet
     // (RECEIVING_MX_IGNORED): the Worker treats that feature as off. Names only.
     ...(health.settings ?? []).map(item => ({ id: `setting:${item.feature}:${item.reason}`, area: 'Setting', what: item.settings.join(', '), now: item.reason === 'unsupported' ? 'Ignored: valid, but not supported by this build yet' : 'Turned off: not a valid value', detail: label(item.feature), state: 'warning' as const })),

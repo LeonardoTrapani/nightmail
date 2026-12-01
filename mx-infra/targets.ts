@@ -26,3 +26,29 @@ export function sampleTargets(stage: string, subscriber: URL, hosts: aws.ec2.Ins
   new aws.cloudwatch.EventTarget("sample-by-rule", { rule: minute.name, arn: sampler.arn }, { dependsOn: [permission] });
   return { sampler, topic };
 }
+
+// Each subscription may invoke only for its own source log group. Delivery and retries are independent
+// of the minute target sampler; both publish to the same signed SNS subscription.
+export function forwardMinutes(stage: string, topic: aws.sns.Topic, groups: aws.cloudwatch.LogGroup[]) {
+  const role = new aws.iam.Role("forward-host-minutes", { assumeRolePolicy: JSON.stringify({ Version: "2012-10-17",
+    Statement: [{ Effect: "Allow", Action: "sts:AssumeRole", Principal: { Service: "lambda.amazonaws.com" } }] }) });
+  const name = `nightmail-mx-${stage}-forward-host-minutes`;
+  const log = new aws.cloudwatch.LogGroup("host-minute-log", { name: "/aws/lambda/"+name, retentionInDays: 14 });
+  const access = new aws.iam.RolePolicy("publish-host-minutes", { role: role.name, policy: p.jsonStringify({
+    Version: "2012-10-17", Statement: [
+      { Effect: "Allow", Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: p.interpolate`${log.arn}:*` },
+      { Effect: "Allow", Action: "sns:Publish", Resource: topic.arn },
+    ] }) });
+  const forwarder = new aws.lambda.Function("forward-host-minutes", { name, role: role.arn, runtime: "python3.13",
+    architectures: ["arm64"], timeout: 60, handler: "minutes.handler", code: new p.asset.AssetArchive({
+      "minutes.py": new p.asset.FileAsset("./monitor/minutes.py"), "record_model.py": new p.asset.FileAsset("./host/record_model.py"),
+    }), environment: { variables: { TOPIC: topic.arn,
+      GROUPS: p.all(groups.map(g => g.name)).apply(names => JSON.stringify({ [names[0]]: "A", [names[1]]: "B" })) } },
+  }, { dependsOn: [access] });
+  groups.forEach((group,i) => {
+    const permission = new aws.lambda.Permission("forward-host-"+i, { action: "lambda:InvokeFunction",
+      function: forwarder.name, principal: "logs.amazonaws.com", sourceArn: p.interpolate`${group.arn}:*` });
+    new aws.cloudwatch.LogSubscriptionFilter("forward-host-"+i, { logGroup: group.name, destinationArn: forwarder.arn,
+      filterPattern: '{ $.code = "MX_HOST" }' }, { dependsOn: [permission] });
+  });
+}

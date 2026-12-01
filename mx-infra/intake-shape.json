@@ -56,6 +56,7 @@
   "MX_HOST.minutes[]": [
     "accept_errors",
     "at",
+    "checks",
     "closed",
     "gap_minutes",
     "lookup_hits",
@@ -66,7 +67,19 @@
     "sampled_out",
     "sessions_ended",
     "sessions_started",
-    "sessions_without_body"
+    "sessions_without_body",
+    "staged_unconfirmed"
+  ],
+  "MX_HOST.minutes[].checks": [
+    "dkim",
+    "dmarc",
+    "spam",
+    "spf",
+    "virus"
+  ],
+  "MX_HOST.minutes[].checks.*": [
+    "not_evaluated",
+    "reached"
   ],
   "MX_HOST.sampling": [
     "every",

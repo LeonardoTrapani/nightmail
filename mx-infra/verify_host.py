@@ -1,4 +1,5 @@
 """Offline executable checks of the actual host helpers; no Docker, DNS request, IMDS connection or AWS SDK call."""
+import datetime
 import errno
 import io
 import json
@@ -16,6 +17,25 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 host = Path(__file__).parent / "host"
+# A read can straddle a peer finishing recovery. Attribute the result to the start of the read.
+def target_sample_start():
+    start = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    end = start + datetime.timedelta(seconds=9)
+    aws, clock = MagicMock(), MagicMock()
+    clock.now.return_value = start
+    def describe(**_):
+        clock.now.return_value = end
+        return {"TargetHealthDescriptions":[]}
+    client = aws.client.return_value
+    client.describe_target_health.side_effect = describe
+    with patch.dict(sys.modules, {"boto3":aws}), patch.dict(os.environ, {"SLOTS":"{}", "GROUP":"test", "TOPIC":"test", "STAGE":"dev"}):
+        handler = runpy.run_path(str(host.parent / "monitor/targets.py"))["handler"]
+        with patch.object(datetime, "datetime", clock):
+            handler({}, None)
+    message = json.loads(client.publish.call_args.kwargs["Message"])
+    assert message["sampledAt"] == start.isoformat(), "target observations belong to the start of the AWS read"
+
+target_sample_start()
 def split_heartbeat():
     sys.path.insert(0, str(host.resolve()))
     import ship

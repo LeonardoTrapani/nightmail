@@ -369,6 +369,69 @@ operators' Slack gets one card that UTC day; the alert clears when the day ends.
 2. `SELECT conversation_id,agent,sum(turns),sum(cost_usd) FROM support_ai_usage WHERE at>=date_trunc('day',now(),'UTC') GROUP BY 1,2 ORDER BY 4 DESC LIMIT 10;`
 3. One conversation or many: one is a long chat or a loop (its transcript in Support); many is traffic.
 
+## Own MX
+
+Our own inbound mail server runs on two hosts, slot A and slot B, behind one load balancer (`mx-infra/`). Each writes an
+`MX_HOST` record every 30 seconds with exact counts by minute; AWS forwards those, and its own view of the targets, to
+`POST /v1/events/mx` through the topic `NIGHTMAIL_MX_HEALTH_TOPIC` names (empty: off, and none of these alerts exist).
+The forwarder takes its slot from the log group. Its snapshots may arrive twice or out of order; each slot/boot/minute
+keeps only the newest sequence. Each slot's 10-minute reply and 15-minute check/storage windows end at the minute
+of its latest fresh report, even if the tick has crossed into another minute. That last bucket may be partial.
+Only the final report after all sessions end closes the last bucket of a stopping boot. A crash leaves it open.
+A fast clock, missing minute or unclosed past minute cannot establish count recovery.
+When two boot start times cannot be ordered, readiness is unknown while both may still report. A contender expires
+more than 65 minutes after its last advancing report reached the database (one hour of replay plus five minutes of
+skew). A sole fresh reporter can then describe readiness; expiry does not prove it is the newer physical boot.
+The independent sampler timestamps the **start** of `DescribeTargetHealth` in `mx_hosts.target_at`. A read can
+straddle a target change; neither its response time nor SNS redelivery establishes a later observation. Health compares
+that source time to PostgreSQL `statement_timestamp()` after reading the rows (not transaction-start `now()`).
+A sample up to 5 seconds ahead is retained but shown as unknown until its timestamp has passed; a larger offset up
+to 5 minutes gets a retryable response. Samples more than 5 minutes ahead or an hour late are ignored. An observation
+over 90 seconds old is unknown. This compares two wall clocks; their relative error is not measured by SNS.
+Legacy timestamps can refer to response completion. These observations describe load-balancer health only.
+Health shows both hosts (ready, probe, budgets, in flight, clock, certificate, the load balancer's view and their last
+10 minutes). Every alert below is one per slot and condition, read from those counts only. A host with no record for 90
+seconds is unknown: its other alerts then neither open nor clear. AWS pages on its own for a target out and a missing
+heartbeat (`mx-infra/alarms.ts`), whether or not the API is up. Thresholds: `MX` in `api/src/operator/health/thresholds.ts`.
+
+### mx-host-unknown
+No record from the slot for over 90 seconds. Compare the load balancer's view on Health with the slot's latest
+`MX_HOST` in CloudWatch Logs (`/nightmail/mx/<stage>/<a|b>`). Records there but not here: the forwarder or the topic's
+subscription (`MX_HEALTH_INVALID` or `MX_HEALTH_OUT_OF_TIME` in Workers logs). Neither: the host, its gateway or its shipper.
+
+### mx-not-ready
+The slot says it is not ready for two ticks, with the dependencies that are down (or `draining`). It answers 421
+meanwhile. Check the other slot is ready before touching this one; restore the named dependency.
+
+### mx-illegal-5xx
+The slot wrote a permanent refusal outside the allowlist (the reason registry's `PERMANENT`): a defect that bounces
+mail for good. Critical at the first. Drain the slot (the other must be ready), then find the reply tuple in its records.
+
+### mx-service-refusals
+More than 5% of a stage's replies (at least 5) in 10 minutes were deferrals for the server's own sake: 451, or 421, 452
+or 454 for its own state or capacity; or more than half of at least 3. The words name the commonest tuple: inspect that
+dependency or budget on Health.
+
+### mx-reason-surge
+A refusal reason is over three times its share of the last 7 days' replies, by at least 10 (50 for reasons a sender or
+its network causes). Compare the slots; change a share or a limit only when the traffic warrants it.
+
+### mx-not-scanned
+A check (spf, dkim, dmarc, spam or virus) came to PROCESSING_FAILED for over 2% of the messages that reached it in 15
+minutes, at least 3 times. Ordinary GRAY is not counted. A terminal spam-not-scanned cause counts once even without a verdict vector; older hosts without counters report unknown. Compare message sizes, the scanners' health and the DNS controls.
+
+### mx-staged-unconfirmed
+At least 5 messages in 15 minutes were stored in staging and their recording was never confirmed: their copies may have
+no receipt. Check the staging inventory against receipts and holds for objects over an hour old.
+
+### mx-clock
+The slot’s clock uncertainty exceeds 200 ms on two ticks. The OS estimate is a bound, not a measured lead or lag. Check
+`chronyc -n tracking` and Amazon Time Sync on the host.
+
+### mx-certificate
+The slot's STARTTLS certificate expires within 30 days (critical within 7, or expired). Renew it, reload, and test
+both slots and the public name.
+
 ## What the tick costs, and what it can never cost
 
 Nothing waits for health. The counters are written after a response, a queue batch or a dispatcher run has

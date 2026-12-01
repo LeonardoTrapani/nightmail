@@ -62,7 +62,7 @@ fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else tra
 # The old shipper retained v=1 but never emitted the wire timestamp or level. Its closed model
 # stays disjoint from the complete records; retire it only after both old queues have drained.
 enrichment = {"MX_SESSION":{}, "MX_MESSAGE":extra["MX_MESSAGE"],
-              "MX_HOST":{"illegal_5xx":integer,"unplanned_restart":boolean,"ack_clock_known":boolean}}
+              "MX_HOST":{"os_clock_error_ms":wire.COUNT,"illegal_5xx":integer,"unplanned_restart":boolean,"ack_clock_known":boolean}}
 versioned = []
 for code, model in wire.RECORDS.items():
     fields = {**model["properties"], **enrichment[code], "message":{"enum":[code]}}

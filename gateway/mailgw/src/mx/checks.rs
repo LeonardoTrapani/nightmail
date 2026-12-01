@@ -29,7 +29,7 @@ pub enum Checked {
     /// The run took too long. These are recorded, but say nothing about whether the checks work.
     CutOff(Verdicts),
     /// An official signature matched: the one refusal for good that the server makes of content by itself.
-    Virus,
+    Virus(Verdict), // Rspamd also returned before the terminal ClamAV decision.
     /// The scanners aren't working, for this reason, which is not the same as slow: the sender keeps the message.
     Unavailable(Reason),
 }
@@ -214,7 +214,9 @@ async fn both(
         match scan.await {
             Ok(Some(scan)) => {
                 let verdict = match scan.virus {
-                    Virus::Found { official: true } => return Err((Checked::Virus, found(scan))),
+                    Virus::Found { official: true } => {
+                        return Err((Checked::Virus(scan.spam), found(scan)));
+                    }
                     Virus::Found { official: false } => Verdict::Fail,
                     Virus::Unfinished(_) => Verdict::ProcessingFailed,
                     Virus::Clean => Verdict::Pass,

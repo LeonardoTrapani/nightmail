@@ -737,7 +737,11 @@ impl Server {
         // The scanner client reports whether the scanners work, and a run that was cut off says nothing about it.
         let verdicts = match checked {
             Checked::Verdicts(verdicts) | Checked::CutOff(verdicts) => verdicts,
-            Checked::Virus => return Outcome::Virus,
+            Checked::Virus(spam) => {
+                message.log.official_virus_spam_undecided =
+                    Some(matches!(spam, Verdict::ProcessingFailed));
+                return Outcome::Virus;
+            }
             Checked::Unavailable(reason) => return Outcome::Temporary(reason),
         };
         message.log.verdicts = Some(names(&verdicts));
@@ -2875,6 +2879,31 @@ pub mod tests {
         let refusal = "550 5.7.1 Message refused: it contains a virus";
         assert_eq!(lab.deliver(BODY).await, refusal);
         assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
+        let measured = minutes(&lab);
+        for (name, reached) in [
+            ("spam", 1),
+            ("virus", 1),
+            ("spf", 0),
+            ("dkim", 0),
+            ("dmarc", 0),
+        ] {
+            assert_eq!(
+                measured
+                    .values()
+                    .map(|m| m["checks"][name]["reached"].as_u64().unwrap())
+                    .sum::<u64>(),
+                reached,
+                "{name}"
+            );
+            assert_eq!(
+                measured
+                    .values()
+                    .map(|m| m["checks"][name]["not_evaluated"].as_u64().unwrap())
+                    .sum::<u64>(),
+                0,
+                "{name}"
+            );
+        }
         lab.delivers().await;
         lab.holds(&[refusal]);
     }

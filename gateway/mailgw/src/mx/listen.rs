@@ -263,7 +263,8 @@ pub async fn serve(
             tracing::warn!("health listener failed");
         }
     });
-    background.spawn({
+    let mut heartbeats = JoinSet::new();
+    heartbeats.spawn({
         let (server, stop) = (server.clone(), stop.clone());
         async move {
             let mut tick = interval(HEALTH);
@@ -368,6 +369,8 @@ pub async fn serve(
     server.records.cut_off();
     connections.shutdown().await;
     refusals.shutdown().await;
+    // Stop the periodic writer before the final snapshot so it cannot reopen the minute.
+    heartbeats.shutdown().await;
     // Every session's record is written by now, so this one's counts are final; and they reach the log before the
     // process exits, unless its output is stuck.
     host(&server, false, true, true);

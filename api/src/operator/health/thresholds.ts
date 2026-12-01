@@ -238,3 +238,37 @@ export const SUPPORT_AI = { dailyLineUsd: 50, remindMinutes: 24 * 60 } as const;
  * (another role writing, a role change that hides our own writers, a broken check); until then each is a log line.
  */
 export const ABUSE = { lateMinutes: 60, lagSeconds: 2*3600, clearSeconds: 90*60, remindMinutes: 24 * 60, rateLimitedMost: 6, sampleHeldRuns: 3 } as const;
+
+/**
+ * Our own inbound mail server (src/operator/health/mx.ts), read from the minute counts its hosts' records carry, never
+ * from sampled lines. Starting points from the operator contract, to be tuned in drills. Each alert is one per host
+ * (slot) and condition, so a condition that lasts keeps its key from tick to tick.
+ * - unknownSeconds: no record from a host for longer is unknown: shown so, and its counts neither open nor clear an alert.
+ * - Every permanent refusal outside the allowlist (PERMANENT, the reason registry's) pages at its first.
+ * - Deferrals for our own sake (all 451, and 421, 452 and 454 for the reasons in SERVICE) over a stage's replies in
+ *   windowMinutes: more than serviceShare with at least serviceMin, or more than sparseShare with at least sparseMin.
+ * - A reason's share of a host's replies in windowMinutes above surgeTimes its share over the last 7 days, by at least
+ *   surgeExcess replies (surgeExcessSender for refusals a sender or a network causes), once the 7 days hold baselineMin.
+ * - A check (spf, dkim, dmarc, spam, virus) that came to PROCESSING_FAILED for more than notScannedShare of the messages
+ *   that reached it in scanMinutes, at least notScannedMin times. Ordinary GRAY is not counted.
+ * - stagedMin messages in scanMinutes whose bytes were stored and whose recording was never confirmed.
+ * - The host's clock off by more than clockMs on clockTicks ticks; its certificate within certWarnDays or certPageDays.
+ */
+export const MX = {
+  unknownSeconds: 90, windowMinutes: 10, scanMinutes: 15, remindMinutes: 30, readySustain: 2,
+  serviceShare: 0.05, serviceMin: 5, sparseShare: 0.5, sparseMin: 3,
+  surgeTimes: 3, surgeExcess: 10, surgeExcessSender: 50, baselineDays: 7, baselineMin: 1_000,
+  notScannedShare: 0.02, notScannedMin: 3, stagedMin: 5,
+  clockMs: 200, clockTicks: 2, certWarnDays: 30, certPageDays: 7,
+  /** 421, 452 and 454 reasons that are the server's own state or capacity, not the sender's behaviour or the network. */
+  SERVICE: ['out_of_service', 'draining', 'conn_global', 'admission_fault', 'core_state', 'drain_cutoff', 'task_panic', 'task_cancelled', 'id_generation', 'spool_open', 'spool_bytes_global', 'arriving_bytes_global', 'tls_wait_global', 'tls_not_offered'],
+  /** Refusals a sender or its network causes (its syntax, its limits, its addresses): a burst of them is common. */
+  SENDER: ['conn_ip', 'conn_net', 'arriving_bytes_net', 'tls_wait_net', 'tls_wait_ip', 'message_limit', 'unknown_limit', 'command_limit', 'error_limit', 'rcpt_limit', 'unclaimed', 'rcpt_invalid', 'sender_invalid', 'need_helo', 'need_mail', 'need_rcpt', 'nested_mail', 'timeout_first', 'timeout_command', 'peer_eof'],
+  /** Normal outcomes: never a surge. */
+  NORMAL: ['ok', 'accepted', 'partial', 'quit', 'reset', 'rehello', 'tls_reset', 'vrfy'],
+  /**
+   * The only permanent refusals the server may write: gateway/core/src/reason.rs PERMANENT, in the operator contract's
+   * words (the acceptance test "own MX health: the allowlist is the gateway's" holds them equal).
+   */
+  PERMANENT: 'command/500:line_long,line_discard_limit,line_ending,syntax_control,syntax_verb,syntax_helo,syntax_args;mail/500:syntax_mail;rcpt/500:syntax_rcpt;command/502:unsupported_command;mail/503:need_helo,nested_mail;rcpt/503:need_mail;data/503:need_rcpt;mail/553:sender_invalid;rcpt/553:rcpt_invalid;mail/555:mail_param;rcpt/555:rcpt_param;mail/552:size_declared;body/552:size_body,size_excess_close;rcpt/550:rcpt_unrecordable,unclaimed;eod/550:official_virus,builtin_spam,builtin_virus,builtin_nonrole,builtin_mixed',
+} as const;

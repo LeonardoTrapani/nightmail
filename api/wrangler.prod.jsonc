@@ -55,6 +55,9 @@
     // here. Turning it on, or back off, is a pull request that changes this line.
     "NIGHTMAIL_RECEIVING_MX_HOST": "inbound.mx.nightmail.dev",
     "NIGHTMAIL_RECEIVING_MX": "off",
+    // The SNS topic its hosts report through (mx-infra/ output targetHealthTopicArn; src/operator/health/mx.ts): empty, so
+    // POST /v1/events/mx answers 404 and Health has no own-MX section. Setting the exact ARN here turns both on.
+    "NIGHTMAIL_MX_HEALTH_TOPIC": "",
     // The earlier origin: still served, its /mcp audience valid for tokens minted there, and bane.mx stays a platform
     // domain (its adopted claim keeps receiving support@ and friends). Removed by the cutover.
     "PREVIOUS_PUBLIC_URLS": "https://bane.mx",

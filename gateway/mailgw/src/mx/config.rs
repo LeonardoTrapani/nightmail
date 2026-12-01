@@ -429,7 +429,7 @@ mod tests {
             worker.await.unwrap().unwrap_err();
             let (result, report) = fast(run).await;
             assert!(
-                matches!(result, Checked::Virus),
+                matches!(result, Checked::Virus(_)),
                 "official match at the scan deadline: {result:?}"
             );
             assert!(

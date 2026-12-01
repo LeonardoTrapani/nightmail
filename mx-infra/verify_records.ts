@@ -16,7 +16,7 @@ const paths: Record<string,string[]> = {};
 const added: Record<string,string[]> = {
   MX_SESSION:["message"],
   MX_MESSAGE:["message","ack_clock_known","clock_error_ms","scanAttempted","spamNotScanned","commitFailed"],
-  MX_HOST:["message","ack_clock_known","unplanned_restart","illegal_5xx"],
+  MX_HOST:["message","os_clock_error_ms","ack_clock_known","unplanned_restart","illegal_5xx"],
 };
 function walk(path: string, model: Schema, extra: string[] = []) {
   if (model.anyOf) {
@@ -33,10 +33,11 @@ function walk(path: string, model: Schema, extra: string[] = []) {
   if (model.patternProperties) return; // histogram keys are values from the reason registry
   assert.ok(model.properties && Array.isArray(model.required),path+" must declare its fields");
   const keys = Object.keys(model.properties).filter(k => !extra.includes(k)).sort();
-  assert.deepEqual(model.required.filter(k => !extra.includes(k)).sort(),keys,path+" has optional wire fields");
+  const required = path === "MX_HOST.minutes[]" ? keys.filter(k => !["checks","staged_unconfirmed"].includes(k)) : keys;
+  assert.deepEqual(model.required.filter(k => !extra.includes(k)).sort(),required,path+" has optional wire fields");
   if (paths[path]) assert.deepEqual(keys,paths[path],path+" differs between budgets");
   paths[path] = keys;
-  for (const k of keys) walk(path+"."+(path === "MX_HOST.budgets" ? "*" : k),model.properties[k]);
+  for (const k of keys) walk(path+"."+(["MX_HOST.budgets","MX_HOST.minutes[].checks"].includes(path) ? "*" : k),model.properties[k]);
 }
 for (const model of alternatives) {
   if (model.oneOf) { // unversioned legacy diagnostics
@@ -93,12 +94,14 @@ const message = {...common,...answer,code:"MX_MESSAGE",body_bytes:42,rcpt_n:2,rc
   ...Object.fromEntries(contract.MX_MESSAGE.filter(key => key.endsWith("_ms")).map((key,i) => [key,10+i]))};
 const minutes = Array.from({length:9}, (_,i) => ({at:`2026-11-30T12:0${i}:00Z`,closed:i<8,gap_minutes:i,
   sessions_started:10+i,sessions_ended:9+i,messages_started:8+i,messages_ended:7+i,accept_errors:i,lookup_hits:13+i,
-  lookup_misses:3+i,replies:{[illegal]:i+1},sessions_without_body:{unclaimed:6+i,upload_ip:6+i,no_transaction:4+i},sampled_out:{upload_ip:3+i,no_transaction:i}}));
+  checks:Object.fromEntries(["spf","dkim","dmarc","spam","virus"].map((name,c) => [name,{reached:i+8,not_evaluated:c}])),
+  staged_unconfirmed:i,lookup_misses:3+i,replies:{[illegal]:i+1},sessions_without_body:{unclaimed:6+i,upload_ip:6+i,no_transaction:4+i},sampled_out:{upload_ip:3+i,no_transaction:i}}));
 const host = {...common,code:"MX_HOST",ready:false,reasons:["commit"],final:true,probe_state:null,probe_age_s:null,probe_ms:null,
   budgets:Object.fromEntries(contract["MX_HOST.budgets"].map((key,i) => [key,{used:i+1,limit:null}])),
   in_flight:{sessions:7,data:4,checks:2,commits:1},minutes,minutes_lost:5,clock_steps_back:3,sampling:{first:60,every:1000},
   log:{queued:7,dropped_lines:6,dropped_heartbeats:5,write_errors:4},uptime_s:73,clock_error_ms:null,
   config_version:null,config_age_s:null,cert_days:-2};
+const oldMinutes = minutes.map(({checks,staged_unconfirmed,...rest}) => rest);
 const verdicts = {spf:"PASS",dkim:"GRAY",dmarc:"FAIL",spam:"PROCESSING_FAILED",virus:"PASS"};
 const allReasons = Object.fromEntries(reasons.map((reason,i) => [reason,i+1]));
 const allReplies = Object.fromEntries(reasons.map((reason,i) => [`rcpt/451:${reason}:failed`,i+1]));
@@ -147,6 +150,37 @@ for (const [i,record] of wire.entries()) {
   assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+label);
   assert.ok(valid(fact),"intake rejected projected "+label);
 }
+const oldHost = {...host,minutes:oldMinutes};
+const [oldProjected] = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),input:JSON.stringify([oldHost]),encoding:"utf8"}));
+assert.deepEqual(oldProjected?.minutes,oldMinutes,"older gateways keep reporting without the new counters");
+assert.ok(valid({...oldHost,message:"MX_HOST"}),"already queued older heartbeat is still accepted");
+assert.equal(projected[2].os_clock_error_ms,75,"shipper reports the contemporary OS clock separately from the gateway clock");
+const forward = (rows: unknown[]) => JSON.parse(execFileSync("python3",["-B","-c",`
+import base64,gzip,json,sys,os
+from unittest.mock import Mock
+sys.modules['boto3'] = Mock()
+from minutes import handler
+rows=json.load(sys.stdin)
+os.environ.update(TOPIC='fixture', GROUPS=json.dumps({'/fixture/b':'B'}))
+events=[{'message':json.dumps(row)} for row in rows]
+data=base64.b64encode(gzip.compress(json.dumps({'messageType':'DATA_MESSAGE','logGroup':'/fixture/b','logEvents':events}).encode())).decode()
+handler({'awslogs':{'data':data}},None)
+calls=sys.modules['boto3'].client.return_value.publish.call_args_list
+print(json.dumps([json.loads(c.kwargs['Message']) for c in calls]))
+`],{cwd:new URL("monitor/",here),env:{...process.env,PYTHONPATH:new URL("host/",here).pathname},input:JSON.stringify(rows),encoding:"utf8",maxBuffer:2*1024*1024}));
+const forwarded = forward([projected[0],projected[2],oldProjected]);
+assert.deepEqual(forwarded.flatMap((r:any) => r.minutes),[...minutes,...oldMinutes],"only host minutes are forwarded, with every bucket intact");
+assert.equal(forwarded.length,2,"an ordinary heartbeat carries all its minutes in one delivery");
+for (const r of forwarded) {
+  assert.deepEqual([r.code,r.slot,r.boot_id,r.seq,r.at,r.host.clock_error_ms],["MX_HOST_MINUTES","B",host.boot_id,host.seq,host.timestamp,75]);
+  assert.ok(!("sampling" in r.host) && !("log" in r.host) && !("message" in r.host));
+}
+const manyReplies = Object.fromEntries(reasons.flatMap(reason => stages.map(stage => [stage+"/451:"+reason+":written",1234567890123])).slice(0,512));
+const manyReasons = Object.fromEntries(reasons.map(reason => [reason,1234567890123]));
+const fullMinutes = minutes.map(m => ({...m,replies:manyReplies,sessions_without_body:manyReasons,sampled_out:manyReasons}));
+const split = forward([{...projected[2],minutes:fullMinutes}]);
+assert.ok(split.length>1 && split.every((r:unknown) => Buffer.byteLength(JSON.stringify(r))<=256*1024),"large heartbeats fit SNS deliveries");
+assert.deepEqual(split.flatMap((r:any) => r.minutes),fullMinutes,"every large minute arrives intact");
 assert.equal(projected[2].unplanned_restart,true,"versioned boot change must mark unplanned restart");
 assert.equal(projected[6].commitFailed,true,"versioned refused commit must signal failure");
 assert.equal(projected[7].commitFailed,true,"versioned commit attempt with null state must signal failure");

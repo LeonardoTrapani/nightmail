@@ -31,6 +31,9 @@
     // here. Turning it on, or back off, is a pull request that changes this line.
     "NIGHTMAIL_RECEIVING_MX_HOST": "inbound.mx-lab.dev.nightmail.dev",
     "NIGHTMAIL_RECEIVING_MX": "off",
+    // The SNS topic its hosts report through (mx-infra/ output targetHealthTopicArn; src/operator/health/mx.ts): empty, so
+    // POST /v1/events/mx answers 404 and Health has no own-MX section. Setting the exact ARN here turns both on.
+    "NIGHTMAIL_MX_HEALTH_TOPIC": "",
     // The earlier origin, still served (see wrangler.prod.jsonc). Removed by the cutover.
     "PREVIOUS_PUBLIC_URLS": "https://dev.bane.mx",
     // Dev only: any workspace may claim names under this lab zone (a.mx-lab.dev.nightmail.dev, not the zone itself), with

@@ -44,6 +44,16 @@ export interface WaitlistEntry { email: string; name: string | null; attempts: n
  */
 export interface HealthAlert { key: string; kind: string; label: string; severity: 'critical' | 'warning'; value: number; unit: string; words: string; since: string; sentAt: string | null; runbook: string }
 export interface HealthCampaign { id: string; workspaceId: string; state: string; total: number; released: number; rate: number | null; acceptedRate: number | null; entitled: number | null; account: number | null; planned: number | null; etaSeconds: number | null; waiting: string | null; settled: number | null; bounceRate: number | null; behind: boolean }
+export interface HealthMxHost {
+  slot: 'A' | 'B'; state: 'ready' | 'not_ready' | 'unknown'; ageSeconds: number | null; reasons: string[]
+  probe: { state: string | null; ageSeconds: number | null; ms: number | null }
+  uptimeSeconds: number | null; clockErrorMs: number | null; configVersion: number | null; configAgeSeconds: number | null; certDays: number | null
+  budgets: { name: string; used: number | null; limit: number | null }[]
+  inFlight: { sessions: number; data: number; checks: number; commits: number } | null
+  target: { state: string; reason: string | null; ageSeconds: number | null }
+  window: { complete?: boolean; minutes: number; sessions: number; messages: number; replies: number; permanent: number; illegal: number; deferred: number; notScanned: number | null; stagedUnconfirmed: number | null; lookupHits: number; lookupMisses: number; acceptErrors: number; top: { reply: string; count: number }[] } | null
+  behind: boolean
+}
 export interface OperatorHealth {
   generatedAt: string | null; stale: boolean; delivery: 'slack' | 'off'; alerts: HealthAlert[]
   queues: { name: string; depth: number; oldestSeconds: number; behind: boolean; wake?: boolean }[]
@@ -54,6 +64,8 @@ export interface OperatorHealth {
   settings?: { feature: string; settings: string[]; reason?: 'invalid' | 'unsupported' }[]
   /** Dev only: the lab suffix any workspace may claim names under (NIGHTMAIL_DEV_CLAIM_SUFFIX); absent when off. */
   devClaimSuffix?: string
+  /** Our own inbound mail server's two hosts (api/src/operator/health/mx.ts); absent or null while it is off or its read failed. */
+  mx?: { hosts: HealthMxHost[] } | null
   database: { connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number; diskBytes: number | null } | null
 }
 /**

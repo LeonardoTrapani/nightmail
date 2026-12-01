@@ -204,6 +204,30 @@ export function registerPublicEvents(app: App) {
   };
   app.use('/v1/events/ses', snsText);
   app.use('/v1/events/cloudformation', snsText);
+  app.use('/v1/events/mx', snsText);
+  // Our own inbound mail server's hosts report here: their MX_HOST minute counts and the load balancer's view of them,
+  // forwarded by AWS from mx-infra/ through one topic, pinned exactly by NIGHTMAIL_MX_HEALTH_TOPIC (src/operator/health/mx.ts).
+  // Not an API operation: AWS-signed ingress only, answered as the other SNS receivers are. Off (404) without the setting.
+  app.post('/v1/events/mx', async c => {
+    const topic = c.env.config.mxHealthTopic;
+    if (!topic) throw new ApiError(404, 'NOT_FOUND', 'Not found.');
+    let raw: unknown; try { raw = JSON.parse(await c.req.text()); } catch { throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected an SNS JSON envelope.'); }
+    const parsed = snsSchema.safeParse(raw); if (!parsed.success) throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected a complete signed SNS envelope.');
+    const envelope = parsed.data;
+    // The topic before the signature: another topic, signed or not, is never fetched a certificate for.
+    if (envelope.TopicArn !== topic) throw new ApiError(403, 'SNS_TOPIC_NOT_ALLOWED', 'Only the own MX host topic is accepted here.');
+    const trusted = await verifySns(envelope, c.env, c.req.header(clientIpHeader) ?? 'unknown');
+    if (envelope.Type === 'SubscriptionConfirmation') {
+      const url = trustedSnsUrl(envelope.SubscribeURL!, trusted.host, false);
+      if (url.searchParams.get('Action') !== 'ConfirmSubscription' || url.searchParams.get('TopicArn') !== envelope.TopicArn || url.searchParams.get('Token') !== envelope.Token || url.searchParams.size !== 3) throw new ApiError(403, 'SNS_UNTRUSTED_URL', 'SNS confirmation fields differ.');
+      const result = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(8000) }); await result.body?.cancel();
+      if (!result.ok) throw new ApiError(503, 'SNS_CONFIRMATION_FAILED', 'SNS did not confirm the subscription.', undefined, true);
+      return c.json({ accepted: true }, 202);
+    }
+    if (envelope.Type !== 'Notification') return c.json({ accepted: false }, 202);
+    const { receiveMxHealth } = await wrapModuleLoad(() => import('../operator/health/mx.js'));
+    return c.json({ accepted: await receiveMxHealth(c.env, envelope.Message) }, 202);
+  });
   // Connected AWS accounts' stacks (api/byo-templates/) report through the platform's setup topic.
   app.openapi(createRoute({ method: 'post', path: '/v1/events/cloudformation', operationId: 'receiveCloudFormationSnsEvent', tags: ['Events'], security: [], description: 'CloudFormation requests from connected AWS accounts\' role stacks, delivered by SNS from the platform\'s setup topic. AWS-signed ingress only.', request: { body: { required: true, content: { 'application/json': { schema: snsSchema }, 'text/plain': { schema: z.string().openapi('SnsPlainTextEnvelope') } } } }, responses: { 202: response(SnsAccepted), ...errors } }), async c => {
     let raw: unknown; try { raw = JSON.parse(await c.req.text()); } catch { throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected an SNS JSON envelope.'); }

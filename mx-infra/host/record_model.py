@@ -92,6 +92,9 @@ MINUTE = record({
     "at":nullable({"type":"string", "pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:00Z$"}),
     "closed":BOOL, "replies":REPLIES, "sessions_without_body":BY_REASON, "sampled_out":BY_REASON,
 })
+# Older gateways and queued log batches have neither counter. Keep absence distinct from zero.
+CHECKS = record(dict.fromkeys("spf dkim dmarc spam virus".split(),record({"reached":UINT,"not_evaluated":UINT})))
+MINUTE["properties"].update(checks=CHECKS, staged_unconfirmed=UINT)
 COMMON = {
     "v":{"enum":[1]}, "level":{"enum":["INFO"]}, "seq":UINT, "slot":nullable(choices(["A","B"])),
     "boot_id":{"type":"string", "pattern":"^[0-9a-f]{32}$"},
@@ -143,7 +146,8 @@ def project_value(value, model):
             return value
     elif model["type"] == "object" and isinstance(value, dict):
         if "properties" in model:
-            return {k:project_value(value[k], child) for k,child in model["properties"].items()}
+            return {k:project_value(value[k], child) for k,child in model["properties"].items()
+                    if k in value or k in model["required"]}
         (pattern, child), = model["patternProperties"].items()
         return {k:project_value(v, child) for k,v in value.items() if re.fullmatch(pattern, k)}
     elif model["type"] == "array" and isinstance(value, list):

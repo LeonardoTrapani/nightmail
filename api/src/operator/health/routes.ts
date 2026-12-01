@@ -12,6 +12,7 @@ import { disabledSettings } from '../../config.js';
 import { sesHealth, type SesMemory } from '../../ses/quota-health.js';
 import { postSlack } from '../../standing/reputation-alerts.js';
 import { mentionFor, sendMentioned } from '../mention.js';
+import { evaluateMx, foldMxMinutes, measureMx, mxBlind, MxHealth, type MxMemory, type MxSample } from './mx.js';
 
 // Health: the system says when something falls behind (docs/operations.md is the runbook).
 //
@@ -33,7 +34,7 @@ const slack: HealthPost = (url, card) => postSlack(url, card, 'HEALTH_ALERT_FAIL
 
 type Severity = 'critical' | 'warning';
 /** Which probe an alert's condition is read from: an alert neither opens nor clears on a tick whose probe failed. */
-type Section = 'queues' | 'jobs' | 'mail' | 'campaigns' | 'requests' | 'database' | 'ses';
+type Section = 'queues' | 'jobs' | 'mail' | 'campaigns' | 'requests' | 'database' | 'ses' | 'mx';
 // critical: customers' mail or requests are affected now. warning: it will be, or it needs a look today.
 // The kind is the first part of every key and its section in docs/operations.md; unit says what the alert's value counts.
 const KINDS = {
@@ -78,6 +79,16 @@ const KINDS = {
   'abuse-item-failing': { emoji: ':mag:', label: 'Abuse monitoring item failing', severity: 'warning', unit: 'items', section: 'database' },
   'abuse-monitor-behind': { emoji: ':mag:', label: 'Abuse monitoring behind', severity: 'warning', unit: 'seconds', section: 'database' },
   'abuse-sample-held': { emoji: ':mag:', label: 'Abuse sample marks held', severity: 'warning', unit: 'runs', section: 'database' },
+  // Our own inbound mail server (src/operator/health/mx.ts): one alert per host (slot) and condition, read from its records' minute counts.
+  'mx-host-unknown': { emoji: ':satellite:', label: 'Own MX host unknown', severity: 'warning', unit: 'seconds', section: 'mx' },
+  'mx-not-ready': { emoji: ':satellite:', label: 'Own MX host not ready', severity: 'warning', unit: 'hosts', section: 'mx' },
+  'mx-illegal-5xx': { emoji: ':rotating_light:', label: 'Own MX refused with a reply it must not give', severity: 'critical', unit: 'replies', section: 'mx' },
+  'mx-service-refusals': { emoji: ':satellite:', label: 'Own MX deferring mail', severity: 'warning', unit: 'share', section: 'mx' },
+  'mx-reason-surge': { emoji: ':satellite:', label: 'Own MX reason surge', severity: 'warning', unit: 'replies', section: 'mx' },
+  'mx-not-scanned': { emoji: ':satellite:', label: 'Own MX checks undecided', severity: 'warning', unit: 'share', section: 'mx' },
+  'mx-staged-unconfirmed': { emoji: ':satellite:', label: 'Own MX stored without a record', severity: 'warning', unit: 'messages', section: 'mx' },
+  'mx-clock': { emoji: ':satellite:', label: 'Own MX clock off', severity: 'warning', unit: 'milliseconds', section: 'mx' },
+  'mx-certificate': { emoji: ':lock:', label: 'Own MX certificate', severity: 'warning', unit: 'days', section: 'mx' },
 } as const satisfies Record<string, { emoji: string; label: string; severity: Severity; unit: string; section: Section }>;
 type Kind = keyof typeof KINDS;
 const isKind = (kind: string): kind is Kind => Object.hasOwn(KINDS, kind);
@@ -117,12 +128,13 @@ type Database = { heldDomains?: string[]; /** What the support AI cost since UTC
   /** Sample runs in a row that set no marks: a session it can't see the start of held the write lock on sent-mail events, or the check failed. */ abuseSampleHeld?: number | null;
   /** Seconds since the oldest outstanding observation or due time, by stage. */ abuseBehind?: Record<string, number | null> | null; connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number };
 /** What one tick measured. A probe that failed is null: unknown, which is not the same as fine. */
-export type Sample = { queues: QueueSample[]; late: Late[] | null; failed: Failed[] | null; directMail?: DirectMail | null; campaigns: CampaignRow[] | null; counters: CounterRow[] | null; database: Database | null };
+export type Sample = { queues: QueueSample[]; late: Late[] | null; failed: Failed[] | null; directMail?: DirectMail | null; campaigns: CampaignRow[] | null; counters: CounterRow[] | null; database: Database | null;
+  /** Our own inbound mail server's hosts: absent while it is off (no NIGHTMAIL_MX_HEALTH_TOPIC), null when its read failed. */ mx?: MxSample | null };
 /**
  * What the next tick compares with: how many ticks each condition has held, and each sending campaign's minute samples
  * (when, released, accepted).
  */
-export type Memory = { ses?: SesMemory; streaks: Record<string, number>; campaigns: Record<string, [at: number, released: number, accepted: number | null][]>; criticalKeys?: string[]; criticalClears?: Record<string, number> };
+export type Memory = { ses?: SesMemory; mx?: MxMemory; streaks: Record<string, number>; campaigns: Record<string, [at: number, released: number, accepted: number | null][]>; criticalKeys?: string[]; criticalClears?: Record<string, number> };
 export const emptyMemory = (): Memory => ({ streaks: {}, campaigns: {} });
 
 const Queue = z.object({ name: z.string(), depth: z.number().int(), oldestSeconds: z.number().int(), behind: z.boolean(),
@@ -154,6 +166,7 @@ const Health = z.object({
   requests: z.object({ count: z.number().int(), errors: z.number().int() }).nullable().describe('The last 15 minutes.'),
   database: z.object({ connections: z.number().int(), maxConnections: z.number().int(), longTransactions: z.number().int(), oldestTransactionSeconds: z.number().int(), slowQueries: z.number().int(), lockWaits: z.number().int(),
     sizeBytes: z.number(), diskBytes: z.number().nullable().describe('DATABASE_DISK_GB, when set.') }).nullable(),
+  mx: MxHealth.nullable().optional().describe('Our own inbound mail server: both hosts as they report themselves and as the load balancer sees them. Absent or null while it is off or its read failed.'),
   settings: z.array(z.object({ feature: z.string(), settings: z.array(z.string()), reason: z.enum(['invalid', 'unsupported']).describe('invalid: set but not valid, or only in part. unsupported: valid, but this build ignores it for now (RECEIVING_MX_IGNORED).') })).optional().describe('Optional features this Worker turned off because their setting was set but not valid, or only in part (OPTIONAL_FEATURE_DISABLED in its log): their names, never a value.'),
   devClaimSuffix: z.string().optional().describe('Dev only: any workspace may claim names under this suffix (NIGHTMAIL_DEV_CLAIM_SUFFIX, DEV_CLAIMS_ON in its log). Absent when off.'),
 }).openapi('OperatorHealth');
@@ -173,7 +186,7 @@ export function quantile(hist: number[], q: number, slowest: number) {
  * The rules. Pure: one tick's sample and the memory of the ticks before it give what is on the page, the conditions
  * that hold (findings) and the memory for the next tick. `now` is in seconds.
  */
-export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes: number | null = null): { rollup: Rollup; findings: Finding[]; blind: Set<Section> } {
+export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes: number | null = null): { rollup: Rollup; findings: Finding[]; blind: Set<Section>; blindKey: (key: string) => boolean } {
   const streaks: Record<string, number> = {}, findings: Finding[] = [], blind = new Set<Section>(), behind = new Set<string>();
   // The condition has held this many ticks in a row, this one included.
   const held = (key: string, condition: boolean, sustain: number) => { if (condition) streaks[key] = (memory.streaks[key] ?? 0) + 1; return condition && streaks[key]! >= sustain; };
@@ -364,11 +377,18 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
     database = { ...d, diskBytes };
   } else blind.add('database');
 
+  let mx: Rollup['mx'] = null, mxMemory = memory.mx, unknownMx = new Set<string>();
+  if (sample.mx) ({ mx, memory: mxMemory, unknown: unknownMx } = evaluateMx(sample.mx, memory.mx, find, held));
+  else if (sample.mx === null) blind.add('mx');
+  else mxMemory = undefined;
+  // An alert of a host whose counts are unknown this tick neither opens nor clears.
+  const blindKey = (key: string) => mxBlind(key, unknownMx);
+
   // A streak whose probe failed this tick is kept as it was, so one failed probe does not start every count over.
-  for (const [key, n] of Object.entries(memory.streaks)) if (!(key in streaks) && blind.has(sectionOf(key))) streaks[key] = n;
+  for (const [key, n] of Object.entries(memory.streaks)) if (!(key in streaks) && (blind.has(sectionOf(key)) || blindKey(key))) streaks[key] = n;
   // Critical before warning, each in the order it was measured: what a tick posts first, and what a reader sees first.
   findings.sort((a, b) => Number(b.severity === 'critical') - Number(a.severity === 'critical'));
-  return { rollup: { queues, jobs, directMail, campaigns, feedbackLagSeconds, routes, errors: errorCodes, requests, database, memory: { streaks, campaigns: samples } }, findings, blind };
+  return { rollup: { queues, jobs, directMail, campaigns, feedbackLagSeconds, routes, errors: errorCodes, requests, database, mx, memory: { streaks, campaigns: samples, ...(mxMemory ? { mx: mxMemory } : {}) } }, findings, blind, blindKey };
 }
 
 /** Everything the tick asks the database runs in a short transaction of its own under WRITE_LIMITS: a second for a lock, three to run. */
@@ -385,7 +405,7 @@ async function probe<T>(db: Runtime['db'], name: string, read: (tx: DbExecutor) 
 const due = sql`CASE WHEN j.status='running' THEN j.lease_until ELSE j.available_at END`;
 /** The reads of a tick, PROBES of them. Each is bounded by an index and a LIMIT (jobs, campaigns) or by a small table. */
 const PROBES = 6;
-async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSample[]): Promise<Sample> {
+async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSample[], memory: Memory): Promise<Sample> {
   const { db, config } = runtime;
   // The due head of each job class through jobs_ready_page, at most JOBS.read rows a class.
   const late = await probe(db, 'jobs_late', async tx => (await tx.execute<Late>(sql`SELECT k.class,d.type,count(*)::int AS pending,greatest(0,extract(epoch FROM now()-min(d.due)))::int AS "oldestSeconds"
@@ -439,13 +459,22 @@ async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSam
       coalesce((SELECT extract(epoch FROM now()-min(xact_start)) FROM ${activity}),0)::int AS "oldestTransactionSeconds",
       (SELECT count(*) FROM ${activity} AND state='active' AND query_start<now()-interval '30 seconds')::int AS "slowQueries",
       (SELECT count(*) FROM ${activity} AND wait_event_type='Lock')::int AS "lockWaits",pg_database_size(current_database())::float8 AS "sizeBytes"`)).rows[0] ?? null);
-  return { queues, late, failed, directMail, campaigns, counters, database };
+  // Our own inbound mail server's hosts, while it reports (src/operator/health/mx.ts).
+  let mx: Sample['mx'];
+  if (config.mxHealthTopic) {
+    // A history write rolls back independently of live MX measurement and the shared rollup/alerts.
+    const folded = await probe(db, 'mx_history', tx => foldMxMinutes(tx));
+    mx = await probe(db, 'mx', tx => measureMx(tx, folded?.rowCount ? undefined : memory.mx, folded !== null));
+  }
+  return { queues, late, failed, directMail, campaigns, counters, database, ...(mx === undefined ? {} : { mx }) };
 }
 
 const runbookOf = (kind: Kind) => `docs/operations.md#${KINDS[kind].section === 'ses' ? 'ses-capacity' : kind}`;
 const queueLabel = (key: string) => key === 'queue-behind:feedback-priority' ? 'Bounce and complaint reports' : 'Delivery reports';
 function openLine(f: Finding) {
   if (KINDS[f.kind].section === 'ses') return f.words;
+  // An own-MX alert's words are its whole sentence.
+  if (KINDS[f.kind].section === 'mx') return f.words.replaceAll('`', '');
   const subject = f.key.slice(f.kind.length + 1);
   switch (f.kind) {
     case 'queue-behind': return `${queueLabel(f.key)} are ${span(f.value)} behind`;
@@ -536,10 +565,12 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
       if (gone || refusing.clearTries >= TICK.clearRetryMinutes) Object.assign(refusing, { since: 0, sent: 0, ended: 0, lastClear: ended, clearTries: 0 });
     }
     statements += PROBES * 4; // Each probe: BEGIN, the limits, the read, COMMIT.
-    const sample = await measure(runtime, input.queues ?? []);
+    // MX: the history transaction (4), then the live probe with its baseline integrity read (7).
+    if (config.mxHealthTopic) statements += 11;
+    const sample = await measure(runtime, input.queues ?? [], memory);
     const ses = await sesHealth(runtime, memory.ses);
     statements += ses.statements;
-    const { rollup, findings, blind } = evaluate(sample, memory, Math.floor(Date.now() / 1000), config.databaseDiskBytes ?? null);
+    const { rollup, findings, blind, blindKey } = evaluate(sample, memory, Math.floor(Date.now() / 1000), config.databaseDiskBytes ?? null);
     findings.push(...ses.findings);
     if (ses.registryUnknown) blind.add('ses');
     rollup.memory.ses = ses.memory;
@@ -558,10 +589,11 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
     const { rows: held, recovered } = await run(findings.length ? 3 : 2, async tx => {
       const rows = (await tx.execute<Held>(sql`SELECT key,kind,severity,extract(epoch FROM now()-since)::float8 AS age,
         extract(epoch FROM now()-seen_at)::float8 AS unseen,extract(epoch FROM now()-sent_at)::float8 AS sent FROM health_alerts`)).rows;
-      const recovered = rows.filter(a => !found.has(a.key) && !ses.blind.has(a.key) && isKind(a.kind) && !blind.has(KINDS[a.kind].section) && a.unseen >= TICK.clearMinutes * 60);
+      const disabledMx = (kind: string) => !config.mxHealthTopic && isKind(kind) && KINDS[kind].section === 'mx';
+      const recovered = rows.filter(a => !disabledMx(a.kind) && !found.has(a.key) && !ses.blind.has(a.key) && !blindKey(a.key) && isKind(a.kind) && !blind.has(KINDS[a.kind].section) && a.unseen >= TICK.clearMinutes * 60);
       // Remember the highest severity across a downgrade. Only critical recoveries can mute a future critical open:
       // an escalation above a past warning is actionable immediately. This bounded memory survives Worker turnover.
-      const peaks = new Set(rows.filter(wasCritical).map(a => a.key));
+      const peaks = new Set(rows.filter(a => !disabledMx(a.kind) && wasCritical(a)).map(a => a.key));
       for (const f of findings) if (f.severity === 'critical') peaks.add(f.key);
       rollup.memory.criticalKeys = [...peaks];
       const recent = rollup.memory.criticalClears = Object.fromEntries(Object.entries(memory.criticalClears ?? {}).filter(([, at]) => now - at < flapMs + longMs));
@@ -624,7 +656,7 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
     // a row of a kind this version does not know, at once.
     const expired = recovered.filter(alert => canClear(alert) && !!url && !posted.has(`cleared:${alert.key}`) && alert.unseen >= (TICK.clearMinutes + TICK.clearRetryMinutes) * 60);
     for (const alert of expired) log('warn', { code: 'HEALTH_ALERT_DROPPED', alert: alert.key.split(':')[0] });
-    const forget = [...recovered.filter(alert => !canClear(alert) || !url || posted.has(`cleared:${alert.key}`)), ...expired, ...held.filter(alert => !isKind(alert.kind))].map(alert => alert.key);
+    const forget = [...recovered.filter(alert => !canClear(alert) || !url || posted.has(`cleared:${alert.key}`)), ...expired, ...held.filter(alert => !isKind(alert.kind) || (!config.mxHealthTopic && KINDS[alert.kind].section === 'mx'))].map(alert => alert.key);
     if (sent.length || forget.length) await run(Number(sent.length > 0) + Number(forget.length > 0), async tx => {
       if (sent.length) await tx.execute(sql`UPDATE health_alerts SET sent_at=now() WHERE key=ANY(${sql.param(sent)}::text[])`);
       if (forget.length) await tx.execute(sql`DELETE FROM health_alerts WHERE key=ANY(${sql.param(forget)}::text[])`);
@@ -646,11 +678,11 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
   const [state] = (await runtime.db.execute<{ rollup: Rollup | null; generatedAt: string | null; stale: boolean }>(sql`SELECT rollup,${utc(sql`generated_at`)} AS "generatedAt",
     coalesce(generated_at<now()-make_interval(secs=>${TICK.staleSeconds}),true) AS stale FROM health_state WHERE singleton`)).rows;
   const alerts = (await runtime.db.execute<{ key: string; kind: string; severity: Severity; value: number; unit: string; words: string; since: string; sentAt: string | null }>(sql`SELECT key,kind,severity,value,unit,words,${utc(sql`since`)} AS since,${utc(sql`sent_at`)} AS "sentAt"
-    FROM health_alerts ORDER BY since,key LIMIT 200`)).rows;
-  const empty: Measured = { queues: [], jobs: null, campaigns: null, feedbackLagSeconds: null, routes: null, errors: null, requests: null, database: null };
+    FROM health_alerts WHERE ${!!runtime.config.mxHealthTopic} OR kind NOT LIKE 'mx-%' ORDER BY since,key LIMIT 200`)).rows;
+  const empty: Measured = { queues: [], jobs: null, campaigns: null, feedbackLagSeconds: null, routes: null, errors: null, requests: null, database: null, mx: null };
   const { memory: _, ...measured } = state?.rollup ?? { ...empty, memory: null };
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
-    alerts: alerts.filter(alert => isKind(alert.kind)).map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind) })), ...measured,
+    alerts: alerts.filter(alert => isKind(alert.kind)).map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind) })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
     settings: disabledSettings(), ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}) };
 }
 

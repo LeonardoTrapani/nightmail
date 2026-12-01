@@ -89,6 +89,8 @@ export interface Config {
   mxInbound?: { token: string; region: string };
   /** While NIGHTMAIL_RECEIVING_MX is on (and mxInbound is set): the one hostname a domain added now points its MX record at. */
   receivingMx?: string;
+  /** The SNS topic our own inbound mail server's hosts report their minutes and targets through (src/operator/health/mx.ts); absent while it is off. */
+  mxHealthTopic?: string;
   /** The mail gateway's IMAP and SMTP hosts for mail clients (MAILGW_PUBLIC_DOMAIN); set only while the gateway is. */
   mailServers?: { imap: string; smtp: string };
   previousAuthSecret?: string;

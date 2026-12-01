@@ -3,7 +3,7 @@ import * as aws from "@pulumi/aws";
 import * as p from "@pulumi/pulumi";
 import { staging, stagingEnv, productionRetention } from "./staging";
 import { monitor } from "./alarms";
-import { sampleTargets } from "./targets";
+import { forwardMinutes, sampleTargets } from "./targets";
 import { hostLogs } from "./logs";
 import { changedSlot, drill, fingerprint, inspectSnapshot, maintenance, merged, operator, type Slot } from "./rollout";
 
@@ -213,7 +213,8 @@ function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL,
     new aws.lb.TargetGroupAttachment("mx-"+z.zone, { targetGroupArn: tg.arn, targetId: host.id, port: 25 }, { dependsOn: [delivery, listener], protect: armed !== i });
     return host;
   });
-  const { sampler } = sampleTargets(stage, subscriber, hosts, tg);
+  const { sampler, topic } = sampleTargets(stage, subscriber, hosts, tg);
+  forwardMinutes(stage, topic, logs.groups);
   monitor(stage, email, hosts, logs.groups, lb, tg, sampler);
   return zones.map(z => z.eip.publicIp);
 }
