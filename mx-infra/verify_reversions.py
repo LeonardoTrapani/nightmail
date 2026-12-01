@@ -75,7 +75,7 @@ CASES = [
     Undo(25, 'separate log endpoint IPs', 'logs.ts',
          'ipv4: s.logIp', 'ipv4: s.ip'),
     Undo(26, 'metadata deny', 'host/probe.py',
-         'result not in (errno.ENETUNREACH', 'result not in (0, errno.ENETUNREACH', 'host', 'StopIteration'),
+         'result not in (errno.ENETUNREACH', 'result not in (0, errno.ENETUNREACH', 'host', 'AssertionError: a successful IPv6 connection must stop startup'),
     Undo(27, 'release gate wired', 'stack.ts',
          '  io.releases(slots, releasePins);', '  // release gate omitted'),
     Undo(28, 'pin contains recording', 'rollout.ts',

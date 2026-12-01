@@ -8,6 +8,7 @@ import re
 import subprocess
 import shlex
 import smtplib
+import socket
 import sys
 import time
 import tempfile
@@ -91,17 +92,55 @@ assert ship["project"]({"message":"MX_MESSAGE","outcome":"too large"})["outcome"
 assert ship["project"]({"message":"MX_SPAM_SCAN_UNFINISHED"})["code"] == "MX_SPAM_SCAN_UNFINISHED"
 assert ship["project"]({"message":"MX_SPAM_NOT_SCANNED","id":"probe"}) is None
 
-for results, blocked in [([errno.ETIMEDOUT, errno.ENETUNREACH], True), ([0], False),
-                          ([errno.ETIMEDOUT, 0], False), ([errno.EACCES], False)]:
-    conn = MagicMock()
-    conn.__enter__.return_value.connect_ex.side_effect = results
-    with patch("socket.socket", return_value=conn):
+def scanner_probe_isolated(ipv4, ipv6):
+    def open_socket(family, kind):
+        assert kind == socket.SOCK_STREAM
+        outcome, address = {socket.AF_INET: (ipv4, "169.254.169.254"),
+                            socket.AF_INET6: (ipv6, "fd00:ec2::254")}[family]
+        if isinstance(outcome, OSError):
+            raise outcome
+        def connect(endpoint):
+            sock.settimeout.assert_called_once_with(2)
+            assert endpoint == (address, 80)
+            return outcome
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.connect_ex.side_effect = connect
+        return sock
+
+    with patch("socket.socket", side_effect=open_socket):
         try:
             runpy.run_path(str(host / "probe.py"))
-        except SystemExit:
-            assert not blocked
+        except SystemExit as exc:
+            assert exc.code, "a failed probe must exit nonzero"
+            return False
+    return True
+
+
+for result in (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EAFNOSUPPORT,
+               errno.EHOSTUNREACH, errno.ETIMEDOUT, errno.EAGAIN):
+    assert scanner_probe_isolated(errno.ETIMEDOUT, result), f"IPv6 must accept {errno.errorcode[result]}"
+assert scanner_probe_isolated(errno.ETIMEDOUT, OSError(errno.EAFNOSUPPORT, "no IPv6 sockets")), "IPv6 sockets unavailable"
+assert not scanner_probe_isolated(errno.ETIMEDOUT, 0), "a successful IPv6 connection must stop startup"
+assert not scanner_probe_isolated(0, errno.ENETUNREACH), "a successful IPv4 connection must stop startup"
+for result in (errno.ECONNREFUSED, errno.EACCES):
+    assert not scanner_probe_isolated(errno.ETIMEDOUT, result), f"IPv6 must reject {errno.errorcode[result]}"
+for result in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.EACCES):
+    assert not scanner_probe_isolated(result, errno.ENETUNREACH), f"IPv4 must reject {errno.errorcode[result]}"
+
+# Only an unsupported IPv6 family may skip socket creation.
+for family, result in [(socket.AF_INET, errno.EAFNOSUPPORT), (socket.AF_INET6, errno.EACCES)]:
+    failure = OSError(result, "cannot open socket")
+    try:
+        if family == socket.AF_INET:
+            scanner_probe_isolated(failure, errno.ENETUNREACH)
         else:
-            assert blocked
+            scanner_probe_isolated(errno.ETIMEDOUT, failure)
+    except OSError as exc:
+        assert exc is failure
+    else:
+        raise AssertionError(f"socket creation unexpectedly accepted {family.name} {errno.errorcode[result]}")
+
 # A rotated journal resumes from the last acknowledged timestamp, rather than getting stuck on a missing cursor.
 with tempfile.TemporaryDirectory() as d:
     state = Path(d) / "cursor"
