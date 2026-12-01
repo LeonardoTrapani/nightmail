@@ -15,7 +15,7 @@
 //! | `Reply(bytes)` | writes them |
 //! | `Close(bytes)` | writes them and closes |
 //! | `StartTls(bytes)` | writes them, discards every byte it has already read, does the handshake, calls `tls_established()` (which does nothing at any other time) |
-//! | `Rcpt(address)` | decides about a valid, lower-cased recipient and calls `rcpt()` |
+//! | `Rcpt(address)` | decides about a valid, lower-cased recipient (its local part without quotes it doesn't need) and calls `rcpt()` |
 //! | `Data` | decides whether it can take a message now and calls `data()` |
 //! | `Body` | takes `body` (at most BODY_STEP bytes) and must clear it before it calls `next()` again: a `body` that isn't empty is answered `421` and Close. If it can't keep the bytes it calls `fail_body()` |
 //! | `EndOfData { size }` | stores and commits the message of `size` bytes, then calls `finish()` |
@@ -42,13 +42,16 @@
 //! command line has been thrown away. These counts outlive the handshake. The shell limits time and messages itself.
 //!
 //! An address is ASCII and at most 254 bytes, with its host after the last `@` and a local part that is one quoted string
-//! or has no space, quote or `@`. A source route before it is ignored. `helo()` is ASCII and at most 255 bytes.
+//! or has no space, quote or `@`. A source route before it is ignored. A recipient's quoted local part that needs no quotes
+//! is read without them (`"Postmaster"@x` is `postmaster@x`), so one mailbox has one spelling. `helo()` is ASCII and at most
+//! 255 bytes.
 //!
 //! # Memory
 //!
 //! The session holds the current command line (at most MAX_LINE bytes), the HELO name, and the envelope (at most
 //! `max_recipients` addresses). It never holds message bytes.
 use crate::data::{Decoder, Stop};
+use std::borrow::Cow;
 
 /// The longest command line, with its CRLF.
 pub const MAX_LINE: usize = 4096;
@@ -150,6 +153,9 @@ pub struct Mx {
     helo: String,
     from: Option<String>,
     rcpt: Vec<String>,
+    /// Of the accepted recipients, those sent with quotes they don't need; and whether the one being decided was.
+    unquoted: usize,
+    deciding_unquoted: bool,
     unclaimed: u8,
     errors: u8,
     commands: u16,
@@ -169,6 +175,8 @@ impl Mx {
             helo: String::new(),
             from: None,
             rcpt: vec![],
+            unquoted: 0,
+            deciding_unquoted: false,
             unclaimed: 0,
             errors: 0,
             commands: 0,
@@ -185,6 +193,10 @@ impl Mx {
     /// The accepted recipients, in order.
     pub fn recipients(&self) -> &[String] {
         &self.rcpt
+    }
+    /// How many of them were sent with a quoted local part that needs no quotes, and are given without them.
+    pub fn unquoted(&self) -> usize {
+        self.unquoted
     }
     /// The HELO or EHLO name as the client sent it: at most 255 bytes, no controls, and `?` for each byte that isn't ASCII.
     pub fn helo(&self) -> &str {
@@ -227,6 +239,7 @@ impl Mx {
         match decision {
             RcptDecision::Accept => {
                 self.rcpt.push(address);
+                self.unquoted += usize::from(self.deciding_unquoted);
                 reply("250 2.1.5 Recipient ok")
             }
             RcptDecision::Unclaimed => {
@@ -467,7 +480,9 @@ impl Mx {
         if self.rcpt.len() >= self.limits.max_recipients {
             return reply("452 4.5.3 Too many recipients");
         }
-        let address = address.to_ascii_lowercase();
+        let plain = unquoted(address);
+        self.deciding_unquoted = matches!(plain, Cow::Owned(_));
+        let address = plain.to_ascii_lowercase();
         self.phase = Phase::Rcpt(address.clone());
         Step::Rcpt(address)
     }
@@ -482,6 +497,7 @@ impl Mx {
     fn reset(&mut self) {
         self.from = None;
         self.rcpt = vec![];
+        self.unquoted = 0;
     }
     /// The reply to a message; the next command follows.
     fn end(&mut self, text: &str) -> Step {
@@ -583,6 +599,33 @@ fn address(path: &[u8]) -> Option<&str> {
         !local.is_empty() && !local.contains('@') && graphic(local)
     };
     (local_ok && !host.is_empty() && graphic(host) && text.len() <= MAX_ADDRESS).then_some(text)
+}
+/// A valid address whose quoted local part needs no quotes, without them: its quoted pairs read as the characters they
+/// quote, and what is left a dot-string (RFC 5321 4.1.2). Any other address as it is.
+fn unquoted(address: &str) -> Cow<'_, str> {
+    let quoted = address.rsplit_once('@').and_then(|(local, host)| {
+        let inner = local.strip_prefix('"')?.strip_suffix('"')?;
+        Some((inner, host))
+    });
+    let Some((inner, host)) = quoted else {
+        return address.into();
+    };
+    let mut plain = String::with_capacity(inner.len());
+    let mut bytes = inner.bytes();
+    while let Some(b) = bytes.next() {
+        let b = if b == b'\\' { bytes.next() } else { Some(b) };
+        let Some(b) = b else { return address.into() };
+        plain.push(char::from(b));
+    }
+    let atext = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
+    let dot_string = plain
+        .split('.')
+        .all(|atom| !atom.is_empty() && atom.bytes().all(atext));
+    if dot_string {
+        format!("{plain}@{host}").into()
+    } else {
+        address.into()
+    }
 }
 
 #[cfg(test)]
@@ -1102,6 +1145,44 @@ mod tests {
                 ],
             ),
             (
+                "a quoted local part that needs no quotes is read without them",
+                &[
+                    "EHLO c\r\nMAIL FROM:<s@c.test>\r\nRCPT TO:<\"PostMaster\"@D.test>\r\nRCPT TO:<\"a.b+c\"@d.test>\r\nRCPT TO:<\"!#$%&'*+-/=?^_`{|}~\"@d.test>\r\nRCPT TO:<\"a\\b\"@d.test>\r\nRCPT TO:<@a.test:\"x\"@d.test>\r\n",
+                    "RCPT TO:<\"a..b\"@d.test>\r\nRCPT TO:<\".a\"@d.test>\r\nRCPT TO:<\"a.\"@d.test>\r\nRCPT TO:<\"a b\"@d.test>\r\nRCPT TO:<\"a\\\"b\"@d.test>\r\nRCPT TO:<\"a\\\\b\"@d.test>\r\nRCPT TO:<\"a@b\"@d.test>\r\nRCPT TO:<\"\"@d.test>\r\n",
+                ],
+                &[
+                    EHLO,
+                    FROM,
+                    "rcpt postmaster@d.test",
+                    RCPT,
+                    "rcpt a.b+c@d.test",
+                    RCPT,
+                    "rcpt !#$%&'*+-/=?^_`{|}~@d.test",
+                    RCPT,
+                    "rcpt ab@d.test",
+                    RCPT,
+                    "rcpt x@d.test",
+                    RCPT,
+                    // Those that need their quotes keep them.
+                    "rcpt \"a..b\"@d.test",
+                    RCPT,
+                    "rcpt \".a\"@d.test",
+                    RCPT,
+                    "rcpt \"a.\"@d.test",
+                    RCPT,
+                    "rcpt \"a b\"@d.test",
+                    RCPT,
+                    "rcpt \"a\\\"b\"@d.test",
+                    RCPT,
+                    "rcpt \"a\\\\b\"@d.test",
+                    RCPT,
+                    "rcpt \"a@b\"@d.test",
+                    RCPT,
+                    "rcpt \"\"@d.test",
+                    RCPT,
+                ],
+            ),
+            (
                 "a source route is ignored",
                 &[
                     "EHLO c\r\nMAIL FROM:<@relay.example:>\r\nMAIL FROM:<@relay.example:user@host> SIZE=1\r\nRCPT TO:<@a.test,@b.test:U@d.test>\r\nRCPT TO:<@[IPv6:::1]:u@d.test>\r\nRCPT TO:<@a.test:\"x>y\"@d.test>\r\nRCPT TO:<@:u@d.test>\r\nRCPT TO:<@a.test,b.test:u@d.test>\r\nRCPT TO:<@a.test:@b.test:u@d.test>\r\nRCPT TO:<@a@b:u@d.test>\r\nRCPT TO:<@a.test:>\r\n",
@@ -1416,6 +1497,31 @@ mod tests {
             &[&script],
             &expected,
         );
+    }
+    #[test]
+    fn recipients_sent_with_quotes_they_do_not_need_are_counted_until_the_transaction_ends() {
+        let mut mx = Mx::new("mx.test", limits(), false, false);
+        let mut src: &[u8] = b"EHLO c\r\nMAIL FROM:<s@c.test>\r\nRCPT TO:<\"a\"@d.test>\r\nRCPT TO:<\"b\"@none.test>\r\nRCPT TO:<\"a b\"@d.test>\r\nRCPT TO:<c@d.test>\r\nRCPT TO:<\"D\"@d.test>\r\nRSET\r\nMAIL FROM:<s@c.test>\r\nRCPT TO:<e@d.test>\r\n";
+        let mut body = vec![];
+        let mut counts = vec![];
+        loop {
+            match mx.next(&mut src, &mut body) {
+                Step::More => break,
+                Step::Rcpt(address) => {
+                    let unclaimed = address.ends_with("@none.test");
+                    mx.rcpt(if unclaimed {
+                        RcptDecision::Unclaimed
+                    } else {
+                        RcptDecision::Accept
+                    });
+                    counts.push(mx.unquoted());
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(mx.recipients(), ["e@d.test"]);
+        // A refused one and one that needs its quotes don't count; a new transaction starts again.
+        assert_eq!(counts, [1, 1, 1, 1, 2, 0]);
     }
     #[test]
     fn addresses_and_lines_have_limits() {

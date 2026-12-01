@@ -49237,7 +49237,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await claimed(builtin), { claimed: false });
       runtime.config.builtinDomain = parent;
       // A name's receiving row counts whatever its claim is, as it does for route()'s hold.
-      await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,NULL)', [unique('mdom'), f.wid, unique('dom'), sends, f.region, 'disabled']);
+      await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,NULL)', [unique('mdom'), f.wid, unique('dom'), sends, f.region, 'waiting_for_mx']);
       assert.deepEqual(await claimed(sends), { claimed: true });
       await db.query('DELETE FROM mailbox_domains WHERE name=$1', [sends]);
       runtime.config.platformDomainWorkspace = other;
@@ -49245,6 +49245,91 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const host of [f.host, only]) assert.deepEqual(await claimed(host), { claimed: true }, host);
       for (const host of ['unclaimed.invalid', `sub.${builtin}`, `other.${parent}`, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
       for (const host of ['', 'a b.example', 'é.example', 'a'.repeat(256)]) assert.equal((await f.rpc({ op: 'host', host })).status, 422, JSON.stringify(host));
+    });
+  });
+  test('own MX: a removed host is taken later for 48 hours after its removal and refused after, and claimed again once anyone has it', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const [{ releasedClaimCleanup }, { sql }] = await Promise.all([import('./src/domains/claims.js'), import('drizzle-orm')]);
+      const f = await mxFixture(t, runtime, db, fetch), other = unique('ws-mx'), later = { claimed: true, later: true, reason: 'removed_grace' }, expired = { claimed: false, reason: 'removed_expired' };
+      const answer = async (host: string) => { const r = await f.rpc({ op: 'host', host }); assert.equal(r.status, 200); return r.body; };
+      const set = (host: string, change: string, values: unknown[] = []) => db.query(`UPDATE mailbox_domains SET ${change} WHERE workspace_id=$1 AND receiving_host=$2`, [f.wid, host, ...values]);
+      const removedAt = async (host: string) => (await db.query('SELECT removed_at FROM mailbox_domains WHERE workspace_id=$1 AND receiving_host=$2', [f.wid, host])).rows[0].removed_at as Date | null;
+      // Removed (removeHost leaves its row, disabled; its domain's claim stays the workspace's own).
+      assert.deepEqual(await answer(f.host), { claimed: true });
+      await set(f.host, "status='disabled'");
+      for (const host of [f.host, f.host.toUpperCase()]) assert.deepEqual(await answer(host), later, host);
+      // The checks that rewrite the row leave the time of its removal.
+      const at = await removedAt(f.host);
+      assert.ok(at && Date.now() - at.getTime() < 60_000);
+      await set(f.host, "updated_at=now()+interval '1 hour',checked_at=now(),mx_misses=1");
+      assert.deepEqual(await removedAt(f.host), at);
+      await set(f.host, "removed_at=now()-interval '47 hours 59 minutes'");
+      assert.deepEqual(await answer(f.host), later);
+      await set(f.host, "removed_at=now()-interval '48 hours 1 minute'");
+      assert.deepEqual(await answer(f.host), expired);
+      // Nor does a send-only import keep it.
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+      await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,claim_scope) VALUES($1,$2,$2,'account')", [f.host, other]);
+      assert.deepEqual(await answer(f.host), expired);
+      // Another workspace that claims the name has it.
+      await db.query("UPDATE domain_claims SET claim_scope='exclusive' WHERE workspace_id=$1 AND name=$2", [other, f.host]);
+      assert.deepEqual(await answer(f.host), { claimed: true });
+      await db.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [other, f.host]);
+      // Added back: claimed at once, with no time of removal; removed again, its 48 hours start again.
+      await set(f.host, "status='waiting_for_mx'");
+      assert.deepEqual([await answer(f.host), await removedAt(f.host)], [{ claimed: true }, null]);
+      await set(f.host, "status='disabled'");
+      assert.deepEqual(await answer(f.host), later);
+      // A host removed before removals were timed was removed long ago.
+      await set(f.host, 'removed_at=NULL');
+      assert.deepEqual(await answer(f.host), expired);
+      // Each host of a domain stands on its own, the domain's own row (named after it) included.
+      const apex = `${unique('mx-apex')}.example`, inner = `in.${apex}`;
+      await f.domain(apex);
+      await db.query('UPDATE mailbox_domains SET receiving_host=$3 WHERE workspace_id=$1 AND name=$2', [f.wid, apex, inner]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host,parent_id) SELECT $1,workspace_id,domain_id,$1,region,'active',$2,id FROM mailbox_domains WHERE workspace_id=$3 AND name=$2", [unique('mdom'), apex, f.wid]);
+      const own = (status: string, isOwn: boolean) => db.query(`UPDATE mailbox_domains SET status=$3 WHERE workspace_id=$1 AND domain_id=(SELECT domain_id FROM mailbox_domains WHERE workspace_id=$1 AND name=$2) AND (parent_id IS NULL)=$4`, [f.wid, apex, status, isOwn]);
+      await own('disabled', false);
+      assert.deepEqual([await answer(apex), await answer(inner)], [later, { claimed: true }]);
+      await own('active', false);
+      await own('disabled', true);
+      assert.deepEqual([await answer(apex), await answer(inner)], [{ claimed: true }, later]);
+      // A deleted or released domain stops every one of its hosts the same way.
+      const deleted = `${unique('mx-deleted')}.example`;
+      await f.domain(deleted);
+      await runtime.db.execute(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${f.wid} AND name=${deleted} RETURNING name,token), ${releasedClaimCleanup(f.wid)} SELECT 1`);
+      assert.deepEqual(await answer(deleted), later);
+      // A built-in name is answered as before, whatever its rows.
+      const parent = `${unique('builtin')}.email`, label = 'acme-' + mxHash(other).slice(0, 8), builtin = `${label}.${parent}`;
+      await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES($1,$2,$3)', [other, label, builtin]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,'disabled',$4)", [unique('mdom'), other, unique('dom'), builtin, f.region]);
+      runtime.config.builtinDomain = parent;
+      assert.deepEqual(await answer(builtin), { claimed: true, ask: true });
+    });
+  });
+  test('own MX: a commit with a recipient whose host was removed writes nothing and is answered for now, unless the message was recorded already', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`, kept = `${unique('mx-kept')}.example`;
+      await f.domain(kept);
+      const remove = (status: string) => db.query('UPDATE mailbox_domains SET status=$3 WHERE workspace_id=$1 AND receiving_host=$2', [f.wid, f.host, status]);
+      const commit = async (recipients: string[], p = f.stage(mxMessage(to), recipients)) => { const r = await f.rpc(p); assert.equal(r.status, 200); return r.body; };
+      // Recorded before its host was removed: a repeated commit is acknowledged as before.
+      const first = f.stage(mxMessage(to), [to]);
+      assert.deepEqual(await commit([to], first), { recorded: 1, queued: 1 });
+      await remove('disabled');
+      const before = await f.written();
+      assert.deepEqual(await commit([to], first), { recorded: 1, queued: 0 });
+      // A new message: nothing is written, even for the recipient whose host still receives, within the 48 hours and after.
+      for (const recipients of [[to], [`a@${kept}`, to], [to, `a@${kept}`]]) assert.deepEqual(await commit(recipients), { recorded: 0, queued: 0 }, recipients.join());
+      await db.query("UPDATE mailbox_domains SET removed_at=now()-interval '49 hours' WHERE workspace_id=$1 AND receiving_host=$2", [f.wid, f.host]);
+      assert.deepEqual(await commit([`a@${kept}`, to.toUpperCase()]), { recorded: 0, queued: 0 });
+      assert.deepEqual(await f.written(), before);
+      // A host nobody ever had is no removal: the other recipient is recorded, as before.
+      assert.deepEqual(await commit([`a@${kept}`, 'x@unclaimed.invalid']), { recorded: 1, queued: 1 });
+      // Added back, it is recorded.
+      await remove('active');
+      assert.deepEqual(await commit([to, `a@${kept}`]), { recorded: 1, queued: 1 });
     });
   });
   test('own MX: a message is dropped exactly when a commit of it would be, for every recipient', async t => {
@@ -49286,8 +49371,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await check('spam to a role address', [`postmaster@${parent}`], spam, false);
       await check('role address, in capitals', [`ABUSE@${parent.toUpperCase()}`], {}, false);
       for (const local of ['inbox', 'postmasters', 'postmaster+x']) await check(local, [`${local}@${parent}`], {}, true);
-      // A quoted one may spell a role address. It is recorded for nobody, but that is no clear drop.
-      for (const local of ['"postmaster"', '"inbox"']) await check(local, [`${local}@${parent}`], {}, false, 0);
+      // A quoted local part is one that needs its quotes (the server takes the quotes off any other): no role address.
+      for (const local of ['"postmaster"', '"inbox"', '"post..master"']) await check(local, [`${local}@${parent}`], {}, true);
       await check('quoted, spam to a built-in recipient', [`"x"@${builtin}`], spam, true);
       await check('another and a role address', [`inbox@${parent}`, `abuse@${parent}`], {}, false);
       await check('another and a built-in recipient', [`inbox@${parent}`, b], {}, false);

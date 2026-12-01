@@ -333,6 +333,7 @@ pub struct FakeApi {
     claimed: Arc<Mutex<HashSet<String>>>,
     asked: Arc<Mutex<HashSet<String>>>,
     dropped: Arc<Mutex<HashSet<String>>>,
+    removed: Arc<Mutex<HashSet<String>>>,
     commits: Commits,
     refused: Log,
     server: Server,
@@ -348,11 +349,13 @@ impl FakeApi {
         let claimed = Arc::<Mutex<HashSet<String>>>::default();
         let asked = Arc::<Mutex<HashSet<String>>>::default();
         let dropped = Arc::<Mutex<HashSet<String>>>::default();
+        let removed = Arc::<Mutex<HashSet<String>>>::default();
         let (commits, refused) = (Commits::default(), Log::default());
         let objects = store.map(|store| store.objects.clone());
         let handler = {
             let (host, commit, claimed) = (host.clone(), commit.clone(), claimed.clone());
             let (drops, asked, dropped) = (drops.clone(), asked.clone(), dropped.clone());
+            let removed = removed.clone();
             let (commits, refused) = (commits.clone(), refused.clone());
             move |request: &Request| {
                 let body = match check_signed(request) {
@@ -360,11 +363,15 @@ impl FakeApi {
                     Err(why) => return refuse(&refused, 403, why),
                 };
                 let hosts = claimed.lock().unwrap().clone();
+                let removed = removed.lock().unwrap().clone();
                 if body["op"] == "host" {
                     let name = body["host"].as_str().unwrap_or_default();
                     let mut answer = json!({"claimed":hosts.contains(name)});
                     if asked.lock().unwrap().contains(name) {
                         answer["ask"] = json!(true);
+                    }
+                    if removed.contains(name) {
+                        answer = json!({"claimed":true,"later":true});
                     }
                     let apply: Apply = Box::new(move |_| Reply::json(answer));
                     return (host.call(&request.body), apply);
@@ -395,6 +402,11 @@ impl FakeApi {
                     if !kept {
                         return Reply::new(409, vec![]);
                     }
+                    // A recipient whose host was removed: nothing is written, and the sender asks again.
+                    let new = !commits.lock().unwrap().contains_key(&id);
+                    if new && recipients(&body).any(|address| removed.contains(&host_of(address))) {
+                        return Reply::json(json!({"recorded":0,"queued":0}));
+                    }
                     let recorded = recipients(&body)
                         .filter(|address| hosts.contains(&host_of(address)))
                         .filter(|address| !gone.contains(*address))
@@ -422,6 +434,7 @@ impl FakeApi {
             claimed,
             asked,
             dropped,
+            removed,
             commits,
             refused,
             server,
@@ -443,6 +456,13 @@ impl FakeApi {
     }
     pub fn keep(&self, address: &str) {
         self.dropped.lock().unwrap().remove(address);
+    }
+    /// Its owner removed the host lately: the API answers that it is taken later, and records nothing for it.
+    pub fn remove(&self, host: &str) {
+        self.removed.lock().unwrap().insert(host.to_owned());
+    }
+    pub fn add_back(&self, host: &str) {
+        self.removed.lock().unwrap().remove(host);
     }
     /// The recorded messages by ID, each once however often it was sent.
     pub fn commits(&self) -> HashMap<String, Value> {

@@ -264,11 +264,27 @@ pub struct Slot {
     ip: IpAddr,
     limits: Arc<Mutex<Limits>>,
 }
+/// The limit that refused a connection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Full {
+    /// Connections in all, or the addresses being paced.
+    Global,
+    /// Of the client's network (IPv4 /24, IPv6 /48).
+    Network,
+    /// Of the client's address.
+    Address,
+    /// The limits couldn't be read.
+    Fault,
+}
 impl Slot {
     pub fn take(limits: Arc<Mutex<Limits>>, ip: IpAddr, now: Instant) -> Option<Self> {
+        Self::admit(limits, ip, now).ok()
+    }
+    /// As `take`, with the limit that refused it.
+    pub fn admit(limits: Arc<Mutex<Limits>>, ip: IpAddr, now: Instant) -> Result<Self, Full> {
         let ip = ip.to_canonical();
         let block = network_block(ip);
-        let mut l = limits.lock().ok()?;
+        let mut l = limits.lock().map_err(|_| Full::Fault)?;
         let Caps {
             total,
             per_subnet,
@@ -279,18 +295,21 @@ impl Slot {
             l.accepts
                 .retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(60));
             if l.accepts.len() >= 8192 {
-                return None;
+                return Err(Full::Global);
             }
         }
-        if l.anonymous >= total || l.blocks.get(&block).copied().unwrap_or(0) >= per_subnet {
-            return None;
+        if l.anonymous >= total {
+            return Err(Full::Global);
+        }
+        if l.blocks.get(&block).copied().unwrap_or(0) >= per_subnet {
+            return Err(Full::Network);
         }
         let (count, tls) = l
             .ips
             .entry(ip)
             .or_insert_with(|| (0, Arc::new(tokio::sync::Semaphore::new(4))));
         if *count >= per_ip {
-            return None;
+            return Err(Full::Address);
         }
         *count += 1;
         let tls = tls.clone();
@@ -306,7 +325,7 @@ impl Slot {
             now
         };
         drop(l);
-        Some(Self {
+        Ok(Self {
             ip,
             limits,
             after,

@@ -56,6 +56,9 @@ pub enum Host {
     },
     /// The only answer that lets the server refuse a recipient for good.
     Unclaimed,
+    /// Its owner removed it lately: not taken now, and its sender may try again. Remembered as briefly as `Unclaimed`, so
+    /// a host added back takes mail within seconds.
+    Later,
     Unknown,
 }
 
@@ -310,6 +313,8 @@ impl Api {
             claimed: bool,
             #[serde(default)]
             ask: bool,
+            #[serde(default)]
+            later: bool,
         }
         let body = json!({"op":"host","host":name}).to_string();
         let host = match self.call(name, body.as_bytes(), LOOKUP).await {
@@ -317,7 +322,10 @@ impl Api {
                 serde_json::from_slice(&answer)
                     .ok()
                     .map(|claim: Claim| match claim {
-                        Claim { claimed: true, ask } => Host::Claimed { ask },
+                        Claim { later: true, .. } => Host::Later,
+                        Claim {
+                            claimed: true, ask, ..
+                        } => Host::Claimed { ask },
                         Claim { claimed: false, .. } => Host::Unclaimed,
                     })
             }
@@ -409,7 +417,7 @@ fn fresh((at, host): &(Instant, Host)) -> bool {
     at.elapsed()
         < match host {
             Host::Claimed { .. } => CLAIMED,
-            Host::Unclaimed | Host::Unknown => UNCLAIMED,
+            Host::Unclaimed | Host::Later | Host::Unknown => UNCLAIMED,
         }
 }
 
@@ -575,6 +583,20 @@ mod tests {
         pass(Duration::from_secs(2)).await;
         assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
         assert_eq!(fake.host.calls(), 2);
+    }
+    #[tokio::test]
+    async fn a_host_removed_lately_is_taken_later_and_remembered_for_two_seconds() {
+        let fake = claimed().await;
+        fake.remove("t1.example.net");
+        let api = client(&fake, &Arc::default());
+        assert_eq!(api.host("T1.example.net", ip(1)).await, Host::Later);
+        fake.add_back("t1.example.net");
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Later);
+        assert_eq!(fake.host.calls(), 1);
+        pass(Duration::from_secs(2)).await;
+        assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
+        assert_eq!(fake.host.calls(), 2);
+        assert_eq!(fake.refused(), Vec::<String>::new());
     }
     #[tokio::test]
     async fn only_a_clear_answer_decides_a_host_and_unknown_is_not_remembered() {

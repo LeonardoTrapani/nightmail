@@ -7,7 +7,7 @@ use super::{
     session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
     store::Store,
 };
-use crate::admission::{Caps, Slot};
+use crate::admission::{Caps, Full, Slot};
 use anyhow::Result;
 use mailgw_core::mx::Limits;
 use std::{
@@ -35,6 +35,49 @@ const HEALTH: Duration = Duration::from_millis(250);
 /// Refused connections being told so at once; one more is only closed.
 const REFUSALS: usize = 256;
 pub const UNAVAILABLE: &[u8] = b"421 4.3.2 Service not available\r\n";
+
+/// Why a connection is closed before it can send a message, each with its own reply. The reply says no limit or number;
+/// the log line says which reason (plans/own-mta/observability.md, the reason registry) and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Closed {
+    /// Not ready: health answers 503 and the load balancer sends new connections elsewhere.
+    OutOfService,
+    /// Stopping: the same, while the transactions in progress end.
+    Draining,
+    /// The connection has had its messages; another one may send more.
+    Messages,
+    /// The server, the client's network or its address has as many connections as it takes.
+    Connections(Full),
+}
+impl Closed {
+    fn reply(self) -> &'static [u8] {
+        match self {
+            Self::OutOfService | Self::Draining | Self::Connections(Full::Fault) => UNAVAILABLE,
+            Self::Messages => b"421 4.7.0 Too many messages on this connection\r\n",
+            // The server's own load; the others are the client's share.
+            Self::Connections(Full::Global) => {
+                b"421 4.3.2 Too many connections, try again later\r\n"
+            }
+            Self::Connections(_) => b"421 4.7.0 Too many connections, try again later\r\n",
+        }
+    }
+    fn reason(self) -> &'static str {
+        match self {
+            Self::OutOfService => "out_of_service",
+            Self::Draining => "draining",
+            Self::Messages => "message_limit",
+            Self::Connections(Full::Global) => "conn_global",
+            Self::Connections(Full::Network) => "conn_net",
+            Self::Connections(Full::Address) => "conn_ip",
+            Self::Connections(Full::Fault) => "admission_fault",
+        }
+    }
+}
+/// Tells the client why and closes, with one log line of the reason.
+pub async fn close(stream: &mut crate::Stream, closed: Closed) {
+    tracing::info!(reason = closed.reason(), "MX_CLOSED");
+    crate::refuse(stream, closed.reply()).await
+}
 
 /// 40 MiB less room for the `Received:` line, as the stored object may be 40 MiB.
 pub const LIMITS: Limits = Limits {
@@ -169,7 +212,7 @@ pub async fn serve(
             Some(ended) = refusals.join_next() => report(ended),
             accepted = listener.accept() => match accepted {
                 Ok((tcp, peer)) => match admit(&server, peer) {
-                    Some(slot) => {
+                    Ok(slot) => {
                         let (server, stop) = (server.clone(), stop.clone());
                         connections.spawn(async move {
                             let ended = session::serve(&server, tcp, peer.ip(), &slot.tls, stop);
@@ -178,10 +221,10 @@ pub async fn serve(
                             }
                         });
                     }
-                    None if refusals.len() < REFUSALS => {
-                        refusals.spawn(refuse(tcp));
+                    Err(closed) if refusals.len() < REFUSALS => {
+                        refusals.spawn(refuse(tcp, closed));
                     }
-                    None => (),
+                    Err(_) => (),
                 },
                 Err(error) => {
                     tracing::warn!(kind = ?error.kind(), "accept deferred");
@@ -203,15 +246,15 @@ pub async fn serve(
     connections.shutdown().await;
     Ok(())
 }
-fn admit(server: &Server, peer: SocketAddr) -> Option<Slot> {
+fn admit(server: &Server, peer: SocketAddr) -> Result<Slot, Closed> {
     if !server.ready.ready() {
-        return None;
+        return Err(Closed::OutOfService);
     }
-    Slot::take(server.connections.clone(), peer.ip(), Instant::now())
+    Slot::admit(server.connections.clone(), peer.ip(), Instant::now()).map_err(Closed::Connections)
 }
-async fn refuse(tcp: TcpStream) {
+async fn refuse(tcp: TcpStream, closed: Closed) {
     let mut stream: crate::Stream = Box::new(tcp);
-    crate::refuse(&mut stream, UNAVAILABLE).await
+    close(&mut stream, closed).await
 }
 fn report(ended: Result<(), tokio::task::JoinError>) {
     if ended.is_err() {
@@ -226,7 +269,8 @@ mod tests {
         ready,
         scan::tests::Fakes,
         session::tests::{
-            Client, HOST, LATER, Lab, REFUSED, Settings, TO, accepted, health, healthy, pass, sent,
+            Client, HOST, LATER, Lab, Log, REFUSED, Settings, TO, TOO_MANY_CONNECTIONS, accepted,
+            health, healthy, pass, sent,
         },
         store,
     };
@@ -415,23 +459,43 @@ mod tests {
     }
     #[tokio::test]
     async fn connections_past_a_limit_are_told_to_come_back() {
-        for (total, per_subnet, per_ip) in [(2, 9, 9), (9, 2, 9), (9, 9, 2)] {
+        let (log, _guard) = Log::capture();
+        let busy = "421 4.3.2 Too many connections, try again later";
+        let caps = [
+            (2, 9, 9, busy, "conn_global"),
+            (9, 2, 9, TOO_MANY_CONNECTIONS, "conn_net"),
+            (9, 9, 2, TOO_MANY_CONNECTIONS, "conn_ip"),
+        ];
+        for (total, per_subnet, per_ip, refused, reason) in caps {
             let lab = capped(total, per_subnet, per_ip).await;
             let (first, _second) = (lab.open().await, lab.open().await);
             let mut third = lab.connect().await;
-            assert_eq!(third.reply().await, REFUSED);
+            assert_eq!(third.reply().await, refused);
             assert_eq!(third.reply().await, "");
+            let closed = log.closed();
+            assert_eq!(
+                closed.iter().filter(|r| *r == reason).count(),
+                1,
+                "{closed:?}"
+            );
             // A connection that ends makes room.
             drop(first);
             loop {
                 let mut client = lab.connect().await;
-                if client.reply().await != REFUSED {
+                if client.reply().await != refused {
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
             }
             lab.holds(&[]);
         }
+        // Each lab's own connections are closed as it stops.
+        let closed = log.closed();
+        let known = ["conn_global", "conn_net", "conn_ip", "draining"];
+        assert!(
+            closed.iter().all(|r| known.contains(&r.as_str())),
+            "{closed:?}"
+        );
     }
     #[tokio::test]
     async fn one_address_has_thirty_two_connections_and_no_pace() {
@@ -442,7 +506,7 @@ mod tests {
             for _ in 0..PER_IP {
                 open.push(lab.open().await);
             }
-            assert_eq!(lab.connect().await.reply().await, REFUSED);
+            assert_eq!(lab.connect().await.reply().await, TOO_MANY_CONNECTIONS);
             drop(open);
             // The sessions have let go of their places.
             while Arc::strong_count(&lab.server.connections) > 1 {
@@ -453,6 +517,7 @@ mod tests {
     }
     #[tokio::test]
     async fn health_follows_readiness() {
+        let (log, _guard) = Log::capture();
         let lab = Lab::start().await;
         lab.healthy("200").await;
         lab.server.ready.report(Dependency::Store, false);
@@ -463,6 +528,7 @@ mod tests {
         let mut client = lab.connect().await;
         assert_eq!(client.reply().await, REFUSED);
         assert_eq!(client.reply().await, "");
+        assert_eq!(log.closed(), ["out_of_service"]);
         lab.store.put.always(Fault::None);
         fast(lab.healthy("200")).await;
         lab.delivers().await;

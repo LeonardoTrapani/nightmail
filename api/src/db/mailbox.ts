@@ -56,6 +56,8 @@ export const mailboxDomains = pgTable('mailbox_domains', {
   // parent; every further host (the root, reply., acme. ...) points at it and shares its SES domain. Hosted: when a routing
   // host's MX went missing (two-hour grace) and the last DNS issue found there.
   lostSince: ts('lost_since'), issue: jsonb('issue').$type<import('../domains/receiving/host.js').ReceivingIssue | null>(),
+  // When the owner removed the host (status disabled or disabling); kept by a trigger (migration 606).
+  removedAt: ts('removed_at'),
   parentId: text('parent_id'), acceptSubdomains: boolean('accept_subdomains').notNull().default(false),
   metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
   createdAt: ts('created_at').notNull().defaultNow(), updatedAt: ts('updated_at').notNull().defaultNow(),

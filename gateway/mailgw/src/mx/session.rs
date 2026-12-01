@@ -2,7 +2,7 @@
 use super::{
     api::{Api, Commit, Headers, Host, NotRecorded, place},
     checks::{Checked, Checks, Mail},
-    listen::UNAVAILABLE,
+    listen::{Closed, close},
     ready::Ready,
     spool::{self, Spool, Stored},
     store::Store,
@@ -179,6 +179,8 @@ struct Message {
     hosts: String,
     /// The API wants to be asked before it is stored.
     ask: bool,
+    /// Its recipients sent with quotes they don't need.
+    unquoted: usize,
     /// The length of the `Received:` line its file starts with.
     line: usize,
     /// Its file and its share of the disk budget and of its network's. Gone once a write failed.
@@ -241,7 +243,7 @@ pub async fn serve(
                 bail!("timed out")
             }
             () = stopped(&mut stop), if message.is_none() => {
-                refuse(&mut stream, UNAVAILABLE).await;
+                close(&mut stream, Closed::Draining).await;
                 return Ok(());
             }
             read = stream.read(&mut buffer) => read?,
@@ -256,7 +258,12 @@ pub async fn serve(
         let mut src = &buffer[..read];
         loop {
             if message.is_none() && (messages == MESSAGES || *stop.borrow()) {
-                refuse(&mut stream, UNAVAILABLE).await;
+                let closed = if *stop.borrow() {
+                    Closed::Draining
+                } else {
+                    Closed::Messages
+                };
+                close(&mut stream, closed).await;
                 return Ok(());
             }
             let step = match mx.next(&mut src, &mut body) {
@@ -268,7 +275,7 @@ pub async fn serve(
                     mx.rcpt(match host {
                         Host::Claimed { .. } => RcptDecision::Accept,
                         Host::Unclaimed => RcptDecision::Unclaimed,
-                        Host::Unknown => RcptDecision::Temporary,
+                        Host::Later | Host::Unknown => RcptDecision::Temporary,
                     })
                 }
                 Step::Data => {
@@ -377,6 +384,7 @@ impl Server {
             id,
             hosts: hosts.into_iter().collect::<Vec<_>>().join(","),
             ask,
+            unquoted: mx.unquoted(),
             line,
             kept: Some((spool, all, ours)),
             network,
@@ -571,6 +579,7 @@ impl Message {
             ask_ms = took.ask,
             store_ms = took.store,
             commit_ms = took.commit,
+            quoted_normalized = self.unquoted,
             hosts = self.hosts,
             "MX_MESSAGE"
         );
@@ -716,6 +725,8 @@ pub mod tests {
         b"From: Sender <s@example.org>\r\nSubject: Hello\r\nMessage-ID: <x@example.org>\r\n\r\nHi\r\n.\r\n..two\r\n";
     const GREETING: &str = "220 mx.example.net ESMTP";
     pub const REFUSED: &str = "421 4.3.2 Service not available";
+    pub const TOO_MANY_MESSAGES: &str = "421 4.7.0 Too many messages on this connection";
+    pub const TOO_MANY_CONNECTIONS: &str = "421 4.7.0 Too many connections, try again later";
     pub const LATER: &str = "451 4.3.0 Try again later";
     const LOOKUP_LATER: &str = "451 4.4.3 Try again later";
     const NOT_KEPT: &str = "550 5.7.1 Message refused";
@@ -1604,6 +1615,7 @@ pub mod tests {
     }
     #[tokio::test]
     async fn a_stopping_server_finishes_the_messages_it_has_begun() {
+        let (log, _guard) = Log::capture();
         let lab = Lab::start().await;
         let (mut idle, mut half) = (lab.open().await, lab.open().await);
         half.envelope(&[TO]).await.unwrap();
@@ -1645,6 +1657,7 @@ pub mod tests {
             assert_eq!(client.reply().await, REFUSED);
             assert_eq!(client.reply().await, "");
         }
+        assert_eq!(log.closed(), ["draining"; 4]);
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 2));
         lab.holds(&[]);
         lab.task.await.unwrap().unwrap();
@@ -1704,6 +1717,47 @@ pub mod tests {
         let refusal = "550 5.7.1 No mail is received here for that domain";
         assert_eq!(lab.deliver(BODY).await, refusal);
         lab.holds(&[refusal]);
+    }
+    #[tokio::test]
+    async fn a_host_removed_lately_is_answered_451_at_rcpt_and_takes_mail_again_once_added_back() {
+        let lab = Lab::start().await;
+        lab.api.claim("t2.example.net");
+        lab.api.remove(HOST);
+        let mut client = lab.open().await;
+        assert_eq!(client.envelope(&[TO]).await, Err(LOOKUP_LATER.to_owned()));
+        // The transaction's other recipients are taken; the removed host's stays with its sender.
+        let other = client.say("RCPT TO:<b@t2.example.net>").await;
+        assert_eq!(other, "250 2.1.5 Recipient ok");
+        let reply = client.data(BODY).await;
+        let id = accepted(&reply).unwrap_or_else(|| panic!("{reply}"));
+        let recipients = &lab.api.commits()[id]["recipients"];
+        assert_eq!(*recipients, json!(["b@t2.example.net"]));
+        // Added back, it takes mail within seconds.
+        lab.api.add_back(HOST);
+        pass(Duration::from_secs(2)).await;
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_host_removed_after_rcpt_is_answered_451_and_its_retry_waits_at_rcpt() {
+        let lab = Lab::start().await;
+        lab.api.claim("t2.example.net");
+        let mut client = lab.open().await;
+        client.envelope(&[TO, "b@t2.example.net"]).await.unwrap();
+        lab.api.remove(HOST);
+        assert_eq!(client.data(BODY).await, LATER);
+        assert!(lab.api.commits().is_empty());
+        // The claim the server remembers runs out, and the sender tries again.
+        pass(Duration::from_secs(60)).await;
+        let retry = client.envelope(&[TO]).await;
+        assert_eq!(retry, Err(LOOKUP_LATER.to_owned()));
+        let other = client.say("RCPT TO:<b@t2.example.net>").await;
+        assert_eq!(other, "250 2.1.5 Recipient ok");
+        let reply = client.data(BODY).await;
+        let id = accepted(&reply).unwrap_or_else(|| panic!("{reply}"));
+        let recipients = &lab.api.commits()[id]["recipients"];
+        assert_eq!(*recipients, json!(["b@t2.example.net"]));
+        lab.holds(&[]);
     }
     #[tokio::test]
     async fn an_api_that_refuses_the_signature_is_answered_451_and_then_421() {
@@ -2047,6 +2101,7 @@ pub mod tests {
     }
     #[tokio::test]
     async fn a_connection_ends_after_a_hundred_messages() {
+        let (log, _guard) = Log::capture();
         let lab = Lab::start().await;
         let mut client = lab.open().await;
         for _ in 0..MESSAGES {
@@ -2054,8 +2109,9 @@ pub mod tests {
             let reply = client.data(b"\r\n").await;
             lab.arrived(&reply, b"\r\n");
         }
-        assert_eq!(client.reply().await, REFUSED);
+        assert_eq!(client.reply().await, TOO_MANY_MESSAGES);
         assert_eq!(client.reply().await, "");
+        assert_eq!(log.closed(), ["message_limit"]);
         assert_eq!(lab.api.commits().len(), 100);
         lab.holds(&[]);
     }
@@ -2174,6 +2230,20 @@ pub mod tests {
         /// The lines about finished messages.
         fn messages(&self) -> Vec<Value> {
             self.lines("MX_MESSAGE")
+        }
+        /// The reason of each connection closed before a message, from lines that have nothing else.
+        pub fn closed(&self) -> Vec<String> {
+            let lines = self.lines("MX_CLOSED");
+            let only = ["timestamp", "level", "target", "message", "reason"];
+            for line in &lines {
+                let fields = line.as_object().unwrap();
+                assert!(
+                    fields.keys().all(|key| only.contains(&key.as_str())),
+                    "{line}"
+                );
+            }
+            let reasons = lines.iter().map(|line| line["reason"].as_str().unwrap());
+            reasons.map(str::to_owned).collect()
         }
     }
     #[tokio::test]
@@ -2337,6 +2407,34 @@ pub mod tests {
             assert_eq!(lab.api.drops.calls(), calls, "{to:?}");
         }
         lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_recipient_sent_with_quotes_it_does_not_need_is_recorded_without_them() {
+        let (log, _guard, lab) = Log::lab().await;
+        let mut client = lab.open().await;
+        let to = [
+            "\"Postmaster\"@t1.example.net",
+            "\"a b\"@t1.example.net",
+            "c@t1.example.net",
+        ];
+        let refusal = "550 5.7.1 No mail is received here for that domain";
+        assert_eq!(client.envelope(&to).await, Err(refusal.to_owned()));
+        assert!(
+            client
+                .say("RCPT TO:<c@t1.example.net>")
+                .await
+                .starts_with("250")
+        );
+        let reply = client.data(BODY).await;
+        let id = accepted(&reply).unwrap_or_else(|| panic!("{reply}"));
+        let recipients = &lab.api.commits()[id]["recipients"];
+        assert_eq!(
+            *recipients,
+            json!(["postmaster@t1.example.net", "c@t1.example.net"])
+        );
+        let lines = log.messages();
+        assert_eq!(lines[0]["quoted_normalized"], 1);
+        lab.holds(&[refusal]);
     }
     #[tokio::test]
     async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
@@ -2656,7 +2754,7 @@ pub mod tests {
                     };
                     if let Some(id) = accepted(&reply) {
                         acknowledged.lock().unwrap().push((n, id.to_owned()));
-                    } else if reply == REFUSED {
+                    } else if reply == TOO_MANY_MESSAGES {
                         // The connection has had its hundred messages.
                         client = lab.open().await;
                     } else {
@@ -2665,14 +2763,14 @@ pub mod tests {
                         // Or the message that failed was the connection's hundredth.
                         match reset.as_str() {
                             "250 2.0.0 Ok" => (),
-                            REFUSED => client = lab.open().await,
+                            TOO_MANY_MESSAGES => client = lab.open().await,
                             _ => panic!("{reply:?} {reset:?}"),
                         }
                     }
                     if n % 20 == 0 {
                         let bye = client.say("QUIT").await;
                         assert!(
-                            ["221 2.0.0 Bye", REFUSED].contains(&bye.as_str()),
+                            ["221 2.0.0 Bye", TOO_MANY_MESSAGES].contains(&bye.as_str()),
                             "{bye:?}"
                         );
                         client = lab.open().await;
