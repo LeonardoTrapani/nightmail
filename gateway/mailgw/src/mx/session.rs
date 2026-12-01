@@ -645,7 +645,9 @@ impl Server {
             return Outcome::Temporary(Reason::DrainBudget);
         }
         let by = self.store_by();
-        // The address's share, its network's and then one of all: first come, first served, all in the one wait.
+        // The address's share, its network's and then all of them: first come, first served, all in the one wait. A large
+        // message holds more than one slot of each, never more than a share or all of them, and leaves the last of all of
+        // them while its network may hold less.
         message.log.begin(Took::Slot);
         let until = Instant::now() + SLOT;
         let until = by.map_or(until, |by| until.min(by));
@@ -653,14 +655,23 @@ impl Server {
             true => Outcome::Temporary(Reason::DrainBudget),
             false => Outcome::Temporary(reason),
         };
-        let (address, network) = self.slots.of(peer.ip);
-        let Ok(Ok(_address)) = timeout_at(until, address.acquire_owned()).await else {
+        let shares = &self.slots;
+        let (address, network) = shares.of(peer.ip);
+        let (by_address, by_network, by_all) = held(
+            self.checks.slots(stored.size),
+            shares.per_address,
+            shares.per_network,
+            self.records.budgets.check_slots,
+        );
+        let Ok(Ok(_address)) = timeout_at(until, address.acquire_many_owned(by_address)).await
+        else {
             return late(Reason::CheckSlotIp);
         };
-        let Ok(Ok(_network)) = timeout_at(until, network.acquire_owned()).await else {
+        let Ok(Ok(_network)) = timeout_at(until, network.acquire_many_owned(by_network)).await
+        else {
             return late(Reason::CheckSlotNet);
         };
-        let Ok(Ok(_slot)) = timeout_at(until, self.scans.acquire()).await else {
+        let Ok(Ok(_slot)) = timeout_at(until, self.scans.acquire_many(by_all)).await else {
             return late(Reason::CheckSlotGlobal);
         };
         message.log.done();
@@ -828,6 +839,17 @@ fn recordable(address: &str) -> bool {
     let parts = address.split_once('@');
     address.len() <= RECIPIENT_LENGTH
         && parts.is_some_and(|(local, host)| part(local) && part(host))
+}
+/// The check slots one message holds of its address's share, of its network's and of all of them: the slots it weighs,
+/// each capped by its limit, and of all of them by one less while a network may hold less than all of them, so that no
+/// network takes the last.
+fn held(slots: usize, address: usize, network: usize, host: usize) -> (u32, u32, u32) {
+    let last = match network < host {
+        true => host.saturating_sub(1).max(1),
+        false => host,
+    };
+    let capped = |most: usize| u32::try_from(slots.min(most)).unwrap_or(u32::MAX);
+    (capped(address), capped(network), capped(last))
 }
 const SPOOL_FULL: [Reason; 2] = [Reason::SpoolBytesGlobal, Reason::SpoolBytesNet];
 const ARRIVING_FULL: [Reason; 2] = [Reason::ArrivingBytesGlobal, Reason::ArrivingBytesNet];
@@ -1046,6 +1068,7 @@ pub mod tests {
     use super::super::{
         api::Verdict,
         checks::tests::{Scan, Scripted},
+        config::SlowScans,
         fake::{FakeApi, FakeStore, Fault, KEY, fast, really, still, until, within},
         listen, store,
     };
@@ -1947,6 +1970,135 @@ pub mod tests {
         drop(clients);
         until(|| slots_free(&lab)).await;
         assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_large_message_holds_more_check_slots_with_slow_scans_quarantined() {
+        // Twenty-one MiB weighs three slots there and one with slow scans deferred, as a small message does either way.
+        let large = [&vec![b'x'; 21 << 20][..], b"\r\n"].concat();
+        for (slow, body, holds) in [
+            (SlowScans::Defer, &large[..], 1),
+            (SlowScans::Quarantine, &large[..], 3),
+            (SlowScans::Quarantine, BODY, 1),
+        ] {
+            let lab = Lab::start().await;
+            lab.checks.set_slow_scans(slow);
+            lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
+            let clock = still();
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(&stuffed(body)).await;
+            until(|| lab.server.scans.available_permits() == 32 - holds).await;
+            really(Duration::from_millis(100)).await;
+            assert_eq!(lab.server.scans.available_permits(), 32 - holds);
+            drop(clock);
+            let reply = fast(client.reply()).await;
+            lab.arrived(&reply, body);
+            until(|| slots_free(&lab)).await;
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn a_large_message_holds_all_its_slots_but_its_network_share() {
+        // Four check slots in all, and one of them its network may hold.
+        let lab = Lab::with(Settings {
+            scans: 4,
+            ..Settings::default()
+        })
+        .await;
+        let large = [&vec![b'x'; 21 << 20][..], b"\r\n"].concat();
+        lab.checks.set_slow_scans(SlowScans::Quarantine);
+        lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
+        let (address, network) = lab.server.slots.of("127.0.0.1".parse().unwrap());
+        let clock = still();
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(&stuffed(&large)).await;
+        // Three of all four, the one its network may hold, and three of the address's four.
+        until(|| lab.server.scans.available_permits() == 1).await;
+        really(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 1);
+        assert_eq!(network.available_permits(), 0);
+        assert_eq!(address.available_permits(), 1);
+        drop(clock);
+        let reply = fast(client.reply()).await;
+        lab.arrived(&reply, &large);
+        until(|| lab.server.scans.available_permits() == 4).await;
+        assert_eq!(
+            (address.available_permits(), network.available_permits()),
+            (4, 1)
+        );
+        lab.holds(&[]);
+    }
+    #[test]
+    fn a_message_weighing_all_the_slots_leaves_one_of_them_free() {
+        // Four check slots in all, of which its network may hold one: a message of all four takes the whole of the
+        // network's share, and keeps one of all of them for another network.
+        let (by_address, by_network, by_all) = held(4, 4, 1, 4);
+        assert_eq!((by_address, by_network), (4, 1));
+        let scans = Semaphore::new(4);
+        let taken = scans.try_acquire_many(by_all).unwrap();
+        assert_eq!(scans.available_permits(), 1);
+        drop(taken);
+        // Its network may hold all of them: then it takes all of them.
+        assert_eq!(held(4, 4, 4, 4), (4, 4, 4));
+        // Two in all are held whole, also where its network may hold more.
+        assert_eq!(held(3, 4, 4, 2), (3, 3, 2));
+    }
+    #[tokio::test]
+    async fn a_large_message_holds_no_more_slots_than_there_are() {
+        let lab = Lab::with(Settings {
+            scans: 2,
+            slot_shares: Some((4, 4)),
+            ..Settings::default()
+        })
+        .await;
+        let large = [&vec![b'x'; 21 << 20][..], b"\r\n"].concat();
+        lab.checks.set_slow_scans(SlowScans::Quarantine);
+        lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
+        let clock = still();
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(&stuffed(&large)).await;
+        // Its three slots weigh no more than the two there are.
+        until(|| lab.server.scans.available_permits() == 0).await;
+        really(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 0);
+        drop(clock);
+        let reply = fast(client.reply()).await;
+        lab.arrived(&reply, &large);
+        until(|| lab.server.scans.available_permits() == 2).await;
+        assert_eq!(lab.server.scans.available_permits(), 2);
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_share_of_two_limits_its_own_slots_not_all_of_them() {
+        // Its address's share of two holds two of its three slots there, not the three of all of them it weighs.
+        let lab = Lab::with(Settings {
+            slot_shares: Some((2, 4)),
+            ..Settings::default()
+        })
+        .await;
+        let large = [&vec![b'x'; 21 << 20][..], b"\r\n"].concat();
+        lab.checks.set_slow_scans(SlowScans::Quarantine);
+        lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
+        let (address, _) = lab.server.slots.of("127.0.0.1".parse().unwrap());
+        let clock = still();
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(&stuffed(&large)).await;
+        until(|| lab.server.scans.available_permits() == 32 - 3).await;
+        really(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 32 - 3);
+        assert_eq!(address.available_permits(), 0);
+        drop((address, clock));
+        let reply = fast(client.reply()).await;
+        lab.arrived(&reply, &large);
+        until(|| slots_free(&lab)).await;
         lab.holds(&[]);
     }
     #[tokio::test]

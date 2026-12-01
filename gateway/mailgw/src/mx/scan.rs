@@ -1,6 +1,7 @@
 //! Scans a stored message: ClamAV for viruses, rspamd for spam, both at once.
 use super::{
     api::Verdict,
+    config::SlowScans,
     ready::{Dependency, Ready},
     records::ms,
     spool::Stored,
@@ -18,7 +19,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::watch,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 const CONNECT: Duration = Duration::from_secs(2);
@@ -126,11 +127,19 @@ const RSPAMD: [Reason; 4] = [
     Reason::RspamdProtocol,
 ];
 
+/// What clamd confirmed before the combined scanner report was available.
+#[derive(Default)]
+struct ScanProgress {
+    responsive: Option<Instant>,
+    official_match: Option<Instant>,
+}
+
 pub struct Scanner {
     clamd: String,
     rspamd: String,
     client: Client,
     ready: Arc<Ready>,
+    slow: SlowScans,
 }
 impl Scanner {
     /// `clamd` is `host:port`; `rspamd` is the URL of its normal worker.
@@ -145,14 +154,64 @@ impl Scanner {
             rspamd: rspamd.trim_end_matches('/').into(),
             client: client().build()?,
             ready,
+            slow: SlowScans::Defer,
         })
+    }
+    /// The same scanner, with this rule for slow scans.
+    pub fn with(mut self, slow: SlowScans) -> Self {
+        self.slow = slow;
+        self
+    }
+    /// This scanner's rule for slow scans.
+    pub fn slow_scans(&self) -> SlowScans {
+        self.slow
+    }
+    /// An expired opt-in run may return an unfinished verdict only after clamd answered the main
+    /// scan or completed its independent check. Otherwise the sender keeps the message.
+    pub async fn scan_until(
+        &self,
+        stored: &Stored,
+        meta: &Meta<'_>,
+        until: Instant,
+    ) -> Result<Option<Scan>, Unavailable> {
+        let mut progress = ScanProgress::default();
+        let scan = self.scan(stored, meta, &mut progress);
+        if self.slow == SlowScans::Defer {
+            return timeout_at(until, scan).await.ok().transpose();
+        }
+        tokio::select! {
+            biased;
+            _ = sleep_until(until) => {}
+            result = scan => {
+                if Instant::now() < until {
+                    return result.map(Some);
+                }
+            }
+        }
+        // An in-time official match still decides the message if rspamd never finished.
+        if progress.official_match.is_some_and(|at| at < until) {
+            return Ok(Some(Scan::new(
+                Verdict::ProcessingFailed,
+                Virus::Found { official: true },
+            )));
+        }
+        if progress.responsive.is_some_and(|at| at < until) {
+            Ok(None)
+        } else {
+            Err(Unavailable(Reason::ClamdStall))
+        }
     }
     /// Runs both scanners; the caller limits the time, and a scan it gives up on is not reported as a failure. A scan is
     /// one report: one working scanner must not hide that the other is down.
-    pub async fn scan(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Scan, Unavailable> {
+    async fn scan(
+        &self,
+        stored: &Stored,
+        meta: &Meta<'_>,
+        progress: &mut ScanProgress,
+    ) -> Result<Scan, Unavailable> {
         let start = Instant::now();
         let spam = async { Ok::<_, Reason>((self.spam(stored, meta).await?, ms(start))) };
-        let virus = async { Ok((self.virus(stored).await?, ms(start))) };
+        let virus = async { Ok((self.virus(stored, progress).await?, ms(start))) };
         let scan = tokio::try_join!(spam, virus);
         self.ready.report(Dependency::Scanner, scan.is_ok());
         match scan {
@@ -187,7 +246,7 @@ impl Scanner {
             id: "probe",
         };
         let clamd = async {
-            let virus = self.instream(chunks()).await?;
+            let virus = self.instream(chunks(), std::future::ready(false)).await?;
             ensure!(virus == Virus::Clean, "{virus:?}");
             Ok(())
         };
@@ -205,14 +264,39 @@ impl Scanner {
         clamd.set_nodelay(true).context(Fail::Connect)?;
         Ok(clamd)
     }
-    async fn virus(&self, stored: &Stored) -> Result<Virus, Reason> {
-        let scan = self.instream(stored.chunks()).await;
-        scan.map_err(|error| failed(&error, CLAMD))
+    async fn virus(&self, stored: &Stored, progress: &mut ScanProgress) -> Result<Virus, Reason> {
+        let busy = async {
+            let responsive = self.slow == SlowScans::Quarantine && self.scans_now().await;
+            if responsive {
+                progress.responsive = Some(Instant::now());
+            }
+            responsive
+        };
+        let verdict = self
+            .instream(stored.chunks(), busy)
+            .await
+            .map_err(|error| failed(&error, CLAMD))?;
+        let at = Instant::now();
+        progress.responsive.get_or_insert(at);
+        if verdict == (Virus::Found { official: true }) {
+            progress.official_match = Some(at);
+        }
+        Ok(verdict)
     }
-    async fn instream(&self, chunks: impl Chunks) -> Result<Virus> {
+    async fn instream(
+        &self,
+        chunks: impl Chunks,
+        busy: impl Future<Output = bool>,
+    ) -> Result<Virus> {
         let mut clamd = self.connect().await?;
         let (read, write) = clamd.split();
-        exchange(read, write, chunks).await
+        exchange(read, write, chunks, busy).await
+    }
+    /// Whether clamd scans a small message now, within [`PROBE`].
+    async fn scans_now(&self) -> bool {
+        let chunks = stream::iter([Ok(SMALL.to_vec())]);
+        let scan = self.instream(chunks, std::future::ready(false));
+        matches!(timeout(PROBE, scan).await, Ok(Ok(Virus::Clean)))
     }
 
     /// rspamd's action, in SES's meanings. It doesn't refuse a message during SMTP by itself, but the API drops mail for
@@ -231,6 +315,7 @@ impl Scanner {
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
     /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
     /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
+    /// With `MAILGW_MX_SLOW_SCANS=quarantine` clamd's `MaxScanTime` must be 30 s; without it, under [`STALL`].
     /// The verdict, and why it is no plain one when it isn't.
     async fn spam(
         &self,
@@ -369,11 +454,13 @@ async fn stalled(mut taken: watch::Receiver<()>) {
     }
 }
 
-/// One INSTREAM command on a new connection.
+/// One INSTREAM command on a new connection. An answer past [`STALL`] to a message clamd took whole is waited for with
+/// no limit of the scanner's own when `busy` finds clamd only slow.
 async fn exchange(
     read: impl AsyncRead + Unpin,
     mut write: impl AsyncWrite + Unpin,
     chunks: impl Chunks,
+    busy: impl Future<Output = bool>,
 ) -> Result<Virus> {
     let mut send = pin!(async {
         let mut chunks = pin!(chunks);
@@ -396,7 +483,15 @@ async fn exchange(
     let (whole, answer) = tokio::select! {
         biased;
         early = &mut answer => (false, early?),
-        whole = &mut send => (whole?, timeout(STALL, answer).await.context(Fail::Stall)??),
+        whole = &mut send => {
+            let whole = whole?;
+            let answer = if whole {
+                scanned(answer, busy).await?
+            } else {
+                timeout(STALL, answer).await.context(Fail::Stall)??
+            };
+            (whole, answer)
+        }
     };
     if answer.ends_with(" ERROR") && answer.contains("size limit exceeded") {
         let reason = Reason::ClamdLimit;
@@ -421,6 +516,22 @@ async fn exchange(
     let official = official(name);
     tracing::info!(official, "MX_VIRUS_FOUND");
     Ok(Virus::Found { official })
+}
+
+/// clamd's answer to a message it took whole, for as long as it takes when `busy` finds it only slow.
+async fn scanned(
+    answer: impl Future<Output = Result<String>>,
+    busy: impl Future<Output = bool>,
+) -> Result<String> {
+    let mut answer = pin!(answer);
+    if let Ok(answer) = timeout(STALL, &mut answer).await {
+        return answer;
+    }
+    tokio::select! {
+        biased;
+        answer = &mut answer => answer,
+        busy = busy => if busy { answer.await } else { bail!(Fail::Stall) },
+    }
 }
 
 /// Writes it all, and answers whether the connection took it: when it is broken, clamd's answer may still say why.
@@ -812,7 +923,13 @@ pub mod tests {
         }
     }
     async fn scan(scanner: &Scanner, stored: &Stored) -> Result<Scan, Unavailable> {
-        scanner.scan(stored, &meta(&["a@example.com".into()])).await
+        scanner
+            .scan(
+                stored,
+                &meta(&["a@example.com".into()]),
+                &mut ScanProgress::default(),
+            )
+            .await
     }
     const CHUNKS: usize = 640;
     /// A 40 MiB message, and how many of its chunks have been read.
@@ -1023,7 +1140,7 @@ pub mod tests {
         ] {
             let (pulled, chunks) = counted();
             let mut sent = vec![];
-            let scan = exchange(answer, &mut sent, chunks).await;
+            let scan = exchange(answer, &mut sent, chunks, std::future::ready(false)).await;
             assert_eq!(
                 scan.ok(),
                 unfinished.then_some(Virus::Unfinished(Reason::ClamdLimit))
@@ -1051,7 +1168,7 @@ pub mod tests {
             let (pulled, chunks) = counted();
             let call = async {
                 if clamd {
-                    let virus = scanner.instream(chunks).await;
+                    let virus = scanner.instream(chunks, std::future::ready(false)).await;
                     assert_eq!(virus.unwrap(), Virus::Clean);
                 } else {
                     let size = (CHUNKS * CHUNK) as u64;
@@ -1084,7 +1201,10 @@ pub mod tests {
                 pending::<()>().await;
             };
             let scan = tokio::select! {
-                scan = timeout(4 * STALL, exchange(answers, write, chunks)) => scan.unwrap(),
+                scan = timeout(
+                    4 * STALL,
+                    exchange(answers, write, chunks, std::future::ready(false)),
+                ) => scan.unwrap(),
                 () = clamd => unreachable!(),
             };
             assert_eq!(scan.unwrap_err().to_string(), "stalled");
@@ -1186,7 +1306,10 @@ pub mod tests {
             }
             answer.write_all(b"stream: OK\0").await.unwrap();
         };
-        let (scan, ()) = tokio::join!(exchange(answers, write, chunks), clamd);
+        let (scan, ()) = tokio::join!(
+            exchange(answers, write, chunks, std::future::ready(false)),
+            clamd
+        );
         assert_eq!(scan.unwrap(), Virus::Clean);
         assert!(start.elapsed() > 2 * STALL);
     }
@@ -1362,13 +1485,19 @@ pub mod tests {
         let (stored, _) = message(10).await;
         let recipients = ["a@example.com".to_owned(), "\"b c\"@example.net".to_owned()];
         let scanner = fakes.scanner();
-        scanner.scan(&stored, &meta(&recipients)).await.unwrap();
+        scanner
+            .scan(&stored, &meta(&recipients), &mut ScanProgress::default())
+            .await
+            .unwrap();
         let null = Meta {
             peer: Some("::ffff:203.0.113.9".parse().unwrap()),
             mail_from: "",
             ..meta(&recipients[..1])
         };
-        scanner.scan(&stored, &null).await.unwrap();
+        scanner
+            .scan(&stored, &null, &mut ScanProgress::default())
+            .await
+            .unwrap();
         let calls = fakes.rspamd.calls();
         assert_eq!(calls[0].line, "POST /checkv2 HTTP/1.1");
         for (header, values) in [
@@ -1395,7 +1524,11 @@ pub mod tests {
             mail_from: "s\nUser: x\r@example.org",
             ..meta(&recipients)
         };
-        let scan = fakes.scanner().scan(&stored, &hostile).await.unwrap();
+        let scan = fakes
+            .scanner()
+            .scan(&stored, &hostile, &mut ScanProgress::default())
+            .await
+            .unwrap();
         assert_eq!(name(scan.spam), "Pass");
         let call = &fakes.rspamd.calls()[0];
         assert_eq!(call.header("user"), [""; 0]);
@@ -1504,6 +1637,90 @@ pub mod tests {
         fakes.clamd.script([Say(vec![])]);
         assert!(scan(&scanner, &stored).await.is_err());
         assert!(!ready.ready());
+    }
+    #[tokio::test]
+    async fn a_slow_answer_is_a_stall_with_defer_and_waited_for_with_quarantine() {
+        let fakes = Fakes::start().await;
+        let (stored, _) = message(1000).await;
+        let answer = b"stream: OK\0".to_vec();
+        let trickle = || Trickle(answer.clone(), answer.len() - 1, Duration::from_secs(12));
+        // Defer: clamd had the whole message and answers 12 s later, so it has stalled.
+        fakes.clamd.script([trickle()]);
+        let start = Instant::now();
+        let result = fast(scan(&fakes.scanner(), &stored)).await;
+        let took = start.elapsed();
+        assert_eq!(result.unwrap_err(), Unavailable(Reason::ClamdStall));
+        assert!(took.abs_diff(STALL) < Duration::from_secs(1), "{took:?}");
+        assert_eq!(fakes.clamd.calls().len(), 1);
+        // Quarantine: the small scan says clamd is only slow with this one, so its answer is waited for.
+        let ready = Arc::new(Ready::default());
+        let scanner = fakes.scanner_on(&ready).with(SlowScans::Quarantine);
+        fakes.clamd.script([trickle()]);
+        let start = Instant::now();
+        let virus = fast(scan(&scanner, &stored)).await.unwrap().virus;
+        let took = start.elapsed();
+        assert_eq!(virus, Virus::Clean);
+        assert!(
+            took >= Duration::from_secs(12) && took < Duration::from_secs(15),
+            "{took:?}"
+        );
+        // The second scan's message, then the small scan it asked for.
+        let calls = fakes.clamd.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[2].end && calls[2].body == SMALL);
+        assert!(ready.ready());
+    }
+    #[tokio::test]
+    async fn a_clamd_that_hangs_is_still_a_failure_when_slow_scans_are_quarantined() {
+        let fakes = Fakes::start().await;
+        let (stored, _) = message(1000).await;
+        let ready = Arc::new(Ready::default());
+        let scanner = fakes.scanner_on(&ready).with(SlowScans::Quarantine);
+        // It answers nothing, so the small scan times out too: the old failure.
+        fakes.clamd.always(Hang);
+        let start = Instant::now();
+        let result = fast(timeout(Duration::from_secs(15), scan(&scanner, &stored)))
+            .await
+            .expect("an unavailable scanner must be deferred within the checking budget");
+        let took = start.elapsed();
+        assert_eq!(result.unwrap_err(), Unavailable(Reason::ClamdStall));
+        assert!(
+            took >= STALL + PROBE && took < Duration::from_secs(15),
+            "{took:?}"
+        );
+        // One failure leaves the server ready; another half a minute later doesn't.
+        assert!(ready.ready());
+        advance(30).await;
+        let again = fast(timeout(Duration::from_secs(15), scan(&scanner, &stored)))
+            .await
+            .expect("an unavailable scanner must be deferred within the checking budget");
+        assert_eq!(again.unwrap_err(), Unavailable(Reason::ClamdStall));
+        assert!(!ready.ready());
+    }
+    #[tokio::test]
+    async fn a_scan_the_caller_gives_up_on_is_no_report_when_it_is_only_slow() {
+        let fakes = Fakes::start().await;
+        let (stored, _) = message(1000).await;
+        let ready = Arc::new(Ready::default());
+        let scanner = fakes.scanner_on(&ready).with(SlowScans::Quarantine);
+        // A failure half a minute ago: a scan reported as a failure now would turn the server not ready.
+        fakes.clamd.script([Say(vec![])]);
+        assert!(scan(&scanner, &stored).await.is_err());
+        advance(30).await;
+        // Slow with this one message, and working on the small one: the scanner waits for its answer.
+        fakes.clamd.script([Hang]);
+        let start = Instant::now();
+        let result = fast(timeout(Duration::from_secs(15), scan(&scanner, &stored))).await;
+        assert!(result.is_err(), "{result:?}");
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_secs(15) && took < Duration::from_secs(16),
+            "{took:?}"
+        );
+        let calls = fakes.clamd.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[2].end && calls[2].body == SMALL);
+        assert!(ready.ready());
     }
     #[tokio::test]
     async fn the_probe_has_both_scanners_scan_a_small_message() {

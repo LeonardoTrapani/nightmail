@@ -540,6 +540,8 @@ CASES = [
          ' or unconfirmed_attempt', '', 'records', 'AssertionError: versioned commit attempt with null state must signal failure'),
     Undo(261, 'Legacy attempt with no commit state raises the alarm', 'host/facts.py',
          ' or unconfirmed_attempt', '', 'host', 'AssertionError: legacy commit attempt without a state must signal failure'),
+    Undo(262, 'clamd limit raised without the gateway switch', 'host/scanner.sh',
+         '-e CLAMD_CONF_MaxScanTime=9000', '-e CLAMD_CONF_MaxScanTime=30000', 'host'),
 ]
 
 

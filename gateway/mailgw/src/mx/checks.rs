@@ -2,7 +2,7 @@
 use super::{
     api::{Verdict, Verdicts},
     auth::{self, Auth, Envelope},
-    config::Config,
+    config::{Config, SlowScans},
     ready::Ready,
     scan::{Meta, Scan, Scanner, Unavailable, Virus},
     spool::Stored,
@@ -10,10 +10,18 @@ use super::{
 use anyhow::Result;
 use mailgw_core::reason::Reason;
 use std::{net::IpAddr, sync::Arc, time::Duration};
-use tokio::time::timeout;
+#[cfg(test)]
+use tokio::time::timeout_at;
+use tokio::time::{Instant, timeout};
 
 /// All checks of one message together.
 const BUDGET: Duration = Duration::from_secs(15);
+/// What the budget grows by for each whole MiB of a message.
+const PER_MIB: Duration = Duration::from_millis(500);
+/// The most the checks of one message may take.
+const MOST: Duration = Duration::from_secs(35);
+/// How much of a message is worth another check slot.
+const SLOT_BYTES: u64 = 10 << 20;
 
 #[derive(Debug)]
 pub enum Checked {
@@ -82,21 +90,70 @@ impl Checks {
     pub fn new(config: &Config, ready: Arc<Ready>) -> Result<Self> {
         Ok(Self::Real(
             Auth::system(config.auth_bytes)?,
-            Scanner::new(&config.clamd_addr, &config.rspamd_url, ready)?,
+            Scanner::new(&config.clamd_addr, &config.rspamd_url, ready)?.with(config.slow_scans),
         ))
     }
     pub async fn run(&self, mail: &Mail<'_>) -> (Checked, Report) {
+        let budget = self.budget(mail.stored.size);
+        let until = Instant::now() + budget;
         match self {
             Self::Real(auth, scanner) => {
                 let envelope = mail.envelope();
                 let meta = mail.meta();
                 let auth = auth.verify(mail.stored, mail.received, &envelope);
-                both(mail, auth, scanner.scan(mail.stored, &meta)).await
+                both(
+                    mail,
+                    auth,
+                    scanner.scan_until(mail.stored, &meta, until),
+                    budget,
+                )
+                .await
             }
             #[cfg(test)]
-            Self::Faked(faked) => both(mail, faked.verify(mail), faked.scan(mail)).await,
+            Self::Faked(faked) => {
+                both(mail, faked.verify(mail), faked.scan(mail, until), budget).await
+            }
             #[cfg(test)]
-            Self::Scripted(scripted) => both(mail, scripted.verify(), scripted.scan(mail)).await,
+            Self::Scripted(scripted) => {
+                let scan = async {
+                    timeout_at(until, scripted.scan(mail))
+                        .await
+                        .ok()
+                        .transpose()
+                };
+                both(mail, scripted.verify(), scan, budget).await
+            }
+        }
+    }
+    /// The check slots a message of this size holds, before its shares limit them: 1 with Defer.
+    pub fn slots(&self, size: u64) -> usize {
+        match self.slow_scans() {
+            SlowScans::Defer => 1,
+            SlowScans::Quarantine => {
+                1usize.saturating_add(usize::try_from(size / SLOT_BYTES).unwrap_or(usize::MAX))
+            }
+        }
+    }
+    /// How long the checks of a message of this size may take: BUDGET with Defer.
+    fn budget(&self, size: u64) -> Duration {
+        match self.slow_scans() {
+            SlowScans::Defer => BUDGET,
+            SlowScans::Quarantine => {
+                let mibs = u32::try_from(size >> 20).unwrap_or(u32::MAX);
+                BUDGET
+                    .saturating_add(PER_MIB.saturating_mul(mibs))
+                    .min(MOST)
+            }
+        }
+    }
+    /// The rule for a scan that clamd hasn't answered `STALL` after it had the whole message.
+    fn slow_scans(&self) -> SlowScans {
+        match self {
+            Self::Real(_, scanner) => scanner.slow_scans(),
+            #[cfg(test)]
+            Self::Faked(faked) => faked.scanner.slow_scans(),
+            #[cfg(test)]
+            Self::Scripted(scripted) => scripted.slow_scans(),
         }
     }
     /// Bytes of messages being verified now, and the most there may be.
@@ -126,7 +183,8 @@ impl Checks {
 async fn both(
     mail: &Mail<'_>,
     auth: impl Future<Output = auth::Verdicts>,
-    scan: impl Future<Output = Result<Scan, Unavailable>>,
+    scan: impl Future<Output = Result<Option<Scan>, Unavailable>>,
+    budget: Duration,
 ) -> (Checked, Report) {
     let mut report = Report::default();
     // What a scan found besides its verdicts goes into the report, also for a scan that decides the message.
@@ -135,10 +193,10 @@ async fn both(
         rspamd_ms: scan.rspamd_ms,
         clamd_ms: scan.clamd_ms,
     };
-    let auth = async { Ok(timeout(BUDGET, auth).await) };
+    let auth = async { Ok(timeout(budget, auth).await) };
     let scan = async {
-        match timeout(BUDGET, scan).await {
-            Ok(Ok(scan)) => {
+        match scan.await {
+            Ok(Some(scan)) => {
                 let verdict = match scan.virus {
                     Virus::Found { official: true } => return Err((Checked::Virus, found(scan))),
                     Virus::Found { official: false } => Verdict::Fail,
@@ -147,8 +205,8 @@ async fn both(
                 };
                 Ok(Some((scan.spam, verdict, scan)))
             }
-            Ok(Err(Unavailable(reason))) => Err((Checked::Unavailable(reason), Report::default())),
-            Err(_) => Ok(None),
+            Err(Unavailable(reason)) => Err((Checked::Unavailable(reason), Report::default())),
+            Ok(None) => Ok(None),
         }
     };
     let (auth, scan) = match tokio::try_join!(auth, scan) {
@@ -249,6 +307,7 @@ pub mod tests {
         next: VecDeque<Scan>,
         then: Scan,
         last: Option<(IpAddr, String, String)>,
+        slow: SlowScans,
     }
     impl Scripted {
         pub fn new(ready: Arc<Ready>) -> Self {
@@ -256,6 +315,14 @@ pub mod tests {
                 runs: Arc::default(),
                 ready,
             }
+        }
+        /// Sets the rule for a slow scan.
+        pub fn set_slow_scans(&self, slow: SlowScans) {
+            self.runs.lock().unwrap().slow = slow;
+        }
+        /// The rule for a slow scan.
+        pub fn slow_scans(&self) -> SlowScans {
+            self.runs.lock().unwrap().slow
         }
         pub fn script(&self, scans: impl IntoIterator<Item = Scan>) {
             self.runs.lock().unwrap().next.extend(scans);
@@ -328,9 +395,15 @@ pub mod tests {
                 .verify(mail.stored, mail.received, &envelope)
                 .await
         }
-        pub async fn scan(&self, mail: &Mail<'_>) -> Result<scan::Scan, Unavailable> {
-            sleep(self.slow).await;
-            self.scanner.scan(mail.stored, &mail.meta()).await
+        pub async fn scan(
+            &self,
+            mail: &Mail<'_>,
+            until: Instant,
+        ) -> Result<Option<scan::Scan>, Unavailable> {
+            tokio::time::sleep_until(until.min(Instant::now() + self.slow)).await;
+            self.scanner
+                .scan_until(mail.stored, &mail.meta(), until)
+                .await
         }
     }
 
@@ -344,11 +417,33 @@ pub mod tests {
         async fn start(records: &[(&str, &str)]) -> Self {
             Self::late(records, Duration::ZERO, Duration::ZERO).await
         }
+        /// With quarantine for a scan that is slow.
+        async fn quarantine(records: &[(&str, &str)]) -> Self {
+            let no_delay = Duration::ZERO;
+            Self::late_with(records, no_delay, no_delay, SlowScans::Quarantine).await
+        }
         /// With the authentication or the scan starting this late.
         async fn late(records: &[(&str, &str)], late: Duration, slow: Duration) -> Self {
+            Self::late_with(records, late, slow, SlowScans::Defer).await
+        }
+        /// With the authentication or the scan starting this late, and this rule for slow scans.
+        async fn late_with(
+            records: &[(&str, &str)],
+            late: Duration,
+            slow: Duration,
+            slow_scans: SlowScans,
+        ) -> Self {
             let scanners = Fakes::start().await;
-            let (lab, _dns) =
-                checked(Settings::default(), records, SMALL, &scanners, late, slow).await;
+            let (lab, _dns) = checked(
+                Settings::default(),
+                records,
+                SMALL,
+                &scanners,
+                late,
+                slow,
+                slow_scans,
+            )
+            .await;
             Self {
                 lab,
                 scanners,
@@ -375,13 +470,14 @@ pub mod tests {
         scanners: &Fakes,
         late: Duration,
         slow: Duration,
+        slow_scans: SlowScans,
     ) -> (Lab, UdpSocket) {
         let ready = Arc::default();
         let (dns, auth) = auth(Zone::new(records), budget);
         let checks = Checks::Faked(Faked {
             auth,
             late,
-            scanner: scanners.scanner_on(&ready),
+            scanner: scanners.scanner_on(&ready).with(slow_scans),
             slow,
         });
         (Lab::checked(settings, ready, checks).await, dns)
@@ -796,6 +892,104 @@ pub mod tests {
         assert!(!lab.server.ready.ready());
         lab.holds(&[]);
     }
+    /// clamd's answer to a message it has read whole, all of it but its end, and then its end 12 s later.
+    fn answered_late(answer: &[u8]) -> Act {
+        Act::Trickle(answer.to_vec(), answer.len() - 1, Duration::from_secs(12))
+    }
+    #[tokio::test]
+    async fn a_late_answer_is_a_stall_today_and_a_scan_with_quarantine() {
+        let answer = answered_late(b"stream: OK\0");
+        // Today the answer is waited for ten seconds: a clamd still scanning is taken for a hung one.
+        let checking = Checking::start(&[SPF]).await;
+        checking.scanners.clamd.script([answer.clone()]);
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
+        checking.nothing_kept();
+        checking.lab.holds(&[]);
+        // With quarantine it is only slow: the answer is waited for, and recorded as it is.
+        let checking = Checking::quarantine(&[SPF]).await;
+        checking.scanners.clamd.script([answer]);
+        let expected = ["PASS", "GRAY", "GRAY", "PASS", "PASS"];
+        assert_eq!(fast(checking.verdicts(BODY)).await, expected);
+        checking.lab.holds(&[]);
+        // An official match is refused for good, however late it comes.
+        let checking = Checking::quarantine(&[SPF]).await;
+        let found = b"stream: Eicar-Signature FOUND\0";
+        checking.scanners.clamd.script([answered_late(found)]);
+        let refusal = "550 5.7.1 Message refused: it contains a virus";
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, refusal);
+        checking.nothing_kept();
+        checking.lab.holds(&[refusal]);
+    }
+    #[tokio::test]
+    async fn an_official_match_in_time_still_refuses_when_the_spam_check_runs_out_of_time() {
+        let checking = Checking::quarantine(&[SPF]).await;
+        let Act::Say(answer) = action("no action") else {
+            panic!()
+        };
+        let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        checking
+            .scanners
+            .rspamd
+            .script([Act::Trickle(answer, head, Duration::from_millis(500))]);
+        checking
+            .scanners
+            .clamd
+            .script([answered_late(b"stream: Eicar-Signature FOUND\0")]);
+        let refusal = "550 5.7.1 Message refused: it contains a virus";
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, refusal);
+        checking.nothing_kept();
+        checking.lab.holds(&[refusal]);
+    }
+    #[tokio::test]
+    async fn an_unanswered_scanner_check_at_the_deadline_defers_the_message() {
+        // The scanner starts four seconds into the 15-second checking window. Its small check starts
+        // after ten more seconds, with less than its own three-second timeout remaining.
+        let checking = Checking::late_with(
+            &[SPF],
+            Duration::ZERO,
+            Duration::from_secs(4),
+            SlowScans::Quarantine,
+        )
+        .await;
+        checking.scanners.clamd.always(Act::Hang);
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
+        assert_eq!(checking.scanners.clamd.calls().len(), 2);
+        checking.nothing_kept();
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_scan_that_hangs_on_one_message_is_cut_off_and_quarantined() {
+        let checking = Checking::quarantine(&[SPF]).await;
+        checking.scanners.clamd.script([Act::Hang]);
+        let expected = ["PASS", "GRAY", "GRAY", FAILED, FAILED];
+        let start = Instant::now();
+        assert_eq!(fast(checking.verdicts(BODY)).await, expected);
+        // Cut off at the budget, and the server is still ready to scan.
+        let took = start.elapsed();
+        assert!(
+            took >= BUDGET && took < BUDGET + Duration::from_secs(2),
+            "{took:?}"
+        );
+        assert!(checking.lab.server.ready.ready());
+        let messages = checking.lab.recorded("MX_MESSAGE", 1).await;
+        let causes = messages[0]["check_causes"].clone();
+        assert!(
+            causes.as_array().unwrap().contains(&json!("scan_deadline")),
+            "{causes}"
+        );
+        checking.lab.holds(&[]);
+        // A clamd that hangs on every connection is still a failure, and stays down.
+        let checking = Checking::quarantine(&[SPF]).await;
+        checking.scanners.clamd.always(Act::Hang);
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
+        checking.nothing_kept();
+        assert!(checking.lab.server.ready.ready());
+        pass(Duration::from_secs(30)).await;
+        assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
+        assert!(!checking.lab.server.ready.ready());
+        checking.nothing_kept();
+        checking.lab.holds(&[]);
+    }
     /// The soak with the real checks: the scanners and the authentication run on every message, and the scanners fail
     /// now and then, at random. Run it in release.
     #[tokio::test(flavor = "multi_thread")]
@@ -811,6 +1005,7 @@ pub mod tests {
             &scanners,
             Duration::ZERO,
             Duration::ZERO,
+            SlowScans::Defer,
         )
         .await;
         // A third are signed by the sender's domain, with a body of any size; the others are any bytes at all. A signature
@@ -912,6 +1107,73 @@ pub mod tests {
             };
             let took = start.elapsed();
             assert!(took < BUDGET + Duration::from_secs(1), "{took:?}");
+            for verdict in [verdicts.spam, verdicts.virus] {
+                assert_eq!(matches!(verdict, Verdict::Pass), passed);
+                assert_eq!(matches!(verdict, Verdict::ProcessingFailed), !passed);
+            }
+        }
+    }
+    #[test]
+    fn a_large_message_gets_more_time_and_more_slots_with_quarantine() {
+        let scripted = Scripted::new(Arc::default());
+        let checks = Checks::Scripted(scripted.clone());
+        let mib: u64 = 1 << 20;
+        // Today a message of any size is one slot and the same budget.
+        assert_eq!(checks.budget(0), BUDGET);
+        assert_eq!(checks.budget(10 * mib), BUDGET);
+        assert_eq!(checks.budget(40 * mib), BUDGET);
+        for size in [0, 10 * mib, 40 * mib] {
+            assert_eq!(checks.slots(size), 1, "{size}");
+        }
+        scripted.set_slow_scans(SlowScans::Quarantine);
+        for (size, budget) in [
+            (0, BUDGET),
+            (mib, BUDGET + PER_MIB),
+            (20 * mib, Duration::from_secs(25)),
+            (40 * mib, MOST),
+            (u64::MAX, MOST),
+        ] {
+            assert_eq!(checks.budget(size), budget, "{size}");
+        }
+        for (size, slots) in [(0, 1), (10 * mib - 1, 1), (10 * mib, 2), (40 * mib, 5)] {
+            assert_eq!(checks.slots(size), slots, "{size}");
+        }
+    }
+    #[tokio::test]
+    async fn a_large_message_run_is_cut_off_at_its_own_budget() {
+        let scripted = Scripted::new(Arc::default());
+        scripted.set_slow_scans(SlowScans::Quarantine);
+        let checks = Checks::Scripted(scripted.clone());
+        let size: usize = 20 << 20;
+        let body: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+        let mut spool = Spool::new("Received: x\r\n".into()).await.unwrap();
+        for part in body.chunks(1 << 20) {
+            spool.write(part.to_vec()).await.unwrap();
+        }
+        let stored = spool.finish().unwrap();
+        assert_eq!(stored.size >> 20, 20);
+        let mail = Mail {
+            id: "mx-0",
+            stored: &stored,
+            received: 0,
+            froms: 1,
+            peer: "192.0.2.1".parse().unwrap(),
+            helo: "c.example.org",
+            mail_from: "",
+            recipients: &[],
+            hostname: "mx.example.net",
+        };
+        let budget = checks.budget(stored.size);
+        for (delay, passed) in [(24, true), (26, false)] {
+            scripted.script([Scan::Delay(Duration::from_secs(delay))]);
+            let start = Instant::now();
+            let verdicts = match fast(checks.run(&mail)).await.0 {
+                Checked::Verdicts(verdicts) if passed => verdicts,
+                Checked::CutOff(verdicts) if !passed => verdicts,
+                checked => panic!("{checked:?}"),
+            };
+            let took = start.elapsed();
+            assert!(took < budget + Duration::from_secs(1), "{took:?}");
             for verdict in [verdicts.spam, verdicts.virus] {
                 assert_eq!(matches!(verdict, Verdict::Pass), passed);
                 assert_eq!(matches!(verdict, Verdict::ProcessingFailed), !passed);

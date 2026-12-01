@@ -12,6 +12,19 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_rustls::rustls::ServerConfig;
 
+/// What a virus scan comes to that clamd hasn't answered `STALL` (scan.rs) after it had the whole message:
+/// `MAILGW_MX_SLOW_SCANS`, `defer` unless set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlowScans {
+    /// `defer`: today's behaviour, byte for byte: 10 s for an answer, 15 s of checks, one check slot per message.
+    /// clamd's `MaxScanTime` must be under 10 s.
+    #[default]
+    Defer,
+    /// `quarantine`: a clamd that is only slow is waited for, up to a budget that grows with the message; a scan
+    /// still going at the end is recorded as not scanned, which the API quarantines.
+    /// clamd's `MaxScanTime` must be 30 s.
+    Quarantine,
+}
 pub struct Config {
     pub hostname: String,
     pub bind: Ipv4Addr,
@@ -32,6 +45,8 @@ pub struct Config {
     pub clamd_addr: String,
     /// rspamd's normal worker.
     pub rspamd_url: String,
+    /// What a scan still going after `STALL` (scan.rs) comes to.
+    pub slow_scans: SlowScans,
     /// Bytes of messages whose authentication is verified at once.
     pub auth_bytes: u32,
     /// Messages being checked, stored or recorded at once.
@@ -104,6 +119,11 @@ impl Config {
             private(&rspamd_url) && plain(&rspamd_url),
             invalid("MAILGW_MX_RSPAMD_URL")
         );
+        let slow_scans = match optional("MAILGW_MX_SLOW_SCANS")?.as_deref() {
+            None | Some("defer") => SlowScans::Defer,
+            Some("quarantine") => SlowScans::Quarantine,
+            Some(_) => return Err(invalid("MAILGW_MX_SLOW_SCANS")),
+        };
         let auth_bytes = optional("MAILGW_MX_AUTH_BYTES")?;
         let auth_bytes = number("MAILGW_MX_AUTH_BYTES", auth_bytes, auth::BUDGET)?;
         ensure!(auth_bytes > 0, invalid("MAILGW_MX_AUTH_BYTES"));
@@ -148,6 +168,7 @@ impl Config {
             },
             clamd_addr,
             rspamd_url,
+            slow_scans,
             auth_bytes,
             scan_slots: number(
                 "MAILGW_MX_SCAN_SLOTS",
@@ -320,7 +341,19 @@ mod tests {
         assert_eq!(config.spool_bytes, 2 << 30);
         assert_eq!(config.arriving_bytes, 128 << 20);
         assert_eq!(config.auth_bytes, 256 << 20);
+        assert_eq!(config.slow_scans, SlowScans::Defer);
     }
+    #[tokio::test]
+    async fn configured_scan_mode_is_used_for_message_checks() {
+        use super::super::checks::Checks;
+        let quarantine = [("MAILGW_MX_SLOW_SCANS", "quarantine")];
+        for (settings, weight) in [(&[][..], 1), (&quarantine[..], 3)] {
+            let config = read(settings).unwrap();
+            let checks = Checks::new(&config, Default::default()).unwrap();
+            assert_eq!(checks.slots(21 << 20), weight);
+        }
+    }
+
     #[test]
     fn token_file_is_read_at_start_and_never_falls_back_on_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -374,6 +407,7 @@ mod tests {
             ("MAILGW_MX_ARRIVING_BYTES", "1000000"),
             ("MAILGW_MX_CLAMD_ADDR", "localhost:3311"),
             ("MAILGW_MX_RSPAMD_URL", "https://rspamd.example.net"),
+            ("MAILGW_MX_SLOW_SCANS", "quarantine"),
             ("MAILGW_MX_AUTH_BYTES", "2000"),
             ("MAILGW_MX_CONNECTIONS", "10"),
         ])
@@ -397,6 +431,9 @@ mod tests {
         assert_eq!(config.arriving_bytes, 1_000_000);
         assert_eq!(config.clamd_addr, "localhost:3311");
         assert_eq!(config.rspamd_url, "https://rspamd.example.net");
+        assert_eq!(config.slow_scans, SlowScans::Quarantine);
+        let defer = read(&[("MAILGW_MX_SLOW_SCANS", "defer")]).unwrap();
+        assert_eq!(defer.slow_scans, SlowScans::Defer);
         assert_eq!(config.auth_bytes, 2000);
         assert_eq!(
             read(&[("MAILGW_MX_ARRIVING_BYTES", "81920")])
@@ -460,6 +497,9 @@ mod tests {
                 "https://user:password@rspamd.example.net",
             ),
             ("MAILGW_MX_RSPAMD_URL", "https://user@rspamd.example.net"),
+            ("MAILGW_MX_SLOW_SCANS", ""),
+            ("MAILGW_MX_SLOW_SCANS", "on"),
+            ("MAILGW_MX_SLOW_SCANS", "Quarantine"),
             ("MAILGW_MX_AUTH_BYTES", "0"),
             ("MAILGW_MX_AUTH_BYTES", "4294967296"),
         ] {

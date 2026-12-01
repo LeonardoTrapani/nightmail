@@ -3,6 +3,7 @@ import errno
 import io
 import json
 import os
+import re
 import subprocess
 import shlex
 import smtplib
@@ -381,6 +382,18 @@ chown() { printf '%s' "$1" > "$C/ownership"; }
     assert secret not in "\n".join(args) and not any(a.startswith("MAILGW_MX_API_TOKEN=") for a in args)
     assert (tmp/"token").read_text() == secret and (tmp/"token").stat().st_mode & 0o777 == 0o440
     assert (tmp/"ownership").read_text() == "0:65532"
+    # A scan the gateway won't wait for past ten seconds must end within them; one it waits for gets the longest checks less five seconds (gateway/mailgw/src/mx/checks.rs).
+    scan_time = [int(ms) for ms in re.findall(r"CLAMD_CONF_MaxScanTime=(\d+)\b", (host/"scanner.sh").read_text())]
+    assert len(scan_time) == 1, "clamd's scan-time limit must be set once"
+    slow = [a for a in args if a.startswith("MAILGW_MX_SLOW_SCANS=")]
+    assert len(slow) <= 1, "the slow-scan rule must be given at most once"
+    if slow == ["MAILGW_MX_SLOW_SCANS=quarantine"]:
+        assert scan_time[0] == 30000, "a quarantine wait needs clamd's limit at the longest checks less five seconds"
+    else:
+        assert slow in ([], ["MAILGW_MX_SLOW_SCANS=defer"]), "only quarantine extends the gateway's scan wait"
+        assert 0 < scan_time[0] < 10000, "a deferred scan must end before the gateway stops waiting"
+    for source in ("stack.ts","staging.ts"):
+        assert "MAILGW_MX_SLOW_SCANS" not in (host.parent/source).read_text(), "gateway.sh must be the only place the slow-scan rule is set"
 
 # Run the firewall installer against command recorders; inspect the effective OUTPUT rules.
 net = (host/"network.sh").read_text()

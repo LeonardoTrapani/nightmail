@@ -48593,12 +48593,21 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // A measurement: no ID, hash, sender address or host.
       assert.deepEqual(['id', 'bodySha256', 'peer'].filter(k => k in committed[0]!), []);
       assert.doesNotMatch(JSON.stringify(committed[0]), /@|Hello|\[redacted\]|203\.0\.113\.9|mx-/);
-      // A verdict the scanner couldn't finish is quarantined, as SES's is.
+      // An unfinished scan keeps the original bytes in quarantine without publishing them to a mailbox or its delivery jobs.
+      const deliveryRows = async () => (await db.query(`SELECT
+        (SELECT count(*) FROM jobs WHERE workspace_id=$1 AND type IN ('mailbox.fanout','mailbox.webhook')) AS jobs,
+        (SELECT count(*) FROM mail_forward_once WHERE workspace_id=$1) AS forwards`, [f.wid])).rows[0];
+      const before = await deliveryRows(), ordinaryKeys = [...f.stored.keys()];
       const clean = f.stage(mxMessage(to), [to]), p = f.seal({ ...clean, verdicts: { ...clean.verdicts, virus: 'PROCESSING_FAILED' } });
+      const original = Buffer.from(f.staged.get('staging/' + p.id)!);
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 1 });
       await f.ingest(p.id);
       const [quarantined] = await f.receipts(p.id);
       assert.deepEqual([quarantined.status, quarantined.error, (await f.messages(p.id)).length], ['failed', 'MAILBOX_VIRUS_QUARANTINED', 0]);
+      assert.deepEqual(f.staged.get('quarantine/' + p.id), original);
+      assert.deepEqual([...f.stored.keys()], ordinaryKeys);
+      assert.deepEqual(await f.inboxes(p.id), []);
+      assert.deepEqual(await deliveryRows(), before);
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
     });
   });
