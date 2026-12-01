@@ -24,6 +24,7 @@ import { withMemory } from '../core/isolate-memory.js';
 import { AttachmentContentId, AttachmentContentType, blockedExtension, mailAddress } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { plusBase } from '../mailbox/routing-match.js';
+import { dmarcForwardable } from '../mailbox/ingest/receipts.js';
 import { chargeManualDelivery, JobDeferred, MANUAL_DELIVERY_BUDGET } from '../core/jobs.js';
 import { detachDestination, enableRouting, RoutingKey } from '../mailbox/routing.js';
 import { endpointPolicy, DEFAULT_POLICY, type EndpointPolicy } from '../rituals/retry.js';
@@ -1023,21 +1024,25 @@ async function forwardSender(tx: DbExecutor, w: string, recipient: string, reque
  * (forwardEligibility), so a forward that comes back, through another forwarder or another installation, stops there.
  */
 async function sendForward(runtime: Runtime, w: string, endpointId: string, address: string, requestFrom: string | null, messageId: string, recipient: string, grants: string[]) {
-  // Whether it may be forwarded is decided once at ingest (forwardEligibility); only whether it is still kept changes.
+  // Whether it may be forwarded is decided once at ingest (forwardEligibility); only whether it is still kept changes, and
+  // its DMARC verdict is read again by the rule it was decided by (dmarcForwardable), so mail stored before that rule
+  // changed follows it: a queued, retried or redelivered forward, and one a rule queues later.
   // A message stored without the verdict (sandbox mail, an IMAP append) is never forwarded, nor one received before its
   // recipient allowed forwarding, whenever its delivery runs: they agreed to mail from then on.
-  const received = async (db: DbExecutor) => {
+  const received = async (db: DbExecutor, sent = false) => {
     const [m] = await db.select().from(mailMessages).where(and(eq(mailMessages.workspaceId, w), eq(mailMessages.id, messageId), eq(mailMessages.direction, 'inbound'), retainedMail()));
-    if (!m || m.verdicts.forwardEligible !== true) throw forwardBlocked();
+    if (!m || m.verdicts.forwardEligible !== true || (!sent && !dmarcForwardable(m.verdicts.dmarc, m.sesMessageId))) throw forwardBlocked();
     // From the moment they allowed it (made preverified: from its creation), read with the endpoint, so a later Allow counts.
     // Received is when SES took it (received_at), so mail taken before the Allow and stored after it is never forwarded either.
     const early = (await db.execute<{ early: boolean }>(sql`SELECT m.received_at < coalesce(h.confirmed_at,h.created_at) AS early FROM mail_messages m JOIN mailbox_webhooks h ON h.workspace_id=m.workspace_id AND h.id=${endpointId} WHERE m.workspace_id=${w} AND m.id=${messageId}`)).rows[0]?.early;
     if (early !== false) throw new ApiError(422, 'FORWARD_BEFORE_ALLOW', 'Received before its recipient allowed forwarding: only mail received from then on is forwarded.');
     return m;
   };
-  const first = await received(runtime.db);
-  // A forward already sent copies nothing again; mail_forward_once below decides it.
-  if ((await runtime.db.execute(sql`SELECT FROM mail_forward_once WHERE workspace_id=${w} AND message_id=${first.id} AND endpoint=${endpointId}`)).rowCount) return;
+  // A forward already sent copies nothing again (mail_forward_once below decides it), and a redelivery of it answers as it
+  // always has: the DMARC rule read again is for a forward not yet sent.
+  const sent = !!(await runtime.db.execute(sql`SELECT FROM mail_forward_once WHERE workspace_id=${w} AND message_id=${messageId} AND endpoint=${endpointId}`)).rowCount;
+  const first = await received(runtime.db, sent);
+  if (sent) return;
   const { files, left } = await forwardAttachments(runtime, w, first);
   await runtime.db.transaction(async tx => {
     await checkExternal(tx, w, address);

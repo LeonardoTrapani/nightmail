@@ -20,7 +20,7 @@ import { mailAttachments, mailReceipts, type MailAddress, type MailHeader, type 
 import { mailboxS3, STAGING_PREFIX, refreshMailboxDns } from '../setup.js';
 import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf, type Scope } from '../store.js';
 import { INBOUND_ADDRESS_ADDR_LIMIT, INBOUND_ADDRESS_NAME_LIMIT, INBOUND_ADDRESS_STORE_LIMIT } from '../inbound/bounds.js';
-import { MX_STORE_MS, mxIdPattern, mxIdTime, type ReceivedNotification } from './receipts.js';
+import { dmarcForwardable, MX_STORE_MS, mxIdPattern, mxIdTime, type ReceivedNotification } from './receipts.js';
 import { scheduleMailRecovery, stagingJobs } from './staging.js';
 import { billed } from '../../billing/gate.js';
 import { loopHeaderNames } from '../../brand.js';
@@ -126,13 +126,13 @@ const cap = (value: string | undefined | null) => value && value.length > BODY_L
 // Loop markers (ours, under every name, and other installations'), auto-replies and list mail.
 const FORWARD_BLOCKING_HEADERS = new Set([...loopHeaderNames, 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
 /**
- * Whether a received message may ever be forwarded: parsed, not automated, not spam, virus scan passed, DMARC not
- * failed, fewer than 200 top-level headers, none of FORWARD_BLOCKING_HEADERS and fewer than 25 Received hops.
+ * Whether a received message may ever be forwarded: parsed, not automated, not spam, virus scan passed, DMARC verdict
+ * forwardable (dmarcForwardable: not FAIL, and not PROCESSING_FAILED where that rule applies), fewer than 200 top-level headers, none of FORWARD_BLOCKING_HEADERS and fewer than 25 Received hops.
  * Decided once at ingest from the complete parsed header names (lower case) and stored as verdicts.forwardEligible;
  * a forward reads that (sendToEndpoint).
  */
-export function forwardEligibility(message: { status?: string; automated?: boolean; spam?: boolean; verdicts?: Verdicts }, headerNames: readonly string[]) {
-  return message.status === 'received' && !message.automated && !message.spam && message.verdicts?.virus === 'PASS' && message.verdicts.dmarc !== 'FAIL'
+export function forwardEligibility(message: { status?: string; automated?: boolean; spam?: boolean; verdicts?: Verdicts; sesMessageId?: string | null }, headerNames: readonly string[]) {
+  return message.status === 'received' && !message.automated && !message.spam && message.verdicts?.virus === 'PASS' && dmarcForwardable(message.verdicts.dmarc, message.sesMessageId)
     && headerNames.length < 200 && !headerNames.some(name => FORWARD_BLOCKING_HEADERS.has(name)) && headerNames.filter(name => name === 'received').length < 25;
 }
 export function headersOf(email: Email | null): MailHeader[] {

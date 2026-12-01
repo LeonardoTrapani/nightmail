@@ -33,6 +33,10 @@ pub struct Report {
     pub causes: Vec<Reason>,
     pub rspamd_ms: Option<u64>,
     pub clamd_ms: Option<u64>,
+    /// Authentication's parts, none for one that wasn't reached (`auth::Took`).
+    pub spf_ms: Option<u64>,
+    pub dkim_ms: Option<u64>,
+    pub dmarc_ms: Option<u64>,
 }
 
 /// A whole message and how it came.
@@ -81,23 +85,34 @@ pub enum Checks {
 impl Checks {
     pub fn new(config: &Config, ready: Arc<Ready>) -> Result<Self> {
         Ok(Self::Real(
-            Auth::system(config.auth_bytes)?,
+            Auth::system(config.auth_bytes, config.scan_slots)?,
             Scanner::new(&config.clamd_addr, &config.rspamd_url, ready)?,
         ))
     }
+    /// The checks, and what they found besides their verdicts. Authentication's timings and causes are kept here as
+    /// they come, so they survive its being cut off, or the scan's deciding first.
     pub async fn run(&self, mail: &Mail<'_>) -> (Checked, Report) {
-        match self {
+        let mut took = auth::Took::default();
+        let (checked, mut report) = match self {
             Self::Real(auth, scanner) => {
                 let envelope = mail.envelope();
                 let meta = mail.meta();
-                let auth = auth.verify(mail.stored, mail.received, &envelope);
+                let auth = auth.verify(mail.stored, mail.received, &envelope, &mut took);
                 both(mail, auth, scanner.scan(mail.stored, &meta)).await
             }
             #[cfg(test)]
-            Self::Faked(faked) => both(mail, faked.verify(mail), faked.scan(mail)).await,
+            Self::Faked(faked) => {
+                let auth = faked.verify(mail, &mut took);
+                both(mail, auth, faked.scan(mail)).await
+            }
             #[cfg(test)]
             Self::Scripted(scripted) => both(mail, scripted.verify(), scripted.scan(mail)).await,
-        }
+        };
+        took.settle();
+        // Authentication's causes first, in the order they came, then the halves' and the scan's.
+        report.causes.splice(0..0, took.causes);
+        (report.spf_ms, report.dkim_ms, report.dmarc_ms) = (took.spf, took.dkim, took.dmarc);
+        (checked, report)
     }
     /// Bytes of messages being verified now, and the most there may be.
     pub fn auth_bytes(&self) -> Option<(u64, u64)> {
@@ -122,7 +137,9 @@ impl Checks {
 }
 
 /// Runs both halves of the checks. One that takes too long is cut off and reported as not processed, which is recorded
-/// (and, for the scan, quarantined). A scan that decides the message ends both.
+/// (and, for the scan, quarantined). A scan that decides the message ends both. Authentication has its own times
+/// within this one (`auth`), so it is cut off here only when it stalls: then nothing is known, not even a policy. Says
+/// whether it was.
 async fn both(
     mail: &Mail<'_>,
     auth: impl Future<Output = auth::Verdicts>,
@@ -134,6 +151,7 @@ async fn both(
         causes: scan.causes,
         rspamd_ms: scan.rspamd_ms,
         clamd_ms: scan.clamd_ms,
+        ..Report::default()
     };
     let auth = async { Ok(timeout(BUDGET, auth).await) };
     let scan = async {
@@ -164,6 +182,7 @@ async fn both(
                 causes,
                 rspamd_ms,
                 clamd_ms,
+                ..
             } = found(scan);
             report.causes.extend(causes);
             (report.rspamd_ms, report.clamd_ms) = (rspamd_ms, clamd_ms);
@@ -321,11 +340,11 @@ pub mod tests {
         pub fn auth_bytes(&self) -> (u64, u64) {
             self.auth.bytes()
         }
-        pub async fn verify(&self, mail: &Mail<'_>) -> auth::Verdicts {
+        pub async fn verify(&self, mail: &Mail<'_>, took: &mut auth::Took) -> auth::Verdicts {
             sleep(self.late).await;
             let envelope = mail.envelope();
             self.auth
-                .verify(mail.stored, mail.received, &envelope)
+                .verify(mail.stored, mail.received, &envelope, took)
                 .await
         }
         pub async fn scan(&self, mail: &Mail<'_>) -> Result<scan::Scan, Unavailable> {
@@ -389,6 +408,7 @@ pub mod tests {
     const SPF: (&str, &str) = ("example.org", "v=spf1 ip4:127.0.0.1 -all");
     const REJECT: (&str, &str) = ("_dmarc.example.org", "v=DMARC1; p=reject");
     const FAILED: &str = "PROCESSING_FAILED";
+    const RECEIVED: &str = "Received: x\r\n";
 
     #[tokio::test]
     async fn an_unsigned_message_is_checked_and_recorded() {
@@ -552,6 +572,11 @@ pub mod tests {
             ]
         );
         assert!(messages[0]["rspamd_ms"].is_u64() && messages[0]["clamd_ms"].is_u64());
+        // And authentication's times, also for the message the scan refused.
+        for message in &messages[..4] {
+            let times = ["spf_ms", "dkim_ms"].map(|field| message[field].is_u64());
+            assert_eq!(times, [true; 2], "{message}");
+        }
         let text = log.text();
         let ours: Vec<_> = text.lines().filter(|line| line.contains("\"MX_")).collect();
         for line in [
@@ -730,6 +755,23 @@ pub mod tests {
         assert_eq!(fast(checking.verdicts(BODY)).await, expected);
         let took = start.elapsed();
         assert!(took >= BUDGET && took < BUDGET + Duration::from_secs(2));
+        // What the log line carries says why, and has no times for parts that weren't reached.
+        let stored = Spool::new(RECEIVED.into()).await.unwrap().finish().unwrap();
+        let mail = Mail {
+            id: "mx-0",
+            stored: &stored,
+            received: RECEIVED.len(),
+            froms: 1,
+            peer: "192.0.2.1".parse().unwrap(),
+            helo: "c.example.org",
+            mail_from: "",
+            recipients: &[],
+            hostname: "mx.example.net",
+        };
+        let (_, report) = fast(checking.lab.server.checks.run(&mail)).await;
+        assert_eq!(report.causes, [Reason::ChecksDeadline]);
+        let times = [report.spf_ms, report.dkim_ms, report.dmarc_ms];
+        assert_eq!(times, [None; 3]);
         // A scan that decides the message doesn't wait for the rest.
         let start = Instant::now();
         let official = clamd_says("stream: Eicar-Signature FOUND");

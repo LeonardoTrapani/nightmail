@@ -5,7 +5,7 @@ use super::{
     config::Config,
     ready::{Dependency, Ready},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
-    session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
+    session::{self, HANDSHAKES, Networks, Server, Shares, UPLOADS, Uploads},
     store::Store,
 };
 use crate::admission::{Caps, Full, Slot};
@@ -128,7 +128,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         checks,
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
-        slots: Shares::new(SLOTS_PER_ADDRESS, (config.scan_slots / 4).max(1)),
+        slots: Shares::of_slots(config.scan_slots),
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),

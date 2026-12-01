@@ -46,7 +46,7 @@ const CONNECTION: Duration = Duration::from_secs(1800);
 const MESSAGES: u32 = 100;
 /// Messages one address may have in progress at once, from DATA to the reply.
 pub const UPLOADS: u32 = 8;
-/// The check slots one address may hold at once; one network may hold a quarter of them.
+/// The check slots one address may hold at once (`Shares::sizes` has a network's).
 pub const SLOTS_PER_ADDRESS: usize = 4;
 /// How long a whole message waits for a scan slot.
 const SLOT: Duration = Duration::from_secs(10);
@@ -160,8 +160,28 @@ impl Shares {
             networks: Mutex::default(),
         }
     }
+    /// The shares of this many check slots.
+    pub fn of_slots(slots: usize) -> Self {
+        let (address, network) = Self::sizes(slots);
+        Self::new(address, network)
+    }
+    /// An address's and a network's share of this many slots. A network holds a quarter of them, but never fewer than one
+    /// address may hold, unless that would be all of them: then all but one. So while there are two, one network never
+    /// holds every slot, and on a small host a busy sender isn't held to a fraction of it (a quarter of four is one slot,
+    /// a third of what an ordinary sender's rate needs). One address holds at most what its network does.
+    ///
+    /// | Slots | 1 | 2 | 3 | 4 | 5 to 16 | 20 | 32 | 64 |
+    /// | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+    /// | A network | 1 | 1 | 2 | 3 | 4 | 5 | 8 | 16 |
+    /// | An address | 1 | 1 | 2 | 3 | 4 | 4 | 4 | 4 |
+    pub fn sizes(slots: usize) -> (usize, usize) {
+        let network = (slots / 4)
+            .max(SLOTS_PER_ADDRESS.min(slots.saturating_sub(1)))
+            .max(1);
+        (SLOTS_PER_ADDRESS.min(network), network)
+    }
     /// The share of this address, and of its network.
-    fn of(&self, ip: IpAddr) -> (Arc<Semaphore>, Arc<Semaphore>) {
+    pub fn of(&self, ip: IpAddr) -> (Arc<Semaphore>, Arc<Semaphore>) {
         let network = admission::network_block(ip);
         (
             place(&self.addresses, ip, self.per_address),
@@ -613,11 +633,16 @@ impl Server {
         drop(checking);
         message.log.done();
         message.log.check_causes = report.causes;
-        if let Some(took) = report.rspamd_ms {
-            message.log.took(Took::Rspamd, took);
-        }
-        if let Some(took) = report.clamd_ms {
-            message.log.took(Took::Clamd, took);
+        for (took, ms) in [
+            (Took::Spf, report.spf_ms),
+            (Took::Dkim, report.dkim_ms),
+            (Took::Dmarc, report.dmarc_ms),
+            (Took::Rspamd, report.rspamd_ms),
+            (Took::Clamd, report.clamd_ms),
+        ] {
+            if let Some(ms) = ms {
+                message.log.took(took, ms);
+            }
         }
         // The scanner client reports whether the scanners work, and a run that was cut off says nothing about it.
         let verdicts = match checked {
@@ -952,7 +977,7 @@ pub mod tests {
         pub spool: usize,
         /// A network's share of it; a quarter of it unless set.
         pub network: Option<usize>,
-        /// An address's and a network's share of the check slots; 4 and a quarter of them unless set.
+        /// An address's and a network's share of the check slots; `Shares::sizes` of them unless set.
         pub slot_shares: Option<(usize, usize)>,
         pub limits: Limits,
         pub caps: Caps,
@@ -1044,11 +1069,9 @@ pub mod tests {
                 checks,
                 ready,
                 scans: Arc::new(Semaphore::new(settings.scans)),
-                slots: {
-                    let quarter = (settings.scans / 4).max(1);
-                    let (address, network) =
-                        settings.slot_shares.unwrap_or((SLOTS_PER_ADDRESS, quarter));
-                    Shares::new(address, network)
+                slots: match settings.slot_shares {
+                    Some((address, network)) => Shares::new(address, network),
+                    None => Shares::of_slots(settings.scans),
                 },
                 uploads: Arc::new(Uploads::new(settings.uploads)),
                 handshakes: Semaphore::new(settings.handshakes),
@@ -1746,10 +1769,96 @@ pub mod tests {
         let (done, waited): (Vec<_>, Vec<_>) = replies.iter().partition(|r| accepted(r).is_some());
         assert_eq!((done.len(), waited.len()), (8, 8));
         assert!(waited.iter().all(|reply| *reply == LATER), "{waited:?}");
+        // Each record says which share it waited for.
+        let messages = lab.recorded("MX_MESSAGE", 17).await;
+        let reasons: Vec<_> = messages
+            .iter()
+            .map(|m| m["reason"].as_str().unwrap())
+            .collect();
+        let waited = reasons.iter().filter(|r| r.starts_with("check_slot"));
+        assert_eq!(waited.collect::<Vec<_>>(), [&"check_slot_net"; 8]);
         for reply in done {
             lab.arrived(reply, BODY);
         }
         until(|| slots_free(&lab)).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_message_without_a_slot_says_which_share_it_waited_for() {
+        for (scans, shares, other, reason) in [
+            // Its address's one slot is held by its first message.
+            (4, (1, 4), None, "check_slot_ip"),
+            // The host's one slot is held by another network.
+            (1, (4, 4), Some("198.51.100.1"), "check_slot_global"),
+        ] {
+            let lab = Lab::with(Settings {
+                scans,
+                slot_shares: Some(shares),
+                ..Settings::default()
+            })
+            .await;
+            lab.checks.script([Scan::Delay(Duration::from_secs(12))]);
+            let mut first = lab.open().await;
+            first.envelope(&[TO]).await.unwrap();
+            first.begin().await;
+            first.send(&stuffed(BODY)).await;
+            until(|| lab.server.scans.available_permits() == scans - 1).await;
+            let mut second = match other {
+                Some(ip) => {
+                    let mut client = lab.connect_from(ip).await;
+                    client.hello().await;
+                    client
+                }
+                None => lab.open().await,
+            };
+            second.envelope(&[TO]).await.unwrap();
+            assert_eq!(fast(second.data(BODY)).await, LATER);
+            lab.arrived(&fast(first.reply()).await, BODY);
+            let messages = lab.recorded("MX_MESSAGE", 2).await;
+            let reasons: Vec<_> = messages
+                .iter()
+                .map(|m| m["reason"].as_str().unwrap())
+                .collect();
+            assert!(reasons.contains(&reason), "{reasons:?}");
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn on_a_small_host_one_network_holds_all_but_one_check_slot() {
+        // Four slots: a quarter would be one, a third of what one busy sender needs.
+        let lab = Lab::with(Settings {
+            scans: 4,
+            ..Settings::default()
+        })
+        .await;
+        lab.checks.script([Scan::Delay(Duration::from_secs(5)); 3]);
+        let clock = still();
+        let mut checking = vec![];
+        for _ in 0..4 {
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(&stuffed(BODY)).await;
+            checking.push(client);
+        }
+        until(|| lab.server.scans.available_permits() == 1).await;
+        really(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 1);
+        // Another network's message is checked at once in the slot that is left: the clock stands still.
+        let reply = within(async {
+            let mut other = lab.connect_from("198.51.100.1").await;
+            other.hello().await;
+            other.envelope(&[TO]).await.unwrap();
+            other.data(BODY).await
+        });
+        lab.arrived(&reply.await, BODY);
+        drop(clock);
+        // The first network's fourth waits its turn, within the ten seconds.
+        for mut client in checking {
+            let reply = fast(client.reply()).await;
+            lab.arrived(&reply, BODY);
+        }
+        until(|| lab.server.scans.available_permits() == 4).await;
         lab.holds(&[]);
     }
     #[tokio::test]

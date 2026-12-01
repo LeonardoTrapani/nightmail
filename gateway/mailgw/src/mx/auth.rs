@@ -6,7 +6,31 @@
 //! | `PASS` | pass | a sound signature of a matching domain verifies | a policy is published, and SPF or a sound signature passes aligned |
 //! | `FAIL` | fail | signed by a matching domain, and none of those signatures verifies | not aligned, and the policy that applies is quarantine or reject; or it is none or missing, and neither SPF nor any sound signature passed |
 //! | `GRAY` | softfail, neutral, none | not signed, or only by other domains, valid or not | not aligned or no policy; the policy is none or missing, and SPF or a sound signature of any domain passed |
-//! | `PROCESSING_FAILED` | temperror, permerror | a DNS error left a matching signature open and no other passed; or, with none of a matching domain, a signature that can't be parsed; or not evaluated | the policy couldn't be asked for; or one is published and a DNS error left an alignment open; or not evaluated |
+//! | `PROCESSING_FAILED` | temperror, permerror, or out of time | a DNS error or a key out of time left a matching signature open and no other passed; or, with none of a matching domain, a signature that can't be parsed; or not evaluated | the policy couldn't be asked for; or one is published and a DNS error left an alignment open; or not evaluated |
+//!
+//! Time. A verification has 10 s (`TOTAL`). SPF has 4 s of it (`SPF`), and reading the message back, with its wait for
+//! the budget, has the same 4 s beside it (`READ`). The matching signatures are checked from when both have ended until
+//! 7 s (`SIGNED`): at least one key's whole wait, and the policy's lookup with its retry still to come. The policy is
+//! asked for until the end, and the signatures it still needs once it is known (of another name of the organisation
+//! under a relaxed policy, or of other domains without one) have what is left of the 10 s. A check whose time is over is
+//! neither asked for nor verified, and its verification is bounded by the same time. A key that isn't answered within
+//! 2.5 s (`KEY_WAIT`) has run out of time; a DNS error the resolver answers sooner (SERVFAIL) has not, and keeps the
+//! rules above. A verification whose own work fails is no verdict about its signature: as a DNS error.
+//!
+//! | What runs out | SPF | DKIM | DMARC |
+//! | --- | --- | --- | --- |
+//! | SPF's 4 s | `PROCESSING_FAILED` | | as SPF's own DNS errors: an alignment left open only if SPF's domain aligns with the From domain |
+//! | reading the message, our own capacity | | `PROCESSING_FAILED` | `PROCESSING_FAILED` |
+//! | a key's 2.5 s, the matching signatures' 7 s, or the 10 s for the signatures the policy still needs | | `PROCESSING_FAILED` for a matching signature, unless another passed | that signature hasn't passed: `FAIL` unless something else passed (aligned under a policy; at all, for `GRAY`, without one) |
+//! | the policy's 10 s | | | `PROCESSING_FAILED` |
+//! | the checks' own 15 s (`checks`), which only a verification that stalls reaches | `PROCESSING_FAILED` | `PROCESSING_FAILED` | `PROCESSING_FAILED` |
+//!
+//! So the time a sender's own zones take can't turn a DMARC failure into a verdict that isn't one. Each verification
+//! says what decided it besides the answers (`Took`): `spf_deadline`; `auth_bytes_ip`, `auth_bytes_net`,
+//! `auth_bytes_global` (waiting for that part of the budget) or `auth_read`; `dns_timeout` (a key's 2.5 s),
+//! `dkim_deadline` (the 7 s); `dmarc_deadline` (the 10 s); `dns_error` (an error answered in time, not SPF's own time
+//! running out); `dkim_worker` (a verification's work failed); and in `checks`, `checks_deadline`. Causes are in the
+//! order they came; `Took` has the timings.
 //!
 //! - SPF is the envelope sender's, or the HELO name's for the null sender (RFC 7208).
 //! - A message without a single valid From address is `FAIL` for DKIM and DMARC. So is one whose header can be read in
@@ -20,8 +44,10 @@
 //! - A signature is sound if it covers the From field and the whole body (no `l=`), isn't SHA-1, doesn't send the
 //!   verifier elsewhere (no `atps=`), is of a usual size and, for RSA, has a key of at least 1024 bits (RFC 8301). An
 //!   unsound one never passes.
-//! - "Not evaluated" is a message that couldn't be read or that ran out of time.
-use super::{api::Verdict, spool::Stored};
+//! - "Not evaluated" is a message that couldn't be read in its time.
+//! - The budget for the bytes being verified is shared as the check slots are (`Shares::sizes`): an address, and an IPv4
+//!   /24 or IPv6 /48, may hold only the part of it that they may of the slots.
+use super::{api::Verdict, session::Shares, spool::Stored};
 use futures_util::{FutureExt, TryStreamExt};
 use mail_auth::{
     AuthenticatedMessage, DkimOutput, DkimResult, DmarcOutput, DmarcResult, DnsCache, DnsError,
@@ -40,19 +66,38 @@ use mail_auth::{
 };
 use mailgw_core::reason::Reason;
 use std::{
-    borrow::Borrow, cmp::Reverse, hash::Hash, net::IpAddr, ops::Range, pin::pin, slice, sync::Arc,
+    borrow::Borrow,
+    cmp::Reverse,
+    hash::Hash,
+    net::IpAddr,
+    ops::Range,
+    pin::{self, pin},
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    task::spawn_blocking,
+    task::{JoinError, spawn_blocking},
     time::{Instant, timeout_at},
 };
 
 /// The bytes of messages being verified at once, unless the caller says otherwise.
 pub const BUDGET: u32 = 256 << 20;
-/// All of one verification, with its wait for the budget.
+/// All of one verification, and its parts from its start (see the table above).
 const TOTAL: Duration = Duration::from_secs(10);
+const SPF: Duration = Duration::from_secs(4);
+const READ: Duration = Duration::from_secs(4);
+const SIGNED: Duration = Duration::from_secs(7);
+/// A key not answered within this has run out of time. The resolver's two tries take longer, so it never gives up first.
+const KEY_WAIT: Duration = Duration::from_millis(2_500);
+const _: () = assert!(SIGNED.as_millis() >= SPF.as_millis() + KEY_WAIT.as_millis());
+const _: () = assert!(SIGNED.as_millis() >= READ.as_millis() + KEY_WAIT.as_millis());
+const _: () = assert!(TOTAL.as_millis() >= SIGNED.as_millis() + 2 * TRY.as_millis());
+const _: () = assert!(KEY_WAIT.as_millis() < 2 * TRY.as_millis());
 /// One try of a DNS lookup. There are two, so a lookup takes 3 s at most.
 const TRY: Duration = Duration::from_millis(1_500);
 const RETRIES: usize = 1;
@@ -80,45 +125,130 @@ pub struct Verdicts {
     pub dkim: Verdict,
     pub dmarc: Verdict,
 }
+/// How long each part took in milliseconds, none if it wasn't reached, and what decided a verdict other than the
+/// answers themselves: the registry's check causes (time, the budget, DNS), in the order they came, nothing of the message
+/// or of who sent it. The caller keeps it, so what a verification that is cut off had done isn't lost (`settle`).
+#[derive(Debug, Default)]
+pub struct Took {
+    /// From the start.
+    pub spf: Option<u64>,
+    /// Reading the message back, with its wait for the budget, and then the matching signatures: not the wait for SPF
+    /// between the two.
+    pub dkim: Option<u64>,
+    /// The policy, and the signatures it still needed.
+    pub dmarc: Option<u64>,
+    pub causes: Vec<Reason>,
+    start: Option<Instant>,
+    read: Option<u64>,
+    signing: Option<Instant>,
+    policy: Option<Instant>,
+}
+impl Took {
+    pub fn cause(&mut self, code: Reason) {
+        if !self.causes.contains(&code) {
+            self.causes.push(code);
+        }
+    }
+    /// Once the verification has ended or been cut off: a part that was under way when it was has the time it had.
+    pub fn settle(&mut self) {
+        let Some(start) = self.start else {
+            return;
+        };
+        self.spf.get_or_insert_with(|| ms(start));
+        if self.dkim.is_none() {
+            self.dkim = Some(match (self.read, self.signing) {
+                (Some(read), Some(signing)) => read + ms(signing),
+                (Some(read), None) => read,
+                (None, _) => ms(start),
+            });
+        }
+        if let (None, Some(policy)) = (self.dmarc, self.policy) {
+            self.dmarc = Some(ms(policy));
+        }
+    }
+    /// The cause of an outcome, as soon as it is known; `cut` names the time that ran out.
+    fn outcome(&mut self, outcome: Outcome, cut: Reason) {
+        match outcome {
+            Outcome::Open => self.cause(Reason::DnsError),
+            Outcome::Late => self.cause(Reason::DnsTimeout),
+            Outcome::Cut => self.cause(cut),
+            Outcome::Broken => self.cause(Reason::DkimWorker),
+            Outcome::Pass | Outcome::Fail => {}
+        }
+    }
+}
+fn ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 /// The message wasn't evaluated.
 struct Unread;
 /// A DNS error left the question open.
 struct Open;
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
     Pass,
     Fail,
     /// A DNS error.
     Open,
+    /// The key wasn't answered within its own wait (`KEY_WAIT`).
+    Late,
+    /// The time for it had run out, before it or while it was checked (`SIGNED`, or `TOTAL`).
+    Cut,
+    /// The verification itself failed here, which says nothing about the signature: not evaluated.
+    Broken,
 }
 
 /// The cache is the verifier's own seam for answering DNS from memory, which tests do. The resolver caches by itself.
 pub struct Auth<C = NoCache> {
     dns: MessageAuthenticator,
     budget: Arc<Semaphore>,
+    /// The whole budget, and an address's part of it: the most one message takes.
     size: u32,
+    part: u32,
+    shares: Shares,
     cache: C,
+    /// Verifications whose work began, and whether that work fails: what tests watch and break.
+    #[cfg(test)]
+    work: Arc<(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicBool,
+    )>,
 }
 impl Auth {
-    /// Asks the host's own resolver.
-    pub fn system(budget: u32) -> anyhow::Result<Self> {
-        Self::new(read_system_conf()?.0, budget)
+    /// Asks the host's own resolver. `slots` are the check slots, whose shares the budget's follow.
+    pub fn system(budget: u32, slots: usize) -> anyhow::Result<Self> {
+        Self::new(read_system_conf()?.0, budget, slots)
     }
-    pub fn new(resolver: ResolverConfig, budget: u32) -> anyhow::Result<Self> {
-        Self::with_cache(resolver, budget, NoCache)
+    pub fn new(resolver: ResolverConfig, budget: u32, slots: usize) -> anyhow::Result<Self> {
+        Self::with_cache(resolver, budget, slots, NoCache)
     }
 }
 impl<C: DnsCache> Auth<C> {
-    fn with_cache(resolver: ResolverConfig, budget: u32, cache: C) -> anyhow::Result<Self> {
+    fn with_cache(
+        resolver: ResolverConfig,
+        budget: u32,
+        slots: usize,
+        cache: C,
+    ) -> anyhow::Result<Self> {
         let mut options = ResolverOpts::default();
         options.timeout = TRY;
         options.attempts = RETRIES;
+        // The part of the budget that is an address's or a network's part of the slots.
+        let (address, network) = Shares::sizes(slots);
+        let part = |share: usize| {
+            let part = u64::from(budget) * share as u64 / slots.max(1) as u64;
+            u32::try_from(part).unwrap_or(budget).max(1)
+        };
         Ok(Self {
             dns: MessageAuthenticator::new(resolver, options)?,
             budget: Arc::new(Semaphore::new(budget as usize)),
             size: budget,
+            part: part(address),
+            shares: Shares::new(part(address) as usize, part(network) as usize),
             cache,
+            #[cfg(test)]
+            work: Arc::default(),
         })
     }
     /// Bytes of messages being verified now, and the most there may be.
@@ -129,23 +259,62 @@ impl<C: DnsCache> Auth<C> {
     }
 
     /// `received` is the length of the gateway's own `Received:` field, which the object starts with and the sender
-    /// never signed.
+    /// never signed. What each part took goes into `took` as it ends.
     pub async fn verify(
         &self,
         stored: &Stored,
         received: usize,
         envelope: &Envelope<'_>,
+        took: &mut Took,
     ) -> Verdicts {
-        let deadline = Instant::now() + TOTAL;
+        let start = Instant::now();
+        took.start = Some(start);
+        // What the reading waits for, or has done: running out of time on a share is waiting for that share.
+        let waiting = AtomicU8::new(0);
+        // Each half notes what it took as it ends, so a verification cut off while the other still runs keeps it.
+        let noted = std::sync::Mutex::new(&mut *took);
+        let note = |write: &mut dyn FnMut(&mut Took)| {
+            write(&mut noted.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         let (spf, message) = tokio::join!(
-            self.spf(envelope, deadline),
-            timeout_at(deadline, self.read(stored, received)),
+            async {
+                let (spf, late) = self.spf(envelope, start + SPF).await;
+                note(&mut |took| {
+                    took.spf = Some(ms(start));
+                    match (late, spf.result()) {
+                        (true, _) => took.cause(Reason::SpfDeadline),
+                        (false, SpfResult::TempError) => took.cause(Reason::DnsError),
+                        _ => {}
+                    }
+                });
+                spf
+            },
+            async {
+                let read = self.read(stored, received, envelope.peer, &waiting);
+                let read = timeout_at(start + READ, read).await.unwrap_or(Err(Unread));
+                note(&mut |took| {
+                    took.read = Some(ms(start));
+                    if read.is_err() {
+                        took.cause(match waiting.load(Relaxed) {
+                            0 => Reason::AuthBytesIp,
+                            1 => Reason::AuthBytesNet,
+                            2 => Reason::AuthBytesGlobal,
+                            _ => Reason::AuthRead,
+                        });
+                    }
+                });
+                read
+            },
         );
-        let (dkim, dmarc) = match message.unwrap_or(Err(Unread)) {
-            Ok(Some(message)) => self.message(Arc::new(message), &spf, deadline).await,
+        drop(noted);
+        let (dkim, dmarc) = match message {
+            Ok(Some(message)) => self.message(Arc::new(message), &spf, start, took).await,
             Ok(None) => (Verdict::Fail, Verdict::Fail),
             Err(Unread) => (Verdict::ProcessingFailed, Verdict::ProcessingFailed),
         };
+        if let Some(read) = took.read {
+            took.dkim.get_or_insert(read);
+        }
         Verdicts {
             spf: match spf.result() {
                 SpfResult::Pass => Verdict::Pass,
@@ -159,14 +328,28 @@ impl<C: DnsCache> Auth<C> {
     }
 
     /// The header, and the hashes of the body its signatures name; none if the header can't be relied on. The body goes
-    /// through in pieces. All work on the message is off the runtime's threads.
-    async fn read(&self, stored: &Stored, received: usize) -> Result<Option<Message>, Unread> {
-        let share = u32::try_from(stored.size)
+    /// through in pieces. All work on the message is off the runtime's threads. It holds its size of the budget, and of
+    /// its address's and network's parts, or a whole part if it is larger.
+    async fn read(
+        &self,
+        stored: &Stored,
+        received: usize,
+        peer: IpAddr,
+        waiting: &AtomicU8,
+    ) -> Result<Option<Message>, Unread> {
+        let size = u32::try_from(stored.size)
             .unwrap_or(u32::MAX)
-            .min(self.size);
-        let share = self.budget.clone().acquire_many_owned(share).await;
+            .min(self.part);
+        let (address, network) = self.shares.of(peer.to_canonical());
+        // The address's part, its network's and then the budget: first come, first served, all in the one wait.
+        let mut shares = Vec::with_capacity(3);
+        for place in [address, network, self.budget.clone()] {
+            let share = place.acquire_many_owned(size).await;
+            shares.push(share.map_err(|_| Unread)?);
+            waiting.fetch_add(1, Relaxed);
+        }
         let mut reading = Reading {
-            share: share.map_err(|_| Unread)?,
+            shares,
             skip: received,
             header: vec![],
             body: None,
@@ -178,18 +361,19 @@ impl<C: DnsCache> Auth<C> {
             tracing::warn!(reason = Reason::AuthRead.as_str(), kind, "MX_AUTH_UNREAD");
             Unread
         })? {
-            let read = spawn_blocking(move || reading.write(&chunk)).await;
+            let read = Work(spawn_blocking(move || reading.write(&chunk))).await;
             match read.map_err(|_| Unread)? {
                 Some(read) => reading = read,
                 None => return Ok(None),
             }
         }
         let dns = self.dns.clone();
-        let message = spawn_blocking(move || reading.finish(&dns)).await;
+        let message = Work(spawn_blocking(move || reading.finish(&dns))).await;
         message.map_err(|_| Unread)
     }
 
-    async fn spf(&self, envelope: &Envelope<'_>, deadline: Instant) -> SpfOutput {
+    /// SPF, and whether it ran out of its time.
+    async fn spf(&self, envelope: &Envelope<'_>, by: Instant) -> (SpfOutput, bool) {
         let Envelope {
             helo,
             mail_from,
@@ -210,49 +394,46 @@ impl<C: DnsCache> Auth<C> {
         let unchecked = SpfOutput::new(domain.to_owned());
         // An address literal, or a name that can't be in the DNS, has no policy.
         if !is_domain(domain) {
-            return unchecked;
+            return (unchecked, false);
         }
         let check = self
             .dns
             .check_host(Parameters::new(parameters).with_cache(&self.cache));
-        timeout_at(deadline, check)
-            .await
-            .unwrap_or_else(|_| unchecked.with_result(SpfResult::TempError))
+        match timeout_at(by, check).await {
+            Ok(spf) => (spf, false),
+            Err(_) => (unchecked.with_result(SpfResult::TempError), true),
+        }
     }
 
+    /// DKIM and DMARC. The matching signatures have until `SIGNED`, the rest until `TOTAL`, both from `start`.
     async fn message(
         &self,
         message: Arc<Message>,
         spf: &SpfOutput,
-        deadline: Instant,
+        start: Instant,
+        took: &mut Took,
     ) -> (Verdict, Verdict) {
+        let (signed, deadline) = (start + SIGNED, start + TOTAL);
         let head = &message.head;
         let mut left = SIGNATURES;
         let mut results = vec![];
+        let signing = Instant::now();
+        took.signing = Some(signing);
         for signature in &head.matching {
-            let check = self.check(&message, signature);
-            let Ok(outcome) = timeout_at(deadline, check).await else {
-                let passed = results.iter().any(|(_, outcome)| *outcome == Outcome::Pass);
-                let dkim = if passed {
-                    Verdict::Pass
-                } else {
-                    Verdict::ProcessingFailed
-                };
-                return (dkim, Verdict::ProcessingFailed);
-            };
+            let outcome = self.check(&message, signature, signed).await;
+            took.outcome(outcome, Reason::DkimDeadline);
             left -= 1;
             results.push((signature, outcome));
-            // Nothing is closer than the domain itself.
-            if outcome == Outcome::Pass && signature.d == head.from {
+            // Nothing is closer than the domain itself, and nothing more can be checked in time.
+            if outcome == Outcome::Pass && signature.d == head.from || outcome == Outcome::Cut {
                 break;
             }
         }
-        let any = |results: &[(&Signature, Outcome)], wanted| {
-            results.iter().any(|(_, outcome)| *outcome == wanted)
-        };
-        let dkim = if any(&results, Outcome::Pass) {
+        let any = |wanted: &[Outcome]| results.iter().any(|(_, outcome)| wanted.contains(outcome));
+        let not_evaluated = [Outcome::Open, Outcome::Late, Outcome::Cut, Outcome::Broken];
+        let dkim = if any(&[Outcome::Pass]) {
             Verdict::Pass
-        } else if any(&results, Outcome::Open) {
+        } else if any(&not_evaluated) {
             Verdict::ProcessingFailed
         } else if head.matches {
             Verdict::Fail
@@ -261,10 +442,34 @@ impl<C: DnsCache> Auth<C> {
         } else {
             Verdict::Gray
         };
+        took.dkim = Some(took.read.unwrap_or_default() + ms(signing));
+        let policy = Instant::now();
+        took.policy = Some(policy);
+        let dmarc = self
+            .policy(&message, spf, &mut results, left, deadline, took)
+            .await;
+        took.dmarc = Some(ms(policy));
+        (dkim, dmarc)
+    }
 
-        let check = self.dmarc(&head.from, &results, spf);
+    /// DMARC, once the matching signatures have been checked. A signature that runs out of time hasn't passed; a policy
+    /// that can't be asked for in time is no verdict. Once the policy is known, the rest have what is left of `TOTAL`;
+    /// what the policy needed from the DNS is asked for once (`Memo`).
+    async fn policy<'m>(
+        &self,
+        message: &'m Arc<Message>,
+        spf: &SpfOutput,
+        results: &mut Vec<(&'m Signature, Outcome)>,
+        mut left: usize,
+        deadline: Instant,
+        took: &mut Took,
+    ) -> Verdict {
+        let head = &message.head;
+        let memo = Memo::new(&self.cache);
+        let check = self.dmarc(&head.from, results, spf, &memo);
         let Ok(mut output) = timeout_at(deadline, check).await else {
-            return (dkim, Verdict::ProcessingFailed);
+            took.cause(Reason::DmarcDeadline);
+            return Verdict::ProcessingFailed;
         };
         // A relaxed policy can be met by a domain that isn't a match: one of the same organisation.
         let mut others = head.others.as_slice();
@@ -272,69 +477,137 @@ impl<C: DnsCache> Auth<C> {
             .record()
             .is_some_and(|record| record.adkim == Alignment::Relaxed);
         if relaxed && output.result() != DmarcResult::Pass && !others.is_empty() {
-            let check = async {
-                let organisation = self.organisation(&head.from).await?.unwrap_or(&head.from);
-                // They are in the order of how much of the From domain they share, so these come first.
-                let candidates = others.partition_point(|other| is_under(&other.d, organisation));
-                let (candidates, rest) = others.split_at(candidates);
-                others = rest;
-                for signature in candidates.iter().take(left) {
-                    results.push((signature, self.check(&message, signature).await));
-                    left -= 1;
+            let organisation = self.organisation(&head.from, &memo);
+            let organisation = match timeout_at(deadline, organisation).await {
+                Ok(Ok(organisation)) => organisation.unwrap_or(&head.from),
+                Ok(Err(Open)) => {
+                    took.cause(Reason::DnsError);
+                    return Verdict::ProcessingFailed;
                 }
-                Ok(self.dmarc(&head.from, &results, spf).await)
+                Err(_) => {
+                    took.cause(Reason::DmarcDeadline);
+                    return Verdict::ProcessingFailed;
+                }
             };
-            output = match timeout_at(deadline, check).await {
-                Ok(Ok(output)) => output,
-                Ok(Err(Open)) | Err(_) => return (dkim, Verdict::ProcessingFailed),
-            };
-        }
-        let dmarc = match (output.result(), output.policy()) {
-            (DmarcResult::Pass, _) => Verdict::Pass,
-            (DmarcResult::TempError(_), _) => Verdict::ProcessingFailed,
-            (DmarcResult::Fail(_), Policy::Quarantine | Policy::Reject) => Verdict::Fail,
-            // No policy, or one that asks for nothing. Only here do other domains' signatures matter.
-            _ if any(&results, Outcome::Pass) || spf.result() == SpfResult::Pass => Verdict::Gray,
-            _ => {
-                let check = async {
-                    for signature in others.iter().take(left) {
-                        if self.check(&message, signature).await == Outcome::Pass {
-                            return Verdict::Gray;
+            // They are in the order of how much of the From domain they share, so these come first.
+            let candidates = others.partition_point(|other| is_under(&other.d, organisation));
+            let (candidates, rest) = others.split_at(candidates);
+            others = rest;
+            // One that verifies may still be its own organisation (psd=n): the search ends with DMARC passing, or the time.
+            let mut evaluated = false;
+            for signature in candidates.iter().take(left) {
+                let outcome = self.check(message, signature, deadline).await;
+                took.outcome(outcome, Reason::DmarcDeadline);
+                results.push((signature, outcome));
+                left -= 1;
+                evaluated = false;
+                match outcome {
+                    Outcome::Cut => break,
+                    Outcome::Pass => {
+                        let check = self.dmarc(&head.from, results, spf, &memo);
+                        let Ok(again) = timeout_at(deadline, check).await else {
+                            took.cause(Reason::DmarcDeadline);
+                            return Verdict::ProcessingFailed;
+                        };
+                        (output, evaluated) = (again, true);
+                        if output.result() == DmarcResult::Pass {
+                            break;
                         }
                     }
-                    Verdict::Fail
-                };
-                let verdict = timeout_at(deadline, check).await;
-                verdict.unwrap_or(Verdict::ProcessingFailed)
+                    _ => {}
+                }
             }
-        };
-        (dkim, dmarc)
+            if !evaluated {
+                let check = self.dmarc(&head.from, results, spf, &memo);
+                output = match timeout_at(deadline, check).await {
+                    Ok(output) => output,
+                    Err(_) => {
+                        took.cause(Reason::DmarcDeadline);
+                        return Verdict::ProcessingFailed;
+                    }
+                };
+            }
+        }
+        let passed = results.iter().any(|(_, outcome)| *outcome == Outcome::Pass);
+        match (output.result(), output.policy()) {
+            (DmarcResult::Pass, _) => Verdict::Pass,
+            (DmarcResult::TempError(_), _) => {
+                // A DNS error: the policy itself couldn't be asked for (then there is no record, and the error is put on
+                // both mechanisms); or, with the policy found, a signature's, not only work that failed; or SPF's, not
+                // only its own time running out.
+                let found = output.record().is_some();
+                let signatures = found
+                    && match output.dkim_result() {
+                        DmarcResult::TempError(error) => {
+                            !is_broken(error)
+                                || results.iter().any(|(_, outcome)| *outcome == Outcome::Open)
+                        }
+                        _ => false,
+                    };
+                let spf_late = took.causes.contains(&Reason::SpfDeadline);
+                let spf =
+                    found && matches!(output.spf_result(), DmarcResult::TempError(_)) && !spf_late;
+                if !found || signatures || spf {
+                    took.cause(Reason::DnsError);
+                }
+                Verdict::ProcessingFailed
+            }
+            (DmarcResult::Fail(_), Policy::Quarantine | Policy::Reject) => Verdict::Fail,
+            // No policy, or one that asks for nothing. Only here do other domains' signatures matter.
+            _ if passed || spf.result() == SpfResult::Pass => Verdict::Gray,
+            _ => {
+                for signature in others.iter().take(left) {
+                    let outcome = self.check(message, signature, deadline).await;
+                    took.outcome(outcome, Reason::DmarcDeadline);
+                    match outcome {
+                        Outcome::Pass => return Verdict::Gray,
+                        Outcome::Cut => break,
+                        _ => {}
+                    }
+                }
+                Verdict::Fail
+            }
+        }
     }
 
-    /// Asks for the key, then verifies with it.
-    async fn check(&self, message: &Arc<Message>, signature: &Signature) -> Outcome {
+    /// Asks for the key, then verifies with it, all by `by`: one whose time is over is neither asked for nor verified.
+    /// A key not answered within `KEY_WAIT` has run out of time.
+    async fn check(&self, message: &Arc<Message>, signature: &Signature, by: Instant) -> Outcome {
+        let now = Instant::now();
+        if now >= by {
+            return Outcome::Cut;
+        }
         let name = signature.domain_key().to_fqdn().into_owned();
-        let record = match self
-            .dns
-            .txt_lookup::<DomainKey>(&name, self.cache.txt())
-            .await
-        {
-            Ok(record) => TxtRecord::DomainKey(record),
-            Err(Error::Dns(DnsError::Resolver(_))) => return Outcome::Open,
-            Err(_) => return Outcome::Fail,
+        let waited = now + KEY_WAIT;
+        let lookup = self.dns.txt_lookup::<DomainKey>(&name, self.cache.txt());
+        let record = match timeout_at(by.min(waited), lookup).await {
+            Ok(Ok(record)) => TxtRecord::DomainKey(record),
+            Ok(Err(Error::Dns(DnsError::Resolver(_)))) => return Outcome::Open,
+            Ok(Err(_)) => return Outcome::Fail,
+            Err(_) if by < waited => return Outcome::Cut,
+            Err(_) => return Outcome::Late,
         };
         let key = Key {
             name: name.into(),
             record,
         };
         let (dns, message, signature) = (self.dns.clone(), message.clone(), signature.clone());
-        let results = spawn_blocking(move || {
+        #[cfg(test)]
+        let watched = self.work.clone();
+        // Work that hasn't started when it is given up on, here or by whoever drops this, doesn't; work under way keeps
+        // the message, and its share, until it ends.
+        let work = Work(spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                watched.0.fetch_add(1, Relaxed);
+                assert!(!watched.1.load(Relaxed), "the verification's work fails");
+            }
             let wanted = slice::from_ref(&signature);
             verify(&dns, message.streamed.message(), wanted, &key)
-        });
-        match results.await.as_deref() {
-            Ok([(_, DkimResult::Pass), ..]) => Outcome::Pass,
-            _ => Outcome::Fail,
+        }));
+        match timeout_at(by, work).await {
+            Ok(results) => outcome_of(results),
+            Err(_) => Outcome::Cut,
         }
     }
 
@@ -343,6 +616,7 @@ impl<C: DnsCache> Auth<C> {
         from: &str,
         dkim: &[(&Signature, Outcome)],
         spf: &SpfOutput,
+        cache: &Memo<'_, C>,
     ) -> DmarcOutput {
         let field = format!("From: <x@{from}>\r\n\r\n");
         let message = AuthenticatedMessage::parse(field.as_bytes()).unwrap_or_default();
@@ -352,25 +626,31 @@ impl<C: DnsCache> Auth<C> {
                 let result = match outcome {
                     Outcome::Pass => DkimResult::Pass,
                     Outcome::Open => DkimResult::TempError(unanswered()),
-                    Outcome::Fail => return None,
+                    Outcome::Broken => DkimResult::TempError(broken()),
+                    // One that ran out of time hasn't passed.
+                    Outcome::Fail | Outcome::Late | Outcome::Cut => return None,
                 };
                 Some(DkimOutput::from(result).with_signature(signature))
             })
             .collect();
         let check = DmarcParameters::new(&message, &dkim, spf.domain(), spf);
-        let check = Parameters::new(check).with_cache(&self.cache);
+        let check = Parameters::new(check).with_cache(cache);
         self.dns.verify_dmarc(check).await
     }
 
     /// The organisational domain, by the DMARC records at a name and above it (RFC 9989, section 4.10).
-    async fn organisation<'d>(&self, domain: &'d str) -> Result<Option<&'d str>, Open> {
+    async fn organisation<'d>(
+        &self,
+        domain: &'d str,
+        cache: &Memo<'_, C>,
+    ) -> Result<Option<&'d str>, Open> {
         let labels = domain.split('.').count();
         let (mut count, mut found) = (labels, None);
         while count > 0 {
             let name = last_labels(domain, count);
             let record = self
                 .dns
-                .txt_lookup::<DmarcRecord>(format!("_dmarc.{name}."), self.cache.txt())
+                .txt_lookup::<DmarcRecord>(format!("_dmarc.{name}."), cache.txt())
                 .await;
             match record.map(|record| record.psd.clone()) {
                 Ok(Psd::Default) => found = Some(name),
@@ -384,6 +664,76 @@ impl<C: DnsCache> Auth<C> {
             count = if count >= 8 { 7 } else { count - 1 };
         }
         Ok(found)
+    }
+}
+
+/// A verification's outcome; one whose work failed (a panic, or work given up on) is no verdict about the signature.
+fn outcome_of(results: Result<Vec<(Signature, DkimResult)>, JoinError>) -> Outcome {
+    match results.as_deref() {
+        Ok([(_, DkimResult::Pass), ..]) => Outcome::Pass,
+        Ok(_) => Outcome::Fail,
+        Err(_) => Outcome::Broken,
+    }
+}
+
+/// What the DNS answered for one message's DMARC policy, over the cache under it: what the policy needed is asked for
+/// once, however short its records' time to live. The verifier keeps every answer and every negative one it may cache.
+struct Memo<'c, C> {
+    under: &'c C,
+    txt: std::sync::Mutex<std::collections::HashMap<Box<str>, TxtRecord>>,
+}
+impl<'c, C> Memo<'c, C> {
+    fn new(under: &'c C) -> Self {
+        Self {
+            under,
+            txt: Default::default(),
+        }
+    }
+}
+impl<C: DnsCache> ResolverCache<Box<str>, TxtRecord> for Memo<'_, C> {
+    fn get<Q: Hash + Eq + ?Sized>(&self, name: &Q) -> Option<TxtRecord>
+    where
+        Box<str>: Borrow<Q>,
+    {
+        let kept = self.txt.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(name)
+            .cloned()
+            .or_else(|| self.under.txt()?.get(name))
+    }
+    fn remove<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<TxtRecord>
+    where
+        Box<str>: Borrow<Q>,
+    {
+        None
+    }
+    fn insert(&self, name: Box<str>, record: TxtRecord, expires: std::time::Instant) {
+        if let Some(under) = self.under.txt() {
+            under.insert(name.clone(), record.clone(), expires);
+        }
+        let mut kept = self.txt.lock().unwrap_or_else(|e| e.into_inner());
+        kept.insert(name, record);
+    }
+}
+impl<C: DnsCache> DnsCache for Memo<'_, C> {
+    type Txt = Self;
+    type Mx = C::Mx;
+    type Ipv4 = C::Ipv4;
+    type Ipv6 = C::Ipv6;
+    type Ptr = C::Ptr;
+    fn txt(&self) -> Option<&Self> {
+        Some(self)
+    }
+    fn mx(&self) -> Option<&C::Mx> {
+        self.under.mx()
+    }
+    fn ipv4(&self) -> Option<&C::Ipv4> {
+        self.under.ipv4()
+    }
+    fn ipv6(&self) -> Option<&C::Ipv6> {
+        self.under.ipv6()
+    }
+    fn ptr(&self) -> Option<&C::Ptr> {
+        self.under.ptr()
     }
 }
 
@@ -402,6 +752,31 @@ impl Key {
 }
 fn unanswered() -> Error {
     Error::Dns(DnsError::Resolver(String::new()))
+}
+/// What a signature whose verification's work failed is to DMARC: not evaluated, as a DNS error is, but told apart.
+const BROKEN: &str = "the verification's work failed";
+fn broken() -> Error {
+    Error::Dns(DnsError::Resolver(BROKEN.into()))
+}
+fn is_broken(error: &Error) -> bool {
+    matches!(error, Error::Dns(DnsError::Resolver(text)) if text == BROKEN)
+}
+/// Work off the runtime's threads that is given up on when this is dropped: if it hasn't started, it never does; if it
+/// has, it runs to its end with what it holds.
+struct Work<T>(tokio::task::JoinHandle<T>);
+impl<T> Future for Work<T> {
+    type Output = Result<T, JoinError>;
+    fn poll(
+        mut self: pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        pin::Pin::new(&mut self.0).poll(context)
+    }
+}
+impl<T> Drop for Work<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 impl ResolverCache<Box<str>, TxtRecord> for Key {
     fn get<Q: Hash + Eq + ?Sized>(&self, name: &Q) -> Option<TxtRecord>
@@ -651,13 +1026,13 @@ fn shared_labels(a: &str, b: &str) -> usize {
 
 /// A message that can be verified, with its share of the budget.
 struct Message {
-    _share: OwnedSemaphorePermit,
+    _shares: Vec<OwnedSemaphorePermit>,
     streamed: StreamedMessage,
     head: Head,
 }
 /// A message on its way through the hashes.
 struct Reading {
-    share: OwnedSemaphorePermit,
+    shares: Vec<OwnedSemaphorePermit>,
     /// What is left of the gateway's own field.
     skip: usize,
     /// As much of it as there is, until it has ended.
@@ -710,7 +1085,7 @@ impl Reading {
             });
         }
         Some(Message {
-            _share: self.share,
+            _shares: self.shares,
             streamed,
             head,
         })
@@ -720,7 +1095,16 @@ impl Reading {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::mx::spool::Spool;
+    impl Took {
+        /// Its causes' codes.
+        pub fn codes(&self) -> Vec<&'static str> {
+            self.causes.iter().map(|cause| cause.as_str()).collect()
+        }
+    }
+    use crate::mx::{
+        fake::{fast, really, still, until, within},
+        spool::Spool,
+    };
     use base64::{Engine, engine::general_purpose::STANDARD};
     use mail_auth::{
         Negative, RecordSet,
@@ -740,6 +1124,7 @@ pub mod tests {
         collections::HashMap,
         hash::Hash,
         net::{Ipv4Addr, UdpSocket},
+        sync::atomic::AtomicUsize,
         thread,
     };
     use tokio::time::{sleep, timeout};
@@ -748,9 +1133,10 @@ pub mod tests {
     const MESSAGE: &str = "From: Ann <ann@example.org>\r\nTo: bob@example.net\r\nSubject: hi\r\nDate: Mon, 09 Nov 2026 08:04:05 +0000\r\n\r\nhello\r\nthere\r\n";
     pub const SMALL: u32 = 1 << 20;
 
-    /// A zone in memory. A name that isn't in it doesn't exist; one without a record is asked of the resolver.
+    /// A zone in memory. A name that isn't in it doesn't exist; one without a record is asked of the resolver. It counts
+    /// the names asked of it.
     #[derive(Default)]
-    pub struct Zone(HashMap<Box<str>, Option<TxtRecord>>);
+    pub struct Zone(HashMap<Box<str>, Option<TxtRecord>>, AtomicUsize);
     impl Zone {
         pub fn new(records: &[(&str, &str)]) -> Self {
             let mut zone = Self::default();
@@ -782,6 +1168,7 @@ pub mod tests {
             Box<str>: Borrow<Q>,
         {
             let missing = || Some(TxtRecord::Error(NXDOMAIN.into()));
+            self.1.fetch_add(1, Relaxed);
             self.0.get(name).cloned().unwrap_or_else(missing)
         }
         fn remove<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<TxtRecord>
@@ -845,8 +1232,66 @@ pub mod tests {
         )
     }
     pub fn auth(zone: Zone, budget: u32) -> (UdpSocket, Auth<Zone>) {
+        shared(zone, budget, 1)
+    }
+    /// With the shares of a host of this many check slots.
+    fn shared(zone: Zone, budget: u32, slots: usize) -> (UdpSocket, Auth<Zone>) {
         let (socket, resolver) = silent();
-        (socket, Auth::with_cache(resolver, budget, zone).unwrap())
+        let auth = Auth::with_cache(resolver, budget, slots, zone).unwrap();
+        (socket, auth)
+    }
+    /// A resolver on this host that answers each question for a TXT record as `answer` has it for the name: after a
+    /// while, with the text and no time to live, or that there is no such name (with an SOA, so the answer may be
+    /// kept); or never.
+    async fn answering(
+        answer: impl Fn(&str) -> Option<(Duration, Option<String>)> + Send + 'static,
+    ) -> ResolverConfig {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let socket = Arc::new(socket.unwrap());
+        let mut connection = ConnectionConfig::udp();
+        connection.port = socket.local_addr().unwrap().port();
+        let mut server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
+        server.connections = vec![connection];
+        tokio::spawn(async move {
+            let mut query = [0; 512];
+            while let Ok((_, peer)) = socket.recv_from(&mut query).await {
+                let (mut at, mut labels) = (12, vec![]);
+                while query[at] != 0 {
+                    let label = &query[at + 1..at + 1 + usize::from(query[at])];
+                    labels.push(str::from_utf8(label).unwrap().to_owned());
+                    at += 1 + label.len();
+                }
+                let Some((late, text)) = answer(&labels.join(".")) else {
+                    continue;
+                };
+                // The question back, as a response with one answer, or none and the zone's SOA.
+                let mut response = query[..at + 5].to_vec();
+                response[2] |= 0x80;
+                response[3] = 0x80;
+                match text {
+                    Some(text) => {
+                        response[6..12].copy_from_slice(&[0, 1, 0, 0, 0, 0]);
+                        let length = u8::try_from(text.len()).unwrap();
+                        response.extend([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 0, 0, length + 1, length]);
+                        response.extend(text.as_bytes());
+                    }
+                    None => {
+                        response[3] |= 3;
+                        response[6..12].copy_from_slice(&[0, 0, 0, 1, 0, 0]);
+                        response.extend([0xc0, 12, 0, 6, 0, 1, 0, 0, 0, 60, 0, 22, 0, 0]);
+                        response.extend([
+                            0, 0, 0, 1, 0, 0, 0, 60, 0, 0, 0, 60, 0, 0, 0, 60, 0, 0, 0, 60,
+                        ]);
+                    }
+                }
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    sleep(late).await;
+                    socket.send_to(&response, peer).await.ok();
+                });
+            }
+        });
+        ResolverConfig::from_parts(None, vec![], vec![server])
     }
     async fn stored(message: &[u8]) -> Stored {
         let mut spool = Spool::new(RECEIVED.into()).await.unwrap();
@@ -854,8 +1299,11 @@ pub mod tests {
         spool.finish().unwrap()
     }
     fn envelope<'a>(mail_from: &'a str, helo: &'a str) -> Envelope<'a> {
+        envelope_at("::ffff:192.0.2.1", mail_from, helo)
+    }
+    fn envelope_at<'a>(peer: &str, mail_from: &'a str, helo: &'a str) -> Envelope<'a> {
         Envelope {
-            peer: "::ffff:192.0.2.1".parse().unwrap(),
+            peer: peer.parse().unwrap(),
             helo,
             mail_from,
             hostname: "mx1.example.net",
@@ -876,7 +1324,9 @@ pub mod tests {
         let (socket, auth) = auth(Zone::new(records), SMALL);
         let stored = stored(message.as_bytes()).await;
         let envelope = envelope("ann@example.org", "mail.example.org");
-        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope, &mut Took::default())
+            .await;
         socket.set_nonblocking(true).unwrap();
         let asked = socket.recv_from(&mut [0; 512]).unwrap_err();
         assert_eq!(asked.kind(), std::io::ErrorKind::WouldBlock);
@@ -888,13 +1338,23 @@ pub mod tests {
         mail_from: &str,
         helo: &str,
     ) -> [String; 3] {
+        names(&verified(records, message, mail_from, helo).await.0)
+    }
+    /// The verdicts, and what they took.
+    async fn verified(
+        records: &[(&str, &str)],
+        message: &str,
+        mail_from: &str,
+        helo: &str,
+    ) -> (Verdicts, Took) {
         let (_socket, auth) = auth(Zone::new(records), SMALL);
         let stored = stored(message.as_bytes()).await;
-        let verdicts = auth
-            .verify(&stored, RECEIVED.len(), &envelope(mail_from, helo))
-            .await;
+        let mut took = Took::default();
+        let envelope = envelope(mail_from, helo);
+        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope, &mut took);
+        let verdicts = verdicts.await;
         assert_eq!(auth.budget.available_permits(), SMALL as usize);
-        names(&verdicts)
+        (verdicts, took)
     }
 
     pub struct Key {
@@ -1123,14 +1583,18 @@ pub mod tests {
         assert_eq!(check(&records, &unreadable(&passing)).await[1], "PASS");
     }
     #[tokio::test]
-    async fn a_key_that_could_not_be_asked_for_is_not_a_verdict() {
+    async fn a_key_that_could_not_be_asked_for_is_not_a_dkim_verdict() {
         let key = Key::new();
         let message = key.sign("example.org", SIGNED, MESSAGE);
-        for answer in ["silent", "servfail"] {
-            assert_eq!(
-                check(&[(KEY, answer), REJECT], &message).await[1..],
-                ["PROCESSING_FAILED"; 2]
-            );
+        // For DMARC, a key not answered in time hasn't passed; a DNS error answered in time leaves the alignment open.
+        for (answer, dmarc, causes) in [
+            ("silent", "FAIL", &["dns_timeout"][..]),
+            ("servfail", "PROCESSING_FAILED", &["dns_error"][..]),
+        ] {
+            let records = [(KEY, answer), REJECT];
+            let (verdicts, took) = fast(verified(&records, &message, "ann@example.org", "x")).await;
+            assert_eq!(names(&verdicts)[1..], ["PROCESSING_FAILED", dmarc]);
+            assert_eq!(took.codes(), causes);
         }
         // It doesn't matter when another signature passes, or when its domain doesn't match.
         let twice = key
@@ -1154,7 +1618,12 @@ pub mod tests {
         // Longer than its file: reading it fails at the end.
         stored.size += 64;
         let verdicts = auth
-            .verify(&stored, RECEIVED.len(), &envelope("ann@example.org", "x"))
+            .verify(
+                &stored,
+                RECEIVED.len(),
+                &envelope("ann@example.org", "x"),
+                &mut Took::default(),
+            )
             .await;
         assert_eq!(
             names(&verdicts)[1..],
@@ -1189,7 +1658,9 @@ pub mod tests {
         let (_socket, auth) = auth(Zone::new(&records), SMALL);
         let stored = stored(message.as_bytes()).await;
         let envelope = envelope("", "mail.example.org");
-        let verdicts = auth.verify(&stored, 0, &envelope).await;
+        let verdicts = auth
+            .verify(&stored, 0, &envelope, &mut Took::default())
+            .await;
         assert_eq!(names(&verdicts)[1], "FAIL");
     }
 
@@ -1393,7 +1864,7 @@ pub mod tests {
             let (name, record) = dkim(signer);
             let mut records = policies.clone();
             records.push((&name, &record));
-            let verdicts = check(&records, &message).await;
+            let verdicts = fast(check(&records, &message)).await;
             assert_eq!(verdicts[1..], expected, "{author} {signer} {policies:?}");
         }
         // A child's signature that doesn't hold, or whose key couldn't be asked for.
@@ -1402,16 +1873,23 @@ pub mod tests {
         let unsound = key.sign("mail.example.org", &["To"], MESSAGE);
         let public = ("s._domainkey.mail.example.org", key.record.as_str());
         let silent = ("s._domainkey.mail.example.org", "silent");
+        let servfail = ("s._domainkey.mail.example.org", "servfail");
         for (records, message, dmarc) in [
             (vec![public], &changed, "FAIL"),
             (vec![public, REJECT], &changed, "FAIL"),
             (vec![public, REJECT], &unsound, "FAIL"),
             (vec![silent], &child, "FAIL"),
-            (vec![silent, REJECT], &child, "PROCESSING_FAILED"),
+            // Not answered in time, it hasn't passed; a DNS error answered in time leaves it open.
+            (vec![silent, REJECT], &child, "FAIL"),
+            (vec![servfail, REJECT], &child, "PROCESSING_FAILED"),
             (vec![silent, strict], &child, "FAIL"),
         ] {
             let expected = ["GRAY", "GRAY", dmarc];
-            assert_eq!(check(&records, message).await, expected, "{records:?}");
+            assert_eq!(
+                fast(check(&records, message)).await,
+                expected,
+                "{records:?}"
+            );
         }
         // It isn't asked for when the domain itself has signed, and then it can't hold up the verdict.
         let both = key.sign("example.org", SIGNED, &child);
@@ -1689,25 +2167,113 @@ pub mod tests {
         }
     }
     #[tokio::test]
-    async fn running_out_of_time_is_not_a_verdict() {
+    async fn running_out_of_time_on_signatures_is_not_a_pass() {
+        // Signatures of zones that never answer, more than there is time for. None of them has passed, so without a
+        // policy, or with one that asks for nothing, DMARC fails unless SPF passed.
         let key = Key::new();
         let mut message = MESSAGE.to_owned();
         let mut zone = vec![];
-        for domain in ["a.example", "b.example", "c.example", "d.example"] {
+        for domain in [
+            "a.example",
+            "b.example",
+            "c.example",
+            "d.example",
+            "e.example",
+        ] {
             message = key.sign(domain, SIGNED, &message);
             zone.push((format!("s._domainkey.{domain}"), "silent"));
         }
-        let records: Vec<_> = zone
+        let silent: Vec<_> = zone
             .iter()
             .map(|(name, record)| (&**name, *record))
             .collect();
-        let started = Instant::now();
-        let expected = ["GRAY", "GRAY", "PROCESSING_FAILED"];
-        assert_eq!(check(&records, &message).await, expected);
-        assert!(started.elapsed() >= TOTAL);
-        // One that only isn't answered hasn't passed.
+        let late = ["dns_timeout", "dmarc_deadline"];
+        for (more, expected, causes) in [
+            (vec![], ["GRAY", "GRAY", "FAIL"], &late[..]),
+            (vec![NONE], ["GRAY", "GRAY", "FAIL"], &late[..]),
+            (vec![SPF_OK], ["PASS", "GRAY", "GRAY"], &[][..]),
+            (vec![REJECT], ["GRAY", "GRAY", "FAIL"], &[][..]),
+        ] {
+            let records = [silent.clone(), more].concat();
+            let started = Instant::now();
+            let (verdicts, took) = fast(verified(&records, &message, "ann@example.org", "x")).await;
+            assert_eq!(names(&verdicts), expected, "{records:?}");
+            assert_eq!(took.codes(), causes, "{records:?}");
+            if !causes.is_empty() {
+                assert!(started.elapsed() >= TOTAL);
+            }
+        }
+        // One that only isn't answered hasn't passed either.
         let one = key.sign("a.example", SIGNED, MESSAGE);
-        assert_eq!(check(&records, &one).await, ["GRAY", "GRAY", "FAIL"]);
+        let (verdicts, took) = fast(verified(&silent, &one, "ann@example.org", "x")).await;
+        assert_eq!(names(&verdicts), ["GRAY", "GRAY", "FAIL"]);
+        assert_eq!(took.codes(), ["dns_timeout"]);
+    }
+    #[tokio::test]
+    async fn spf_has_time_of_its_own() {
+        // The envelope sender's SPF goes on from one name to the next, each answered late but in time, for longer than
+        // SPF may take. The message's own signature and policy are still checked, and decide DMARC.
+        let key = Key::new();
+        let signed = key.sign("example.org", SIGNED, MESSAGE);
+        let forged = signed.replace("hello", "hullo");
+        let chain: Vec<_> = (0..17).map(|n| format!("{n}.slow.example")).collect();
+        let mut records: Vec<_> = chain.iter().map(|name| (name.as_str(), "silent")).collect();
+        records.extend([(KEY, "silent"), REJECT]);
+        for (message, expected) in [
+            (&signed, ["PROCESSING_FAILED", "PASS", "PASS"]),
+            (&forged, ["PROCESSING_FAILED", "FAIL", "FAIL"]),
+        ] {
+            // Each name sends SPF on to the next: n.slow.example to n+1.slow.example.
+            // The key is answered as late.
+            let public = key.record.clone();
+            let resolver = answering(move |name| {
+                let late = Duration::from_millis(900);
+                if name == KEY {
+                    return Some((late, Some(public.clone())));
+                }
+                let (n, _) = name.split_once('.')?;
+                let next = n.parse::<u32>().ok()? + 1;
+                Some((
+                    late,
+                    Some(format!("v=spf1 include:{next}.slow.example -all")),
+                ))
+            });
+            let resolver = resolver.await;
+            let auth = Auth::with_cache(resolver, SMALL, 1, Zone::new(&records)).unwrap();
+            let stored = stored(message.as_bytes()).await;
+            let envelope = envelope("bounce@0.slow.example", "x");
+            let started = Instant::now();
+            let mut took = Took::default();
+            let verdicts = fast(auth.verify(&stored, RECEIVED.len(), &envelope, &mut took)).await;
+            assert_eq!(names(&verdicts), expected);
+            assert_eq!(took.codes(), ["spf_deadline"]);
+            assert!(started.elapsed() >= SPF);
+            assert!(took.spf >= Some(SPF.as_millis() as u64));
+        }
+        // SPF of the From domain itself, out of time, under a policy and with no signature: DMARC isn't evaluated, and
+        // that is SPF's time, not a DNS error. A policy that couldn't be asked for is a DNS error all the same.
+        let message = MESSAGE.replace("ann@example.org", "ann@0.slow.example");
+        for (policy, causes) in [
+            ("v=DMARC1; p=reject", &["spf_deadline"][..]),
+            ("servfail", &["spf_deadline", "dns_error"][..]),
+        ] {
+            let mut records = records.clone();
+            records.push(("_dmarc.0.slow.example", policy));
+            let resolver = answering(|name| {
+                let (n, _) = name.split_once('.')?;
+                let next = n.parse::<u32>().ok()? + 1;
+                let include = format!("v=spf1 include:{next}.slow.example -all");
+                Some((Duration::from_millis(900), Some(include)))
+            });
+            let auth = Auth::with_cache(resolver.await, SMALL, 1, Zone::new(&records)).unwrap();
+            let stored = stored(message.as_bytes()).await;
+            let envelope = envelope("bounce@0.slow.example", "x");
+            let mut took = Took::default();
+            let verdicts = fast(auth.verify(&stored, RECEIVED.len(), &envelope, &mut took)).await;
+            let expected = ["PROCESSING_FAILED", "GRAY", "PROCESSING_FAILED"];
+            assert_eq!(names(&verdicts), expected, "{policy}");
+            assert_eq!(took.codes(), causes, "{policy}");
+        }
     }
     #[tokio::test]
     async fn a_signature_can_not_send_the_verifier_elsewhere() {
@@ -1782,10 +2348,12 @@ pub mod tests {
                     socket.send_to(answer, peer).unwrap();
                 }
             });
-            let auth = Auth::new(resolver, SMALL).unwrap();
+            let auth = Auth::new(resolver, SMALL, 1).unwrap();
             let stored = stored(Key::new().sign("example.org", SIGNED, MESSAGE).as_bytes()).await;
             let envelope = envelope("ann@example.org", "mail.example.org");
-            let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+            let verdicts = auth
+                .verify(&stored, RECEIVED.len(), &envelope, &mut Took::default())
+                .await;
             // A key that doesn't exist is a signature that doesn't verify.
             let rest = if expected == "GRAY" { "FAIL" } else { expected };
             assert_eq!(names(&verdicts), [expected, rest, rest], "{code}");
@@ -1794,10 +2362,10 @@ pub mod tests {
     #[tokio::test]
     async fn a_resolver_that_never_answers_is_given_up_on() {
         let (_socket, resolver) = silent();
-        let auth = Auth::new(resolver, SMALL).unwrap();
+        let auth = Auth::new(resolver, SMALL, 1).unwrap();
         let stored = stored(Key::new().sign("example.org", SIGNED, MESSAGE).as_bytes()).await;
         let started = Instant::now();
-        let spf = auth
+        let (spf, _) = auth
             .spf(&envelope("ann@example.org", "x"), started + TOTAL)
             .await;
         assert_eq!(spf.result(), SpfResult::TempError);
@@ -1805,7 +2373,12 @@ pub mod tests {
         assert!(one >= TRY && one < Duration::from_secs(4), "{one:?}");
         let started = Instant::now();
         let verdicts = auth
-            .verify(&stored, RECEIVED.len(), &envelope("ann@example.org", "x"))
+            .verify(
+                &stored,
+                RECEIVED.len(),
+                &envelope("ann@example.org", "x"),
+                &mut Took::default(),
+            )
             .await;
         assert_eq!(names(&verdicts), ["PROCESSING_FAILED"; 3]);
         assert!(started.elapsed() < TOTAL + Duration::from_secs(1));
@@ -1827,28 +2400,171 @@ pub mod tests {
         let (first, stored) = (auth.clone(), Arc::new(stored(message.as_bytes()).await));
         let first = tokio::spawn(async move {
             let envelope = envelope("", "x");
-            first.verify(&held, RECEIVED.len(), &envelope).await
+            first
+                .verify(&held, RECEIVED.len(), &envelope, &mut Took::default())
+                .await
         });
         while auth.budget.available_permits() > 0 {
             sleep(Duration::from_millis(1)).await;
         }
         let envelope = envelope("", "x");
         let wait = Duration::from_millis(200);
-        let second = auth.verify(&stored, RECEIVED.len(), &envelope);
+        let mut took = Took::default();
+        let second = auth.verify(&stored, RECEIVED.len(), &envelope, &mut took);
         assert!(timeout(wait, second).await.is_err());
         assert_eq!(auth.budget.available_permits(), 0);
         // Cancelled, the first lets the next one in.
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope, &mut Took::default())
+            .await;
         assert_eq!(names(&verdicts)[1], "PASS");
         // And one cancelled while it is still reading.
         for wait in [0, 1, 2, 5] {
-            let third = auth.verify(&stored, RECEIVED.len(), &envelope);
+            let mut took = Took::default();
+            let third = auth.verify(&stored, RECEIVED.len(), &envelope, &mut took);
             timeout(Duration::from_millis(wait), third).await.ok();
         }
         let all = auth.budget.acquire_many(SMALL);
         assert!(timeout(Duration::from_secs(5), all).await.is_ok());
+    }
+    #[tokio::test]
+    async fn the_policy_has_time_after_the_signatures() {
+        // Matching signatures whose keys are never answered, more of them than there is time for, and a policy that is
+        // answered a second after it is asked: the signatures stop in time for it.
+        let key = Key::new();
+        let mut message = MESSAGE.to_owned();
+        let mut zone = vec![("_dmarc.example.org".to_owned(), "silent")];
+        for selector in ["s1", "s2", "s3", "s4"] {
+            message = key.sign("example.org", SIGNED, &message);
+            message = message.replacen("s=s;", &format!("s={selector};"), 1);
+            zone.push((format!("{selector}._domainkey.example.org"), "silent"));
+        }
+        let records: Vec<_> = zone.iter().map(|(name, text)| (&**name, *text)).collect();
+        let resolver = answering(|name| {
+            let policy = Some("v=DMARC1; p=reject".to_owned());
+            (name == "_dmarc.example.org").then_some((Duration::from_secs(1), policy))
+        });
+        let auth = Auth::with_cache(resolver.await, SMALL, 1, Zone::new(&records)).unwrap();
+        let stored = stored(message.as_bytes()).await;
+        let envelope = envelope("", "x");
+        let mut took = Took::default();
+        let verdicts = fast(auth.verify(&stored, RECEIVED.len(), &envelope, &mut took)).await;
+        assert_eq!(names(&verdicts), ["GRAY", "PROCESSING_FAILED", "FAIL"]);
+        assert_eq!(took.codes(), ["dns_timeout", "dkim_deadline"]);
+        assert!(took.dmarc >= Some(1_000));
+        // DKIM's time is its signatures', 7 s from the start, not the time SPF had (none here).
+        assert!(took.dkim >= Some(super::SIGNED.as_millis() as u64 - 100));
+    }
+    #[tokio::test]
+    async fn a_relaxed_candidate_has_the_time_left_after_a_slow_policy() {
+        // SPF takes its whole 4 s, and the policy's walk of a long From name takes 4 s more, each answer late and with
+        // no time to live: the signature of another name of the organisation is checked after the signatures' 7 s, and
+        // the policy isn't asked for again.
+        let key = Key::new();
+        let from = MESSAGE.replace("ann@example.org", "ann@one.two.example.org");
+        let message = key.sign("mail.example.org", SIGNED, &from);
+        let chain: Vec<_> = (0..17).map(|n| format!("{n}.slow.example")).collect();
+        let policies = [
+            "one.two.example.org",
+            "two.example.org",
+            "example.org",
+            "org",
+        ];
+        let policies = policies.map(|name| format!("_dmarc.{name}"));
+        let mut records: Vec<_> = chain
+            .iter()
+            .chain(&policies)
+            .map(|name| (name.as_str(), "silent"))
+            .collect();
+        records.push(("s._domainkey.mail.example.org", &key.record));
+        let resolver = answering(|name| {
+            if name.ends_with(".slow.example") {
+                let (n, _) = name.split_once('.')?;
+                let next = n.parse::<u32>().ok()? + 1;
+                let include = format!("v=spf1 include:{next}.slow.example -all");
+                return Some((Duration::from_millis(900), Some(include)));
+            }
+            let late = Duration::from_millis(1_000);
+            match name {
+                "_dmarc.example.org" => Some((late, Some("v=DMARC1; p=reject".to_owned()))),
+                _ if name.starts_with("_dmarc.") => Some((late, None)),
+                _ => None,
+            }
+        });
+        let auth = Auth::with_cache(resolver.await, SMALL, 1, Zone::new(&records)).unwrap();
+        let stored = stored(message.as_bytes()).await;
+        let envelope = envelope("bounce@0.slow.example", "x");
+        let mut took = Took::default();
+        let verdicts = fast(auth.verify(&stored, RECEIVED.len(), &envelope, &mut took)).await;
+        assert_eq!(names(&verdicts), ["PROCESSING_FAILED", "GRAY", "PASS"]);
+        assert_eq!(took.codes(), ["spf_deadline"]);
+        assert!(took.dmarc >= Some(4_000));
+    }
+    #[tokio::test]
+    async fn a_relaxed_candidate_that_is_its_own_organisation_does_not_end_the_search() {
+        // Two valid signatures of names under the From domain, under p=reject: the first's name is its own organisation
+        // (psd=n), the second's aligns. Only the second passes DMARC.
+        let key = Key::new();
+        let message = key.sign("b.example.org", SIGNED, MESSAGE);
+        let message = key.sign("a.example.org", SIGNED, &message);
+        let records = [
+            REJECT,
+            ("_dmarc.a.example.org", "v=DMARC1; p=none; psd=n"),
+            ("s._domainkey.a.example.org", key.record.as_str()),
+            ("s._domainkey.b.example.org", key.record.as_str()),
+        ];
+        assert_eq!(check(&records, &message).await, ["GRAY", "GRAY", "PASS"]);
+        // The first alone fails.
+        let first = key.sign("a.example.org", SIGNED, MESSAGE);
+        assert_eq!(check(&records, &first).await, ["GRAY", "GRAY", "FAIL"]);
+    }
+    #[tokio::test]
+    async fn one_network_holds_only_its_share_of_the_budget() {
+        // A host of four check slots, of which a network may hold three, and so three quarters of the budget. A burst
+        // from one network, each message larger than that and held in its key lookup, waits for that share; another
+        // network's message is verified beside it at once.
+        let key = Key::new();
+        let body = "x".repeat(SMALL as usize) + "\r\n";
+        let large = key.sign("example.org", SIGNED, &(MESSAGE.to_owned() + &body));
+        let large = large.replace("s=s;", "s=t;");
+        let zone = Zone::new(&[(KEY, &key.record), ("t._domainkey.example.org", "silent")]);
+        let (_socket, auth) = shared(zone, SMALL, 4);
+        let (auth, large) = (Arc::new(auth), Arc::new(stored(large.as_bytes()).await));
+        let small = stored(key.sign("example.org", SIGNED, MESSAGE).as_bytes()).await;
+        let clock = still();
+        let burst: Vec<_> = (1..=4)
+            .map(|host| {
+                let (auth, large) = (auth.clone(), large.clone());
+                tokio::spawn(async move {
+                    let envelope = envelope_at(&format!("203.0.113.{host}"), "", "x");
+                    let mut took = Took::default();
+                    let verdicts = auth.verify(&large, RECEIVED.len(), &envelope, &mut took);
+                    (verdicts.await, took)
+                })
+            })
+            .collect();
+        until(|| auth.budget.available_permits() < SMALL as usize).await;
+        really(Duration::from_millis(100)).await;
+        assert_eq!(auth.budget.available_permits(), SMALL as usize / 4);
+        // It waits for none of the burst's lookups: the clock stands still.
+        let other = envelope_at("198.51.100.1", "", "x");
+        let verdicts =
+            within(auth.verify(&small, RECEIVED.len(), &other, &mut Took::default())).await;
+        assert_eq!(names(&verdicts), ["GRAY", "PASS", "GRAY"]);
+        drop(clock);
+        // The burst's own messages are held to their share: those that waited past the time for reading say so.
+        let burst = fast(futures_util::future::join_all(burst)).await;
+        let burst: Vec<_> = burst.into_iter().map(Result::unwrap).collect();
+        assert!(
+            burst
+                .iter()
+                .all(|(verdicts, _)| names(verdicts)[1] == "PROCESSING_FAILED")
+        );
+        let waited = |(_, took): &&(Verdicts, Took)| took.codes() == ["auth_bytes_net"];
+        assert!(burst.iter().filter(waited).count() >= 2);
+        assert_eq!(auth.budget.available_permits(), SMALL as usize);
     }
     #[tokio::test]
     async fn a_message_that_cannot_be_read_gives_its_share_back() {
@@ -1857,23 +2573,197 @@ pub mod tests {
         // More than the file holds.
         stored.size += 1;
         let envelope = envelope("ann@example.org", "x");
-        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        let mut took = Took::default();
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope, &mut took)
+            .await;
         let expected = ["PASS", "PROCESSING_FAILED", "PROCESSING_FAILED"];
         assert_eq!(names(&verdicts), expected);
+        assert_eq!(took.codes(), ["auth_read"]);
         assert_eq!(auth.budget.available_permits(), SMALL as usize);
     }
     #[tokio::test(start_paused = true)]
-    async fn the_wait_for_the_budget_ends_with_the_verification() {
-        let (_socket, auth) = auth(Zone::new(&[SPF_OK, REJECT]), SMALL);
-        let stored = stored(MESSAGE.as_bytes()).await;
-        let all = auth.budget.acquire_many(SMALL).await.unwrap();
-        let started = Instant::now();
+    async fn the_wait_for_the_budget_ends_with_the_time_for_reading() {
+        // The address's part is held, or its network's, or the whole budget: each says which it waited for.
+        for (held, cause) in [
+            (0, "auth_bytes_ip"),
+            (1, "auth_bytes_net"),
+            (2, "auth_bytes_global"),
+        ] {
+            let (_socket, auth) = shared(Zone::new(&[SPF_OK, REJECT]), SMALL, 4);
+            let stored = stored(MESSAGE.as_bytes()).await;
+            let (address, network) = auth.shares.of("192.0.2.1".parse().unwrap());
+            let place = [address, network, auth.budget.clone()][held].clone();
+            let size = place.available_permits() as u32;
+            let all = place.acquire_many_owned(size).await.unwrap();
+            let started = Instant::now();
+            let envelope = envelope("ann@example.org", "x");
+            let mut took = Took::default();
+            let verdicts = auth
+                .verify(&stored, RECEIVED.len(), &envelope, &mut took)
+                .await;
+            let expected = ["PASS", "PROCESSING_FAILED", "PROCESSING_FAILED"];
+            assert_eq!(names(&verdicts), expected);
+            assert_eq!(took.codes(), [cause]);
+            assert!(started.elapsed() >= READ && started.elapsed() < TOTAL);
+            // The time it waited is DKIM's.
+            assert!(took.dkim >= Some(READ.as_millis() as u64) && took.dmarc.is_none());
+            drop(all);
+            assert_eq!(auth.budget.available_permits(), SMALL as usize);
+        }
+    }
+    #[tokio::test]
+    async fn a_verification_cut_off_keeps_what_it_took() {
+        // SPF has ended and DKIM is waiting for a key when the verification is cut off: SPF keeps its time, DKIM has the
+        // time it had, and the policy wasn't reached.
+        let key = Key::new();
+        let message = key.sign("example.org", SIGNED, MESSAGE);
+        let (_socket, auth) = auth(Zone::new(&[SPF_OK, (KEY, "silent")]), SMALL);
+        let stored = stored(message.as_bytes()).await;
         let envelope = envelope("ann@example.org", "x");
-        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
-        let expected = ["PASS", "PROCESSING_FAILED", "PROCESSING_FAILED"];
-        assert_eq!(names(&verdicts), expected);
-        assert!(started.elapsed() >= TOTAL && started.elapsed() < TOTAL * 2);
-        drop(all);
-        assert_eq!(auth.budget.available_permits(), SMALL as usize);
+        let mut took = Took::default();
+        let verify = auth.verify(&stored, RECEIVED.len(), &envelope, &mut took);
+        assert!(fast(timeout(Duration::from_secs(2), verify)).await.is_err());
+        took.settle();
+        assert!(took.spf < Some(1_000) && took.spf.is_some());
+        assert!(took.dkim >= Some(1_900));
+        assert_eq!(took.dmarc, None);
+    }
+    #[tokio::test]
+    async fn a_read_that_ended_keeps_its_time_and_cause_when_spf_is_cut_off() {
+        // SPF waits on a resolver that never answers; the reading ends at once, or fails at once; then the verification
+        // is cut off (the scan has decided). DKIM's time is the reading's, not SPF's wait, and a failed reading says so.
+        let key = Key::new();
+        let message = key.sign("example.org", SIGNED, MESSAGE);
+        for unreadable in [false, true] {
+            let zone = Zone::new(&[("example.org", "silent"), (KEY, "silent")]);
+            let (_socket, auth) = auth(zone, SMALL);
+            let mut stored = stored(message.as_bytes()).await;
+            if unreadable {
+                stored.size += 1;
+            }
+            let envelope = envelope("ann@example.org", "x");
+            let mut took = Took::default();
+            let verify = auth.verify(&stored, RECEIVED.len(), &envelope, &mut took);
+            assert!(fast(timeout(Duration::from_secs(2), verify)).await.is_err());
+            took.settle();
+            assert!(took.dkim < Some(1_000), "{took:?}");
+            let causes: &[&str] = if unreadable { &["auth_read"] } else { &[] };
+            assert_eq!(took.codes(), causes);
+        }
+    }
+    #[tokio::test]
+    async fn dns_error_is_a_dns_error_only() {
+        // The verification's own work fails on a matching signature, under p=reject: not evaluated, and no DNS error.
+        let key = Key::new();
+        let message = key.sign("example.org", SIGNED, MESSAGE);
+        let (_socket, auth) = auth(Zone::new(&[(KEY, &key.record), REJECT]), SMALL);
+        auth.work.1.store(true, Relaxed);
+        let stored = stored(message.as_bytes()).await;
+        let mut took = Took::default();
+        let envelope = envelope("ann@example.org", "x");
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope, &mut took)
+            .await;
+        assert_eq!(names(&verdicts)[1..], ["PROCESSING_FAILED"; 2]);
+        assert_eq!(took.codes(), ["dkim_worker"]);
+    }
+    #[test]
+    fn work_not_started_when_its_check_is_dropped_never_starts() {
+        // One blocking thread, kept busy while a check waits for it; the check is dropped, as when the scan decides.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let key = Key::new();
+            let message = key.sign("example.org", SIGNED, MESSAGE);
+            let (_socket, auth) = auth(Zone::new(&[(KEY, &key.record)]), SMALL);
+            let stored = stored(message.as_bytes()).await;
+            let waiting = AtomicU8::new(0);
+            let peer = "192.0.2.1".parse().unwrap();
+            let read = auth.read(&stored, RECEIVED.len(), peer, &waiting);
+            let message = Arc::new(read.await.ok().flatten().unwrap());
+            let signature = message.head.matching[0].clone();
+            let (busy, free) = std::sync::mpsc::channel::<()>();
+            let blocker = spawn_blocking(move || free.recv());
+            let auth = Arc::new(auth);
+            let check = {
+                let (auth, message) = (auth.clone(), message.clone());
+                let by = Instant::now() + Duration::from_secs(5);
+                tokio::spawn(async move { auth.check(&message, &signature, by).await })
+            };
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!check.is_finished());
+            check.abort();
+            assert!(check.await.unwrap_err().is_cancelled());
+            drop(busy);
+            blocker.await.unwrap().ok();
+            // Anything queued before this has run by the time it has.
+            spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(auth.work.0.load(Relaxed), 0);
+        });
+    }
+    #[test]
+    fn a_signature_is_not_checked_past_its_time() {
+        // One blocking thread, so that a verification can be kept from starting.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let key = Key::new();
+            let message = key.sign("example.org", SIGNED, MESSAGE);
+            let zone = Zone::new(&[(KEY, &key.record), ("t._domainkey.example.org", "silent")]);
+            let (_socket, auth) = auth(zone, SMALL);
+            let stored = stored(message.as_bytes()).await;
+            let peer = "192.0.2.1".parse().unwrap();
+            let waiting = AtomicU8::new(0);
+            let read = auth.read(&stored, RECEIVED.len(), peer, &waiting);
+            let message = Arc::new(read.await.ok().flatten().unwrap());
+            let signature = message.head.matching[0].clone();
+            let mut silent = signature.clone();
+            silent.s = "t".into();
+            // Its time is over: no key is asked for, at hand or not.
+            for signature in [&signature, &silent] {
+                let asked = auth.cache.1.load(Relaxed);
+                let outcome = auth.check(&message, signature, Instant::now()).await;
+                assert_eq!((outcome, auth.cache.1.load(Relaxed)), (Outcome::Cut, asked));
+            }
+            // A verification that can't start in time is given up on, and never starts.
+            let (busy, free) = std::sync::mpsc::channel::<()>();
+            let blocker = spawn_blocking(move || free.recv());
+            let auth = Arc::new(auth);
+            let check = {
+                let (auth, message) = (auth.clone(), message.clone());
+                let by = Instant::now() + Duration::from_secs(1);
+                tokio::spawn(async move { auth.check(&message, &signature, by).await })
+            };
+            // It has its key, and its work waits for the one thread.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!check.is_finished());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(check.is_finished());
+            assert_eq!(check.await.unwrap(), Outcome::Cut);
+            drop(busy);
+            blocker.await.unwrap().ok();
+        });
+    }
+    #[tokio::test]
+    async fn a_verification_that_breaks_is_not_a_verdict_on_the_signature() {
+        let broken = spawn_blocking(|| -> Vec<(Signature, DkimResult)> { panic!("broken") });
+        assert_eq!(outcome_of(broken.await), Outcome::Broken);
+        assert_eq!(outcome_of(Ok(vec![])), Outcome::Fail);
     }
 }

@@ -62,9 +62,9 @@ export const emailFields: Record<string, Field> = {
   images: list('Image attachments.', attachment),
   auth: o('Sender authentication from SES.', {
     fromVerified: b('True when DMARC-aligned SPF or DKIM authenticates the From domain.'),
-    spf: s('pass, fail, gray or none.'),
-    dkim: s('pass, fail, gray or none.'),
-    dmarc: s('pass, fail, gray or none.'),
+    spf: s('pass, fail, gray, processing_failed (not evaluated) or none.'),
+    dkim: s('pass, fail, gray, processing_failed (not evaluated) or none.'),
+    dmarc: s('pass, fail, gray, processing_failed (not evaluated) or none.'),
   }),
   spam: o('Spam verdict.', { ses: s('SES spam verdict: pass, fail, gray or none.'), junk: b(`True when ${productName} already marked it junk.`), reason: s('Why it is junk.', true) }),
   flags: o('Message traits.', {
@@ -287,6 +287,10 @@ export function ritualCompletions(workspace: RitualWorkspace): Completion[] {
 }
 
 export type RitualTemplate = { id: string; name: string; description: string; needs?: EndpointType; source: (endpoint?: string) => string };
+/** Junk failed DMARC: a verdict that wasn't evaluated (processing_failed) may be a failure, so it is junk too. Until
+ *  it was, the rule junked a failure only (JUNK_DMARC_EARLIER). */
+const JUNK_DMARC = 'if (email.auth.dmarc === "fail") junk("DMARC failed")\nelse if (email.auth.dmarc === "processing_failed") junk("DMARC not evaluated")';
+const JUNK_DMARC_EARLIER = 'if (email.auth.dmarc === "fail") junk("DMARC failed")';
 const wrap = (body: string) => `export default function route(email, ctx) {\n${body.trim().split('\n').map(line => (line ? '  ' + line : line)).join('\n')}\n}\n`;
 /** Starting points. Each one compiles; endpoint templates take the name of an endpoint of the right type. */
 export const ritualTemplates: RitualTemplate[] = [
@@ -353,9 +357,8 @@ if (lists.has("vip", email.from.address)) {
   },
   {
     id: 'junk-failed-dmarc', name: 'Junk failed DMARC',
-    description: 'Store mail whose From domain failed DMARC as junk.',
-    source: () => wrap(`
-if (email.auth.dmarc === "fail") junk("DMARC failed")`),
+    description: 'Store mail whose From domain failed DMARC, or wasn’t evaluated for it, as junk.',
+    source: () => wrap(JUNK_DMARC),
   },
 ];
 
@@ -495,10 +498,10 @@ export const ritualRecipes: RitualRecipe[] = [
   },
   {
     id: 'junk-failed-dmarc', group: 'junk', name: 'Junk failed DMARC', stage: 0, decisions: false,
-    description: 'Mail that fakes its sender’s domain is kept as junk.',
+    description: 'Mail that fakes its sender’s domain, or whose DMARC wasn’t evaluated, is kept as junk.',
     sentence: 'Junk mail that fails DMARC',
     fields: [],
-    source: () => wrap(`if (email.auth.dmarc === "fail") junk("DMARC failed")`),
+    source: () => wrap(JUNK_DMARC),
   },
   {
     id: 'label-by-meaning', group: 'ai', name: 'Label by meaning', stage: 2, decisions: true,
@@ -524,9 +527,11 @@ const ENDPOINT_FIELD: Partial<Record<RecipeFieldType, { types: EndpointType[]; n
 const SENDER_ENTRY = /^(?:[^\s@"\\]{1,64})?@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 export type BuiltRecipe = { ok: true; recipe: RitualRecipe; params: RecipeParams; source: string } | { ok: false; field: string; message: string };
 /** Whether a stored source is what a recipe writes. AI recipes wrote omens(…), the earlier name of decisions(…), until
- *  the rename; a rule saved then keeps its recipe. */
+ *  the rename, and Junk failed DMARC junked a failure only until it junked a verdict that wasn't evaluated too; a rule
+ *  saved then keeps its recipe (and its script, which is the workspace's: it isn't rewritten). */
+const EARLIER: [now: string, then: string][] = [['const asks = decisions(', 'const asks = omens('], [JUNK_DMARC.split('\n').join('\n  '), JUNK_DMARC_EARLIER]];
 export const recipeWrote = (built: { source: string }, source: string) =>
-  source === built.source || source === built.source.replace('const asks = decisions(', 'const asks = omens(');
+  source === built.source || EARLIER.some(([now, then]) => built.source.includes(now) && source === built.source.replace(now, then));
 /**
  * Checks a recipe's parameters and writes its script. `kind` says what type an endpoint name has in this workspace
  * (undefined when there is none). Parameters come back normalized: trimmed, lowercased where it matters, deduplicated.

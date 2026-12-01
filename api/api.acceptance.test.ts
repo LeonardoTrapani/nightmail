@@ -1343,6 +1343,33 @@ test('rules: compiler diagnostics, linear regex, plain scores and atomic step/ou
   const dts=ritualTypings({endpoints:[{name:'billing',type:'slack',status:'ready'},{name:'support-hook',type:'webhook',status:'ready'}],inboxes:['support'],lists:['vip']});assert.match(dts,/billing\(message: \{ text: string \}\): void/);assert.match(dts,/"support-hook"\(payload\?: Record<string, unknown>\): void/);assert.match(dts,/deliver\(key: "support"\)/);assert.match(dts,/has\(list: "vip", value: string\)/);assert.match(dts,/declare function decisions</);assert.match(dts,/@deprecated The earlier name for decisions\(\)[^\n]*\ndeclare function omens</);
   for(const r of [runRitual(ir,{subject:'news',text:'x'.repeat(65537)},{},{}),runRitual(ir,{subject:'news',text:'hi'},{},{},{},2)]){assert.ok(r.error);assert.deepEqual(r.intents,[])}
 });
+test('forwards and the DMARC preset: a DMARC verdict that was not evaluated is not a pass, for SES and our own MX alike',async()=>{
+  // Forwarding is decided at ingest for mail from either, from these verdicts, and again when a forward is sent. GRAY (no
+  // policy, or one that asks for nothing) and no verdict at all are forwarded: only a failure and a verdict that wasn't
+  // evaluated aren't.
+  const {forwardEligibility}=await import('./src/mailbox/ingest/pipeline.js'),{dmarcForwardable}=await import('./src/mailbox/ingest/receipts.js');
+  const ses='0100018c4f2b7a1e-1f2e3d4c-5b6a-7980-a1b2-c3d4e5f60718-000000',mx='mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W';
+  const clean={status:'received',automated:false,spam:false,verdicts:{spf:'PASS',dkim:'PASS',dmarc:'PASS',spam:'PASS',virus:'PASS'}};
+  for(const receipt of [ses,mx]){
+    const forwards=(dmarc:string|undefined)=>forwardEligibility({...clean,sesMessageId:receipt,verdicts:{...clean.verdicts,dmarc}},['from','subject']);
+    assert.deepEqual(['PASS','GRAY','NONE',undefined,'FAIL','PROCESSING_FAILED'].map(forwards),[true,true,true,true,false,false],receipt);
+  }
+  // The one switch: all receiving (as built), or our own mail server's only. The source is the receipt's ID.
+  const by=(dmarc:string,scope:'all'|'own-mx')=>[ses,mx].map(receipt=>dmarcForwardable(dmarc,receipt,scope));
+  assert.deepEqual([by('PROCESSING_FAILED','all'),by('PROCESSING_FAILED','own-mx')],[[false,false],[true,false]]);
+  for(const scope of ['all','own-mx'] as const)assert.deepEqual([by('GRAY',scope),by('FAIL',scope)],[[true,true],[false,false]],scope);
+  // The preset junks a failure and a verdict that wasn't evaluated, each with its own reason, as a template and as a recipe.
+  const {compileRitual,runRitual}=await import('./src/rituals/engine.js'),{ritualTemplates,buildRecipe,recipeWrote}=await import('./src/ritual-schema.js');
+  const recipe=buildRecipe('junk-failed-dmarc',{},()=>undefined);assert.ok(recipe.ok);
+  for(const source of [ritualTemplates.find(t=>t.id==='junk-failed-dmarc')!.source(),recipe.source]){
+    const ir=compileRitual(source),junk=(dmarc:string)=>runRitual(ir,{auth:{dmarc}},{},{}).intents.filter(i=>i.op==='junk').map(i=>i.value);
+    assert.deepEqual(['pass','gray','none','fail','processing_failed'].map(junk),[[],[],[],['DMARC failed'],['DMARC not evaluated']]);
+  }
+  // A rule saved from the recipe before keeps its recipe, and its own script.
+  const earlier='export default function route(email, ctx) {\n  if (email.auth.dmarc === "fail") junk("DMARC failed")\n}\n';
+  assert.ok(recipeWrote(recipe,earlier)&&recipeWrote(recipe,recipe.source));
+  assert.ok(!recipeWrote(recipe,earlier.replace('"fail"','"gray"')));
+});
 test('rules: microbenchmarks (CPU per message, warm IR)',{skip:!BENCH},async t=>{
   const {compileRitual,runRitual}=await import('./src/rituals/engine.js');const email={subject:'Refund for my order',from:{address:'sender@example.invalid'},text:'Refund requested. '.repeat(40)},ctx={recipient:'team@example.invalid'};
   for(const [name,s] of Object.entries({predicate:'if(email.subject.includes("Refund")) label("refund")',webhook:'endpoints.team({from:email.from.address,subject:email.subject,snippet:text.snippet(email.text,200)})',regex:'if(/refund/i.test(email.text)) label("urgent")'})){const ir=compileRitual(`export default function route(email,ctx){${s}}`);const run=()=>runRitual(ir,email,ctx,{});for(let i=0;i<2000;i++)run();const start=process.cpuUsage();for(let i=0;i<30000;i++)run();const cpu=process.cpuUsage(start);const result=run();assert.ok(!result.error&&result.steps<5000);t.diagnostic(`${name}: ${((cpu.user+cpu.system)/30000).toFixed(2)} CPU µs/message, ${result.steps} steps`)}
@@ -49210,6 +49237,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([nobody.subject, nobody.from_address, nobody.verified], ['No author', 'sender@example.org', false]);
       const unfinished = await deliver({ verdicts: { ...verdicts, spf: 'PROCESSING_FAILED', dkim: 'PROCESSING_FAILED', dmarc: 'PROCESSING_FAILED' } });
       assert.deepEqual([unfinished.verified, unfinished.spam, unfinished.verdicts.dmarc], [false, false, 'PROCESSING_FAILED']);
+      // Not evaluated isn't forwarded; a sender without a DMARC policy (GRAY) is, as from SES.
+      const gray = await deliver({ verdicts: { ...verdicts, dkim: 'GRAY', dmarc: 'GRAY' } });
+      assert.deepEqual([unfinished.verdicts.forwardEligible, gray.verdicts.forwardEligible, gray.verdicts.dmarc], [false, true, 'GRAY']);
       // 100 recipients and 8 From values at their longest, full of characters JSON escapes.
       const longest = f.stage(mxMessage(to), Array.from({ length: 100 }, (_, i) => { const tail = `${i}@${f.host}`; return '"'.repeat(320 - tail.length) + tail; }));
       longest.headers = { from: Array(8).fill('"'.repeat(998)), subject: '"'.repeat(998), messageId: '"'.repeat(998) };
@@ -51019,6 +51049,35 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
         // Within one workspace, a forward to one of its own receiving hosts is refused when it is made.
         error(await local('POST','/v1/endpoints',{type:'forward',name:'self',address:'back@receive.example',from:box.id}),422,'FORWARD_LOOP');
+      });
+      await t.test('forwards: mail without a DMARC policy (GRAY, or no verdict) is forwarded; one whose DMARC failed or was not evaluated is not, also when its forward was queued before; a forward already sent is redelivered as before',async()=>{
+        const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
+        const ingest=async(mid:string,status:string|undefined)=>{
+          raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\nSubject: DMARC ${status}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`));
+          await submit(mid,['whole@receive.example'],'Mail',{...cleanScans,...status?{dmarcVerdict:{status}}:{}});await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
+          return (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+        };
+        for(const [status,forwarded] of [['GRAY',true],[undefined,true],['FAIL',false],['PROCESSING_FAILED',false]] as const){
+          const mid='fwd-dmarc-'+String(status).toLowerCase(),m=await ingest(mid,status);
+          assert.equal(m.verdicts.forwardEligible,forwarded,mid);
+          assert.equal((await forwardDelivery(hookId,m.id)).status,forwarded?'delivered':'failed',mid);
+        }
+        // Stored as forwardable before the rule changed, and its forward sent after: the verdict is read again.
+        const early=await ingest('fwd-dmarc-early','GRAY');
+        await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE id=$1",[early.id]);
+        assert.deepEqual(await forwardDelivery(hookId,early.id),{status:'failed',last_error:'FORWARD_BLOCKED',routed:true});
+        // A forward sent before the rule changed and redelivered after it answers as before: delivered, nothing sent again.
+        const sent=await ingest('fwd-dmarc-sent','GRAY');
+        assert.equal((await forwardDelivery(hookId,sent.id)).status,'delivered');
+        await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE id=$1",[sent.id]);
+        // Requeued as a redelivery requeues it (endpoints.ts requeue), without the charge the fixture's workspace has used up.
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');
+        const again=(await db.query(`UPDATE mailbox_webhook_deliveries SET last_redelivery_at=now(),status='pending',generation=generation+1,last_error=NULL,updated_at=now()
+          WHERE webhook_id=$1 AND payload->>'messageId'=$2 AND status='delivered' RETURNING id,generation`,[hookId,sent.id])).rows[0];
+        await db.query("DELETE FROM mail_action_attempts WHERE delivery_id=$1 AND state='delivered'",[again.id]);
+        await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:again.id,generation:again.generation},{id:unique('job'),workspaceId:wid,attempts:1}).catch(()=>{});
+        assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[again.id])).rows[0],{status:'delivered',last_error:null});
+        assert.equal((await db.query('SELECT FROM mail_forward_once WHERE message_id=$1',[sent.id])).rowCount,1);
       });
       await t.test('forwards: attachments go along up to one message’s limits (100 files, 25 MiB); the rest are named in the forward',async it=>{
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
