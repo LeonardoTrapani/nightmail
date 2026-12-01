@@ -31351,8 +31351,8 @@ async function queryBudget(t:TestContext,db:pg.Client,{writeVolume=true}={}){
     CREATE FUNCTION pg_temp.measure_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
       INSERT INTO write_meter VALUES(CASE WHEN current_query() LIKE '%attempt-start:%' OR current_query() LIKE '%AS eligibility%' OR current_query() LIKE '%eligibility AS MATERIALIZED%' THEN 'claim'
       WHEN current_query() LIKE '%simulated_callbacks AS%' THEN 'result' ELSE 'other' END,pg_column_size(NEW));RETURN NULL;END $$;
-    DO $$ DECLARE r record; BEGIN FOR r IN SELECT relname FROM pg_stat_user_tables WHERE schemaname='public' ORDER BY relname LOOP
-      EXECUTE format('CREATE TRIGGER meter AFTER INSERT OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION pg_temp.measure_write()',r.relname); END LOOP;END $$`);
+    DO $$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename LOOP
+      EXECUTE format('CREATE TRIGGER meter AFTER INSERT OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION pg_temp.measure_write()',r.tablename); END LOOP;END $$`);
   return async <T>(label:string,work:()=>Promise<T>,max?:number)=>{
     if(writeVolume) await db.query('TRUNCATE write_meter');const q=t.mock.method(db,'query');let value:T;
     try{value=await work();}finally{q.mock.restore();}
@@ -50476,7 +50476,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const slot of ['A', 'B'] as const) assert.equal((await f.pull(slot)).status, 200);
       const network = ok(await f.start({ kind: 'network', network: '198.51.100.0/24', connections: 2 }), 201);
       const domain = ok(await f.start({ kind: 'domain', domain: 'Deferred.Example' }), 201);
-      error(await f.start({ kind: 'claims' }), 409, 'MX_CLAIMS_UNAVAILABLE');
       assert.deepEqual([network, domain].map(l => [l.kind, l.target, l.connections, l.inForce]), [['network', '198.51.100.0/24', 2, true], ['domain', 'deferred.example', null, true]]);
       assert.equal(domain.version, network.version + 1, 'Each start takes the next version.');
       // Both slots receive the active network and domain rules with their remaining TTL.
@@ -50507,6 +50506,209 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const logged = lines.filter(line => line.code === 'MX_LEVER');
       assert.deepEqual(logged.map(line => [line.action, line.kind, line.reason]), [['start', 'network', 'drill'], ['start', 'domain', 'drill'], ['end', 'network', 'drill']]);
       assert.doesNotMatch(JSON.stringify(lines), /198\.51\.100|deferred\.example|Drill of the own/);
+    });
+  });
+  test('own MX: a claims start and end leave both signed gateway versions and rules unchanged', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      const listed = async () => ok(await local('GET', '/v1/operator/mx/levers')).version;
+      const check = async (expected: number, domains: string[]) => {
+        for (const slot of ['A', 'B'] as const) {
+          // A report describes the caller, not the authoritative version on the response.
+          const pull = await f.pull(slot, { applied: slot === 'A' ? expected + 100 : null });
+          assert.equal(pull.signature, pull.signed(pull.headers));
+          assert.equal(pull.body.version, expected, slot + ' signed gateway version');
+          assert.deepEqual(pull.body.rules.map(({ expiresInMs, ...rule }: Json) => rule),
+            domains.map(domain => ({ kind: 'domain', domain })), slot + ' effective rules');
+        }
+        assert.equal(ok(await local('GET', '/v1/operator/health')).mxControls.version, expected, 'Health compares slot reports to the gateway version');
+      };
+      const before = await listed();
+      await check(before, []);
+      const rule = ok(await f.start({ kind: 'domain', domain: 'deferred.example' }), 201);
+      assert.ok(rule.version > before);
+      await check(rule.version, ['deferred.example']);
+      const pause = ok(await f.start({ kind: 'claims' }), 201);
+      assert.ok(pause.version > rule.version);
+      assert.equal(await listed(), pause.version);
+      await check(rule.version, ['deferred.example']);
+      ok(await f.end(pause.id));
+      const pauseEnd = await listed();
+      assert.ok(pauseEnd > pause.version);
+      await check(rule.version, ['deferred.example']);
+      ok(await f.end(rule.id));
+      const ruleEnd = await listed();
+      assert.ok(ruleEnd > pauseEnd);
+      await check(ruleEnd, []);
+    });
+  });
+  // Observe the wait itself from the holder. An end which answers before requesting this lock
+  // is the other expected outcome; both checks are bounded by fixtureDatabase's statement timeout.
+  async function blocksLeverRequest(holder: pg.Client, waiter: number, answered = () => false) {
+    for (const until = Date.now() + 2500; Date.now() < until;) {
+      if ((await holder.query('SELECT pg_backend_pid()=ANY(pg_blocking_pids($1)) AS blocked', [waiter])).rows[0].blocked) return true;
+      if (answered()) return false;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('Lever request neither answered nor reached the expected lock');
+  }
+  test('own MX: claims capacity counts expiry after waiting for the reservation fence', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      const holder = await fixtureDatabase(t);
+      const pid = (await db.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const last = unique('expiring-lever');
+      // The waiting writer already sees 199 active rows. Hold a compatible reservation lock while
+      // its 200th row expires. The holder commits the exact expiry before releasing the writer.
+      await db.query(`INSERT INTO mx_levers(id,kind,target,code,created_by,expires_at)
+        SELECT 'capacity-'||n,'domain','fixture.example','drill','fixture',now()+interval '1 hour' FROM generate_series(1,199) n`);
+      cleanup(t, async () => { await holder.query('DELETE FROM mx_levers WHERE id=$1', [last]); });
+      await holder.query(`INSERT INTO mx_levers(id,kind,target,code,created_by,expires_at)
+        VALUES ($1,'domain','fixture.example','drill','fixture',clock_timestamp()+interval '1 hour')`, [last]);
+      const start = () => f.start({ kind: 'claims' });
+      error(await start(), 409, 'MX_LEVER_LIMIT');
+      let pending: Promise<Reply> | undefined;
+      await holder.query('BEGIN');
+      try {
+        await holder.query('SELECT id FROM mx_claim_reservation_fence WHERE id=1 FOR SHARE');
+        pending = start();
+        void pending.catch(() => {});
+        assert.ok(await blocksLeverRequest(holder, pid), 'claims start waited on the reservation fence');
+        await holder.query('UPDATE mx_levers SET expires_at=clock_timestamp() WHERE id=$1', [last]);
+      } finally { await holder.query('COMMIT'); if (pending) await pending; }
+      const pause = ok(await pending!, 201);
+      assert.equal(Date.parse(pause.expiresAt) - Date.parse(pause.createdAt), 600_000);
+      error(await start(), 409, 'MX_LEVER_LIMIT');
+    });
+  });
+  test('own MX: an end already expired at the mutation lock does not queue on the reservation fence', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      const change = await fixtureDatabase(t), reservation = await fixtureDatabase(t);
+      const pid = (await db.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const pause = unique('expires-before-fence');
+      cleanup(t, async () => { await change.query('DELETE FROM mx_levers WHERE id=$1', [pause]); });
+      await change.query(`INSERT INTO mx_levers(id,kind,code,created_by,expires_at)
+        VALUES($1,'claims','drill','fixture',clock_timestamp()+interval '1 hour')`, [pause]);
+      let pending: Promise<Reply> | undefined, answered = false;
+      await reservation.query('BEGIN');
+      try {
+        await reservation.query('SELECT id FROM mx_claim_reservation_fence WHERE id=1 FOR SHARE');
+        await change.query('BEGIN');
+        try {
+          await change.query("SELECT pg_advisory_xact_lock(hashtextextended('mx_levers:drain',0))");
+          pending = f.end(pause).finally(() => { answered = true; });
+          void pending.catch(() => {});
+          assert.ok(await blocksLeverRequest(change, pid), 'end waited for the mutation lock');
+          await change.query('UPDATE mx_levers SET expires_at=clock_timestamp() WHERE id=$1', [pause]);
+        } finally { await change.query('COMMIT'); }
+        assert.equal(await blocksLeverRequest(reservation, pid, () => answered), false, 'known-expired end queued on the reservation fence');
+        error(await pending!, 409, 'MX_LEVER_NOT_IN_FORCE');
+      } finally { await reservation.query('COMMIT'); if (pending) await pending; }
+      assert.deepEqual((await db.query('SELECT ended_at,ended_version FROM mx_levers WHERE id=$1', [pause])).rows, [{ ended_at: null, ended_version: null }]);
+    });
+  });
+  test('own MX: a claims pause refuses only new own-MX reservations in all three placement paths', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { wid } = await noticeFixture(runtime, db);
+      const { SESv2Client } = await import('@aws-sdk/client-sesv2');
+      const transport = t.mock.method(SESv2Client.prototype, 'send', async () => ({ DkimAttributes: { Tokens: ['one', 'two', 'three'], Status: 'PENDING' } }));
+      Object.assign(runtime.config, { liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, domainNsCheck: false });
+      const own = 'inbound.mx-fixture.example';
+      const counts = async () => (await db.query(`SELECT
+        (SELECT count(*) FROM domain_claims WHERE workspace_id=$1) AS claims,
+        (SELECT count(*) FROM operation_domains WHERE workspace_id=$1) AS domains,
+        (SELECT count(*) FROM jobs WHERE workspace_id=$1) AS jobs,
+        (SELECT count(*) FROM audit_events WHERE workspace_id=$1 AND action='domain.create') AS audits`, [wid])).rows[0];
+      const add = (name: string) => local('POST', '/v1/domains', { name });
+      for (const mode of ['single', 'regional', 'placed']) {
+        Object.assign(runtime.config, { regionalSending: mode !== 'single', trustedPool: mode === 'placed', receivingMx: own });
+        const name = unique('claim-' + mode) + '.example', off = unique('off-' + mode) + '.example';
+        const pause = unique('pause');
+        await db.query("INSERT INTO mx_levers(id,kind,code,created_by,expires_at) VALUES($1,'claims','drill','fixture',now()+interval '1 hour')", [pause]);
+        const before = await counts(), calls = transport.mock.callCount();
+        assert.equal(error(await add(name), 409, 'MX_CLAIMS_PAUSED').retryable, true);
+        assert.deepEqual(await counts(), before, mode + ' refused before reservation, job and success audit');
+        assert.equal(transport.mock.callCount(), calls, mode + ' refused before identity creation');
+        runtime.config.receivingMx = undefined;
+        const ordinary = ok(await add(off), 201);
+        assert.equal(ordinary.dns.find((r: Json) => r.purpose === 'receiving').value, `inbound-smtp.${ordinary.region}.amazonaws.com`);
+        await db.query('DELETE FROM mx_levers WHERE id=$1', [pause]);
+        runtime.config.receivingMx = own;
+        const resumed = ok(await add(name), 201);
+        assert.equal(resumed.dns.find((r: Json) => r.purpose === 'receiving').value, own);
+        assert.deepEqual((await db.query('SELECT name,mx_host FROM domain_claims WHERE workspace_id=$1 AND name=ANY($2) ORDER BY name', [wid, [name, off]])).rows,
+          [{ name, mx_host: own }, { name: off, mx_host: null }]);
+      }
+    });
+  });
+  test('own MX: overlapping claims pauses refuse until the last one ends or expires', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      Object.assign(runtime.config, { liveEnabled: true, receivingMx: 'inbound.fixture.example', domainNsCheck: false });
+      const { SESv2Client } = await import('@aws-sdk/client-sesv2');
+      t.mock.method(SESv2Client.prototype, 'send', async () => ({ DkimAttributes: { Status: 'PENDING' } }));
+      await f.operator('operator');
+      const name = unique('overlapping-pauses') + '.example', add = () => local('POST', '/v1/domains', { name });
+      const pause = async () => ok(await f.start({ kind: 'claims' }), 201);
+      const first = await pause(), second = await pause();
+      ok(await f.end(first.id));
+      error(await add(), 409, 'MX_CLAIMS_PAUSED');
+      await db.query("UPDATE mx_levers SET created_at=now()-interval '2 minutes',expires_at=now()-interval '1 second' WHERE id=$1", [second.id]);
+      error(await f.end(second.id), 409, 'MX_LEVER_NOT_IN_FORCE');
+      const resumed = ok(await add(), 201);
+      assert.equal(ok(await add(), 201).id, resumed.id);
+      assert.deepEqual((await db.query('SELECT mx_host FROM domain_claims WHERE workspace_id=$1 AND name=$2', [runtime.config.workspaceId, name])).rows,
+        [{ mx_host: runtime.config.receivingMx }]);
+      const third = await pause(), another = unique('ended-pause') + '.example';
+      error(await local('POST', '/v1/domains', { name: another }), 409, 'MX_CLAIMS_PAUSED');
+      ok(await f.end(third.id));
+      assert.equal((await local('POST', '/v1/domains', { name: another })).status, 201);
+    });
+  });
+  test('own MX: staff can replay a claims pause and its end without issuing a gateway rule or allowing a drain', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch), path = '/v1/operator/mx/levers';
+      const start = { kind: 'claims', minutes: 1440, code: 'drill', reason: 'Pause new receiving claims', ticketRef: 'fixture-ticket' };
+      const post = (path: string, body: Json, key: string) => local('POST', path, body, 'live', { 'Idempotency-Key': key });
+      error(await post(path, start, 'pause'), 403, 'OPERATOR_REQUIRED');
+      await f.operator('operator:read');
+      error(await post(path, start, 'pause'), 403, 'OPERATOR_REQUIRED');
+      await f.operator('operator');
+      await f.targets();
+      await db.query("INSERT INTO mx_levers(id,kind,target,code,created_by,expires_at) VALUES('legacy-drain','drain','A','drill','fixture',now()+interval '1 hour')");
+      const isolated = async () => {
+        for (const slot of ['A', 'B'] as const) {
+          const pull = await f.pull(slot);
+          assert.equal(pull.signature, pull.signed(pull.headers));
+          assert.deepEqual(pull.body.rules.map((r: Json) => r.kind), slot === 'A' ? ['drain'] : []);
+          await f.sample(slot);
+          error(await f.start({ kind: 'drain', slot }), 409, 'MX_DRAIN_UNAVAILABLE');
+        }
+        error(await f.end('legacy-drain'), 409, 'MX_DRAIN_END_UNAVAILABLE');
+      };
+      await isolated();
+      const lever = ok(await post(path, start, 'pause'), 201);
+      assert.deepEqual(ok(await post(path, start, 'pause'), 201), lever);
+      assert.equal(Date.parse(lever.expiresAt) - Date.parse(lever.createdAt), 86400000);
+      error(await post(path, { ...start, minutes: 5 }, 'pause'), 409, 'IDEMPOTENCY_CONFLICT');
+      assert.ok(ok(await local('GET', '/v1/operator/health')).mxControls.levers.some((l: Json) => l.kind === 'claims' && l.id === lever.id));
+      await isolated();
+      const endPath = path + '/' + lever.id + '/end', body = { reason: 'Resume new receiving claims', ticketRef: 'fixture-ticket' };
+      await f.operator('operator:read');
+      error(await post(endPath, body, 'resume'), 403, 'OPERATOR_REQUIRED');
+      await f.operator('operator');
+      const ended = ok(await post(endPath, body, 'resume'));
+      assert.equal(ended.inForce, false);
+      assert.deepEqual(ok(await post(endPath, body, 'resume')), ended);
+      await isolated();
+      const list = ok(await local('GET', path));
+      assert.equal(list.version, lever.version + 1);
+      const audit = await db.query("SELECT action,reason,ticket_ref FROM hosted_operator_audit WHERE operator_id=$1 AND action LIKE 'mx-lever-%' ORDER BY action DESC", [manager!.userId]);
+      assert.deepEqual(audit.rows, [{ action: 'mx-lever-start', reason: start.reason, ticket_ref: start.ticketRef }, { action: 'mx-lever-end', reason: body.reason, ticket_ref: body.ticketRef }]);
     });
   });
   test('own MX: drain starts are unavailable for either slot even with green reports and targets', async t => {
@@ -50565,6 +50767,99 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(fresh.stale, false); assert.equal(fresh.reason, null);
       await db.query("UPDATE mx_config_pulls SET pulled_at=pulled_at-interval '40 seconds' WHERE slot='A'");
       const [late] = await slots(); assert.ok(late.ageSeconds >= 40); assert.equal(late.stale, true);
+    });
+  });
+  test('own MX: reservations share admission and see a committed claims pause and its actual expiry after waiting', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db: observer }) => {
+      const [{ createApp }, { drizzle }] = await Promise.all([import('./src/app.js'), import('drizzle-orm/node-postgres')]);
+      const staff = await sessionFixture(t, { staff: true }), writer = await fixtureDatabase(t), reader = await fixtureDatabase(t), peer = await fixtureDatabase(t);
+      const pgWriter = drizzle(writer), app = createApp(), own = 'inbound.fixture.example';
+      const workspaces = [unique('claim-race'), unique('claim-peer')];
+      cleanup(t, async () => {
+        await writer.query('DELETE FROM hosted_operator_audit WHERE operator_id=$1', [staff.userId]);
+        await writer.query('DELETE FROM mx_levers WHERE created_by=$1', [staff.userId]);
+        await writer.query('DELETE FROM platform_operators WHERE user_id=$1', [staff.userId]);
+        for (const table of ['jobs', 'operation_domains', 'domain_claims', 'provider_connections', 'ses_installation_settings'])
+          await writer.query(`DELETE FROM ${table} WHERE workspace_id=ANY($1)`, [workspaces]);
+        await writer.query('DELETE FROM workspaces WHERE id=ANY($1)', [workspaces]);
+      });
+      await writer.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator','claims pause fixture')", [staff.userId]);
+      for (const wid of workspaces) {
+        await writer.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [wid]);
+        await writer.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES($1,'install_'||md5($1),$2,jsonb_build_array($2::text))", [wid, REGION]);
+        await writer.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id) VALUES($1,$1,$2,'ready','shared','111122223333')", [wid, REGION]);
+      }
+      const post = async (connection: typeof runtime.db, end?: string, expired = false) => {
+        const response = await app.fetch(new Request(PUBLIC_ORIGIN + '/v1/operator/mx/levers' + (end ? '/' + end + '/end' : ''), {
+          method: 'POST', headers: { origin: PUBLIC_ORIGIN, cookie: staff.cookie, 'content-type': 'application/json' },
+          body: JSON.stringify(end ? { reason: 'End fixture pause' } : { kind: 'claims', minutes: 10, code: 'drill', reason: 'Order claim reservations' }),
+        }),
+          { ...runtime, db: connection, config: { ...runtime.config, multiTenant: true, mxInbound: { token: 'fixture', region: REGION }, workspaceId: 'default' } });
+        const reply = { status: response.status, body: await response.json(), headers: response.headers };
+        return expired ? error(reply, 409, 'MX_LEVER_NOT_IN_FORCE') : ok(reply, end ? 200 : 201);
+      };
+      const reserve = async (db: pg.Client, wid: string, host: string, target: string | null) =>
+        (await db.query('SELECT * FROM reserve_domain_claim_with_mx($1,$2,$3,$4,NULL,$5)', [wid, host, REGION, unique('dom'), target])).rows[0];
+      const pid = async (db: pg.Client) => (await db.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const readerPid = await pid(reader), writerPid = await pid(writer);
+      const waiting = async (holder: number, waiter: number) => {
+        for (const until = Date.now() + 2500; Date.now() < until;) {
+          const wait = await observer.query("SELECT $1::int=ANY(pg_blocking_pids($2)) AS observed", [holder, waiter]);
+          if (wait.rows[0].observed) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.fail('Expected a lock wait between the pause and the reservation');
+      };
+      // A first reservation holds its decision to COMMIT. An unrelated workspace/name may enroll alongside it.
+      const name = unique('before') + '.example';
+      let start: Promise<Json> | undefined, first: Json;
+      await reader.query('BEGIN');
+      try {
+        first = await reserve(reader, workspaces[0]!, name, own);
+        assert.equal(first.claim_target, own);
+        assert.equal((await reserve(peer, workspaces[1]!, unique('independent') + '.example', own)).claim_target, own, 'independent creates share admission');
+        start = post(pgWriter);
+        // Observe rejections immediately; finally below joins the request after releasing the holder.
+        void start.catch(() => { });
+        await waiting(readerPid, writerPid);
+      } finally { await reader.query('COMMIT'); if (start) await start; }
+      const pause = await start!;
+      const replay = await reserve(reader, workspaces[0]!, name, own);
+      assert.deepEqual([replay.token, replay.id, replay.claim_target], [first.token, first.id, own]);
+      await post(pgWriter, pause.id);
+      // Now the writer wins. The off path and replay run while its write is uncommitted; only a truly new own target waits.
+      for (const expire of [false, true]) {
+        let result: ReturnType<typeof reserve> | undefined, id = '';
+        const newName = unique('after') + '.example';
+        try {
+          await pgWriter.transaction(async tx => {
+            id = (await post(tx)).id;
+            assert.equal((await reserve(peer, workspaces[1]!, unique('ordinary') + '.example', null)).claim_target, null);
+            assert.equal((await reserve(peer, workspaces[0]!, name, own)).token, first.token);
+            result = reserve(reader, workspaces[0]!, newName, own); void result.catch(() => { });
+            await waiting(writerPid, readerPid);
+            // Put expiry between the waiting statement's start and release; now() and statement_timestamp() would both be stale.
+            if (expire) await writer.query('UPDATE mx_levers SET expires_at=clock_timestamp() WHERE id=$1', [id]);
+          });
+        } finally { if (result) await result; }
+        const row = await result!;
+        if (expire) assert.deepEqual([row.error_code, row.claim_target], [null, own], 'expiry observed after the lock wait');
+        else {
+          assert.deepEqual([row.error_code, row.token, row.id], ['MX_CLAIMS_PAUSED', null, null], 'committed pause observed after the lock wait');
+          await post(pgWriter, id);
+        }
+      }
+      // An early end waiting behind a decision cannot allocate an end version if the pause expires during the wait.
+      const expiring = await post(pgWriter);
+      let end: Promise<Json> | undefined;
+      await reader.query('BEGIN');
+      try {
+        assert.equal((await reserve(reader, workspaces[0]!, unique('held') + '.example', own)).error_code, 'MX_CLAIMS_PAUSED');
+        end = post(pgWriter, expiring.id, true); void end.catch(() => { });
+        await waiting(readerPid, writerPid);
+        await reader.query('UPDATE mx_levers SET expires_at=clock_timestamp() WHERE id=$1', [expiring.id]);
+      } finally { await reader.query('COMMIT'); if (end) await end; }
+      assert.deepEqual((await reader.query('SELECT ended_at,ended_version FROM mx_levers WHERE id=$1', [expiring.id])).rows, [{ ended_at: null, ended_version: null }]);
     });
   });
   test('own MX: overlapping lever changes commit their versions in order and share one active limit', async t => {
@@ -50885,6 +51180,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       runtime.config.receivingMx = undefined; await add(wasSes!);
       runtime.config.receivingMx = own; await add(wasOwn!); await add(toByo!);
       assert.deepEqual(chosen(), ['enrollment_paused', 'own_mx', 'own_mx']);
+      await db.query("INSERT INTO mx_levers(id,kind,code,created_by,expires_at) VALUES('during-reconnect','claims','drill','fixture',now()+interval '1 hour')");
+      const tokens = async () => (await db.query('SELECT name,token FROM domain_claims WHERE workspace_id=$1 AND name=ANY($2) ORDER BY name', [wid, [wasSes, wasOwn, toByo]])).rows;
+      const original = await tokens();
+      // Recover an already reserved domain whose first create did not finish; the pause affects neither recovery nor replay.
+      await db.query('UPDATE domain_claims SET identity=NULL WHERE workspace_id=$1 AND name=$2', [wid, wasOwn]);
+      assert.equal(shown(await add(wasOwn!)), own);
+      assert.equal(shown(await add(wasSes!)), ses);
+      error(await local('POST', '/v1/domains', { name: unique('new-during-reconnect') + '.example' }), 409, 'MX_CLAIMS_PAUSED');
       // Reconnected with the switch on, a claim made on Amazon SES stays there; reconnected with it off, ours stays ours.
       await detach(wasSes!);
       assert.equal(shown(await add(wasSes!)), ses);
@@ -50906,10 +51209,17 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const { reserveClaim } = await import('./src/domains/claims.js');
         assert.equal((await reserveClaim(runtime, wid, `${unique('mx-byo-new')}.example`)).claim.mx_host, null);
         runtime.config.receivingMx = undefined;
+        const imported = unique('paused-import') + '.example';
+        const { importByoClaims } = await import('./src/domains/claims.js');
+        // The import worker reserves while provisioning; an already-ready connection cannot import.
+        await db.query("UPDATE provider_connections SET state='provisioning' WHERE id=$1", [wid]);
+        await importByoClaims(runtime.db, { id: wid, workspace_id: wid, region: REGION }, [{ name: imported, ses: { VerificationStatus: 'SUCCESS' } }]);
+        assert.deepEqual((await db.query('SELECT mx_host,claim_scope FROM domain_claims WHERE workspace_id=$1 AND name=$2', [wid, imported])).rows, [{ mx_host: null, claim_scope: 'account' }]);
         assert.equal(chosen().at(-1), 'own_connection');
       } finally {
-        await db.query("UPDATE provider_connections SET kind='shared',external_id=NULL,template_version=NULL,role_arn=NULL,platform_principal_arn=NULL,aws_account_id=$2 WHERE id=$1", [wid, shared.aws_account_id]);
+        await db.query("UPDATE provider_connections SET state='ready',kind='shared',external_id=NULL,template_version=NULL,role_arn=NULL,platform_principal_arn=NULL,aws_account_id=$2 WHERE id=$1", [wid, shared.aws_account_id]);
       }
+      assert.deepEqual(await tokens(),original);
       assert.equal(await target(toByo!), null);
       // A domain whose receiving takes back an old row by name starts it with no MX check: the old one was another claim's.
       const reused = await add(`${unique('mx-reused')}.example`), old = unique('mdom');

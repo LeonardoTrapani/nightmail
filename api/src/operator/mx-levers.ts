@@ -9,7 +9,7 @@
  * - network: caps the new connections of each IPv4 /24 or IPv6 /48 of a network (a /8 to a /24, or a /16 to a /48);
  *   connections already open go on.
  * - domain: mail for a recipient domain and the hosts under it is deferred (451), before the host is looked up.
- * - claims: unavailable until the enrollment gate enforces the request.
+ * - claims: pauses new shared-pool reservations that would take our own MX hostname, at the API only.
  * A log line names the action, the kind, the code and the version, never a target. */
 import { isIPv6 } from 'node:net';
 import { createRoute, z } from '@hono/zod-openapi';
@@ -19,7 +19,7 @@ import { id, json, response, security } from '../core/http.js';
 import type { App, DbExecutor } from '../core/types.js';
 import { domainName } from '../domains/claims.js';
 import { log } from '../log.js';
-import { configReason, leverVersion, MAX_RULES, PULL_FRESH_SECONDS } from '../protocol/mx-config.js';
+import { configReason, gatewayVersion, leverVersion, MAX_RULES, PULL_FRESH_SECONDS } from '../protocol/mx-config.js';
 import { mutate, operatorActor } from './routes.js';
 
 const CODES = ['incident', 'dependency', 'abuse', 'capacity', 'maintenance', 'drill'] as const;
@@ -67,13 +67,15 @@ const Lever = z.object({ id: z.string(), kind: z.enum(['drain', 'network', 'doma
 const Slot = z.object({ slot: z.enum(['A', 'B']), version: z.number().int().nullable().describe('The version of the rules it applied.'), ready: z.boolean().describe('Its own readiness, as it last said.'),
   drained: z.boolean(), stopping: z.boolean(), pulledAt: z.string(), ageSeconds: z.number().int().nullable(), reason: configReason.nullable(),
   stale: z.boolean().describe('No confirmed apply in the last 30 seconds.') }).openapi('OperatorMxSlot');
-const Levers = z.object({ version: z.number().int().describe('The newest version of the rules.'), levers: z.array(Lever).describe('In force, then those that ended in the last 7 days, newest first.'), slots: z.array(Slot) }).openapi('OperatorMxLevers');
+const Levers = z.object({ version: z.number().int().describe('The last operator lever start or end, including claims pauses.'), levers: z.array(Lever).describe('In force, then those that ended in the last 7 days, newest first.'), slots: z.array(Slot) }).openapi('OperatorMxLevers');
 type LeverRow = z.infer<typeof Lever>;
 
 const iso = (column: string) => sql.raw(`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
 const leverColumns = sql`id, kind, target, connections, code, created_by AS "createdBy", ${iso('created_at')} AS "createdAt", ${iso('expires_at')} AS "expiresAt",
   ${iso('ended_at')} AS "endedAt", ended_by AS "endedBy", ended_at IS NULL AND expires_at > now() AS "inForce", created_version::int AS version`;
 const inForce = sql`ended_at IS NULL AND expires_at > now()`;
+// Each claims decision runs in a new statement after its preceding lock wait.
+const claimsInForce = sql`ended_at IS NULL AND expires_at > statement_timestamp()`;
 const age = sql`extract(epoch FROM statement_timestamp() - pulled_at) + applied_age_ms / 1000.0`;
 const fresh = sql`version IS NOT NULL AND ${age} < ${PULL_FRESH_SECONDS}`;
 
@@ -82,14 +84,16 @@ async function slots(db: DbExecutor) {
   return (await db.execute<z.infer<typeof Slot>>(sql`SELECT slot, version::int AS version, ready, drained, stopping, ${iso('pulled_at')} AS "pulledAt",
     floor(${age})::float8 AS "ageSeconds", config_reason AS reason, NOT coalesce(${fresh}, false) AS stale FROM mx_config_pulls ORDER BY slot`)).rows;
 }
-/** The levers in force, the newest version and each slot's last pull: what the Health page shows. */
+/** Health compares the version each slot applied with the gateway version, and also lists active claims pauses. */
 export async function leverHealth(db: DbExecutor) {
-  const [{ rows: [v] }, { rows: levers }, pulls] = await Promise.all([db.execute<{ version: number }>(sql`SELECT ${leverVersion}::int AS version`),
+  const [{ rows: [v] }, { rows: levers }, pulls] = await Promise.all([db.execute<{ version: number }>(sql`SELECT ${gatewayVersion}::int AS version`),
     db.execute<LeverRow>(sql`SELECT ${leverColumns} FROM mx_levers WHERE ${inForce} ORDER BY created_version DESC LIMIT ${MAX_RULES}`), slots(db)]);
   return { version: v!.version, levers, slots: pulls };
 }
 /** All starts and ends allocate their version under one lock, in commit order. The same lock protects the active cap. */
 const lockChanges = (tx: DbExecutor) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('mx_levers:drain', 0))`);
+/** The version lock orders lever writes; this separate fence also orders a pause against new own-MX reservations (614). */
+const fenceClaims = (tx: DbExecutor) => tx.execute(sql`UPDATE mx_claim_reservation_fence SET id=1 WHERE id=1`);
 function changed(action: 'start' | 'end', lever: LeverRow, version: number) {
   log('info', { code: 'MX_LEVER', action, kind: lever.kind, reason: lever.code, version });
 }
@@ -100,7 +104,7 @@ export function registerMxLevers(app: App) {
     return next();
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/mx/levers', operationId: 'operatorListMxLevers',
-    description: 'The own MX levers: those in force and those that ended in the last 7 days, the newest version of the rules, and the version each slot applied at its last pull.',
+    description: 'The own MX levers: those in force and those that ended in the last 7 days, the newest operator mutation version, and the gateway version each slot applied at its last pull.',
     responses: { 200: response(Levers), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
     const db = c.env.db;
@@ -110,20 +114,22 @@ export function registerMxLevers(app: App) {
     return c.json({ version: v!.version, levers, slots: pulls }, 200);
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/mx/levers', operationId: 'operatorStartMxLever',
-    description: 'Starts a network or domain lever for a while. Drain starts and claims pauses are unavailable.',
+    description: 'Starts a network cap, domain deferral or pause on new own-MX claims. Drain starts are unavailable.',
     request: { headers: z.object({ 'Idempotency-Key': z.string().min(1).max(200).optional() }), body: json(LeverInput) }, responses: { 201: response(Lever), ...errors } }), async c => {
     const operator = await operatorActor(c, 'operator'), body = c.req.valid('json');
     const target = body.kind === 'drain' ? body.slot : body.kind === 'network' ? leverNetwork(body.network) : body.kind === 'domain' ? body.domain : null;
     if (body.kind === 'network' && !target) throw new ApiError(422, 'VALIDATION_FAILED', 'Name a network as 203.0.113.0/24 or 2001:db8::/48, from a /8 to a /24 or a /16 to a /48, with no address bits past its prefix.', 'network');
-    if (body.kind === 'claims') throw new ApiError(409, 'MX_CLAIMS_UNAVAILABLE', 'Pausing new receiving claims is not available.');
     if (body.kind === 'drain') throw new ApiError(409, 'MX_DRAIN_UNAVAILABLE', 'Starting a slot drain is unavailable.');
     const lever = await mutate(c, operator, 'platform', body, async tx => {
       await lockChanges(tx);
-      const { rows: [count] } = await tx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM mx_levers WHERE ${inForce}`);
+      if (body.kind === 'claims') await fenceClaims(tx);
+      const { rows: [count] } = await tx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM mx_levers WHERE ${body.kind === 'claims' ? claimsInForce : inForce}`);
       if (count!.n >= MAX_RULES) throw new ApiError(409, 'MX_LEVER_LIMIT', `${MAX_RULES} levers are in force: end one first.`);
       const connections = body.kind === 'network' ? body.connections : null;
-      const { rows: [row] } = await tx.execute<LeverRow>(sql`INSERT INTO mx_levers(id, kind, target, connections, code, created_by, expires_at)
-        VALUES (${id('mxl')}, ${body.kind}, ${target}, ${connections}, ${body.code}, ${operator.userId}, now() + make_interval(mins => ${body.minutes})) RETURNING ${leverColumns}`);
+      // Give the pause its whole TTL after any reservation wait, with the same timestamp for both bounds.
+      const start = body.kind === 'claims' ? sql`statement_timestamp()` : sql`now()`;
+      const { rows: [row] } = await tx.execute<LeverRow>(sql`INSERT INTO mx_levers(id, kind, target, connections, code, created_by, created_at, expires_at)
+        VALUES (${id('mxl')}, ${body.kind}, ${target}, ${connections}, ${body.code}, ${operator.userId}, ${start}, ${start} + make_interval(mins => ${body.minutes})) RETURNING ${leverColumns}`);
       return { result: row!, audit: { action: 'mx-lever-start', after: { id: row!.id, kind: row!.kind, target, connections, code: body.code, expiresAt: row!.expiresAt }, reason: body.reason, ticketRef: body.ticketRef } };
     });
     changed('start', lever, lever.version);
@@ -136,12 +142,15 @@ export function registerMxLevers(app: App) {
     const operator = await operatorActor(c, 'operator'), body = c.req.valid('json'), leverId = c.req.valid('param').id;
     const ended = await mutate(c, operator, 'platform', { ...body, id: leverId }, async tx => {
       await lockChanges(tx);
-      const { rows: [current] } = await tx.execute<LeverRow>(sql`SELECT ${leverColumns} FROM mx_levers WHERE id = ${leverId}`);
+      const { rows: [current] } = await tx.execute<Pick<LeverRow, 'kind' | 'inForce'>>(sql`SELECT kind,
+        CASE WHEN kind='claims' THEN ${claimsInForce} ELSE ${inForce} END AS "inForce" FROM mx_levers WHERE id = ${leverId}`);
       if (!current) notFound('Lever');
       if (!current!.inForce) throw new ApiError(409, 'MX_LEVER_NOT_IN_FORCE', 'This lever has already ended.');
       if (current!.kind === 'drain') throw new ApiError(409, 'MX_DRAIN_END_UNAVAILABLE', 'An active slot drain must run to its expiry.');
+      if (current!.kind === 'claims') await fenceClaims(tx);
+      const stillActive = current!.kind === 'claims' ? claimsInForce : inForce;
       const { rows: [row] } = await tx.execute<LeverRow & { endedVersion: number }>(sql`UPDATE mx_levers SET ended_at = statement_timestamp(), ended_by = ${operator.userId}, ended_version = nextval('mx_lever_versions')
-        WHERE id = ${leverId} AND ${inForce} RETURNING ${leverColumns}, ended_version::int AS "endedVersion"`);
+        WHERE id = ${leverId} AND ${stillActive} RETURNING ${leverColumns}, ended_version::int AS "endedVersion"`);
       if (!row) throw new ApiError(409, 'MX_LEVER_NOT_IN_FORCE', 'This lever has already ended.');
       const { endedVersion, ...lever } = row;
       return { result: { lever, endedVersion }, audit: { action: 'mx-lever-end', before: { id: lever.id, kind: lever.kind, target: lever.target, expiresAt: lever.expiresAt }, after: { endedAt: lever.endedAt }, reason: body.reason, ticketRef: body.ticketRef } };

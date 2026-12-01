@@ -37,6 +37,12 @@ type Rule = { kind: 'drain'; slot: string; expiresInMs: number } | { kind: 'netw
 /** The newest version of the levers: that of the last lever started or ended. */
 export const leverVersion = sql`(SELECT greatest(coalesce(max(created_version), 0), coalesce(max(ended_version), 0)) FROM mx_levers)`;
 
+const gatewayKind = sql`kind IN ('drain', 'network', 'domain')`;
+/** What a recording round must have applied. Keep expired/ended gateway mutations in the
+ * history, and never step behind an answer from before the version split (migration 617). */
+export const gatewayVersion = sql`(SELECT greatest((SELECT version FROM mx_gateway_version_floor),
+  coalesce(max(created_version), 0), coalesce(max(ended_version), 0)) FROM mx_levers WHERE ${gatewayKind})`;
+
 /** The latest time a drain of this slot ends (in the future while any is active). */
 export const lastDrainEnd = (slot: SQL) => sql`coalesce((SELECT max(coalesce(ended_at, expires_at)) FROM mx_levers
   WHERE kind='drain' AND target=${slot}), '-infinity'::timestamptz)`;
@@ -55,9 +61,9 @@ export async function leverConfig(db: DbExecutor, p: Pull) {
           AND last.pulled_at > excluded.pulled_at - make_interval(secs => ${PULL_FRESH_SECONDS})
           THEN last.serving_since ELSE excluded.serving_since END
       WHERE last.pulled_at <= excluded.pulled_at)
-    SELECT ${leverVersion}::text AS version, coalesce((SELECT json_agg(r ORDER BY r.created_version) FROM (
+    SELECT ${gatewayVersion}::text AS version, coalesce((SELECT json_agg(r ORDER BY r.created_version) FROM (
       SELECT kind, target, connections, created_version, greatest(1, ceil(extract(epoch FROM expires_at - now()) * 1000))::bigint AS ms FROM mx_levers
-      WHERE ended_at IS NULL AND expires_at > now() AND kind IN ('drain', 'network', 'domain') AND (kind <> 'drain' OR target = ${p.slot}::text)
+      WHERE ended_at IS NULL AND expires_at > now() AND ${gatewayKind} AND (kind <> 'drain' OR target = ${p.slot}::text)
       ORDER BY created_version LIMIT ${MAX_RULES}) r), '[]') AS rules`);
   const rules = row!.rules.map((r): Rule => r.kind === 'drain' ? { kind: 'drain', slot: r.target, expiresInMs: Number(r.ms) }
     : r.kind === 'network' ? { kind: 'network', network: r.target, connections: r.connections!, expiresInMs: Number(r.ms) }

@@ -40,7 +40,7 @@ function mxRows(host: HealthMxHost, open: Map<string, string>, state: (is: boole
       detail: host.budgets.filter(b => b.used !== null).map(b => `${label(b.name).toLowerCase()} ${amount(b.name, b.used!)}${b.limit !== null ? ` of ${amount(b.name, b.limit)}` : ''}`).join(' · '), state: 'ok' as const }] : []),
   ]
 }
-const mxLever: Record<string, string> = { drain: 'Drain requested', network: 'Network cap requested', domain: 'Domain deferral requested', claims: 'Claims pause unavailable' }
+const mxLever: Record<string, string> = { drain: 'Drain requested', network: 'Network cap requested', domain: 'Domain deferral requested', claims: 'New own-MX claims paused' }
 
 function rows(health: OperatorHealth): Row[] {
   const open = new Map(health.alerts.map(alert => [alert.key, alert.severity]))
