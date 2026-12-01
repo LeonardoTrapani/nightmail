@@ -1,5 +1,5 @@
 //! The MX mode's configuration: everything from the environment, checked before anything starts.
-use super::{auth, store};
+use super::{auth, session, store};
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use std::{
@@ -38,6 +38,8 @@ pub struct Config {
     pub scan_slots: usize,
     /// Bytes of messages on disk at once.
     pub spool_bytes: usize,
+    /// Bytes of memory the messages arriving at once may hold, `session::ARRIVING` for each.
+    pub arriving_bytes: usize,
     pub connections: u32,
 }
 impl Config {
@@ -111,6 +113,14 @@ impl Config {
             (1..=Semaphore::MAX_PERMITS).contains(&spool_bytes),
             invalid("MAILGW_MX_SPOOL_BYTES")
         );
+        // 128 MiB is sized for the smallest MX host (8 GiB, which also runs both scanners), about 1,600 messages
+        // arriving at once; less than one message's charge would refuse every message.
+        let arriving_bytes = optional("MAILGW_MX_ARRIVING_BYTES")?;
+        let arriving_bytes = number("MAILGW_MX_ARRIVING_BYTES", arriving_bytes, 128 << 20)?;
+        ensure!(
+            (session::ARRIVING..=Semaphore::MAX_PERMITS).contains(&arriving_bytes),
+            invalid("MAILGW_MX_ARRIVING_BYTES")
+        );
         let slot = optional("MAILGW_MX_SLOT")?;
         ensure!(
             slot.as_deref()
@@ -147,6 +157,7 @@ impl Config {
             .get()
             .into(),
             spool_bytes,
+            arriving_bytes,
             connections: number(
                 "MAILGW_MX_CONNECTIONS",
                 optional("MAILGW_MX_CONNECTIONS")?,
@@ -307,6 +318,7 @@ mod tests {
         assert!(config.store.endpoint.is_none() && !config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (32, 4096));
         assert_eq!(config.spool_bytes, 2 << 30);
+        assert_eq!(config.arriving_bytes, 128 << 20);
         assert_eq!(config.auth_bytes, 256 << 20);
     }
     #[test]
@@ -359,6 +371,7 @@ mod tests {
             ("MAILGW_MX_S3_ENDPOINT", "http://127.0.0.1:9000"),
             ("MAILGW_MX_SCAN_SLOTS", "1"),
             ("MAILGW_MX_SPOOL_BYTES", "1000"),
+            ("MAILGW_MX_ARRIVING_BYTES", "1000000"),
             ("MAILGW_MX_CLAMD_ADDR", "localhost:3311"),
             ("MAILGW_MX_RSPAMD_URL", "https://rspamd.example.net"),
             ("MAILGW_MX_AUTH_BYTES", "2000"),
@@ -381,9 +394,16 @@ mod tests {
         assert!(config.store.endpoint.is_some() && config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (1, 10));
         assert_eq!(config.spool_bytes, 1000);
+        assert_eq!(config.arriving_bytes, 1_000_000);
         assert_eq!(config.clamd_addr, "localhost:3311");
         assert_eq!(config.rspamd_url, "https://rspamd.example.net");
         assert_eq!(config.auth_bytes, 2000);
+        assert_eq!(
+            read(&[("MAILGW_MX_ARRIVING_BYTES", "81920")])
+                .unwrap()
+                .arriving_bytes,
+            session::ARRIVING
+        );
     }
     #[test]
     fn what_is_missing_or_wrong_is_named() {
@@ -406,6 +426,11 @@ mod tests {
             ("MAILGW_MX_SCAN_SLOTS", "-1"),
             ("MAILGW_MX_SPOOL_BYTES", "0"),
             ("MAILGW_MX_SPOOL_BYTES", "18446744073709551615"),
+            ("MAILGW_MX_ARRIVING_BYTES", "0"),
+            // One byte less than one message's charge.
+            ("MAILGW_MX_ARRIVING_BYTES", "81919"),
+            ("MAILGW_MX_ARRIVING_BYTES", "18446744073709551615"),
+            ("MAILGW_MX_ARRIVING_BYTES", "x"),
             ("MAILGW_MX_CONNECTIONS", "0"),
             ("MAILGW_MX_CLAMD_ADDR", "clamd"),
             ("MAILGW_MX_CLAMD_ADDR", ":3310"),

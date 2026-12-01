@@ -5,7 +5,10 @@ use super::{
     config::Config,
     ready::{Dependency, Ready},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
-    session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
+    session::{
+        self, ARRIVING, HANDSHAKES, HANDSHAKES_PER_NETWORK, Networks, SLOTS_PER_ADDRESS, Server,
+        Shares, UPLOADS, Uploads,
+    },
     store::Store,
 };
 use crate::admission::{Caps, Full, Slot};
@@ -106,6 +109,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         spool_bytes: config.spool_bytes,
         check_slots: config.scan_slots,
         handshakes: HANDSHAKES,
+        arriving_bytes: config.arriving_bytes,
     };
     let sink = Some(Sink::global());
     let records = Arc::new(Records::new(
@@ -133,8 +137,11 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         slots: Shares::new(SLOTS_PER_ADDRESS, (config.scan_slots / 4).max(1)),
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
+        handshake_networks: Networks::new(HANDSHAKES_PER_NETWORK),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),
         networks: Networks::new((config.spool_bytes / 4).max(1)),
+        arriving: Arc::new(Semaphore::new(config.arriving_bytes)),
+        arriving_networks: Networks::new((config.arriving_bytes / 4).max(ARRIVING)),
         connections: Arc::new(Mutex::new(crate::admission::Limits::new(Caps {
             total: config.connections,
             per_subnet: PER_SUBNET,
@@ -314,6 +321,7 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
             spool_bytes: used(budgets.spool_bytes, server.spool.available_permits()),
             check_slots: used(budgets.check_slots, server.scans.available_permits()),
             handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
+            arriving_bytes: used(budgets.arriving_bytes, server.arriving.available_permits()),
             auth_bytes: server.checks.auth_bytes(),
         },
         last,
@@ -470,9 +478,20 @@ mod tests {
         let mut config = complete(&api, &objects, &scanners, "").unwrap();
         config.bind = std::net::Ipv4Addr::UNSPECIFIED;
         config.health_bind = std::net::Ipv4Addr::LOCALHOST;
-        let (_server, listener, health) = open(config).await.unwrap();
+        let (server, listener, health) = open(config).await.unwrap();
         assert!(listener.local_addr().unwrap().ip().is_unspecified());
         assert!(health.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(server.arriving.available_permits(), 128 << 20);
+        assert_eq!(server.records.budgets.arriving_bytes, 128 << 20);
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(
+            server.arriving_networks.of(ip).available_permits(),
+            (128 << 20) / 4
+        );
+        assert_eq!(
+            server.handshake_networks.of(ip).available_permits(),
+            HANDSHAKES_PER_NETWORK
+        );
     }
     #[tokio::test]
     async fn without_either_scanner_the_server_does_not_start() {
@@ -672,6 +691,10 @@ mod tests {
             first["budgets"]["spool_bytes"],
             serde_json::json!({"used": 0, "limit": 1 << 30})
         );
+        assert_eq!(
+            first["budgets"]["arriving_bytes"],
+            serde_json::json!({"used": 0, "limit": 128 << 20})
+        );
         assert_eq!(first["budgets"]["check_slots"]["limit"], 32);
         assert!(first["boot_id"].as_str().unwrap().len() == 32 && first["uptime_s"].is_u64());
         // Readiness changes: written within a tick, and again when the probe sees the scanners back.
@@ -693,6 +716,8 @@ mod tests {
         assert_eq!(before, 3);
         pass(records::HOST_EVERY).await;
         let host = lab.recorded("MX_HOST", 4).await.pop().unwrap();
+        // The message gave its memory back once it had arrived.
+        assert_eq!(host["budgets"]["arriving_bytes"]["used"], 0);
         let mut accepted = 0;
         for minute in host["minutes"].as_array().unwrap() {
             accepted += minute["replies"]["eod/250:accepted:written"]
@@ -705,6 +730,23 @@ mod tests {
             host["in_flight"],
             serde_json::json!({"sessions": 0, "data": 0, "checks": 0, "commits": 0})
         );
+        // One message's charge, held here: the record reports it, and nothing once it is given back.
+        let permit = lab
+            .server
+            .arriving
+            .clone()
+            .try_acquire_many_owned(ARRIVING as u32)
+            .unwrap();
+        pass(records::HOST_EVERY).await;
+        let held = lab.recorded("MX_HOST", 5).await.pop().unwrap();
+        assert_eq!(
+            held["budgets"]["arriving_bytes"],
+            serde_json::json!({"used": ARRIVING, "limit": 128 << 20})
+        );
+        drop(permit);
+        pass(records::HOST_EVERY).await;
+        let freed = lab.recorded("MX_HOST", 6).await.pop().unwrap();
+        assert_eq!(freed["budgets"]["arriving_bytes"]["used"], 0);
         lab.holds(&[]);
     }
     #[tokio::test]

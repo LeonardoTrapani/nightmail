@@ -16,7 +16,6 @@ use mailgw_core::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
-    mem::take,
     net::IpAddr,
     ops::RangeInclusive,
     sync::{Arc, Mutex, Weak},
@@ -25,7 +24,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
@@ -39,8 +38,12 @@ const DATA_IDLE: Duration = Duration::from_secs(180);
 const DATA: Duration = Duration::from_secs(600);
 const DATA_RATE: u64 = 64 << 10;
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// Handshakes at once. One network's connections (PER_SUBNET) leave room for others.
+/// How long a STARTTLS waits for a place for its handshake before its 220 is written, apart from the handshake's own
+/// time: a sender without one by then is told to try later.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
+/// Handshakes at once, and one network's (IPv4 /24, IPv6 /48) share of them; one address has four (admission's).
 pub const HANDSHAKES: usize = 160;
+pub const HANDSHAKES_PER_NETWORK: usize = HANDSHAKES / 4;
 /// For a whole connection, and the messages on it.
 const CONNECTION: Duration = Duration::from_secs(1800);
 const MESSAGES: u32 = 100;
@@ -53,6 +56,9 @@ const SLOT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 8 << 10;
 /// How much of a message is kept in memory, for the header fields the commit has.
 const HEAD: usize = 64 << 10;
+/// Bytes held for a message from DATA until its raw buffers are dropped: the first HEAD bytes and one body read
+/// in a buffer that may have grown to twice BUFFER. The charge follows a queued header or a pending file write.
+pub const ARRIVING: usize = HEAD + 2 * BUFFER;
 /// The most From fields in a commit, and the bytes a header value and the HELO name are cut at.
 const FROMS: usize = 8;
 const VALUE: usize = 998;
@@ -76,9 +82,15 @@ pub struct Server {
     pub slots: Shares,
     pub uploads: Arc<Uploads>,
     pub handshakes: Semaphore,
+    /// Each network's share of them.
+    pub handshake_networks: Networks,
     /// One permit for each byte of a message on disk.
     pub spool: Arc<Semaphore>,
     pub networks: Networks,
+    /// One permit for each byte of memory the messages arriving may hold: ARRIVING for each, from its DATA to its end.
+    pub arriving: Arc<Semaphore>,
+    /// Each network's share of them.
+    pub arriving_networks: Networks,
     pub connections: Arc<Mutex<admission::Limits>>,
     pub records: Arc<Records>,
 }
@@ -125,8 +137,8 @@ impl Drop for Upload {
     }
 }
 
-/// Each network's share of the disk budget, while it has messages on disk: an IPv4 /24 or IPv6 /48 holds at most this
-/// many bytes, so a few of its addresses can't hold all of it with messages they never finish.
+/// Each network's share of a budget, while it holds some of it: an IPv4 /24 or IPv6 /48 holds at most this many of its
+/// permits, so a few of its addresses can't hold all of it.
 pub struct Networks {
     most: usize,
     shares: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
@@ -138,7 +150,7 @@ impl Networks {
             shares: Mutex::default(),
         }
     }
-    fn of(&self, ip: IpAddr) -> Arc<Semaphore> {
+    pub(super) fn of(&self, ip: IpAddr) -> Arc<Semaphore> {
         place(&self.shares, admission::network_block(ip), self.most)
     }
 }
@@ -176,6 +188,24 @@ struct Peer {
     tls: bool,
 }
 
+/// Both allocations and their reservations travel together, including while a spool write runs off-thread.
+struct Arriving {
+    head: Vec<u8>,
+    body: Vec<u8>,
+    _memory: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+}
+impl AsRef<[u8]> for Arriving {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+struct Receiving {
+    spool: Spool,
+    disk: OwnedSemaphorePermit,
+    network_disk: OwnedSemaphorePermit,
+    buffers: Arriving,
+}
+
 /// A message being received.
 struct Message {
     id: String,
@@ -184,9 +214,8 @@ struct Message {
     /// The length of the `Received:` line its file starts with.
     line: usize,
     /// Its file and its share of the disk budget and of its network's. Gone once a write failed.
-    kept: Option<(Spool, OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    kept: Option<Receiving>,
     network: Arc<Semaphore>,
-    head: Vec<u8>,
     received: u64,
     started: Instant,
     last: Instant,
@@ -291,7 +320,6 @@ async fn session(
     let mut first = true;
     let mut envelope = Envelope::default();
     let mut buffer = vec![0; BUFFER];
-    let mut body = vec![];
     let mut messages = 0;
     // Whether a recipient's host of this transaction is one the API wants to be asked about.
     let mut ask = false;
@@ -342,7 +370,13 @@ async fn session(
             let started = Instant::now();
             // The record of the message this step's reply ends, written once the reply is.
             let mut ending: Option<MessageLog> = None;
-            let step = mx.next(&mut src, &mut body);
+            // The places of a handshake about to begin, held until it has ended.
+            let mut placed = None;
+            let step = match message.as_mut().and_then(|m| m.kept.as_mut()) {
+                Some(open) => mx.next(&mut src, &mut open.buffers.body),
+                // Commands and discarded bodies produce no body bytes.
+                None => mx.next(&mut src, &mut Vec::new()),
+            };
             // What arrived of a message counts, also while the rest of one that is refused is only read.
             if let Some(open) = message.as_mut() {
                 open.log.body_bytes = mx.body_size();
@@ -377,7 +411,7 @@ async fn session(
                     let Some(open) = message.as_mut() else {
                         return Reason::CoreState;
                     };
-                    if let Err(reason) = open.keep(&mut body, &server.spool).await {
+                    if let Err(reason) = open.keep(&server.spool).await {
                         mx.fail_body(reason);
                     }
                     open.log.body_bytes = mx.body_size();
@@ -400,6 +434,22 @@ async fn session(
                         ending = Some(refused.log);
                     }
                     step
+                }
+                // A handshake has its places before its 220 is written, in a wait of its own: a sender without them in
+                // time is told to try later before anything of TLS has begun, and its session goes on without it.
+                Step::StartTls(reply) => {
+                    let network = server.handshake_networks.of(peer.ip);
+                    log.begin(Took::TlsWait);
+                    let until = Instant::now() + HANDSHAKE_WAIT;
+                    let waited = places(handshakes, network, &server.handshakes, until).await;
+                    log.done();
+                    match waited {
+                        Ok(held) => {
+                            placed = Some(held);
+                            Step::StartTls(reply)
+                        }
+                        Err(reason) => mx.tls_busy(reason),
+                    }
                 }
                 step => step,
             };
@@ -464,25 +514,16 @@ async fn session(
                     }
                     // What was sent before the handshake is never looked at.
                     src = &[];
-                    // One deadline for the wait for a place and the handshake.
-                    let until = Instant::now() + HANDSHAKE;
-                    log.begin(Took::TlsWait);
-                    let Ok(Ok(_address)) = timeout_at(until, handshakes.acquire()).await else {
-                        log.done();
-                        return Reason::TlsWaitIp;
-                    };
-                    let Ok(Ok(_all)) = timeout_at(until, server.handshakes.acquire()).await else {
-                        log.done();
-                        return Reason::TlsWaitGlobal;
-                    };
-                    log.done();
+                    // Its own time starts once its places are held and its 220 is written.
                     log.begin(Took::Tls);
-                    let shaken = timeout_at(until, tls.accept(stream)).await;
+                    let shaken =
+                        before_tls_deadline(Instant::now() + HANDSHAKE, tls.accept(stream)).await;
                     log.done();
+                    drop(placed.take());
                     stream = match shaken {
-                        Ok(Ok(tls)) => Box::new(tls),
-                        Ok(Err(_)) => return Reason::TlsHandshakeError,
-                        Err(_) => return Reason::TlsHandshakeTimeout,
+                        Some(Ok(tls)) => Box::new(tls),
+                        Some(Err(_)) => return Reason::TlsHandshakeError,
+                        None => return Reason::TlsHandshakeTimeout,
                     };
                     peer.tls = true;
                     mx.tls_established();
@@ -516,6 +557,9 @@ impl Server {
         let Some(upload) = self.uploads.begin(peer.ip) else {
             return Err(Reason::UploadIp);
         };
+        // Its memory is charged before any of it arrives, the same whatever its SIZE says.
+        let arriving = self.arriving_networks.of(peer.ip);
+        let memory = share(&self.arriving, &arriving, ARRIVING, ARRIVING_FULL)?;
         let now = Utc::now();
         let Ok(id) = spool::new_id(now) else {
             return Err(Reason::IdGeneration);
@@ -523,7 +567,7 @@ impl Server {
         let received = spool::received(mx.helo(), peer.ip, &self.hostname, peer.tls, &id, now);
         let network = self.networks.of(peer.ip);
         let line = received.len();
-        let (all, ours) = match share(&self.spool, &network, line) {
+        let (all, ours) = match share(&self.spool, &network, line, SPOOL_FULL) {
             Ok(shares) => shares,
             Err(reason) => return Err(reason),
         };
@@ -538,9 +582,17 @@ impl Server {
             id,
             ask,
             line,
-            kept: Some((spool, all, ours)),
+            kept: Some(Receiving {
+                spool,
+                disk: all,
+                network_disk: ours,
+                buffers: Arriving {
+                    head: vec![],
+                    body: vec![],
+                    _memory: memory,
+                },
+            }),
             network,
-            head: vec![],
             received: 0,
             started: Instant::now(),
             last: Instant::now(),
@@ -554,7 +606,13 @@ impl Server {
     async fn finish(&self, mut message: Message, mx: &Mx, peer: &Peer) -> (Outcome, MessageLog) {
         message.arriving = None;
         message.log.dot();
-        let Some((spool, _all, _ours)) = message.kept.take() else {
+        let Some(Receiving {
+            spool,
+            disk: _all,
+            network_disk: _ours,
+            buffers,
+        }) = message.kept.take()
+        else {
             let reason = message.log.spool_reason.unwrap_or(Reason::SpoolWrite);
             return (Outcome::Temporary(reason), message.log);
         };
@@ -569,13 +627,14 @@ impl Server {
                 return (Outcome::Temporary(Reason::SpoolFinish), message.log);
             }
         };
-        let outcome = self.record(&mut message, &stored, mx, peer).await;
+        let outcome = self.record(&mut message, &stored, buffers, mx, peer).await;
         (outcome, message.log)
     }
     async fn record(
         &self,
         message: &mut Message,
         stored: &Stored,
+        buffers: Arriving,
         mx: &Mx,
         peer: &Peer,
     ) -> Outcome {
@@ -607,7 +666,9 @@ impl Server {
         message.log.done();
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
         let received_at = Utc::now();
-        let headers = headers(&message.head);
+        // The queue holds the raw bytes and their charge. Only an admitted check parses the head.
+        let headers = headers(&buffers.head);
+        drop(buffers);
         let mail = Mail {
             id: &message.id,
             stored,
@@ -768,17 +829,64 @@ fn recordable(address: &str) -> bool {
     address.len() <= RECIPIENT_LENGTH
         && parts.is_some_and(|(local, host)| part(local) && part(host))
 }
-/// Bytes of the disk budget and of a network's share of it, or which of them hasn't that many.
+const SPOOL_FULL: [Reason; 2] = [Reason::SpoolBytesGlobal, Reason::SpoolBytesNet];
+const ARRIVING_FULL: [Reason; 2] = [Reason::ArrivingBytesGlobal, Reason::ArrivingBytesNet];
+/// Bytes of a budget and of a network's share of it, or which of them hasn't that many.
 fn share(
     budget: &Arc<Semaphore>,
     network: &Arc<Semaphore>,
     bytes: usize,
+    full: [Reason; 2],
 ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Reason> {
-    let bytes = bytes.try_into().map_err(|_| Reason::SpoolBytesGlobal)?;
+    let bytes = bytes.try_into().map_err(|_| full[0])?;
     let all = budget.clone().try_acquire_many_owned(bytes);
-    let all = all.map_err(|_| Reason::SpoolBytesGlobal)?;
+    let all = all.map_err(|_| full[0])?;
     let ours = network.clone().try_acquire_many_owned(bytes);
-    Ok((all, ours.map_err(|_| Reason::SpoolBytesNet)?))
+    Ok((all, ours.map_err(|_| full[1])?))
+}
+/// Only use a TLS permit or completed handshake if its result is observed within that phase's window.
+async fn before_tls_deadline<T>(until: Instant, work: impl Future<Output = T>) -> Option<T> {
+    if Instant::now() >= until {
+        return None;
+    }
+    let value = timeout_at(until, work).await.ok()?;
+    (Instant::now() < until).then_some(value)
+}
+
+/// A handshake's places: its address's, its network's and one of all, first come first served and all by `until`; or
+/// which of them it had none of in time. Nothing is held unless all three are.
+async fn places<'a>(
+    address: &'a Semaphore,
+    network: Arc<Semaphore>,
+    all: &'a Semaphore,
+    until: Instant,
+) -> Result<
+    (
+        SemaphorePermit<'a>,
+        OwnedSemaphorePermit,
+        SemaphorePermit<'a>,
+    ),
+    Reason,
+> {
+    let Some(Ok(address)) = before_tls_deadline(until, address.acquire()).await else {
+        return Err(Reason::TlsWaitIp);
+    };
+    let Some(Ok(network)) = before_tls_deadline(until, network.acquire_owned()).await else {
+        return Err(Reason::TlsWaitNet);
+    };
+    let Some(Ok(all)) = before_tls_deadline(until, all.acquire()).await else {
+        return Err(Reason::TlsWaitGlobal);
+    };
+    Ok((address, network, all))
+}
+/// Grow in powers of two up to HEAD, so short reads don't cause an allocation on every append.
+fn keep_head(head: &mut Vec<u8>, data: &[u8]) {
+    let room = data.len().min(HEAD - head.len());
+    let needed = head.len() + room;
+    if needed > head.capacity() {
+        head.reserve_exact(needed.next_power_of_two().min(HEAD) - head.len());
+    }
+    head.extend_from_slice(&data[..room]);
 }
 
 impl Message {
@@ -797,28 +905,28 @@ impl Message {
             Reason::TimeoutDataIdle
         }
     }
-    /// Takes the bytes out of `body`; why the message can't be kept once it can't.
-    async fn keep(&mut self, body: &mut Vec<u8>, budget: &Arc<Semaphore>) -> Result<(), Reason> {
-        let data = take(body);
-        let Some((mut spool, mut all, mut ours)) = self.kept.take() else {
+    /// Spool this read's body bytes, retaining the charged buffer for the next read.
+    async fn keep(&mut self, budget: &Arc<Semaphore>) -> Result<(), Reason> {
+        let Some(mut open) = self.kept.take() else {
             return Err(self.log.spool_reason.unwrap_or(Reason::SpoolWrite));
         };
-        let (more, more_ours) = match share(budget, &self.network, data.len()) {
-            Ok(shares) => shares,
-            Err(reason) => {
-                tracing::warn!(reason = reason.as_str(), "MX_SPOOL_FULL");
-                self.log.spool_reason = Some(reason);
-                return Err(reason);
-            }
-        };
-        all.merge(more);
-        ours.merge(more_ours);
-        let room = data.len().min(HEAD - self.head.len());
-        self.head.extend_from_slice(&data[..room]);
-        match spool.write(data).await {
-            Ok(empty) => {
-                *body = empty;
-                self.kept = Some((spool, all, ours));
+        let (more, more_ours) =
+            match share(budget, &self.network, open.buffers.body.len(), SPOOL_FULL) {
+                Ok(shares) => shares,
+                Err(reason) => {
+                    tracing::warn!(reason = reason.as_str(), "MX_SPOOL_FULL");
+                    self.log.spool_reason = Some(reason);
+                    return Err(reason);
+                }
+            };
+        open.disk.merge(more);
+        open.network_disk.merge(more_ours);
+        keep_head(&mut open.buffers.head, &open.buffers.body);
+        match open.spool.append(open.buffers).await {
+            Ok(mut buffers) => {
+                buffers.body.clear();
+                open.buffers = buffers;
+                self.kept = Some(open);
                 Ok(())
             }
             Err(error) => {
@@ -977,14 +1085,21 @@ pub mod tests {
     pub const LATER: &str = "451 4.3.0 Try again later";
     const LOOKUP_LATER: &str = "451 4.4.3 Try again later";
     const NOT_KEPT: &str = "550 5.7.1 Message refused";
+    const BUSY_TLS: &str = "454 4.7.0 TLS not available due to temporary reason";
 
     pub struct Settings {
         pub scans: usize,
         pub uploads: u32,
         pub handshakes: usize,
+        /// A network's share of the handshakes; a quarter of them, at least one, unless set.
+        pub handshake_network: Option<usize>,
         pub spool: usize,
         /// A network's share of it; a quarter of it unless set.
         pub network: Option<usize>,
+        /// The memory budget for arriving mail, and a network's share of it (a quarter, and at least one message, unless
+        /// set).
+        pub arriving: usize,
+        pub arriving_network: Option<usize>,
         /// An address's and a network's share of the check slots; 4 and a quarter of them unless set.
         pub slot_shares: Option<(usize, usize)>,
         pub limits: Limits,
@@ -999,8 +1114,11 @@ pub mod tests {
                 scans: 32,
                 uploads: UPLOADS,
                 handshakes: HANDSHAKES,
+                handshake_network: None,
                 spool: 1 << 30,
                 network: None,
+                arriving: 128 << 20,
+                arriving_network: None,
                 slot_shares: None,
                 limits: listen::LIMITS,
                 caps: Caps {
@@ -1064,6 +1182,7 @@ pub mod tests {
                     spool_bytes: settings.spool,
                     check_slots: settings.scans,
                     handshakes: settings.handshakes,
+                    arriving_bytes: settings.arriving,
                 },
                 None,
                 settings.sink,
@@ -1085,8 +1204,19 @@ pub mod tests {
                 },
                 uploads: Arc::new(Uploads::new(settings.uploads)),
                 handshakes: Semaphore::new(settings.handshakes),
+                handshake_networks: Networks::new(
+                    settings
+                        .handshake_network
+                        .unwrap_or((settings.handshakes / 4).max(1)),
+                ),
                 spool: Arc::new(Semaphore::new(settings.spool)),
                 networks: Networks::new(settings.network.unwrap_or(settings.spool / 4)),
+                arriving: Arc::new(Semaphore::new(settings.arriving)),
+                arriving_networks: Networks::new(
+                    settings
+                        .arriving_network
+                        .unwrap_or((settings.arriving / 4).max(ARRIVING)),
+                ),
                 connections: Arc::new(Mutex::new(admission::Limits::new(settings.caps))),
                 records,
             });
@@ -1214,8 +1344,17 @@ pub mod tests {
             self.records(code)
         }
         pub fn no_network_holds_anything(&self) -> bool {
-            let shares = self.server.networks.shares.lock().unwrap();
-            shares.values().all(|share| share.strong_count() == 0)
+            let free = |shares: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>| {
+                let shares = shares.lock().unwrap();
+                shares.values().all(|share| share.strong_count() == 0)
+            };
+            free(&self.server.networks.shares)
+                && free(&self.server.arriving_networks.shares)
+                && free(&self.server.handshake_networks.shares)
+        }
+        /// No message holds any of the memory budget for arriving mail.
+        pub fn nothing_arriving(&self) -> bool {
+            self.server.arriving.available_permits() == self.server.records.budgets.arriving_bytes
         }
         /// Waits for the health endpoint to say so.
         pub async fn healthy(&self, status: &str) {
@@ -1896,6 +2035,182 @@ pub mod tests {
         lab.arrived(&reply, &part);
         lab.delivers().await;
         assert_eq!(lab.server.spool.available_permits(), 10_000);
+        until(|| lab.nothing_arriving()).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_message_is_charged_for_its_memory_at_data_whatever_its_size_says() {
+        let busy = "452 4.3.1 Busy, try again later";
+        let lines = [
+            "MAIL FROM:<s@example.org> SIZE=10".to_owned(),
+            "MAIL FROM:<s@example.org>".to_owned(),
+            format!("MAIL FROM:<s@example.org> SIZE={}", listen::LIMITS.max_size),
+        ];
+        for declared in lines {
+            let lab = Lab::with(Settings {
+                arriving: ARRIVING,
+                ..Settings::default()
+            })
+            .await;
+            let mut a = lab.open().await;
+            assert!(a.say(&declared).await.starts_with("250"));
+            assert!(a.say(&format!("RCPT TO:<{TO}>")).await.starts_with("250"));
+            a.begin().await;
+            // Charged at its DATA, before any of it arrives, whatever it said its size was.
+            assert_eq!(lab.server.arriving.available_permits(), 0);
+            let mut b = lab.open().await;
+            b.envelope(&[TO]).await.unwrap();
+            assert_eq!(b.say("DATA").await, busy);
+            // Far more than it said, and it makes no difference.
+            let body = [&vec![b'x'; 200 << 10][..], b"\r\n"].concat();
+            a.send(&stuffed(&body)).await;
+            lab.arrived(&a.reply().await, &body);
+            until(|| lab.nothing_arriving()).await;
+            lab.arrived(&b.data(&body).await, &body);
+            drop((a, b));
+            let sessions = lab.recorded("MX_SESSION", 2).await;
+            let refused = sessions
+                .iter()
+                .find(|s| s["refusals"] == json!(["arriving_bytes_global"]))
+                .unwrap();
+            assert_eq!(
+                refused["reply_counts"]["data/452:arriving_bytes_global:written"],
+                1
+            );
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn the_memory_of_a_message_is_given_back_once_it_has_arrived() {
+        let lab = Lab::with(Settings {
+            arriving: ARRIVING,
+            ..Settings::default()
+        })
+        .await;
+        lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
+        let mut a = lab.open().await;
+        a.envelope(&[TO]).await.unwrap();
+        a.begin().await;
+        let slot = lab.server.scans.try_acquire_many(32).unwrap();
+        let (address, _) = lab.server.slots.of("127.0.0.1".parse().unwrap());
+        let free = address.available_permits();
+        a.send(&stuffed(BODY)).await;
+        until(|| address.available_permits() < free).await;
+        assert_eq!(
+            lab.server.arriving.available_permits(),
+            0,
+            "the queued header is still held"
+        );
+        drop(slot);
+        // With a checking slot its raw buffers are freed, even while checks are still running.
+        until(|| lab.server.scans.available_permits() < 32).await;
+        let mut b = lab.open().await;
+        b.envelope(&[TO]).await.unwrap();
+        b.begin().await;
+        b.send(&stuffed(BODY)).await;
+        lab.arrived(&b.reply().await, BODY);
+        lab.arrived(&fast(a.reply()).await, BODY);
+        until(|| lab.nothing_arriving()).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_cancelled_spool_write_keeps_its_charge_until_its_buffer_is_dropped() {
+        // Pause one ordinary file write after the blocking thread has taken its input.
+        struct Writing {
+            buffers: Arriving,
+            entered: Arc<tokio::sync::Notify>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl AsRef<[u8]> for Writing {
+            fn as_ref(&self) -> &[u8] {
+                self.entered.notify_one();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.buffers.as_ref()
+            }
+        }
+        let all = Arc::new(Semaphore::new(ARRIVING));
+        let network = Arc::new(Semaphore::new(ARRIVING));
+        let buffers = Arriving {
+            body: b"Subject: delivered\r\n".to_vec(),
+            head: vec![],
+            _memory: share(&all, &network, ARRIVING, ARRIVING_FULL).unwrap(),
+        };
+        let mut spool = Spool::new("Received: fixture\r\n".to_owned())
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (resume, pause) = std::sync::mpsc::channel();
+        let mut write = Box::pin(spool.append(Writing {
+            buffers,
+            entered: entered.clone(),
+            resume: pause,
+        }));
+        tokio::select! {
+            () = entered.notified() => {},
+            _ = &mut write => panic!("write finished before it was resumed"),
+        }
+        drop(write);
+        assert_eq!(all.available_permits(), 0);
+        assert_eq!(network.available_permits(), 0);
+        resume.send(()).unwrap();
+        until(|| all.available_permits() == ARRIVING && network.available_permits() == ARRIVING)
+            .await;
+    }
+    #[tokio::test]
+    async fn one_network_holds_at_most_its_share_of_the_memory_for_arriving_mail() {
+        let lab = Lab::with(Settings {
+            arriving: 4 * ARRIVING,
+            arriving_network: Some(ARRIVING),
+            ..Settings::default()
+        })
+        .await;
+        let busy = "452 4.3.1 Busy, try again later";
+        // A message in progress from each network, and one more address of each is turned away.
+        let mut begun = vec![];
+        let mut refused = vec![];
+        for (ours, other) in [
+            ("192.0.2.1", "192.0.2.2"),
+            ("2001:db8:1::1", "2001:db8:1:ffff::2"),
+        ] {
+            let mut client = lab.connect_from(ours).await;
+            client.hello().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            begun.push(client);
+            let mut client = lab.connect_from(other).await;
+            client.hello().await;
+            client.envelope(&[TO]).await.unwrap();
+            assert_eq!(client.say("DATA").await, busy);
+            refused.push(client);
+        }
+        // Another network of each has room.
+        for other in ["198.51.100.7", "2001:db8:2::1"] {
+            let mut client = lab.connect_from(other).await;
+            client.hello().await;
+            client.envelope(&[TO]).await.unwrap();
+            lab.arrived(&client.data(BODY).await, BODY);
+        }
+        // The ones that began finish, and then the refused ones are taken.
+        for mut client in begun {
+            client.send(&stuffed(BODY)).await;
+            lab.arrived(&client.reply().await, BODY);
+        }
+        for mut client in refused {
+            lab.arrived(&client.data(BODY).await, BODY);
+        }
+        let sessions = lab.recorded("MX_SESSION", 6).await;
+        let turned_away: Vec<_> = sessions
+            .iter()
+            .filter(|s| s["refusals"] == json!(["arriving_bytes_net"]))
+            .collect();
+        assert_eq!(turned_away.len(), 2);
+        for session in turned_away {
+            assert_eq!(
+                session["reply_counts"]["data/452:arriving_bytes_net:written"],
+                1
+            );
+        }
+        until(|| lab.nothing_arriving() && lab.no_network_holds_anything()).await;
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -1991,6 +2306,7 @@ pub mod tests {
         pass(Duration::from_secs(2)).await;
         assert_eq!(client.reply().await, "");
         assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
+        until(|| lab.nothing_arriving()).await;
         lab.holds(&[]);
         // Both records say the drain's end cut them off.
         let message = &lab.recorded("MX_MESSAGE", 1).await[0];
@@ -2207,6 +2523,7 @@ pub mod tests {
         assert_eq!(lab.server.spool.available_permits(), 1 << 30);
         assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         assert!(lab.no_network_holds_anything());
+        until(|| lab.nothing_arriving()).await;
         lab.holds(&[]);
         Lab::start().await.delivers().await;
     }
@@ -2281,6 +2598,7 @@ pub mod tests {
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (1, 1));
         assert_eq!(lab.server.spool.available_permits(), 1 << 30);
         lab.delivers().await;
+        until(|| lab.nothing_arriving()).await;
         lab.holds(&[refusal]);
     }
     #[tokio::test]
@@ -2407,8 +2725,232 @@ pub mod tests {
         lab.arrived(&reply, BODY);
         lab.holds(&[]);
     }
+    /// A handshake's places are taken in turn, all within one wait, and none is kept unless all three are.
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_takes_its_three_places_in_turn_or_none_by_its_wait() {
+        let (address, network, all) = (
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(1)),
+        );
+        let free = || {
+            [
+                address.available_permits(),
+                network.available_permits(),
+                all.available_permits(),
+            ]
+        };
+        // All free: all three are taken, and given back with them.
+        let until = Instant::now() + Duration::from_secs(1);
+        let got = places(&address, network.clone(), &all, until).await;
+        assert!(got.is_ok());
+        assert_eq!(free(), [0, 0, 0]);
+        drop(got);
+        assert_eq!(free(), [1, 1, 1]);
+        // Each one of them in turn held by someone else: that one's reason, at the deadline, and the rest free.
+        for (which, reason) in [
+            (0, Reason::TlsWaitIp),
+            (1, Reason::TlsWaitNet),
+            (2, Reason::TlsWaitGlobal),
+        ] {
+            let semaphores = [address.clone(), network.clone(), all.clone()];
+            let held = semaphores[which].clone().try_acquire_owned().unwrap();
+            let until = Instant::now() + Duration::from_secs(1);
+            assert_eq!(
+                places(&address, network.clone(), &all, until).await.err(),
+                Some(reason)
+            );
+            assert!(Instant::now() == until);
+            let mut wanted = [1, 1, 1];
+            wanted[which] = 0;
+            assert_eq!(free(), wanted);
+            drop(held);
+            assert_eq!(free(), [1, 1, 1]);
+        }
+        // A phase only takes results observed strictly before its own deadline.
+        let at = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            before_tls_deadline(at, std::future::ready(17)).await,
+            Some(17)
+        );
+        assert_eq!(before_tls_deadline(at, sleep_until(at)).await, None);
+        assert_eq!(
+            places(&address, network.clone(), &all, at).await.err(),
+            Some(Reason::TlsWaitIp)
+        );
+        assert_eq!(free(), [1, 1, 1]);
+        // Given back a moment before the deadline, it is taken in time.
+        let until = Instant::now() + Duration::from_secs(1);
+        let held = all.clone().try_acquire_owned().unwrap();
+        let let_go = tokio::spawn(async move {
+            sleep_until(until - Duration::from_millis(1)).await;
+            drop(held);
+        });
+        let got = places(&address, network.clone(), &all, until).await;
+        assert!(got.is_ok());
+        assert!(Instant::now() == until - Duration::from_millis(1));
+        let_go.await.unwrap();
+        drop(got);
+        // A wait that is given up takes nothing with it.
+        let held = all.clone().try_acquire_owned().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let waiting = places(&address, network.clone(), &all, until);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(free(), [1, 1, 0]);
+        drop(held);
+        let got = places(&address, network.clone(), &all, until).await;
+        assert!(got.is_ok());
+        assert!(Instant::now() < until);
+        drop(got);
+        // First come, first served: the one that started first is served, the other waits for it.
+        let held = all.clone().try_acquire_owned().unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        let first = places(&address, network.clone(), &all, until);
+        tokio::pin!(first);
+        let second = places(&address, network.clone(), &all, until);
+        tokio::pin!(second);
+        // Both wait: the first for one of all, the second for the address's place.
+        for waiting in [first.as_mut(), second.as_mut()] {
+            assert!(tokio::time::timeout(Duration::ZERO, waiting).await.is_err());
+        }
+        drop(held);
+        // The first one started is served; the second still waits for its places.
+        assert!(
+            tokio::time::timeout(Duration::ZERO, second.as_mut())
+                .await
+                .is_err()
+        );
+        let first = tokio::time::timeout(Duration::ZERO, first.as_mut())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(free(), [0, 0, 0]);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, second.as_mut())
+                .await
+                .is_err()
+        );
+        drop(first);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, second.as_mut())
+                .await
+                .is_ok()
+        );
+    }
     #[tokio::test]
-    async fn handshakes_past_the_limit_wait_their_turn_or_are_closed() {
+    async fn a_starttls_without_a_place_in_time_is_told_to_try_later_and_the_session_goes_on() {
+        let lab = Lab::with(Settings {
+            tls: true,
+            handshakes: 1,
+            ..Settings::default()
+        })
+        .await;
+        let held = lab.server.handshakes.try_acquire().unwrap();
+        let mut client = lab.open().await;
+        client.send(b"STARTTLS\r\n").await;
+        let start = Instant::now();
+        assert_eq!(fast(client.reply()).await, BUSY_TLS);
+        let took = start.elapsed();
+        assert!(
+            took >= HANDSHAKE_WAIT && took < HANDSHAKE_WAIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        // The session goes on without TLS, as it was before the STARTTLS.
+        assert!(
+            client
+                .say("EHLO c.example.org")
+                .await
+                .ends_with("\n250 STARTTLS")
+        );
+        client.envelope(&[TO]).await.unwrap();
+        let reply = client.data(BODY).await;
+        let commit = lab.arrived(&reply, BODY);
+        assert_eq!(commit["tls"], false);
+        assert_eq!(client.say("QUIT").await, "221 2.0.0 Bye");
+        assert_eq!(client.reply().await, "");
+        let session = &lab.recorded("MX_SESSION", 1).await[0];
+        assert_eq!(
+            session["reply_counts"]["tls/454:tls_wait_global:written"],
+            1
+        );
+        assert_eq!(session["refusals"], json!(["tls_wait_global"]));
+        assert!(session["tls_wait_ms"].is_u64(), "{session}");
+        assert!(session["tls_ms"].is_null(), "{session}");
+        drop(held);
+        assert_eq!(lab.server.handshakes.available_permits(), 1);
+        lab.holds(&[]);
+        // The network's share of them: its own senders wait for it, others handshake.
+        let lab = Lab::with(Settings {
+            tls: true,
+            handshake_network: Some(1),
+            ..Settings::default()
+        })
+        .await;
+        let share = lab
+            .server
+            .handshake_networks
+            .of("127.0.0.1".parse().unwrap());
+        let held = share.clone().try_acquire_owned().unwrap();
+        let mut client = lab.open().await;
+        client.send(b"STARTTLS\r\n").await;
+        assert_eq!(fast(client.reply()).await, BUSY_TLS);
+        assert_eq!(client.say("QUIT").await, "221 2.0.0 Bye");
+        assert_eq!(client.reply().await, "");
+        let session = &lab.recorded("MX_SESSION", 1).await[0];
+        assert_eq!(session["refusals"], json!(["tls_wait_net"]));
+        assert_eq!(session["reply_counts"]["tls/454:tls_wait_net:written"], 1);
+        // Another network gets its 220 and hands over.
+        let mut other = lab.connect_from("198.51.100.7").await;
+        other.hello().await;
+        assert_eq!(other.say("STARTTLS").await, "220 2.0.0 Ready to start TLS");
+        let mut other = other.handshake(&lab).await;
+        assert!(other.say("EHLO c.example.org").await.starts_with("250"));
+        // With the hold gone, this network's senders handshake too.
+        drop(held);
+        let mut client = lab.open().await;
+        assert_eq!(client.say("STARTTLS").await, "220 2.0.0 Ready to start TLS");
+        let mut client = client.handshake(&lab).await;
+        let hello = client.say("EHLO c.example.org").await;
+        assert!(hello.starts_with("250"));
+        assert_eq!(lab.server.handshakes.available_permits(), HANDSHAKES);
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_handshake_has_all_of_its_own_time_after_its_wait_for_a_place() {
+        let handshakes = 1;
+        let share_size = (handshakes / 4).max(1);
+        let lab = Lab::with(Settings {
+            tls: true,
+            handshakes,
+            ..Settings::default()
+        })
+        .await;
+        let share = lab
+            .server
+            .handshake_networks
+            .of("127.0.0.1".parse().unwrap());
+        let held = lab.server.handshakes.try_acquire().unwrap();
+        let mut client = lab.open().await;
+        client.send(b"STARTTLS\r\n").await;
+        // Once the session has this network's place, it waits for the one of all.
+        until(|| share.available_permits() == share_size - 1).await;
+        pass(HANDSHAKE_WAIT - Duration::from_secs(1)).await;
+        drop(held);
+        assert_eq!(client.reply().await, "220 2.0.0 Ready to start TLS");
+        // More than the handshake's own time, and the wait's, from the STARTTLS: its own time starts at its 220.
+        pass(HANDSHAKE - Duration::from_secs(1)).await;
+        let mut client = client.handshake(&lab).await;
+        let hello = client.say("EHLO c.example.org").await;
+        assert!(hello.starts_with("250"));
+        assert!(!hello.contains("STARTTLS"));
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn handshakes_past_the_limit_wait_their_turn_or_are_told_to_try_later() {
         // Below, at and above one address's own share of four.
         for handshakes in [2, 4, 100] {
             let lab = Lab::with(Settings {
@@ -2417,36 +2959,31 @@ pub mod tests {
                 ..Settings::default()
             })
             .await;
-            let start = |mut client: Client| async {
+            // Any number of clients that go on at once are all served, each waiting its turn.
+            let shaken = (0..12).map(|_| async {
+                let mut client = lab.open().await;
                 assert!(client.say("STARTTLS").await.starts_with("220"));
-                client
-            };
-            // Any number of clients that go on at once are all served.
-            let mut clients = vec![];
-            for _ in 0..12 {
-                clients.push(start(lab.open().await).await);
-            }
-            let shaken = clients.into_iter().map(|client| client.handshake(&lab));
-            for mut client in join_all(shaken).await {
+                let mut client = client.handshake(&lab).await;
                 assert!(client.say("EHLO c.example.org").await.starts_with("250"));
-            }
-            // Ones that don't hold every place, and nothing else.
-            let began = Instant::now();
-            let mut stalled = vec![];
-            for _ in 0..12 {
-                stalled.push(start(lab.open().await).await);
-            }
-            let held = handshakes.min(4);
-            until(|| lab.server.handshakes.available_permits() == handshakes - held).await;
+            });
+            join_all(shaken).await;
+            // No place left: a STARTTLS is told to try later, and the server carries on.
+            let held = lab
+                .server
+                .handshakes
+                .acquire_many(handshakes as u32)
+                .await
+                .unwrap();
+            let mut client = lab.open().await;
+            client.send(b"STARTTLS\r\n").await;
+            assert_eq!(fast(client.reply()).await, BUSY_TLS);
             lab.delivers().await;
-            pass(HANDSHAKE).await;
-            for mut client in stalled {
-                assert_eq!(client.reply().await, "");
-            }
-            assert!(began.elapsed() < HANDSHAKE + Duration::from_secs(5));
             // All of them are free again.
+            drop(held);
             assert_eq!(lab.server.handshakes.available_permits(), handshakes);
-            let mut client = start(lab.open().await).await.handshake(&lab).await;
+            let mut client = lab.open().await;
+            assert!(client.say("STARTTLS").await.starts_with("220"));
+            let mut client = client.handshake(&lab).await;
             assert!(client.say("EHLO c.example.org").await.starts_with("250"));
             lab.holds(&[]);
         }
@@ -2565,6 +3102,7 @@ pub mod tests {
         let reply = within(client.reply()).await;
         lab.arrived(&reply, &[&part[..], &b"x\r\n".repeat(4)].concat());
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (1, 1));
+        until(|| lab.nothing_arriving()).await;
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -2969,6 +3507,7 @@ pub mod tests {
                 spool_bytes: 0,
                 check_slots: 0,
                 handshakes: 0,
+                arriving_bytes: 0,
                 auth_bytes: None,
             },
             false,
@@ -3079,6 +3618,21 @@ pub mod tests {
                 },
                 "spool_bytes_global",
             ),
+            (
+                Settings {
+                    arriving: ARRIVING - 1,
+                    arriving_network: Some(ARRIVING),
+                    ..Settings::default()
+                },
+                "arriving_bytes_global",
+            ),
+            (
+                Settings {
+                    arriving_network: Some(ARRIVING - 1),
+                    ..Settings::default()
+                },
+                "arriving_bytes_net",
+            ),
         ] {
             let lab = Lab::with(settings).await;
             assert_eq!(lab.deliver(BODY).await, "452 4.3.1 Busy, try again later");
@@ -3137,6 +3691,7 @@ pub mod tests {
             // The session was in the message's body.
             assert_eq!(session["stage"], "body", "{how}");
             assert_eq!(lab.server.records.flight.data.now(), 0);
+            until(|| lab.nothing_arriving()).await;
             lab.holds(&[]);
         }
     }
@@ -3392,6 +3947,7 @@ pub mod tests {
             assert_eq!(told(session), want, "{want}");
             assert_eq!(session["refusals"], refusals, "{want}");
             assert!(lab.records("MX_MESSAGE").is_empty(), "{want}");
+            assert!(lab.nothing_arriving(), "{want}");
         }
     }
     /// A commit cut off after it was sent may be durable: its record says it was tried and its state is unknown.
@@ -3653,6 +4209,19 @@ pub mod tests {
             assert_eq!(lab.api.drops.calls(), calls, "{to:?}");
         }
         lab.holds(&[]);
+    }
+    #[test]
+    fn the_head_kept_in_memory_never_takes_more_room_than_its_charge() {
+        let all: Vec<u8> = (0..300_000).map(|i| (i * 31 % 251) as u8).collect();
+        let mut head = vec![];
+        for piece in all.chunks(7_001) {
+            keep_head(&mut head, piece);
+            assert!(head.len() <= HEAD);
+            assert!(head.capacity() <= HEAD);
+        }
+        assert_eq!(head.len(), HEAD);
+        assert!(head == all[..HEAD]);
+        assert_eq!(ARRIVING, HEAD + 2 * BUFFER);
     }
     #[test]
     fn header_fields_are_taken_unfolded_and_cut() {

@@ -14,13 +14,13 @@
 //! | `More` | reads more bytes: `src` is used up |
 //! | `Reply(bytes)` | writes them |
 //! | `Close(bytes)` | writes them and closes |
-//! | `StartTls(bytes)` | writes them, discards every byte it has already read, does the handshake, calls `tls_established()` (which does nothing at any other time) |
+//! | `StartTls(bytes)` | writes them, discards every byte it has already read, does the handshake, calls `tls_established()` (which does nothing at any other time); or, when it has no place for the handshake, writes nothing of them and calls `tls_busy()` instead |
 //! | `Rcpt(address)` | decides about a valid, lower-cased recipient and calls `rcpt()` |
 //! | `Data` | decides whether it can take a message now and calls `data()` |
 //! | `Body` | takes `body` (at most BODY_STEP bytes) and must clear it before it calls `next()` again: a `body` that isn't empty is answered `421` and Close. If it can't keep the bytes it calls `fail_body()` |
 //! | `EndOfData { size }` | stores and commits the message of `size` bytes, then calls `finish()` |
 //!
-//! `rcpt()`, `data()` and `finish()` answer a Step (`Reply` or `Close`) that is carried out like any other, and each must
+//! `rcpt()`, `data()`, `tls_busy()` and `finish()` answer a Step (`Reply` or `Close`) that is carried out like any other, and each must
 //! be called before `next()` is called again. Calling one at another time, or `next()` too early, answers `421` and Close.
 //! `mail_from()`, `recipients()` and `helo()` describe the current transaction until `finish()` is called. `answer()` says
 //! why the last `Reply`, `Close` or `StartTls` was what it is: its stage, code and reason. A decision the shell makes
@@ -90,7 +90,8 @@ pub enum Step {
     Reply(Vec<u8>),
     /// Write it, then close.
     Close(Vec<u8>),
-    /// Write it, discard any bytes already buffered, do the handshake, then call `tls_established`.
+    /// Write it, discard any bytes already buffered, do the handshake, then call `tls_established`, or, without a place
+    /// for it, call `tls_busy` instead of writing it.
     StartTls(Vec<u8>),
     /// A syntactically valid recipient, lower-cased. Answer with `rcpt`.
     Rcpt(String),
@@ -241,6 +242,20 @@ impl Mx {
         self.mail_refused = false;
         self.helo.clear();
         self.reset();
+    }
+    /// Instead of carrying out `Step::StartTls`, before anything of it is written: there is no place for a handshake now.
+    /// Answers 454, and the session goes on without TLS, as it was before the STARTTLS. Calling it at another time
+    /// answers `421` and Close.
+    pub fn tls_busy(&mut self, reason: Reason) -> Step {
+        if !matches!(self.phase, Phase::Tls) {
+            return self.misused(Stage::Tls);
+        }
+        self.phase = Phase::Command;
+        self.say(
+            Stage::Tls,
+            reason,
+            "454 4.7.0 TLS not available due to temporary reason",
+        )
     }
     /// Answers `Step::Rcpt`.
     pub fn rcpt(&mut self, decision: RcptDecision) -> Step {
@@ -1650,6 +1665,59 @@ mod tests {
             panic!()
         };
         assert!(r.ends_with(b"250 STARTTLS\r\n"));
+    }
+    /// A STARTTLS with no place for its handshake is answered 454 without counting as an error, and the session goes on
+    /// as it was before it.
+    #[test]
+    fn a_handshake_without_a_place_is_refused_for_now_and_the_session_goes_on() {
+        let reply =
+            Step::Reply(b"454 4.7.0 TLS not available due to temporary reason\r\n".to_vec());
+        let mx = || Mx::new("mx.test", limits(), false, true);
+        let mut body = vec![];
+        let mut m = mx();
+        let mut src: &[u8] =
+            b"EHLO c\r\nMAIL FROM:<s@c.test>\r\nRCPT TO:<a@d.test>\r\nSTARTTLS\r\nNOOP\r\n";
+        while !matches!(m.next(&mut src, &mut body), Step::Rcpt(_)) {}
+        m.rcpt(RcptDecision::Accept);
+        assert!(matches!(m.next(&mut src, &mut body), Step::StartTls(_)));
+        assert!(src.is_empty());
+        assert_eq!(m.tls_busy(Reason::TlsWaitGlobal), reply);
+        let answer = m.answer().unwrap();
+        assert_eq!(
+            (answer.stage, answer.code, answer.reason),
+            (Stage::Tls, 454, Reason::TlsWaitGlobal)
+        );
+        assert!(answer.allowed());
+        assert_eq!((m.helo(), m.mail_from()), ("c", "s@c.test"));
+        assert_eq!(m.recipients(), &["a@d.test".to_owned()][..]);
+        let mut src: &[u8] = b"DATA\r\n";
+        assert_eq!(m.next(&mut src, &mut body), Step::Data);
+        // Nothing is due, so the handshake neither starts TLS nor ends the session.
+        let mut m = mx();
+        let mut src: &[u8] = b"STARTTLS\r\n";
+        assert!(matches!(m.next(&mut src, &mut body), Step::StartTls(_)));
+        assert_eq!(m.tls_busy(Reason::TlsWaitNet), reply);
+        m.tls_established();
+        let mut src: &[u8] = b"EHLO c\r\n";
+        let Step::Reply(r) = m.next(&mut src, &mut body) else {
+            panic!()
+        };
+        assert!(r.ends_with(b"250 STARTTLS\r\n"));
+        // More than the ten errors that close a session.
+        let mut m = mx();
+        let mut src: &[u8] = b"EHLO c\r\n";
+        assert!(matches!(m.next(&mut src, &mut body), Step::Reply(_)));
+        for _ in 0..12 {
+            let mut src: &[u8] = b"STARTTLS\r\n";
+            assert!(matches!(m.next(&mut src, &mut body), Step::StartTls(_)));
+            assert_eq!(m.tls_busy(Reason::TlsWaitIp), reply);
+        }
+        let mut src: &[u8] = b"NOOP\r\n";
+        let ok = Step::Reply(b"250 2.0.0 Ok\r\n".to_vec());
+        assert_eq!(m.next(&mut src, &mut body), ok);
+        // Out of turn.
+        let late: &[u8] = b"421 4.3.0 Try again later\r\n";
+        assert_eq!(mx().tls_busy(Reason::TlsWaitIp), Step::Close(late.to_vec()));
     }
     /// Each refusal and deferral says why, at the stage it was decided.
     #[test]

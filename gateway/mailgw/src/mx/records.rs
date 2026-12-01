@@ -215,6 +215,7 @@ pub struct Budgets {
     pub spool_bytes: usize,
     pub check_slots: usize,
     pub handshakes: usize,
+    pub arriving_bytes: usize,
 }
 
 /// Work in progress, counted up and down by the guards it holds.
@@ -576,7 +577,7 @@ impl Records {
                 "rss_bytes": budget(rss(), None),
                 "filesystem_bytes": budget(None, None),
                 "filesystem_inodes": budget(None, None),
-                "arriving_bytes": budget(None, None),
+                "arriving_bytes": budget(Some(now.arriving_bytes), Some(self.budgets.arriving_bytes as u64)),
             },
             "in_flight": {
                 "sessions": self.flight.sessions.now(),
@@ -616,6 +617,7 @@ pub struct Host {
     pub spool_bytes: u64,
     pub check_slots: u64,
     pub handshakes: u64,
+    pub arriving_bytes: u64,
     /// Used and the limit.
     pub auth_bytes: Option<(u64, u64)>,
 }
@@ -1297,6 +1299,7 @@ mod tests {
             spool_bytes: 0,
             check_slots: 0,
             handshakes: 0,
+            arriving_bytes: 0,
             auth_bytes: None,
         }
     }
@@ -1668,6 +1671,7 @@ mod tests {
                 spool_bytes: 0,
                 check_slots: 0,
                 handshakes: 0,
+                arriving_bytes: 0,
                 auth_bytes: None,
             },
             false,

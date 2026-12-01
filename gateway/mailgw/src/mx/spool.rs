@@ -84,20 +84,27 @@ impl Spool {
             }),
         })
     }
-    /// Appends bytes of the message as sent, off the runtime's threads. Gives the buffer back, emptied, for reuse.
-    pub async fn write(&mut self, mut data: Vec<u8>) -> io::Result<Vec<u8>> {
+    /// Append the owner's bytes off-thread and return the owner. A cancelled caller leaves the
+    /// buffer and its memory reservation together until the blocking job drops them.
+    pub async fn append<B: AsRef<[u8]> + Send + 'static>(&mut self, buffer: B) -> io::Result<B> {
         let mut open = self.open.take().ok_or_else(unusable)?;
-        let (open, data) = blocking(move || {
-            open.file.write_all(&data)?;
-            open.object.update(&data);
-            open.body.update(&data);
+        let (open, buffer) = blocking(move || {
+            let data = buffer.as_ref();
+            open.file.write_all(data)?;
+            open.object.update(data);
+            open.body.update(data);
             open.size += data.len() as u64;
-            data.clear();
-            Ok((open, data))
+            Ok((open, buffer))
         })
         .await?;
         self.open = Some(open);
-        Ok(data)
+        Ok(buffer)
+    }
+    #[cfg(test)]
+    pub async fn write(&mut self, data: Vec<u8>) -> io::Result<Vec<u8>> {
+        let mut empty = self.append(data).await?;
+        empty.clear();
+        Ok(empty)
     }
     pub fn finish(self) -> io::Result<Stored> {
         let open = self.open.ok_or_else(unusable)?;
