@@ -4,7 +4,7 @@ import { Validator } from "jsonschema";
 import { render as velocity } from "velocityjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyPeer, type MergePins, type Slot, type Snapshot } from "./rollout";
+import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyImage, verifyPeer, type MergePins, type Slot, type Snapshot } from "./rollout";
 import { lifecycleRules, copiedMailExpiryRules } from "../api/src/mail-controls";
 import { verifyRetention } from "./staging";
 import * as p from "@pulumi/pulumi";
@@ -56,14 +56,15 @@ await p.runtime.setMocks({
   }
 }, "nightmail-mx", stage, false, "organization");
 const pins = { recording: "a".repeat(40), records: "f".repeat(40) };
-const slots: Slot[] = ["a","b"].map((zone,i) => ({revision:String(i+1).repeat(40), ami:"ami-"+String(i+1).repeat(17),
+const slots: Slot[] = ["a","b"].map((zone,i) => ({revision:String(stage === "production" ? 1 : i+1).repeat(40),
+  ...(stage === "production" ? {imageDigest:"sha256:"+"d".repeat(64)} : {}), ami:"ami-"+String(i+1).repeat(17),
   instanceType:stage === "production" ? "m7g.xlarge" : "m7g.large", apiOrigin:`https://${zone}.example.org`,
   bucket:"example-mx-"+zone, tokenParameter:"/example/"+zone}));
 const cfg = { enabled: String(enabled), entryName: stage === "dev" ? "inbound.mx-lab.dev.nightmail.dev" : "inbound.mx.nightmail.dev", drillRecipient:"drill@example.org",
   healthSubscriber:slots[0].apiOrigin+"/v1/events/mx", alarmEmail:"operator@example.org", slots:JSON.stringify(slots) };
 // Exercise omitted, explicitly empty and populated config in separate full mock stacks.
 const testSenders = ["192.0.2.9/32","198.51.100.17/32"];
-const sources = stage === "production" || incident === "b" ? undefined : incident === "a" ? [] : testSenders;
+const sources = incident === "b" ? undefined : incident === "a" ? [] : testSenders;
 function configure() {
   p.runtime.setAllConfig(Object.fromEntries(Object.entries(cfg).map(([k,v]) => ["nightmail-mx:"+k,v])));
   if (sources !== undefined) p.runtime.setConfig("nightmail-mx:entrySmtpSourceCidrs",JSON.stringify(sources));
@@ -87,6 +88,10 @@ const io = {
     const floor = stage === "dev" ? qualified : null;
     assert.deepEqual(actual, {recording:floor, records:floor}, "stack selected the wrong release floor");
     releaseFloor(s, pins, () => true);
+  },
+  image: (ref: string, rev: string) => {
+    assert.equal(ref,account+".dkr.ecr.us-east-2.amazonaws.com/nightmail-inbound-mx@"+slots[0].imageDigest);
+    assert.equal(rev,slots[0].revision);
   },
   bootstrap: () => template,
   peer: () => { throw new Error("unexpected peer check"); }
@@ -214,8 +219,21 @@ await p.runtime.runInPulumiStack(async () => {
       await assert.rejects(() => build(io), /individual IPv4 senders/);
     }
     if (stage === "production") {
-      p.runtime.setConfig("nightmail-mx:entrySmtpSourceCidrs",JSON.stringify(testSenders));
-      await assert.rejects(() => build(io), /Production SMTP entry ingress/);
+      configure();
+      for (const [override,error] of [[{imageDigest:undefined},/prebuilt image/],[{imageDigest:"latest"},/Invalid MX image/],
+        [{imageDigest:"sha256:"+"a".repeat(64)},/same image digest/],[{instanceType:"m7g.large"},/m7g.xlarge/],
+        [{revision:"c".repeat(40)},/same release/]] as const) {
+        p.runtime.setConfig("nightmail-mx:slots",JSON.stringify([slots[0],{...slots[1],...override}]));
+        await assert.rejects(() => build(io),error);
+      }
+      configure();
+      await assert.rejects(() => build({...io,bootstrap:() => "old host"}),/bootstrap must support/);
+      await assert.rejects(() => build({...io,image:() => {throw new Error("unpublished image");}}),/unpublished image/);
+      const partial = {...io,checkpoint:() => ({version:3,deployment:{resources:[{type:"aws:ec2/vpc:Vpc",urn:"::mx"}]}})};
+      await assert.rejects(() => build({...partial,image:() => {throw new Error("missing image on retry");}}),/missing image on retry/);
+      p.runtime.setConfig("nightmail-mx:slots",JSON.stringify([slots[0],{...slots[1],revision:"c".repeat(40)}]));
+      await assert.rejects(() => build(partial),/same release/);
+      assert.deepEqual(registrations,[]);
     }
     configure();
     p.runtime.setConfig("nightmail-mx:entryName","changed.example.org");
@@ -237,10 +255,11 @@ await p.runtime.runInPulumiStack(async () => {
     // A replacement of B inspects A's actual ID, not an address from the shared entry.
     const previous = structuredClone(live);
     const saved = inspectSnapshot(previous);
-    saved.hosts[0]!.outputs!.tags!.MxRelease = fingerprint({...slots[0],userData:slots[0].revision});
+    saved.hosts[0]!.outputs!.tags!.MxRelease = fingerprint({...slots[0],userData:slots[0].revision+
+      (stage === "production" ? account+".dkr.ecr.us-east-2.amazonaws.com/nightmail-inbound-mx@"+slots[0].imageDigest : "")});
     saved.hosts[1]!.protect = saved.attachments[1]!.protect = false;
     p.runtime.setConfig("nightmail-mx:maintenanceSlot","b");
-    const peerIO = {...io, checkpoint:() => previous, bootstrap:(rev: string) => rev,
+    const peerIO = {...io, checkpoint:() => previous, bootstrap:(rev: string) => rev+(stage === "production" ? "@GATEWAY_IMAGE@" : ""),
       peer:(...args: Parameters<typeof operator.peer>) => {
         assert.deepEqual(args,[account,"id-a","group",drill(stage,cfg.drillRecipient,cfg.entryName).name]);
         throw new Error("peer receipt required");
@@ -334,7 +353,12 @@ if (incident) {
       assert.ok(protectedNames.includes(type+"::mx-"+z));
     const statements = all("aws:iam/rolePolicy:RolePolicy").filter(r => r.role === "gateway-"+z)
       .flatMap(r => JSON.parse(r.policy).Statement);
-    assert.deepEqual(statements.map(s => s.Action).sort(), ["s3:PutObject","ssm:GetParameter"]);
+    const pull = statements.filter(s => String(s.Action).includes("ecr:"));
+    assert.deepEqual(statements.filter(s => !pull.includes(s)).map(s => s.Action).sort(), ["s3:PutObject","ssm:GetParameter"]);
+    if (stage === "production") {
+      assert.ok(host.userData.includes("nightmail-inbound-mx@"+slots[i].imageDigest));
+      assert.deepEqual(pull.map(s => s.Resource), ["*", "arn:aws:ecr:us-east-2:"+account+":repository/nightmail-inbound-mx"]);
+    } else assert.deepEqual(pull,[]);
     const put = statements.find(s => s.Action === "s3:PutObject");
     assert.equal(put.Resource, `arn:aws:s3:::example-mx-${z}/staging/mx-*`);
     assert.equal(put.Condition.StringEquals["s3:if-none-match"], "*");
@@ -481,6 +505,13 @@ if (incident) {
   assert.ok(skipped.metricQueries.some((q:any) => q.expression?.includes("errors >= 3")));
   assert.equal(all("aws:route53/record:Record").length, 0);
 }
+const manifest = {schemaVersion:2,config:{digest:"sha256:fixture"},layers:[]};
+const config = {os:"linux",architecture:"arm64",config:{Labels:{"org.opencontainers.image.revision":"fixture"}}};
+const inspect = (raw: object, cfg: object) => (mode: string) => mode === "--raw" ? raw : cfg;
+verifyImage("example","fixture",inspect(manifest,config));
+assert.throws(() => verifyImage("example","fixture",inspect({manifests:[]},config)),/single-platform/);
+assert.throws(() => verifyImage("example","wrong",inspect(manifest,config)),/revision/);
+assert.throws(() => verifyImage("example","fixture",inspect(manifest,{...config,architecture:"amd64"})),/arm64/);
 assert.equal(inspectSnapshot({version:3,deployment:{}}).exists,false);
 for (const deployment of [null, [], "bad", {resources:null}, {resources:{}}, {resources:[{}]},
   {pending_operations:{}},{pending_operations:[{}]},{resources:[{type:"aws:example",urn:5}]}]) {

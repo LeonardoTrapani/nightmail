@@ -57,7 +57,17 @@ install -m 0644 "$H"/*.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now mx-log-ship.service mx-network.service mx-resolver.service
 REV=$(git rev-parse HEAD)
-DOCKER_BUILDKIT=0 docker build --label "org.opencontainers.image.revision=$REV" -t "nightmail-mailgw:$REV" gateway
+image=$(cat "$C/image")
+if [[ -n "$image" ]]; then
+  registry=${image%%/*}
+  auth=$(mktemp -d /run/mx-image-auth.XXXXXX)
+  trap 'rm -rf -- "$auth"' EXIT
+  aws ecr get-login-password --region us-east-2 | docker --config "$auth" login --username AWS --password-stdin "$registry"
+  docker --config "$auth" pull --platform linux/arm64 "$image"
+else
+  ! grep -qx 'MAILGW_MX_HOSTNAME=inbound.mx.nightmail.dev' "$C/gateway.env" || exit 1
+  DOCKER_BUILDKIT=0 docker build --label "org.opencontainers.image.revision=$REV" -t "nightmail-mailgw:$REV" gateway
+fi
 systemctl enable --now mx-scanner@clamd.service mx-scanner@rspamd.service
 # The owner installs TLS after provisioning. Let the supervised gateway retry independently of bootstrap.
 systemctl enable --now --no-block mx-gateway.service

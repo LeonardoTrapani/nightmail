@@ -29,12 +29,15 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   const sources = cfg.getObject<unknown>("entrySmtpSourceCidrs") ?? [];
   if (!Array.isArray(sources) || !sources.every(s => typeof s === "string" && s.endsWith("/32") && isIPv4(s.slice(0, -3))))
     throw new Error("entrySmtpSourceCidrs must list individual IPv4 senders as /32 CIDRs");
-  if (stage === "production" && sources.length)
-    throw new Error("Production SMTP entry ingress is not enabled");
   const slots = cfg.getObject<Slot[]>("slots") ?? [];
   io.releases(slots, releasePins);
   if (slots.length !== 2) throw new Error("Exactly two slot releases are required");
+  const imageRepo = accounts[stage]+".dkr.ecr.us-east-2.amazonaws.com/nightmail-inbound-mx";
   function validateSlot(s: Slot) {
+    if (stage === "production" && (s.instanceType !== "m7g.xlarge" || !s.imageDigest))
+      throw new Error("Production slots need m7g.xlarge and a prebuilt image digest");
+    if (s.imageDigest !== undefined && (typeof s.imageDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(s.imageDigest)))
+      throw new Error("Invalid MX image digest");
     if (!/^[a-f0-9]{40}$/.test(s.revision) || !/^ami-[0-9a-f]{17}$/.test(s.ami) ||
         !["m7g.large","m7g.xlarge"].includes(s.instanceType) || !/^\/[a-zA-Z0-9_./-]+$/.test(s.tokenParameter) ||
         typeof s.bucket !== "string" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(s.bucket) ||
@@ -44,6 +47,15 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
     if (api.protocol !== "https:" || api.origin !== s.apiOrigin) throw new Error("Each slot needs an HTTPS API origin");
   }
   slots.forEach(validateSlot);
+  function sameArtifact(a: Slot, b: Slot) {
+    if (a.revision === b.revision && a.imageDigest !== b.imageDigest)
+      throw new Error("Both slots must use the same image digest for a revision");
+  }
+  // A first apply may have checkpointed the network before creating either gateway.
+  const firstHosts = !state.hosts.some(Boolean);
+  if (stage === "production" && firstHosts && slots[0].revision !== slots[1].revision)
+    throw new Error("Start both production slots on the same release");
+  sameArtifact(slots[0],slots[1]);
   const subscriber = new URL(cfg.require("healthSubscriber"));
   if (!slots.some(s => s.apiOrigin === subscriber.origin) || subscriber.search || subscriber.hash || subscriber.username || subscriber.password)
     throw new Error("healthSubscriber must be a pool API's signed SNS receiver");
@@ -51,11 +63,14 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   const email = cfg.require("alarmEmail");
   function release(s: Slot, i: number) {
     const zone = i ? "b" : "a", template = io.bootstrap(s.revision);
+    if (s.imageDigest && !template.includes("@GATEWAY_IMAGE@"))
+      throw new Error("The pinned host bootstrap must support prebuilt MX images");
     const env = { MAILGW_MX_HOSTNAME: entryName, MAILGW_MX_SLOT: zone.toUpperCase(), MAILGW_MX_API_URL: s.apiOrigin,
       ...stagingEnv(s.bucket) };
     const env64 = Buffer.from(Object.entries(env).map(([k,v]) => k+"="+v+"\n").join("")).toString("base64");
     const logId = s.logApiId ?? state.hosts[i]?.outputs?.tags?.MxLogApi;
     const render = (api: string) => ({ ami: s.ami, instanceType: s.instanceType, userData: template
+      .replaceAll("@GATEWAY_IMAGE@",s.imageDigest ? imageRepo+"@"+s.imageDigest : "")
       .replaceAll("@REVISION@",s.revision).replaceAll("@ENV64@",env64).replaceAll("@PARAMETER@",s.tokenParameter)
       .replaceAll("@LOG_URL@",`https://${api}.execute-api.us-east-2.amazonaws.com/live/${zone}`) });
     return { logId, render };
@@ -63,6 +78,8 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   const releases = slots.map(release);
   const fingerprints = releases.map(r => r.logId ? fingerprint(r.render(r.logId)) : undefined);
   const changed = changedSlot(state, fingerprints);
+  // Inspect only a new or changing pin: a temporarily unavailable peer artifact must not prevent its recovery.
+  const checkImages = firstHosts ? [...slots] : changed === undefined ? [] : [slots[changed]];
   const selected = cfg.get("maintenanceSlot");
   if (recovery !== undefined && selected !== undefined && recovery !== selected)
     throw new Error("Name only one slot for MX recovery");
@@ -77,6 +94,8 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   if (recovery !== undefined) {
     const intended = cfg.requireObject<Slot>("recoveryRelease");
     validateSlot(intended);
+    sameArtifact(intended,slots[1-slotIndex!]);
+    checkImages.push(intended);
     amis.add(intended.ami);
     io.releases([intended], releasePins);
     const target = release(intended, slotIndex!);
@@ -110,6 +129,15 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       } else {
         io.peer(accounts[stage], id, state.group, proof.name);
       }
+    }
+  }
+  const verified = new Set<string>();
+  for (const slot of checkImages) {
+    if (!slot.imageDigest) continue;
+    const key = slot.revision+"@"+slot.imageDigest;
+    if (!verified.has(key)) {
+      io.image(imageRepo+"@"+slot.imageDigest,slot.revision);
+      verified.add(key);
     }
   }
   for (const id of amis) await verifyAmi(id);
@@ -198,6 +226,12 @@ function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL,
       Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: "ssm:GetParameter",
         Resource: `arn:aws:ssm:us-east-2:${accounts[stage]}:parameter${tokenParameter}` }] }) });
     const storage = stageGrant(z.zone, bucket, role);
+    if (slots[i].imageDigest) storage.push(new aws.iam.RolePolicy("pull-image-"+z.zone, { role: role.name,
+      policy: JSON.stringify({Version:"2012-10-17",Statement:[
+        {Effect:"Allow",Action:"ecr:GetAuthorizationToken",Resource:"*"},
+        {Effect:"Allow",Action:["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer","ecr:BatchCheckLayerAvailability"],
+          Resource:`arn:aws:ecr:us-east-2:${accounts[stage]}:repository/nightmail-inbound-mx`},
+      ]}) }));
     const release = releases[i];
     const logId = p.output(release.logId ?? logs.apiId);
     const desired = logId.apply(release.render);

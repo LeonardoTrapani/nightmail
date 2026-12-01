@@ -2,4 +2,6 @@ config:
   aws:region: us-east-2
   aws:allowedAccountIds: ['009882681002']
   nightmail-mx:enabled: false
+  # No entry ingress until the external canary sender is approved.
+  nightmail-mx:entrySmtpSourceCidrs: []
   nightmail-mx:entryName: inbound.mx.nightmail.dev

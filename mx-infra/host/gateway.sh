@@ -24,10 +24,18 @@ unset token
 ip=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}')
 test -n "$ip"
 rev=$(git -C /opt/nightmail rev-parse HEAD)
+image=$(cat "$C/image")
+if [[ -n "$image" ]]; then
+  # Inspect the exact registry digest on every start; never launch a mutable tag.
+  test "$(docker image inspect -f '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "linux/arm64 $rev"
+else
+  test "$host" != inbound.mx.nightmail.dev
+  image="nightmail-mailgw:$rev"
+fi
 exec docker run --rm --ulimit nofile=32768:32768 --name mx-gateway --network host --log-driver journald --cap-drop ALL \
   --security-opt no-new-privileges --env-file "$C/gateway.env" --user 65532:65532 \
   --mount type=bind,src=/run/mx-gateway/token,dst=/run/mx-token,readonly -e MAILGW_MX_API_TOKEN_FILE=/run/mx-token \
   -e MAILGW_MODE=mx -e MAILGW_BIND="$ip" -e MAILGW_MX_PORT=25 -e MAILGW_HEALTH_BIND="$ip" -e MAILGW_HEALTH_PORT=8080 \
   -e MAILGW_MX_SCAN_SLOTS=4 -e MAILGW_MX_CLAMD_ADDR=127.0.0.1:3310 -e MAILGW_MX_RSPAMD_URL=http://127.0.0.1:11333 \
   -e MAILGW_CERT=/tls/cert.pem -e MAILGW_KEY=/tls/key.pem -v "$C/tls:/tls:ro" -v "$C/resolv.conf:/etc/resolv.conf:ro" \
-  "nightmail-mailgw:$rev"
+  --pull=never "$image"

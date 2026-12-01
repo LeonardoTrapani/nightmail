@@ -12,6 +12,7 @@ git checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = @REVISION@
 install -d -m 0750 /etc/nightmail-mx
 printf %s @ENV64@ | base64 -d > /etc/nightmail-mx/gateway.env
+printf '%s\n' '@GATEWAY_IMAGE@' > /etc/nightmail-mx/image
 printf '%s\n' '@PARAMETER@' > /etc/nightmail-mx/parameter
 printf '%s\n' '@LOG_URL@' > /etc/nightmail-mx/log-url
 bash mx-infra/host/install.sh

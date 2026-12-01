@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 export type Slot = { revision: string; ami: string; instanceType: string; apiOrigin: string; tokenParameter: string;
-  bucket: string; logApiId?: string };
+  bucket: string; imageDigest?: string; logApiId?: string };
 type Resource = { type: string; urn: string; id?: string; delete?: boolean; protect?: boolean; outputs?: { tags?: Record<string,string> } };
 export type Snapshot = { version: number; deployment: { resources?: Resource[]; pending_operations?: unknown[] } };
 export type MergePins = { recording: string | null; records: string | null };
@@ -104,7 +104,19 @@ export function verifyPeer(id: string, doc: string, target: {Target?: {Id?: stri
     throw new Error("A successful, direct delivery on the current surviving instance within 15 minutes is required");
 }
 
+// Read the immutable manifest and config using the operator's pre-authenticated registry session.
+export function verifyImage(reference: string, revision: string, inspect = (mode: string, ref: string) =>
+  JSON.parse(execFileSync("skopeo", ["inspect",mode,"docker://"+ref], {encoding:"utf8"}))) {
+  const manifest = inspect("--raw",reference);
+  if (manifest.schemaVersion !== 2 || !manifest.config?.digest || !Array.isArray(manifest.layers) || manifest.manifests)
+    throw new Error("Pin the single-platform MX image manifest, not a multi-platform index");
+  const config = inspect("--config",reference);
+  if (config.os !== "linux" || config.architecture !== "arm64" || config.config?.Labels?.["org.opencontainers.image.revision"] !== revision)
+    throw new Error("MX image must be linux/arm64 with the pinned revision label");
+}
+
 export const operator = {
+  image: verifyImage,
   checkpoint(stack: string, read = (args: string[]) => execFileSync("pulumi", args,
     { encoding: "utf8", maxBuffer: 32*1024*1024 })): Snapshot {
     // No refresh, decryption or state writes. An unreadable checkpoint is never mistaken for an empty one.

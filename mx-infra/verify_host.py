@@ -422,9 +422,10 @@ with tempfile.TemporaryDirectory() as d:
     tmp = Path(d)
     (tmp/"docker").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGS"\n')
     (tmp/"docker").chmod(0o755)
+    (tmp/"image").write_text("")
     (tmp/"parameter").write_text("/fixture")
     secret = "synthetic-test-only-token-0123456789"
-    env = {**os.environ, "PATH":d+":"+os.environ["PATH"], "ARGS":d+"/args", "C":d,"FIXTURE":secret}
+    env = {**os.environ, "PATH":d+":"+os.environ["PATH"], "ARGS":d+"/args", "C":d,"host":"mx.example.test","FIXTURE":secret}
     stubs = """
 aws() { printf '%s' "$FIXTURE"; }
 ip() { echo 'dev eth0 src 10.84.0.42'; }
@@ -441,6 +442,18 @@ chown() { printf '%s' "$1" > "$C/ownership"; }
     assert secret not in "\n".join(args) and not any(a.startswith("MAILGW_MX_API_TOKEN=") for a in args)
     assert (tmp/"token").read_text() == secret and (tmp/"token").stat().st_mode & 0o777 == 0o440
     assert (tmp/"ownership").read_text() == "0:65532"
+    # Bind the checked registry digest to the Docker invocation (and reject a mismatched config on restart).
+    pinned = "registry.example.test/nightmail-inbound-mx@sha256:"+"a"*64
+    (tmp/"image").write_text(pinned)
+    (tmp/"docker").write_text('#!/bin/sh\nif [ "$1" = image ]; then echo "$IMAGE_METADATA"; else printf "%s\\n" "$@" > "$ARGS"; fi\n')
+    launch = stubs+"ip=192.0.2.1\n"+gateway[gateway.index("rev=$(git "):]
+    for metadata in ("linux/amd64 synthetic","linux/arm64 wrong","linux/arm64 synthetic"):
+        (tmp/"args").unlink(missing_ok=True)
+        check = subprocess.run(["/bin/bash","-euc",launch],env={**env,"IMAGE_METADATA":metadata})
+        if metadata == "linux/arm64 synthetic":
+            assert check.returncode == 0 and (tmp/"args").read_text().splitlines()[-2:] == ["--pull=never",pinned]
+        else:
+            assert check.returncode != 0 and not (tmp/"args").exists()
     # A scan the gateway won't wait for past ten seconds must end within them; one it waits for gets the longest checks less five seconds (gateway/mailgw/src/mx/checks.rs).
     scan_time = [int(ms) for ms in re.findall(r"CLAMD_CONF_MaxScanTime=(\d+)\b", (host/"scanner.sh").read_text())]
     assert len(scan_time) == 1, "clamd's scan-time limit must be set once"
@@ -508,12 +521,14 @@ assert "    prefetch: yes" in (host/"unbound.conf").read_text().splitlines()
 # Run the real build/start tail and bootstrap marker action twice with systemd and Docker replaced.
 # The gateway cannot start synchronously because the certificate has not arrived on either boot.
 cloud_init = (host/"cloud-init.sh").read_text()
-install_tail = setup[setup.index("DOCKER_BUILDKIT="):]
+install_tail = setup[setup.index('image=$(cat "$C/image")'):]
 bootstrap_tail = cloud_init.split("bash mx-infra/host/install.sh\n",1)[1].split("\nINSTALL",1)[0]
 condition = next(line.split("=!",1)[1] for line in cloud_init.splitlines() if line.startswith("ConditionPathExists=!"))
 with tempfile.TemporaryDirectory() as d:
     marker = Path(d)/"installed"
-    env = {**os.environ, "REV":"synthetic", "TRACE":str(Path(d)/"calls")}
+    (Path(d)/"image").write_text("")
+    (Path(d)/"gateway.env").write_text("MAILGW_MX_HOSTNAME=mx.example.test\n")
+    env = {**os.environ, "C":d, "REV":"synthetic", "TRACE":str(Path(d)/"calls")}
     commands = """
 docker() { echo "$1" >> "$TRACE"; }
 systemctl() {
