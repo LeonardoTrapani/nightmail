@@ -3,3 +3,22 @@ config:
   aws:allowedAccountIds: ['905840579680']
   nightmail-mx:enabled: false
   nightmail-mx:entryName: inbound.mx-lab.dev.nightmail.dev
+  nightmail-mx:alarmEmail: ryan@anoma.ly
+  nightmail-mx:drillRecipient: drill@t1.mx-lab.dev.nightmail.dev
+  # SNS cannot confirm through NAT-only ingress; resolve the separate health intake before relying on it.
+  nightmail-mx:healthSubscriber: https://api.mx-lab.dev.nightmail.dev/v1/events/mx
+  # Both slots stay off until their revisions contain the reviewed recording probe and records.
+  nightmail-mx:slots:
+    - ami: ami-0764618e562d41deb
+      revision: d5fbd7b7417fe6f38c2bd971ac50c8c5015ca742
+      instanceType: m7g.large
+      apiOrigin: https://api.mx-lab.dev.nightmail.dev
+      tokenParameter: /nightmail-mx-lab/mx-inbound-token
+      bucket: nightmail-mx-lab-905840579680-us-east-2
+    - ami: ami-0764618e562d41deb
+      revision: d5fbd7b7417fe6f38c2bd971ac50c8c5015ca742
+      instanceType: m7g.large
+      apiOrigin: https://api.mx-lab.dev.nightmail.dev
+      tokenParameter: /nightmail-mx-lab/mx-inbound-token
+      bucket: nightmail-mx-lab-905840579680-us-east-2
+encryptionsalt: v1:448UwZ4rzM4=:v1:OqIFhqWYTlyzFv2B:EbV6LkUfOr+duxQ68Sik7sc2v0asog==
