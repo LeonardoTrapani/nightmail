@@ -422,7 +422,7 @@ if (incident) {
   // Only evaluate the positive JSON-pattern grammar used here; an unknown operator needs an explicit test.
   const sources = new Set(["MX_HOST","MX_HOST_OS","MX_DEPENDENCY","MX_MESSAGE","MX_SCAN_FAILED","MX_SPAM_NOT_SCANNED","MX_SPAM_SCAN_UNFINISHED"]);
   for (const f of filters) {
-    const expr: string = f.pattern.slice(1,-1).replace(/\$\.(\w+)\s+(=|>=|IS)\s+("[^"]*"|TRUE|FALSE|\*|\d+)/g,
+    const expr: string = f.pattern.slice(1,-1).replace(/\$\.(\w+)\s+(=|>=|IS)\s+("[^"]*"|TRUE|FALSE|\*|-?\d+)/g,
       (_: string,key: string,operator: string,value: string) => {
         const knownSource = operator === "=" && (key === "code" || key === "message") && sources.has(value.slice(1,-1));
         return knownSource ? "0" : "1";
@@ -459,8 +459,23 @@ if (incident) {
   assert.deepEqual(patterns("UnplannedRestart"),Array(2).fill('{ $.code = "MX_HOST" && $.unplanned_restart IS TRUE }'));
   assert.ok(patterns("SpamNotScanned").every(p => ["MX_SPAM_SCAN_UNFINISHED","mailScan","spamNotScanned"].every(k => p.includes(k))));
   assert.ok(patterns("CommitFailed").every(p => p.includes("commitFailed")));
-  assert.equal(new Set(filters.map(f => f.metricTransformation.name)).size,28);
-  assert.equal(alarms.length,22);
+  const production = stage === "production";
+  assert.equal(new Set(filters.map(f => f.metricTransformation.name)).size,production ? 30 : 28);
+  assert.equal(alarms.length,production ? 26 : 22);
+  for (const a of alarms) {
+    const actions = production && !a.name.endsWith("-below-30") ? ["arn:mock:alerts","arn:aws:sns:us-east-2:009882681002:bane-alerts"] : ["arn:mock:alerts"];
+    assert.deepEqual(a.alarmActions,actions);
+    assert.deepEqual(a.okActions,actions);
+  }
+  if (production) for (const z of ["a","b"]) {
+    const metric = "CertDays-"+z;
+    assert.deepEqual(patterns(metric),['{ $.code = "MX_HOST" && $.cert_days >= -2147483648 }']);
+    for (const days of [30,7]) {
+      const a = alarms.find(a => a.name.endsWith("certificate-"+z+"-below-"+days));
+      assert.deepEqual([a.metricName,a.statistic,a.threshold,a.period,a.evaluationPeriods,a.comparisonOperator,a.treatMissingData],
+        [metric,"Minimum",days,300,2,"LessThanThreshold","breaching"]);
+    }
+  }
   const skipped = alarms.find(a => a.name.endsWith("SpamNotScanned"));
   assert.equal(skipped.threshold, 2);
   assert.ok(skipped.metricQueries.some((q:any) => q.expression?.includes("errors >= 3")));

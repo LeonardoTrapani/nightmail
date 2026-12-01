@@ -5,11 +5,13 @@ export function monitor(stage: string, email: string, hosts: aws.ec2.Instance[],
   lb: aws.lb.LoadBalancer, tg: aws.lb.TargetGroup, sampler: aws.lambda.Function) {
   const topic = new aws.sns.Topic("alerts");
   new aws.sns.TopicSubscription("operator", { topic: topic.arn, protocol: "email", endpoint: email });
+  // The existing confirmed Ohio pager is independent of both Nightmail and the new email subscription.
+  const actions = stage === "production" ? [topic.arn,"arn:aws:sns:us-east-2:009882681002:bane-alerts"] : [topic.arn];
   const ns = "Nightmail/MX/"+stage;
   function alarm(name: string, description: string, namespace: string, metricName: string, statistic: string, threshold: number,
-    period: number, evaluationPeriods: number, dimensions: Record<string,p.Input<string>> = {}, low = false, missing = "notBreaching") {
+    period: number, evaluationPeriods: number, dimensions: Record<string,p.Input<string>> = {}, low = false, missing = "notBreaching", destinations = actions) {
     new aws.cloudwatch.MetricAlarm(name, { name: `nightmail-mx-${stage}-${name}`, alarmDescription: description, namespace,
-      metricName, statistic, period, evaluationPeriods, threshold, dimensions, alarmActions: [topic.arn], okActions: [topic.arn],
+      metricName, statistic, period, evaluationPeriods, threshold, dimensions, alarmActions: destinations, okActions: destinations,
       comparisonOperator: low ? "LessThanThreshold" : "GreaterThanOrEqualToThreshold", treatMissingData: missing });
   }
   alarm("target-sampler", "Check the target sampler, its role and SNS delivery.", "AWS/Lambda", "Errors", "Sum", 1, 60, 1,
@@ -49,6 +51,14 @@ export function monitor(stage: string, email: string, hosts: aws.ec2.Instance[],
     }
     alarm("clock-"+z, "Check chronyc tracking against Amazon Time Sync; check ACK uncertainty.", ns, "ClockWarning-"+z,
       "Maximum", 1, 60, 1);
+    if (stage === "production") {
+      const metric = "CertDays-"+z;
+      filter("Certificate", '{ $.code = "MX_HOST" && $.cert_days >= -2147483648 }', metric, "$.cert_days");
+      for (const days of [30,7]) {
+        alarm("certificate-"+z+"-below-"+days, "Renew STARTTLS for the entry and verify the chain on both slots.", ns,
+          metric, "Minimum", days, 300, 2, {}, true, "breaching", days === 30 ? [topic.arn] : actions);
+      }
+    }
     filter("Heartbeat", '{ $.code = "MX_HOST" }', "Heartbeat-"+z, "1", "0");
     alarm("heartbeat-"+z, "Gateway heartbeat missing; compare the slot's journal with its NLB health.", ns, "Heartbeat-"+z,
       "Sum", 1, 60, 2, {}, true, "breaching");
@@ -70,6 +80,6 @@ export function monitor(stage: string, email: string, hosts: aws.ec2.Instance[],
       evaluationPeriods: 1, comparisonOperator: "GreaterThanThreshold", threshold: 2,
       metricQueries: [series("attempts", "ScanAttempts"), series("errors", name),
         { id: "rate", expression: "IF((attempts > 0) AND (errors >= 3), 100 * errors / attempts, 0)", returnData: true }],
-      treatMissingData: "notBreaching", alarmActions: [topic.arn], okActions: [topic.arn] });
+      treatMissingData: "notBreaching", alarmActions: actions, okActions: actions });
   }
 }
