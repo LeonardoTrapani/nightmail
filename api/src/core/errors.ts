@@ -233,7 +233,7 @@ export const errors = Object.fromEntries([400, 401, 402, 403, 404, 409, 413, 422
 // READ_TOO_LARGE instead, see budgetedRead) or after waiting lock_timeout for a lock (55P03).
 // Either way, statements the request committed before the failing one stay, which is what Idempotency-Key is for.
 // Drizzle wraps all of them, so read the cause chain.
-const TRANSIENT_SQLSTATES = new Set(['58000', '53300', '57P01', '57P02', '57P03', '25006', '53100', '57014', '55P03']);
+const TRANSIENT_SQLSTATES = new Set(['58000', '53300', '57P01', '57P02', '57P03', '25006', '53100', '57014', '55P03', '25P04']);
 const READ_ONLY_CLUSTER = /^pg_readonly: invalid statement because cluster is read-only\b/;
 const TRANSIENT_SOCKET_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE']);
 // node-postgres's pool checkout timeout is the same condition as Hyperdrive's "Failed to acquire a connection".

@@ -11,7 +11,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -24,6 +24,26 @@ use tokio::{
 
 pub const KEY: &str = "test-key-test-key-test-key-test-key";
 pub const BUCKET: &str = "inbound";
+/// The body of every error the API answers itself, as it does.
+const API_ERROR: &[u8] = br#"{"error":{"code":"SCRIPTED","message":"Scripted."}}"#;
+
+// Return the same definite refusal envelopes that the recording API sends.
+fn api_refusal(status: u16) -> Reply {
+    let code = match status {
+        400 => "INVALID_JSON",
+        401 => "AUTH_REQUIRED",
+        403 => "PROTOCOL_DENIED",
+        404 => "NOT_FOUND",
+        409 => "MX_OBJECT_MISMATCH",
+        413 => "REQUEST_TOO_LARGE",
+        422 => "INVALID_REQUEST",
+        _ => "SCRIPTED",
+    };
+    Reply::new(
+        status,
+        json!({"error":{"code":code}}).to_string().into_bytes(),
+    )
+}
 
 /// What happens to one call.
 #[derive(Clone, Debug, Default)]
@@ -34,8 +54,12 @@ pub enum Fault {
     Delay(Duration),
     /// Read the request and never answer.
     Hang,
-    /// Answer with this status, not applied.
+    /// Answer with this status, not applied. The API's answer has its error body.
     Status(u16),
+    /// Answer with this status and an HTML page, as a proxy on the way does; not applied.
+    Page(u16),
+    /// Answer 429 with this Retry-After, not applied.
+    Throttle(String),
     /// Answer with this status and body, not applied.
     Answer(u16, Vec<u8>),
     /// Close the connection, not applied.
@@ -215,7 +239,7 @@ impl FakeStore {
                 }
             }
         };
-        let server = Server::start(handler).await;
+        let server = Server::start(handler, b"").await;
         Self {
             url: server.url.clone(),
             put,
@@ -336,6 +360,10 @@ pub struct FakeApi {
     asked: Arc<Mutex<HashSet<String>>>,
     dropped: Arc<Mutex<HashSet<String>>>,
     commits: Commits,
+    /// The milliseconds each commit had left when it came.
+    deadlines: Arc<Mutex<Vec<i64>>>,
+    /// Commits answered, also when their client had gone.
+    answered: Arc<AtomicUsize>,
     refused: Log,
     server: Server,
 }
@@ -343,7 +371,7 @@ pub struct FakeApi {
 type Commits = Arc<Mutex<HashMap<String, (Value, String)>>>;
 impl FakeApi {
     /// With a store, a commit is refused unless the object is there with its size and checksum and names this very body, as
-    /// the API does.
+    /// the API does. A commit names its deadline and records nothing from then on, as the API does.
     pub async fn start(store: Option<&FakeStore>) -> Self {
         let (host, commit) = (Script::default(), Script::default());
         let drops = Script::default();
@@ -351,11 +379,16 @@ impl FakeApi {
         let asked = Arc::<Mutex<HashSet<String>>>::default();
         let dropped = Arc::<Mutex<HashSet<String>>>::default();
         let (commits, refused) = (Commits::default(), Log::default());
+        let (deadlines, answered) = (
+            Arc::<Mutex<Vec<i64>>>::default(),
+            Arc::<AtomicUsize>::default(),
+        );
         let objects = store.map(|store| store.objects.clone());
         let handler = {
             let (host, commit, claimed) = (host.clone(), commit.clone(), claimed.clone());
             let (drops, asked, dropped) = (drops.clone(), asked.clone(), dropped.clone());
             let (commits, refused) = (commits.clone(), refused.clone());
+            let (deadlines, answered) = (deadlines.clone(), answered.clone());
             move |request: &Request| {
                 let body = match check_signed(request) {
                     Ok(body) => body,
@@ -383,10 +416,22 @@ impl FakeApi {
                 if let Err(why) = check_commit(&body) {
                     return refuse(&refused, 422, why);
                 }
+                let Some(deadline) = request.headers.get("x-bane-deadline") else {
+                    return refuse(&refused, 422, "a commit without a deadline");
+                };
                 let (objects, commits) = (objects.clone(), commits.clone());
-                let refused = refused.clone();
+                let (refused, answered) = (refused.clone(), answered.clone());
                 let sha256 = hex::encode(Sha256::digest(&request.body));
+                // On this clock, which a test may have stopped or sped up.
+                let left =
+                    deadline.parse::<i64>().unwrap_or_default() - Utc::now().timestamp_millis();
+                deadlines.lock().unwrap().push(left);
+                let until = tokio::time::Instant::now() + Duration::from_millis(left.max(0) as u64);
                 let apply: Apply = Box::new(move |_| {
+                    answered.fetch_add(1, Relaxed);
+                    if tokio::time::Instant::now() >= until {
+                        return Reply::new(503, API_ERROR.to_vec());
+                    }
                     let id = body["id"].as_str().unwrap_or_default().to_owned();
                     let kept = objects.is_none_or(|objects| {
                         let objects = objects.lock().unwrap();
@@ -395,7 +440,7 @@ impl FakeApi {
                             .is_some_and(|object| same(object, &body) && object.commit == sha256)
                     });
                     if !kept {
-                        return Reply::new(409, vec![]);
+                        return api_refusal(409);
                     }
                     let recorded = recipients(&body)
                         .filter(|address| hosts.contains(&host_of(address)))
@@ -407,7 +452,7 @@ impl FakeApi {
                         let first = commits.entry(id).or_insert_with(|| commit.clone());
                         if *first != commit {
                             refused.lock().unwrap().push("a repeat that differs".into());
-                            return Reply::new(409, vec![]);
+                            return api_refusal(409);
                         }
                     }
                     Reply::json(json!({"recorded":recorded,"queued":recorded}))
@@ -415,7 +460,7 @@ impl FakeApi {
                 (commit.call(&request.body), apply)
             }
         };
-        let server = Server::start(handler).await;
+        let server = Server::start(handler, API_ERROR).await;
         Self {
             url: server.url.clone(),
             host,
@@ -425,6 +470,8 @@ impl FakeApi {
             asked,
             dropped,
             commits,
+            deadlines,
+            answered,
             refused,
             server,
         }
@@ -463,6 +510,14 @@ impl FakeApi {
     pub fn refused(&self) -> Vec<String> {
         self.refused.lock().unwrap().clone()
     }
+    /// The milliseconds each commit had left when it came.
+    pub fn deadlines(&self) -> Vec<i64> {
+        self.deadlines.lock().unwrap().clone()
+    }
+    /// The commits answered so far, also those whose client had gone.
+    pub fn answered(&self) -> usize {
+        self.answered.load(Relaxed)
+    }
     /// Waits for a client to close before it took a whole answer: how much of it was sent.
     pub async fn cut_off(&self) -> usize {
         let mut cut_off = self.server.cut_off.clone();
@@ -498,6 +553,22 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
         header("x-bane-content"),
         header("x-bane-scope"),
     );
+    // Signed with the rest when they are there, together, as the API takes them.
+    let digits = |value: &str, most: usize| {
+        (1..=most).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
+    };
+    let deadline = match (
+        request.headers.get("x-bane-deadline"),
+        request.headers.get("x-bane-try-ms"),
+    ) {
+        (Some(deadline), Some(length))
+            if deadline.len() == 13 && digits(deadline, 13) && digits(length, 6) =>
+        {
+            format!("\n{deadline}\n{length}")
+        }
+        (None, None) => String::new(),
+        _ => return Err("a deadline that isn't one"),
+    };
     let seconds: i64 = at.parse().unwrap_or_default();
     if at.len() != 10 || (Utc::now().timestamp() - seconds).abs() > 60 {
         return Err("a timestamp that isn't now");
@@ -506,7 +577,7 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
         return Err("a body that isn't the one signed");
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
-    mac.update(format!("POST\n{PATH}\n{at}\n{content}\n{scope}").as_bytes());
+    mac.update(format!("POST\n{PATH}\n{at}\n{content}\n{scope}{deadline}").as_bytes());
     if header("x-bane-signature") != hex::encode(mac.finalize().into_bytes()) {
         return Err("a wrong signature");
     }
@@ -553,7 +624,7 @@ fn check_drops(body: &Value) -> Result<(), &'static str> {
 }
 fn refuse(log: &Log, status: u16, why: &str) -> (Fault, Apply) {
     log.lock().unwrap().push(why.to_owned());
-    (Fault::None, Box::new(move |_| Reply::new(status, vec![])))
+    (Fault::None, Box::new(move |_| api_refusal(status)))
 }
 
 struct Request {
@@ -592,7 +663,11 @@ struct Server {
     task: JoinHandle<()>,
 }
 impl Server {
-    async fn start(handler: impl Fn(&Request) -> (Fault, Apply) + Send + Sync + 'static) -> Self {
+    /// `errors` is the body of an error the server answers itself (`Fault::Status`).
+    async fn start(
+        handler: impl Fn(&Request) -> (Fault, Apply) + Send + Sync + 'static,
+        errors: &'static [u8],
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (cut_off, watching) = watch::channel(None);
@@ -603,7 +678,7 @@ impl Server {
                 let shared = shared.clone();
                 connections.spawn(async move {
                     let (handler, cut_off) = &*shared;
-                    if let Some(sent) = exchange(stream, handler).await {
+                    if let Some(sent) = exchange(stream, handler, errors).await {
                         cut_off.send_replace(Some(sent));
                     }
                 });
@@ -625,11 +700,12 @@ impl Drop for Server {
 async fn exchange(
     stream: TcpStream,
     handler: &impl Fn(&Request) -> (Fault, Apply),
+    errors: &[u8],
 ) -> Option<usize> {
     stream.set_nodelay(true).ok()?;
     let mut stream = BufReader::new(stream);
     loop {
-        let sent = answer(&mut stream, handler).await?;
+        let sent = answer(&mut stream, handler, errors).await?;
         if sent.is_some() {
             return sent;
         }
@@ -639,6 +715,7 @@ async fn exchange(
 async fn answer(
     stream: &mut BufReader<TcpStream>,
     handler: &impl Fn(&Request) -> (Fault, Apply),
+    errors: &[u8],
 ) -> Option<Option<usize>> {
     let request = read_request(stream).await?;
     let (fault, apply) = handler(&request);
@@ -649,7 +726,16 @@ async fn answer(
             apply(&fault)
         }
         Fault::Hang => std::future::pending().await,
-        Fault::Status(status) => Reply::new(*status, vec![]),
+        Fault::Status(status) if errors == API_ERROR => api_refusal(*status),
+        Fault::Status(status) => Reply::new(*status, errors.to_vec()),
+        Fault::Page(status) => Reply::new(
+            *status,
+            b"<html><body>502 Bad Gateway</body></html>".to_vec(),
+        ),
+        Fault::Throttle(after) => Reply {
+            headers: format!("retry-after: {after}\r\n"),
+            ..Reply::new(429, errors.to_vec())
+        },
         Fault::Answer(status, body) => Reply::new(*status, body.clone()),
         Fault::Close => return None,
         Fault::ApplyThenClose => {

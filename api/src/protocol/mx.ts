@@ -4,8 +4,10 @@
  * whether a recipient's host is claimed and, for a host that wants it, whether the message would be dropped. */
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import type { Pool as PgPool, PoolClient } from 'pg';
 import { z } from 'zod';
-import { ApiError, lazyModule } from '../core/errors.js';
+import { ApiError, databaseCodeOf, lazyModule } from '../core/errors.js';
 import { boundRequestBody } from '../core/request-body.js';
 import { poolReceives } from '../core/states.js';
 import type { App, Config, Runtime } from '../core/types.js';
@@ -20,14 +22,26 @@ import { mxLane } from './admission.js';
 const loadS3 = lazyModule(() => import('@aws-sdk/client-s3'));
 const bad = () => new ApiError(403, 'PROTOCOL_DENIED', 'Protocol access denied.');
 const unavailable = () => new ApiError(503, 'MX_OBJECT_UNAVAILABLE', 'The staged object could not be checked.', undefined, true);
+const late = () => new ApiError(503, 'MX_DEADLINE', 'The mail server has given up on this attempt.', undefined, true);
+// The COMMIT may have been applied: the server treats this try as one whose answer it lost.
+const unknown = () => new ApiError(503, 'MX_COMMIT_UNKNOWN', 'Whether this attempt was recorded is not known.', undefined, true);
+const unsupported = () => new ApiError(503, 'MX_DB_UNSUPPORTED', 'Own MX needs PostgreSQL 17 or later.', undefined, true);
 const mismatch = () => new ApiError(409, 'MX_OBJECT_MISMATCH', 'The staged object is missing or is not the one this request describes.');
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
 const MAX_OBJECT = 40 * 1024 * 1024; // Ingest reads no larger staged object (mailbox/mime.ts).
 const CLOCK_SKEW_MS = 5 * 60_000;
-// The server gives one attempt 5 seconds and a commit 17 in all, then tells the sender to retry: rows written later would
-// be a second copy. So the object is checked within CHECK_MS or nothing is written, and the writing statement is
-// cancelled at WRITE_MS, its waits for locks included.
+// Each try of a commit names the moment the server gives up on it (x-bane-deadline, signed): then it tells the sender to
+// try again, and rows written later would be a second copy. So nothing is committed after that moment, less DEADLINE_SKEW_MS
+// (the most the two hosts' clocks may differ: both keep network time) and ANSWER_MS (for the transaction's COMMIT and the
+// answer's way back). A deadline further ahead than the server's longest try (TRY_MS) is a clock that runs ahead by more
+// than DEADLINE_SKEW_MS: nothing is written for it, and the server, failing every commit, goes out of service.
+const DEADLINE_SKEW_MS = 1000, ANSWER_MS = 500, TRY_MS = 7000;
+// Postgres ends the writing transaction itself at that moment, on its own clock (transaction_timeout, PostgreSQL 17 and
+// later), so a COMMIT that reaches it late is refused. On an older database the own MX records nothing (startup says so),
+// while everything else on it works as before.
+// Within that, the object is checked within CHECK_MS, and a writing statement is cancelled at WRITE_MS, waits for locks
+// included.
 const CHECK_MS = 3000, WRITE_MS = 4000;
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const verdict = z.enum(['PASS', 'FAIL', 'GRAY', 'PROCESSING_FAILED']);
@@ -74,28 +88,63 @@ async function dropped(runtime: Runtime, p: z.infer<typeof drops>) {
   return { dropped: row!.dropped };
 }
 
-async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, caller: AbortSignal) {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
+async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, { deadline, length, arrived, answerBy }: { deadline: number; length: number; arrived: number; answerBy: AbortSignal }, caller: AbortSignal) {
+  // On this host's clock, the last moment anything may be written for this try. A refusal for time says why (the reason
+  // registry's code), in which stage and how long each took, on the commit's own line: never an ID, address or content.
+  const until = deadline - DEADLINE_SKEW_MS - ANSWER_MS, left = () => until - Date.now();
+  let headMs: number | null = null, dbStarted: number | null = null;
+  const timed = (reason: string, stage: 'arrival' | 'head' | 'db' | 'commit', error = late()) => {
+    const now = Date.now();
+    log('warn', { code: 'MX_COMMIT', result: 'refused', reason, stage, head_ms: headMs, db_ms: dbStarted === null ? null : now - dbStarted, total_ms: now - arrived, left_ms: until - now });
+    return Object.assign(error, { logReason: reason });
+  };
+  // The deadline lies no further ahead than the try's own length allows: else the server's clock runs ahead of ours.
+  if (deadline - arrived > length + DEADLINE_SKEW_MS) throw timed('auth_clock_skew', 'arrival');
+  const forHead = left();
+  if (forHead <= 0 || answerBy.aborted) throw timed('commit_deadline', 'arrival');
+  const writeBy = AbortSignal.any([answerBy, AbortSignal.timeout(forHead)]);
+  // The object's check ends with the try when that is sooner than its own limit.
+  const signal = AbortSignal.any([caller, writeBy, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
   // The ID was made at the start of the transaction: an old one is no commit of ours, nor an object written long after it.
   const made = mxIdTime(p.id)!, now = Date.now();
   if (made < now - MX_STORE_MS || made > now + CLOCK_SKEW_MS) throw mismatch();
-  const { rows: [pool] } = await runtime.db.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
+  const clients = commitPool(runtime);
+  const regionRow = async (db: Runtime['db']) => (await db.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
     ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
-    FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`);
-  if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
+    FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`)).rows[0];
   const objectKey = STAGING_PREFIX + p.id;
-  const [{ HeadObjectCommand }, s3] = await Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding)]);
-  const head = await s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal })
-    .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
-      const status = e.$metadata?.httpStatusCode;
-      if (e.name === 'NotFound' || e.name === 'NoSuchKey' || status === 404) return null;
-      log('warn', { code: 'MX_OBJECT_UNAVAILABLE', id: p.id, error: e.name, status });
-      throw unavailable();
-    }).finally(() => s3.destroy());
+  const { pool, head } = await beforeAbort(signal, async () => {
+    const pool = clients ? await withClient(clients, signal, client => regionRow(drizzle(client))) : await regionRow(runtime.db);
+    signal.throwIfAborted();
+    if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
+    const { HeadObjectCommand } = await loadS3();
+    signal.throwIfAborted();
+    const s3 = await mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding);
+    try {
+      // A client constructed after cancellation is destroyed without issuing the HEAD.
+      signal.throwIfAborted();
+      const head = await beforeAbort(signal, () => s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal }))
+        .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
+          const status = e.$metadata?.httpStatusCode;
+          if (e.name === 'NotFound' || e.name === 'NoSuchKey' || status === 404) return null;
+          signal.throwIfAborted();
+          log('warn', { code: 'MX_OBJECT_UNAVAILABLE', id: p.id, error: e.name, status });
+          throw unavailable();
+        });
+      return { pool, head };
+    } finally { s3.destroy(); }
+  }).catch(error => {
+    if (!signal.aborted) throw error;
+    headMs = Date.now() - arrived;
+    if (writeBy.aborted || left() <= 0) throw timed('commit_deadline', 'head');
+    throw unavailable();
+  });
   if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
     || !head.LastModified || head.LastModified.getTime() > made + MX_STORE_MS) throw mismatch();
   // The object names the one request body that may record it, so no other envelope can be given to a stored message.
   if (head.Metadata?.['commit-sha256'] !== content) throw mismatch();
+  headMs = Date.now() - arrived;
+  if (left() <= 0) throw timed('commit_deadline', 'head');
   if (signal.aborted) throw unavailable(); // The caller has gone, or is about to: write nothing.
   const scan = (status: z.infer<typeof verdict>) => ({ status });
   const message = {
@@ -105,37 +154,204 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       spfVerdict: scan(p.verdicts.spf), dkimVerdict: scan(p.verdicts.dkim), dmarcVerdict: scan(p.verdicts.dmarc),
       action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
   };
-  const { queued, recorded } = await runtime.db.transaction(async tx => {
-    await tx.execute(sql`SELECT set_config('lock_timeout',${String(WRITE_MS)},true),set_config('statement_timeout',${String(WRITE_MS)},true)`);
-    const queued = await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message, ownMx: true });
-    // Count durable addresses, not just rows: one workspace receipt can cover only part of this envelope.
-    // Checking after the write, in the same transaction, also sees a concurrent idempotent commit.
-    const { rows: [kept] } = await tx.execute<{ recorded: number; missing: boolean; incompatible: boolean }>(sql`
-      WITH receipts AS (SELECT recipients FROM mail_receipts WHERE bucket=${pool.bucket} AND region=${region} AND ses_message_id=${p.id}),
-      holds AS (SELECT * FROM mail_receipt_holds WHERE bucket=${pool.bucket} AND ses_message_id=${p.id}),
-      held AS (SELECT * FROM holds WHERE status='held' AND expires_at>now() AND region=${region} AND topic_arn=${pool.topic}
-        AND binding_workspace IS NULL AND notification @> '{"ownMx":true}'),
-      kept AS (SELECT addr FROM receipts CROSS JOIN jsonb_array_elements_text(recipients) a(addr)
-        UNION ALL SELECT addr FROM held h CROSS JOIN jsonb_array_elements_text(h.recipients) a(addr)
-          WHERE jsonb_array_length(h.owners->addr)>0 AND NOT EXISTS (
-            -- A claim's primary name can retain an owner even without a host in this ingress. Such a pin
-            -- cannot recover this object here: DNS upkeep may create a host but may never relocate one.
-            SELECT FROM domain_claims dc WHERE dc.mx_host IS NOT NULL AND (h.owners->addr) ? dc.workspace_id
-              AND split_part(addr,'@',2) IN (dc.name,dc.receiving_host) AND NOT EXISTS (
-                SELECT FROM mailbox_domains m JOIN operation_domains d ON d.workspace_id=m.workspace_id AND d.id=m.domain_id
-                WHERE d.workspace_id=dc.workspace_id AND d.name=dc.name AND m.region=h.region AND m.receiving_host=split_part(addr,'@',2))))
-      SELECT ((SELECT count(*) FROM receipts)+(SELECT count(*) FROM held))::int AS recorded,
-        EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(message.receipt.recipients)}::jsonb) a(addr)
-          WHERE (${takenIn(runtime.config,sql`addr`,sql`${p.verdicts.spam}::text`,sql`${p.verdicts.virus}::text`)}) AND NOT EXISTS(SELECT FROM kept WHERE kept.addr=a.addr)) AS missing,
-        EXISTS(SELECT FROM holds WHERE region<>${region} OR topic_arn<>${pool.topic} OR binding_workspace IS NOT NULL OR NOT notification @> '{"ownMx":true}') AS incompatible`);
-    if (kept!.incompatible || (kept!.recorded>0 && kept!.missing))
-      throw new ApiError(503,'MX_ENVELOPE_UNSETTLED','The complete envelope could not be recorded in this ingress.',undefined,true);
-    return { queued, recorded: kept!.recorded };
-  });
-  try { await wakeReceivedMail(runtime, queued); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Mailbox ingestion remains durable.' }); }
-  // Half of the hash: the log redacts a longer run of letters and digits as a credential.
-  log('info', { code: 'MX_COMMIT', id: p.id, size: p.size, bodySha256: p.bodySha256.slice(0, 32), recorded, queued, peer: p.peer });
+  // Every wait of the transaction ends in the time left, and it is committed only while some is: a statement that waits
+  // for a lock until then is cancelled, and the transaction rolled back. Postgres ends the transaction at the same moment
+  // on its own clock, so a COMMIT that reaches it late fails. A connection lost at COMMIT is settled by Postgres's record
+  // of the transaction, asked on another connection while the try has time.
+  dbStarted = Date.now();
+  // Acquisition and writes stop at the write cutoff. Once COMMIT is sent only its answer is
+  // outstanding: allow it the reserved reply time, without treating silence as a rollback.
+  const preCommit = new AbortController();
+  const stopWriting = () => preCommit.abort(writeBy.reason);
+  if (writeBy.aborted) stopWriting();
+  else writeBy.addEventListener('abort', stopWriting, { once: true });
+  const writerBy = AbortSignal.any([preCommit.signal, answerBy, caller]);
+  let written: { recorded: number; queued: number } | undefined, xid: string | null = null, bound = false, committing = false;
+  try {
+    written = await writing(runtime, async (tx, own) => {
+      const most = left();
+      if (most <= 0) throw timed('commit_deadline', 'db');
+      bound = most < WRITE_MS;
+      const ms = String(Math.min(WRITE_MS, most));
+      const { rows: [set] } = await tx.execute<{ ms: string | null; supported: boolean; xid: string | null; applied: string | null }>(sql`WITH budget AS MATERIALIZED (
+          SELECT floor(extract(epoch FROM (to_timestamp(${until}::float8 / 1000) - clock_timestamp())) * 1000)::bigint AS ms)
+        SELECT ms::text, current_setting('transaction_timeout',true) IS NOT NULL AS supported, ${own ? sql`pg_current_xact_id()::text` : sql`NULL::text`} AS xid,
+          set_config('lock_timeout',${ms},true), set_config('statement_timeout',${ms},true),
+          CASE WHEN ${own} AND ms BETWEEN 1 AND 2147483647 AND current_setting('transaction_timeout',true) IS NOT NULL
+            THEN set_config('transaction_timeout',ms::text || 'ms',true) END AS applied
+        FROM budget`);
+      if (own && !set!.supported) throw unsupportedDatabase();
+      // A budget that has run out on Postgres's clock is refused: a timeout of 0 would be none.
+      if (own && set!.applied === null) throw timed('commit_deadline', 'db');
+      xid = set!.xid;
+      writerBy.throwIfAborted();
+      const queued = await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message, ownMx: true });
+      writerBy.throwIfAborted();
+      // Count durable addresses, not just rows: one workspace receipt can cover only part of this envelope.
+      // Checking after the write, in the same transaction, also sees a concurrent idempotent commit.
+      const { rows: [kept] } = await tx.execute<{ recorded: number; missing: boolean; incompatible: boolean }>(sql`
+        WITH receipts AS (SELECT recipients FROM mail_receipts WHERE bucket=${pool.bucket} AND region=${region} AND ses_message_id=${p.id}),
+        holds AS (SELECT * FROM mail_receipt_holds WHERE bucket=${pool.bucket} AND ses_message_id=${p.id}),
+        held AS (SELECT * FROM holds WHERE status='held' AND expires_at>now() AND region=${region} AND topic_arn=${pool.topic}
+          AND binding_workspace IS NULL AND notification @> '{"ownMx":true}'),
+        kept AS (SELECT addr FROM receipts CROSS JOIN jsonb_array_elements_text(recipients) a(addr)
+          UNION ALL SELECT addr FROM held h CROSS JOIN jsonb_array_elements_text(h.recipients) a(addr)
+            WHERE jsonb_array_length(h.owners->addr)>0 AND NOT EXISTS (
+              -- A claim's primary name can retain an owner even without a host in this ingress. Such a pin
+              -- cannot recover this object here: DNS upkeep may create a host but may never relocate one.
+              SELECT FROM domain_claims dc WHERE dc.mx_host IS NOT NULL AND (h.owners->addr) ? dc.workspace_id
+                AND split_part(addr,'@',2) IN (dc.name,dc.receiving_host) AND NOT EXISTS (
+                  SELECT FROM mailbox_domains m JOIN operation_domains d ON d.workspace_id=m.workspace_id AND d.id=m.domain_id
+                  WHERE d.workspace_id=dc.workspace_id AND d.name=dc.name AND m.region=h.region AND m.receiving_host=split_part(addr,'@',2))))
+        SELECT ((SELECT count(*) FROM receipts)+(SELECT count(*) FROM held))::int AS recorded,
+          EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(message.receipt.recipients)}::jsonb) a(addr)
+            WHERE (${takenIn(runtime.config,sql`addr`,sql`${p.verdicts.spam}::text`,sql`${p.verdicts.virus}::text`)}) AND NOT EXISTS(SELECT FROM kept WHERE kept.addr=a.addr)) AS missing,
+          EXISTS(SELECT FROM holds WHERE region<>${region} OR topic_arn<>${pool.topic} OR binding_workspace IS NOT NULL OR NOT notification @> '{"ownMx":true}') AS incompatible`);
+      if (kept!.incompatible || (kept!.recorded>0 && kept!.missing))
+        throw new ApiError(503,'MX_ENVELOPE_UNSETTLED','The complete envelope could not be recorded in this ingress.',undefined,true);
+      if (left() <= 0) throw timed('commit_deadline', 'db');
+      written = { recorded: kept!.recorded, queued };
+      return written;
+    }, () => {
+      writeBy.removeEventListener('abort', stopWriting);
+      committing = true;
+    }, writerBy);
+  } catch (e) {
+    const code = databaseCodeOf(e);
+    if (committing) {
+      // Once COMMIT was submitted, a driver's error describes its answer, not the transaction's outcome.
+      // A transaction_timeout from Postgres itself is affirmative abort evidence even with no reply time left.
+      if (code === '25P04') throw timed('commit_deadline', 'commit');
+      const status = xid && clients && left() > 0 ? await transactionStatus(clients, xid, until, writeBy) : null;
+      if (status === 'aborted') throw timed('commit_deadline', 'commit');
+      if (status !== 'committed') throw timed('commit_unknown', 'commit', unknown());
+    } else {
+      if (writerBy.aborted && e === writerBy.reason) throw timed('commit_deadline', 'db');
+      if (e instanceof ApiError) throw e;
+      const reason = code === '55P03' ? 'db_lock_timeout' : code === '57014' ? 'db_statement_timeout' : code === '25P04' ? 'commit_deadline' : undefined;
+      // Cancelled by a timeout the try's time set, or once that time is gone: refused as such.
+      if (reason && (bound || code === '25P04') || left() <= 0) throw timed(reason ?? 'commit_deadline', 'db');
+      // A wait that hit its own 4 seconds with time left says so on the commit's line, and fails as the database does.
+      if (reason) timed(reason, 'db');
+      throw e;
+    }
+  } finally { writeBy.removeEventListener('abort', stopWriting); }
+  const { recorded, queued } = written!;
+  const dbMs = Date.now() - dbStarted;
+  // The answer doesn't wait for the wake past the time left; ingestion is durable without it.
+  if (queued && left() > 0 && !writeBy.aborted) {
+    try {
+      const detach = runtime.detach;
+      if (clients && detach) {
+        // The Worker's wake elects a runner in SQL. It owns its checkout just like the recording stages.
+        await withClient(clients, writeBy, client => wakeReceivedMail({ ...runtime, db: drizzle(client), detach: work => writeBy.aborted ? Promise.resolve() : detach(work) }, queued));
+      } else {
+        await beforeAbort(writeBy, () => wakeReceivedMail(runtime, queued));
+      }
+    } catch {
+      if (!writeBy.aborted) log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Mailbox ingestion remains durable.' });
+    }
+  }
+  // No ID, hash, address or host: the line is a measurement, not a record of the message.
+  log('info', { code: 'MX_COMMIT', result: 'recorded', size: p.size, recorded, queued, head_ms: headMs, db_ms: dbMs, total_ms: Date.now() - arrived, left_ms: left() });
   return { recorded, queued };
+}
+
+/** Bound one wait, including an operation that doesn't accept an AbortSignal. Its owner closes any resource
+ * still in use before returning the timeout to the caller. */
+async function beforeAbort<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([stopped, work()]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+function commitPool(runtime: Runtime): PgPool | undefined {
+  const pool = (runtime.db as { $client?: PgPool }).$client;
+  return pool && 'totalCount' in pool ? pool : undefined;
+}
+
+/** One owner for acquisition, work and release. pg cannot withdraw a queued connect(): if it wins the
+ * checkout after cancellation, return that unused client immediately without starting any operation.
+ * An active client on timeout is destroyed, never made available to someone else's query. */
+async function withClient<T>(pool: PgPool, signal: AbortSignal, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  let client: PoolClient | undefined, done = false, lost: unknown;
+  const onError = (error: unknown) => { lost ??= error; };
+  try {
+    const result = await beforeAbort(signal, async () => {
+      const acquired = await pool.connect();
+      if (signal.aborted) { acquired.release(); throw signal.reason; }
+      client = acquired;
+      client.on('error', onError);
+      return work(client);
+    });
+    done = true;
+    return result;
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    throw lost !== undefined && databaseCodeOf(error) === undefined ? lost : error;
+  } finally {
+    if (client) {
+      client.removeListener('error', onError);
+      client.release(!done || lost !== undefined);
+    }
+  }
+}
+
+/** Writes use a dedicated connection in production; a rollback-only fixture already inside a transaction
+ * uses its own savepoint. Never detach a write on a caller-owned connection. */
+export async function writing<T>(runtime: Runtime, work: (tx: Runtime['db'], own: boolean) => Promise<T>, committing: () => void, signal: AbortSignal): Promise<T> {
+  const pool = commitPool(runtime);
+  if (!pool) return runtime.db.transaction(tx => work(tx as unknown as Runtime['db'], false));
+  return withClient(pool, signal, async client => {
+    const tx = drizzle(client) as unknown as Runtime['db'];
+    tx.transaction = () => { throw new Error('A commit\'s writes take no transaction of their own.'); };
+    await tx.execute(sql`BEGIN`);
+    signal.throwIfAborted();
+    const result = await work(tx, true);
+    signal.throwIfAborted();
+    committing();
+    await tx.execute(sql`COMMIT`);
+    return result;
+  });
+}
+/** How often a transaction still in progress is asked about again (50 ms apart, so for half a second at most). */
+const STATUS_TRIES = 10;
+/** What Postgres recorded for a transaction, asked on a connection of its own within the time left: committed or aborted,
+ * or nothing known. One still in progress (its backend hasn't yet seen its connection go) is asked about again, up to
+ * STATUS_TRIES times. When the time is up the connection is ended, also mid-query or still being opened, so no question
+ * outlives its caller. */
+async function transactionStatus(pool: PgPool, xid: string, until: number, signal: AbortSignal): Promise<string | null> {
+  try {
+    return await withClient(pool, signal, async client => {
+      for (let tries = 1; ; tries++) {
+        signal.throwIfAborted();
+        const { rows: [row] } = await client.query<{ status: string | null }>('SELECT pg_xact_status($1::xid8) AS status', [xid]);
+        if (row?.status !== 'in progress') return row?.status ?? null;
+        if (tries >= STATUS_TRIES || Date.now() + 50 >= until) return null;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    });
+  } catch { return null; }
+}
+let unsupportedSaid = false;
+/** Refuses a commit on a database without transaction_timeout, saying so once. */
+function unsupportedDatabase() {
+  if (!unsupportedSaid) log('error', { code: 'MX_DB_UNSUPPORTED', message: 'Own MX needs PostgreSQL 17 or later (transaction_timeout); its commits are refused.' });
+  unsupportedSaid = true;
+  return unsupported();
+}
+/** At startup, where the own MX is on: says at once when the database can't take its commits. Never stops the API from
+ * starting: everything else on such a database works, and only the own MX's commits are refused. */
+export async function checkMxDatabase(db: Pick<Runtime['db'], 'execute'>) {
+  const { rows: [row] } = await db.execute<{ supported: boolean }>(sql`SELECT current_setting('transaction_timeout',true) IS NOT NULL AS supported`);
+  if (row?.supported) return true;
+  unsupportedDatabase();
+  return false;
 }
 
 export function registerMxInbound(app: App) {
@@ -143,13 +359,25 @@ export function registerMxInbound(app: App) {
     const runtime = c.env, on = runtime.config.multiTenant ? runtime.config.mxInbound : undefined;
     if (!on || !mxLane(c.req.method, c.req.path, c.req.raw.headers, on.token)) throw bad();
     const caller = c.req.raw.signal; // The bounded body's request is another one.
-    await boundRequestBody(c, 128 * 1024);
+    const deadline = Number(c.req.header('x-bane-deadline') ?? NaN), length = Number(c.req.header('x-bane-try-ms') ?? NaN);
+    // The operation is inside the body. Even before parsing it, the signed try limits how long to read it.
+    const arrived = Date.now();
+    const answerMs = Number.isFinite(deadline) ? Math.min(TRY_MS, Math.max(0, deadline - arrived - DEADLINE_SKEW_MS)) : TRY_MS;
+    // One timer for the entire RPC, including the final database acknowledgement. PostgreSQL's write line is earlier.
+    const answerBy = AbortSignal.timeout(answerMs);
+    try { await boundRequestBody(c, 128 * 1024, answerBy); }
+    catch (e) {
+      if (e !== answerBy.reason || !answerBy.aborted) throw e;
+      // The body hasn't identified the operation yet. Its request line carries the reason.
+      throw Object.assign(late(), { logReason: 'commit_deadline' });
+    }
     const raw = await c.req.text(), content = sha256(raw);
     if (content !== c.req.header('x-bane-content')) throw bad();
     const q = rpc.safeParse(JSON.parse(raw));
     if (!q.success) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
     const p = q.data, name = (p.op === 'host' ? p.host : hostOf(p.recipients[0]!)).toLowerCase();
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
-    return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, caller));
+    if (p.op === 'commit' && !(Number.isSafeInteger(deadline) && Number.isSafeInteger(length) && length > 0 && length <= TRY_MS)) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
+    return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, { deadline, length, arrived, answerBy }, caller));
   });
 }

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use tokio::{
@@ -50,6 +50,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// The most of an answer that is read, and of a refusal's.
 const ANSWER: usize = 64 << 10;
 const ERROR: usize = 4 << 10;
+/// How long a commit's refusal (4xx) is waited for, to tell the API's own from a page of something on the way.
+const REFUSAL_BODY: Duration = Duration::from_millis(500);
 /// The most the API takes.
 const BODY: usize = 128 << 10;
 
@@ -70,42 +72,85 @@ pub enum Host {
 pub struct Committed {
     /// Calls made.
     pub tries: u32,
+    uncertain: bool,
     /// The receipts and holds that now exist for it, and how many of its recipients they cover when the API says; or why
     /// it isn't known to be recorded, so that the sender keeps it and tries again.
     pub result: Result<(u64, Option<u64>), Reason>,
 }
 impl Committed {
-    /// recorded, zero, refused (the API answered no) or unknown (it may or may not have recorded it).
-    pub fn state(&self) -> &'static str {
-        match self.result {
+    /// No submitted try has no state. Only a positive acknowledgement settles an earlier uncertain try as recorded.
+    pub fn state(&self) -> Option<&'static str> {
+        if self.tries == 0 {
+            return None;
+        }
+        Some(match self.result {
+            _ if self.uncertain => "unknown",
             Ok((0, _)) => "zero",
             Ok(_) => "recorded",
             Err(Reason::CommitDenied | Reason::CommitBadRequest) => "refused",
             Err(_) => "unknown",
-        }
+        })
     }
 }
 
 impl Answer {
-    /// The reason of a refusal whose error code is one the server knows: only these, never the API's words.
-    fn code(&self) -> Option<Reason> {
+    /// Read only the bounded code, never the explanatory text of an error.
+    fn api_code(&self) -> Option<&str> {
         #[derive(Deserialize)]
-        struct Envelope {
-            error: Code,
+        struct Envelope<'a> {
+            #[serde(borrow)]
+            error: Code<'a>,
         }
         #[derive(Deserialize)]
-        struct Code {
-            code: String,
+        struct Code<'a> {
+            code: &'a str,
         }
         let Answer::Http(400.., body) = self else {
             return None;
         };
-        let Envelope { error } = serde_json::from_slice(body).ok()?;
-        match error.code.as_str() {
+        Some(serde_json::from_slice::<Envelope>(body).ok()?.error.code)
+    }
+    fn code(&self) -> Option<Reason> {
+        match self.api_code()? {
             "MX_OBJECT_UNAVAILABLE" => Some(Reason::ObjectUnavailable),
             "MX_REGION_UNAVAILABLE" => Some(Reason::RegionUnavailable),
+            "MX_DEADLINE" => Some(Reason::CommitDeadline),
+            "MX_COMMIT_UNKNOWN" => Some(Reason::CommitUnknown),
             _ => None,
         }
+    }
+    /// Evidence that this try was refused before recording or affirmatively aborted. An infrastructure
+    /// error, even in an API error envelope, is not a transaction outcome.
+    fn refused_commit(&self) -> bool {
+        let Answer::Http(status, body) = self else {
+            return false;
+        };
+        if body.is_empty() {
+            // Admission/validation headers can arrive without the rest of the refusal body.
+            return matches!(status, 401 | 403 | 413 | 422);
+        }
+        matches!(
+            (status, self.api_code()),
+            (400, Some("INVALID_JSON" | "SES_INVALID_EVENT"))
+                | (401, Some("AUTH_REQUIRED"))
+                | (
+                    403,
+                    Some("PROTOCOL_DENIED" | "MAILBOX_NOTIFICATION_UNTRUSTED")
+                )
+                | (404, Some("NOT_FOUND"))
+                | (409, Some("MX_OBJECT_MISMATCH"))
+                | (413, Some("REQUEST_TOO_LARGE"))
+                | (422, Some("INVALID_REQUEST"))
+                | (
+                    503,
+                    Some(
+                        "MX_DEADLINE"
+                            | "MX_DB_UNSUPPORTED"
+                            | "MX_OBJECT_UNAVAILABLE"
+                            | "MX_REGION_UNAVAILABLE"
+                    )
+                )
+        )
     }
 }
 
@@ -124,9 +169,10 @@ enum Op {
 }
 impl Op {
     /// Whether a refusal of this call with this status may name a code the server knows (`Answer::code`): the API's
-    /// object and region checks are a commit's, and both are 503.
+    /// object, region and deadline answers are a commit's 503s. A commit's other refusals and failures are read too, to
+    /// tell the API's own from a page of something on the way.
     fn names(self, status: u16) -> bool {
-        matches!((self, status), (Op::Commit, 503))
+        matches!((self, status), (Op::Commit, 400..))
     }
     /// The cause of an answer that is no clear one, or of none.
     fn cause(self, answer: &Answer) -> Reason {
@@ -293,6 +339,8 @@ pub struct Api {
     networks: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     ready: Arc<Ready>,
     records: Arc<Records>,
+    /// Once the server is stopping, the moment by which every commit has ended.
+    stops: OnceLock<Instant>,
 }
 impl Api {
     pub fn new(url: &str, key: String, ready: Arc<Ready>, records: Arc<Records>) -> Result<Self> {
@@ -316,6 +364,7 @@ impl Api {
             networks: Mutex::default(),
             ready,
             records,
+            stops: OnceLock::new(),
         })
     }
     /// Whether any workspace claims the host, asked for a client at this address. Anything but a clear answer is
@@ -399,9 +448,24 @@ impl Api {
         }
         answered
     }
+    /// The server is stopping: no try of a commit starts from now on that could still run at `at`.
+    pub fn stop_by(&self, at: Instant) {
+        self.stops.get_or_init(|| at);
+    }
+    fn ends_in_time(&self, end: Instant) -> bool {
+        self.stops.get().is_none_or(|stops| end <= *stops)
+    }
+    /// Once the server is stopping, the last moment a commit's first try may start.
+    pub fn last_commit_start(&self) -> Option<Instant> {
+        self.stops
+            .get()
+            .map(|stops| stops.checked_sub(TRY).unwrap_or(*stops))
+    }
     /// Records a stored message: the number of receipts and holds that now exist for it, which is zero when the API
     /// answered that it recorded nothing. The API repeats its answer for a repeated ID, so a try whose answer was lost is
-    /// sent again as it was.
+    /// sent again as it was. Each try tells the API when it is given up, and the API records nothing after that, so a
+    /// message the server answers "try again later" is not recorded as well. No try starts that would still run when
+    /// the server stops.
     #[cfg(test)]
     pub async fn commit(&self, request: &Request) -> Committed {
         let mut tries = 0;
@@ -417,45 +481,106 @@ impl Api {
         }
         let start = Instant::now();
         let mut backoff = BACKOFF;
+        // The end of the latest try whose answer may not have been the API's last word on it: the API may still record
+        // that one until then, so the sender isn't told to try again before.
+        let mut unsure = None;
         loop {
-            // Waiting the usual time would leave none for another try.
-            let last = start.elapsed() + TRY + backoff >= LAST_START;
-            let within = if last { LAST_TRY } else { TRY };
+            let within = try_length(start.elapsed(), backoff);
+            let end = Instant::now() + within;
+            if !self.ends_in_time(end) {
+                return self.settle(*tries, Err(Reason::DrainBudget), unsure).await;
+            }
             *tries += 1;
             let answer = (self.call(Op::Commit, &request.scope, &request.body, within)).await;
             // The last try's cause is the one that counts.
             let cause = Op::Commit.cause(&answer);
-            let tries = *tries;
-            let done = |result| Committed { tries, result };
+            // throttled: a Retry-After made the pause longer.
+            let (mut pause, mut throttled) = (backoff, false);
             match &answer {
                 Answer::Http(200, body) => {
-                    // An answer that can't be read isn't from a working API, whatever its status.
+                    // An answer that can't be read isn't from a working API, whatever its status, and may have come
+                    // after the API recorded the message: tried again, as a try whose answer was lost.
                     let counted = serde_json::from_slice(body).ok();
                     self.ready.report(Dependency::Commit, counted.is_some());
-                    return done(match counted {
-                        Some(Counted { recorded, covered }) => Ok((recorded, covered)),
-                        None => Err(cause),
-                    });
+                    match counted {
+                        Some(Counted {
+                            recorded: 0,
+                            covered,
+                        }) => return self.settle(*tries, Ok((0, covered)), unsure).await,
+                        Some(Counted { recorded, covered }) => {
+                            return Committed {
+                                tries: *tries,
+                                uncertain: false,
+                                result: Ok((recorded, covered)),
+                            };
+                        }
+                        None => unsure = Some(end),
+                    }
                 }
-                // A throttle of this host's lane, not an outage: tried again, and reported as nothing.
-                Answer::Http(429, _) => (),
-                Answer::Http(status, _) if *status < 500 => {
+                // A throttle of this host's lane, not an outage: tried again after the time it asks for, and reported as
+                // nothing. One that asks for more time than the commit has left ends it now.
+                Answer::Http(429, after) => match retry_after(after) {
+                    After::Wait(after) if after > pause => (pause, throttled) = (after, true),
+                    After::Never => return self.settle(*tries, Err(cause), unsure).await,
+                    After::Wait(_) | After::Unsaid => (),
+                },
+                // The API's own refusal of this request, or a refusal whose body never came: the same on every try.
+                Answer::Http(status @ 400..500, _) if answer.refused_commit() => {
                     self.refused(Dependency::Commit, *status);
-                    return done(Err(cause));
+                    return self.settle(*tries, Err(cause), unsure).await;
                 }
-                Answer::Http(..) | Answer::Nothing(_) => {
+                // The API's own failure, or an answer from something on the way (a proxy's error page) while the API
+                // may still be working on the try, or the API's own word that it doesn't know whether the try was
+                // recorded: tried again, and the last two as tries whose answer was lost.
+                Answer::Http(..) => {
                     self.ready.report(Dependency::Commit, false);
+                    if !answer.refused_commit() {
+                        unsure = Some(end);
+                    }
+                }
+                Answer::Nothing(_) => {
+                    self.ready.report(Dependency::Commit, false);
+                    unsure = Some(end);
                 }
             }
-            let next = Instant::now() + backoff;
-            if next < start + LAST_START {
-                sleep_until(next).await;
+            // Nor is a pause begun after which no try could start, or none that fits before the server stops.
+            let Some(next) = Instant::now().checked_add(pause) else {
+                return self.settle(*tries, Err(cause), unsure).await;
+            };
+            let next_backoff = (backoff * 2).min(BACKOFF_MAX);
+            if next >= start + LAST_START {
+                return self.settle(*tries, Err(cause), unsure).await;
             }
+            if !self.ends_in_time(next + try_length(next - start, next_backoff)) {
+                let why = if throttled {
+                    cause
+                } else {
+                    Reason::DrainBudget
+                };
+                return self.settle(*tries, Err(why), unsure).await;
+            }
+            sleep_until(next).await;
             // Also when the pause itself ran late.
-            if next.max(Instant::now()) >= start + LAST_START {
-                return done(Err(cause));
+            if Instant::now() >= start + LAST_START {
+                return self.settle(*tries, Err(cause), unsure).await;
             }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
+            backoff = next_backoff;
+        }
+    }
+    /// What a commit came to, given once no earlier try of it that may still be recorded can be any more.
+    async fn settle(
+        &self,
+        tries: u32,
+        result: Result<(u64, Option<u64>), Reason>,
+        unsure: Option<Instant>,
+    ) -> Committed {
+        if let Some(end) = unsure {
+            sleep_until(end).await;
+        }
+        Committed {
+            tries,
+            result,
+            uncertain: unsure.is_some(),
         }
     }
     async fn lookup(&self, name: &str) -> Result<Host, Reason> {
@@ -505,15 +630,23 @@ impl Api {
             hosts.insert(name, (Instant::now(), host));
         }
     }
-    /// One signed call. The signature is as `remote.rs` makes it, for this path.
+    /// One signed call. The signature is as `remote.rs` makes it, for this path, and also covers the moment the call is
+    /// given up (`x-bane-deadline`, in milliseconds since the epoch) and how long it waits (`x-bane-try-ms`), so the API
+    /// can tell a clock that runs ahead: headers, so that every try of a commit sends the same body, which its stored
+    /// object names.
     async fn call(&self, op: Op, scope: &str, body: &[u8], within: Duration) -> Answer {
         let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()) else {
             return Answer::Nothing(Silence::Transport);
         };
         let scope = hex::encode(Sha256::digest(scope));
         let content = hex::encode(Sha256::digest(body));
-        let at = Utc::now().timestamp().to_string();
-        mac.update(format!("POST\n{PATH}\n{at}\n{content}\n{scope}").as_bytes());
+        let now = Utc::now();
+        let at = now.timestamp().to_string();
+        let length = within.as_millis().to_string();
+        let deadline = (now.timestamp_millis() + within.as_millis() as i64).to_string();
+        mac.update(
+            format!("POST\n{PATH}\n{at}\n{content}\n{scope}\n{deadline}\n{length}").as_bytes(),
+        );
         let request = self
             .client
             .post(&self.url)
@@ -521,6 +654,8 @@ impl Api {
             .header("x-bane-scope", scope)
             .header("x-bane-content", content)
             .header("x-bane-timestamp", at)
+            .header("x-bane-deadline", deadline)
+            .header("x-bane-try-ms", length)
             .header("x-bane-signature", hex::encode(mac.finalize().into_bytes()))
             .body(body.to_vec());
         let until = Instant::now() + within;
@@ -530,13 +665,24 @@ impl Api {
             Err(_) => return Answer::Nothing(Silence::Timeout),
         };
         let status = answer.status().as_u16();
+        // A throttle's answer is its Retry-After, when it has one.
+        if status == 429 {
+            let after = answer.headers().get("retry-after");
+            let after = after.map_or(&[][..], |after| after.as_bytes()).trim_ascii();
+            return Answer::Http(status, after.to_vec());
+        }
         // A refusal is its status once its headers are here. Its body is read only where a code the server knows can be
-        // in it, bounded in size and time: one that is slow, breaks off or is longer leaves the status alone.
+        // in it, bounded in size and time: one that is slow, breaks off or is longer leaves the status alone. A refusal's
+        // (4xx) is waited for only briefly.
         if status != 200 {
             if !op.names(status) {
                 return Answer::Http(status, vec![]);
             }
-            let body = timeout_at(until, read(&mut answer, ERROR)).await;
+            let by = match status {
+                ..500 => until.min(Instant::now() + REFUSAL_BODY),
+                _ => until,
+            };
+            let body = timeout_at(by, read(&mut answer, ERROR)).await;
             return Answer::Http(status, body.ok().flatten().unwrap_or_default());
         }
         match timeout_at(until, read(&mut answer, ANSWER)).await {
@@ -576,6 +722,40 @@ fn dropped(reason: Option<&str>, verdicts: &Verdicts) -> Reason {
     }
 }
 
+/// How long a try of a commit waits: the usual time, or the last try's when waiting that would leave none for another.
+fn try_length(elapsed: Duration, backoff: Duration) -> Duration {
+    if elapsed + TRY + backoff >= LAST_START {
+        LAST_TRY
+    } else {
+        TRY
+    }
+}
+/// What a throttle's Retry-After asks for: seconds, or an HTTP date (one that has passed asks for nothing more).
+#[derive(Debug, PartialEq)]
+enum After {
+    Unsaid,
+    Wait(Duration),
+    /// Longer than any wait.
+    Never,
+}
+fn retry_after(value: &[u8]) -> After {
+    let Ok(value) = std::str::from_utf8(value) else {
+        return After::Unsaid;
+    };
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value
+            .parse()
+            .map_or(After::Never, |s| After::Wait(Duration::from_secs(s)));
+    }
+    match DateTime::parse_from_rfc2822(value) {
+        Ok(at) => After::Wait(
+            (at.with_timezone(&Utc) - Utc::now())
+                .to_std()
+                .unwrap_or_default(),
+        ),
+        Err(_) => After::Unsaid,
+    }
+}
 /// The places of one address or network, while any of them is held or waited for.
 pub fn place(
     places: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
@@ -611,6 +791,8 @@ mod tests {
     use tokio::time::timeout;
 
     const CLAIMED_HOST: Host = Host::Claimed { ask: false };
+    /// The API's answer when it doesn't know whether the try was recorded.
+    const UNKNOWN: &[u8] = br#"{"error":{"code":"MX_COMMIT_UNKNOWN","message":"Unknown."}}"#;
 
     impl Api {
         fn no_place_is_held(&self) -> bool {
@@ -870,16 +1052,13 @@ mod tests {
             assert_eq!(asked, Err(drops), "{fault:?}");
             let committed = fast(api.commit(&request())).await;
             assert_eq!(committed.result, Err(commit), "{fault:?}");
-            // A refusal ends at once; the rest is tried again, and the last try's cause is the one given.
-            let refused = matches!(commit, CommitDenied | CommitBadRequest | CommitBadResponse);
+            // The API's refusal ends at once; the rest is tried again (an answer it never gives, or one that can't be
+            // read, too), and the last try's cause is the one given.
+            let refused = matches!(commit, CommitDenied | CommitBadRequest);
             assert_eq!(committed.tries == 1, refused, "{fault:?}");
             assert_eq!(committed.tries, fake.commit.calls() as u32);
-            let state = if refused && commit != CommitBadResponse {
-                "refused"
-            } else {
-                "unknown"
-            };
-            assert_eq!(committed.state(), state, "{fault:?}");
+            let state = if refused { "refused" } else { "unknown" };
+            assert_eq!(committed.state(), Some(state), "{fault:?}");
         }
         // The places of a lookup that waits too long.
         let fake = claimed().await;
@@ -1132,9 +1311,10 @@ mod tests {
             } else {
                 Err(Reason::CommitBadResponse)
             };
-            assert_eq!(api.commit(&request()).await.result, answered);
+            // One that can't be read is tried again until no try is left.
+            assert_eq!(fast(api.commit(&request())).await.result, answered);
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.commit(&request()).await.result, answered);
+            assert_eq!(fast(api.commit(&request())).await.result, answered);
             assert_eq!(ready.ready(), works, "{answer:?}");
         }
     }
@@ -1155,7 +1335,9 @@ mod tests {
             api.host("b.example.net", ip(1)).await,
             Host::Unknown(_)
         ));
-        assert!(fast(api.commit(&request())).await.result.is_err());
+        // Throttled until no try is left, without a Retry-After: given up as throttled.
+        let committed = fast(api.commit(&request())).await;
+        assert_eq!(committed.result, Err(Reason::CommitThrottled));
         assert!(fake.commit.calls() > 1);
         assert!(ready.ready());
     }
@@ -1277,34 +1459,290 @@ mod tests {
     async fn a_commit_that_timed_out_is_tried_again() {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
-        // The first try is applied after its client has gone.
+        // The first try is answered after its client has gone.
         fake.commit.script([Fault::Delay(Duration::from_secs(6))]);
         assert_eq!(fast(api.commit(&request())).await.result, Ok((1, None)));
         assert_eq!(fake.commit.calls(), 2);
         assert_eq!(fake.commits().len(), 1);
     }
     #[tokio::test]
-    async fn an_answer_that_records_nothing_ends_at_once() {
-        let unclaimed = FakeApi::start(None).await;
-        let api = client(&unclaimed, &Arc::default());
-        assert_eq!(api.commit(&request()).await.result, Ok((0, None)));
-        assert_eq!(unclaimed.commit.calls(), 1);
+    async fn an_answer_the_api_did_not_give_is_tried_again_with_the_same_body() {
+        // A proxy's error page, of any status, and answers the API never gives.
         for fault in [
+            Fault::Page(502),
+            Fault::Page(504),
+            Fault::Page(403),
             Fault::Status(302),
-            Fault::Status(400),
-            Fault::Status(403),
-            Fault::Status(404),
-            Fault::Status(409),
-            Fault::Status(422),
-            Fault::Status(201),
             Fault::Status(204),
             Fault::Answer(201, b"{\"recorded\":1,\"queued\":1}".to_vec()),
+            // An answer of the API's that can't be read may have come after it recorded the message, and one where it
+            // says it doesn't know is as good as none.
             Fault::Answer(200, vec![]),
             Fault::Answer(200, b"{\"queued\":1}".to_vec()),
             Fault::Answer(200, b"{\"recorded\":-1}".to_vec()),
             Fault::Answer(200, b"{\"recorded\":\"1\"}".to_vec()),
             Fault::Answer(200, b"{\"recorded\":1e400}".to_vec()),
             Fault::Answer(200, b"\xff{".to_vec()),
+            Fault::Answer(503, UNKNOWN.to_vec()),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.script([fault.clone()]);
+            assert_eq!(
+                fast(api.commit(&request())).await.result,
+                Ok((1, None)),
+                "{fault:?}"
+            );
+            let bodies = fake.commit.bodies();
+            assert_eq!(bodies.len(), 2, "{fault:?}");
+            assert_eq!(bodies[0], bodies[1]);
+        }
+    }
+    #[tokio::test]
+    async fn no_answer_comes_before_a_try_that_may_still_be_recorded_has_ended() {
+        // A try that broke off, then a clear refusal, an unreadable answer or one that recorded nothing: the sender is
+        // answered once the first try can't be recorded any more.
+        for (then, answer) in [
+            (Fault::Status(409), Err(Reason::CommitBadRequest)),
+            (
+                Fault::Answer(200, b"{\"recorded\":0}".to_vec()),
+                Ok((0, None)),
+            ),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.script([Fault::Close, then.clone()]);
+            let start = Instant::now();
+            assert_eq!(
+                fast(api.commit(&request())).await.result,
+                answer,
+                "{then:?}"
+            );
+            assert!(start.elapsed() >= TRY, "{then:?}");
+            assert_eq!(fake.commit.calls(), 2);
+        }
+        // A proxy's page, an answer that can't be read, and the API's word that it doesn't know don't say the try is over;
+        // the API's own failure does.
+        for (fault, waits) in [
+            (Fault::Page(502), true),
+            (Fault::Answer(200, b"{".to_vec()), true),
+            (Fault::Answer(503, UNKNOWN.to_vec()), true),
+            (
+                Fault::Answer(503, br#"{"error":{"code":"MX_DEADLINE"}}"#.to_vec()),
+                false,
+            ),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.always(fault.clone());
+            let (answer, took) = fast(async {
+                let start = Instant::now();
+                api.stop_by(start + TRY + Duration::from_millis(80));
+                (api.commit(&request()).await.result, start.elapsed())
+            })
+            .await;
+            assert_eq!(answer, Err(Reason::DrainBudget));
+            assert_eq!(took >= TRY, waits, "{fault:?} {took:?}");
+        }
+    }
+    #[tokio::test]
+    async fn a_generic_server_error_followed_by_a_refusal_preserves_uncertainty() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        fake.commit.script([
+            Fault::Answer(
+                503,
+                br#"{"error":{"code":"DATABASE_UNAVAILABLE"}}"#.to_vec(),
+            ),
+            Fault::Status(409),
+        ]);
+        let start = Instant::now();
+        let answer = fast(api.commit(&request())).await;
+        assert_eq!(answer.result, Err(Reason::CommitBadRequest));
+        assert!(
+            start.elapsed() >= TRY,
+            "the first try still needed settlement"
+        );
+        assert_eq!(answer.state(), Some("unknown"));
+        assert_eq!(fake.commit.calls(), 2);
+    }
+    #[tokio::test]
+    async fn each_try_tells_the_api_when_it_is_given_up() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        fake.commit.script([Fault::Hang]);
+        assert_eq!(fast(api.commit(&request())).await.result, Ok((1, None)));
+        // A first try of five seconds and a last one of seven, each with a deadline of its own, never later than the try
+        // ends: the milliseconds each had left when the API had it.
+        let left = fake.deadlines();
+        assert_eq!(left.len(), 2, "{left:?}");
+        for (left, within) in left.into_iter().zip([TRY, LAST_TRY]) {
+            let within = within.as_millis() as i64;
+            assert!(left <= within && left > within - 2_000, "{left} {within}");
+        }
+    }
+    #[tokio::test]
+    async fn an_api_that_answers_after_every_try_was_given_up_has_recorded_nothing() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        // Each try is answered a second after the server stopped waiting for it, and the message isn't recorded: the
+        // server tells its sender to try again, and the message must not be there twice.
+        let late = Duration::from_secs(1);
+        fake.commit
+            .script([Fault::Delay(TRY + late), Fault::Delay(LAST_TRY + late)]);
+        assert!(fast(api.commit(&request())).await.result.is_err());
+        fast(tokio::time::sleep(late * 2)).await;
+        until(|| fake.answered() == 2).await;
+        assert!(fake.commits().is_empty());
+        // The sender's next attempt is recorded once.
+        assert_eq!(api.commit(&request()).await.result, Ok((1, None)));
+        assert_eq!(fake.commits().len(), 1);
+    }
+    #[tokio::test]
+    async fn no_try_starts_that_would_still_run_when_the_server_stops() {
+        let fake = claimed().await;
+        fake.commit.always(Fault::Hang);
+        // Each case's clock starts when the server begins to stop, `by` after it; what the commit answered and when.
+        let stopping = |by: Duration| {
+            let api = client(&fake, &Arc::default());
+            fast(async move {
+                let start = Instant::now();
+                api.stop_by(start + by);
+                let answer = api.commit(&request()).await.result;
+                (
+                    answer,
+                    start.elapsed(),
+                    api.last_commit_start().map(|at| at - start),
+                )
+            })
+        };
+        // The first try fits; the last needs seven seconds and there is one left.
+        let (answer, took, last) = stopping(TRY + Duration::from_secs(1)).await;
+        assert_eq!(answer, Err(Reason::DrainBudget));
+        assert_eq!(fake.commit.calls(), 1);
+        assert!(took < TRY + Duration::from_secs(1), "{took:?}");
+        assert_eq!(last, Some(Duration::from_secs(1)));
+        // Nor is the pause before a try waited out when no try could follow it: answered by the end of the one before.
+        let (answer, took, _) = stopping(TRY + Duration::from_millis(80)).await;
+        assert_eq!(answer, Err(Reason::DrainBudget));
+        assert_eq!(fake.commit.calls(), 2);
+        assert!(took <= TRY + Duration::from_millis(80), "{took:?}");
+        // The next try would be the last, of seven seconds, and only five fit: not waited for either.
+        let (answer, took, _) = stopping(TRY + Duration::from_secs(6)).await;
+        assert_eq!(answer, Err(Reason::DrainBudget));
+        assert_eq!(fake.commit.calls(), 3);
+        assert!(took <= TRY + Duration::from_millis(80), "{took:?}");
+        // Not even the first fits: none starts.
+        let (answer, _, _) = stopping(TRY - Duration::from_millis(1)).await;
+        assert_eq!(answer, Err(Reason::DrainBudget));
+        assert_eq!(fake.commit.calls(), 3);
+        // A throttle whose wait leaves too little for the try after it ends the commit as throttled, at once.
+        fake.commit.script([Fault::Throttle("5".into())]);
+        let (answer, took, _) = stopping(TRY + Duration::from_secs(6)).await;
+        assert_eq!(answer, Err(Reason::CommitThrottled));
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        // A server that isn't stopping has no such line.
+        assert_eq!(client(&fake, &Arc::default()).last_commit_start(), None);
+    }
+    #[tokio::test]
+    async fn a_try_that_broke_off_is_waited_out_before_the_message_is_answered() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        // The connection breaks at once, though the API may go on and record the message until the try's deadline; no
+        // other try fits before the server stops.
+        fake.commit.always(Fault::Close);
+        let (answer, took) = fast(async {
+            let start = Instant::now();
+            api.stop_by(start + TRY + Duration::from_millis(80));
+            (api.commit(&request()).await.result, start.elapsed())
+        })
+        .await;
+        assert_eq!(answer, Err(Reason::DrainBudget));
+        assert_eq!(fake.commit.calls(), 1);
+        assert!(took >= TRY, "{took:?}");
+    }
+    #[tokio::test]
+    async fn a_throttle_that_asks_for_more_time_than_the_commit_has_ends_it_at_once() {
+        let http_date = |seconds: i64| {
+            let at = Utc::now() + chrono::Duration::seconds(seconds);
+            at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+        };
+        // A minute, as seconds or as a date, and more than any clock holds: not tried again within the transaction, nor
+        // an outage.
+        for after in [
+            "60".to_owned(),
+            http_date(60),
+            "18446744073709551615".into(),
+            "99999999999999999999999".into(),
+        ] {
+            let fake = claimed().await;
+            let ready = Arc::new(Ready::default());
+            let api = client(&fake, &ready);
+            fake.commit.script([Fault::Throttle(after.clone())]);
+            let start = Instant::now();
+            assert_eq!(
+                fast(api.commit(&request())).await.result,
+                Err(Reason::CommitThrottled),
+                "{after}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(1), "{after}");
+            assert_eq!(fake.commit.calls(), 1, "{after}");
+            assert!(ready.ready());
+        }
+        // Two seconds: waited for, and the same commit tried again. A date that has passed, a value that is neither, or
+        // none: tried again after the usual pause.
+        for (after, waits) in [
+            ("2".to_owned(), true),
+            (http_date(-60), false),
+            ("soon".into(), false),
+            (String::new(), false),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.script([Fault::Throttle(after.clone())]);
+            let start = Instant::now();
+            assert_eq!(
+                fast(api.commit(&request())).await.result,
+                Ok((1, None)),
+                "{after}"
+            );
+            let took = start.elapsed();
+            assert_eq!(took >= Duration::from_secs(2), waits, "{after} {took:?}");
+            let bodies = fake.commit.bodies();
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(bodies[0], bodies[1]);
+            assert_eq!(fake.commits().len(), 1);
+        }
+    }
+    #[test]
+    fn a_retry_after_is_seconds_or_a_date() {
+        assert_eq!(retry_after(b"7"), After::Wait(Duration::from_secs(7)));
+        assert_eq!(retry_after(b"99999999999999999999999"), After::Never);
+        assert_eq!(
+            retry_after(b"Thu, 01 Jan 1970 00:00:00 GMT"),
+            After::Wait(Duration::ZERO)
+        );
+        let later = retry_after(b"Fri, 31 Dec 9999 23:59:59 GMT");
+        assert!(
+            matches!(later, After::Wait(d) if d > Duration::from_secs(3600)),
+            "{later:?}"
+        );
+        for unsaid in [&b""[..], b"-1", b"1.5", b"soon", b"\xff"] {
+            assert_eq!(retry_after(unsaid), After::Unsaid);
+        }
+    }
+    #[tokio::test]
+    async fn a_refusal_ends_a_commit_at_once() {
+        let unclaimed = FakeApi::start(None).await;
+        let api = client(&unclaimed, &Arc::default());
+        assert_eq!(api.commit(&request()).await.result, Ok((0, None)));
+        assert_eq!(unclaimed.commit.calls(), 1);
+        for fault in [
+            Fault::Status(400),
+            Fault::Status(403),
+            Fault::Status(404),
+            Fault::Status(409),
+            Fault::Status(422),
         ] {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
@@ -1319,15 +1757,21 @@ mod tests {
         let api = client(&fake, &Arc::default());
         let huge = 10 << 20;
         fake.commit.script([Fault::Answer(200, vec![b'x'; huge])]);
-        assert!(api.commit(&request()).await.result.is_err());
-        assert_eq!(fake.commit.calls(), 1);
+        // Cut off, and the commit asked for again.
+        assert_eq!(fast(api.commit(&request())).await.result, Ok((1, None)));
+        assert_eq!(fake.commit.calls(), 2);
         drop(api);
         // The fake couldn't send all of it, because the client closed the connection.
         assert!(fake.cut_off().await < huge);
     }
     #[tokio::test]
     async fn no_try_starts_after_ten_seconds_and_the_last_waits_seven() {
-        for fault in [Fault::Status(500), Fault::Hang, Fault::Close] {
+        for fault in [
+            Fault::Status(500),
+            Fault::Hang,
+            Fault::Close,
+            Fault::Answer(503, br#"{"error":{"code":"MX_DEADLINE"}}"#.to_vec()),
+        ] {
             let fake = claimed().await;
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
@@ -1342,6 +1786,15 @@ mod tests {
                     assert_eq!(calls, 2);
                     assert!(took > TRY + LAST_TRY, "{took:?}");
                     assert!(took < TRY + LAST_TRY + Duration::from_secs(1), "{took:?}");
+                }
+                // A broken reply or unnamed server error leaves the last try uncertain.
+                Fault::Close | Fault::Status(500) => {
+                    assert!((6..=16).contains(&calls), "{calls}");
+                    assert!(
+                        took > LAST_START - Duration::from_secs(2) + LAST_TRY,
+                        "{took:?}"
+                    );
+                    assert!(took < COMMIT + Duration::from_secs(1), "{took:?}");
                 }
                 _ => {
                     assert!((6..=16).contains(&calls), "{calls}");

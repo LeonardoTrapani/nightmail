@@ -6,7 +6,7 @@ use super::{
     ready::Ready,
     records::{Envelope, Held, MessageLog, Records, SessionLog, Took, Written, ms},
     spool::{self, Spool, Stored},
-    store::Store,
+    store::{self, Store},
 };
 use crate::{Stream, admission, close_gently, write};
 use chrono::Utc;
@@ -579,18 +579,30 @@ impl Server {
         mx: &Mx,
         peer: &Peer,
     ) -> Outcome {
+        // Once the server is stopping, a message that can't be stored and recorded before it stops is answered "try
+        // again later" in time, rather than cut off unanswered at the end of the drain: its sender has another server
+        // take it. The wait for a slot and the checks end by the last moment its store write may start.
+        if self.past_store_by() {
+            return Outcome::Temporary(Reason::DrainBudget);
+        }
+        let by = self.store_by();
         // The address's share, its network's and then one of all: first come, first served, all in the one wait.
         message.log.begin(Took::Slot);
         let until = Instant::now() + SLOT;
+        let until = by.map_or(until, |by| until.min(by));
+        let late = |reason| match self.past_store_by() {
+            true => Outcome::Temporary(Reason::DrainBudget),
+            false => Outcome::Temporary(reason),
+        };
         let (address, network) = self.slots.of(peer.ip);
         let Ok(Ok(_address)) = timeout_at(until, address.acquire_owned()).await else {
-            return Outcome::Temporary(Reason::CheckSlotIp);
+            return late(Reason::CheckSlotIp);
         };
         let Ok(Ok(_network)) = timeout_at(until, network.acquire_owned()).await else {
-            return Outcome::Temporary(Reason::CheckSlotNet);
+            return late(Reason::CheckSlotNet);
         };
         let Ok(Ok(_slot)) = timeout_at(until, self.scans.acquire()).await else {
-            return Outcome::Temporary(Reason::CheckSlotGlobal);
+            return late(Reason::CheckSlotGlobal);
         };
         message.log.done();
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
@@ -609,9 +621,15 @@ impl Server {
         };
         message.log.begin(Took::Checks);
         let checking = self.records.flight.checks.hold();
-        let (checked, report) = self.checks.run(&mail).await;
+        let checked = match by {
+            Some(by) => timeout_at(by, self.checks.run(&mail)).await.ok(),
+            None => Some(self.checks.run(&mail).await),
+        };
         drop(checking);
         message.log.done();
+        let Some((checked, report)) = checked else {
+            return Outcome::Temporary(Reason::DrainBudget);
+        };
         message.log.check_causes = report.causes;
         if let Some(took) = report.rspamd_ms {
             message.log.took(Took::Rspamd, took);
@@ -657,6 +675,10 @@ impl Server {
         let Some(request) = commit.request() else {
             return Outcome::Temporary(Reason::CommitEncode);
         };
+        // No store write starts that it and a first try of the commit couldn't finish before the server stops.
+        if self.past_store_by() {
+            return Outcome::Temporary(Reason::DrainBudget);
+        }
         // Unknown from the moment a write is sent, and each try counted as it starts: a write cut off with its task may
         // still have landed.
         message.log.begin(Took::Store);
@@ -680,7 +702,7 @@ impl Server {
         let committed = self.api.commit_counting(&request, tries).await;
         drop(committing);
         message.log.done();
-        message.log.commit_state = Some(committed.state());
+        message.log.commit_state = committed.state();
         match committed.result {
             Ok((1.., covered)) => {
                 message.log.rcpt_kept = covered;
@@ -695,6 +717,17 @@ impl Server {
                 Outcome::Temporary(reason)
             }
         }
+    }
+}
+impl Server {
+    /// Once the server is stopping, the last moment a message's store write may start: its whole budget and a first try
+    /// of its commit end before the server stops.
+    fn store_by(&self) -> Option<Instant> {
+        let start = self.api.last_commit_start()?;
+        Some(start.checked_sub(store::BUDGET).unwrap_or(start))
+    }
+    fn past_store_by(&self) -> bool {
+        self.store_by().is_some_and(|by| Instant::now() >= by)
     }
 }
 /// The verdicts as the commit names them.
@@ -1331,6 +1364,10 @@ pub mod tests {
         }
         rest
     }
+    /// Moves the clock to that moment, however long getting here really took.
+    pub async fn pass_to(at: Instant) {
+        pass(at.saturating_duration_since(Instant::now())).await;
+    }
     pub async fn pass(time: Duration) {
         tokio::time::pause();
         tokio::time::advance(time).await;
@@ -1965,6 +2002,195 @@ pub mod tests {
         assert_eq!(session["close_reason"], "drain_cutoff");
         lab.task.await.unwrap().unwrap();
         Lab::start().await.delivers().await;
+    }
+    #[tokio::test]
+    async fn a_message_that_cannot_be_recorded_before_the_drain_ends_is_answered_451() {
+        let lab = Lab::start().await;
+        let (puts, commits) = (lab.store.put.calls(), lab.api.commit.calls());
+        let (mut slow, mut late) = (lab.open().await, lab.open().await);
+        for client in [&mut slow, &mut late] {
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(b"Subject: x\r\n").await;
+        }
+        until(|| lab.server.spool.available_permits() < (1 << 30) - 200).await;
+        let stopped = Instant::now();
+        lab.stop.send_replace(true);
+        lab.healthy("503").await;
+        // Stored 15.5 seconds before the end, its commit fails at once again and again, and a try that needs seven seconds
+        // comes too late: answered, not cut off, before a try that would hang into the end begins.
+        pass_to(stopped + Duration::from_millis(84_500)).await;
+        lab.api.commit.script(vec![Fault::Status(503); 12]);
+        lab.api.commit.always(Fault::Hang);
+        slow.send(b"\r\nhi\r\n.\r\n").await;
+        assert_eq!(fast(slow.reply()).await, LATER);
+        let calls = lab.api.commit.calls() - commits;
+        assert!((1..=12).contains(&calls), "{calls}");
+        assert_eq!(lab.store.put.calls(), puts + 1);
+        // Too late to be stored and recorded: answered at once, nothing stored.
+        late.send(b"\r\nhi\r\n.\r\n").await;
+        assert_eq!(late.reply().await, LATER);
+        let now = (lab.store.put.calls(), lab.api.commit.calls());
+        assert_eq!(now, (puts + 1, commits + calls));
+        for mut client in [slow, late] {
+            assert_eq!(client.reply().await, REFUSED);
+            assert_eq!(client.reply().await, "");
+        }
+        assert!(lab.api.commits().is_empty());
+        lab.holds(&[]);
+        // Each says why: the first after its tries, the second without one.
+        let records = lab.recorded("MX_MESSAGE", 2).await;
+        let said: Vec<_> = records
+            .iter()
+            .map(|r| (r["reason"].clone(), r["commit_tries"].clone()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (json!("drain_budget"), json!(calls)),
+                (json!("drain_budget"), json!(0))
+            ]
+        );
+        lab.task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn a_stored_message_without_time_for_a_commit_has_no_commit_state() {
+        let output = Log::default();
+        let sink = Sink::start(32, 4, output.clone());
+        let lab = Lab::with(Settings {
+            sink: Some(sink),
+            ..Settings::default()
+        })
+        .await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        let clock = still();
+        lab.store.put.script([Fault::Delay(Duration::from_secs(1))]);
+        client.send(b"Subject: test\r\n\r\nhello\r\n.\r\n").await;
+        until(|| lab.store.put.calls() == 1).await;
+        // The store has started; the API now has less time than its first try needs.
+        lab.server
+            .api
+            .stop_by(Instant::now() + Duration::from_secs(3));
+        drop(clock);
+        assert_eq!(fast(client.reply()).await, LATER);
+        lab.recorded("MX_MESSAGE", 1).await;
+        assert!(lab.server.records.flush(Duration::from_secs(1)).await);
+        let text = output.text();
+        let (line, record) = text
+            .lines()
+            .map(|line| (line, serde_json::from_str::<Value>(line).unwrap()))
+            .find(|(_, record)| record["code"] == "MX_MESSAGE")
+            .unwrap();
+        println!("zero-attempt record: {line}");
+        assert_eq!(record["reason"], "drain_budget");
+        assert_eq!(record["store_state"], "stored");
+        assert_eq!(record["commit_tries"], 0);
+        assert_eq!(lab.api.commit.calls(), 0);
+        assert_eq!(record.get("commit_state"), Some(&Value::Null));
+    }
+    #[tokio::test]
+    async fn a_message_whose_checks_would_end_too_late_for_the_drain_is_answered_451_unstored() {
+        let lab = Lab::start().await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(b"Subject: x\r\n").await;
+        until(|| lab.server.spool.available_permits() < (1 << 30) - 100).await;
+        let stopped = Instant::now();
+        lab.stop.send_replace(true);
+        lab.healthy("503").await;
+        // Its checks begin half a second before the last moment it could still be stored and recorded, and would take
+        // their whole 15 seconds, past the end of the drain.
+        pass_to(stopped + Duration::from_millis(85_500)).await;
+        lab.checks.script([Scan::Delay(Duration::from_secs(20))]);
+        // The clock stands still until its checks have begun.
+        let clock = still();
+        client.send(b"\r\nhi\r\n.\r\n").await;
+        until(|| lab.server.scans.available_permits() < 32).await;
+        drop(clock);
+        assert_eq!(fast(client.reply()).await, LATER);
+        assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
+        assert_eq!(client.reply().await, REFUSED);
+        assert_eq!(client.reply().await, "");
+        lab.holds(&[]);
+        lab.task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn a_message_whose_question_to_the_api_ends_too_late_for_the_drain_is_answered_451_unstored()
+     {
+        let lab = Lab::start().await;
+        lab.api.ask(HOST);
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(b"Subject: x\r\n").await;
+        until(|| lab.server.spool.available_permits() < (1 << 30) - 100).await;
+        let stopped = Instant::now();
+        lab.stop.send_replace(true);
+        lab.healthy("503").await;
+        // Checked a second before the last moment it could still be stored; the API takes 1.5 seconds to say whether it
+        // drops the message (it doesn't).
+        pass_to(stopped + Duration::from_secs(85)).await;
+        lab.api
+            .drops
+            .script([Fault::Delay(Duration::from_millis(1_500))]);
+        let clock = still();
+        client.send(b"\r\nhi\r\n.\r\n").await;
+        until(|| lab.api.drops.calls() == 1).await;
+        drop(clock);
+        assert_eq!(fast(client.reply()).await, LATER);
+        assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
+        assert_eq!(client.reply().await, REFUSED);
+        lab.holds(&[]);
+        lab.task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn a_message_waiting_for_a_check_slot_in_the_drain_is_answered_451_in_time() {
+        let lab = Lab::start().await;
+        let puts = lab.store.put.calls();
+        let (mut early, mut late) = (lab.open().await, lab.open().await);
+        for client in [&mut early, &mut late] {
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(b"Subject: x\r\n").await;
+        }
+        until(|| lab.server.spool.available_permits() < (1 << 30) - 200).await;
+        // Every check slot is taken.
+        let _taken = lab
+            .server
+            .scans
+            .clone()
+            .acquire_many_owned(32)
+            .await
+            .unwrap();
+        let stopped = Instant::now();
+        lab.stop.send_replace(true);
+        lab.healthy("503").await;
+        // Ends 2 seconds before the last moment it could be stored: waits for a slot that long, not its usual 10.
+        pass_to(stopped + Duration::from_secs(84)).await;
+        let start = Instant::now();
+        early.send(b"\r\nhi\r\n.\r\n").await;
+        assert_eq!(fast(early.reply()).await, LATER);
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(2) && waited < Duration::from_secs(3),
+            "{waited:?}"
+        );
+        // Ends 5 seconds before the drain does: answered at once, without a wait for a slot.
+        pass_to(stopped + Duration::from_secs(95)).await;
+        late.send(b"\r\nhi\r\n.\r\n").await;
+        assert_eq!(late.reply().await, LATER);
+        assert_eq!(lab.store.put.calls(), puts);
+        for mut client in [early, late] {
+            assert_eq!(client.reply().await, REFUSED);
+        }
+        let records = lab.recorded("MX_MESSAGE", 2).await;
+        let reasons: Vec<_> = records.iter().map(|r| r["reason"].clone()).collect();
+        assert_eq!(reasons, ["drain_budget"; 2]);
+        lab.holds(&[]);
+        lab.task.await.unwrap().unwrap();
     }
     #[tokio::test]
     async fn a_session_killed_inside_a_message_leaves_nothing() {

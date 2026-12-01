@@ -48461,10 +48461,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // A ULID, as the mail server makes one: 10 characters of milliseconds, then 16 random ones.
   const crockford = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
   const mxId = (at = Date.now()) => 'mx-' + Array.from({ length: 10 }, (_, i) => crockford[Math.floor(at / 32 ** (9 - i)) % 32]).join('') + Array.from(randomBytes(16), b => crockford[b % 32]).join('');
-  const mxHeaders = (body: string, host: string, key: string, at = Date.now(), path = mxPath): Record<string, string> => {
-    const ts = String(Math.floor(at / 1000)), content = mxHash(body), scope = mxHash(host);
-    return { 'content-type': 'application/json', 'x-bane-timestamp': ts, 'x-bane-content': content, 'x-bane-scope': scope,
-      'x-bane-signature': createHmac('sha256', key).update(['POST', path, ts, content, scope].join('\n')).digest('hex') };
+  // Signed with the moment the server gives up on the request and how long it waits, by default as its longest try of a
+  // commit does (7 s).
+  const mxHeaders = (body: string, host: string, key: string, at = Date.now(), path = mxPath, deadline: number | null = at + 7_000, length = 7_000): Record<string, string> => {
+    const ts = String(Math.floor(at / 1000)), content = mxHash(body), scope = mxHash(host), signed = ['POST', path, ts, content, scope, ...(deadline === null ? [] : [String(deadline), String(length)])];
+    return { 'content-type': 'application/json', 'x-bane-timestamp': ts, 'x-bane-content': content, 'x-bane-scope': scope, ...(deadline === null ? {} : { 'x-bane-deadline': String(deadline), 'x-bane-try-ms': String(length) }),
+      'x-bane-signature': createHmac('sha256', key).update(signed.join('\n')).digest('hex') };
   };
   const mxReceived = (id: string) => `Received: from mail.example.org ([203.0.113.9])\r\n\tby mx1.fixture.invalid with ESMTPS id ${id};\r\n\tSun, 29 Nov 2026 18:04:05 +0000\r\n`;
   // A Hosted workspace receiving on one host of the shared pool, staged and stored objects in memory, and a signed caller.
@@ -48584,8 +48586,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // One line per commit, without an address or a subject.
       const committed = lines.filter(l => l.code === 'MX_COMMIT');
       assert.equal(committed.length, 1);
-      assert.deepEqual([committed[0]!.recorded, committed[0]!.queued, committed[0]!.peer, committed[0]!.bodySha256.length], [1, 1, '203.0.113.9', 32]);
-      assert.doesNotMatch(JSON.stringify(committed[0]), /@|Hello|\[redacted\]/);
+      assert.deepEqual([committed[0]!.result, committed[0]!.recorded, committed[0]!.queued], ['recorded', 1, 1]);
+      assert.ok(['head_ms', 'db_ms', 'total_ms', 'left_ms'].every(k => typeof committed[0]![k] === 'number'));
+      // A measurement: no ID, hash, sender address or host.
+      assert.deepEqual(['id', 'bodySha256', 'peer'].filter(k => k in committed[0]!), []);
+      assert.doesNotMatch(JSON.stringify(committed[0]), /@|Hello|\[redacted\]|203\.0\.113\.9|mx-/);
       // A verdict the scanner couldn't finish is quarantined, as SES's is.
       const clean = f.stage(mxMessage(to), [to]), p = f.seal({ ...clean, verdicts: { ...clean.verdicts, virus: 'PROCESSING_FAILED' } });
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 1 });
@@ -48931,7 +48936,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(answers.reduce((n, a) => n + a.body.queued, 0), 1);
     assert.deepEqual(await f.written(), { receipts: 1, holds: 0, ignored: 0, jobs: 1 });
     // A commit that waits on another transaction's lock gives up within the server's patience, and writes nothing later.
-    const late = f.stage(mxMessage(`a@${f.host}`), [`a@${f.host}`]), started = performance.now();
+    // With time left, the wait's own 4 seconds end it: the database failed, and the commit's line says how.
+    const late = f.stage(mxMessage(`a@${f.host}`), [`a@${f.host}`]), started = performance.now(), warned: Json[] = [];
+    t.mock.method(console, 'warn', (line: string) => { try { warned.push(JSON.parse(line)); } catch {} });
     await g.query('BEGIN');
     try {
       await g.query('UPDATE mail_receive_windows SET messages=messages WHERE workspace_id=$1', [w]);
@@ -48939,8 +48946,321 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable], [503, 'DATABASE_UNAVAILABLE', true]);
       assert.ok(ms > 3500 && ms < 6000, `${ms.toFixed(0)} ms`);
     } finally { await g.query('ROLLBACK'); }
+    assert.deepEqual(warned.filter(l => l.code === 'MX_COMMIT').map(l => [['db_lock_timeout', 'db_statement_timeout'].includes(l.reason), l.stage]), [[true, 'db']]);
     assert.deepEqual(await f.receipts(late.id), []);
     assert.deepEqual((await f.rpc(late)).body, { recorded: 1, queued: 1 });
+  });
+  test('own MX: a commit waiting on a lock is cancelled when the mail server gives up on the try, and writes nothing later', async t => {
+    const [{ nodeRuntime }, { createApp }] = await Promise.all([import('./src/adapters/node.js'), import('./src/app.js')]);
+    const { runtime, close } = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL }); cleanup(t, close);
+    // Its rows are committed, so the pool row is in a region of its own.
+    const g = await fixtureDatabase(t), w = unique('mxlock'), region = 'eu-south-2', app = createApp();
+    runtime.config.workspaceId = w;
+    cleanup(t, async () => {
+      for (const table of ['jobs', 'mail_receipts', 'mail_receive_windows', 'mail_ingest_turns', 'mailbox_domains', 'operation_domains', 'domain_claims', 'provider_connections']) await g.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [w]);
+      await g.query('DELETE FROM workspaces WHERE id=$1', [w]);
+      await g.query('DELETE FROM provider_pool_regions WHERE region=$1', [region]);
+    });
+    await g.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    const f = await mxFixture(t, runtime, g, async request => app.fetch(request, runtime), region), to = `a@${f.host}`;
+    assert.equal((await f.rpc(f.stage(mxMessage(to), [to]))).body.recorded, 1);
+    const late = f.stage(mxMessage(to), [to]), raw = JSON.stringify(late), lines: Json[] = [];
+    t.mock.method(console, 'warn', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+    await g.query('BEGIN');
+    try {
+      await g.query('UPDATE mail_receive_windows SET messages=messages WHERE workspace_id=$1', [w]);
+      // A try the server gives up on in 3 seconds: cancelled within them, not after the statement's own 4.
+      const started = performance.now(), refused = await f.post(raw, mxHeaders(raw, f.host, f.key, Date.now(), mxPath, Date.now() + 3_000)), ms = performance.now() - started;
+      assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable], [503, 'MX_DEADLINE', true]);
+      assert.ok(ms > 1_000 && ms < 2_500, `${ms.toFixed(0)} ms`);
+    } finally { await g.query('ROLLBACK'); }
+    // Postgres's own reason, on the commit's line: the wait's timeout, or the transaction's, both set from the try's time.
+    const [line] = lines.filter(l => l.code === 'MX_COMMIT');
+    assert.ok(['db_lock_timeout', 'db_statement_timeout', 'commit_deadline'].includes(line?.reason) && line.stage === 'db', JSON.stringify(line));
+    assert.deepEqual(await f.receipts(late.id), []);
+    // The sender's retry has a deadline of its own, and is recorded once.
+    for (const queued of [1, 0]) assert.deepEqual((await f.rpc(late)).body, { recorded: 1, queued });
+  });
+  test('own MX: Postgres ends a commit at the try\'s deadline, a connection lost at COMMIT is settled by Postgres\'s record, and an older Postgres takes none while all else works', async t => {
+    const [{ nodeRuntime }, { createApp }, { checkMxDatabase, writing }, { acceptInboundNotification }, { REQUESTS }, { sql }] = await Promise.all([import('./src/adapters/node.js'), import('./src/app.js'), import('./src/protocol/mx.js'),
+      import('./src/mailbox/ingest/receipts.js'), import('./src/operator/health/thresholds.js'), import('drizzle-orm')]);
+    const { runtime, close } = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL });
+    const pool = (runtime.db as unknown as { $client: pg.Pool }).$client;
+    const taken = new Set<pg.PoolClient>(), discarded = new WeakSet<pg.Client>(), checkedOut = () => pool.totalCount - pool.idleCount;
+    pool.on('acquire', client => taken.add(client));
+    pool.on('release', (error, client) => { taken.delete(client); if (error) discarded.add(client); });
+    // Even a failing release assertion must return the actual socket and let the runner exit.
+    cleanup(t, async () => { for (const client of taken) client.release(true); await close(); });
+    // Its rows are committed, so the pool row is in a region of its own.
+    const g = await fixtureDatabase(t), w = unique('mxpg'), region = 'eu-south-2', app = createApp();
+    runtime.config.workspaceId = w;
+    cleanup(t, async () => {
+      for (const table of ['jobs', 'mail_receipts', 'mail_receive_windows', 'mail_ingest_turns', 'mailbox_domains', 'operation_domains', 'domain_claims', 'provider_connections']) await g.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [w]);
+      await g.query('DELETE FROM workspaces WHERE id=$1', [w]);
+      await g.query('DELETE FROM provider_pool_regions WHERE region=$1', [region]);
+    });
+    await g.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    const f = await mxFixture(t, runtime, g, async request => app.fetch(request, runtime), region), to = `a@${f.host}`, lines: Json[] = [];
+    for (const level of ['warn', 'error'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+    // The commit's own COMMIT and its setup, as the connection sees them.
+    const query = pg.Client.prototype.query;
+    // older: the database reports no transaction_timeout, as PostgreSQL before 17 does.
+    let atCommit: ((client: pg.Client, commit: () => Promise<unknown>) => Promise<unknown>) | undefined, older = false;
+    // Every question about a transaction's outcome, and what answers it.
+    let atQuery: ((text: string, run: () => Promise<unknown>) => Promise<unknown>) | undefined;
+    let observer: pg.Client | undefined;
+    let asked = 0, atStatus: ((ask: () => Promise<unknown>) => Promise<unknown>) | undefined;
+    t.mock.method(pg.Client.prototype, 'query', function (this: pg.Client, ...args: unknown[]) {
+      const text = String((args[0] as { text?: string })?.text ?? args[0]);
+      if (older && text.includes('transaction_timeout')) {
+        const swap = (s: string) => s.replaceAll(/current_setting\('transaction_timeout',\s*true\)/g, 'NULL::text');
+        args[0] = typeof args[0] === 'string' ? swap(args[0]) : { ...(args[0] as object), text: swap(text) };
+      }
+      const run = () => (query as (...a: unknown[]) => Promise<unknown>).apply(this, args);
+      if (atCommit && text === 'COMMIT') { const hook = atCommit; atCommit = undefined; return hook(this, run); }
+      if (text.includes('pg_xact_status')) { observer = this; asked++; if (atStatus) return atStatus(run); }
+      if (!atQuery) return run();
+      // Pool.query uses a callback; the owned client uses a promise. Delay the same operation in both cases.
+      if (typeof args.at(-1) === 'function') {
+        const callback = args.pop() as (error: unknown, result?: unknown) => void;
+        void atQuery(text, run).then(result => callback(null, result), callback);
+        return;
+      }
+      return atQuery(text, run);
+    });
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    // As Hyperdrive reports any ended connection.
+    const lose = () => Object.assign(new Error('Connection to the origin database was lost.'), { code: '08006', severity: 'FATAL' });
+    const commit = (p: Json, deadline: number, signal?: AbortSignal) => {
+      const raw = JSON.stringify(p);
+      return f.post(raw, mxHeaders(raw, f.host, f.key, Date.now(), mxPath, deadline), { signal });
+    };
+    const nothing = async (id: string) => assert.deepEqual([(await f.receipts(id)).length, (await f.holds(id)).length, Number((await g.query("SELECT count(*) FROM jobs WHERE workspace_id=$1 AND payload->>'sesMessageId'=$2", [w, id])).rows[0].count)], [0, 0, 0]);
+    const said = () => lines.filter(l => l.code === 'MX_COMMIT' && l.result === 'refused').map(l => [l.reason, l.stage]);
+
+    // The delayed operation is always unblocked, even if the old handler waits for it. Check the
+    // outcome before opening the gate, so the check measures the response rather than elapsed cleanup.
+    async function boundedReply(phase: string, run: (hold: Promise<void>) => ReturnType<typeof commit>, code: string | null, inspect: () => void) {
+      let open!: () => void;
+      const hold = new Promise<void>(resolve => { open = resolve; });
+      let expired = false;
+      const timer = setTimeout(() => { expired = true; open(); }, 1_800);
+      try {
+        const reply = await run(hold);
+        assert.equal(expired, false, phase + ': reply must arrive before the delayed operation completes');
+        if (code) assert.deepEqual([reply.status, reply.body.error?.code], [503, code], phase);
+        else assert.deepEqual(reply, { status: 200, body: { recorded: 1, queued: 1 } }, phase);
+        inspect();
+      } finally { open(); clearTimeout(timer); }
+    }
+    await t.test('body reaches its deadline before all bytes arrive', { timeout: 5_000 }, async () => {
+      const p = f.stage(mxMessage(to), [to]), raw = JSON.stringify(p);
+      let cancelled = false;
+      await boundedReply('request body', hold => {
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await hold;
+            if (!cancelled) { controller.enqueue(new TextEncoder().encode(raw)); controller.close(); }
+          },
+          cancel() { cancelled = true; },
+        });
+        const request = new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', headers: mxHeaders(raw, f.host, f.key, Date.now(), mxPath, Date.now() + 2_000), body, duplex: 'half' } as RequestInit);
+        return Promise.resolve(app.fetch(request, runtime)).then(async response => ({ status: response.status, body: await response.json() as Json }));
+      }, 'MX_DEADLINE', () => assert.ok(cancelled, 'the request reader was cancelled'));
+      await nothing(p.id);
+    });
+    for (const phase of ['region lookup', 'writer checkout', 'cancelled checkout', 'BEGIN', 'COMMIT answer', 'observer answer', 'observer checkout', 'Worker wake'] as const) {
+      await t.test(phase, { timeout: 6_000 }, async () => {
+        const p = f.stage(mxMessage(to), [to]), original = runtime.db, detach = runtime.detach, caller = new AbortController();
+        let reached = false, writing = false, observing = false, afterRelease: Promise<unknown> | undefined;
+        let queries = 0;
+        try {
+          await boundedReply(phase, hold => {
+            // Delay acquisition before taking a real pool client. A checkout granted late has no query to run.
+            const delayed = { totalCount: 0, connect: async () => {
+              if ((!reached && writing && (phase === 'writer checkout' || phase === 'cancelled checkout')) || (observing && phase === 'observer checkout')) {
+                reached = true;
+                if (phase === 'cancelled checkout') caller.abort();
+                return afterRelease = hold.then(() => pool.connect());
+              }
+              return pool.connect();
+            } };
+            runtime.db = new Proxy(original, { get: (db, prop) => prop === '$client' ? delayed : Reflect.get(db, prop) });
+            f.s3.onCheck = () => { writing = true; };
+            if (phase === 'Worker wake') runtime.detach = async () => { queries++; };
+            atQuery = (sql, run) => {
+              if (phase === 'Worker wake' && sql.startsWith('INSERT INTO job_schedule')) {
+                reached = true;
+                return afterRelease = hold.then(() => ({ rowCount: 1 }));
+              }
+              if (!reached && ((phase === 'region lookup' && sql.includes('SELECT inbound_bucket')) || (phase === 'BEGIN' && sql === 'BEGIN'))) {
+                reached = true;
+                return afterRelease = hold.then(run);
+              }
+              if (reached && (sql === 'BEGIN' || sql.includes('WITH source AS MATERIALIZED'))) queries++;
+              return run();
+            };
+            if (phase === 'COMMIT answer') atCommit = async (_client, run) => { await run(); reached = true; await hold; return {}; };
+            if (phase.startsWith('observer')) {
+              atCommit = async () => { observing = true; throw lose(); };
+              atStatus = async ask => {
+                if (phase === 'observer checkout') { queries++; return ask(); }
+                reached = true;
+                await hold;
+                return { rows: [{ status: 'aborted' }] };
+              };
+            }
+            return commit(p, Date.now() + (phase === 'cancelled checkout' ? 7_000 : 2_000), caller.signal);
+          }, phase === 'COMMIT answer' || phase.startsWith('observer') ? 'MX_COMMIT_UNKNOWN' : phase === 'Worker wake' ? null : 'MX_DEADLINE', () => {
+            assert.ok(reached, phase + ': reached the selected wait');
+            assert.equal(checkedOut(), 0, phase + ': no checked-out connection at reply');
+            if (phase === 'observer answer') assert.ok(observer && discarded.has(observer), 'the outstanding observer was discarded');
+          });
+        } finally {
+          await afterRelease?.catch(() => {});
+          await new Promise(resolve => setImmediate(resolve));
+          runtime.db = original; runtime.detach = detach;
+          f.s3.onCheck = atQuery = atCommit = atStatus = undefined;
+          // Capture the leak before repairing the fixture; each case also terminates when run on its own with release undone.
+          const leaked = checkedOut();
+          for (const client of taken) client.release(true);
+          if (phase.endsWith('checkout')) assert.equal(leaked, 0, phase + ': late checkout released');
+        }
+        assert.equal(queries, 0, phase + ': no subsequent database operation');
+        if (phase === 'COMMIT answer' || phase === 'Worker wake') assert.equal((await f.receipts(p.id)).length, 1);
+        else await nothing(p.id);
+      });
+    }
+    await t.test('settled observer returns its client without an extra listener', { timeout: 6_000 }, async () => {
+      const p = f.stage(mxMessage(to), [to]);
+      try {
+        observer = undefined;
+        atCommit = async (_client, run) => { await run(); throw lose(); };
+        assert.equal((await commit(p, Date.now() + 5_000)).body.recorded, 1);
+        assert.equal(checkedOut(), 0, 'the settled observer returned its client');
+        const idle = await pool.connect();
+        try {
+          assert.ok(Object.is(idle, observer), 'the pool reused the observer');
+          assert.equal(idle.listenerCount('error'), 0, 'the observer owns no listener on reuse');
+        } finally { idle.release(); }
+      } finally {
+        for (const client of taken) client.release(true);
+        atCommit = undefined;
+      }
+    });
+    // The driver reports a simulated error instead of a COMMIT acknowledgement. The real transaction
+    // was either applied by Postgres or rolled back on ordinary release of the unsuccessful writer.
+    for (const [label, code, applied, observe, expected] of [
+      ['reset after commit', 'ECONNRESET', true, 'query', 'recorded'],
+      ['timeout at COMMIT with aborted status', 'ETIMEDOUT', false, 'query', 'MX_DEADLINE'],
+      ['broken pipe without status', 'EPIPE', true, 'unavailable', 'MX_COMMIT_UNKNOWN'],
+      ['wrapped unfamiliar error without status', undefined, false, 'unavailable', 'MX_COMMIT_UNKNOWN'],
+      ['unfamiliar error with no time to observe', undefined, true, 'expired', 'MX_COMMIT_UNKNOWN'],
+    ] as const) {
+      await t.test(label, { timeout: 6_000 }, async t => {
+        const p = f.stage(mxMessage(to), [to]), now = Date.now;
+        let offset = 0;
+        const clock = t.mock.method(Date, 'now', () => now() + offset);
+        const before = asked;
+        try {
+          atCommit = async (_client, run) => {
+            if (applied) await run();
+            if (observe === 'expired') offset = 10_000;
+            const cause = Object.assign(new Error('simulated acknowledgement failure'), { code });
+            throw code ? cause : new Error('driver wrapper', { cause });
+          };
+          if (observe === 'unavailable') atStatus = async () => { throw new Error('simulated observer offline'); };
+          const reply = await commit(p, now() + 5_000);
+          if (expected === 'recorded') assert.deepEqual(reply, { status: 200, body: { recorded: 1, queued: 1 } }, label);
+          else assert.deepEqual([reply.status, reply.body.error?.code], [503, expected], label);
+          // The writer may still be settling when the observer first asks about an abort.
+          const questions = asked - before;
+          if (observe === 'query') assert.ok(questions >= 1 && questions <= 10, label + ': bounded observation');
+          else assert.equal(questions, observe === 'expired' ? 0 : 1, label + ': observer budget');
+        } finally { clock.mock.restore(); atStatus = atCommit = undefined; }
+        if (applied) assert.equal((await f.receipts(p.id)).length, 1);
+        else await nothing(p.id);
+        assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: applied ? 0 : 1 }, label + ': same-ID replay');
+        assert.equal((await f.receipts(p.id)).length, 1);
+        assert.equal(checkedOut(), 0);
+      });
+    }
+    lines.length = 0;
+
+    // Its COMMIT reaches Postgres after the try's deadline: Postgres has ended the transaction, and nothing is written.
+    const slow = f.stage(mxMessage(to), [to]);
+    atCommit = async (_client, run) => { await sleep(1_800); return run(); };
+    assert.deepEqual([(await commit(slow, Date.now() + 3_000)).status], [503]);
+    await nothing(slow.id);
+    // The connection is gone, not reused: the retry, with its own deadline, is recorded once.
+    assert.deepEqual((await f.rpc(slow)).body, { recorded: 1, queued: 1 });
+
+    // The connection is lost after Postgres committed: recorded, and answered as recorded.
+    const kept = f.stage(mxMessage(to), [to]);
+    atCommit = async (_client, run) => { await run(); throw lose(); };
+    assert.deepEqual(await commit(kept, Date.now() + 7_000), { status: 200, body: { recorded: 1, queued: 1 } });
+    assert.equal((await f.receipts(kept.id)).length, 1);
+
+    // The connection is lost before the COMMIT reached Postgres: refused, nothing written, and the retry recorded once.
+    const dropped = f.stage(mxMessage(to), [to]);
+    atCommit = async () => { throw lose(); };
+    const refused = await commit(dropped, Date.now() + 7_000);
+    assert.deepEqual([refused.status, refused.body.error?.code], [503, 'MX_DEADLINE']);
+    await nothing(dropped.id);
+    assert.deepEqual((await f.rpc(dropped)).body, { recorded: 1, queued: 1 });
+
+    // Lost after the try's time ran out: nobody waits for the answer, so Postgres isn't asked, and the line says it's unknown.
+    const unknown = f.stage(mxMessage(to), [to]);
+    atCommit = async (_client, run) => { await run(); await sleep(1_700); throw lose(); };
+    const unanswered = await commit(unknown, Date.now() + 3_000);
+    assert.deepEqual([unanswered.status, unanswered.body.error?.code], [503, 'MX_COMMIT_UNKNOWN']);
+    assert.deepEqual(said(), [['commit_deadline', 'commit'], ['commit_deadline', 'commit'], ['commit_unknown', 'commit']]);
+
+    // Postgres can't be asked, or keeps saying the transaction is in progress (asked ten times, half a second): not known
+    // either, and answered so, never as a failure the server could take for certain.
+    for (const [label, hook, most] of [['failing', () => Promise.reject(Object.assign(new Error('synthetic'), { code: '57P01' })), 1],
+      ['in progress', (ask: () => Promise<unknown>) => ask().then(r => { (r as { rows: Json[] }).rows[0]!.status = 'in progress'; return r; }), 10]] as const) {
+      const p = f.stage(mxMessage(to), [to]);
+      atCommit = async () => { throw lose(); };
+      atStatus = hook; asked = 0;
+      const answered = await commit(p, Date.now() + 7_000);
+      atStatus = undefined;
+      assert.deepEqual([answered.status, answered.body.error?.code, asked], [503, 'MX_COMMIT_UNKNOWN', most], label);
+      await nothing(p.id);
+      assert.equal(checkedOut(), 0, label);
+    }
+    // A commit's writes can't open a transaction of their own, which would commit them early: it fails, and nothing of
+    // them is kept.
+    const marker = unique('mxnested');
+    await assert.rejects(writing(runtime, async tx => {
+      await tx.execute(sql`INSERT INTO workspaces(id,name,slug) VALUES(${marker},${marker},${marker})`);
+      await tx.transaction(async () => {});
+    }, () => {}, AbortSignal.timeout(5_000)), /take no transaction of their own/);
+    assert.equal((await g.query('SELECT count(*)::int AS n FROM workspaces WHERE id=$1', [marker])).rows[0].n, 0);
+    assert.equal(checkedOut(), 0);
+
+    // A database without transaction_timeout: the API's start says so and goes on, an own-MX commit is refused for now,
+    // and an SES receipt and any other request work as ever. One error line, which the Operator health page raises at once.
+    older = true;
+    assert.equal(await checkMxDatabase(runtime.db), false);
+    const refusedHere = f.stage(mxMessage(to), [to]);
+    const unsupported = await f.rpc(refusedHere);
+    assert.deepEqual([unsupported.status, unsupported.body.error?.code], [503, 'MX_DB_UNSUPPORTED']);
+    await nothing(refusedHere.id);
+    const ses = f.stage(mxMessage(to), [to], unique('ses'));
+    assert.equal(await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+      mail: { messageId: ses.id, source: ses.mailFrom, timestamp: ses.receivedAt, commonHeaders: ses.headers },
+      receipt: { timestamp: ses.receivedAt, recipients: ses.recipients, ...Object.fromEntries(['spam', 'virus', 'spf', 'dkim', 'dmarc'].map(v => [v + 'Verdict', { status: 'PASS' }])),
+        action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + ses.id } } } }), 1);
+    assert.equal((await f.receipts(ses.id)).length, 1);
+    assert.equal((await app.fetch(new Request(PUBLIC_ORIGIN + '/health'), runtime)).status, 200);
+    assert.deepEqual((await f.rpc({ op: 'host', host: f.host })).body, { claimed: true });
+    assert.equal(lines.filter(l => l.code === 'MX_DB_UNSUPPORTED' && l.level === 'error' && l.event !== 'request').length, 1);
+    assert.ok((REQUESTS.errorLinesFirst as readonly string[]).includes('MX_DB_UNSUPPORTED'));
+    // On PostgreSQL 17 and later it takes the commit.
+    older = false;
+    assert.equal(await checkMxDatabase(runtime.db), true);
+    assert.deepEqual((await f.rpc(refusedHere)).body, { recorded: 1, queued: 1 });
   });
   test('own MX: a Date no signature covers is trusted only when the delivery itself is authenticated; SES receipts as before', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
@@ -49602,8 +49922,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Each of the two private routes takes its own key only.
       const mail = '/internal/v1/mail', mailKey = runtime.config.mailGatewayToken = randomUUID(), other = JSON.stringify({ op: 'host', host: f.host });
       await denied("the mail gateway's key here", mxHeaders(raw, f.host, mailKey));
-      await refused('this key at the mail gateway', f.post(other, mxHeaders(other, f.host, f.key, Date.now(), mail), { path: mail }), 403, 'PROTOCOL_DENIED');
-      await refused("the mail gateway's key there", f.post(other, mxHeaders(other, f.host, mailKey, Date.now(), mail), { path: mail }), 422, 'INVALID_REQUEST');
+      await refused('this key at the mail gateway', f.post(other, mxHeaders(other, f.host, f.key, Date.now(), mail, null), { path: mail }), 403, 'PROTOCOL_DENIED');
+      await refused("the mail gateway's key there", f.post(other, mxHeaders(other, f.host, mailKey, Date.now(), mail, null), { path: mail }), 422, 'INVALID_REQUEST');
       assert.deepEqual((await f.post(other, mxHeaders(other, f.host, f.key))).body, { claimed: true });
       // Off: no region or key, or not a Hosted installation.
       const on = runtime.config.mxInbound;
@@ -49612,6 +49932,72 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // The region doesn't receive: temporary.
       runtime.config.mxInbound = { ...on!, region: 'eu-south-2' };
       await refused('no pool there', f.rpc(p), 503, 'MX_REGION_UNAVAILABLE');
+    });
+  });
+  test('own MX: nothing is recorded once the mail server has given up on the try; the retry, with a deadline of its own, is recorded once', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`, p = f.stage(mxMessage(to), [to]), raw = JSON.stringify(p), lines: Json[] = [];
+      t.mock.method(console, 'warn', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const send = (deadline: number | null, headers = mxHeaders(raw, f.host, f.key, Date.now(), mxPath, deadline)) => f.post(raw, headers);
+      const sendTry = (deadline: number, length: number) => f.post(raw, mxHeaders(raw, f.host, f.key, Date.now(), mxPath, deadline, length));
+      const refused = async (label: string, reply: Promise<{ status: number; body: Json }>, status: number, code: string) => {
+        const r = await reply;
+        assert.deepEqual([r.status, r.body.error?.code], [status, code], label);
+        assert.deepEqual(await f.written(), { receipts: 0, holds: 0, ignored: 0, jobs: 0 }, label);
+      };
+      // Already given up, or given up before anything could be written (the margin for the two clocks and the answer).
+      await refused('deadline passed', send(Date.now() - 1), 503, 'MX_DEADLINE');
+      await refused('no time left', send(Date.now() + 1_000), 503, 'MX_DEADLINE');
+      // Further ahead than the try's own length allows: the server's clock runs ahead, here by 2.5 s on a 5 s try.
+      await refused('clock ahead', send(Date.now() + 60_000), 503, 'MX_DEADLINE');
+      await refused('clock ahead of a 5 s try', sendTry(Date.now() + 7_500, 5_000), 503, 'MX_DEADLINE');
+      // A try longer than any of the server's is no request of its.
+      await refused('a try of 8 s', sendTry(Date.now() + 8_000, 8_000), 422, 'INVALID_REQUEST');
+      // None, or one the signature doesn't cover.
+      await refused('no deadline', send(null), 422, 'INVALID_REQUEST');
+      const signed = mxHeaders(raw, f.host, f.key);
+      await refused('another deadline', send(0, { ...signed, 'x-bane-deadline': String(Number(signed['x-bane-deadline']) + 60_000) }), 403, 'PROTOCOL_DENIED');
+      await refused('a deadline that is no moment', send(0, { ...signed, 'x-bane-deadline': signed['x-bane-deadline'] + '0' }), 403, 'PROTOCOL_DENIED');
+      await refused('another try length', send(0, { ...signed, 'x-bane-try-ms': '6000' }), 403, 'PROTOCOL_DENIED');
+      const { 'x-bane-try-ms': _, ...lengthless } = signed;
+      await refused('a deadline without its try', send(0, lengthless), 403, 'PROTOCOL_DENIED');
+      // The object's check outlasts the try, though not its own 3 seconds: nothing is written after it.
+      f.s3.onCheck = () => new Promise(resolve => setTimeout(resolve, 2_000));
+      await refused('checked after the try', send(Date.now() + 3_000), 503, 'MX_DEADLINE');
+      // A check that doesn't answer is given up with the try, not after its own 3 seconds.
+      f.s3.onCheck = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+      const started = performance.now();
+      await refused('check given up with the try', send(Date.now() + 3_000), 503, 'MX_DEADLINE');
+      const ms = performance.now() - started;
+      assert.ok(ms > 1_000 && ms < 2_500, `${ms.toFixed(0)} ms`);
+      f.s3.onCheck = undefined;
+      // The writes end after the try was given up, though no statement waited: rolled back.
+      const query = db.query.bind(db) as (...args: unknown[]) => unknown, now = Date.now;
+      let ahead = 0;
+      const clock = t.mock.method(Date, 'now', () => now() + ahead);
+      const counted = t.mock.method(db, 'query', (...args: unknown[]) => {
+        if (/AS recorded/.test(String((args[0] as { text?: string })?.text ?? args[0]))) ahead = 10_000;
+        return query(...args);
+      });
+      await refused('written after the try', send(Date.now() + 7_000), 503, 'MX_DEADLINE');
+      clock.mock.restore(); counted.mock.restore();
+      // Each says why and when, on the commit's own line, without an ID, an address or a host.
+      const commits = lines.filter(l => l.code === 'MX_COMMIT');
+      assert.deepEqual(commits.map(l => [l.result, l.reason, l.stage]), [['refused', 'commit_deadline', 'arrival'], ['refused', 'commit_deadline', 'arrival'], ['refused', 'auth_clock_skew', 'arrival'],
+        ['refused', 'auth_clock_skew', 'arrival'], ['refused', 'commit_deadline', 'head'], ['refused', 'commit_deadline', 'head'], ['refused', 'commit_deadline', 'db']]);
+      assert.ok(commits.every(l => typeof l.left_ms === 'number' && typeof l.total_ms === 'number'));
+      assert.deepEqual(commits.map(l => [typeof l.head_ms, typeof l.db_ms]), [['object', 'object'], ['object', 'object'], ['object', 'object'], ['object', 'object'], ['number', 'object'], ['number', 'object'], ['number', 'number']]);
+      assert.doesNotMatch(JSON.stringify(commits), new RegExp(`@|example|${p.id}`));
+      // The sender's next try, with time left: recorded once, and a repeat answers the same. A slow ingest wake doesn't hold
+      // the answer past the try's time.
+      const wake = runtime.wake;
+      runtime.wake = () => new Promise(resolve => setTimeout(resolve, 5_000));
+      const answering = performance.now(), first = await send(Date.now() + 3_000), answered = performance.now() - answering;
+      runtime.wake = wake;
+      assert.deepEqual(first, { status: 200, body: { recorded: 1, queued: 1 } });
+      assert.ok(answered < 2_500, `${answered.toFixed(0)} ms`);
+      assert.deepEqual(await send(Date.now() + 5_000), { status: 200, body: { recorded: 1, queued: 0 } });
+      assert.equal((await f.receipts(p.id)).length, 1);
     });
   });
   test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {

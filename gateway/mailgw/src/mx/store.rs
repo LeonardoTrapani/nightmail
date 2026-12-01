@@ -20,7 +20,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
 /// Both writes of one message together.
-const BUDGET: Duration = Duration::from_secs(8);
+pub const BUDGET: Duration = Duration::from_secs(8);
 /// The first write, so a hung one leaves time for the second.
 const FIRST: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(100);

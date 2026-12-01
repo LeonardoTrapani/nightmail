@@ -25,15 +25,17 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{Instant, interval, sleep, timeout},
+    time::{Instant, interval, sleep, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 
 /// Connections of one address, and of one IPv4 /24 or IPv6 /48.
 const PER_IP: u32 = 32;
 const PER_SUBNET: u32 = 128;
-/// What transactions in progress get when the server stops.
+/// What transactions in progress get when the server stops, and the part of it left for their last replies: one line,
+/// which goes into the socket's buffer at once unless the peer has stopped reading.
 const DRAIN: Duration = Duration::from_secs(100);
+const LAST_REPLY: Duration = Duration::from_secs(1);
 /// How often the health endpoint's answer is brought up to date.
 const HEALTH: Duration = Duration::from_millis(250);
 /// How long the last records may take to be written when the server stops.
@@ -242,8 +244,11 @@ pub async fn serve(
         }
     }
     drop(listener);
+    let end = Instant::now() + DRAIN;
+    // No message's recording runs into the end: one that can't be finished in time is answered "try again later".
+    server.api.stop_by(end - LAST_REPLY);
     // The sessions in progress and the refusals being written, both, until they end or the drain's time is up.
-    let drained = timeout(DRAIN, async {
+    let drained = timeout_at(end, async {
         while let Some(ended) = connections.join_next().await {
             report(ended);
         }

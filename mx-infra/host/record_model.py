@@ -31,7 +31,7 @@ REASONS = set("""
 ok accepted quit reset rehello vrfy out_of_service draining conn_global conn_ip conn_net admission_fault
 message_limit unknown_limit command_limit error_limit core_state timeout_first timeout_command
 timeout_session timeout_data_idle timeout_data_total peer_eof socket_setup socket_read socket_write
-socket_write_timeout tls_wait_ip tls_wait_global tls_handshake_timeout tls_handshake_error drain_cutoff
+socket_write_timeout tls_wait_ip tls_wait_global tls_handshake_timeout tls_handshake_error drain_cutoff drain_budget
 task_panic task_cancelled refusal_queue_full line_long line_discard_limit line_ending syntax_control
 syntax_verb syntax_helo syntax_args syntax_mail syntax_rcpt unsupported_command need_helo nested_mail
 need_mail need_rcpt sender_invalid rcpt_invalid mail_param rcpt_param size_declared size_body
@@ -46,7 +46,7 @@ store_server_error store_transport store_timeout store_unknown object_unavailabl
 commit_encode commit_zero lookup_timeout lookup_transport lookup_denied lookup_throttled lookup_bad_request
 lookup_bad_response lookup_server_error drops_timeout drops_transport drops_denied drops_throttled
 drops_bad_request drops_bad_response drops_server_error commit_timeout commit_transport commit_denied
-commit_throttled commit_bad_request commit_bad_response commit_server_error
+commit_throttled commit_bad_request commit_bad_response commit_server_error commit_deadline commit_unknown
 """.split())
 STAGES = "connect command tls mail rcpt data body eod".split()
 WRITES = "written failed none".split()
