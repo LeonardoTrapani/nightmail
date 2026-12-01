@@ -48595,6 +48595,282 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
     });
   });
+  // Node job hints: doubles replace driver I/O, including operations whose promises never settle.
+  async function jobHintFixture(t: TestContext) {
+    const { nodeRuntime } = await import('./src/adapters/node.js');
+    const node = nodeRuntime({ PUBLIC_URL: 'http://127.0.0.1', DATABASE_URL: 'postgres://fixture@127.0.0.1:1/unused', BANE_ROOT_SECRET: 'fixture'.repeat(8),
+      S3_BUCKET: 'fixture', S3_ACCESS_KEY_ID: 'fixture', S3_SECRET_ACCESS_KEY: 'fixture' });
+    const clients: pg.Client[] = [], queries: string[] = [], ended: pg.Client[] = [], logs: string[] = [];
+    const io = { connect: async () => {}, query: async () => {} };
+    t.mock.method(pg.Client.prototype,'connect',async function(this:pg.Client) { clients.push(this); await io.connect(); return this; });
+    t.mock.method(pg.Client.prototype,'query',async function(text:string) { queries.push(text); await io.query(); return {rows:[]}; });
+    t.mock.method(pg.Client.prototype,'end',async function(this:pg.Client) { ended.push(this); });
+    const requestPool = t.mock.method(pg.Pool.prototype,'query',async () => { await io.query(); return {rows:[]}; });
+    for (const level of ['info','warn'] as const) t.mock.method(console,level,(line:string) => { logs.push(JSON.parse(line).reason); });
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:1_000_000});
+    const turn = () => new Promise<void>(resolve=>setImmediate(resolve));
+    return {node, wake:node.jobWake, clients, queries, ended, logs, requestPool, io, turn};
+  }
+  test('Node receipt hints: a rejected LISTEN retires its socket; late callbacks cannot retire its replacement',async t=>{
+    const f=await jobHintFixture(t);
+    f.io.query=async()=>{throw Error('fixture LISTEN failure');};
+    f.wake.listen(); await f.turn();
+    const old=f.clients[0]!;
+    assert.ok(old.connection.stream.destroyed,'rejected LISTEN closes the connected socket');
+    t.mock.timers.tick(15_000); f.wake.listen(); await f.turn();
+    assert.deepEqual(f.logs,['listen_failed'],'a continuing outage logs once');
+    f.io.query=async()=>{}; t.mock.timers.tick(15_000); f.wake.listen(); await f.turn();
+    assert.deepEqual(f.logs,['listen_failed','listen_restored']);
+    old.emit('error',Error('late')); old.emit('end'); t.mock.timers.tick(15_000); f.wake.listen(); await f.turn();
+    assert.equal(f.clients.length,3,'old error/end cannot clear the replacement');
+    f.clients[2]!.emit('end'); await f.turn();
+    assert.deepEqual(f.logs,['listen_failed','listen_restored','listen_failed']);
+    await f.node.close();
+  });
+  test('Node receipt hints: stuck setup and shutdown release the listener even without driver completion',async t=>{
+    const f=await jobHintFixture(t); let finish!:()=>void;
+    f.io.connect=()=>new Promise(resolve=>{finish=resolve;});
+    f.wake.listen(); await f.turn(); t.mock.timers.tick(2000); await f.turn();
+    assert.ok(f.clients[0]!.connection.stream.destroyed,'listener setup deadline destroys its socket');
+    finish(); await f.turn(); assert.equal(f.queries.length,0,'late connect does not LISTEN');
+    t.mock.timers.tick(15_000); f.io.connect=async()=>{}; f.io.query=()=>new Promise(()=>{});
+    f.wake.listen(); await f.turn();
+    let done=false; void f.node.close().then(()=>{done=true;}); await f.turn();
+    assert.ok(done && f.clients[1]!.connection.stream.destroyed,'close interrupts a wedged LISTEN');
+  });
+  test('Node receipt hints: a stalled sender owns one connection and remembers one follow-up',async t=>{
+    const f=await jobHintFixture(t); let finish!:()=>void;
+    f.io.query=()=>new Promise(resolve=>{finish=resolve;});
+    for(let i=0;i<200;i++) await f.wake.wake(1,'ingest');
+    await f.turn();
+    assert.equal(f.requestPool.mock.callCount(),0,'receipt hints never borrow the request pool');
+    assert.deepEqual([f.clients.length,f.queries.length],[1,1],'one send in flight');
+    finish(); await f.turn();
+    assert.equal(f.queries.length,2,'one follow-up for the whole burst');
+    finish(); await f.turn();
+    await f.wake.wake(1,'webhook'); await f.turn(); assert.equal(f.queries.length,2,'webhook wake is local');
+    await f.node.close(); assert.ok(f.clients[0]!.connection.stream.destroyed);
+  });
+  test('Node receipt hints: notify timeout, backoff and bounded close leave no retry queue',async t=>{
+    const f=await jobHintFixture(t); f.io.query=()=>new Promise(()=>{});
+    await f.wake.wake(1,'ingest'); await f.turn(); t.mock.timers.tick(2000); await f.turn();
+    assert.equal(f.clients[0]?.connection.stream.destroyed,true,'notify timeout destroys dedicated socket');
+    for(let i=0;i<200;i++) await f.wake.wake(1,'ingest');
+    await f.turn(); assert.equal(f.clients.length,1,'failed notify backs off');
+    t.mock.timers.tick(15_000); await f.wake.wake(1,'ingest'); await f.turn();
+    t.mock.timers.tick(2000); await f.turn(); assert.deepEqual(f.logs,['notify_failed']);
+    t.mock.timers.tick(15_000); f.io.query=async()=>{}; await f.wake.wake(1,'ingest'); await f.turn();
+    assert.deepEqual(f.logs,['notify_failed','notify_restored']);
+    f.io.query=()=>new Promise(()=>{}); await f.wake.wake(1,'ingest'); await f.wake.wake(1,'ingest');
+    let closed=false; void f.node.close().then(()=>{closed=true;});
+    t.mock.timers.tick(2000); await f.turn(); assert.ok(closed,'close is bounded even when sending never settles');
+    const count=f.queries.length; await f.wake.wake(1,'ingest'); f.wake.listen(); await f.turn();
+    assert.equal(f.queries.length,count,'no further hint SQL after close');
+    assert.ok(f.clients.every(c=>c.connection.stream.destroyed));
+  });
+  test('Node receipt hints: shutdown while ingest is asleep never claims a new batch',async t=>{
+    const {LaneWake,wokenLanes}=await import('./src/adapters/node.js');
+    const lanes={ingest:new LaneWake(),webhook:new LaneWake()};
+    let stopped=false; const claims:string[]=[];
+    const running=wokenLanes({lanes,listen(){},wake:async()=>{},close:async()=>{}},()=>stopped,async pool=>{claims.push(pool);return 0;});
+    await new Promise<void>(resolve=>setImmediate(resolve)); stopped=true;
+    lanes.ingest.wake(); lanes.webhook.wake(); await running;
+    assert.deepEqual(claims,['webhooks'],'an ingest wake must recheck shutdown before claiming');
+  });
+  for (const role of ['listen','notify'] as const) {
+    test(`Node receipt hints: ${role} constructor failure backs off without exposing driver configuration`,async t=>{
+      const f=await jobHintFixture(t);
+      const {nodeJobWake,postgresConnection}=await import('./src/adapters/node.js');
+      const config=postgresConnection('postgres://fixture@127.0.0.1:1/unused');
+      const marker='fixture-constructor-detail', warnings:string[]=[];
+      t.mock.method(console,'warn',(line:string)=>{warnings.push(line);});
+      let unavailable=true, failures=0;
+      // The real pg.Client constructor reads this property synchronously. No files or sockets are opened.
+      const wake=nodeJobWake({...config,get connectionString(){
+        if(unavailable){failures++;throw new Error(marker);}
+        return config.connectionString;
+      }});
+      const attempt=async()=>{if(role==='listen')wake.listen();else await wake.wake(1,'ingest');await f.turn();};
+      try {
+        await attempt(); await attempt();
+        assert.equal(failures,1,'cooldown bounds repeated construction');
+        t.mock.timers.tick(15_000); await attempt();
+        assert.equal(failures,2); assert.equal(f.clients.length,0,'no connection to close or query');
+        assert.deepEqual(warnings.map(line=>JSON.parse(line).reason),[role+'_failed']);
+        assert.ok(warnings.every(line=>!line.includes(marker) && !line.includes(config.connectionString)));
+        unavailable=false; t.mock.timers.tick(15_000); await attempt();
+        assert.deepEqual(f.logs,[role+'_restored']);
+        assert.equal(f.clients.length,1); assert.equal(f.queries.length,1);
+        f.clients[0]!.emit('end'); unavailable=true; t.mock.timers.tick(15_000); await attempt();
+        assert.equal(failures,3);
+        assert.deepEqual(warnings.map(line=>JSON.parse(line).reason),[role+'_failed',role+'_failed']);
+      } finally { await wake.close(); await f.node.close(); }
+      t.mock.timers.tick(15_000); await attempt();
+      assert.ok(f.clients[0]!.connection.stream.destroyed); assert.equal(f.queries.length,1); assert.equal(failures,3);
+    });
+  }
+  // End of Node job hint driver controls.
+  type WakeFixture = { runtime: import('./src/core/types.js').Runtime; db: pg.Client; local: (method: string, path: string, body?: Json) => Promise<Reply>; fetch: (request: Request) => Promise<Response> };
+  async function commitWakeReceipt(f: Awaited<ReturnType<typeof mxFixture>>, runtime: WakeFixture['runtime'], via: 'ses'|'mx') {
+      const {acceptInboundNotification,wakeReceivedMail}=await import('./src/mailbox/ingest/receipts.js');
+      const to='inbox@'+f.host;
+      const p = f.stage(mxMessage(to), [to], via === 'ses' ? unique('ses') : mxId());
+      if (via === 'mx') assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 1 } });
+      else {
+        const queued = await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+          receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(['spam', 'virus', 'spf', 'dkim', 'dmarc'].map(v => [v + 'Verdict', { status: 'PASS' }])),
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+        assert.equal(queued, 1);
+        await wakeReceivedMail(runtime, queued);
+      }
+      return p.id as string;
+  }
+  async function wakeLab(t: TestContext, { runtime, db, local, fetch }: WakeFixture) {
+    const f = await mxFixture(t, runtime, db, fetch), to = 'inbox@' + f.host;
+    ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201);
+    ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/wake' }), 201);
+    const stored = async () => Number((await db.query("SELECT count(*)::int AS n FROM mail_messages WHERE workspace_id=$1 AND direction='inbound'", [f.wid])).rows[0].n);
+    const posts: { at: number; stored: number }[] = [], filings: number[] = [];
+    runtime.webhookFetch = async () => { posts.push({ at: performance.now(), stored: await stored() }); return { status: 204 }; };
+    const told = runtime.inboxWake!.notify.bind(runtime.inboxWake);
+    runtime.inboxWake!.notify = async (workspaceId, inboxes) => { if (workspaceId === f.wid) filings.push(performance.now()); return told(workspaceId, inboxes); };
+    const commit = (via:'ses'|'mx') => commitWakeReceipt(f,runtime,via);
+    const filed = async (id: string) => (await f.messages(id)).length;
+    return { f, commit, filed, posts, filings, stored };
+  }
+  // A clock that stands still until the test moves it (setTimeout and Date), noting each timer's delay, so a test knows
+  // when the code it runs has gone to sleep. Real I/O goes on meanwhile: until() waits for it, giving up after ms of real
+  // time only when what it waits for never happens (a hang guard, not a latency bound).
+  function stillClock(t: TestContext) {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const mocked = globalThis.setTimeout, set: number[] = [];
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => { set.push(ms ?? 0); return mocked(fn, ms, ...args); }) as typeof setTimeout;
+    let moved = 0;
+    return { set, get moved() { return moved; }, move(ms: number) { moved += ms; t.mock.timers.tick(ms); },
+      stop() { globalThis.setTimeout = mocked; t.mock.timers.reset(); } };
+  }
+  const until = async (done: () => boolean | Promise<boolean>, ms = 10_000) => {
+    for (const end = performance.now() + ms; performance.now() < end;) { if (await done()) return true; await new Promise(resolve => setImmediate(resolve)); }
+    return done();
+  };
+  // The runner's lanes (runner.ts) on a wake of their own, as another process than the API's that committed the receipt.
+  async function runnerLanes(t: TestContext, runtime: import('./src/core/types.js').Runtime) {
+    const [{ nodeJobWake, wokenLanes, postgresConnection }, { drainJobs }] = await Promise.all([import('./src/adapters/node.js'), import('./src/dispatch.js')]);
+    const connection=postgresConnection(FIXTURE_DATABASE_URL);
+    const api=nodeJobWake(connection), runner=nodeJobWake(connection);
+    const worker: import('./src/core/types.js').Runtime = { ...runtime, wake: runner.wake, detach: undefined }, drained = { ingest: 0, webhooks: 0 };
+    let busy = 0, stopped = false;
+    const lanes = wokenLanes(runner, () => stopped, async (pool, limit, concurrency) => { drained[pool]++; busy++; try { return await drainJobs(worker, limit, concurrency, 5000, pool); } finally { busy--; } });
+    // A lane asleep on a timer the still clock dropped (a failed test) never ends: give the lanes two seconds.
+    const stop = async () => { if (stopped) return; stopped = true; runner.lanes.ingest.wake(); runner.lanes.webhook.wake(); await Promise.race([lanes, new Promise(resolve => setTimeout(resolve, 2000))]); await Promise.all([api.close(), runner.close()]); };
+    cleanup(t, stop);
+    return { api, runner, worker, drained, get busy() { return busy; }, stop };
+  }
+
+  test('Node receipt hints: normal runner listens again after disconnect and exits on SIGTERM; independent sessions see committed MX and SES receipts',async t=>{
+    const {spawn}=await import('node:child_process'), {setTimeout:delay}=await import('node:timers/promises');
+    const {nodeRuntime}=await import('./src/adapters/node.js'), {createApp}=await import('./src/app.js');
+    // A dedicated migrated copy. The runner must never see another case's jobs or connections.
+    const database=await hostedDatabase(FIXTURE_DATABASE_URL!);
+    cleanup(t,database.drop);
+    const name=unique('receipt-runner'), url=new URL(database.url);
+    url.searchParams.set('application_name',name);
+    const db=new pg.Client({connectionString:database.url.href});
+    await db.connect(); cleanup(t,()=>db.end());
+    const env:Record<string,string>={PATH:process.env.PATH??'', HOME:process.env.HOME??'', DATABASE_URL:url.href, PUBLIC_URL:PUBLIC_ORIGIN,
+      BANE_ROOT_SECRET:AUTH_SECRET, ENABLE_LIVE_SES:'false', AWS_EC2_METADATA_DISABLED:'true',
+      NIGHTMAIL_HYGIENE_LISTS:'off', NIGHTMAIL_HYGIENE_DNS:'off',
+      S3_ENDPOINT:process.env.S3_ENDPOINT!,S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture'};
+    const child=spawn(process.execPath,['--import','tsx','src/runner.ts'],{cwd:new URL('./',import.meta.url),env:env as NodeJS.ProcessEnv,stdio:['ignore','pipe','pipe'] as const});
+    const exit=new Promise<{code:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{
+      child.once('error',reject);child.once('exit',(code,signal)=>resolve({code,signal}));
+    });
+    cleanup(t,async()=>{if(child.exitCode===null && child.signalCode===null)child.kill('SIGKILL');await exit;});
+    let logs='';child.stdout.on('data',d=>{logs+=d;});child.stderr.on('data',d=>{logs+=d;});
+    const listener=async()=>(await db.query<{pid:number}>("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND state='idle' AND query='LISTEN nightmail_jobs'",[name])).rows;
+    const waitListener=async(old?:number)=>{
+      for(const end=performance.now()+30_000;performance.now()<end;){
+        const rows=await listener();
+        if(rows.length===1 && rows[0]!.pid!==old)return rows[0]!.pid;
+        assert.equal(child.exitCode,null,'runner exited early');await delay(50);
+      }
+      assert.fail('runner did not acquire its receipt listener');
+    };
+    const first=await waitListener();
+    assert.match(logs,/RUNNER_READY/);
+    // Retire precisely our child’s disposable LISTEN session, without touching its request pool or other fixtures.
+    const lost=await db.query("SELECT pg_terminate_backend(pid) AS retired FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND pid=$2 AND query='LISTEN nightmail_jobs'",[name,first]);
+    assert.deepEqual(lost.rows,[{retired:true}]);
+    const replacement=await waitListener(first);
+    assert.notEqual(replacement,first);
+    assert.ok(await until(()=>logs.includes('listen_restored')));
+    for(const event of ['listen_failed','listen_restored'])assert.equal(logs.split(event).length-1,1,event);
+    const {once}=await import('node:events');
+    const stopped=once(child,'exit',{signal:AbortSignal.timeout(15_000)});
+    child.kill('SIGTERM'); await stopped;
+    assert.deepEqual(await exit,{code:0,signal:null});
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1",[name])).rows[0].n,0);
+    // With no runner left, no poll can consume the two committed jobs before the independent observer reads them.
+    const api=nodeRuntime({...env,DATABASE_URL:database.url.href});cleanup(t,api.close);
+    const runtime=api.runtime,app=createApp();runtime.config.workspaceId=unique('receipt-writer');
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)',[runtime.config.workspaceId]);
+    const f=await mxFixture(t,runtime,db,req=>Promise.resolve(app.fetch(req,runtime)));
+    for(const via of ['mx','ses'] as const){
+      const id=await commitWakeReceipt(f,runtime,via);
+      const observed=await db.query("SELECT r.status AS receipt,j.status AS job FROM mail_receipts r JOIN jobs j ON j.workspace_id=$1 AND j.payload->>'sesMessageId'=r.ses_message_id AND j.type='mailbox.ingest' WHERE r.bucket=$2 AND r.ses_message_id=$3",[f.wid,f.bucket,id]);
+      assert.deepEqual(observed.rows,[{receipt:'pending',job:'pending'}],via+' visible after commit to independent reader');
+    }
+    t.diagnostic('Normal runner acquired and replaced one LISTEN backend, exited 0 on SIGTERM; independent reader saw one pending receipt and job for each source.');
+  });
+
+  test('received mail wake: on Node a receipt the API commits is filed by the runner at once, and its webhook posted once the filing has committed', async t => {
+    await simulatedSesFixture(t, async fixture => {
+      const { runtime } = fixture, lab = await wakeLab(t, fixture), clock = stillClock(t);
+      try {
+        const lanes = await runnerLanes(t, runtime);
+        runtime.wake = lanes.api.wake; // The API process commits; the runner's lanes file and post.
+        // Listening: the runner catches up on anything committed before it heard (one pass of each lane).
+        assert.ok(await until(() => lanes.drained.ingest >= 1 && lanes.busy === 0));
+        for (const via of ['mx', 'ses'] as const) {
+          const posted = lab.posts.length, id = await lab.commit(via);
+          assert.ok(await until(async () => lab.posts.length > posted && lanes.busy === 0), via + ': filed and posted without the poll\'s second');
+          assert.deepEqual([await lab.filed(id), lab.posts.length - posted, clock.moved], [1, 1, 0], via);
+          assert.equal(lab.posts.at(-1)!.stored, await lab.stored(), via + ': the webhook is about a message already stored');
+        }
+        await lanes.stop();
+      } finally { clock.stop(); }
+    });
+  });
+
+  test('received mail wake: a lost wake leaves the receipt to the poll, and two wakes file it once and post its webhook once', async t => {
+    await simulatedSesFixture(t, async fixture => {
+      const { drain } = await import('./src/dispatch.js');
+      const { runtime, db } = fixture, lab = await wakeLab(t, fixture), clock = stillClock(t);
+      try {
+        const lanes = await runnerLanes(t, runtime);
+        assert.ok(await until(() => lanes.drained.ingest >= 1 && lanes.busy === 0));
+        const quiet = () => until(() => lanes.busy === 0);
+        // Node: the notify never reaches the runner. The receipt waits, still pending, until the runner's main loop polls.
+        runtime.wake = async () => {};
+        const lost = await lab.commit('mx'), posted = lab.posts.length, passes = lanes.drained.ingest;
+        await quiet();
+        assert.deepEqual([await lab.filed(lost), lanes.drained.ingest], [0, passes], 'Nothing woke the runner');
+        await drain(lanes.worker, 20, 2, 5000, new Map(), false, undefined, 'work');
+        assert.ok(await until(async () => lab.posts.length > posted && lanes.busy === 0));
+        assert.deepEqual([await lab.filed(lost), lab.posts.length - posted], [1, 1], 'The poll files it; its webhook is posted once');
+        // Two wakes for one receipt: on Node, the API's notify twice and the runner's own lane twice.
+        runtime.wake = async (n, kind) => { await lanes.api.wake(n, kind); await lanes.api.wake(n, kind); await lanes.runner.wake(n, kind); await lanes.runner.wake(n, kind); };
+        const twice = await lab.commit('mx'), before = lab.posts.length;
+        assert.ok(await until(async () => lab.posts.length > before && lanes.busy === 0));
+        lanes.runner.lanes.ingest.wake(); lanes.runner.lanes.webhook.wake();
+        await until(() => lanes.busy > 0, 100); await quiet();
+        assert.deepEqual([await lab.filed(twice), lab.posts.length - before], [1, 1], 'Node: filed once, posted once');
+        await lanes.stop();
+      } finally { clock.stop(); }
+    });
+  });
+
   test('own MX: a repeated commit records one receipt and answers the same, also when the mail was held', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;

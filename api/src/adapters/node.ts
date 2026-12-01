@@ -174,7 +174,156 @@ export function nodeInboxWake(connection: ConstructorParameters<typeof Client>[0
     async close() { closed = true; const client = await listener; listener = null; await client?.end().catch(() => {}); },
   };
 }
-export function nodeRuntime(env: Record<string, string | undefined>): { runtime: Runtime; close: () => Promise<void> } {
+const JOBS_CHANNEL = 'nightmail_jobs';
+type WokenKind = 'ingest' | 'webhook';
+/** One of the runner's lanes (runner.ts): sleep() ends at once when woken, and a wake that comes while the lane works ends
+ *  its next sleep, so no wake is lost and any number of them make one more pass. One sleeper at a time. */
+export class LaneWake {
+  private pending = false;
+  private end?: () => void;
+  wake() { const end = this.end; if (end) { this.end = undefined; end(); } else this.pending = true; }
+  /** True when woken, false when ms ran out. */
+  sleep(ms: number): Promise<boolean> {
+    if (this.pending) { this.pending = false; return Promise.resolve(true); }
+    return new Promise(resolve => {
+      const woken = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { if (this.end === woken) this.end = undefined; resolve(false); }, Math.max(0, ms));
+      this.end = woken;
+    });
+  }
+}
+export type NodeJobWake = { wake: NonNullable<Runtime['wake']>; lanes: Record<WokenKind, LaneWake>; listen(): void; close(): Promise<void> };
+// Each hint connection owns one socket. The deadline covers connect and SQL together; it also
+// retires the socket if PostgreSQL, TLS, or the driver's completion callback stops responding.
+const HINT_TIMEOUT_MS = 1000, HINT_RETRY_MS = 15_000;
+class JobHintConnection {
+  client?: Client;
+  private interrupted?: () => void;
+  private retryAt = 0;
+  private failed = false;
+  constructor(private readonly config: ReturnType<typeof postgresConnection>, private readonly role: 'listen' | 'notify') {}
+  get available() { return Date.now() >= this.retryAt; }
+
+  close() {
+    const client = this.client;
+    if (!client) return;
+    this.client = undefined; // A late error/end from this client cannot retire its replacement.
+    this.interrupted?.();
+    this.interrupted = undefined;
+    // Best-effort hint, never a transaction. Do not wait for a graceful protocol close on a stalled socket.
+    client.connection.stream.destroy();
+    void client.end().catch(() => {});
+  }
+  private lost(client: Client | undefined) {
+    if (this.client !== client) return;
+    this.retryAt = Date.now() + HINT_RETRY_MS;
+    this.close();
+    if (!this.failed) log('warn', { code: 'QUEUE_WAKE_FAILED', reason: this.role + '_failed' });
+    this.failed = true;
+  }
+  // The caller serializes operations; a listener only runs this once per physical connection.
+  async run(query: (client: Client) => Promise<unknown>, ready?: () => void) {
+    if (!this.available) return;
+    const fresh = !this.client;
+    let client: Client;
+    try { client = this.client ??= new Client(this.config); }
+    catch {
+      // The driver can reject its configuration before a client exists. Treat it as the same hint outage.
+      this.lost(undefined);
+      return;
+    }
+    if (fresh) {
+      client.on('error', () => this.lost(client));
+      client.once('end', () => this.lost(client));
+    }
+    const interrupted = new Promise<void>(resolve => { this.interrupted = resolve; });
+    const timer = setTimeout(() => this.lost(client), HINT_TIMEOUT_MS);
+    try {
+      const work = (async () => {
+        if (fresh) await client.connect();
+        if (this.client !== client) return;
+        await query(client);
+        if (this.client !== client) return;
+        if (this.failed) log('info', { code: 'QUEUE_WAKE_RECOVERED', reason: this.role + '_restored' });
+        this.failed = false;
+        ready?.();
+      })();
+      await Promise.race([work, interrupted]);
+    } catch { this.lost(client); }
+    finally {
+      clearTimeout(timer);
+      if (this.client === client) this.interrupted = undefined;
+    }
+  }
+}
+
+/**
+ * The API commits receipts and the runner files them, so an ingest hint crosses processes via pg_notify after commit.
+ * Filing and webhook delivery both run in the runner: its webhook lane can wake locally without a database round trip.
+ * Webhook jobs created by an API-only process still have the ordinary webhook poll. Neither hint is needed for recovery.
+ */
+export function nodeJobWake(connection: ReturnType<typeof postgresConnection>): NodeJobWake {
+  const self = `${process.pid}.${Math.random().toString(36).slice(2, 10)}`, lanes = { ingest: new LaneWake(), webhook: new LaneWake() };
+  const listener = new JobHintConnection(connection, 'listen'), sender = new JobHintConnection(connection, 'notify');
+  let closed = false, again = false, sending: Promise<void> | undefined;
+
+  const listen = () => {
+    if (closed || listener.client) return;
+    void listener.run(client => {
+      client.on('notification', message => {
+        if (listener.client !== client || message.channel !== JOBS_CHANNEL) return;
+        const [kind, from] = (message.payload ?? '').split(':');
+        if (kind === 'ingest' && from && from !== self) lanes.ingest.wake();
+      });
+      return client.query(`LISTEN ${JOBS_CHANNEL}`);
+    }, () => { lanes.ingest.wake(); lanes.webhook.wake(); });
+  };
+  const flush = async () => {
+    try {
+      do {
+        again = false;
+        await sender.run(client => client.query('SELECT pg_notify($1,$2)', [JOBS_CHANNEL, `ingest:${self}`]));
+      } while (again && !closed && sender.available);
+    } finally { sending = undefined; }
+  };
+  return {
+    lanes, listen,
+    async wake(_readyJobs, kind) {
+      if (closed || (kind !== 'ingest' && kind !== 'webhook')) return;
+      lanes[kind].wake();
+      if (kind !== 'ingest' || !sender.available) return;
+      if (sending) again = true;
+      else sending = flush();
+    },
+    async close() {
+      closed = true;
+      listener.close();
+      await sending; // Finish the already-issued hint within its original deadline.
+      sender.close();
+    },
+  };
+}
+/** The runner's lanes a wake starts at once (runner.ts), until stopped() says so. Webhook deliveries drain as before and
+ *  sleep a second when idle, or until woken. Received mail drains only on a wake: one pass, and one more for wakes that came
+ *  meanwhile. The runner's main loop still claims ingest jobs on its own poll, so a lost wake costs latency only. */
+export function wokenLanes(wake: NodeJobWake, stopped: () => boolean, drain: (pool: 'ingest' | 'webhooks', limit: number, concurrency: number) => Promise<number>) {
+  const webhooks = (async () => {
+    while (!stopped()) {
+      wake.listen();
+      try { if (await drain('webhooks', 20, 2)) continue; } catch { log('warn', { code: 'WEBHOOK_DRAIN_FAILED' }); }
+      await wake.lanes.webhook.sleep(1000);
+    }
+  })();
+  const ingest = (async () => {
+    while (!stopped()) {
+      wake.listen();
+      if (!await wake.lanes.ingest.sleep(1000) || stopped()) continue;
+      try { await drain('ingest', 24, 3); } catch { log('warn', { code: 'MAILBOX_RECEIPT_DRAIN_FAILED' }); }
+    }
+  })();
+  return Promise.all([webhooks, ingest]).then(() => {});
+}
+export function nodeRuntime(env: Record<string, string | undefined>): { runtime: Runtime; jobWake: NodeJobWake; close: () => Promise<void> } {
   const pool = new Pool({ ...postgresConnection(env.DATABASE_URL), max: 10, idleTimeoutMillis: 30000 });
   // pg evicts failed idle clients, but an unhandled pool error also terminates Node.
   // Keep the API/runner alive to reconnect; never log the error's client/config data.
@@ -182,6 +331,7 @@ export function nodeRuntime(env: Record<string, string | undefined>): { runtime:
   const inboxWake = nodeInboxWake(postgresConnection(env.DATABASE_URL));
   const counters = new Pool({ ...postgresConnection(env.DATABASE_URL), max: 2, connectionTimeoutMillis: 1000, idleTimeoutMillis: 30000 });
   counters.on('error', () => log('error', { code: 'DEPRECATED_COUNTER_POOL_ERROR' }));
-  const runtime: Runtime = { db: drizzle(pool), deprecatedCallDb: drizzle(counters), storage: s3Storage(env), config: loadConfig(env), webhookFetch: nodeWebhookFetch, inboxWake };
-  return { runtime, close: async () => { await inboxWake.close(); await Promise.all([pool.end(), counters.end()]); } };
+  const jobWake = nodeJobWake(postgresConnection(env.DATABASE_URL));
+  const runtime: Runtime = { db: drizzle(pool), deprecatedCallDb: drizzle(counters), storage: s3Storage(env), config: loadConfig(env), webhookFetch: nodeWebhookFetch, inboxWake, wake: jobWake.wake };
+  return { runtime, jobWake, close: async () => { await Promise.all([inboxWake.close(), jobWake.close()]); await Promise.all([pool.end(), counters.end()]); } };
 }
