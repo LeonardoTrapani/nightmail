@@ -519,7 +519,8 @@ pub mod tests {
             checking.scanners.clamd.calls(),
             checking.scanners.rspamd.calls(),
         );
-        assert!(clamd[0].body == object && rspamd[0].body == object);
+        assert!(clamd.iter().any(|call| call.body == object));
+        let scanned = rspamd.iter().find(|call| call.body == object).unwrap();
         for (header, value) in [
             ("ip", "127.0.0.1"),
             ("helo", "c.example.org"),
@@ -527,7 +528,7 @@ pub mod tests {
             ("rcpt", TO),
             ("queue-id", id),
         ] {
-            assert_eq!(rspamd[0].header(header), [value]);
+            assert_eq!(scanned.header(header), [value]);
         }
         checking.lab.holds(&[]);
         // Another zone, other verdicts.
@@ -1025,9 +1026,10 @@ pub mod tests {
             SlowScans::Quarantine,
         )
         .await;
+        let startup_calls = checking.scanners.clamd.calls().len();
         checking.scanners.clamd.always(Act::Hang);
         assert_eq!(fast(checking.lab.deliver(BODY)).await, LATER);
-        assert_eq!(checking.scanners.clamd.calls().len(), 2);
+        assert_eq!(checking.scanners.clamd.calls().len() - startup_calls, 2);
         checking.nothing_kept();
         checking.lab.holds(&[]);
     }

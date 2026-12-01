@@ -450,7 +450,7 @@ export default {
       const responseHeaders = new Headers(response.headers);
       const innerTiming = responseHeaders.get('server-timing');
       if(innerTiming) responseHeaders.set('server-timing', [innerTiming, `admission;dur=${admissionMs.toFixed(1)}`, `runtime;dur=${runtimeMs.toFixed(1)}`].join(', '));
-      // A recording probe of the inbound mail server (every few seconds from each server) gets no line here.
+      // A config pull or recording probe of the inbound mail server (every few seconds from each server) gets no line here.
       if (runtimeLine(responseHeaders, response.status, feedbackIngress)) core.log('info', { requestId: responseHeaders.get('x-request-id'), operation: 'worker-runtime', status: response.status, admissionMs: Number(admissionMs.toFixed(1)), runtimeMs: Number(runtimeMs.toFixed(1)) });
       const answer = core.secureResponse(new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders }));
       return answer;

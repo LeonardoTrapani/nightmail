@@ -46,6 +46,9 @@ for (const model of alternatives) {
     continue;
   }
   const code = model.properties?.code.enum?.[0];
+  // The intake also accepts already-spooled, complete heartbeats from before operator rules.
+  // Compare the current producer only; the previous shape is exercised through both paths below.
+  if (code === "MX_HOST" && !model.properties!.config_ms && !model.properties!.levers) continue;
   assert.ok(added[code] && !paths[code],"unknown or duplicate versioned record: "+code);
   for (const key of added[code]) assert.ok(Object.hasOwn(model.properties!,key),"missing enrichment: "+code+"."+key);
   walk(code,model,added[code]);
@@ -96,11 +99,12 @@ const minutes = Array.from({length:9}, (_,i) => ({at:`2026-11-30T12:0${i}:00Z`,c
   sessions_started:10+i,sessions_ended:9+i,messages_started:8+i,messages_ended:7+i,accept_errors:i,lookup_hits:13+i,
   checks:Object.fromEntries(["spf","dkim","dmarc","spam","virus"].map((name,c) => [name,{reached:i+8,not_evaluated:c}])),
   staged_unconfirmed:i,lookup_misses:3+i,replies:{[illegal]:i+1},sessions_without_body:{unclaimed:6+i,upload_ip:6+i,no_transaction:4+i},sampled_out:{upload_ip:3+i,no_transaction:i}}));
-const host = {...common,code:"MX_HOST",ready:false,reasons:["commit"],final:true,probe_state:null,probe_age_s:null,probe_ms:null,
+const host = {...common,code:"MX_HOST",ready:false,reasons:["commit","drained"],final:true,probe_state:null,probe_age_s:null,probe_ms:null,
   budgets:Object.fromEntries(contract["MX_HOST.budgets"].map((key,i) => [key,{used:i+1,limit:null}])),
   in_flight:{sessions:7,data:4,checks:2,commits:1},minutes,minutes_lost:5,clock_steps_back:3,sampling:{first:60,every:1000},
   log:{queued:7,dropped_lines:6,dropped_heartbeats:5,write_errors:4},uptime_s:73,clock_error_ms:null,
-  config_version:null,config_age_s:null,cert_days:-2};
+  config_version:37,config_age_s:45,config_ms:123,config_reason:"config_signature",config_stale:true,
+  levers:{drain:true,networks:4,domains:2},cert_days:-2};
 const oldMinutes = minutes.map(({checks,staged_unconfirmed,...rest}) => rest);
 const verdicts = {spf:"PASS",dkim:"GRAY",dmarc:"FAIL",spam:"PROCESSING_FAILED",virus:"PASS"};
 const allReasons = Object.fromEntries(reasons.map((reason,i) => [reason,i+1]));
@@ -150,7 +154,22 @@ for (const [i,record] of wire.entries()) {
   assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+label);
   assert.ok(valid(fact),"intake rejected projected "+label);
 }
-const oldHost = {...host,minutes:oldMinutes};
+// Both slots can roll independently, with older complete journal rows still waiting to ship.
+const {config_ms, config_reason, config_stale, levers, ...previousHost} = {...host,reasons:["commit"]};
+const hostSamples = [{...previousHost,probe_state:"db_write_failed",probe_ms:23,probe_age_s:2}, {...host,reasons:["config_pending"],config_ms:null,config_reason:null,config_stale:false},
+  {...host,reasons:["drain_probes"],levers:{drain:false,networks:0,domains:0}}];
+const partialHost = {...previousHost,config_stale:true};
+const invalidConfig = {...host,config_reason:"not_reported_by_the_gateway"};
+const hostFacts = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),
+  input:JSON.stringify([...hostSamples,partialHost,invalidConfig]),encoding:"utf8"}));
+for (const [i, record] of hostSamples.entries()) {
+  assert.ok(hostFacts[i] && valid(hostFacts[i]), "complete old and new heartbeat projections reach intake");
+  assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,hostFacts[i][key]])),record,"heartbeat projection changed a measurement");
+}
+assert.ok(!Object.hasOwn(hostFacts[0],"levers"), "a previous heartbeat made no lever observation");
+assert.deepEqual(hostFacts.slice(hostSamples.length),[null,null],"projector accepted incomplete or unrecognized config evidence");
+for (const record of [partialHost,invalidConfig]) assert.ok(!valid({...record,message:host.code}),"intake accepted invalid config evidence");
+const oldHost = {...previousHost,minutes:oldMinutes};
 const [oldProjected] = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),input:JSON.stringify([oldHost]),encoding:"utf8"}));
 assert.deepEqual(oldProjected?.minutes,oldMinutes,"older gateways keep reporting without the new counters");
 assert.ok(valid({...oldHost,message:"MX_HOST"}),"already queued older heartbeat is still accepted");
@@ -280,7 +299,10 @@ if (process.argv.includes("--heartbeat-stdin")) {
   const emitted = JSON.parse(readFileSync(0,"utf8"));
   assert.equal(emitted.code,"MX_HOST");
   assert.equal(emitted.probe_state,"probe_server_error");
-  assert.deepEqual(emitted.reasons,["commit","no_evidence"]);
+  assert.deepEqual(emitted.reasons,["commit","no_evidence","drain_probes"]);
+  assert.deepEqual([emitted.probe_ms,emitted.config_version,emitted.config_age_s,emitted.config_ms,emitted.config_reason,emitted.config_stale],
+    [23,37,45,123,"config_timeout",true]);
+  assert.deepEqual(emitted.levers,{drain:false,networks:2,domains:1});
   failures.push(emitted);
 }
 const transition = {code:"MX_DEPENDENCY",dependency:"Commit",working:false,reason:"probe_failed",

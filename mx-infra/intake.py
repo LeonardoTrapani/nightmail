@@ -64,7 +64,7 @@ fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else tra
 enrichment = {"MX_SESSION":{}, "MX_MESSAGE":extra["MX_MESSAGE"],
               "MX_HOST":{"os_clock_error_ms":wire.COUNT,"illegal_5xx":integer,"unplanned_restart":boolean,"ack_clock_known":boolean}}
 versioned = []
-for code, model in wire.RECORDS.items():
+for code, model in [*wire.RECORDS.items(), ("MX_HOST", wire.PRE_LEVER_HOST)]:
     fields = {**model["properties"], **enrichment[code], "message":{"enum":[code]}}
     versioned.append(obj(fields, *model["required"], "message"))
 event = obj({"timestamp":integer, "fact":{"oneOf":[fact, *versioned]}},"timestamp","fact")

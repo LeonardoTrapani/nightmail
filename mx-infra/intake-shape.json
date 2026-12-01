@@ -7,10 +7,14 @@
     "clock_steps_back",
     "code",
     "config_age_s",
+    "config_ms",
+    "config_reason",
+    "config_stale",
     "config_version",
     "final",
     "in_flight",
     "level",
+    "levers",
     "log",
     "minutes",
     "minutes_lost",
@@ -46,6 +50,11 @@
     "commits",
     "data",
     "sessions"
+  ],
+  "MX_HOST.levers": [
+    "domains",
+    "drain",
+    "networks"
   ],
   "MX_HOST.log": [
     "dropped_heartbeats",

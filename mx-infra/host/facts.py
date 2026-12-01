@@ -1,7 +1,7 @@
 """Bounded projection of the gateway's v1 wire registry. Unknown strings never leave the host."""
 import re
 
-from record_model import ATTEMPT_FIELDS, U32, RECORDS, PROBE_STATES, REASONS as WIRE_REASONS, project_value
+from record_model import ATTEMPT_FIELDS, U32, PROBE_STATES, RECORDS, REASONS as WIRE_REASONS, journal_model, project_value
 
 PERMANENT = {
     ("command",500): "line_long line_discard_limit line_ending syntax_control syntax_verb syntax_helo syntax_args",
@@ -103,7 +103,7 @@ def project(event, losses=None):
         return None
     if code in RECORDS and ("v" in event or {"timestamp","level","boot_id","seq"} <= event.keys()):
         try:
-            result = project_value(event, RECORDS[code])
+            result = project_value(event, journal_model(code, event))
         except (KeyError, ValueError):
             if losses is not None:
                 count_loss(losses, code)

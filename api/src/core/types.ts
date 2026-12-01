@@ -314,9 +314,9 @@ export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody
   rateLimitedWorkspace?: string; // The verified credential's workspace, when the budget refuses it before the actor is set.
   /** The error code and field a failed request answered with, for its request log line. `unmatched`: no route did. */
   failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string };
-  /** The inbound mail server's recording probe, every few seconds from each server: counted apart from requests
+  /** The inbound mail server's config pull or recording probe, every few seconds from each server: counted apart from requests
    *  (counters.ts countProbe), logged only when it fails, and then without a request ID. */
-  probe?: boolean;
+  probe?: 'config' | 'probe';
   /** Who a protocol handler authenticated (MCP authenticates inside its route), for the request log line. */
   principal?: { type: string; workspace?: string }; support?: SupportScope } };
 export type App = OpenAPIHono<AppEnv>;

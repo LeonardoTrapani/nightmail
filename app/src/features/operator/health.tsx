@@ -40,6 +40,7 @@ function mxRows(host: HealthMxHost, open: Map<string, string>, state: (is: boole
       detail: host.budgets.filter(b => b.used !== null).map(b => `${label(b.name).toLowerCase()} ${amount(b.name, b.used!)}${b.limit !== null ? ` of ${amount(b.name, b.limit)}` : ''}`).join(' · '), state: 'ok' as const }] : []),
   ]
 }
+const mxLever: Record<string, string> = { drain: 'Drain requested', network: 'Network cap requested', domain: 'Domain deferral requested', claims: 'Claims pause unavailable' }
 
 function rows(health: OperatorHealth): Row[] {
   const open = new Map(health.alerts.map(alert => [alert.key, alert.severity]))
@@ -67,6 +68,15 @@ function rows(health: OperatorHealth): Row[] {
         detail: health.database.longTransactions ? `oldest ${span(health.database.oldestTransactionSeconds)}` : '', state: alerted('database-transaction') },
       { id: 'database:queries', area: 'Database', what: 'Queries', now: `${number(health.database.slowQueries)} over 30 s`, detail: `${number(health.database.lockWaits)} waiting on a lock`, state: alerted('database-slow-queries', 'database-lock-waits') },
     ] : []),
+    // Own MX: each lever in force until its expiry, and each slot's last pull of their rules, a warning when stale.
+    ...(health.mxControls?.levers ?? []).map(lever => ({ id: `mx-lever:${lever.id}`, area: 'Own MX', what: `${mxLever[lever.kind] ?? label(lever.kind)}${lever.slot ? ` ${lever.slot}` : ''}`,
+      now: `Until ${shortDateTime(lever.expiresAt)} UTC`, detail: label(lever.code), state: 'warning' as const })),
+    ...(health.mxControls === null ? [{ id: 'mx-unknown', area: 'Own MX', what: 'Slot status', now: 'Unknown', detail: 'Could not read the current rules', state: 'warning' as const }] : []),
+    ...(health.mxControls?.slots ?? []).map(slot => ({ id: `mx-slot:${slot.slot}`, area: 'Own MX', what: `Slot ${slot.slot}`,
+      now: slot.version === null ? 'No confirmed rules' : `Rules v${slot.version}${slot.version !== health.mxControls?.version ? ` of v${health.mxControls?.version}` : ''}`,
+      detail: [slot.ageSeconds !== null ? `applied ${span(slot.ageSeconds)} ago` : 'apply time unknown', slot.reason && label(slot.reason),
+        slot.stopping ? 'stopping' : slot.drained ? 'drained' : slot.stale ? 'readiness unknown' : slot.ready ? 'ready' : 'not ready'].filter(Boolean).join(' · '),
+      state: state(slot.stale || !slot.ready || slot.stopping || slot.drained || !!slot.reason || slot.version !== health.mxControls?.version) })),
     // Dev only: names under the lab suffix are claimable by any workspace (NIGHTMAIL_DEV_CLAIM_SUFFIX).
     ...(health.devClaimSuffix ? [{ id: 'setting:devClaims', area: 'Setting', what: 'NIGHTMAIL_DEV_CLAIM_SUFFIX', now: 'On (dev only)', detail: `Any workspace may claim names under ${health.devClaimSuffix}`, state: 'ok' as const }] : []),
     ...(health.mx?.hosts ?? []).flatMap(host => mxRows(host, open, state)),
@@ -84,7 +94,7 @@ function rows(health: OperatorHealth): Row[] {
 const columns: Column<Row>[] = [
   { ...columnDef(healthColumnDefs, 'area'), render: row => <span className="muted">{row.area}</span> },
   { ...columnDef(healthColumnDefs, 'what'), render: row => <span className={row.area === 'Alert' ? 'op-cell' : 'op-cell op-health-what'} title={row.what}>{row.what}</span> },
-  { ...columnDef(healthColumnDefs, 'state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={row.area === 'Alert' ? label(row.state) : 'Behind'} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
+  { ...columnDef(healthColumnDefs, 'state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={row.area === 'Alert' || row.area === 'Own MX' ? label(row.state) : 'Behind'} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
   { ...columnDef(healthColumnDefs, 'now'), render: row => <span className="op-cell" title={row.now}>{row.now}</span> },
   { ...columnDef(healthColumnDefs, 'detail'), render: row => row.detail ? <span className="op-cell muted" title={row.detail}>{row.detail}</span> : <span className="muted">—</span>, cardRender: row => row.detail || null },
 ]
@@ -103,7 +113,8 @@ export function HealthView() {
       Connections: d ? `${number(d.connections)} of ${number(d.maxConnections)}` : '—',
       Database: d ? `${size(d.sizeBytes)}${d.diskBytes ? ` of ${size(d.diskBytes)}` : ''}` : '—',
     } : undefined} />
-    <DataTable loading={query.isPending} skeletonRows={8} rows={health ? rows(health) : []} rowKey={row => row.id} columns={columns}
+    {query.isError && health && <ErrorState error={query.error} onRetry={() => void query.refetch()} />}
+    <DataTable loading={query.isPending} skeletonRows={8} rows={health ? rows(query.isError && health.mxControls !== undefined ? { ...health, mxControls: null } : health) : []} rowKey={row => row.id} columns={columns}
       empty={<EmptyState title={health?.generatedAt ? 'Nothing to show' : 'Nothing measured yet'} description={health?.generatedAt ? undefined : 'The first figures arrive within a minute of the job runner starting.'} />} />
   </>
 }

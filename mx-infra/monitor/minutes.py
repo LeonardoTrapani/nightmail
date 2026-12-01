@@ -5,7 +5,7 @@ import json
 import os
 
 import boto3
-from record_model import RECORDS, project_value
+from record_model import journal_model, project_value
 
 HOST_FIELDS = ("ready", "reasons", "final", "probe_state", "probe_age_s", "probe_ms", "budgets", "in_flight",
                "minutes_lost", "clock_steps_back", "uptime_s", "clock_error_ms", "config_version", "config_age_s", "cert_days")
@@ -21,7 +21,7 @@ def handler(event, context):
         row = json.loads(entry["message"])
         if row.get("code") != "MX_HOST" or row.get("v") != 1 or "timestamp" not in row:
             continue  # The pre-F1 projection has no sample time; it cannot establish freshness.
-        record = project_value(row, RECORDS["MX_HOST"])
+        record = project_value(row, journal_model("MX_HOST", row))
         host = {key: record[key] for key in HOST_FIELDS}
         if host["clock_error_ms"] is None:
             host["clock_error_ms"] = row.get("os_clock_error_ms")

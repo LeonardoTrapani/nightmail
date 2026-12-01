@@ -10,7 +10,7 @@ import type { Database } from '../../core/types.js';
 //
 // Kinds: 'route' (method and route template, with a latency histogram), 'read' (a workspace's GET and HEAD requests,
 // to tell one client's storm), 'code' (the error code of a 5xx), 'status' (requests except operator board polls by status class,
-// with a latency histogram: Glass's API figures), 'probe' (the inbound mail server's recording probes, by outcome, with a
+// with a latency histogram: Glass's API figures), 'probe' and 'config' (recording probes and config pulls by outcome, each with a
 // latency histogram; never in the request kinds), 'sqlstate' (database errors, from requests and jobs) and 'error'
 // (error-level log lines by code, outside request lines: src/log.ts onErrorLine). Keys are route
 // templates, workspace IDs and codes: never a path, an address or anything a request carried.
@@ -45,10 +45,10 @@ export function countRequest(r: { route: string; method: string; status: number;
   if (failed) add('code', r.code ?? 'UNKNOWN_ERROR');
   if (r.databaseCode) add('sqlstate', r.databaseCode);
 }
-/** One recording probe of the inbound mail server (protocol/mx.ts), apart from the requests: 'ok' or its error code. */
-export function countProbe(r: { status: number; durationMs: number; code?: string; databaseCode?: string }) {
+/** One config pull or recording probe of the inbound mail server (protocol/mx.ts), apart from the requests: 'ok' or its error code. */
+export function countProbe(kind: 'config' | 'probe', r: { status: number; durationMs: number; code?: string; databaseCode?: string }) {
   const failed = r.status >= 400 ? 1 : 0;
-  add('probe', failed ? r.code ?? 'UNKNOWN_ERROR' : 'ok', failed, r.durationMs);
+  add(kind, failed ? r.code ?? 'UNKNOWN_ERROR' : 'ok', failed, r.durationMs);
   if (r.databaseCode) add('sqlstate', r.databaseCode);
 }
 onErrorLine(code => add('error', code));

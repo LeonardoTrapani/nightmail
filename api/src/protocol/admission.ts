@@ -14,7 +14,7 @@ export function gatewayLane(method: string, path: string, h: Headers, key: unkno
   return scope && `bane:protocol:${scope}`;
 }
 
-/** On every answer to an authenticated recording probe of the inbound mail server: the Worker writes no runtime line for it
+/** On every answer to an authenticated config pull or recording probe of the inbound mail server: the Worker writes no runtime line for it
  *  (its one record is the app's own: none for a success, one line without a request ID for a failure). */
 export const PROBE_HEADER = 'x-bane-probe';
 /** Whether the Worker writes its runtime line for this answer, and takes the probe mark off it. */

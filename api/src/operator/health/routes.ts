@@ -169,9 +169,12 @@ const Health = z.object({
   mx: MxHealth.nullable().optional().describe('Our own inbound mail server: both hosts as they report themselves and as the load balancer sees them. Absent or null while it is off or its read failed.'),
   settings: z.array(z.object({ feature: z.string(), settings: z.array(z.string()), reason: z.enum(['invalid', 'unsupported']).describe('invalid: set but not valid, or only in part. unsupported: valid, but this build ignores it for now (RECEIVING_MX_IGNORED).') })).optional().describe('Optional features this Worker turned off because their setting was set but not valid, or only in part (OPTIONAL_FEATURE_DISABLED in its log): their names, never a value.'),
   devClaimSuffix: z.string().optional().describe('Dev only: any workspace may claim names under this suffix (NIGHTMAIL_DEV_CLAIM_SUFFIX, DEV_CLAIMS_ON in its log). Absent when off.'),
+  mxControls: z.object({ version: z.number().int(), levers: z.array(z.object({ id: z.string(), kind: z.string(), slot: z.string().nullable().describe('The slot a drain names; what a network or domain lever names is in GET /v1/operator/mx/levers.'), code: z.string(), expiresAt: z.string() })),
+    slots: z.array(z.object({ slot: z.string(), version: z.number().int().nullable(), ready: z.boolean(), drained: z.boolean(), stopping: z.boolean(), ageSeconds: z.number().int().nullable(), reason: z.string().nullable(), stale: z.boolean() })) }).nullable().optional()
+    .describe('Hosted: the own MX levers in force (src/operator/mx-levers.ts) and the version of the rules each slot applied at its last pull; stale: no confirmed apply for 30 seconds. Null: they could not be read.'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
-type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix'>;
+type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix' | 'mxControls'>;
 type Rollup = Measured & { memory: Memory };
 
 /** A quantile's upper bound from a latency histogram: the bucket it falls in, or the slowest request for the last one. */
@@ -672,7 +675,7 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
   }
 }
 
-/** What the Health tab and an agent read: the rollup the tick wrote and the alerts that are open. Two single-table reads, no measuring. */
+/** What the Health tab and an agent read: the rollup the tick wrote and the alerts that are open (two single-table reads), and Hosted, the own MX levers in force and each slot's last pull. No measuring. */
 export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promise<Health> {
   const utc = (column: SQL) => sql`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
   const [state] = (await runtime.db.execute<{ rollup: Rollup | null; generatedAt: string | null; stale: boolean }>(sql`SELECT rollup,${utc(sql`generated_at`)} AS "generatedAt",
@@ -681,9 +684,19 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
     FROM health_alerts WHERE ${!!runtime.config.mxHealthTopic} OR kind NOT LIKE 'mx-%' ORDER BY since,key LIMIT 200`)).rows;
   const empty: Measured = { queues: [], jobs: null, campaigns: null, feedbackLagSeconds: null, routes: null, errors: null, requests: null, database: null, mx: null };
   const { memory: _, ...measured } = state?.rollup ?? { ...empty, memory: null };
+  // Hosted only: a read that fails leaves the rest of the page as it is.
+  const mxControls = runtime.config.mxInbound && runtime.config.multiTenant ? await (await import('../mx-levers.js')).leverHealth(runtime.db).then(health => ({ version: health.version,
+    levers: health.levers.map(({ id, kind, target, code, expiresAt }) => ({ id, kind, slot: kind === 'drain' ? target : null, code, expiresAt })),
+    slots: (runtime.config.mxInbound ? ['A','B'] : health.slots.map(s => s.slot)).map(slot => {
+      const report = health.slots.find(s => s.slot === slot);
+      const { version, ready, drained, stopping, ageSeconds, reason, stale } = report ?? {
+        version: null, ready: false, drained: false, stopping: false, ageSeconds: null, reason: null, stale: true,
+      };
+      return { slot, version, ready, drained, stopping, ageSeconds, reason, stale };
+    }) }), () => null) : undefined;
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
     alerts: alerts.filter(alert => isKind(alert.kind)).map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind) })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
-    settings: disabledSettings(), ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}) };
+    settings: disabledSettings(), ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }) };
 }
 
 export function registerHealth(app: App) {
@@ -692,7 +705,7 @@ export function registerHealth(app: App) {
   // program can pull what the Slack cards push. Self-hosted: anyone signed in to the dashboard, who administers the
   // installation. Never a workspace API key or an MCP sign-in.
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/health', operationId: 'operatorGetHealth',
-    description: 'The alerts that are open and what the minute health tick last measured: queues, jobs, running campaigns, request latency by route, error codes and the database. IDs and counts only. One read of two small tables.',
+    description: 'The alerts that are open and what the minute health tick last measured: queues, jobs, running campaigns, request latency by route, error codes and the database. IDs and counts only. One read of two small tables, and Hosted, of the own MX levers in force and each slot\'s last pull.',
     responses: { 200: response(Health), ...errors } }), async (c: Ctx) => {
     const actor = c.get('actor');
     if (!c.env.config.multiTenant) { if (actor?.credential !== 'dashboard') throw new ApiError(403, 'OPERATOR_REQUIRED', 'Use a signed-in dashboard session.'); }

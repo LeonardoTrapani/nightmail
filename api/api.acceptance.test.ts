@@ -50126,7 +50126,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const counters = await import('./src/operator/health/counters.js');
       await db.query('CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP');
       counters.resetCounters(); t.after(counters.resetCounters);
-      const counted = async () => { await counters.flushCounters(runtime.db); return Object.fromEntries((await db.query("SELECT kind||' '||key AS k, sum(n)::int AS n FROM health_minutes WHERE kind='probe' OR (kind='route' AND key=$1) GROUP BY 1", ['POST ' + mxPath])).rows.map(r => [r.k, r.n])); };
+      const counted = async () => { await counters.flushCounters(runtime.db); return Object.fromEntries((await db.query("SELECT kind||' '||key AS k, sum(n)::int AS n FROM health_minutes WHERE kind IN ('probe','config') OR (kind='route' AND key=$1) GROUP BY 1", ['POST ' + mxPath])).rows.map(r => [r.k, r.n])); };
       // Nothing a commit can write, for this bucket or any other, and nothing metered.
       const nothing = async (label: string) => {
         assert.deepEqual(await f.written(), { receipts: 0, holds: 0, ignored: 0, jobs: 0 }, label);
@@ -50153,9 +50153,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Its answer, success or failure, is marked so that the Worker writes no runtime line for it (and takes the mark off);
       // other answers get theirs.
       const { mxLane, runtimeLine } = await import('./src/protocol/admission.js');
-      const marked = async (q: Json) => { const raw = JSON.stringify(q), r = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body: raw, headers: mxHeaders(raw, '@mx-probe', f.key) })); return [r.status, r.headers.get('x-bane-probe'), runtimeLine(new Headers(r.headers), r.status, false)]; };
+      const marked = async (q: Json, scope = '@mx-probe') => { const raw = JSON.stringify(q), r = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body: raw, headers: mxHeaders(raw, scope, f.key) })); return [r.status, r.headers.get('x-bane-probe'), runtimeLine(new Headers(r.headers), r.status, false)]; };
       assert.deepEqual(await marked(p), [200, '1', false]);
       assert.deepEqual(await marked({ ...p, key: 'mx-probe-' + 'f'.repeat(32) }), [409, '1', false]);
+      const config = { op: 'config', slot: null, nonce: '1'.repeat(32), applied: null, ready: false, drained: false };
+      const beforePull = requests().length, sampleAll = t.mock.method(Math, 'random', () => 0);
+      assert.deepEqual(await marked(config, '@mx-config'), [200, '1', false]);
+      sampleAll.mock.restore();
+      assert.equal(requests().length, beforePull);
+      assert.deepEqual(await counted(), { 'probe MX_OBJECT_MISMATCH': 2, 'probe ok': 4, 'config ok': 1 });
+      assert.deepEqual(await marked(config, '@mx-probe'), [403, null, true], 'Only the validated config operation is quiet.');
       assert.equal(runtimeLine(new Headers(), 503, false), true);
       const headers = new Headers({ 'x-bane-probe': '1' });
       runtimeLine(headers, 200, false);
@@ -50428,6 +50435,202 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // The running server has neither setting.
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);
+  });
+  // The own MX levers (src/operator/mx-levers.ts, src/protocol/mx-config.ts): staff start them, the servers pull them.
+  async function leverFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
+    const f = await mxFixture(t, runtime, db, fetch);
+    // One server's pull, as levers.rs sends it, and the answer with what its signature must be over this very request.
+    const pull = async (slot: 'A' | 'B' | null, extra: Json = {}) => {
+      const raw = JSON.stringify({ op: 'config', slot, nonce: randomUUID().replaceAll('-', ''), applied: 0, appliedAgeMs: 0, configReason: null, stopping: false, ready: true, drained: false, ...extra }), headers = mxHeaders(raw, '@mx-config', f.key);
+      const response = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body: raw, headers })), text = await response.text();
+      const signed = (request: Record<string, string>) => createHmac('sha256', f.key).update(['MXCONFIG', request['x-bane-timestamp'], request['x-bane-content'], mxHash(text)].join('\n')).digest('hex');
+      return { status: response.status, body: JSON.parse(text) as Json, signature: response.headers.get('x-bane-config-signature'), headers, raw, signed };
+    };
+    const start = (body: Json) => local('POST', '/v1/operator/mx/levers', { code: 'drill', minutes: 10, reason: 'Drill of the own MX levers', ...body });
+    const end = (id: string) => local('POST', `/v1/operator/mx/levers/${id}/end`, { reason: 'The drill is over, end it' });
+    const operator = (role: 'operator' | 'operator:read' | null) => role ? db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,$2,'own MX levers fixture') ON CONFLICT (user_id) DO UPDATE SET role=$2", [manager!.userId, role])
+      : db.query('DELETE FROM platform_operators WHERE user_id=$1', [manager!.userId]);
+    // Only the independent target sampler supplies these fields outside the fixture.
+    const targets = () => db.query('CREATE TEMP TABLE mx_hosts(slot text PRIMARY KEY, target_state text, target_at timestamptz) ON COMMIT DROP');
+    const sample = (slot: string, state = 'healthy', seconds = 0) => db.query(`INSERT INTO mx_hosts VALUES ($1,$2,statement_timestamp() + make_interval(secs => $3))
+      ON CONFLICT (slot) DO UPDATE SET target_state=excluded.target_state,target_at=excluded.target_at`, [slot, state, seconds]);
+    return { ...f, pull, start, end, operator, targets, sample };
+  }
+  test('own MX: only an operator starts or ends a lever, each start and end is audited and logged without its target, and a server pulls those in force for its own slot', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch), lines: Json[] = [];
+      t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const drainA = { kind: 'drain', slot: 'A' };
+      error(await f.start(drainA), 403, 'OPERATOR_REQUIRED');
+      await f.operator('operator:read');
+      error(await f.start(drainA), 403, 'OPERATOR_REQUIRED');
+      assert.deepEqual(ok(await local('GET', '/v1/operator/mx/levers')), { version: 0, levers: [], slots: [] });
+      await f.operator('operator');
+      const enabled = runtime.config.mxInbound;
+      runtime.config.mxInbound = undefined;
+      error(await local('GET', '/v1/operator/mx/levers'), 404, 'NOT_FOUND');
+      error(await f.start({ kind: 'domain', domain: 'deferred.example' }), 404, 'NOT_FOUND');
+      error(await f.end('off-fixture'), 404, 'NOT_FOUND');
+      assert.equal(ok(await local('GET', '/v1/operator/health')).mxControls, undefined);
+      runtime.config.mxInbound = enabled;
+      for (const slot of ['A', 'B'] as const) assert.equal((await f.pull(slot)).status, 200);
+      const network = ok(await f.start({ kind: 'network', network: '198.51.100.0/24', connections: 2 }), 201);
+      const domain = ok(await f.start({ kind: 'domain', domain: 'Deferred.Example' }), 201);
+      error(await f.start({ kind: 'claims' }), 409, 'MX_CLAIMS_UNAVAILABLE');
+      assert.deepEqual([network, domain].map(l => [l.kind, l.target, l.connections, l.inForce]), [['network', '198.51.100.0/24', 2, true], ['domain', 'deferred.example', null, true]]);
+      assert.equal(domain.version, network.version + 1, 'Each start takes the next version.');
+      // Both slots receive the active network and domain rules with their remaining TTL.
+      const a = await f.pull('A', { applied: domain.version }), b = await f.pull('B');
+      assert.equal(a.signature, a.signed(a.headers), 'The answer is signed over this very request.');
+      assert.notEqual(a.signature, a.signed(b.headers), 'and over no other.');
+      assert.deepEqual([a.body.version, a.body.slot, a.body.nonce], [domain.version, 'A', JSON.parse(a.raw).nonce]);
+      assert.deepEqual(a.body.rules.map(({ expiresInMs, ...rule }: Json) => rule), [{ kind: 'network', network: '198.51.100.0/24', connections: 2 }, { kind: 'domain', domain: 'deferred.example' }]);
+      assert.ok(a.body.rules.every((rule: Json) => rule.expiresInMs > 590_000 && rule.expiresInMs <= 600_000));
+      assert.deepEqual(b.body.rules.map((rule: Json) => rule.kind), ['network', 'domain']);
+      assert.deepEqual((await db.query("SELECT slot,version::int AS version,ready,drained FROM mx_config_pulls ORDER BY slot")).rows, [{ slot: 'A', version: domain.version, ready: true, drained: false }, { slot: 'B', version: 0, ready: true, drained: false }]);
+      // Ended early, a lever leaves the next pull, under a newer version.
+      await f.pull('A', { applied: domain.version });
+      assert.equal(ok(await f.end(network.id)).inForce, false);
+      error(await f.end(network.id), 409, 'MX_LEVER_NOT_IN_FORCE');
+      const after = await f.pull('A');
+      assert.deepEqual([after.body.version, after.body.rules.map((rule: Json) => rule.kind)], [domain.version + 1, ['domain']]);
+      const listed = ok(await local('GET', '/v1/operator/mx/levers'));
+      assert.deepEqual([listed.version, listed.levers.map((l: Json) => [l.kind, l.inForce]), listed.slots.map((s: Json) => [s.slot, s.stale])], [domain.version + 1, [['domain', true], ['network', false]], [['A', false], ['B', false]]]);
+      // The Health page shows what is in force and each slot's pull, naming no network or domain.
+      const health = ok(await local('GET', '/v1/operator/health'));
+      assert.deepEqual(health.mxControls.levers.map((l: Json) => [l.kind, l.slot, l.code]), [['domain', null, 'drill']]);
+      assert.deepEqual(health.mxControls.slots.map((s: Json) => [s.slot, s.version, s.stale]), [['A', 0, false], ['B', 0, false]]);
+      // Audited for staff with the target and the reason; logged with neither.
+      const audit = (await db.query("SELECT action,operator_id,reason,after FROM hosted_operator_audit WHERE workspace_id='platform' AND action LIKE 'mx-lever-%' ORDER BY at")).rows;
+      assert.deepEqual(audit.map(r => [r.action, r.operator_id, r.reason]), [...Array(2).fill(['mx-lever-start', manager!.userId, 'Drill of the own MX levers']), ['mx-lever-end', manager!.userId, 'The drill is over, end it']]);
+      assert.deepEqual(audit.slice(0, 2).map(r => r.after.target), ['198.51.100.0/24', 'deferred.example']);
+      const logged = lines.filter(line => line.code === 'MX_LEVER');
+      assert.deepEqual(logged.map(line => [line.action, line.kind, line.reason]), [['start', 'network', 'drill'], ['start', 'domain', 'drill'], ['end', 'network', 'drill']]);
+      assert.doesNotMatch(JSON.stringify(lines), /198\.51\.100|deferred\.example|Drill of the own/);
+    });
+  });
+  test('own MX: drain starts are unavailable for either slot even with green reports and targets', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      await f.targets();
+      for (const slot of ['A', 'B'] as const) {
+        await f.pull(slot);
+        await f.sample(slot);
+      }
+      const sequence = () => db.query('SELECT last_value, is_called FROM mx_lever_versions').then(result => result.rows);
+      const before = await sequence();
+      for (const slot of ['A', 'B']) error(await f.start({ kind: 'drain', slot }), 409, 'MX_DRAIN_UNAVAILABLE');
+      for (const slot of ['A', 'B'] as const) await f.pull(slot, { appliedAgeMs: undefined, stopping: undefined });
+      for (const slot of ['A', 'B']) error(await f.start({ kind: 'drain', slot }), 409, 'MX_DRAIN_UNAVAILABLE');
+      assert.deepEqual(await sequence(), before);
+      assert.deepEqual((await db.query('SELECT id FROM mx_levers')).rows, []);
+      assert.deepEqual((await db.query("SELECT action FROM hosted_operator_audit WHERE action='mx-lever-start'")).rows, []);
+    });
+  });
+  test('own MX: a pre-existing drain cannot end early even with a ready slot and expires without a mutation', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      for (const slot of ['A', 'B'] as const) {
+        const id = 'previous-drain-' + slot;
+        const { rows: [drain] } = await db.query(`INSERT INTO mx_levers(id,kind,target,code,created_by,expires_at)
+          VALUES ($1,'drain',$2,'drill',$3,now()+interval '10 minutes') RETURNING created_version::int AS version`, [id, slot, manager!.userId]);
+        const pull = await f.pull(slot, { applied: drain.version, drained: true });
+        assert.deepEqual(pull.body.rules.map((r: Json) => [r.kind, r.slot]), [['drain', slot]]);
+        assert.deepEqual((await f.pull(slot === 'A' ? 'B' : 'A')).body.rules, []);
+        error(await f.end(id), 409, 'MX_DRAIN_END_UNAVAILABLE');
+        const { rows: [row] } = await db.query('SELECT ended_at, ended_by, ended_version FROM mx_levers WHERE id=$1', [id]);
+        assert.deepEqual(row, { ended_at: null, ended_by: null, ended_version: null });
+        assert.equal(Number((await db.query('SELECT last_value FROM mx_lever_versions')).rows[0].last_value), drain.version);
+        assert.equal((await f.pull(slot)).body.rules.length, 1);
+        await db.query("UPDATE mx_levers SET created_at=now()-interval '2 minutes',expires_at=now()-interval '1 second' WHERE id=$1", [id]);
+        const expired = await f.pull(slot);
+        assert.deepEqual([expired.body.version, expired.body.rules], [drain.version, []]);
+        error(await f.end(id), 409, 'MX_LEVER_NOT_IN_FORCE');
+      }
+      assert.deepEqual((await db.query("SELECT action FROM hosted_operator_audit WHERE action='mx-lever-end'")).rows, []);
+    });
+  });
+  test('own MX: Health ages the last applied rules even while a slot keeps requesting them', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      const slots = async () => ok(await local('GET', '/v1/operator/health')).mxControls.slots;
+      assert.deepEqual((await slots()).map((s: Json) => [s.slot, s.version, s.ageSeconds, s.stale]), [['A', null, null, true], ['B', null, null, true]]);
+      assert.equal((await f.pull('A', { appliedAgeMs: 31_000, configReason: 'config_signature' })).status, 200);
+      const [a] = await slots();
+      assert.equal(a.version, 0); assert.ok(a.ageSeconds >= 31); assert.equal(a.stale, true); assert.equal(a.reason, 'config_signature');
+      await f.pull('A'); const [fresh] = await slots();
+      assert.equal(fresh.stale, false); assert.equal(fresh.reason, null);
+      await db.query("UPDATE mx_config_pulls SET pulled_at=pulled_at-interval '40 seconds' WHERE slot='A'");
+      const [late] = await slots(); assert.ok(late.ageSeconds >= 40); assert.equal(late.stale, true);
+    });
+  });
+  test('own MX: overlapping lever changes commit their versions in order and share one active limit', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const [{ createApp }, { drizzle }] = await Promise.all([import('./src/app.js'), import('drizzle-orm/node-postgres')]);
+      const staff = await sessionFixture(t, { staff: true }), other = await sessionFixture(t, { staff: true });
+      const actors = [staff.userId, other.userId], first = await fixtureDatabase(t), second = await fixtureDatabase(t);
+      const app = createApp(), one = drizzle(first), two = drizzle(second);
+      const firstPid = (await first.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const secondPid = (await second.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      cleanup(t, async () => {
+        await first.query('DELETE FROM hosted_operator_audit WHERE operator_id=ANY($1::text[])', [actors]);
+        await first.query('DELETE FROM mx_levers WHERE created_by=ANY($1::text[])', [actors]);
+        await first.query('DELETE FROM platform_operators WHERE user_id=ANY($1::text[])', [actors]);
+      });
+      await first.query("INSERT INTO platform_operators(user_id,role,reason) SELECT actor,'operator','lever fixture' FROM unnest($1::text[]) actor", [actors]);
+      await first.query(`INSERT INTO mx_levers(id,kind,target,code,created_by,expires_at)
+        SELECT $1||n,'domain','fixture.example','drill',$1,now()+interval '1 hour' FROM generate_series(1,199) n`, [staff.userId]);
+      const post = async (conn: typeof runtime.db, actor: SessionFixture, ending?: string) => {
+        const body = ending ? { reason: 'Finish the fixture' } : { kind: 'domain', domain: 'new.example', code: 'drill', minutes: 10, reason: 'Exercise the cap' };
+        const path = '/v1/operator/mx/levers' + (ending ? '/' + ending + '/end' : '');
+        const response = await app.fetch(new Request(PUBLIC_ORIGIN + path, { method: 'POST', headers: { origin: PUBLIC_ORIGIN, cookie: actor.cookie, 'content-type': 'application/json' },
+          body: JSON.stringify(body) }), { ...runtime, db: conn, config: { ...runtime.config, multiTenant: true, mxInbound: { token: 'fixture', region: REGION }, workspaceId: 'default' } });
+        return { status: response.status, body: await response.json(), headers: response.headers };
+      };
+      // Hold the first response's changes uncommitted while the other connection starts a distinct change.
+      // Observe the database wait itself; the test does not assume how fast the second request will reach Postgres.
+      const overlap = async (endFirst?: string, endSecond?: string) => {
+        let pending: Promise<Reply> | undefined, done = false;
+        try {
+          await one.transaction(async tx => {
+            ok(await post(tx, staff, endFirst), endFirst ? 200 : 201);
+            pending = post(two, other, endSecond).finally(() => { done = true; });
+            const deadline = Date.now() + 5000;
+            while (!done && Date.now() < deadline) {
+              const wait = await db.query(`SELECT $1::int = ANY(pg_blocking_pids($2)) AND EXISTS
+                (SELECT FROM pg_locks WHERE pid=$2 AND locktype='advisory' AND NOT granted) AS waiting`, [firstPid, secondPid]);
+              if (wait.rows[0].waiting) return;
+              await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            assert.fail('The second change must wait for the first transaction.');
+          });
+        } finally { if (pending) await pending; }
+        return pending!;
+      };
+      error(await overlap(), 409, 'MX_LEVER_LIMIT');
+      assert.equal((await first.query('SELECT count(*)::int AS n FROM mx_levers WHERE created_by=$1', [staff.userId])).rows[0].n, 200);
+      ok(await overlap(staff.userId + '1', staff.userId + '2'));
+      const ends = (await first.query('SELECT ended_version FROM mx_levers WHERE id=ANY($1) ORDER BY id', [[staff.userId+'1', staff.userId+'2']])).rows;
+      assert.equal(Number(ends[1].ended_version), Number(ends[0].ended_version) + 1);
+    });
+  });
+  test('own MX: a lever names a whole network or a domain, for a minute to a day', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch), { leverNetwork } = await import('./src/operator/mx-levers.js');
+      await f.operator('operator');
+      assert.deepEqual(['198.51.100.0/24', '10.0.0.0/8', '2001:db8::/48', '2001:DB8:1::/48', ' 192.0.2.0/24 '].map(leverNetwork), ['198.51.100.0/24', '10.0.0.0/8', '2001:db8::/48', '2001:db8:1::/48', '192.0.2.0/24']);
+      for (const network of ['198.51.100.7/24', '198.51.100.0/25', '10.0.0.0/7', '2001:db8::/64', '2001:db8::1/48', '::ffff:198.51.100.0/24', 'fe80::%1/16', '198.051.100.0/24', '256.0.0.0/8', 'example.com/24', '198.51.100.0']) {
+        assert.equal(leverNetwork(network), null, network);
+        error(await f.start({ kind: 'network', network, connections: 1 }), 422, 'VALIDATION_FAILED');
+      }
+      for (const body of [{ kind: 'domain', domain: 'example' }, { kind: 'domain', domain: 'a..example.com' }, { kind: 'network', network: '198.51.100.0/24', connections: -1 }, { kind: 'drain', slot: 'C' },
+        { kind: 'claims', minutes: 0 }, { kind: 'claims', minutes: 1441 }, { kind: 'claims', code: 'because' }, { kind: 'claims', reason: 'short' }, { kind: 'claims', target: 'x' }, { kind: 'restart' }])
+        error(await f.start(body), 422, 'VALIDATION_FAILED');
+      assert.equal(Number((await db.query('SELECT count(*) FROM mx_levers')).rows[0].count), 0);
+    });
   });
   test('own MX: on Node, a host past the minute\'s first lanes waits only on its own share of 256, each process shares them differently, the mail gateway\'s lanes are counted apart, and refusals are counted by limiter', async t => {
     const { laneAdmission, minuteCounter } = await import('./src/protocol/admission.js');
@@ -54293,7 +54496,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const renamed=(json:string)=>json.replaceAll('bane-','nightmail-').replaceAll('bane:','nightmail:').replaceAll('"bane"','"nightmail"').replaceAll('/Bane-','/Nightmail-');
     for(const [prefix,json,bounds] of [['bane',JSON.stringify(documents),[boundary]],['nightmail',renamed(JSON.stringify(documents)),[]]] as [string,string,IamStatement[][]][]) {
       const granted=(JSON.parse(json) as {Statement:IamStatement[]}[]).flatMap(d=>d.Statement);
-      const keys=['owner','installation-id','purpose','domain-claim'],claim=randomUUID(),earlier=randomUUID();
+      // The second group also starts with 4; only the first digit of the third group is the UUID version.
+      const keys=['owner','installation-id','purpose','domain-claim'],claim='b511618d-449c-4da7-b789-2b3c4355bf54',earlier=randomUUID();
       const own=(token:string)=>({owner:prefix,'installation-id':`${prefix}:pool`,purpose:'domain-identity','domain-claim':token}) as Record<string,string>;
       const without=(tags:Record<string,string>,key:string)=>Object.fromEntries(Object.entries(tags).filter(([k])=>k!==key));
       // Refusals are the user's own policies', without counting on its permissions boundary; what is allowed must pass both.
@@ -54308,7 +54512,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.ok(create(own(claim),own(claim),{region,by:[granted,...bounds]}),`${prefix} ${region}: a new name`);
         assert.ok(create(own(claim),own(earlier),{region,by:[granted,...bounds]}),`${prefix} ${region}: a name removed moments ago, still seen with its earlier claim`);
       }
-      const wrong:Record<string,string>[]=[{owner:'other-system'},{'installation-id':`${prefix}:other`},{purpose:'workspace-tenant'},{purpose:'builtin-domains'}],malformed=['','claim',claim+'0',claim.replace(/-4/,'-1'),claim.replaceAll('-','')];
+      const wrong:Record<string,string>[]=[{owner:'other-system'},{'installation-id':`${prefix}:other`},{purpose:'workspace-tenant'},{purpose:'builtin-domains'}],malformed=['','claim',claim+'0',claim.slice(0,14)+'1'+claim.slice(15),claim.replaceAll('-','')];
       const refused:[string,Record<string,string>,Record<string,string>][]=[
         // What a request may write.
         ...wrong.map(tag=>[`request ${JSON.stringify(tag)}`,{...own(claim),...tag},own(earlier)] as [string,Record<string,string>,Record<string,string>]),
@@ -54977,10 +55181,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         ok(await local('POST', path, { filename: `${contentId}.png`, contentType, disposition: 'inline', contentId, content: body(bytes) }), 201).id as string;
       const refs = (ids: string[], times = 1) => Array.from({ length: times }, () => ids.map(id => `<img src="cid:${id}">`).join('')).join('');
       const occurrences = (text: string, part: string) => text.split(part).length - 1;
-      // 40,000 references in under 512 KiB of block HTML (images, and text the old replaceAll expanded too):
-      // about 320 GB if each became the 6 MiB image's data URI.
-      const hostile = refs(['hero'], 10_000) + `<p>${'cid:hero '.repeat(30_000)}</p>`;
-      assert.ok(hostile.length < 512 * 1024);
+      // Count repeated references in text as well as image sources. Keep the block tree small so saving
+      // the draft doesn't race the HTML parser's time budget. Even full expansion is under 5 MiB.
+      const many = refs(['dot']) + `<p>${'cid:dot '.repeat(39_999)}</p>`;
       const measure = async (path: string) => {
         reads = 0; rendered.length = 0;
         const heap = process.memoryUsage().heapUsed, started = performance.now();
@@ -55010,9 +55213,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const stale = await upload('/v1/attachments', 'stale', 16, marked);
       ok((await measure(await draft(refs(['stale']), [stale]))).reply, 303);
       assert.ok(rendered[0]!.includes(`data:image/png;base64,${body(16)}`) && !rendered[0]!.includes('iframe'), 'Only the bare type reaches the page');
-      // A 6 MiB image would hold about 30 MiB even once; 60 references, about 1.5 GB; the hostile draft, far more.
+      // A 6 MiB image alone exceeds the budget. Thousands of references to a 64-byte image do too.
       const hero = await upload('/v1/attachments', 'hero', 6 * MiB);
-      for (const html of [refs(['hero']), refs(['hero'], 60), hostile]) await refused(await draft(html, [hero]));
+      await refused(await draft(refs(['hero']), [hero]));
+      const dot = await upload('/v1/attachments', 'dot', 64);
+      await refused(await draft(many, [dot]));
 
       // Many parts: each embedded once (about 6.3 MiB held), refused when each is referenced twice (about 12.3 MiB).
       const names = Array.from({ length: 6 }, (_, i) => `part${i}`), parts: string[] = [], part = `data:image/png;base64,${body(MiB / 4)}`;
@@ -55029,8 +55234,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // Template previews embed inline assets the same way.
       const template = ok(await local('POST', '/v1/templates', { name: 'Preview bound' }), 201);
-      const asset = await upload('/v1/template-assets', 'hero', 6 * MiB);
-      ok(await local('PATCH', `/v1/templates/${template.id}`, { revision: template.revision, draft: { ...template.draft, html: hostile, attachments: [asset] } }));
+      const asset = await upload('/v1/template-assets', 'dot', 64);
+      ok(await local('PATCH', `/v1/templates/${template.id}`, { revision: template.revision, draft: { ...template.draft, html: many, attachments: [asset] } }));
       await refused(`/v1/templates/${template.id}/preview-image`);
     });
   });

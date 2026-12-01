@@ -15,6 +15,7 @@ import { waitlistNoticeStatus } from '../auth/notices.js';
 import { ScreenComparison, screenComparison } from '../screening/comparison.js';
 import { diskAlertSetup } from './disk-alert.js';
 import { registerOperatorLists } from './lists.js';
+import { registerMxLevers } from './mx-levers.js';
 
 // The operator API: Anomaly staff with a platform role act on any Hosted workspace through one audited path. The
 // /operator dashboard area, Ryan's support platform (phase 2) and scripts are its clients. Roles live in
@@ -218,6 +219,7 @@ export const hostedWorkspaceOf = (db: DbExecutor, id: string) => hostedWorkspace
 
 export function registerOperator(app: App) {
   registerOperatorLists(app);
+  registerMxLevers(app);
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/workspaces', operationId: 'operatorListWorkspaces',
     request: { query: z.object({ step: z.enum(['notice', 'warn', 'restrict', 'pause']).optional(), q: z.string().trim().max(200).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }) },
     responses: { 200: response(z.object({ data: z.array(QueueItem) })), ...errors } }), async c => {

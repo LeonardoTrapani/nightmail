@@ -66,6 +66,8 @@ export interface OperatorHealth {
   devClaimSuffix?: string
   /** Our own inbound mail server's two hosts (api/src/operator/health/mx.ts); absent or null while it is off or its read failed. */
   mx?: { hosts: HealthMxHost[] } | null
+  /** Hosted: the own MX levers in force and each slot's last pull of their rules; null when they could not be read. */
+  mxControls?: { version: number; levers: { id: string; kind: string; slot: string | null; code: string; expiresAt: string }[]; slots: { slot: string; version: number | null; ready: boolean; drained: boolean; stopping: boolean; ageSeconds: number | null; reason: string | null; stale: boolean }[] } | null
   database: { connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number; diskBytes: number | null } | null
 }
 /**

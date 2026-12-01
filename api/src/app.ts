@@ -266,10 +266,11 @@ function logRequest(c: Ctx, durationMs: number, retiringRoutes: ReadonlyMap<stri
   const noticeDay = notice ? new Date().toISOString().slice(0, 10) : undefined;
   if (notice && noticeDay) noticeResponse(c, notice, workspace || c.get('rateLimitedWorkspace'), noticeDay);
   const activeMs = Math.max(0, durationMs - (c.get('pollWaitMs') ?? 0));
-  if (c.get('probe')) {
-    countProbe({ status, durationMs: activeMs, code, databaseCode: failure?.databaseCode });
+  const periodic = c.get('probe');
+  if (periodic) {
+    countProbe(periodic, { status, durationMs: activeMs, code, databaseCode: failure?.databaseCode });
     if (status < 400) return;
-    log(status >= 500 ? 'error' : 'warn', { event: 'probe', route, method: c.req.method, status, durationMs, code, reason: failure?.reason, databaseCode: failure?.databaseCode });
+    log(status >= 500 ? 'error' : 'warn', { event: periodic, route, method: c.req.method, status, durationMs, code, reason: failure?.reason, databaseCode: failure?.databaseCode });
     return;
   }
   countRequest({ route, method: c.req.method, status, durationMs: activeMs, workspace: workspace || undefined, code, databaseCode: failure?.databaseCode });

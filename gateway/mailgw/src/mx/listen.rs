@@ -3,6 +3,7 @@ use super::{
     api::{self, Api, Probe},
     checks::Checks,
     config::Config,
+    levers::Levers,
     ready::{self, Dependency, Probed, Ready, Recording, Stopwatch},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
     session::{
@@ -28,7 +29,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{Instant, interval, sleep, timeout_at},
+    time::{Instant, interval, sleep, timeout, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -150,6 +151,27 @@ async fn recording(server: &Server) -> (bool, Probed) {
     (true, Probed::Answered(recorded.is_ok()))
 }
 
+/// Use the same recording attempt for normal readiness, first config and drain release. While admission needs proof,
+/// check lookup and the scanners alongside it; their answers cannot substitute for the database write.
+async fn recording_round(server: &Server) -> Probed {
+    let Some(round) = server.levers.drain_round() else {
+        return recording(server).await.1;
+    };
+    let companions = async {
+        let (lookup, scanners) =
+            tokio::join!(server.api.probe(&server.hostname), server.checks.probe());
+        lookup && scanners
+    };
+    let ((stored, recorded), companions) =
+        tokio::join!(recording(server), timeout(ready::PROBE, companions));
+    let green = stored
+        && recorded == Probed::Answered(true)
+        && companions == Ok(true)
+        && server.ready.ready();
+    server.levers.probed(round, green);
+    recorded
+}
+
 /// When a server's probes start after its first: anywhere in the first interval, so that servers started together
 /// don't probe in step.
 fn offset() -> Duration {
@@ -168,7 +190,7 @@ struct Health {
 }
 impl Health {
     fn of(server: &Server, stopping: bool) -> Self {
-        let healthy = server.ready.ready() && !stopping;
+        let healthy = !stopping && server.levers.now().refusal().is_none() && server.ready.ready();
         let probe = server.ready.recording();
         let body = serde_json::json!({
             "ready": healthy,
@@ -205,6 +227,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         arriving_bytes: config.arriving_bytes,
     };
     let sink = Some(Sink::global());
+    let levers = Levers::new(config.slot.clone());
     let records = Arc::new(Records::new(
         config.slot,
         budgets,
@@ -242,6 +265,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
             paced: false,
         }))),
         records,
+        levers,
     };
     Ok((server, listener, health))
 }
@@ -253,8 +277,15 @@ pub async fn serve(
     health: TcpListener,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    // Bootstrap on the same signed path as subsequent updates. A failed attempt starts the listeners out of service.
+    let stopping = *stop.borrow();
+    server
+        .levers
+        .report(&server.api, false, stopping)
+        .await
+        .ok();
     let mut background = JoinSet::new();
-    let (healthy, answer) = watch::channel(Health::of(&server, false));
+    let (healthy, answer) = watch::channel(Health::of(&server, *stop.borrow()));
     // The endpoint keeps answering (unhealthy) while the server drains, so it has a stop signal of its own.
     let (_answering, never) = watch::channel(false);
     background.spawn(async move {
@@ -285,6 +316,30 @@ pub async fn serve(
             }
         }
     });
+    // The levers' rules, every few seconds: nothing that answers SMTP waits for them.
+    let (announced, mut stopped_report) = watch::channel(false);
+    background.spawn({
+        let (server, mut stop) = (server.clone(), stop.clone());
+        async move {
+            let mut tick = interval(super::levers::PULL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // Announce shutdown immediately when possible, then on every pull during in-flight DATA.
+                tokio::select! {
+                    _ = tick.tick() => (),
+                    Ok(()) = stop.changed() => (),
+                }
+                let stopping = *stop.borrow_and_update();
+                let applied = server
+                    .levers
+                    .report(&server.api, server.ready.ready(), stopping)
+                    .await;
+                if stopping && applied.is_ok() {
+                    announced.send_replace(true);
+                }
+            }
+        }
+    });
     for dependency in [Dependency::Lookup, Dependency::Scanner] {
         let server = server.clone();
         background.spawn(async move {
@@ -301,7 +356,7 @@ pub async fn serve(
     background.spawn({
         let server = server.clone();
         async move {
-            let probe = || async { recording(&server).await.1 };
+            let probe = || recording_round(&server);
             let ready = &server.ready;
             ready
                 .keep_probing(Dependency::Commit, RECORDING, offset(), probe)
@@ -375,19 +430,30 @@ pub async fn serve(
     // process exits, unless its output is stuck.
     host(&server, false, true, true);
     server.records.flush(FLUSH).await;
+    // Even a process with no active DATA has a chance to withdraw its acknowledgment. An unavailable API
+    // cannot hold shutdown indefinitely; the last acknowledgment also ages out independently at the API.
+    timeout(super::levers::PULL, stopped_report.wait_for(|done| *done))
+        .await
+        .ok();
     Ok(())
 }
-/// A place for a connection, or why there is none.
+/// A place for a connection, or why there is none. One snapshot of the levers' rules decides both of theirs.
 fn admit(server: &Server, peer: SocketAddr) -> Result<Slot, Reason> {
+    let levers = server.levers.now();
+    if let Some(reason) = levers.refusal() {
+        return Err(reason);
+    }
     if !server.ready.ready() {
         return Err(Reason::OutOfService);
     }
     let connections = server.connections.clone();
+    let most = levers.connections(peer.ip());
     // Decided under the one lock, so that a connection ending meanwhile can't make it look like a fault.
-    Slot::try_take(connections, peer.ip(), Instant::now()).map_err(|full| match full {
+    Slot::try_take_within(connections, peer.ip(), Instant::now(), most).map_err(|full| match full {
         Full::Total => Reason::ConnGlobal,
         Full::Network => Reason::ConnNet,
         Full::Address => Reason::ConnIp,
+        Full::Lever => Reason::LeverNetwork,
         Full::Fault => Reason::AdmissionFault,
     })
 }
@@ -410,6 +476,12 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
     if stopping {
         reasons.push("draining");
     }
+    match server.levers.now().refusal() {
+        Some(Reason::LeverDrain) => reasons.push("drained"),
+        Some(Reason::ConfigPending) => reasons.push("config_pending"),
+        Some(_) => reasons.push("drain_probes"),
+        None => (),
+    }
     let budgets = server.records.budgets;
     let used = |limit: usize, free: usize| limit.saturating_sub(free) as u64;
     let open = server.connections.lock().map_or(0, |limits| limits.open());
@@ -423,6 +495,7 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
             handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
             arriving_bytes: used(budgets.arriving_bytes, server.arriving.available_permits()),
             auth_bytes: server.checks.auth_bytes(),
+            config: server.levers.applied(),
             probe: server.ready.recording(),
         },
         last,
@@ -442,8 +515,8 @@ mod tests {
         ready,
         scan::tests::Fakes,
         session::tests::{
-            Client, HOST, LATER, Lab, Log, REFUSED, Settings, TO, accepted, health, healthy, pass,
-            sent,
+            BODY, Client, HOST, LATER, Lab, Log, REFUSED, Settings, TO, accepted, health, healthy,
+            pass, sent, stuffed,
         },
         store,
     };
@@ -468,6 +541,20 @@ mod tests {
         .await
     }
 
+    /// The API gives these rules from now on, under this version, and the server has them at once.
+    async fn levers(lab: &Lab, version: u64, rules: &[(serde_json::Value, Duration)]) {
+        lab.api.levers(version, rules);
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Ok(version));
+    }
+    fn closed_for(lab: &Lab, reason: &str) -> usize {
+        let sessions = lab.records("MX_SESSION");
+        sessions
+            .iter()
+            .filter(|s| s["close_reason"] == reason)
+            .count()
+    }
+
     /// A server built from a complete configuration as `run` builds it, on fakes of everything it uses.
     struct Started {
         addr: SocketAddr,
@@ -482,12 +569,16 @@ mod tests {
     impl Started {
         /// With these scanners as they are now; it is in service once it has had its first probes.
         async fn start(scanners: Fakes) -> Self {
+            Self::with_config(scanners, Fault::None).await
+        }
+        async fn with_config(scanners: Fakes, config_fault: Fault) -> Self {
             tokio_rustls::rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
             let objects = FakeStore::start().await;
             let api = FakeApi::start(Some(&objects)).await;
             api.claim(HOST);
+            api.config.always(config_fault);
             let config = complete(&api, &objects, &scanners, "").unwrap();
             let (mut server, listener, health) = open(config).await.unwrap();
             // Credentials come from the process's environment, which a test can't set.
@@ -660,7 +751,8 @@ mod tests {
     async fn the_server_as_run_builds_it_goes_out_of_service_and_back() {
         let scanners = Fakes::start().await;
         let mut started = Started::start(scanners).await;
-        // Everything answered its first probe: in service at once.
+        // Serving begins after the first config and a new successful round.
+        within(fast(healthy(started.health, "200"))).await;
         assert!(started.greeting().await.starts_with("220 "));
         assert_eq!(health(started.health).await, "200");
         let reply = started.deliver().await;
@@ -691,7 +783,7 @@ mod tests {
         let (api, ready) = (&started.server.api, &started.server.ready);
         // The probe at start and the first of the loop have recorded.
         started.first_round().await;
-        assert_eq!(health(started.health).await, "200");
+        within(healthy(started.health, "200")).await;
         let body = started.health_body().await;
         assert_eq!(
             (&body["ready"], &body["probe_state"]),
@@ -907,12 +999,15 @@ mod tests {
         let mut started = Started::start(scanners).await;
         assert_eq!(started.greeting().await, REFUSED);
         healthy(started.health, "503").await;
-        // clamd has its databases: within one probe interval the server takes mail.
+        // The scanner watcher restores ordinary readiness; the next recording round can release bootstrap.
         started.scanners.start_clamd().await;
         let start = Instant::now();
         fast(healthy(started.health, "200")).await;
         let took = start.elapsed();
-        assert!(took <= ready::PROBE + Duration::from_secs(1), "{took:?}");
+        assert!(
+            took <= 2 * ready::PROBE + Duration::from_secs(1),
+            "{took:?}"
+        );
         assert!(started.greeting().await.starts_with("220 "));
         let reply = started.deliver().await;
         started.arrived(&reply);
@@ -994,6 +1089,31 @@ mod tests {
         assert!(reasons.contains_key(&Reason::ConnIp), "{reasons:?}");
         assert_eq!(reasons.get(&Reason::AdmissionFault), None, "{reasons:?}");
     }
+    /// An operator's cap on a network refuses its new connections past it, leaves the connections already open and
+    /// other networks alone, and ends at its expiry.
+    #[tokio::test]
+    async fn a_network_lever_caps_its_new_connections_until_it_expires() {
+        let lab = Lab::start().await;
+        let mut first = lab.open().await;
+        let cap =
+            serde_json::json!({"kind": "network", "network": "127.0.0.0/24", "connections": 1});
+        levers(&lab, 1, &[(cap, Duration::from_secs(60))]).await;
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        until(|| closed_for(&lab, "lever_network") == 1).await;
+        let other = admit(&lab.server, "192.0.2.7:25".parse().unwrap());
+        assert!(other.is_ok());
+        drop(other);
+        let ours = admit(&lab.server, "127.0.0.9:25".parse().unwrap());
+        assert_eq!(ours.err(), Some(Reason::LeverNetwork));
+        first.envelope(&[TO]).await.unwrap();
+        let reply = first.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        // Over, also while the API can't be reached.
+        lab.api.config.always(Fault::Status(503));
+        pass(Duration::from_secs(60)).await;
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
     /// The last MX_HOST comes after every session has ended, refusals still being written included, so its counts are
     /// final.
     #[tokio::test]
@@ -1043,14 +1163,11 @@ mod tests {
     #[tokio::test]
     async fn the_host_is_recorded_every_half_minute_and_when_it_changes() {
         let lab = Lab::start().await;
-        let first = &lab.recorded("MX_HOST", 1).await[0];
-        assert_eq!(
-            (&first["ready"], &first["reasons"]),
-            (&serde_json::json!(true), &serde_json::json!([]))
-        );
-        // The first may come before the first recording probe has ended, or after.
-        assert!(first["probe_state"].is_null() || first["probe_state"] == "ok");
-        for unknown in ["clock_error_ms", "config_version", "cert_days"] {
+        let startup = lab.records("MX_HOST");
+        let first = startup.iter().find(|h| h["ready"] == true).unwrap();
+        assert_eq!(first["reasons"], serde_json::json!([]));
+        assert_eq!(first["probe_state"], "ok");
+        for unknown in ["clock_error_ms", "cert_days"] {
             assert!(first[unknown].is_null(), "{unknown}");
         }
         assert_eq!(
@@ -1067,21 +1184,28 @@ mod tests {
         lab.checks
             .always(super::super::checks::tests::Scan::Unavailable);
         lab.server.ready.fail(Dependency::Scanner);
-        let changed = &lab.recorded("MX_HOST", 2).await[1];
+        let changed = lab
+            .recorded("MX_HOST", startup.len() + 1)
+            .await
+            .pop()
+            .unwrap();
         assert_eq!(
             (&changed["ready"], &changed["reasons"]),
             (&serde_json::json!(false), &serde_json::json!(["scanner"]))
         );
         lab.checks.always(super::super::checks::tests::Scan::Pass);
-        let back = &fast(lab.recorded("MX_HOST", 3)).await[2];
+        let back = fast(lab.recorded("MX_HOST", startup.len() + 2))
+            .await
+            .pop()
+            .unwrap();
         assert_eq!(back["ready"], true);
         // A message, and then half a minute: its replies are in the minute's counts.
         lab.delivers().await;
         lab.recorded("MX_SESSION", 1).await;
         let before = lab.records("MX_HOST").len();
-        assert_eq!(before, 3);
+        assert_eq!(before, startup.len() + 2);
         pass(records::HOST_EVERY).await;
-        let host = lab.recorded("MX_HOST", 4).await.pop().unwrap();
+        let host = lab.recorded("MX_HOST", before + 1).await.pop().unwrap();
         // The message gave its memory back once it had arrived.
         assert_eq!(host["budgets"]["arriving_bytes"]["used"], 0);
         let mut accepted = 0;
@@ -1104,14 +1228,14 @@ mod tests {
             .try_acquire_many_owned(ARRIVING as u32)
             .unwrap();
         pass(records::HOST_EVERY).await;
-        let held = lab.recorded("MX_HOST", 5).await.pop().unwrap();
+        let held = lab.recorded("MX_HOST", before + 2).await.pop().unwrap();
         assert_eq!(
             held["budgets"]["arriving_bytes"],
             serde_json::json!({"used": ARRIVING, "limit": 128 << 20})
         );
         drop(permit);
         pass(records::HOST_EVERY).await;
-        let freed = lab.recorded("MX_HOST", 6).await.pop().unwrap();
+        let freed = lab.recorded("MX_HOST", before + 3).await.pop().unwrap();
         assert_eq!(freed["budgets"]["arriving_bytes"]["used"], 0);
         lab.holds(&[]);
     }
@@ -1132,6 +1256,372 @@ mod tests {
             }
         }
         lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_restarted_slot_waits_for_its_first_applied_config() {
+        let started = Started::with_config(Fakes::start().await, Fault::Status(503)).await;
+        assert_eq!(started.greeting().await, REFUSED);
+        assert_eq!(health(started.health).await, "503");
+        started.api.config.always(Fault::None);
+        within(fast(healthy(started.health, "200"))).await;
+        assert!(started.greeting().await.starts_with("220 "));
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn reentry_after_pull_retries_waits_for_new_recording() {
+        let (log, _guard) = Log::capture();
+        let mut started = Started::with_config(Fakes::start().await, Fault::Status(503)).await;
+        started.first_round().await;
+        let clock = still();
+        let server = &started.server;
+        assert!(server.levers.now().version.is_none());
+        assert!(log.lines("MX_LEVERS").is_empty());
+        let calls = started.api.probe.calls();
+        started
+            .api
+            .probe
+            .script([Fault::Delay(Duration::from_secs(1))]);
+        let apply = async {
+            until(|| started.api.probe.calls() > calls).await;
+            started.api.config.always(Fault::None);
+            server.levers.pull(&server.api, true).await.unwrap();
+            tokio::time::advance(Duration::from_millis(1100)).await;
+        };
+        let (old, ()) = tokio::join!(recording_round(server), apply);
+        assert_eq!(old, Probed::Answered(true));
+        let publications = log.lines("MX_LEVERS");
+        assert_eq!(publications.len(), 1, "first signed config publication");
+        assert_eq!(
+            publications[0]["version"],
+            server.levers.now().version.unwrap()
+        );
+        assert_eq!(started.greeting().await, REFUSED, "pre-apply recording");
+        started.api.probe.always(Fault::Status(503));
+        assert_eq!(recording_round(server).await, Probed::Answered(false));
+        assert!(
+            server.ready.ready(),
+            "ordinary failure grace is still green"
+        );
+        assert_eq!(
+            started.greeting().await,
+            REFUSED,
+            "failed post-apply recording"
+        );
+        started.shows("503").await;
+        server.levers.pull(&server.api, true).await.unwrap();
+        assert_eq!(
+            started.api.pulls().last().unwrap()["ready"],
+            false,
+            "unqualified config report"
+        );
+        started.api.probe.always(Fault::None);
+        started.api.host.always(Fault::Status(503));
+        assert_eq!(recording_round(server).await, Probed::Answered(true));
+        assert_eq!(started.greeting().await, REFUSED, "lookup must succeed");
+        started.api.host.always(Fault::None);
+        started.scanners.stop_clamd().await;
+        assert_eq!(recording_round(server).await, Probed::Answered(true));
+        assert_eq!(started.greeting().await, REFUSED, "scanners must succeed");
+        started.scanners.start_clamd().await;
+        assert_eq!(recording_round(server).await, Probed::Answered(true));
+        assert!(started.greeting().await.starts_with("220 "));
+        started.shows("200").await;
+        server.levers.pull(&server.api, true).await.unwrap();
+        assert_eq!(started.api.pulls().last().unwrap()["ready"], true);
+        assert_eq!(log.lines("MX_LEVERS").len(), 1, "unchanged config");
+        drop(clock);
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_stopping_slot_reports_that_it_cannot_serve() {
+        let lab = Lab::start().await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        lab.stop.send_replace(true);
+        within(lab.healthy("503")).await;
+        let before = lab.api.pulls().len();
+        pass(Duration::from_secs(6)).await;
+        until(|| lab.api.pulls().len() > before).await;
+        let last = lab.api.pulls().pop().unwrap();
+        assert_eq!(last["stopping"], true);
+        assert_eq!(last["ready"], false);
+        drop(client);
+    }
+    #[tokio::test]
+    async fn an_idle_shutdown_withdraws_its_last_serving_report() {
+        let lab = Lab::start().await;
+        lab.stop.send_replace(true);
+        lab.task.await.unwrap().unwrap();
+        let last = lab.api.pulls().pop().unwrap();
+        assert_eq!(last["stopping"], true);
+        assert_eq!(last["ready"], false);
+    }
+    /// A drained server fails its health check and refuses new connections and new transactions, and still answers the
+    /// message whose body has started; then it closes that connection for now. Its pulls tell the API it is drained.
+    #[tokio::test]
+    async fn a_drained_server_finishes_the_message_in_progress_and_takes_nothing_new() {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        lab.healthy("200").await;
+        let mut sending = lab.open().await;
+        sending.envelope(&[TO]).await.unwrap();
+        sending.begin().await;
+        let mut idle = lab.open().await;
+        let drain = serde_json::json!({"kind": "drain", "slot": "A"});
+        levers(&lab, 1, &[(drain, Duration::from_secs(600))]).await;
+        within(lab.healthy("503")).await;
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        sending.send(&stuffed(BODY)).await;
+        let reply = sending.reply().await;
+        lab.arrived(&reply, BODY);
+        assert_eq!(sending.reply().await, REFUSED);
+        assert_eq!(idle.say("MAIL FROM:<s@example.org>").await, REFUSED);
+        drop((sending, idle));
+        until(|| closed_for(&lab, "lever_drain") == 3).await;
+        let drained = |lab: &Lab| {
+            let hosts = lab.records("MX_HOST");
+            hosts.iter().any(|h| {
+                h["reasons"] == serde_json::json!(["drained"]) && h["levers"]["drain"] == true
+            })
+        };
+        until(|| drained(&lab)).await;
+        assert_eq!(lab.server.levers.pull(&lab.server.api, true).await, Ok(1));
+        let told = lab.api.pulls().pop().unwrap();
+        let told = [&told["slot"], &told["drained"], &told["applied"]];
+        assert_eq!(serde_json::json!(told), serde_json::json!(["A", true, 1]));
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_quiet_drained_slot_reports_changes_in_its_probes() {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        let reported = |ready: bool| {
+            let last = lab.api.pulls().pop().unwrap_or_default();
+            last["drained"] == true && last["ready"] == ready
+        };
+        // Without a completed round for this drain the slot cannot report ready, even while its normal
+        // readiness is green. Freeze the periodic probes while observing the first acknowledgment.
+        {
+            let _clock = still();
+            levers(
+                &lab,
+                1,
+                &[(
+                    serde_json::json!({"kind":"drain","slot":"A"}),
+                    Duration::from_secs(600),
+                )],
+            )
+            .await;
+            assert_eq!(lab.server.levers.pull(&lab.server.api, true).await, Ok(1));
+            assert!(reported(false));
+        }
+        within(fast(until(|| reported(true)))).await;
+        lab.store.put.always(Fault::Status(503));
+        within(fast(until(|| reported(false)))).await;
+        lab.store.put.always(Fault::None);
+        within(fast(until(|| reported(true)))).await;
+    }
+    /// A drain ends at its expiry, and the server then takes mail again only once its own probes are green.
+    #[tokio::test]
+    async fn a_drain_ends_at_its_expiry_and_mail_resumes_only_on_green_probes() {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        let mut idle = lab.open().await;
+        let drain = serde_json::json!({"kind": "drain", "slot": "A"});
+        levers(&lab, 1, &[(drain, Duration::from_secs(60))]).await;
+        within(lab.healthy("503")).await;
+        // The API can't be reached from now on, so only the drain's own expiry ends it; and the store fails meanwhile.
+        lab.api.config.always(Fault::Status(503));
+        lab.store.put.always(Fault::Status(503));
+
+        pass(Duration::from_secs(60)).await;
+        assert!(!lab.server.levers.drained());
+        assert_eq!(idle.say("MAIL FROM:<s@example.org>").await, REFUSED);
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        until(|| closed_for(&lab, "out_of_service") == 2).await;
+        assert_eq!(health(lab.health).await, "503");
+        lab.store.put.always(Fault::None);
+        within(fast(lab.healthy("200"))).await;
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
+    // Complete a successful recording across release, then fail only the database phase of the
+    // next round. Neither a green lookup nor the normal 30-second failure grace can admit mail.
+    async fn released_while_recording(expires: bool) {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        until(|| lab.server.ready.probe_rounds() >= 1).await;
+        let clock = still();
+        let interval = ready::PROBE + Duration::from_millis(1);
+        let drain = json!({"kind":"drain","slot":"A"});
+        levers(
+            &lab,
+            1,
+            &[(drain, Duration::from_secs(if expires { 6 } else { 60 }))],
+        )
+        .await;
+        if expires {
+            lab.api.config.always(Fault::Status(503));
+        }
+        let rounds = lab.server.ready.probe_rounds();
+        let calls = lab.api.probe.calls();
+        lab.api.probe.script([Fault::Delay(Duration::from_secs(1))]);
+        tokio::time::advance(interval).await;
+        until(|| lab.api.probe.calls() > calls).await;
+        assert!(lab.server.levers.drained());
+        if !expires {
+            levers(&lab, 2, &[]).await;
+        }
+        lab.api.probe.always(Fault::Answer(
+            503,
+            br#"{"error":{"code":"MX_PROBE_WRITE_FAILED"}}"#.to_vec(),
+        ));
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        until(|| lab.server.ready.probe_rounds() > rounds).await;
+        assert!(!lab.server.levers.drained());
+        assert_eq!(lab.server.ready.recording().unwrap().state, Reason::Ok);
+        assert_eq!(
+            lab.connect().await.reply().await,
+            REFUSED,
+            "pre-release recording"
+        );
+        assert_eq!(health(lab.health).await, "503");
+
+        let rounds = lab.server.ready.probe_rounds();
+        tokio::time::advance(interval).await;
+        until(|| lab.server.ready.probe_rounds() > rounds).await;
+        assert_eq!(
+            lab.server.ready.recording().unwrap().state,
+            Reason::DbWriteFailed
+        );
+        assert!(lab.server.api.probe(HOST).await && lab.server.ready.ready());
+        assert_eq!(
+            lab.connect().await.reply().await,
+            REFUSED,
+            "failed post-release recording"
+        );
+        tokio::time::advance(HEALTH + Duration::from_millis(1)).await;
+        assert_eq!(health(lab.health).await, "503");
+        lab.api.config.always(Fault::None);
+        lab.server.levers.pull(&lab.server.api, true).await.unwrap();
+        assert_eq!(lab.api.pulls().last().unwrap()["ready"], false);
+
+        let rounds = lab.server.ready.probe_rounds();
+        lab.api.probe.always(Fault::None);
+        tokio::time::advance(interval).await;
+        until(|| lab.server.ready.probe_rounds() > rounds).await;
+        assert!(lab.connect().await.reply().await.starts_with("220 "));
+        tokio::time::advance(HEALTH + Duration::from_millis(1)).await;
+        assert_eq!(health(lab.health).await, "200");
+        lab.server.levers.pull(&lab.server.api, true).await.unwrap();
+        assert_eq!(lab.api.pulls().last().unwrap()["ready"], true);
+        drop(clock);
+    }
+    #[tokio::test]
+    async fn early_release_requires_post_release_recording() {
+        released_while_recording(false).await;
+    }
+    #[tokio::test]
+    async fn offline_expiry_requires_post_release_recording() {
+        released_while_recording(true).await;
+    }
+    /// The rules in force stay while the API can't be reached or refuses the pull, each until it expires: an API that is
+    /// down only delays new rules.
+    #[tokio::test]
+    async fn the_rules_in_force_stay_while_the_api_is_down_until_they_expire() {
+        let lab = Lab::start().await;
+        let rule = serde_json::json!({"kind": "domain", "domain": "example.net"});
+        levers(&lab, 1, &[(rule, Duration::from_secs(60))]).await;
+        // The API has new rules, which the server can't get.
+        lab.api.levers(2, &[]);
+        for (fault, reason) in [
+            (Fault::Status(503), Reason::ConfigServerError),
+            (Fault::Close, Reason::ConfigTransport),
+            (Fault::Hang, Reason::ConfigTimeout),
+            (Fault::Status(401), Reason::ConfigDenied),
+        ] {
+            lab.api.config.always(fault);
+            let pulled = fast(lab.server.levers.pull(&lab.server.api, true)).await;
+            assert_eq!(pulled, Err(reason));
+            assert!(lab.server.levers.now().deferred(HOST));
+        }
+        assert_eq!(lab.deliver(BODY).await, "451 4.4.3 Try again later");
+        pass(Duration::from_secs(60)).await;
+        assert!(!lab.server.levers.now().deferred(HOST));
+        assert_eq!(lab.server.levers.now().version, Some(1));
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
+    /// Rules no pull has brought up to date for half a minute are stale: MX_HOST says so, with the version in force and
+    /// why the pulls failed, and says they are fresh again after the next pull.
+    #[tokio::test]
+    async fn rules_not_brought_up_to_date_for_half_a_minute_are_recorded_as_stale() {
+        let lab = Lab::start().await;
+        levers(&lab, 4, &[]).await;
+        lab.api.config.always(Fault::Status(503));
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Err(Reason::ConfigServerError));
+        pass(super::super::levers::STALE + Duration::from_secs(1)).await;
+        let stale = |lab: &Lab| {
+            let hosts = lab.records("MX_HOST");
+            hosts.into_iter().find(|h| h["config_stale"] == true)
+        };
+        until(|| stale(&lab).is_some()).await;
+        let host = stale(&lab).unwrap();
+        assert_eq!(host["config_version"], 4);
+        assert_eq!(host["config_reason"], "config_server_error");
+        assert!(host["config_age_s"].as_u64().unwrap() >= 30);
+        assert_eq!(
+            lab.server.levers.pull(&lab.server.api, true).await,
+            Err(Reason::ConfigServerError)
+        );
+        let report = lab.api.pulls().pop().unwrap();
+        assert_eq!(report["configReason"], "config_server_error");
+        assert!(report["appliedAgeMs"].as_u64().unwrap() >= 30_000);
+        lab.api.config.always(Fault::None);
+        levers(&lab, 5, &[]).await;
+        let fresh = |lab: &Lab| {
+            let hosts = lab.records("MX_HOST");
+            let last = hosts.last().cloned().unwrap_or_default();
+            last["config_stale"] == false
+                && last["config_version"] == 5
+                && last["config_reason"].is_null()
+        };
+        until(|| fresh(&lab)).await;
+    }
+    /// An answer the API didn't sign for this very pull is not applied: one replayed from an earlier pull, or one without
+    /// a signature.
+    #[tokio::test]
+    async fn an_answer_not_signed_for_this_very_pull_is_not_applied() {
+        let lab = Lab::start().await;
+        levers(&lab, 1, &[]).await;
+        lab.api.replay();
+        let rule = serde_json::json!({"kind": "domain", "domain": "example.net"});
+        lab.api
+            .levers(2, &[(rule.clone(), Duration::from_secs(60))]);
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Err(Reason::ConfigSignature));
+        let unsigned =
+            serde_json::json!({"version": 3, "slot": null, "nonce": "0", "rules": [rule]});
+        let unsigned = Fault::Answer(200, unsigned.to_string().into_bytes());
+        lab.api.config.script([unsigned]);
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Err(Reason::ConfigSignature));
+        assert_eq!(lab.server.levers.now().version, Some(1));
+        assert!(!lab.server.levers.now().deferred(HOST));
     }
     #[tokio::test]
     async fn health_follows_readiness() {

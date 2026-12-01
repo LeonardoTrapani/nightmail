@@ -53,12 +53,15 @@ object_mismatch db_write_failed probe_timeout probe_transport probe_denied probe
 probe_bad_response probe_server_error probe_key probe_late probe_cut_off probe_ok probe_failed call_ok
 calls_failed no_evidence not_answered
 """.split())
+CONFIG_FAILURES = set("""config_timeout config_transport config_denied config_throttled config_bad_request
+config_bad_response config_server_error config_signature config_mismatch config_version_old""".split())
+REASONS.update(CONFIG_FAILURES | {"config_pending", "lever_drain", "lever_domain", "lever_network"})
 # The recording operation returns a store cause, a probe RPC cause, or its own bounded result.
 # Keep the scalar values accepted from gateways predating the recording probe as well.
 PROBE_STATES = {r for r in REASONS if r.startswith("store_") or r.startswith("probe_")} - {"probe_ok","probe_failed"}
 PROBE_STATES.update("""ok object_unavailable region_unavailable object_mismatch db_write_failed
 store_failed commit_failed commit_unreadable object_check_failed commit_refused""".split())
-HOST_REASONS = "lookup commit store scanner draining no_evidence".split()
+HOST_REASONS = "lookup commit store scanner draining no_evidence drained config_pending drain_probes".split()
 STAGES = "connect command tls mail rcpt data body eod".split()
 WRITES = "written failed none".split()
 MESSAGE_TIMES = """connect greeting tls_wait tls mail rcpt data eod slot checks spf dkim dmarc rspamd clamd
@@ -105,6 +108,9 @@ ANSWER = {
     "reason":nullable(REASON), "close_reason":nullable(REASON),
 }
 VERDICTS = record(dict.fromkeys("spf dkim dmarc spam virus".split(), choices(["PASS","FAIL","GRAY","PROCESSING_FAILED"])))
+# The only fields absent from complete v1 heartbeats written before the gateway applied operator rules.
+LEVER_FIELDS = {"config_ms":COUNT, "config_reason":nullable(choices(CONFIG_FAILURES)), "config_stale":BOOL,
+                "levers":record({"drain":BOOL, "networks":UINT, "domains":UINT})}
 WIRE = {
     "MX_SESSION": {
         **ANSWER, **dict.fromkeys("weight commands mail_n rcpt_n data_n accepted_n session_ms".split(), UINT),
@@ -130,11 +136,20 @@ WIRE = {
         "minutes":{**array(MINUTE,9), "minItems":1}, "minutes_lost":UINT, "clock_steps_back":UINT,
         "sampling":record({"first":UINT,"every":UINT}),
         "log":nullable(record(dict.fromkeys("queued dropped_lines dropped_heartbeats write_errors".split(),UINT))),
-        "uptime_s":UINT, "clock_error_ms":COUNT, "config_version":COUNT, "config_age_s":COUNT,
+        "uptime_s":UINT, "clock_error_ms":COUNT, "config_version":COUNT, "config_age_s":COUNT, **LEVER_FIELDS,
         "cert_days":nullable({"type":"integer","minimum":-(2**63),"maximum":2**63-1}),
     },
 }
 RECORDS = {code:record({"code":{"enum":[code]}, **COMMON, **fields}) for code, fields in WIRE.items()}
+
+# Both shapes are closed. A partial set of lever fields is never a pre-lever heartbeat.
+PRE_LEVER_HOST = record({k:v for k,v in RECORDS["MX_HOST"]["properties"].items() if k not in LEVER_FIELDS})
+
+
+def journal_model(code, event):
+    if code == "MX_HOST" and LEVER_FIELDS.keys().isdisjoint(event):
+        return PRE_LEVER_HOST
+    return RECORDS[code]
 
 
 def project_value(value, model):
