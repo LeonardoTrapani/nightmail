@@ -3,3 +3,5 @@ config:
   aws:allowedAccountIds: ['905840579680']
   nightmail-mx:enabled: false
   nightmail-mx:entryName: inbound.mx-lab.dev.nightmail.dev
+  # Reserved dev Elastic IP of the api1 test sender.
+  nightmail-mx:entrySmtpSourceCidrs: ["77.113.95.254/32"]

@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import * as aws from "@pulumi/aws";
 import * as p from "@pulumi/pulumi";
 import { staging, stagingEnv, productionRetention } from "./staging";
@@ -25,6 +26,11 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   if (awsCfg.get("region") !== "us-east-2" ||
       JSON.stringify(awsCfg.getObject("allowedAccountIds")) !== JSON.stringify([accounts[stage]]))
     throw new Error("Pin the Ohio region and the stage's single AWS account before enabling");
+  const sources = cfg.getObject<unknown>("entrySmtpSourceCidrs") ?? [];
+  if (!Array.isArray(sources) || !sources.every(s => typeof s === "string" && s.endsWith("/32") && isIPv4(s.slice(0, -3))))
+    throw new Error("entrySmtpSourceCidrs must list individual IPv4 senders as /32 CIDRs");
+  if (stage === "production" && sources.length)
+    throw new Error("Production SMTP entry ingress is not enabled");
   const slots = cfg.getObject<Slot[]>("slots") ?? [];
   io.releases(slots, releasePins);
   if (slots.length !== 2) throw new Error("Exactly two slot releases are required");
@@ -109,7 +115,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   for (const id of amis) await verifyAmi(id);
   if (stage === "production") await productionRetention(slots.map(s => s.bucket));
   if (recovery !== undefined && !auditOnly) await p.log.warn(`MX recovery: slot ${recovery} unlocked without a delivery receipt`);
-  return p.all(create(slots, proof, subscriber, email, releases, armed, audit));
+  return p.all(create(slots, proof, subscriber, email, sources, releases, armed, audit));
 }
 
 async function verifyAmi(id: string) {
@@ -128,7 +134,7 @@ async function verifyAmi(id: string) {
   if (ami.state !== "available") throw new Error(id+": image must be available");
 }
 
-function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL, email: string,
+function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL, email: string, sources: string[],
   releases: {logId?: string; render: (api: string) => {ami: string; instanceType: string; userData: string}}[], armed?: number,
   audit?: ReturnType<typeof inspectSnapshot>["lastRecovery"]) {
   const delivery = new aws.ssm.Document("slot-delivery", { name: proof.name, documentType: "Command", content: proof.content,
@@ -158,7 +164,10 @@ function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL,
   const rule = (name: string, sg: aws.ec2.SecurityGroup, type: string, port: number, peer?: aws.ec2.SecurityGroup, protocol = "tcp") =>
     new aws.ec2.SecurityGroupRule(name, { type, securityGroupId: sg.id, protocol, fromPort: port, toPort: port,
       ...(peer ? { sourceSecurityGroupId: peer.id } : { cidrBlocks: ["0.0.0.0/0"] }) });
-  rule("entry-smtp-in", nlbSg, "ingress", 25);
+  if (sources.length > 0) {
+    new aws.ec2.SecurityGroupRule("entry-smtp-in", { type: "ingress", securityGroupId: nlbSg.id,
+      protocol: "tcp", fromPort: 25, toPort: 25, cidrBlocks: sources });
+  }
   rule("entry-smtp-out", nlbSg, "egress", 25, hostSg);
   rule("entry-health-out", nlbSg, "egress", 8080, hostSg);
   rule("hosts-smtp", hostSg, "ingress", 25, nlbSg);

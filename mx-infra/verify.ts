@@ -61,8 +61,12 @@ const slots: Slot[] = ["a","b"].map((zone,i) => ({revision:String(i+1).repeat(40
   bucket:"example-mx-"+zone, tokenParameter:"/example/"+zone}));
 const cfg = { enabled: String(enabled), entryName: stage === "dev" ? "inbound.mx-lab.dev.nightmail.dev" : "inbound.mx.nightmail.dev", drillRecipient:"drill@example.org",
   healthSubscriber:slots[0].apiOrigin+"/health-targets", alarmEmail:"operator@example.org", slots:JSON.stringify(slots) };
+// Exercise omitted, explicitly empty and populated config in separate full mock stacks.
+const testSenders = ["192.0.2.9/32","198.51.100.17/32"];
+const sources = stage === "production" || incident === "b" ? undefined : incident === "a" ? [] : testSenders;
 function configure() {
   p.runtime.setAllConfig(Object.fromEntries(Object.entries(cfg).map(([k,v]) => ["nightmail-mx:"+k,v])));
+  if (sources !== undefined) p.runtime.setConfig("nightmail-mx:entrySmtpSourceCidrs",JSON.stringify(sources));
   p.runtime.setConfig("aws:region", "us-east-2");
   p.runtime.setConfig("aws:allowedAccountIds", JSON.stringify([account]));
 }
@@ -205,6 +209,15 @@ await p.runtime.runInPulumiStack(async () => {
     return outputs(await build(fixedIO));
   }
   if (enabled) {
+    for (const invalid of ["not a list", ["0.0.0.0/0"], ["::1/128"], ["bad/32"]]) {
+      p.runtime.setConfig("nightmail-mx:entrySmtpSourceCidrs",JSON.stringify(invalid));
+      await assert.rejects(() => build(io), /individual IPv4 senders/);
+    }
+    if (stage === "production") {
+      p.runtime.setConfig("nightmail-mx:entrySmtpSourceCidrs",JSON.stringify(testSenders));
+      await assert.rejects(() => build(io), /Production SMTP entry ingress/);
+    }
+    configure();
     p.runtime.setConfig("nightmail-mx:entryName","changed.example.org");
     await assert.rejects(() => build(io),/permanent/);
     p.runtime.setConfig("nightmail-mx:entryName",cfg.entryName);
@@ -260,6 +273,11 @@ await p.runtime.runInPulumiStack(async () => {
 });
 await p.runtime.disconnect();
 const all = (type: string) => resources.filter(r => r.type === type).map(r => r.inputs);
+if (enabled) {
+  const ingress = all("aws:ec2/securityGroupRule:SecurityGroupRule").filter(r => r.securityGroupId === "entry-id" && r.type === "ingress");
+  const expected = sources?.length ? [{securityGroupId:"entry-id",type:"ingress",protocol:"tcp",fromPort:25,toPort:25,cidrBlocks:sources}] : [];
+  assert.deepEqual(ingress, expected, "entry admits exactly the configured SMTP senders");
+}
 if (incident) {
   for (const z of ["a","b"])
     for (const type of ["aws:ec2/instance:Instance","aws:lb/targetGroupAttachment:TargetGroupAttachment"])

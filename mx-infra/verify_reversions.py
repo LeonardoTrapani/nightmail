@@ -542,6 +542,12 @@ CASES = [
          ' or unconfirmed_attempt', '', 'host', 'AssertionError: legacy commit attempt without a state must signal failure'),
     Undo(262, 'clamd limit raised without the gateway switch', 'host/scanner.sh',
          '-e CLAMD_CONF_MaxScanTime=9000', '-e CLAMD_CONF_MaxScanTime=30000', 'host'),
+    Undo(263, 'Empty sender list creates no SMTP ingress', 'stack.ts',
+         'if (sources.length > 0) {', 'if (true) {', 'a', 'AssertionError: entry admits exactly the configured SMTP senders'),
+    Undo(264, 'Absent sender list creates no SMTP ingress', 'stack.ts',
+         'cfg.getObject<unknown>("entrySmtpSourceCidrs") ?? []', 'cfg.getObject<unknown>("entrySmtpSourceCidrs") ?? ["192.0.2.99/32"]', 'b', 'AssertionError: entry admits exactly the configured SMTP senders'),
+    Undo(265, 'Populated sender list preserves exactly the allowed CIDRs', 'stack.ts',
+         'cidrBlocks: sources', 'cidrBlocks: ["0.0.0.0/0"]', 'on', 'AssertionError: entry admits exactly the configured SMTP senders'),
 ]
 
 
