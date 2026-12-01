@@ -155,9 +155,10 @@ const Health = z.object({
   database: z.object({ connections: z.number().int(), maxConnections: z.number().int(), longTransactions: z.number().int(), oldestTransactionSeconds: z.number().int(), slowQueries: z.number().int(), lockWaits: z.number().int(),
     sizeBytes: z.number(), diskBytes: z.number().nullable().describe('DATABASE_DISK_GB, when set.') }).nullable(),
   settings: z.array(z.object({ feature: z.string(), settings: z.array(z.string()), reason: z.enum(['invalid', 'unsupported']).describe('invalid: set but not valid, or only in part. unsupported: valid, but this build ignores it for now (RECEIVING_MX_IGNORED).') })).optional().describe('Optional features this Worker turned off because their setting was set but not valid, or only in part (OPTIONAL_FEATURE_DISABLED in its log): their names, never a value.'),
+  devClaimSuffix: z.string().optional().describe('Dev only: any workspace may claim names under this suffix (NIGHTMAIL_DEV_CLAIM_SUFFIX, DEV_CLAIMS_ON in its log). Absent when off.'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
-type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings'>;
+type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix'>;
 type Rollup = Measured & { memory: Memory };
 
 /** A quantile's upper bound from a latency histogram: the bucket it falls in, or the slowest request for the last one. */
@@ -650,7 +651,7 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
   const { memory: _, ...measured } = state?.rollup ?? { ...empty, memory: null };
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
     alerts: alerts.filter(alert => isKind(alert.kind)).map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind) })), ...measured,
-    settings: disabledSettings() };
+    settings: disabledSettings(), ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}) };
 }
 
 export function registerHealth(app: App) {

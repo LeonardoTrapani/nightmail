@@ -6,7 +6,7 @@
   "account_id": "d8e944f537ceef3f06a5bd3aec1d7a53",
   "workers_dev": false,
   "routes": [{ "pattern": "dev.nightmail.dev", "custom_domain": true }, { "pattern": "dev.bane.mx", "custom_domain": true }, { "pattern": "events.dev.nightmail.dev", "custom_domain": true }],
-  "main": "src/worker.ts",
+  "main": "src/worker.dev.ts",
   "compatibility_date": "2026-09-08",
   "compatibility_flags": ["nodejs_compat"],
   "alias": { "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js" },
@@ -33,6 +33,10 @@
     "NIGHTMAIL_RECEIVING_MX": "off",
     // The earlier origin, still served (see wrangler.prod.jsonc). Removed by the cutover.
     "PREVIOUS_PUBLIC_URLS": "https://dev.bane.mx",
+    // Dev only: any workspace may claim names under this lab zone (a.mx-lab.dev.nightmail.dev, not the zone itself), with
+    // every other claim rule, for testing our own inbound mail server. Read only on this host; check-premerge refuses it in
+    // every other stage's config. Remove the line to turn it off.
+    "NIGHTMAIL_DEV_CLAIM_SUFFIX": "mx-lab.dev.nightmail.dev",
     // The nightmail-* topics' SNS subscriptions (infra/pulumi stage.origin). A signed confirmation is accepted only
     // for this endpoint (hosted_topic_cutover); the legacy bane-* subscriptions stay on dev.bane.mx.
     "SES_FEEDBACK_URL": "https://dev.nightmail.dev/v1/events/ses",

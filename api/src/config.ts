@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { ApiError } from './core/errors.js';
 import { log } from './log.js';
 import type { Config } from './core/types.js';
-import { envNames, linkHostTarget, settingNames } from './brand.js';
+import { envNames, hostedDomain, linkHostTarget, settingNames } from './brand.js';
+import { isDevWorker } from './worker-stage.js';
 import { mailServerHosts } from './mail-servers.js';
 import { SEND_LIMITS } from './sending/limits.js';
 import { EVALUATION } from './standing-model.js';
@@ -98,6 +99,8 @@ const values = z.object({
   // Hosted only: who a built-in domain sends to. anyone (the default, 100 recipients a day) or members (the workspace
   // members' own verified addresses, 10 a day): SEND_LIMITS.builtin.
   NIGHTMAIL_BUILTIN_SEND_SCOPE: z.enum(['anyone', 'members']).default('anyone'),
+  // Validated in devClaimSuffix: a mistaken optional setting must never prevent startup.
+  NIGHTMAIL_DEV_CLAIM_SUFFIX: z.unknown().optional(),
   // Hosted only, off unless set: while built-in domains send to members only, a reply (replyToInboundThread) may go once
   // to the sender of the message it answers, when that sender passed authentication (src/domains/builtin-domain.ts
   // builtinReplyException). "<per workspace a day>,<per recipient a day>" (the second not for support's address, which every
@@ -283,6 +286,19 @@ function builtinParent(name: string | undefined, origins: string[]) {
   if (origins.some(origin => overlaps(name, new URL(origin).hostname.toLowerCase()))) return disabled('builtinDomains');
   return name;
 }
+let devClaimsOn = false;
+// The dev Worker entry point is a code-level capability; ordinary bindings cannot turn the production binary into it.
+function devClaimSuffix(value: unknown, origin: string, multiTenant: boolean, devWorker: boolean) {
+  if (value == null || value === '') return undefined;
+  const host = `dev.${hostedDomain}`, suffix = `mx-lab.${host}`;
+  if (!devWorker || !multiTenant || origin !== `https://${host}`) return disabled('devClaims', 'not_dev_deployment');
+  if (typeof value !== 'string' || value.trim().toLowerCase() !== suffix) return disabled('devClaims', 'invalid_lab_suffix');
+  if (!devClaimsOn) {
+    devClaimsOn = true;
+    log('warn', { code: 'DEV_CLAIMS_ON', settings: featureSettings.devClaims });
+  }
+  return suffix;
+}
 function signupsListId(value: unknown): string | undefined {
   if (value == null || value === '') return undefined;
   if (typeof value === 'string' && /^lst_[0-9a-f]{32}$/.test(value)) return value;
@@ -313,7 +329,7 @@ const featureSettings = {
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
   secondaryClassifier: ['JEVF_API_KEY', 'JEVF_ENDPOINT', 'JEVF_MODEL', 'JEVF_DEADLINE_MS', 'JEVF_MAX_CONCURRENCY', 'JEVF_SCREEN_THRESHOLD'],
   dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
-  placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
+  placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
 type Feature = keyof typeof featureSettings;
@@ -338,14 +354,14 @@ export function receivingMxStageProblems(config: { vars?: Record<string, unknown
   return [['vars', config.vars], ...Object.entries(config.env ?? {}).map(([name, env]) => [`env.${name}.vars`, env?.vars] as const)]
     .filter(([, vars]) => vars && receivingMxRequested(vars as Record<string, unknown>)).map(([where]) => where as string);
 }
-function disabled(feature: Feature) {
+function disabled(feature: Feature, reason?: string) {
   if (!reported.has(feature)) {
     reported.add(feature);
-    log('error', { code: 'OPTIONAL_FEATURE_DISABLED', feature, settings: featureSettings[feature] });
+    log('error', { code: 'OPTIONAL_FEATURE_DISABLED', feature, settings: featureSettings[feature], ...(reason ? { reason } : {}) });
   }
   return undefined;
 }
-export function loadConfig(input: Record<string, unknown>): Config {
+export function loadConfig(input: Record<string, unknown>, devWorker = isDevWorker): Config {
   const raw: Record<string, unknown> = {...input, ...Object.fromEntries(settingKeys.map(key => [key, namesOf(key).map(name => input[name]).find(value => value !== undefined && value !== null)]))};
   // Read before an invalid hostname's cleanup below can erase it.
   const receivingMxOn = receivingMxRequested(input);
@@ -471,6 +487,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
     mxInbound, receivingMx: RECEIVING_MX_SUPPORTED && receivingMxOn && mxInbound ? v.NIGHTMAIL_RECEIVING_MX_HOST : undefined,
     mailServers: v.MAILGW_API_TOKEN ? mailServerHosts(v.MAILGW_PUBLIC_DOMAIN ?? url.hostname) : undefined,
     platformAccount: v.NIGHTMAIL_PLATFORM_AWS_ACCOUNT, platformDomainWorkspace: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE : undefined, notifyFrom: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_NOTIFY_FROM : undefined,
+    devClaimSuffix: devClaimSuffix(v.NIGHTMAIL_DEV_CLAIM_SUFFIX, url.origin, v.MULTI_TENANT === 'true', devWorker),
     builtinDomain: v.MULTI_TENANT==='true' ? builtinParent(v.NIGHTMAIL_BUILTIN_DOMAIN, [url.origin, ...previousOrigins]) : undefined, builtinScope: v.NIGHTMAIL_BUILTIN_SEND_SCOPE,
     builtinReplies: v.MULTI_TENANT==='true' && v.NIGHTMAIL_BUILTIN_REPLIES ? (([perDay, perRecipientPerDay]) => ({ perDay: perDay!, perRecipientPerDay: perRecipientPerDay!, supportPerDay: Number(v.NIGHTMAIL_BUILTIN_SUPPORT_REPLIES ?? 0) }))(v.NIGHTMAIL_BUILTIN_REPLIES.split(',').map(Number)) : null,
     signupsListId: v.MULTI_TENANT==='true' ? signupsListId(v.NIGHTMAIL_SIGNUPS_LIST_ID) : undefined,

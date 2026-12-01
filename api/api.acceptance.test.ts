@@ -1805,6 +1805,105 @@ test('optional Worker secrets disable only their feature on a partial rollout; c
     assert.throws(()=>loadConfig({...base,...bad,NIGHTMAIL_POSTMASTER_CREDENTIALS:'bad'}),{code:'CONFIG_INVALID'});
 });
 
+test('dev lab claims reserve the SMTP and API service trees and leave recipient fixtures claimable', async () => {
+  const {claimNameAllowed} = await import('./src/domains/claims.js');
+  const host = 'dev.example.test', suffix = `mx-lab.${host}`;
+  const off = {publicUrl:`https://${host}`}, on = {...off, devClaimSuffix:suffix};
+  // The second decision is the platform owner's. This is a claim check only; no mailbox is created or routed.
+  const decisions = (name: string, config: Parameters<typeof claimNameAllowed>[1]) =>
+    Promise.all([claimNameAllowed(name, config, false, config.devClaimSuffix), claimNameAllowed(name, config, true, config.devClaimSuffix)]);
+  for (const label of ['inbound', 'api', 'mx', 'mx1', 'mx2']) {
+    for (const name of [`${label}.${suffix}`, `child.${label}.${suffix}`, `a.b.${label}.${suffix}`]) {
+      assert.deepEqual(await decisions(name, on), [false, false], `service tree: ${name}`);
+      assert.deepEqual(await decisions(name, off), [false, true], `unchanged with no binding: ${name}`);
+      assert.deepEqual(await decisions(name, {publicUrl:'https://other.test'}), [true, true], `unrelated installation: ${name}`);
+    }
+  }
+  for (const label of ['standup', 't1', 't2', 'sub.t1', 'myapi', 'inbound-test', 'mx10', 'api.t2']) {
+    const name = `${label}.${suffix}`;
+    assert.deepEqual(await decisions(name, on), [true, true], `recipient: ${name}`);
+    assert.deepEqual(await decisions(name, off), [false, true], `unchanged recipient with no binding: ${name}`);
+  }
+  assert.equal(await claimNameAllowed(`t1.${suffix}`, on), false, 'ordinary inventory and enrollment policy');
+  for (const config of [off, on])
+    assert.deepEqual(await decisions(`imap.${host}`, config), [false, false], 'existing operator reservation');
+});
+
+test('the dev lab suffix is read only on the dev installation and only for the designated zone; anywhere else it is off, said once with a reason and listed on Health; check-premerge refuses it outside the dev config', async t => {
+  const {drizzle} = await import('drizzle-orm/node-postgres'), {readHealth} = await import('./src/operator/health/routes.js');
+  const {claimNameAllowed} = await import('./src/domains/claims.js'), {devOnlySettings, devOnlySettingsIn} = await import('./scripts/dev-only-settings.js');
+  const base = {BANE_ROOT_SECRET:AUTH_SECRET, MULTI_TENANT:'true', ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER, ACCOUNT_CLIENT_ID:'fixture', ACCOUNT_CLIENT_PRIVATE_KEY:'unused-in-session-fixture'};
+  const suffix = 'mx-lab.dev.nightmail.dev', lab = `a.${suffix}`, dev = 'https://dev.nightmail.dev', lines: Json[] = [];
+  for (const level of ['error', 'warn'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+  // A fresh copy of the config module for each case: each says why once per isolate.
+  const fresh = async (tag: string) => await import(`./src/config.js?${tag}`) as typeof import('./src/config.js');
+  const said = (code: string) => lines.filter(line => line.code === code && (code !== 'OPTIONAL_FEATURE_DISABLED' || line.feature === 'devClaims'));
+  const db = drizzle(await fixtureDatabase(t));
+  // Production, and a single-tenant installation on the dev host: off under every name the setting is read by.
+  for (const [tag, input, devWorker] of [
+    ['production', {...base, PUBLIC_URL:'https://nightmail.dev'}, false],
+    ['default build with dev vars', {...base, PUBLIC_URL:dev}, undefined],
+    ['wrong origin', {...base, PUBLIC_URL:'https://nightmail.dev'}, true],
+    ['single-tenant', {...base, MULTI_TENANT:'false', PUBLIC_URL:dev}, true],
+  ] as const) {
+    lines.length = 0;
+    const config = await fresh(tag);
+    for (const name of devOnlySettings) assert.equal(config.loadConfig({...input, [name]:suffix}, devWorker).devClaimSuffix, undefined, `${tag} ${name}`);
+    assert.deepEqual(said('OPTIONAL_FEATURE_DISABLED').map(({feature, settings, reason}) => ({feature, settings, reason})), [{feature:'devClaims', settings:['NIGHTMAIL_DEV_CLAIM_SUFFIX'], reason:'not_dev_deployment'}], tag);
+    assert.deepEqual([said('DEV_CLAIMS_ON').length, JSON.stringify(lines).includes('mx-lab')], [0, false], tag);
+    assert.ok(config.disabledSettings().some(item => item.feature === 'devClaims'), tag);
+  }
+  // Even on dev, only the dedicated lab zone may grant claims. Malformed bindings remain nonfatal.
+  for (const [n, value] of ['dev.nightmail.dev', 'nightmail.dev', 'mx-lab.example.com', `b.${suffix}`, 'xdev.nightmail.dev', 'in.dev.nightmail.dev', 'e2e-lab.dev.nightmail.dev', 'imap.dev.nightmail.dev', '-x.dev.nightmail.dev', 'other.dev.nightmail.dev', 'x'.repeat(254), 42].entries()) {
+    lines.length = 0;
+    const config = await fresh(`outside-${n}`);
+    assert.equal(config.loadConfig({...base, PUBLIC_URL:dev, NIGHTMAIL_DEV_CLAIM_SUFFIX:value}, true).devClaimSuffix, undefined, String(value));
+    assert.deepEqual(said('OPTIONAL_FEATURE_DISABLED').map(line => line.reason), ['invalid_lab_suffix'], String(value));
+  }
+  // On: one line without the suffix, the Health note, and only names strictly under it.
+  lines.length = 0;
+  const config = await fresh('on'), on = config.loadConfig({...base, PUBLIC_URL:dev, NIGHTMAIL_DEV_CLAIM_SUFFIX:' MX-Lab.dev.nightmail.dev '}, true);
+  config.loadConfig({...base, PUBLIC_URL:dev, BANE_DEV_CLAIM_SUFFIX:suffix}, true);
+  assert.equal(on.devClaimSuffix, suffix);
+  assert.deepEqual([said('DEV_CLAIMS_ON').length, said('OPTIONAL_FEATURE_DISABLED').length, JSON.stringify(lines).includes('mx-lab')], [1, 0, false]);
+  assert.deepEqual(await Promise.all([lab, `x.${lab}`, suffix, `not${suffix}`, 'b.dev.nightmail.dev'].map(name => claimNameAllowed(name, on, false, on.devClaimSuffix))), [true, true, false, false, false]);
+  assert.equal((await readHealth({db, config:on})).devClaimSuffix, suffix);
+  const off = (await fresh('off')).loadConfig({...base, PUBLIC_URL:dev});
+  assert.equal((await readHealth({db, config:off})).devClaimSuffix, undefined);
+  assert.equal(await claimNameAllowed(lab, off), false);
+  // Boot each stage's actual Worker entry module in its own process, with identical synthetic dev bindings.
+  // This exercises what selected the stage as well as what its config loader decided.
+  const {readFileSync} = await import('node:fs'), {execFileSync} = await import('node:child_process'), {default:ts} = await import('typescript');
+  const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), 'utf8'), prod = read('wrangler.prod.jsonc');
+  const parseStage = (name: string) => ts.parseConfigFileTextToJson(name, read(name)).config;
+  const stage = parseStage('wrangler.dev.jsonc'), bindings = {...base, PUBLIC_URL:stage.vars.PUBLIC_URL};
+  // Removing the dev binding is the supported off switch. Exercise both states independently of the file's choice.
+  if (stage.vars.NIGHTMAIL_DEV_CLAIM_SUFFIX !== undefined) assert.equal(stage.vars.NIGHTMAIL_DEV_CLAIM_SUFFIX, suffix);
+  for (const [entry, expected] of [[stage.main, suffix], [parseStage('wrangler.prod.jsonc').main, null]] as const) {
+    const boot = `
+      import {registerHooks} from 'node:module';
+      registerHooks({ resolve(id, ctx, next) { return id === 'cloudflare:workers' ? {shortCircuit:true,url:'data:text/javascript,export class DurableObject{};export class WorkerEntrypoint{}'} : next(id, ctx); } });
+      await import('./' + process.argv[1]);
+      const {loadConfig} = await import('./src/config.js');
+      const [without, withSuffix] = JSON.parse(process.argv[2]);
+      console.log(JSON.stringify([without, withSuffix].map(vars => loadConfig(vars).devClaimSuffix ?? null)));
+    `;
+    const output = execFileSync(process.execPath, ['--import','tsx','--input-type=module','-e',boot,entry,JSON.stringify([bindings, {...bindings, NIGHTMAIL_DEV_CLAIM_SUFFIX:suffix}])], {cwd:new URL('.', import.meta.url), encoding:'utf8', stdio:['ignore','pipe','pipe']});
+    assert.deepEqual(JSON.parse(output.trim().split('\n').at(-1)!), [null, expected], entry);
+  }
+  // check-premerge: the dev config may set it; a production config may not, under any name or env.
+  assert.deepEqual([devOnlySettingsIn('wrangler.prod.jsonc', prod), devOnlySettingsIn('wrangler.dev.jsonc', read('wrangler.dev.jsonc'))], [[], []]);
+  assert.deepEqual(devOnlySettings, ['NIGHTMAIL_DEV_CLAIM_SUFFIX', 'BANE_DEV_CLAIM_SUFFIX', 'MX_DEV_CLAIM_SUFFIX']);
+  for (const name of devOnlySettings) {
+    assert.deepEqual(devOnlySettingsIn('wrangler.prod.jsonc', prod.replace('"vars": {', `"vars": {\n    "${name}": "${suffix}",`)), [name]);
+    assert.deepEqual(devOnlySettingsIn('wrangler.prod.jsonc', prod.replace(/}\s*$/, `, "env": { "staging": { "vars": { "${name}": "${suffix}" } } } }`)), [name]);
+  }
+  assert.deepEqual(devOnlySettingsIn('wrangler.staging.jsonc', '{"main":"src/worker.dev.ts"}'), ['src/worker.dev.ts']);
+  assert.deepEqual(devOnlySettingsIn('wrangler.dev.jsonc', '{"env":{"preview":{"vars":{"MX_DEV_CLAIM_SUFFIX":"x"}}}}'), ['MX_DEV_CLAIM_SUFFIX']);
+  assert.deepEqual(devOnlySettingsIn('wrangler.prod.jsonc', '{"secrets_store_secrets":[{"binding":"BANE_DEV_CLAIM_SUFFIX"}]}'), ['BANE_DEV_CLAIM_SUFFIX']);
+  assert.equal(devOnlySettingsIn('wrangler.prod.jsonc', '{ "vars": '), null, 'A config that does not parse fails the check.');
+});
+
 test('OIDC dashboard callback verifies the token, consumes bound state once and creates a revocable session', async t => {
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');
@@ -50055,6 +50154,117 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const host of [f.host, only]) assert.deepEqual(await claimed(host), { claimed: true }, host);
       for (const host of ['unclaimed.invalid', `sub.${builtin}`, `other.${parent}`, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
       for (const host of ['', 'a b.example', 'é.example', 'a'.repeat(256)]) assert.equal((await f.rpc({ op: 'host', host })).status, 422, JSON.stringify(host));
+    });
+  });
+  test('own MX: the Hosted dev lab setting does not enroll or import BYO identities', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const {verifiedByoDomains, scanRegionPage} = await import('./src/ses/setup.js');
+      const {SESv2Client} = await import('@aws-sdk/client-sesv2');
+      const host = 'dev.example.test', suffix = `mx-lab.${host}`, child = `recipient.${suffix}`, external = 'ordinary.example', wid = runtime.config.workspaceId;
+      Object.assign(runtime.config, {multiTenant:true, liveEnabled:true, previousOrigins:[`https://${host}`], devClaimSuffix:suffix,
+        aws:{accessKeyId:'synthetic', secretAccessKey:'synthetic'}});
+      t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+        if (cmd.constructor.name === 'ListEmailIdentitiesCommand') return {EmailIdentities:[child,external].map(IdentityName=>({IdentityName,IdentityType:'DOMAIN',VerificationStatus:'SUCCESS'}))};
+        assert.equal(cmd.constructor.name, 'GetEmailIdentityCommand');
+        assert.equal(cmd.input.EmailIdentity, external, 'Only the ordinary BYO identity is inspected');
+        return {VerificationStatus:'SUCCESS', VerifiedForSendingStatus:true};
+      });
+      assert.deepEqual((await verifiedByoDomains(runtime, REGION)).domains.map(d=>d.name), [external]);
+      assert.deepEqual((await scanRegionPage(runtime, REGION, wid, 'domains')).domains.map(d=>d.name), [external]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,external_id,template_version,role_arn,platform_principal_arn)
+        VALUES($1,$1,$2,'ready','byo','444455556666',gen_random_uuid(),'v4','fixture-role','fixture-platform')`,[wid,REGION]);
+      error(await local('POST','/v1/domains',{name:child}),422,'DOMAIN_NOT_ALLOWED');
+      assert.equal((await db.query('SELECT FROM domain_claims WHERE workspace_id=$1 AND name=$2',[wid,child])).rowCount,0);
+      await db.query("UPDATE provider_connections SET template_version='v5' WHERE id=$1",[wid]);
+      await db.query('UPDATE workspaces SET byo_v2_enabled=true WHERE id=$1',[wid]);
+      Object.assign(runtime.config, {byoV2:true, regionalSending:true});
+      error(await local('POST','/v1/domains',{name:child}),422,'DOMAIN_NOT_ALLOWED');
+      assert.equal((await db.query('SELECT FROM byo_domain_intents WHERE connection_id=$1 AND name=$2',[wid,child])).rowCount,0);
+    });
+  });
+  test('own MX: with the dev lab suffix on, a workspace claims and receives on a name under it, never the suffix itself or another platform name; with it off, every platform name is refused', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch, run }) => {
+      const { reserveClaim } = await import('./src/domains/claims.js');
+      const f = await mxFixture(t, runtime, db, fetch), suffix = 'mx-lab.dev.nightmail.dev', parent = `${unique('family')}.${suffix}`, lab = `a.${parent}`, to = `lab@${lab}`;
+      const { SESv2Client } = await import('@aws-sdk/client-sesv2');
+      let tags: Json[] = [];
+      const dkim = { SigningEnabled: true, Status: 'SUCCESS', Tokens: ['lab-a', 'lab-b', 'lab-c'], SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' };
+      t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+        if (cmd.constructor.name === 'CreateTenantResourceAssociationCommand') return {};
+        assert.equal(cmd.input.EmailIdentity, lab);
+        if (cmd.constructor.name === 'CreateEmailIdentityCommand') {
+          tags = cmd.input.Tags;
+          return { FeedbackForwardingStatus: false, DkimAttributes: { ...dkim, Status: 'PENDING' } };
+        }
+        assert.equal(cmd.constructor.name, 'GetEmailIdentityCommand');
+        return { Tags: tags, VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: dkim };
+      });
+      runtime.config.liveEnabled = true; // mxFixture supplies synthetic credentials, and the transport above never leaves the fixture.
+      const other = unique('ws-lab');
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+      await db.query(`INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions)
+        VALUES($1,$1,$2,jsonb_build_array($2::text))`, [other, f.region]);
+      const claim = (name: string) => local('POST', '/v1/domains', { name });
+      // The dev host among the installation's own (PUBLIC_URL stays the fixture's, for its session), setting off:
+      // every name under it is refused, as before.
+      Object.assign(runtime.config, { previousOrigins: ['https://dev.nightmail.dev'], devClaimSuffix: undefined });
+      for (const name of [lab, suffix]) error(await claim(name), 422, 'DOMAIN_NOT_ALLOWED');
+      runtime.config.devClaimSuffix = suffix;
+      // On: never the suffix itself, a name that only ends in the same letters, its parent, or another name of the platform's.
+      for (const name of [suffix, `not${suffix}`, `${unique('b')}.not${suffix}`, 'dev.nightmail.dev', `${unique('c')}.dev.nightmail.dev`, 'in.dev.nightmail.dev', `${unique('d')}.in.dev.nightmail.dev`, 'imap.dev.nightmail.dev'])
+        error(await claim(name), 422, 'DOMAIN_NOT_ALLOWED');
+      const added = ok(await claim(lab), 201);
+      assert.equal(added.name, lab);
+      assert.equal(added.verified, false);
+      assert.ok(tags.length, 'The normal initial SES identity was created before TXT proof.');
+      const proof = added.dns.find((r: Json) => r.type === 'TXT' && r.name === `_nightmail.${lab}`);
+      assert.ok(proof, 'A fresh lab claim still requires the normal ownership TXT.');
+      // SES reports success and the SES-shaped MX is present in both observations; only ownership TXT changes.
+      let published = false, checkedMx = false, checkedTxt = false;
+      const networkGuard = globalThis.fetch;
+      globalThis.fetch = async input => {
+        const url = new URL(String(input));
+        assert.equal(url.hostname, 'cloudflare-dns.com');
+        const name = url.searchParams.get('name'), type = url.searchParams.get('type');
+        if (type === 'TXT' && name === proof.name) {
+          checkedTxt = true;
+          if (published) return Response.json({ Status: 0, Answer: [{ name, type: 16, data: JSON.stringify(proof.value) }] });
+        }
+        if (type === 'MX' && name === lab) {
+          checkedMx = true;
+          return Response.json({ Status: 0, Answer: [{ name, type: 15, data: `10 inbound-smtp.${f.region}.amazonaws.com.` }] });
+        }
+        return Response.json({ Status: 3 });
+      };
+      const readDomain = async () => ok(await local('GET', `/v1/domains/${added.id}`));
+      let inboxId: string;
+      try {
+        await run('domain.verify');
+        const pending = await readDomain();
+        assert.ok(checkedMx && checkedTxt, 'The verifier observed both the SES-shaped MX and absent TXT.');
+        assert.deepEqual([pending.dkimStatus, pending.verified, pending.receiving], ['SUCCESS', false, 'pending'], 'healthy SES/MX without ownership TXT');
+        // The address already exists in both phases. A held SMTP commit still has no inbox entry.
+        inboxId = ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201).id;
+        const first = f.stage(mxMessage(to), [to]), received = await f.rpc(first);
+        assert.equal(received.status, 200);
+        assert.equal(received.body.queued, 0, 'No inbox ingest before proof; a temporary hold is not delivery.');
+        assert.deepEqual(await f.inboxes(first.id), []);
+        published = true;
+        await db.query("UPDATE job_schedule SET wake_not_before=now() WHERE workspace_id='domain.verify:platform'");
+        await run('domain.verify');
+      } finally { globalThis.fetch = networkGuard; }
+      const verified = await readDomain();
+      assert.deepEqual([verified.verified, verified.receiving], [true, 'verified']);
+      // A proven child excludes its ancestor and descendants in another workspace, but not its sibling.
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+      for (const name of [parent, lab, `sub.${lab}`]) await assert.rejects(reserveClaim(runtime, other, name), { code: 'DOMAIN_CLAIMED' }, name);
+      const sibling = await reserveClaim(runtime, other, `b.${parent}`);
+      assert.equal(sibling.connection.id, other);
+      const p = f.stage(mxMessage(to), [to]);
+      assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 1 } });
+      await f.ingest(p.id);
+      assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 0 } });
+      assert.deepEqual([(await f.messages(p.id)).length, await f.inboxes(p.id)], [1, [inboxId]]);
     });
   });
   test('own MX: a message is dropped exactly when a commit of it would be, for every recipient', async t => {

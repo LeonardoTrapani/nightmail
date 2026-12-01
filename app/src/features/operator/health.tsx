@@ -43,6 +43,8 @@ function rows(health: OperatorHealth): Row[] {
         detail: health.database.longTransactions ? `oldest ${span(health.database.oldestTransactionSeconds)}` : '', state: alerted('database-transaction') },
       { id: 'database:queries', area: 'Database', what: 'Queries', now: `${number(health.database.slowQueries)} over 30 s`, detail: `${number(health.database.lockWaits)} waiting on a lock`, state: alerted('database-slow-queries', 'database-lock-waits') },
     ] : []),
+    // Dev only: names under the lab suffix are claimable by any workspace (NIGHTMAIL_DEV_CLAIM_SUFFIX).
+    ...(health.devClaimSuffix ? [{ id: 'setting:devClaims', area: 'Setting', what: 'NIGHTMAIL_DEV_CLAIM_SUFFIX', now: 'On (dev only)', detail: `Any workspace may claim names under ${health.devClaimSuffix}`, state: 'ok' as const }] : []),
     // A setting that was set but not valid (OPTIONAL_FEATURE_DISABLED), or valid but not supported by this build yet
     // (RECEIVING_MX_IGNORED): the Worker treats that feature as off. Names only.
     ...(health.settings ?? []).map(item => ({ id: `setting:${item.feature}:${item.reason}`, area: 'Setting', what: item.settings.join(', '), now: item.reason === 'unsupported' ? 'Ignored: valid, but not supported by this build yet' : 'Turned off: not a valid value', detail: label(item.feature), state: 'warning' as const })),

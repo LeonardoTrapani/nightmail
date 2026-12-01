@@ -24,7 +24,7 @@ export const claimName = z.preprocess(value=>{
 },domainName);
 /** The installation's own domain: PUBLIC_URL's host (bane.mx in production). */
 export const platformHost = (publicUrl:string) => new URL(publicUrl).hostname.toLowerCase().replace(/\.$/,'');
-type PlatformOrigins = { publicUrl:string; previousOrigins?:readonly string[]; builtinDomain?:string };
+type PlatformOrigins = { publicUrl:string; previousOrigins?:readonly string[]; builtinDomain?:string; devClaimSuffix?:string };
 /** Every domain the installation owns: PUBLIC_URL's host, then the hosts it served before (PREVIOUS_PUBLIC_URLS). After
  * a domain switch the earlier domain stays the platform's: its adopted claim keeps receiving (support@) and its names
  * stay unclaimable. Sender policy (platformPolicy) follows PUBLIC_URL's host only. */
@@ -54,11 +54,21 @@ export const platformDomainOwner = (config:Omit<PlatformConfig,'publicUrl'>,work
  * changing or removing NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE takes effect on the next send and the next dispatch. */
 export const platformPolicy = (config:PlatformConfig) => config.multiTenant ? JSON.stringify({host:platformHost(config.publicUrl),
   owner:config.regionalSending===true ? config.platformDomainWorkspace ?? null : null,reserved:platformLabel.source,fixtures:fixtureLabel.source}) : null;
-export async function claimNameAllowed(name:string,config:PlatformOrigins,platformOwner=false) {
+// Direct children used for the lab's SMTP entry, API, and MX hosts. Reserve the whole branch of each.
+const labServiceLabels = new Set(['inbound', 'api', 'mx', 'mx1', 'mx2']);
+function platformClaimAllowed(name:string,config:PlatformOrigins,owner:boolean,hostedLab:string|undefined) {
+  if (reservedPlatformName(name,config)) return false;
+  if (!hostedLab || !name.endsWith('.'+hostedLab)) return owner;
+  // Within the active lab, ordinary and owner claims use the same reservation. Receiving routes have their own policy.
+  const labChild = name.slice(0, -hostedLab.length-1).split('.').at(-1)!;
+  return !labServiceLabels.has(labChild);
+}
+// Only Hosted reservation supplies its lab suffix. BYO inventory, import and enrollment keep the ordinary name policy.
+export async function claimNameAllowed(name:string,config:PlatformOrigins,platformOwner=false,hostedLab?:string) {
   const hosts=platformHosts(config), platform=!!platformRoot(name,hosts);
   // The built-in domains' parent and every name under it are claimed only as built-in domains (builtin-domain.ts).
   const builtin=config.builtinDomain, underBuiltin=!!builtin && (name===builtin || name.endsWith('.'+builtin) || builtin.endsWith('.'+name));
-  return name.includes('.') && !underBuiltin && (platform ? platformOwner && !reservedPlatformName(name,config) : !hosts.some(host=>host.endsWith('.'+name)))
+  return name.includes('.') && !underBuiltin && (platform ? platformClaimAllowed(name,config,platformOwner,hostedLab) : !hosts.some(host=>host.endsWith('.'+name)))
     && !reservedRoots.some(root=>name===root || name.endsWith('.'+root)) && (await placementRoot(name)).root!==null;
 }
 const within = (name: SQL, parent: SQL) => sql`right('.' || ${name}, length(${parent}) + 1) = '.' || ${parent}`;
@@ -66,7 +76,7 @@ const within = (name: SQL, parent: SQL) => sql`right('.' || ${name}, length(${pa
 /** `audit` builds the domain.create audit row from the reservation (`reserved`), written in the same statement for a new claim only. */
 export async function reserveClaim(runtime: Runtime, workspace: string, name: string, region?: string, audit?: (reserved: SQL) => SQL) {
   const owner=platformDomainOwner(runtime.config,workspace), root=platformRoot(name,platformHosts(runtime.config));
-  if (!await claimNameAllowed(name,runtime.config,owner)) throw notAllowed();
+  if (!await claimNameAllowed(name,runtime.config,owner,runtime.config.devClaimSuffix)) throw notAllowed();
   // The platform domain's SES identity predates every claim and carries no claim tag: only the operator's adoption
   // (scripts/adopt-platform-domain.ts) creates the root's claim, and nothing under it is claimed before that.
   // Re-adding the root afterwards is idempotent.
@@ -80,7 +90,7 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim_with_mx':'reserve_regional_claim_with_mx')}(${workspace},${name},${region ?? null},${id('dom')},claim_mx_host => ${mx}::text)` : sql`reserve_domain_claim_with_mx(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')},claim_mx_host => ${mx}::text)`;
   // One reservation, one statement. The profiler never gates or runs inside the create route.
   const shadow = runtime.config.multiTenant && runtime.config.placementShadow, materialized = shadow || !!audit;
-  const row = (await runtime.db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string; created: boolean; claim_target: string | null}>(
+  const reserveIn = async (db:DbExecutor) => (await db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string; created: boolean; claim_target: string | null}>(
     sql`${materialized ? sql`WITH reserved AS MATERIALIZED (SELECT * FROM ${reserve})` : sql``}${shadow ? sql`, queued AS (
       INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.placement:'||id,'domain.placement',${workspace},jsonb_build_object('domainId',id)
       FROM reserved WHERE fresh AND id IS NOT NULL AND error_code IS NULL AND connection->>'kind'='shared' ON CONFLICT DO NOTHING)` : sql``}${audit ? sql`, audited AS (${audit(sql`reserved`)})` : sql``}
@@ -88,6 +98,13 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
         r.fresh AND dc.token IS NULL AS created,r.claim_target
       FROM ${materialized ? sql`reserved` : reserve} r
       LEFT JOIN domain_claims dc ON dc.token=r.token`)).rows[0]!;
+  // v4 BYO and Hosted share this reservation procedure. Only the extra lab permission needs to check its
+  // locked connection kind; rollback the reservation (including its job and audit) before returning a BYO refusal.
+  const row = !owner && root ? await runtime.db.transaction(async db => {
+    const reserved = await reserveIn(db);
+    if (reserved.connection?.kind === 'byo') throw notAllowed();
+    return reserved;
+  }) : await reserveIn(runtime.db);
   if (!row.connection) throw new ApiError(409,'CONNECTION_REQUIRED','Set up a sending connection for this workspace and region.');
   if (row.error_code==='OPERATOR_ADOPTION_REQUIRED') throw new ApiError(409,row.error_code,'An operator must reattest this retained sending identity.');
   if (row.error_code==='DOMAIN_REGION_CONFLICT') throw new ApiError(409,row.error_code,'The domain already has a different sending binding.','region');

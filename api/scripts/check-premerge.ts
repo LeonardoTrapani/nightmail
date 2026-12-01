@@ -691,6 +691,24 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
   }
 }
 
+// 17. Dev-only settings (scripts/dev-only-settings.ts): set in api/wrangler.dev.jsonc and nowhere else. The API reads
+// them only on the dev installation too; this keeps a production config from carrying one at all.
+{
+  const before = failed, { devOnlySettings, devOnlySettingsIn } = await import('./dev-only-settings.js');
+  const stages = readdirSync(api).filter(name => /^wrangler(?:\..+)?\.(?:jsonc?|toml)$/.test(name));
+  for (const name of stages) {
+    const set = devOnlySettingsIn(name, readFileSync(new URL(name, api), 'utf8'));
+    if (set === null) fail('Dev-only settings', `api/${name} does not parse, so it cannot be checked for dev-only settings.`, `api/${name}`);
+    else for (const key of set) fail('Dev-only settings', `api/${name} sets ${key}, which only the dev installation may set (api/wrangler.dev.jsonc). Remove it.`, `api/${name}`);
+  }
+  const workflows = new URL('.github/workflows/', root);
+  for (const name of existsSync(workflows) ? readdirSync(workflows).filter(name => /\.ya?ml$/.test(name)) : []) {
+    const text = readFileSync(new URL(name, workflows), 'utf8');
+    for (const key of devOnlySettings.filter(key => text.includes(key))) fail('Dev-only settings', `.github/workflows/${name} names ${key}, which only api/wrangler.dev.jsonc may set.`, `.github/workflows/${name}`);
+  }
+  if (failed === before) console.log(`Dev-only settings: ${devOnlySettings.join(', ')} limited to top-level dev config (${stages.length} checked).`);
+}
+
 if (failed) {
   console.log(`\n${failed} pre-merge check${failed === 1 ? '' : 's'} failed. docs/ci.md explains each one and how to fix it.`);
   process.exitCode = 1;

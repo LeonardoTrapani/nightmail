@@ -97,6 +97,12 @@ Workers Assets answers any path outside `run_worker_first` itself: a 405 for a P
 
 **Fix:** add the prefix (`"/yourprefix", "/yourprefix/*"`) to `run_worker_first` in both wrangler configs, and to the API path pattern in the Worker's `fetch`.
 
+### Dev-only settings
+
+**Fails when** a Wrangler config in `api/` other than `wrangler.dev.jsonc`, or a workflow in `.github/workflows/`, sets a dev-only setting (`api/scripts/dev-only-settings.ts`: `NIGHTMAIL_DEV_CLAIM_SUFFIX` and its `BANE_`/`MX_` names). Only the dev Worker entry point can enable it, on the canonical dev origin and for the exact lab zone. Named environments in the dev config cannot set it either.
+
+**Fix:** remove it from that file. It belongs in `api/wrangler.dev.jsonc` only.
+
 ### Migrations
 
 `src/migrate.ts` records applied filenames and SHA-256 checksums in `nightmail_migrations` and applies every unapplied `NNN_name.sql` in file-name order, refusing any already-applied migration whose contents changed. Any unused three-digit number is accepted so independent PRs can merge in any order; open-PR collisions are caught when the second PR merges. Because a fresh install applies migrations in number order while an upgraded database applies newly merged lower-numbered migrations after higher-numbered ones it already ran, a later-merged lower-numbered migration must not depend on a higher-numbered one. **Fails when:**

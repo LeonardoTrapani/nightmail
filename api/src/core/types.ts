@@ -131,6 +131,8 @@ export interface Config {
   notifyFrom?: string;
   /** Hosted only: the parent domain of every workspace's built-in domain (src/domains/builtin-domain.ts), and who those send to. */
   builtinDomain?: string;
+  /** Dev only (NIGHTMAIL_DEV_CLAIM_SUFFIX): any workspace may claim names strictly under it (domains/claims.ts claimNameAllowed). */
+  devClaimSuffix?: string;
   builtinScope: 'anyone' | 'members';
   /** NIGHTMAIL_BUILTIN_REPLIES: a reply from a built-in domain may go once to a verified sender (builtin-domain.ts builtinReplyException); null: off. */
   builtinReplies?: { perDay: number; perRecipientPerDay: number; /** NIGHTMAIL_BUILTIN_SUPPORT_REPLIES; 0: support is never answered. */ supportPerDay: number } | null;
