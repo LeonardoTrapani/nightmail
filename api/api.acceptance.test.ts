@@ -22150,6 +22150,27 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   });
 });
 
+// A clock for the rest of the fixture's transaction, for tests whose hours must close: now() and clock_timestamp() read
+// billing.clock, through a schema of their own ahead of pg_catalog on the search path. Column defaults keep the real
+// time, so mail is written with its own created_at. stop() hands the transaction back to the real clock. A ticking clock
+// keeps now() at start, as for one transaction, while clock_timestamp() moves on from it in real time.
+const clock = async (db: pg.Client, start: string, ticking = false) => {
+  const schema = 'billing_clock_' + randomUUID().replaceAll('-', '');
+  const path = (await db.query(`SELECT current_setting('search_path') AS p`)).rows[0].p as string;
+  await db.query(`SELECT set_config('billing.clock', $1, true), set_config('billing.clock_from', CASE WHEN $2 THEN pg_catalog.clock_timestamp()::text ELSE '' END, true)`, [start, ticking]);
+  await db.query(`CREATE SCHEMA ${schema};
+    CREATE FUNCTION ${schema}.now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT current_setting('billing.clock')::timestamptz $$;
+    CREATE FUNCTION ${schema}.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELECT current_setting('billing.clock')::timestamptz
+      + coalesce(pg_catalog.clock_timestamp() - nullif(current_setting('billing.clock_from', true), '')::timestamptz, interval '0') $$`);
+  await db.query(`SELECT set_config('search_path', current_setting('search_path') || ', ${schema}, pg_catalog', true)`);
+  return Object.assign(async (at: string) => { await db.query(`SELECT set_config('billing.clock', $1, true)`, [at]); },
+    { stop: async () => { await db.query(`SELECT set_config('search_path', $1, true)`, [path]); } });
+};
+// For tests whose "an hour ago" or "two days ago" must be earlier in the current month, which the real clock can't
+// promise in a month's first hours: 12:00 UTC on the 15th of the month before the real one, so always in the past.
+// Ticking, so each settlement's ledger key (which carries clock_timestamp()) is its own.
+const midMonth = async (db: pg.Client) => clock(db, (await db.query(`SELECT ((date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 month' + interval '14 days 12 hours') AT TIME ZONE 'UTC')::text AS t`)).rows[0].t, true);
+
 describe('Billing: metering, gate and settlement', () => {
   // A Hosted (shared pool) workspace that sends live (not installation-simulated), so its recipients are billed.
   async function billingFixture(runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, request: typeof http) {
@@ -22201,18 +22222,6 @@ describe('Billing: metering, gate and settlement', () => {
   const month = async (db: pg.Client, wid: string, first: string) => (await db.query(`SELECT sent::int, received::int, uncharged_sent::int AS "unchargedSent", uncharged_received::int AS "unchargedReceived"
     FROM billing_months WHERE workspace_id=$1 AND month=$2::date`, [wid, first])).rows[0];
   const captureLogs = (t: TestContext) => { const logs: Json[] = []; for (const level of ['error', 'warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch {} }); return logs; };
-  // A clock for the rest of the fixture's transaction, for tests whose hours must close: now() and clock_timestamp() read
-  // billing.clock, through a schema of their own ahead of pg_catalog on the search path. Column defaults keep the real
-  // time, so mail is written with its own created_at.
-  const clock = async (db: pg.Client, start: string) => {
-    const schema = 'billing_clock_' + randomUUID().replaceAll('-', '');
-    await db.query(`SELECT set_config('billing.clock', $1, true)`, [start]);
-    await db.query(`CREATE SCHEMA ${schema};
-      CREATE FUNCTION ${schema}.now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT current_setting('billing.clock')::timestamptz $$;
-      CREATE FUNCTION ${schema}.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELECT current_setting('billing.clock')::timestamptz $$`);
-    await db.query(`SELECT set_config('search_path', current_setting('search_path') || ', ${schema}, pg_catalog', true)`);
-    return async (at: string) => { await db.query(`SELECT set_config('billing.clock', $1, true)`, [at]); };
-  };
   // A Hosted workspace whose mail is written directly, at the time each send gives.
   const hosted = async (db: pg.Client, prefix: string) => {
     const wid = unique(prefix);
@@ -22852,9 +22861,14 @@ describe('Billing: metering, gate and settlement', () => {
   test('canceling exempt mail while new mail is sent lends the new mail nothing: the gate counts each send, the refund goes back into its own hour and gives nothing back', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const f = await billingFixture(runtime, db, local, request);
+      const pinned = await midMonth(db);   // "An hour ago" is this month's.
       const free = (on: boolean) => db.query(`SELECT billing_set_workspace_free($1,$2,'Fixture',NULL,'operator:fixture')`, [f.wid, on]);
       const hour = (h: number) => `date_trunc('hour', now(), 'UTC') - interval '${h} hours'`;
       const cancel = (id: string) => db.query(`UPDATE sending_emails SET status='canceled' WHERE id=$1`, [id]);
+      // A send the gate admits, written at the clock's time (an API send's created_at would be the real time).
+      const gate = async () => (await db.query('SELECT billing_gate($1, 1) AS g', [f.wid])).rows[0].g;
+      const send = async () => { assert.equal((await gate()).ok, true, 'The gate admits the send.'); await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
+        VALUES ($1,$2,$3,'fixture',$4,'["new@example.net"]','[]','[]','New','{}',false,now())`, [unique('new'), f.wid, REGION, f.from]); };
       await f.mode('enforce');
       // Exempt an hour ago: one 3,000-recipient send and two single ones, settled at $0.
       await free(true); await charging(db, f.wid, false);
@@ -22867,13 +22881,13 @@ describe('Billing: metering, gate and settlement', () => {
       await f.post('topup', `attempt:${unique('two')}`, 40_000n);
       // #301 recheck 4: a new send, and one of the exempt recipients canceled in the same hour, used to net to zero in one
       // row and hide the send. The second send takes the last of the credit and the third is refused.
-      ok(await f.send(1), 202);
+      await send();
       await cancel(a!);
       assert.deepEqual([(await f.position()).openUc, (await f.position()).availableUc], ['20000', '20000']);
-      ok(await f.send(1), 202);
+      await send();
       await cancel(b!);
       assert.equal((await f.position()).availableUc, '0');
-      error(await f.send(1), 402, 'BALANCE_EXHAUSTED');
+      assert.deepEqual([(await gate()).ok, (await gate()).requiredUc], [false, '20000'], 'The third send is refused.');
       // The refunds went into this hour's row with the two new sends, netting to zero, and note the hour their mail was
       // metered in, where they count.
       const rows = async () => (await db.query(`SELECT CASE WHEN hour=${hour(0)} THEN 'now' ELSE 'before' END AS h, quantity::int, settled_quantity::int, refunds FROM billing_usage_hourly WHERE workspace_id=$1 AND meter='send' ORDER BY hour`, [f.wid])).rows;
@@ -22885,12 +22899,17 @@ describe('Billing: metering, gate and settlement', () => {
       await settleClosedHours(runtime, (await db.query(`SELECT (${hour(0)} + interval '1 hour')::text AS c`)).rows[0].c);
       assert.deepEqual(await rows(), [{ h: 'before', quantity: 3002, settled_quantity: 3002, refunds: {} }, { h: 'now', quantity: 0, settled_quantity: -2, refunds: {} }]);
       assert.deepEqual([(await f.account()).balance_uc, (await f.position()).availableUc], ['40000', '0']);
+      // The API refuses the next send: on the real clock, with the real month's free sends used too, the two open sends
+      // still hold the whole credit.
+      await pinned.stop(); await f.freeUsed(5000);
+      error(await f.send(1), 402, 'BALANCE_EXHAUSTED');
     });
   });
 
   test('canceling a paid recipient while a new one is sent: the month\'s cost is unchanged, and canceling the new one returns one email\'s price', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const f = await billingFixture(runtime, db, local, request);
+      await midMonth(db);   // "An hour ago" is this month's.
       const hour = (h: number) => `date_trunc('hour', now(), 'UTC') - interval '${h} hours'`;
       await f.mode('enforce');
       await f.post('topup', `attempt:${unique('dollar')}`, 100_000_000n);
@@ -22901,7 +22920,9 @@ describe('Billing: metering, gate and settlement', () => {
       assert.equal((await settle(db, f.wid, hour(0))).costUc, '40000');
       // A new send, and one of the paid recipients canceled in the same hour: the month still has 5,002, so nothing is
       // owed, at once.
-      const sent = ok(await f.send(1), 202).id as string;
+      const sent = unique('new');   // At the clock's time (an API send's created_at would be the real time).
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
+        VALUES ($1,$2,$3,'fixture',$4,'["new@example.net"]','[]','[]','New','{}',false,now())`, [sent, f.wid, REGION, f.from]);
       await db.query(`UPDATE sending_emails SET status='canceled' WHERE id=$1`, [ids[1]]);
       assert.equal((await f.position()).openUc, '0', 'The refund pays for the new send.');
       // Canceling the new send too: the month has 5,001, one email's price comes back.
@@ -22915,6 +22936,7 @@ describe('Billing: metering, gate and settlement', () => {
   test('meters: a send counts in the hour it was created in, and its refund there too; spam rejections stay charged; receives, Omens and storage count once', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const f = await billingFixture(runtime, db, local, request);
+      await midMonth(db);   // "Two days ago" is this month's.
       const usage = async () => Object.fromEntries((await db.query(`SELECT meter,sum(quantity)::int AS q FROM billing_usage_hourly WHERE workspace_id=$1 AND hour=date_trunc('hour',now(),'UTC') GROUP BY 1`, [f.wid])).rows.map(r => [r.meter, r.q]));
       // Created two days ago (a send created now counts now): its three recipients count in that hour.
       const old = unique('billing-old'), then = "date_trunc('hour', now() - interval '2 days', 'UTC')";
@@ -22930,7 +22952,7 @@ describe('Billing: metering, gate and settlement', () => {
       assert.deepEqual((await db.query(`SELECT quantity::int, settled_quantity::int FROM billing_usage_hourly WHERE workspace_id=$1 AND meter='send' AND hour=${then}`, [f.wid])).rows[0], { quantity: 3, settled_quantity: 3 });
       // A spam-screen rejection stays charged: the current hour's own send.
       const spam = unique('billing-spam');
-      await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated) VALUES ($1,$2,$3,'fixture',$4,'["s@example.net"]','[]','[]','Spam','{}',false)`, [spam, f.wid, REGION, f.from]);
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at) VALUES ($1,$2,$3,'fixture',$4,'["s@example.net"]','[]','[]','Spam','{}',false,now())`, [spam, f.wid, REGION, f.from]);
       await db.query(`UPDATE sending_emails SET status='rejected',error_code='CONTENT_REJECTED_SPAM' WHERE id=$1`, [spam]);
       assert.equal((await usage()).send, 1 - 3);
       // Receives: one per message with an SES message ID (spam included), Omens from verdicts.omenCalls, stored bytes per day.
@@ -23071,6 +23093,7 @@ describe('Billing: metering, gate and settlement', () => {
   test('refunds return promo first, a refund from an earlier month is priced against that month, and write-offs repeat per day', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const f = await billingFixture(runtime, db, local, request);
+      await midMonth(db);   // "An hour ago" is this month's.
       const account = async (wid = f.wid) => (await db.query('SELECT balance_uc::text,promo_uc::text FROM billing_accounts WHERE workspace_id=$1', [wid])).rows[0];
       const row = (id: string, wid: string, created: string, recipients = 1) => db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
         VALUES ($1,$2,$3,'fixture',$4,(SELECT jsonb_agg('r'||n||'@example.net') FROM generate_series(1,$5::int) n),'[]','[]','Fixture','{}',false,${created})`, [id, wid, REGION, f.from, recipients]);
@@ -23605,6 +23628,7 @@ describe('Billing: metering, gate and settlement', () => {
   test('a refund written into an old hour settles once the hour it was written in has closed, after that hour\'s credit expiries, as it did in the current hour', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const f = await billingFixture(runtime, db, local, request), { creditExpiry } = await import('./src/billing/cron.js');
+      await midMonth(db);   // "Two hours ago" is this month's.
       const position = async () => { const p = await f.position(); return [p.balanceUc, p.availableUc]; };
       await f.mode('enforce');
       // Review of #353, round 1: $0.40 of credit, then 6,000 recipients two hours ago cost $0.20.
@@ -23814,6 +23838,7 @@ describe('Billing: metering, gate and settlement', () => {
   for (const funding of ['top-up', 'promo'] as const) test(`canceling exempt mail never takes the charge of other mail (${funding}), and a real debt keeps its hold`, async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const f = await billingFixture(runtime, db, local, request), { restoreJob } = await import('./src/billing/restore.js');
+      await midMonth(db);   // "Two hours ago" is this month's.
       const free = (on: boolean) => db.query(`SELECT billing_set_workspace_free($1,$2,'Fixture',NULL,'operator:fixture')`, [f.wid, on]);
       const queue = async (rows: number, hoursAgo: number) => (await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
         SELECT $1||'-'||i,$2,$3,'fixture',$4,(SELECT jsonb_agg('r'||i||'-'||n||'@example.net') FROM generate_series(1,50) n),'[]','[]','Queued','{}',false,now()-make_interval(hours=>$6::int)
@@ -24035,6 +24060,7 @@ describe('Billing: metering, gate and settlement', () => {
   test('prepaid credit: the oldest top-up is spent first, one notice 30 days before, and it expires once its hour has closed', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { creditExpiry } = await import('./src/billing/cron.js');
+      await midMonth(db);   // "The previous hour" is this month's.
       const wid = unique('billing-lots'), usd = (n: number) => BigInt(Math.round(n * 100)) * 1_000_000n;
       const post = (kind: string, src: string, paid: bigint) => db.query(`SELECT billing_post($1,$2,$3,$4,0,'{}','system') AS r`, [wid, kind, src, paid.toString()]);
       const lots = async () => Object.fromEntries((await db.query(`SELECT source_id, remaining_uc::text FROM billing_credit_lots WHERE workspace_id=$1 ORDER BY source_id`, [wid])).rows.map(r => [r.source_id, r.remaining_uc]));
@@ -28534,7 +28560,8 @@ describe('Billing: Stripe', () => {
     const top = await stripe.createCheckoutTopUp(runtime, { workspaceId: wid, amountCents: 5000, actor: 'user:fixture', billingEmail: null });
     await deliver('checkout.session.completed', fake.payCheckout((await attempt(top.attemptId)).stripe_checkout_session));
     // The free tier is used up and 240,000 recipients went out an hour ago: $48 owed, not settled yet, $2 left.
-    await db.query(`INSERT INTO billing_months(workspace_id,month,sent) VALUES ($1,(date_trunc('month',now() AT TIME ZONE 'UTC'))::date,5000) ON CONFLICT (workspace_id,month) DO UPDATE SET sent=5000`, [wid]); // This month's free sends used.
+    // The free sends of the month that hour is in are used (last month's, just after midnight on the 1st).
+    await db.query(`INSERT INTO billing_months(workspace_id,month,sent) VALUES ($1,(date_trunc('month',(now() - interval '1 hour') AT TIME ZONE 'UTC'))::date,5000) ON CONFLICT (workspace_id,month) DO UPDATE SET sent=5000`, [wid]);
     await db.query(`INSERT INTO billing_usage_hourly (workspace_id, hour, meter, quantity) VALUES ($1, date_trunc('hour', now(), 'UTC') - interval '1 hour', 'send', 240000)`, [wid]);
     assert.equal((await db.query('SELECT billing_position($1) AS p', [wid])).rows[0].p.availableUc, String(200n * UC));
     const refund = (amountCents?: number) => stripe.refundTopUp(runtime, { workspaceId: wid, attemptId: top.attemptId, amountCents, basis: 'billing_error', reason: 'Unused credit', operator: 'operator:fixture' });
@@ -29501,6 +29528,7 @@ describe('Billing: API, MCP and notices', () => {
   test('free workspaces and people: never gated or charged, usage still metered; a person’s flag binds to their identity and follows ownership; operator-only and audited', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = await hostedBilling(runtime, db), me = manager!.userId, base = `/v1/operator/billing/${wid}`;
+      const pinned = await midMonth(db);   // Until the usage below is settled and shown: "an hour ago" is this month's.
       await enforcement(db, 'enforce');
       const until = new Date(Date.now() + 30 * 86_400_000).toISOString();
       const gate = async (w = wid) => (await db.query('SELECT billing_gate($1, 10, false) AS g', [w])).rows[0].g;
@@ -29533,6 +29561,7 @@ describe('Billing: API, MCP and notices', () => {
       assert.deepEqual(usage, { paid_uc: '0', promo_uc: '0', cost: '40000000', charged: 'false' });
       const metered = ok(await local('GET', '/v1/billing'));
       assert.deepEqual([metered.balance.paid, metered.monthToDate.cost], ['0', '40000000'], 'The month shows what free usage would cost.');
+      await pinned.stop();
       // Expiry: the hourly sweep returns it to prepaid; the operator view keeps the expired flag for the record.
       await db.query(`UPDATE billing_accounts SET free_until=now()-interval '1 second' WHERE workspace_id=$1`, [wid]);
       await db.query('SELECT billing_free_sweep()');
