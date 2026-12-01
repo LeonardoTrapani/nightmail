@@ -183,6 +183,22 @@ reasons! {
     /// The scanning half was.
     ScanDeadline = "scan_deadline",
     AuthRead = "auth_read",
+    /// SPF ran out of its own time.
+    SpfDeadline = "spf_deadline",
+    /// The matching signatures ran out of their time.
+    DkimDeadline = "dkim_deadline",
+    /// The DMARC policy, or a signature it still needed, ran out of the verification's time.
+    DmarcDeadline = "dmarc_deadline",
+    /// A DNS error answered in time.
+    DnsError = "dns_error",
+    /// A key wasn't answered within its own wait.
+    DnsTimeout = "dns_timeout",
+    /// The message waited for its address's part of the signature budget, its network's, or the whole budget.
+    AuthBytesIp = "auth_bytes_ip",
+    AuthBytesNet = "auth_bytes_net",
+    AuthBytesGlobal = "auth_bytes_global",
+    /// A signature's verification failed in its own work, which says nothing about the signature.
+    DkimWorker = "dkim_worker",
     RspamdSkipped = "rspamd_skipped",
     RspamdError = "rspamd_error",
     RspamdOversize = "rspamd_oversize",

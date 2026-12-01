@@ -102,12 +102,17 @@ const host = {...common,code:"MX_HOST",ready:false,reasons:["commit"],final:true
 const verdicts = {spf:"PASS",dkim:"GRAY",dmarc:"FAIL",spam:"PROCESSING_FAILED",virus:"PASS"};
 const allReasons = Object.fromEntries(reasons.map((reason,i) => [reason,i+1]));
 const allReplies = Object.fromEntries(reasons.map((reason,i) => [`rcpt/451:${reason}:failed`,i+1]));
+// Check each auth cause in a message of its own. Both complete records and legacy diagnostics must
+// retain it through the shipper and validate against their respective intake models.
+const authCauses = ["spf_deadline","dkim_deadline","dmarc_deadline","dns_error","dns_timeout",
+  "auth_bytes_ip","auth_bytes_net","auth_bytes_global","dkim_worker"];
 const wire = [session,message,host,{...message,verdicts},{...host,log:null,slot:null,
   minutes:[{...minutes[8],sessions_without_body:allReasons,sampled_out:allReasons,replies:allReplies}]},
   {...session,stage:"command",reply_code:221,reply_class:2,reason:"quit",refusals:[],commands:1,mail_n:0,rcpt_n:0,data_n:0,reply_counts:{"command/221:quit:written":1}},
   {...message,body_bytes:0,commit_tries:1,commit_state:"refused"},
   {...message,commit_tries:1,commit_state:null,reason:"commit_timeout"},
-  ...stages.map((stage,i) => ({...session,stage,write_state:writes[i % writes.length]}))];
+  ...stages.map((stage,i) => ({...session,stage,write_state:writes[i % writes.length]})),
+  ...authCauses.flatMap(cause => [{...message,check_causes:[cause]}, {code:"MX_MESSAGE",check_causes:[cause]}])];
 // Put Docker part 1 at physical row 256, then resume from the in-memory read position.
 // The on-disk cursor still points at a complete row, including when replay starts after a crash.
 const largeHost = {...host,minutes:minutes.map(m => ({...m,replies:allReplies}))};
@@ -137,9 +142,10 @@ const validator = new Validator();
 const valid = (fact: unknown) => validator.validate({logEvents:[{timestamp:1,fact}]},schema).valid;
 for (const [i,record] of wire.entries()) {
   const fact = projected[i];
-  assert.ok(fact,"projector dropped "+record.code);
-  assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+record.code);
-  assert.ok(valid(fact),"intake rejected projected "+record.code);
+  const label = record.code + ("check_causes" in record ? " " + record.check_causes.join(",") : "");
+  assert.ok(fact,"projector dropped "+label);
+  assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+label);
+  assert.ok(valid(fact),"intake rejected projected "+label);
 }
 assert.equal(projected[2].unplanned_restart,true,"versioned boot change must mark unplanned restart");
 assert.equal(projected[6].commitFailed,true,"versioned refused commit must signal failure");
@@ -256,3 +262,4 @@ for (const [i,row] of samples.entries()) {
 }
 assert.ok(!valid({...host,message:"MX_HOST",probe_state:"private_text"}),"unregistered probe state accepted");
 console.log(`MX record shapes: ${Object.keys(paths).length} wire paths agree; ${reasons.length} registered reasons; session refusal sets and all nine minute buckets round-trip.`);
+console.log(`MX_MESSAGE causes preserved and accepted, versioned and legacy: ${authCauses.join(", ")}.`);

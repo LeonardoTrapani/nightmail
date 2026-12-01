@@ -6,8 +6,8 @@ use super::{
     ready::{self, Dependency, Probed, Ready, Recording, Stopwatch},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
     session::{
-        self, ARRIVING, HANDSHAKES, HANDSHAKES_PER_NETWORK, Networks, SLOTS_PER_ADDRESS, Server,
-        Shares, UPLOADS, Uploads,
+        self, ARRIVING, HANDSHAKES, HANDSHAKES_PER_NETWORK, Networks, Server, Shares, UPLOADS,
+        Uploads,
     },
     store::{self, Store},
 };
@@ -227,7 +227,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         checks,
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
-        slots: Shares::new(SLOTS_PER_ADDRESS, (config.scan_slots / 4).max(1)),
+        slots: Shares::of_slots(config.scan_slots),
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
         handshake_networks: Networks::new(HANDSHAKES_PER_NETWORK),
@@ -622,12 +622,19 @@ mod tests {
         let mut config = complete(&api, &objects, &scanners, "").unwrap();
         config.bind = std::net::Ipv4Addr::UNSPECIFIED;
         config.health_bind = std::net::Ipv4Addr::LOCALHOST;
+        config.scan_slots = 4;
         let (server, listener, health) = open(config).await.unwrap();
         assert!(listener.local_addr().unwrap().ip().is_unspecified());
         assert!(health.local_addr().unwrap().ip().is_loopback());
         assert_eq!(server.arriving.available_permits(), 128 << 20);
         assert_eq!(server.records.budgets.arriving_bytes, 128 << 20);
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let (address, network) = server.slots.of(ip);
+        assert_eq!(
+            (address.available_permits(), network.available_permits()),
+            (3, 3)
+        );
+        assert_eq!(server.scans.available_permits(), 4);
         assert_eq!(
             server.arriving_networks.of(ip).available_permits(),
             (128 << 20) / 4

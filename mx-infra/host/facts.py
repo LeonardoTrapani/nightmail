@@ -16,7 +16,7 @@ STAGES = set("connect command tls mail rcpt data body eod".split())
 REASONS = set("""ok accepted partial quit reset rehello tls_reset vrfy out_of_service draining admission_fault
 message_limit unknown_limit command_limit error_limit core_state peer_eof drain_cutoff refusal_queue_full rcpt_limit
 tls_not_offered tls_already_active removed_grace removed_at_commit domain_paused upload_ip id_generation arriving_bytes
-weighted_slot dns_error dns_timeout auth_read auth_shape rspamd_skipped rspamd_error rspamd_oversize rspamd_unreadable
+weighted_slot dns_error dns_timeout dkim_worker auth_read auth_shape rspamd_skipped rspamd_error rspamd_oversize rspamd_unreadable
 rspamd_soft_reject rspamd_action clamd_incomplete clamd_limit clamd_unofficial drain_budget region_unavailable
 quoted_normalized""".split())
 for group in PERMANENT.values():

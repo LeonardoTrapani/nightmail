@@ -355,6 +355,92 @@ mod tests {
     }
 
     #[test]
+    fn configured_checks_keep_authentication_evidence_when_the_scanner_decides() {
+        use super::super::{
+            checks::{Checked, Checks, Mail},
+            fake::fast,
+            scan::tests::{Act, Fakes, action, clamd_says},
+            spool::Spool,
+        };
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let scanners = Fakes::start().await;
+            let config = read(&[
+                ("MAILGW_MX_CLAMD_ADDR", &scanners.clamd_addr),
+                ("MAILGW_MX_RSPAMD_URL", &scanners.rspamd_url),
+                ("MAILGW_MX_AUTH_BYTES", "64"),
+                ("MAILGW_MX_SCAN_SLOTS", "8"),
+                ("MAILGW_MX_SLOW_SCANS", "quarantine"),
+            ])
+            .unwrap();
+            let checks = Checks::new(&config, Default::default()).unwrap();
+            // No domain to resolve. The official match arrives before the deadline, while the
+            // spam scanner is still answering. The completed authentication timings must survive.
+            let Act::Say(answer) = action("no action") else {
+                unreachable!()
+            };
+            let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            scanners
+                .rspamd
+                .script([Act::Trickle(answer, head, Duration::from_millis(500))]);
+            scanners
+                .clamd
+                .script([clamd_says("stream: Eicar-Signature FOUND")]);
+            let mut spool = Spool::new("Received: x\r\n".into()).await.unwrap();
+            spool
+                .write(
+                    b"Subject: test\r\n\r\n"
+                        .iter()
+                        .copied()
+                        .chain([b'x'; 64])
+                        .collect(),
+                )
+                .await
+                .unwrap();
+            let stored = spool.finish().unwrap();
+            let mail = Mail {
+                id: "mx-0",
+                stored: &stored,
+                received: "Received: x\r\n".len(),
+                froms: 0,
+                peer: "127.0.0.1".parse().unwrap(),
+                helo: "[127.0.0.1]",
+                mail_from: "",
+                recipients: &[],
+                hostname: "mx.example.net",
+            };
+            // Hold the disk worker through the first poll so we can observe the live reservation:
+            // four of the eight configured check slots belong to one address.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || held.recv());
+            let mut run = std::pin::pin!(checks.run(&mail));
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert_eq!(
+                checks.auth_bytes(),
+                Some((32, 64)),
+                "configured authentication share"
+            );
+            drop(release);
+            worker.await.unwrap().unwrap_err();
+            let (result, report) = fast(run).await;
+            assert!(
+                matches!(result, Checked::Virus),
+                "official match at the scan deadline: {result:?}"
+            );
+            assert!(
+                report.spf_ms.is_some() && report.dkim_ms.is_some(),
+                "authentication times on refusal: {report:?}"
+            );
+            assert_eq!(checks.auth_bytes(), Some((0, 64)));
+        });
+    }
+
+    #[test]
     fn token_file_is_read_at_start_and_never_falls_back_on_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");

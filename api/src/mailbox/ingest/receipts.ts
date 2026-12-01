@@ -4,6 +4,7 @@ import { log } from '../../log.js';
 import type { Runtime } from '../../core/types.js';
 import { claimReceives, connectionReady, hostEnabledSql, poolReceives } from '../../core/states.js';
 import { mailJson } from '../text.js';
+import { NOT_EVALUATED_FORWARDS, type ForwardScope } from '../dmarc-policy.js';
 import { STAGING_PREFIX } from '../setup.js';
 import { builtinApex } from '../../domains/builtin-limits.js';
 import {TAG_PREFIX} from '../../core/resource-tags.js';
@@ -17,6 +18,26 @@ export type ReceivedNotification = {
 export const sesIdPattern=/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
 /** The ID of a message our own mail server recorded (protocol/mx.ts). */
 export const mxIdPattern=/^mx-[0-9A-HJKMNP-TV-Z]{26}$/;
+const failedDmarc = ['FAIL'];
+const notPassedDmarc = [...failedDmarc, 'PROCESSING_FAILED'];
+/**
+ * Whether a message's DMARC verdict lets it be forwarded, at ingest and again when its forward is queued. The claim
+ * uses the SQL equivalent below. A failure never; one that wasn't evaluated may be
+ * a failure, so not for the mail NOT_EVALUATED_FORWARDS names; GRAY (no policy, or one that asks for nothing), none
+ * and no verdict at all do. The source is the receipt's ID: an mx- one (mxIdPattern) is only ever made by our own mail
+ * server's signed commit (protocol/mx.ts), and SES assigns every other; no sender chooses either.
+ */
+export function dmarcForwardable(dmarc: string | undefined, receipt: string | null | undefined, scope: ForwardScope = NOT_EVALUATED_FORWARDS) {
+  const blocked = scope === 'all' || mxIdPattern.test(receipt ?? '') ? notPassedDmarc : failedDmarc;
+  return !blocked.includes(dmarc ?? '');
+}
+/** The same verdicts and receipt source at the outbound queue's atomic pre-provider claim. */
+export function dmarcForwardableSql(dmarc: SQL, receipt: SQL, scope: ForwardScope = NOT_EVALUATED_FORWARDS) {
+  const blocked = sql`${sql.param(notPassedDmarc)}::text[]`;
+  const bySource = scope === 'all' ? blocked : sql`CASE WHEN ${receipt} COLLATE "C" ~ ${mxIdPattern.source}
+    THEN ${blocked} ELSE ${sql.param(failedDmarc)}::text[] END`;
+  return sql`coalesce(${dmarc}, '') <> ALL(${bySource})`;
+}
 /** How long after making an ID our own mail server may have stored its object. A later write to the key is another object
  *  (the first expired), so nothing records or reads it. */
 export const MX_STORE_MS=60*60_000;

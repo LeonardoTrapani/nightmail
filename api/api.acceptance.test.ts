@@ -1343,6 +1343,35 @@ test('rules: compiler diagnostics, linear regex, plain scores and atomic step/ou
   const dts=ritualTypings({endpoints:[{name:'billing',type:'slack',status:'ready'},{name:'support-hook',type:'webhook',status:'ready'}],inboxes:['support'],lists:['vip']});assert.match(dts,/billing\(message: \{ text: string \}\): void/);assert.match(dts,/"support-hook"\(payload\?: Record<string, unknown>\): void/);assert.match(dts,/deliver\(key: "support"\)/);assert.match(dts,/has\(list: "vip", value: string\)/);assert.match(dts,/declare function decisions</);assert.match(dts,/@deprecated The earlier name for decisions\(\)[^\n]*\ndeclare function omens</);
   for(const r of [runRitual(ir,{subject:'news',text:'x'.repeat(65537)},{},{}),runRitual(ir,{subject:'news',text:'hi'},{},{},{},2)]){assert.ok(r.error);assert.deepEqual(r.intents,[])}
 });
+test('forwards and the DMARC preset: by default an unevaluated DMARC check stops only our own MX from forwarding, and the shared preset junks only a failure',async()=>{
+  // Forwarding is decided at ingest for mail from either source, from these verdicts, and again when a forward is sent.
+  // GRAY (no policy, or one that asks for nothing), no verdict at all and an SES check that wasn't evaluated are
+  // forwarded; our own MX's unevaluated check, and anyone's failure, aren't.
+  const {forwardEligibility}=await import('./src/mailbox/ingest/pipeline.js'),{dmarcForwardable}=await import('./src/mailbox/ingest/receipts.js');
+  const ses='0100018c4f2b7a1e-1f2e3d4c-5b6a-7980-a1b2-c3d4e5f60718-000000',mx='mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W';
+  const clean={status:'received',automated:false,spam:false,verdicts:{spf:'PASS',dkim:'PASS',dmarc:'PASS',spam:'PASS',virus:'PASS'}};
+  for(const [receipt,processingFailed] of [[ses,true],[mx,false]] as const){
+    const forwards=(dmarc:string|undefined)=>forwardEligibility({...clean,sesMessageId:receipt,verdicts:{...clean.verdicts,dmarc}},['from','subject']);
+    assert.deepEqual(['PASS','GRAY','NONE',undefined,'FAIL','PROCESSING_FAILED'].map(forwards),[true,true,true,true,false,processingFailed],receipt);
+  }
+  // The one switch: our own mail server's mail only (the default), or all receiving. The source is the receipt's ID.
+  const by=(dmarc:string,scope:'all'|'own-mx')=>[ses,mx].map(receipt=>dmarcForwardable(dmarc,receipt,scope));
+  assert.deepEqual([by('PROCESSING_FAILED','all'),by('PROCESSING_FAILED','own-mx')],[[false,false],[true,false]]);
+  for(const scope of ['all','own-mx'] as const)assert.deepEqual([by('GRAY',scope),by('FAIL',scope)],[[true,true],[false,false]],scope);
+  // The default preset junks a failure only, as a template and as a recipe; junking an unevaluated check waits for the 'all' switch.
+  const {compileRitual,runRitual}=await import('./src/rituals/engine.js'),{ritualTemplates,buildRecipe,recipeWrote}=await import('./src/ritual-schema.js');
+  const recipe=buildRecipe('junk-failed-dmarc',{},()=>undefined);assert.ok(recipe.ok);
+  const earlier='export default function route(email, ctx) {\n  if (email.auth.dmarc === "fail") junk("DMARC failed")\n}\n';
+  assert.equal(recipe.source,earlier);
+  for(const source of [ritualTemplates.find(t=>t.id==='junk-failed-dmarc')!.source(),recipe.source]){
+    assert.equal(source,earlier);
+    const ir=compileRitual(source),junk=(dmarc:string)=>runRitual(ir,{auth:{dmarc}},{},{}).intents.filter(i=>i.op==='junk').map(i=>i.value);
+    assert.deepEqual(['pass','gray','none','fail','processing_failed'].map(junk),[[],[],[],['DMARC failed'],[]]);
+  }
+  // A rule saved from the recipe keeps its recipe, and its own script.
+  assert.ok(recipeWrote(recipe,earlier));
+  assert.ok(!recipeWrote(recipe,earlier.replace('"fail"','"gray"')));
+});
 test('rules: microbenchmarks (CPU per message, warm IR)',{skip:!BENCH},async t=>{
   const {compileRitual,runRitual}=await import('./src/rituals/engine.js');const email={subject:'Refund for my order',from:{address:'sender@example.invalid'},text:'Refund requested. '.repeat(40)},ctx={recipient:'team@example.invalid'};
   for(const [name,s] of Object.entries({predicate:'if(email.subject.includes("Refund")) label("refund")',webhook:'endpoints.team({from:email.from.address,subject:email.subject,snippet:text.snippet(email.text,200)})',regex:'if(/refund/i.test(email.text)) label("urgent")'})){const ir=compileRitual(`export default function route(email,ctx){${s}}`);const run=()=>runRitual(ir,email,ctx,{});for(let i=0;i<2000;i++)run();const start=process.cpuUsage();for(let i=0;i<30000;i++)run();const cpu=process.cpuUsage(start);const result=run();assert.ok(!result.error&&result.steps<5000);t.diagnostic(`${name}: ${((cpu.user+cpu.system)/30000).toFixed(2)} CPU µs/message, ${result.steps} steps`)}
@@ -9709,6 +9738,24 @@ describe('Hosted MCP OAuth and tools', () => {
     await db.query('INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,email_id) VALUES($1,$2,$3,$4)', [w, message, queued.hook, email]);
     const check = async () => (await runtime.db.execute<{ ok: boolean }>(sql`SELECT ${forwardStillAllowed(runtime, sql`x`)} AS ok FROM (SELECT ${email}::text AS id,${w}::text AS workspace_id,${'forward:' + queued.hook}::text AS actor_key_id) x`)).rows[0]!.ok;
     assert.equal(await check(), true);
+    // A claim also waits for the original inbound receipt, even when both its old and new verdict permit forwarding.
+    let current: Promise<boolean> | undefined;
+    await inTransaction(first.c, async () => {
+      await first.c.query(`UPDATE mail_messages SET verdicts=verdicts||'{"dmarc":"GRAY"}' WHERE workspace_id=$1 AND id=$2`, [w, message]);
+      current = started(check());
+      await waitingOn(first.pid);
+    });
+    assert.equal(await current!, true);
+    const { dmarcForwardable, dmarcForwardableSql } = await import('./src/mailbox/ingest/receipts.js');
+    for (const scope of ['all', 'own-mx'] as const) {
+      const matrix = await runtime.db.execute<{ verdict: string | null; receipt: string | null; ok: boolean }>(sql`
+        SELECT verdict,receipt,${dmarcForwardableSql(sql`verdict`, sql`receipt`, scope)} AS ok
+        FROM unnest(ARRAY['PASS','GRAY','NONE','FAIL','PROCESSING_FAILED',NULL]::text[]) verdict
+        CROSS JOIN unnest(ARRAY['mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W','ses-fixture',NULL]::text[]) receipt`);
+      for (const { verdict, receipt, ok } of matrix.rows) {
+        assert.equal(ok, dmarcForwardable(verdict ?? undefined, receipt, scope), `${scope}: ${receipt}: ${verdict}`);
+      }
+    }
     let decided: Promise<boolean> | undefined;
     await inTransaction(decliner.c, async () => {
       await decliner.c.query('UPDATE mailbox_webhooks SET verified=false,proof_hash=NULL,declined_at=now() WHERE workspace_id=$1 AND id=$2', [w, queued.hook]);
@@ -50338,6 +50385,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([nobody.subject, nobody.from_address, nobody.verified], ['No author', 'sender@example.org', false]);
       const unfinished = await deliver({ verdicts: { ...verdicts, spf: 'PROCESSING_FAILED', dkim: 'PROCESSING_FAILED', dmarc: 'PROCESSING_FAILED' } });
       assert.deepEqual([unfinished.verified, unfinished.spam, unfinished.verdicts.dmarc], [false, false, 'PROCESSING_FAILED']);
+      // Not evaluated isn't forwarded; a sender without a DMARC policy (GRAY) is, as from SES.
+      const gray = await deliver({ verdicts: { ...verdicts, dkim: 'GRAY', dmarc: 'GRAY' } });
+      assert.deepEqual([unfinished.verdicts.forwardEligible, gray.verdicts.forwardEligible, gray.verdicts.dmarc], [false, true, 'GRAY']);
       // 100 recipients and 8 From values at their longest, full of characters JSON escapes.
       const longest = f.stage(mxMessage(to), Array.from({ length: 100 }, (_, i) => { const tail = `${i}@${f.host}`; return '"'.repeat(320 - tail.length) + tail; }));
       longest.headers = { from: Array(8).fill('"'.repeat(998)), subject: '"'.repeat(998), messageId: '"'.repeat(998) };
@@ -53096,6 +53146,55 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
         // Within one workspace, a forward to one of its own receiving hosts is refused when it is made.
         error(await local('POST','/v1/endpoints',{type:'forward',name:'self',address:'back@receive.example',from:box.id}),422,'FORWARD_LOOP');
+      });
+      await t.test('forwards: mail without a DMARC policy stays eligible; the provider claim checks queued forwards and redelivery never repeats an uncertain send',async it=>{
+        const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
+        const ingest=async(mid:string,status:string|undefined)=>{
+          raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\nSubject: DMARC ${status}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`));
+          await submit(mid,['whole@receive.example'],'Mail',{...cleanScans,...status?{dmarcVerdict:{status}}:{}});await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
+          return (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+        };
+        for(const [status,forwarded] of [['GRAY',true],[undefined,true],['FAIL',false],['PROCESSING_FAILED',true]] as const){
+          const mid='fwd-dmarc-'+String(status).toLowerCase(),m=await ingest(mid,status);
+          assert.equal(m.verdicts.forwardEligible,forwarded,mid);
+          assert.equal((await forwardDelivery(hookId,m.id)).status,forwarded?'delivered':'failed',mid);
+        }
+        // Stored as eligible SES mail, then given our own MX's receipt and a check that wasn't evaluated: the send refuses it.
+        const early=await ingest('fwd-dmarc-early','GRAY');
+        await db.query("UPDATE mail_messages SET ses_message_id=$2,verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE id=$1",[early.id,'mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W']);
+        assert.deepEqual(await forwardDelivery(hookId,early.id),{status:'failed',last_error:'FORWARD_BLOCKED',routed:true});
+        // Completed endpoint handoffs still in the outbound queue: one from each source, and one with an ambiguous provider outcome.
+        const outbound=async(mid:string)=>{
+          const m=await ingest(mid,'GRAY');
+          assert.equal((await forwardDelivery(hookId,m.id)).status,'delivered');
+          const row=(await db.query(`SELECT e.id,e.status FROM mail_forward_once f JOIN sending_emails e ON e.workspace_id=f.workspace_id AND e.id=f.email_id
+            WHERE f.workspace_id=$1 AND f.message_id=$2 AND f.endpoint=$3`,[wid,m.id,hookId])).rows[0];
+          assert.equal(row.status,'queued');
+          return {message:m.id,email:row.id};
+        };
+        const queued=await outbound('fwd-dmarc-queued'),revoked=await outbound('fwd-dmarc-own-mx'),uncertain=await outbound('fwd-dmarc-uncertain');
+        await db.query("UPDATE sending_emails SET status='acceptance_unknown',error_code='SES_ACCEPTANCE_UNKNOWN',attempt_started_at=now() WHERE workspace_id=$1 AND id=$2",[wid,uncertain.email]);
+        await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"dmarc\":\"PROCESSING_FAILED\"}' WHERE workspace_id=$1 AND id=ANY($2::text[])",[wid,[queued.message,revoked.message,uncertain.message]]);
+        await db.query("UPDATE mail_messages SET ses_message_id=$2 WHERE workspace_id=$1 AND id=$3",[wid,'mx-01JD7Z3K4M5N6P7Q8R9S0T1V2X',revoked.message]);
+        // Requeued as a redelivery requeues it (endpoints.ts requeue), without the charge the fixture's workspace has used up.
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js');
+        for(const original of [queued,revoked,uncertain]){
+          const again=(await db.query(`UPDATE mailbox_webhook_deliveries SET last_redelivery_at=now(),status='pending',generation=generation+1,last_error=NULL,updated_at=now()
+            WHERE webhook_id=$1 AND payload->>'messageId'=$2 AND status='delivered' RETURNING id,generation`,[hookId,original.message])).rows[0];
+          await db.query("DELETE FROM mail_action_attempts WHERE delivery_id=$1 AND state='delivered'",[again.id]);
+          await mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:again.id,generation:again.generation},{id:unique('job'),workspaceId:wid,attempts:1});
+          assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[again.id])).rows[0],{status:'delivered',last_error:null});
+          assert.deepEqual((await db.query('SELECT email_id FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2 AND endpoint=$3',[wid,original.message,hookId])).rows,[{email_id:original.email}]);
+        }
+        // One dispatch for the group, so an earlier check can't consume the SES control: its one provider call goes out, and the MX forward is canceled at the claim.
+        const [sent,...more]=await dispatchedForward(it,queued.message,hookId);
+        assert.ok(sent,'The SES forward whose check was not evaluated reached the provider.');assert.equal(more.length,0);
+        const state=async(id:string)=>(await db.query('SELECT status,error_code FROM sending_emails WHERE workspace_id=$1 AND id=$2',[wid,id])).rows[0];
+        assert.deepEqual(await state(queued.email),{status:'accepted',error_code:null});
+        assert.deepEqual(await state(revoked.email),{status:'canceled',error_code:'ORIGIN_KEY_REVOKED'});
+        assert.deepEqual(await state(uncertain.email),{status:'acceptance_unknown',error_code:'SES_ACCEPTANCE_UNKNOWN'});
+        assert.equal((await db.query("SELECT FROM sending_email_events WHERE workspace_id=$1 AND email_id=ANY($2::text[]) AND type='dispatch_attempt'",[wid,[revoked.email,uncertain.email]])).rowCount,0);
+        assert.equal((await db.query("SELECT count(*)::int AS n FROM sending_email_events WHERE workspace_id=$1 AND email_id=$2 AND type='dispatch_attempt'",[wid,queued.email])).rows[0].n,1);
       });
       await t.test('forwards: attachments go along up to one message’s limits (100 files, 25 MiB); the rest are named in the forward',async it=>{
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
