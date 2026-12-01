@@ -500,7 +500,7 @@ const disconnect:JobHandler=retryDatabaseFailures(async(r,p,j)=>{
         if (c.paused_at || c.pause_reason) return 'paused';
         const left=c.disconnect_summary?.leftBehind??[];
         if (left.length) await recordAudit(db,systemContext('job'),{action:'connection.cleanup',workspaceId:c.workspace_id,target:{type:'connection',id:c.id},after:{leftBehind:left.slice(0,50)},internal:false});
-        await db.execute(sql`WITH ${releaseConnectionClaims(c.workspace_id,sql`SELECT ${c.id}::text AS id`)} SELECT 1`);
+        await releaseConnectionClaims(db, c.workspace_id, c.id);
         await db.execute(sql`DELETE FROM provider_connections WHERE id=${c.id} AND state='disconnecting'`);
         return false;
       }

@@ -6,7 +6,7 @@ import { id } from '../core/http.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { placementRoot } from './registry.js';
-import { connectionReady, detachedClaim, PROOF_LABELS, verifyImportedClaims, type ClaimState, type IdentityFacts, type ProofLabel, type TenantState } from '../core/states.js';
+import { connectionReady, detachedClaim, hostEnabledSql, removedHosts, PROOF_LABELS, verifyImportedClaims, type ClaimState, type IdentityFacts, type ProofLabel, type TenantState } from '../core/states.js';
 import { addresses, productName } from '../brand.js';
 import { log } from '../log.js';
 import type { ClaimsOnly, SendScope } from '../sending/scope.js';
@@ -159,20 +159,49 @@ export async function importByoClaims(db: DbExecutor, connection: { id: string; 
   await db.execute(verifyImportedClaims(connection.id, domains));
 }
 
-// Shared tail for every claim release (single domain delete, workspace disconnect): the caller's
-// `released` CTE yields (name, token); receiving stops and the claim's polls (verify, MX, the setup DNS check) are canceled.
-// Every receiving host of the domain stops: its own row (found by name, as a domain added again finds it) and the hosts
-// beside it (found by domain; the statement's snapshot still has the operation_domains row it deletes).
-export const releasedClaimCleanup = (wid: string) => sql`retired AS (UPDATE mailbox_domains m SET status='disabled',lost_since=NULL,updated_at=now() FROM released r WHERE m.workspace_id=${wid} AND m.status<>'disabled'
-    AND (m.name=r.name OR m.domain_id IN (SELECT d.id FROM operation_domains d WHERE d.workspace_id=${wid} AND d.name=r.name))),
+// Turning off a self-hosted domain's receipt rule also turns off every enabled child covered by that rule.
+// A hosted domain's hosts are independent. Ignore the synthetic disabled rows used for sandbox inboxes.
+export function rememberHostRemoval(db: DbExecutor, wid: string, row: {id:string; domainId:string; name:string; receivingHost:string|null; parentId:string|null; region:string}, children: boolean) {
+  if (row.region==='sandbox') return;
+  return db.execute(removedHosts(wid, sql`SELECT ${row.receivingHost ?? row.name}::text AS host,${row.domainId}::text AS domain_id
+    ${row.parentId && !row.receivingHost ? sql`WHERE EXISTS (SELECT FROM mailbox_domains parent WHERE parent.workspace_id=${wid}
+      AND parent.id=${row.parentId} AND ${hostEnabledSql(sql`parent`)})` : sql``}
+    ${children ? sql`UNION ALL SELECT coalesce(receiving_host,name),domain_id FROM mailbox_domains WHERE workspace_id=${wid} AND parent_id=${row.id} AND receiving_host IS NULL AND region<>'sandbox' AND status NOT IN ('disabled','disabling')` : sql``}`));
+}
+// released carries the claim before removal/detach; dropped returns the actual retired operation.
+// A new reservation already has that operation even if DNS has not created its first receiving row.
+export const releasedClaimCleanup = (wid: string) => sql`retired AS (
+    UPDATE mailbox_domains m SET status='disabled',lost_since=NULL,updated_at=now()
+    FROM released r WHERE m.workspace_id=${wid} AND m.status<>'disabled'
+      AND (m.name=r.name OR m.domain_id IN (SELECT d.id FROM dropped d WHERE d.name=r.name))
+    RETURNING m.id,coalesce(m.receiving_host,m.name) AS host,m.domain_id,m.region),
+  removed_hosts AS (${removedHosts(wid, sql`SELECT m.host,m.domain_id FROM retired m JOIN mailbox_domains prior ON prior.id=m.id
+    WHERE m.region<>'sandbox' AND prior.status<>'disabling'
+      AND (prior.parent_id IS NULL OR prior.receiving_host IS NOT NULL OR EXISTS
+        (SELECT FROM mailbox_domains parent WHERE parent.id=prior.parent_id AND parent.workspace_id=${wid}
+          AND ${hostEnabledSql(sql`parent`)}))
+    UNION ALL SELECT names.host,d.id FROM dropped d JOIN released r ON r.name=d.name
+    CROSS JOIN LATERAL (VALUES (r.name),(r.receiving_host)) names(host)
+    WHERE r.claim_scope<>'account' AND names.host IS NOT NULL
+      AND NOT EXISTS (SELECT FROM mx_removed_hosts h WHERE h.host=names.host AND h.workspace_id=${wid} AND h.domain_id=d.id)`)}),
   canceled AS (DELETE FROM jobs USING released r WHERE jobs.workspace_id=${wid} AND jobs.id IN ('domain.verify:'||r.token,'domain.mx:'||r.token,'domain.setupCheck:'||r.token,'domain.linkCheck:'||r.token) AND jobs.type IN ('domain.verify','domain.mx','domain.setupCheck','domain.linkCheck') AND jobs.status IN ('pending','running'))`;
-// Keep independently owned exclusive claims. Send-only imports/adoptions have no TXT proof;
-// their authority cannot survive disconnect. The operator's retained ARN journal does survive.
-export const releaseConnectionClaims = (wid: string, target: SQL) => sql`target AS (${target}), detached AS (UPDATE domain_claims dc SET ${detachedClaim}
-    FROM target t WHERE dc.workspace_id=${wid} AND dc.connection_id=t.id AND dc.claim_scope<>'account' AND NOT coalesce(dc.identity ?| array['adopted','builtin'],false) RETURNING dc.name,dc.token),
-  forgotten AS (DELETE FROM domain_claims dc USING target t WHERE dc.workspace_id=${wid} AND dc.connection_id=t.id AND (dc.claim_scope='account' OR dc.identity ?| array['adopted','builtin']) RETURNING dc.name,dc.token),
-  released AS (SELECT * FROM detached UNION ALL SELECT * FROM forgotten),
-  dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name), ${releasedClaimCleanup(wid)}`;
+// Keep independently owned exclusive claims. Capture the names while holding the claim locks,
+// before detaching clears their connection and receiving host. Forget account-only imports.
+export async function releaseConnectionClaims(tx: DbExecutor, wid: string, connectionId: string) {
+  // The disconnect transaction already fenced the connection against reservations. Wait out host
+  // edits in claim order, then read their committed projections and history in a new statement.
+  await tx.execute(sql`SELECT FROM domain_claims WHERE workspace_id=${wid} AND connection_id=${connectionId} ORDER BY name FOR UPDATE`);
+  await tx.execute(sql`WITH retiring_claims AS MATERIALIZED (SELECT dc.name,dc.token,dc.connection_id,dc.claim_scope,dc.receiving_host,
+      dc.claim_scope='account' OR coalesce(dc.identity ?| array['adopted','builtin'],false) AS forget
+    FROM domain_claims dc WHERE dc.workspace_id=${wid} AND dc.connection_id=${connectionId}),
+  detached AS (UPDATE domain_claims dc SET ${detachedClaim} FROM retiring_claims r
+    WHERE dc.workspace_id=${wid} AND dc.token=r.token AND NOT r.forget RETURNING dc.token),
+  forgotten AS (DELETE FROM domain_claims dc USING retiring_claims r
+    WHERE dc.workspace_id=${wid} AND dc.token=r.token AND r.forget RETURNING dc.token),
+  released AS (SELECT r.* FROM retiring_claims r JOIN (SELECT token FROM detached UNION ALL SELECT token FROM forgotten) changed USING(token)),
+  dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name RETURNING d.name,d.id),
+  ${releasedClaimCleanup(wid)} SELECT 1`);
+}
 // Used in the existing admission/dispatch statements. The connection join also fences
 // disconnects and verifies the region. Hosted sender proof is required even when SES is simulated.
 export const regionalSending = (runtime: Pick<Runtime,'config'>) => runtime.config.multiTenant && runtime.config.regionalSending === true;

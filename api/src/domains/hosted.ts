@@ -471,9 +471,18 @@ export async function deleteConnectionIdentities(runtime:Runtime,wid:string,conn
   const claims=(await runtime.db.transaction(db=>db.execute<{name:string;token:string;region:string;managed_tenant:boolean;pool_tenant_name:string|null}>(sql`SELECT dc.name,dc.token,b.region,r.managed_tenant,r.pool_tenant_name FROM domain_claims dc JOIN domain_sending_bindings b USING(workspace_id,name,connection_id) JOIN regional_connections r ON r.id=b.connection_id AND r.region=b.region WHERE dc.workspace_id=${wid} AND dc.connection_id=${connection.id} AND NOT coalesce(dc.identity ?| array['adopted','builtin'],false) FOR UPDATE OF dc`))).rows;
   for (const claim of claims) { await held?.(); await deleteClaimIdentity(runtime,wid,{...claim,connection:{...connection,managed_tenant:claim.managed_tenant,pool_tenant_name:claim.pool_tenant_name}},held); }
 }
-export async function releaseClaim(db:DbExecutor,wid:string,row:{token:string}) {
-  await db.execute(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND token=${row.token} RETURNING name,token), ${releasedClaimCleanup(wid)}
-    DELETE FROM operation_domains WHERE workspace_id=${wid} AND name IN (SELECT name FROM released)`);
+export async function releaseClaim(db: Pick<Runtime['db'], 'transaction'>, wid: string, row: { token: string; id?: string }) {
+  // Usually the caller already holds the claim. Failed setup runs after provider I/O and has
+  // only a reservation: its token may have been retained by a different operation in the meantime.
+  await db.transaction(async tx => {
+    const locked = await tx.execute(sql`SELECT FROM domain_claims WHERE workspace_id=${wid} AND token=${row.token} FOR UPDATE`);
+    if (!locked.rowCount) return;
+    await tx.execute(sql`WITH released AS (DELETE FROM domain_claims dc WHERE workspace_id=${wid} AND token=${row.token}
+      ${row.id === undefined ? sql`` : sql`AND EXISTS (SELECT FROM operation_domains d WHERE d.workspace_id=dc.workspace_id AND d.name=dc.name AND d.id=${row.id})`}
+      RETURNING name,token,claim_scope,connection_id,receiving_host),
+      dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name RETURNING d.name,d.id),
+      ${releasedClaimCleanup(wid)} SELECT 1`);
+  });
 }
 /** Each release holds one lock through the tag check, SES deletion and database cleanup. On SES
  * failure retain the claim for the next sweep, without letting it block other expired names. */

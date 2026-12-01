@@ -138,9 +138,14 @@ export async function revokePlatformDomain(db: Client, client: SESv2Client, wid:
   await db.query('BEGIN');
   try {
     await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,84912))', [name.split('.').slice(-2).join('.')]);
-    const released = (await drizzle(db).execute<{ token: string }>(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND name=${name} AND identity ? 'adopted' RETURNING name,token),
-      ${releasedClaimCleanup(wid)}, dropped AS (DELETE FROM operation_domains WHERE workspace_id=${wid} AND name IN (SELECT name FROM released)) SELECT token::text FROM released`)).rows[0];
-    await db.query(`INSERT INTO hosted_operator_audit(workspace_id,action,details) VALUES($1,'platform-domain-revoked',$2)`, [wid, { operator, reason, via: 'script', domain: name, identity: arn, token: released?.token ?? null, domainId: claim?.domain_id ?? null, tenant: disassociate ? tenant : null }]);
+    // A host write takes the claim, not the namespace lock. Wait for it before reading projections.
+    await db.query(`SELECT FROM domain_claims WHERE workspace_id=$1 AND name=$2 AND identity ? 'adopted' FOR UPDATE`, [wid, name]);
+    const released = (await drizzle(db).execute<{ token: string; domain_id: string | null }>(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND name=${name} AND identity ? 'adopted'
+      RETURNING name,token,claim_scope,connection_id,receiving_host),
+      dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name RETURNING d.name,d.id),
+      ${releasedClaimCleanup(wid)} SELECT r.token::text,d.id AS domain_id FROM released r LEFT JOIN dropped d ON d.name=r.name`)).rows[0];
+    if (!!released !== !!claim || released?.domain_id !== claim?.domain_id) throw new Error('The adopted claim changed before revocation; review it again.');
+    await db.query(`INSERT INTO hosted_operator_audit(workspace_id,action,details) VALUES($1,'platform-domain-revoked',$2)`, [wid, { operator, reason, via: 'script', domain: name, identity: arn, token: released?.token ?? null, domainId: released?.domain_id ?? null, tenant: disassociate ? tenant : null }]);
     await db.query('COMMIT');
   } catch (e) { await db.query('ROLLBACK'); throw e; }
   if (disassociate) {

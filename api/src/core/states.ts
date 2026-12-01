@@ -277,6 +277,19 @@ export function claimProjection(claim: ClaimReceiving, hosts: Projected[]): Clai
   return claim.receiving_state === 'lost' && next.receiving_state === 'active' ? { ...next, receiving_state: 'lost', receiving_lost_since: claim.receiving_lost_since } : next;
 }
 
+// The callers already hold the receiving rows. Deduplicate before reading the clock and lock competing history
+// keys in the same order during a bulk release. Repeated removal requests do not reach this write.
+export const removedHosts = (wid: string, hosts: SQL) => sql`INSERT INTO mx_removed_hosts(host,workspace_id,domain_id,removed_at)
+  SELECT host,${wid},domain_id,clock_timestamp() FROM (SELECT DISTINCT host,domain_id FROM (${hosts}) candidates) h
+  ORDER BY host,domain_id ON CONFLICT (host,workspace_id,domain_id) DO UPDATE SET removed_at=greatest(mx_removed_hosts.removed_at,excluded.removed_at)`;
+
+/** The prior own row that a hosted write is replacing. A disabled predecessor or an unchanged
+ * projection isn't a retirement. On row reuse the previous operation owns the event. */
+export const replacedReceivingHost = (wid: string, priorRow: SQL, host: string, domainId: string) =>
+  removedHosts(wid, sql`SELECT m.receiving_host AS host,m.domain_id FROM mailbox_domains m
+    WHERE m.workspace_id=${wid} AND ${priorRow} AND m.parent_id IS NULL AND m.region<>'sandbox' AND NOT ${hostRemovedSql()}
+      AND m.receiving_host IS NOT NULL AND (m.receiving_host<>${host} OR m.domain_id<>${domainId})`);
+
 type ClaimRef = { name: string; token: string; connectionId: string; workspaceId: string; domainId: string; region: string };
 /** A host's next state and the facts it was derived from. The domain's own row comes first (id null: created on the first check). */
 export type HostWrite = HostState & { id: string | null; host: string; mx?: MxReport | null; issue?: import('../domains/receiving/host.js').ReceivingIssue | null };
@@ -299,7 +312,9 @@ export async function applyClaim(db: DbExecutor, claim: ClaimRef, next: ClaimSta
   // postmaster@ …) receive. Later changes are kept. A domain added again finds its old row by name and takes it back.
   await db.execute(sql`WITH claim AS (UPDATE domain_claims SET sending_state=${next.sending_state},receiving_state=${next.receiving_state},receiving_host=${next.receiving_host},
       lost_since=${next.lost_since}::timestamptz,receiving_lost_since=${next.receiving_lost_since}::timestamptz,identity=${JSON.stringify(facts)}::jsonb
-      WHERE name=${claim.name} AND token=${claim.token} AND connection_id=${claim.connectionId} RETURNING workspace_id,claim_scope),
+      WHERE workspace_id=${claim.workspaceId} AND name=${claim.name} AND token=${claim.token} AND connection_id=${claim.connectionId}
+        AND EXISTS (SELECT FROM operation_domains d WHERE d.workspace_id=${claim.workspaceId} AND d.id=${claim.domainId} AND d.name=${claim.name})
+      RETURNING workspace_id,claim_scope),
     own AS (UPDATE mailbox_domains m SET receiving_host=${own.host},status=${own.status},lost_since=${own.lost_since}::timestamptz,issue=${json(own.issue)}::jsonb,last_error=NULL,
         enabled_at=CASE WHEN NOT ${hostRoutes(own.status)} THEN NULL WHEN ${hostRoutesSql()} THEN coalesce(m.enabled_at,now()) ELSE now() END,
         mx=coalesce(${json(own.mx)}::jsonb,m.mx),checked_at=coalesce(${own.mx?.checkedAt ?? null}::timestamptz,m.checked_at),updated_at=now()
@@ -308,7 +323,8 @@ export async function applyClaim(db: DbExecutor, claim: ClaimRef, next: ClaimSta
       SELECT ${id('mdom')},workspace_id,${claim.domainId},${claim.name},${claim.region},${own.host},${own.status},CASE WHEN ${hostRoutes(own.status)} THEN now() END,${json(own.mx)}::jsonb,${own.mx?.checkedAt ?? null}::timestamptz,${own.lost_since}::timestamptz,${json(own.issue)}::jsonb
         FROM claim WHERE claim_scope<>'account' AND NOT EXISTS (SELECT FROM own)
       ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,last_error=NULL,
-        enabled_at=excluded.enabled_at,mx=coalesce(excluded.mx,m.mx),checked_at=coalesce(excluded.checked_at,m.checked_at),lost_since=excluded.lost_since,issue=excluded.issue,updated_at=now() RETURNING m.id)
+        enabled_at=excluded.enabled_at,mx=coalesce(excluded.mx,m.mx),checked_at=coalesce(excluded.checked_at,m.checked_at),lost_since=excluded.lost_since,issue=excluded.issue,updated_at=now() RETURNING m.id),
+    replaced AS (${replacedReceivingHost(claim.workspaceId, sql`m.id IN (SELECT id FROM own UNION ALL SELECT id FROM created)`, own.host, claim.domainId)})
     UPDATE mailbox_domains m SET status=h.status,lost_since=h.lost_since,issue=h.issue,last_error=NULL,mx=coalesce(h.mx,m.mx),checked_at=coalesce((h.mx->>'checkedAt')::timestamptz,m.checked_at),
       enabled_at=CASE WHEN NOT ${hostRoutesSql(sql`h`)} THEN NULL WHEN ${hostRoutesSql()} THEN coalesce(m.enabled_at,now()) ELSE now() END,updated_at=now()
     FROM claim,jsonb_to_recordset(${JSON.stringify(others.map(h => ({ id: h.id, status: h.status, lost_since: h.lost_since, mx: h.mx ?? null, issue: h.issue ?? null })))}::jsonb) h(id text,status text,lost_since timestamptz,mx jsonb,issue jsonb)

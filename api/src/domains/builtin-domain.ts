@@ -332,7 +332,9 @@ export async function ensureBuiltinDomain(runtime: Runtime, wid: string, jobAfte
   if (!config.multiTenant || !config.builtinDomain) return null;
   const simulated = isSimulatedSes(runtime), parent = simulated ? null : await storedParent(runtime.db, config.builtinDomain);
   const facts: IdentityFacts = { builtin: true, proven: true, mx: null, note: null, ses: simulated ? SIMULATED_PARENT : parent?.ok && parent.ses ? parent.ses : { VerificationStatus: 'PENDING' } };
-  const { rows: [row] } = await runtime.db.execute<{ domain_id: string; host_id: string; name: string; fresh: boolean }>(sql`SELECT * FROM create_builtin_claim(${wid},${id('dom')},${id('mdom')},${simulated ? 'verified' : 'pending'},${JSON.stringify(facts)}::jsonb)`);
+  const { rows: [row] } = await runtime.db.execute<{ domain_id: string; host_id: string; name: string; fresh: boolean }>(sql`SELECT c.*
+    FROM (SELECT workspace_id FROM builtin_domains WHERE workspace_id=${wid} AND revoked_at IS NULL FOR SHARE) b
+    CROSS JOIN LATERAL create_builtin_claim(b.workspace_id,${id('dom')},${id('mdom')},${simulated ? 'verified' : 'pending'},${JSON.stringify(facts)}::jsonb) c`);
   if (!row) return null;
   if (row.fresh) {
     try { await ensureCatchAll(runtime, wid, row.name); }
@@ -508,6 +510,10 @@ export async function ensureBuiltinApex(runtime: Pick<Runtime, 'db' | 'config'>,
   if (unknown.length) throw new ApiError(422, 'BUILTIN_APEX_ADDRESS', `Only ${BUILTIN_APEX_LOCALS.join(', ')} receive at ${parent}, not ${unknown.join(', ')}.`);
   const routing = await import('../mailbox/routing.js'), hostId = id('mdom');
   return runtime.db.transaction(async tx => {
+    // Like other hosted host additions, serialize the projection with claim retirement.
+    const claim = await tx.execute(sql`SELECT FROM domain_claims dc JOIN builtin_domains b USING(workspace_id,name)
+      WHERE dc.workspace_id=${wid} AND b.revoked_at IS NULL FOR UPDATE OF dc`);
+    if (!claim.rowCount) throw new ApiError(409, 'BUILTIN_APEX_UNAVAILABLE', 'The platform workspace has no built-in domain that receives yet: its role addresses at the parent arrive through it.');
     const { rows: [host] } = await tx.execute<{ id: string }>(sql`WITH own AS (SELECT m.id,m.domain_id FROM builtin_domains b
         JOIN mailbox_domains m ON m.workspace_id=b.workspace_id AND m.name=b.name AND m.parent_id IS NULL AND m.status='active' WHERE b.workspace_id=${wid} AND b.revoked_at IS NULL),
       existing AS (SELECT m.id FROM mailbox_domains m WHERE m.workspace_id=${wid} AND m.receiving_host=${parent} FOR UPDATE),
@@ -532,14 +538,22 @@ export async function ensureBuiltinApex(runtime: Pick<Runtime, 'db' | 'config'>,
 
 /** Operator only (scripts/builtin-domain.ts): stops the workspace's built-in domain sending and receiving at once, keeps
  * its label from ever being given out again, and queues the removal of the parent from its tenant. Audited. */
-export async function revokeBuiltinDomain(db: DbExecutor, wid: string, reason: string, operator: string) {
-  const { rows: [row] } = await db.execute<{ name: string }>(sql`WITH b AS (UPDATE builtin_domains SET revoked_at=now(),revoked_reason=${reason} WHERE workspace_id=${wid} AND revoked_at IS NULL RETURNING name),
-    released AS (DELETE FROM domain_claims dc USING b WHERE dc.workspace_id=${wid} AND dc.name=b.name RETURNING dc.name,dc.token),
-    ${releasedClaimCleanup(wid)}, dropped AS (DELETE FROM operation_domains d USING b WHERE d.workspace_id=${wid} AND d.name=b.name),
-    audited AS (INSERT INTO hosted_operator_audit(workspace_id,action,details) SELECT ${wid},'builtin-domain-revoked',jsonb_build_object('operator',${operator}::text,'reason',${reason}::text,'domain',b.name) FROM b),
-    queued AS (${queueBuiltinJob(wid)})
-    SELECT name FROM b`);
-  return row?.name ?? null;
+export async function revokeBuiltinDomain(db: Pick<Runtime['db'], 'transaction'>, wid: string, reason: string, operator: string) {
+  return db.transaction(async tx => {
+    // Take the label first (including while the first claim is being created), then the claim.
+    // Ordinary host edits may commit while we wait. Cleanup needs the following statement's snapshot.
+    await tx.execute(sql`SELECT FROM builtin_domains WHERE workspace_id=${wid} FOR UPDATE`);
+    await tx.execute(sql`SELECT FROM domain_claims dc JOIN builtin_domains b USING(workspace_id,name)
+      WHERE dc.workspace_id=${wid} AND b.revoked_at IS NULL FOR UPDATE OF dc`);
+    const { rows: [row] } = await tx.execute<{ name: string }>(sql`WITH b AS (UPDATE builtin_domains SET revoked_at=now(),revoked_reason=${reason} WHERE workspace_id=${wid} AND revoked_at IS NULL RETURNING name),
+      released AS (DELETE FROM domain_claims dc USING b WHERE dc.workspace_id=${wid} AND dc.name=b.name RETURNING dc.name,dc.token,dc.claim_scope,dc.connection_id,dc.receiving_host),
+      dropped AS (DELETE FROM operation_domains d USING b WHERE d.workspace_id=${wid} AND d.name=b.name RETURNING d.name,d.id),
+      ${releasedClaimCleanup(wid)},
+      audited AS (INSERT INTO hosted_operator_audit(workspace_id,action,details) SELECT ${wid},'builtin-domain-revoked',jsonb_build_object('operator',${operator}::text,'reason',${reason}::text,'domain',b.name) FROM b),
+      queued AS (${queueBuiltinJob(wid)})
+      SELECT name FROM b`);
+    return row?.name ?? null;
+  });
 }
 
 const count = (n: number) => n.toLocaleString('en-US');

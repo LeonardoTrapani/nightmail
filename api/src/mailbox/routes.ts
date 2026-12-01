@@ -33,6 +33,7 @@ import { registerInboundOverview } from './inbound/overview.js';
 import { AddressState, assertInboundRecipients, createInboundThreadRoute, InboundAddressId, inboundReplyTarget, queueInboundThreadMessage, registerInboundThreadReads, replyToInboundThreadRoute, visibleThreadAddresses } from './inbound/threads.js';
 import { inboxKeyBearer, inboxKeyPrefix, legacyAddressOperations, productName } from '../brand.js';
 import { claimMxHost, followMxJob, receivingIssueSchema } from '../domains/hosted.js';
+import { rememberHostRemoval } from '../domains/claims.js';
 import { addHost, enableHosted, listHosts, planReceiving, receiveInTransaction, removeHost, updateHost } from '../domains/receiving/hosts.js';
 
 const security: Record<string, string[]>[] = [{ bearerAuth: [] }, { dashboardSession: [] }, { secureDashboardSession: [] }];
@@ -338,8 +339,11 @@ function registerReceivingDomains(app: App) {
     const value = hostAdmin(c); const row = await operationDomain(c, c.req.valid('param').id);
     if (c.env.config.multiTenant) throw new ApiError(409,'HOSTED_RECEIVING_MANAGED','Receiving follows verified DNS. Remove the MX record to stop delivery.');
     await c.env.db.transaction(async tx => {
-      const updated = await tx.update(mailboxDomains).set({ status: 'disabling', updatedAt: new Date().toISOString() }).where(and(eq(mailboxDomains.workspaceId, value.workspaceId), eq(mailboxDomains.domainId, row.id), isNull(mailboxDomains.parentId), inArray(mailboxDomains.status, selfHostedFrom('disabling')))).returning({ id: mailboxDomains.id });
-      if (updated.length) {
+      const parents = await tx.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, value.workspaceId),
+        eq(mailboxDomains.domainId, row.id), isNull(mailboxDomains.parentId), inArray(mailboxDomains.status, selfHostedFrom('disabling')))).orderBy(asc(mailboxDomains.id)).for('update');
+      if (parents.length) {
+        await tx.update(mailboxDomains).set({ status: 'disabling', updatedAt: new Date().toISOString() }).where(inArray(mailboxDomains.id, parents.map(parent => parent.id)));
+        for (const parent of parents) await rememberHostRemoval(tx, value.workspaceId, parent, hostEnabled(parent.status));
         await queueReconcile(tx, value.workspaceId, row.region);
         await recordAudit(tx, c, { action: 'inbound_domain.disable', workspaceId: value.workspaceId, target: { type: 'domain', id: row.id }, before: { name: row.name } });
       }

@@ -71,12 +71,11 @@ if (import.meta.main) {
       }
       const operator = (await sts.send(new GetCallerIdentityCommand({}))).Arn;
       if (!operator) throw new Error('No signed-in operator.');
-      await db.query('BEGIN');
       if (command === 'revoke') {
         const name = await revokeBuiltinDomain(drizzle(db), wid!, reason!, operator);
-        await db.query('COMMIT');
         console.log(JSON.stringify({ workspace: wid, domain: row.name, revoked: !!name }, null, 2));
       } else {
+        await db.query('BEGIN');
         const trip = await resetBuiltinBreaker(drizzle(db), parent, reason!, operator);
         await db.query('COMMIT');
         console.log(JSON.stringify({ parent, reset: !!trip, trip }, null, 2));
