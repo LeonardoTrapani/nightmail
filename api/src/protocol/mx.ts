@@ -198,20 +198,17 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       committing = true;
     }, writerBy);
   } catch (e) {
-    if (writerBy.aborted && e === writerBy.reason) {
-      if (committing) throw timed('commit_unknown', 'commit', unknown());
-      throw timed('commit_deadline', 'db');
-    }
-    if (e instanceof ApiError) throw e;
     const code = databaseCodeOf(e);
-    if (committing && xid !== null && lostConnection(e, code)) {
-      // Postgres ended the transaction for its time before the COMMIT came (a direct connection says so).
+    if (committing) {
+      // Once COMMIT was submitted, a driver's error describes its answer, not the transaction's outcome.
+      // A transaction_timeout from Postgres itself is affirmative abort evidence even with no reply time left.
       if (code === '25P04') throw timed('commit_deadline', 'commit');
-      // Otherwise the COMMIT may or may not have been applied: Postgres knows.
-      const status = left() > 0 ? await transactionStatus(clients!, xid, until, writeBy) : null;
+      const status = xid && clients && left() > 0 ? await transactionStatus(clients, xid, until, writeBy) : null;
       if (status === 'aborted') throw timed('commit_deadline', 'commit');
       if (status !== 'committed') throw timed('commit_unknown', 'commit', unknown());
     } else {
+      if (writerBy.aborted && e === writerBy.reason) throw timed('commit_deadline', 'db');
+      if (e instanceof ApiError) throw e;
       const reason = code === '55P03' ? 'db_lock_timeout' : code === '57014' ? 'db_statement_timeout' : code === '25P04' ? 'commit_deadline' : undefined;
       // Cancelled by a timeout the try's time set, or once that time is gone: refused as such.
       if (reason && (bound || code === '25P04') || left() <= 0) throw timed(reason ?? 'commit_deadline', 'db');
@@ -303,9 +300,6 @@ export async function writing<T>(runtime: Runtime, work: (tx: Runtime['db'], own
     return result;
   });
 }
-/** A connection that ended under a statement or the COMMIT: through Hyperdrive a timeout reads as 08006, directly as 25P04. */
-const lostConnection = (error: unknown, code: string | undefined) => code === '25P04' || code === '57P01' || code?.startsWith('08') === true
-  || error instanceof Error && /Connection terminated|not queryable|Connection to the origin database was lost/.test(error.message);
 /** How often a transaction still in progress is asked about again (50 ms apart, so for half a second at most). */
 const STATUS_TRIES = 10;
 /** What Postgres recorded for a transaction, asked on a connection of its own within the time left: committed or aborted,

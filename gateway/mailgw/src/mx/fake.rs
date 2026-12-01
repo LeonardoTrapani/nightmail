@@ -27,6 +27,24 @@ pub const BUCKET: &str = "inbound";
 /// The body of every error the API answers itself, as it does.
 const API_ERROR: &[u8] = br#"{"error":{"code":"SCRIPTED","message":"Scripted."}}"#;
 
+// Return the same definite refusal envelopes that the recording API sends.
+fn api_refusal(status: u16) -> Reply {
+    let code = match status {
+        400 => "INVALID_JSON",
+        401 => "AUTH_REQUIRED",
+        403 => "PROTOCOL_DENIED",
+        404 => "NOT_FOUND",
+        409 => "MX_OBJECT_MISMATCH",
+        413 => "REQUEST_TOO_LARGE",
+        422 => "INVALID_REQUEST",
+        _ => "SCRIPTED",
+    };
+    Reply::new(
+        status,
+        json!({"error":{"code":code}}).to_string().into_bytes(),
+    )
+}
+
 /// What happens to one call.
 #[derive(Clone, Debug, Default)]
 pub enum Fault {
@@ -422,7 +440,7 @@ impl FakeApi {
                             .is_some_and(|object| same(object, &body) && object.commit == sha256)
                     });
                     if !kept {
-                        return Reply::new(409, API_ERROR.to_vec());
+                        return api_refusal(409);
                     }
                     let recorded = recipients(&body)
                         .filter(|address| hosts.contains(&host_of(address)))
@@ -434,7 +452,7 @@ impl FakeApi {
                         let first = commits.entry(id).or_insert_with(|| commit.clone());
                         if *first != commit {
                             refused.lock().unwrap().push("a repeat that differs".into());
-                            return Reply::new(409, API_ERROR.to_vec());
+                            return api_refusal(409);
                         }
                     }
                     Reply::json(json!({"recorded":recorded,"queued":recorded}))
@@ -606,10 +624,7 @@ fn check_drops(body: &Value) -> Result<(), &'static str> {
 }
 fn refuse(log: &Log, status: u16, why: &str) -> (Fault, Apply) {
     log.lock().unwrap().push(why.to_owned());
-    (
-        Fault::None,
-        Box::new(move |_| Reply::new(status, API_ERROR.to_vec())),
-    )
+    (Fault::None, Box::new(move |_| api_refusal(status)))
 }
 
 struct Request {
@@ -711,6 +726,7 @@ async fn answer(
             apply(&fault)
         }
         Fault::Hang => std::future::pending().await,
+        Fault::Status(status) if errors == API_ERROR => api_refusal(*status),
         Fault::Status(status) => Reply::new(*status, errors.to_vec()),
         Fault::Page(status) => Reply::new(
             *status,

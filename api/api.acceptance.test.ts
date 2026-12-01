@@ -48618,7 +48618,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
     const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
     // As Hyperdrive reports any ended connection.
-    const lose = (client: pg.Client) => { (client as unknown as { connection: { stream: { destroy(): void } } }).connection.stream.destroy(); return Object.assign(new Error('Connection to the origin database was lost.'), { code: '08006', severity: 'FATAL' }); };
+    const lose = () => Object.assign(new Error('Connection to the origin database was lost.'), { code: '08006', severity: 'FATAL' });
     const commit = (p: Json, deadline: number, signal?: AbortSignal) => {
       const raw = JSON.stringify(p);
       return f.post(raw, mxHeaders(raw, f.host, f.key, Date.now(), mxPath, deadline), { signal });
@@ -48690,7 +48690,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             };
             if (phase === 'COMMIT answer') atCommit = async (_client, run) => { await run(); reached = true; await hold; return {}; };
             if (phase.startsWith('observer')) {
-              atCommit = async client => { observing = true; throw lose(client); };
+              atCommit = async () => { observing = true; throw lose(); };
               atStatus = async ask => {
                 if (phase === 'observer checkout') { queries++; return ask(); }
                 reached = true;
@@ -48723,7 +48723,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const p = f.stage(mxMessage(to), [to]);
       try {
         observer = undefined;
-        atCommit = async (client, run) => { await run(); throw lose(client); };
+        atCommit = async (_client, run) => { await run(); throw lose(); };
         assert.equal((await commit(p, Date.now() + 5_000)).body.recorded, 1);
         assert.equal(checkedOut(), 0, 'the settled observer returned its client');
         const idle = await pool.connect();
@@ -48736,6 +48736,43 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         atCommit = undefined;
       }
     });
+    // The driver reports a simulated error instead of a COMMIT acknowledgement. The real transaction
+    // was either applied by Postgres or rolled back on ordinary release of the unsuccessful writer.
+    for (const [label, code, applied, observe, expected] of [
+      ['reset after commit', 'ECONNRESET', true, 'query', 'recorded'],
+      ['timeout at COMMIT with aborted status', 'ETIMEDOUT', false, 'query', 'MX_DEADLINE'],
+      ['broken pipe without status', 'EPIPE', true, 'unavailable', 'MX_COMMIT_UNKNOWN'],
+      ['wrapped unfamiliar error without status', undefined, false, 'unavailable', 'MX_COMMIT_UNKNOWN'],
+      ['unfamiliar error with no time to observe', undefined, true, 'expired', 'MX_COMMIT_UNKNOWN'],
+    ] as const) {
+      await t.test(label, { timeout: 6_000 }, async t => {
+        const p = f.stage(mxMessage(to), [to]), now = Date.now;
+        let offset = 0;
+        const clock = t.mock.method(Date, 'now', () => now() + offset);
+        const before = asked;
+        try {
+          atCommit = async (_client, run) => {
+            if (applied) await run();
+            if (observe === 'expired') offset = 10_000;
+            const cause = Object.assign(new Error('simulated acknowledgement failure'), { code });
+            throw code ? cause : new Error('driver wrapper', { cause });
+          };
+          if (observe === 'unavailable') atStatus = async () => { throw new Error('simulated observer offline'); };
+          const reply = await commit(p, now() + 5_000);
+          if (expected === 'recorded') assert.deepEqual(reply, { status: 200, body: { recorded: 1, queued: 1 } }, label);
+          else assert.deepEqual([reply.status, reply.body.error?.code], [503, expected], label);
+          // The writer may still be settling when the observer first asks about an abort.
+          const questions = asked - before;
+          if (observe === 'query') assert.ok(questions >= 1 && questions <= 10, label + ': bounded observation');
+          else assert.equal(questions, observe === 'expired' ? 0 : 1, label + ': observer budget');
+        } finally { clock.mock.restore(); atStatus = atCommit = undefined; }
+        if (applied) assert.equal((await f.receipts(p.id)).length, 1);
+        else await nothing(p.id);
+        assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: applied ? 0 : 1 }, label + ': same-ID replay');
+        assert.equal((await f.receipts(p.id)).length, 1);
+        assert.equal(checkedOut(), 0);
+      });
+    }
     lines.length = 0;
 
     // Its COMMIT reaches Postgres after the try's deadline: Postgres has ended the transaction, and nothing is written.
@@ -48748,13 +48785,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
     // The connection is lost after Postgres committed: recorded, and answered as recorded.
     const kept = f.stage(mxMessage(to), [to]);
-    atCommit = async (client, run) => { await run(); throw lose(client); };
+    atCommit = async (_client, run) => { await run(); throw lose(); };
     assert.deepEqual(await commit(kept, Date.now() + 7_000), { status: 200, body: { recorded: 1, queued: 1 } });
     assert.equal((await f.receipts(kept.id)).length, 1);
 
     // The connection is lost before the COMMIT reached Postgres: refused, nothing written, and the retry recorded once.
     const dropped = f.stage(mxMessage(to), [to]);
-    atCommit = async client => { throw lose(client); };
+    atCommit = async () => { throw lose(); };
     const refused = await commit(dropped, Date.now() + 7_000);
     assert.deepEqual([refused.status, refused.body.error?.code], [503, 'MX_DEADLINE']);
     await nothing(dropped.id);
@@ -48762,7 +48799,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
     // Lost after the try's time ran out: nobody waits for the answer, so Postgres isn't asked, and the line says it's unknown.
     const unknown = f.stage(mxMessage(to), [to]);
-    atCommit = async (client, run) => { await run(); await sleep(1_700); throw lose(client); };
+    atCommit = async (_client, run) => { await run(); await sleep(1_700); throw lose(); };
     const unanswered = await commit(unknown, Date.now() + 3_000);
     assert.deepEqual([unanswered.status, unanswered.body.error?.code], [503, 'MX_COMMIT_UNKNOWN']);
     assert.deepEqual(said(), [['commit_deadline', 'commit'], ['commit_deadline', 'commit'], ['commit_unknown', 'commit']]);
@@ -48772,7 +48809,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     for (const [label, hook, most] of [['failing', () => Promise.reject(Object.assign(new Error('synthetic'), { code: '57P01' })), 1],
       ['in progress', (ask: () => Promise<unknown>) => ask().then(r => { (r as { rows: Json[] }).rows[0]!.status = 'in progress'; return r; }), 10]] as const) {
       const p = f.stage(mxMessage(to), [to]);
-      atCommit = async client => { throw lose(client); };
+      atCommit = async () => { throw lose(); };
       atStatus = hook; asked = 0;
       const answered = await commit(p, Date.now() + 7_000);
       atStatus = undefined;

@@ -702,7 +702,7 @@ impl Server {
         let committed = self.api.commit_counting(&request, tries).await;
         drop(committing);
         message.log.done();
-        message.log.commit_state = Some(committed.state());
+        message.log.commit_state = committed.state();
         match committed.result {
             Ok((1.., covered)) => {
                 message.log.rcpt_kept = covered;
@@ -2052,6 +2052,43 @@ pub mod tests {
             ]
         );
         lab.task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn a_stored_message_without_time_for_a_commit_has_no_commit_state() {
+        let output = Log::default();
+        let sink = Sink::start(32, 4, output.clone());
+        let lab = Lab::with(Settings {
+            sink: Some(sink),
+            ..Settings::default()
+        })
+        .await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        let clock = still();
+        lab.store.put.script([Fault::Delay(Duration::from_secs(1))]);
+        client.send(b"Subject: test\r\n\r\nhello\r\n.\r\n").await;
+        until(|| lab.store.put.calls() == 1).await;
+        // The store has started; the API now has less time than its first try needs.
+        lab.server
+            .api
+            .stop_by(Instant::now() + Duration::from_secs(3));
+        drop(clock);
+        assert_eq!(fast(client.reply()).await, LATER);
+        lab.recorded("MX_MESSAGE", 1).await;
+        assert!(lab.server.records.flush(Duration::from_secs(1)).await);
+        let text = output.text();
+        let (line, record) = text
+            .lines()
+            .map(|line| (line, serde_json::from_str::<Value>(line).unwrap()))
+            .find(|(_, record)| record["code"] == "MX_MESSAGE")
+            .unwrap();
+        println!("zero-attempt record: {line}");
+        assert_eq!(record["reason"], "drain_budget");
+        assert_eq!(record["store_state"], "stored");
+        assert_eq!(record["commit_tries"], 0);
+        assert_eq!(lab.api.commit.calls(), 0);
+        assert_eq!(record.get("commit_state"), Some(&Value::Null));
     }
     #[tokio::test]
     async fn a_message_whose_checks_would_end_too_late_for_the_drain_is_answered_451_unstored() {

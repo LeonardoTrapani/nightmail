@@ -72,42 +72,46 @@ pub enum Host {
 pub struct Committed {
     /// Calls made.
     pub tries: u32,
+    uncertain: bool,
     /// The receipts and holds that now exist for it, and how many of its recipients they cover when the API says; or why
     /// it isn't known to be recorded, so that the sender keeps it and tries again.
     pub result: Result<(u64, Option<u64>), Reason>,
 }
 impl Committed {
-    /// recorded, zero, refused (the API answered no), unknown (it may or may not have recorded it), or none (no try was
-    /// sent: the server was stopping).
-    pub fn state(&self) -> &'static str {
+    /// No submitted try has no state. Only a positive acknowledgement settles an earlier uncertain try as recorded.
+    pub fn state(&self) -> Option<&'static str> {
         if self.tries == 0 {
-            return "none";
+            return None;
         }
-        match self.result {
+        Some(match self.result {
+            _ if self.uncertain => "unknown",
             Ok((0, _)) => "zero",
             Ok(_) => "recorded",
             Err(Reason::CommitDenied | Reason::CommitBadRequest) => "refused",
             Err(_) => "unknown",
-        }
+        })
     }
 }
 
 impl Answer {
-    /// The reason of a refusal whose error code is one the server knows: only these, never the API's words.
-    fn code(&self) -> Option<Reason> {
+    /// Read only the bounded code, never the explanatory text of an error.
+    fn api_code(&self) -> Option<&str> {
         #[derive(Deserialize)]
-        struct Envelope {
-            error: Code,
+        struct Envelope<'a> {
+            #[serde(borrow)]
+            error: Code<'a>,
         }
         #[derive(Deserialize)]
-        struct Code {
-            code: String,
+        struct Code<'a> {
+            code: &'a str,
         }
         let Answer::Http(400.., body) = self else {
             return None;
         };
-        let Envelope { error } = serde_json::from_slice(body).ok()?;
-        match error.code.as_str() {
+        Some(serde_json::from_slice::<Envelope>(body).ok()?.error.code)
+    }
+    fn code(&self) -> Option<Reason> {
+        match self.api_code()? {
             "MX_OBJECT_UNAVAILABLE" => Some(Reason::ObjectUnavailable),
             "MX_REGION_UNAVAILABLE" => Some(Reason::RegionUnavailable),
             "MX_DEADLINE" => Some(Reason::CommitDeadline),
@@ -115,14 +119,38 @@ impl Answer {
             _ => None,
         }
     }
-    /// The code of the API's own error envelope, `{"error":{"code":...}}`, whatever it is; nothing for a page from
-    /// something on the way, or a body that never came.
-    fn api_code(&self) -> Option<String> {
-        let Answer::Http(_, body) = self else {
-            return None;
+    /// Evidence that this try was refused before recording or affirmatively aborted. An infrastructure
+    /// error, even in an API error envelope, is not a transaction outcome.
+    fn refused_commit(&self) -> bool {
+        let Answer::Http(status, body) = self else {
+            return false;
         };
-        let body = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-        body["error"]["code"].as_str().map(str::to_owned)
+        if body.is_empty() {
+            // Admission/validation headers can arrive without the rest of the refusal body.
+            return matches!(status, 401 | 403 | 413 | 422);
+        }
+        matches!(
+            (status, self.api_code()),
+            (400, Some("INVALID_JSON" | "SES_INVALID_EVENT"))
+                | (401, Some("AUTH_REQUIRED"))
+                | (
+                    403,
+                    Some("PROTOCOL_DENIED" | "MAILBOX_NOTIFICATION_UNTRUSTED")
+                )
+                | (404, Some("NOT_FOUND"))
+                | (409, Some("MX_OBJECT_MISMATCH"))
+                | (413, Some("REQUEST_TOO_LARGE"))
+                | (422, Some("INVALID_REQUEST"))
+                | (
+                    503,
+                    Some(
+                        "MX_DEADLINE"
+                            | "MX_DB_UNSUPPORTED"
+                            | "MX_OBJECT_UNAVAILABLE"
+                            | "MX_REGION_UNAVAILABLE"
+                    )
+                )
+        )
     }
 }
 
@@ -482,11 +510,11 @@ impl Api {
                         Some(Counted { recorded, covered }) => {
                             return Committed {
                                 tries: *tries,
+                                uncertain: false,
                                 result: Ok((recorded, covered)),
                             };
                         }
-                        None if Instant::now() < end => unsure = Some(end),
-                        None => (),
+                        None => unsure = Some(end),
                     }
                 }
                 // A throttle of this host's lane, not an outage: tried again after the time it asks for, and reported as
@@ -497,9 +525,7 @@ impl Api {
                     After::Wait(_) | After::Unsaid => (),
                 },
                 // The API's own refusal of this request, or a refusal whose body never came: the same on every try.
-                Answer::Http(status @ 400..500, body)
-                    if body.is_empty() || answer.api_code().is_some() =>
-                {
+                Answer::Http(status @ 400..500, _) if answer.refused_commit() => {
                     self.refused(Dependency::Commit, *status);
                     return self.settle(*tries, Err(cause), unsure).await;
                 }
@@ -508,18 +534,13 @@ impl Api {
                 // recorded: tried again, and the last two as tries whose answer was lost.
                 Answer::Http(..) => {
                     self.ready.report(Dependency::Commit, false);
-                    let known = answer
-                        .api_code()
-                        .is_some_and(|code| code != "MX_COMMIT_UNKNOWN");
-                    if !known && Instant::now() < end {
+                    if !answer.refused_commit() {
                         unsure = Some(end);
                     }
                 }
                 Answer::Nothing(_) => {
                     self.ready.report(Dependency::Commit, false);
-                    if Instant::now() < end {
-                        unsure = Some(end);
-                    }
+                    unsure = Some(end);
                 }
             }
             // Nor is a pause begun after which no try could start, or none that fits before the server stops.
@@ -556,7 +577,11 @@ impl Api {
         if let Some(end) = unsure {
             sleep_until(end).await;
         }
-        Committed { tries, result }
+        Committed {
+            tries,
+            result,
+            uncertain: unsure.is_some(),
+        }
     }
     async fn lookup(&self, name: &str) -> Result<Host, Reason> {
         #[derive(Deserialize)]
@@ -1033,7 +1058,7 @@ mod tests {
             assert_eq!(committed.tries == 1, refused, "{fault:?}");
             assert_eq!(committed.tries, fake.commit.calls() as u32);
             let state = if refused { "refused" } else { "unknown" };
-            assert_eq!(committed.state(), state, "{fault:?}");
+            assert_eq!(committed.state(), Some(state), "{fault:?}");
         }
         // The places of a lookup that waits too long.
         let fake = claimed().await;
@@ -1502,7 +1527,10 @@ mod tests {
             (Fault::Page(502), true),
             (Fault::Answer(200, b"{".to_vec()), true),
             (Fault::Answer(503, UNKNOWN.to_vec()), true),
-            (Fault::Status(503), false),
+            (
+                Fault::Answer(503, br#"{"error":{"code":"MX_DEADLINE"}}"#.to_vec()),
+                false,
+            ),
         ] {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
@@ -1516,6 +1544,27 @@ mod tests {
             assert_eq!(answer, Err(Reason::DrainBudget));
             assert_eq!(took >= TRY, waits, "{fault:?} {took:?}");
         }
+    }
+    #[tokio::test]
+    async fn a_generic_server_error_followed_by_a_refusal_preserves_uncertainty() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        fake.commit.script([
+            Fault::Answer(
+                503,
+                br#"{"error":{"code":"DATABASE_UNAVAILABLE"}}"#.to_vec(),
+            ),
+            Fault::Status(409),
+        ]);
+        let start = Instant::now();
+        let answer = fast(api.commit(&request())).await;
+        assert_eq!(answer.result, Err(Reason::CommitBadRequest));
+        assert!(
+            start.elapsed() >= TRY,
+            "the first try still needed settlement"
+        );
+        assert_eq!(answer.state(), Some("unknown"));
+        assert_eq!(fake.commit.calls(), 2);
     }
     #[tokio::test]
     async fn each_try_tells_the_api_when_it_is_given_up() {
@@ -1717,7 +1766,12 @@ mod tests {
     }
     #[tokio::test]
     async fn no_try_starts_after_ten_seconds_and_the_last_waits_seven() {
-        for fault in [Fault::Status(500), Fault::Hang, Fault::Close] {
+        for fault in [
+            Fault::Status(500),
+            Fault::Hang,
+            Fault::Close,
+            Fault::Answer(503, br#"{"error":{"code":"MX_DEADLINE"}}"#.to_vec()),
+        ] {
             let fake = claimed().await;
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
@@ -1733,8 +1787,8 @@ mod tests {
                     assert!(took > TRY + LAST_TRY, "{took:?}");
                     assert!(took < TRY + LAST_TRY + Duration::from_secs(1), "{took:?}");
                 }
-                // The last broke off at once, and the API might still record it: waited out to its end.
-                Fault::Close => {
+                // A broken reply or unnamed server error leaves the last try uncertain.
+                Fault::Close | Fault::Status(500) => {
                     assert!((6..=16).contains(&calls), "{calls}");
                     assert!(
                         took > LAST_START - Duration::from_secs(2) + LAST_TRY,
