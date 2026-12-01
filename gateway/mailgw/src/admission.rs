@@ -131,6 +131,8 @@ pub enum Full {
     Total,
     Network,
     Address,
+    /// An operator's lever caps this network's connections lower (the MX mode).
+    Lever,
     /// The limits' lock is poisoned.
     Fault,
 }
@@ -283,6 +285,16 @@ impl Slot {
     }
     /// A place, or which cap refused it, decided under the one lock.
     pub fn try_take(limits: Arc<Mutex<Limits>>, ip: IpAddr, now: Instant) -> Result<Self, Full> {
+        Self::try_take_within(limits, ip, now, None)
+    }
+    /// The same, with at most `per_network` connections open from the address's network (IPv4 /24, IPv6 /48) when an
+    /// operator's lever says so: one past that is `Full::Lever`, decided under the same lock.
+    pub fn try_take_within(
+        limits: Arc<Mutex<Limits>>,
+        ip: IpAddr,
+        now: Instant,
+        per_network: Option<u32>,
+    ) -> Result<Self, Full> {
         let ip = ip.to_canonical();
         let block = network_block(ip);
         let Ok(mut l) = limits.lock() else {
@@ -304,8 +316,12 @@ impl Slot {
         if l.anonymous >= total {
             return Err(Full::Total);
         }
-        if l.blocks.get(&block).copied().unwrap_or(0) >= per_subnet {
+        let in_network = l.blocks.get(&block).copied().unwrap_or(0);
+        if in_network >= per_subnet {
             return Err(Full::Network);
+        }
+        if per_network.is_some_and(|most| in_network >= most) {
+            return Err(Full::Lever);
         }
         let (count, tls) = l
             .ips

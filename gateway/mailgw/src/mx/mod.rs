@@ -6,6 +6,7 @@ pub mod checks;
 pub mod config;
 #[cfg(test)]
 pub mod fake;
+pub mod levers;
 pub mod listen;
 pub mod ready;
 pub mod records;

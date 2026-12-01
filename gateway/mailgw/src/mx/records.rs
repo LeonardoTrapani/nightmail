@@ -591,8 +591,16 @@ impl Records {
             "log": log,
             "uptime_s": self.booted.elapsed().as_secs(),
             "clock_error_ms": null,
-            "config_version": null,
-            "config_age_s": null,
+            "config_version": now.config.version,
+            "config_age_s": now.config.age_s,
+            "config_ms": now.config.ms,
+            "config_reason": now.config.reason.map(Reason::as_str),
+            "config_stale": now.config.stale,
+            "levers": {
+                "drain": now.config.drain,
+                "networks": now.config.networks,
+                "domains": now.config.domains,
+            },
             "cert_days": cert_days,
         });
         let Value::Object(fields) = fields else {
@@ -618,6 +626,25 @@ pub struct Host {
     pub handshakes: u64,
     /// Used and the limit.
     pub auth_bytes: Option<(u64, u64)>,
+    pub config: Applied,
+}
+
+/// The levers' rules in force (levers.rs): counts only, never what a rule names.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Applied {
+    /// The API's version of them; none before the first answer.
+    pub version: Option<u64>,
+    /// Since the last pull that was applied started.
+    pub age_s: Option<u64>,
+    /// How long the last pull took.
+    pub ms: Option<u64>,
+    /// Why the last pull wasn't applied, while none since was.
+    pub reason: Option<Reason>,
+    /// No pull was applied for half a minute.
+    pub stale: bool,
+    pub drain: bool,
+    pub networks: usize,
+    pub domains: usize,
 }
 
 /// The resident memory of this process, where the system says.
@@ -1219,7 +1246,7 @@ mod tests {
                 }
             }
             "MX_HOST" => {
-                for name in ["budgets", "in_flight", "sampling"] {
+                for name in ["budgets", "in_flight", "sampling", "levers"] {
                     let (path, object) = nested(name);
                     assert_eq!(keys(object, &path), fields(&path));
                 }
@@ -1282,6 +1309,7 @@ mod tests {
             check_slots: 0,
             handshakes: 0,
             auth_bytes: None,
+            config: Applied::default(),
         }
     }
 
@@ -1644,18 +1672,7 @@ mod tests {
             SAMPLE_FIRST + 10
         );
         drop(kept);
-        records.host(
-            Host {
-                ready: true,
-                reasons: vec![],
-                connections: 0,
-                spool_bytes: 0,
-                check_slots: 0,
-                handshakes: 0,
-                auth_bytes: None,
-            },
-            false,
-        );
+        records.host(host(), false);
         let kept = records.kept.lock().unwrap();
         let host = kept.last().unwrap();
         let (mut refused, mut out) = (0, 0);

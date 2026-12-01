@@ -2,6 +2,7 @@
 use super::{
     api::{Api, Commit, Headers, Host, Verdict, Verdicts, place},
     checks::{Checked, Checks, Mail},
+    levers::Levers,
     listen::UNAVAILABLE,
     ready::Ready,
     records::{Envelope, Held, MessageLog, Records, SessionLog, Took, Written, ms},
@@ -81,6 +82,8 @@ pub struct Server {
     pub networks: Networks,
     pub connections: Arc<Mutex<admission::Limits>>,
     pub records: Arc<Records>,
+    /// An operator's rules, pulled from the API.
+    pub levers: Levers,
 }
 
 /// The messages in progress, by the address they come from.
@@ -331,9 +334,12 @@ async fn session(
         }
         let mut src = &buffer[..read];
         loop {
-            if message.is_none() && (messages == MESSAGES || *stop.borrow()) {
+            // A drained server finishes the messages whose body has started, and takes no new transaction.
+            let drained = message.is_none() && server.levers.drained();
+            if message.is_none() && (messages == MESSAGES || *stop.borrow() || drained) {
                 let reason = match *stop.borrow() {
                     true => Reason::Draining,
+                    false if drained => Reason::LeverDrain,
                     false => Reason::MessageLimit,
                 };
                 let answer = Answer::of(Stage::Command, reason, UNAVAILABLE);
@@ -497,11 +503,15 @@ async fn session(
 }
 
 impl Server {
-    /// Whether a recipient's host is claimed; for good no when the API can't record the address at all.
+    /// Whether a recipient's host is claimed; for good no when the API can't record the address at all. A domain an
+    /// operator deferred is answered for now before the host is looked up or its answer remembered.
     async fn recipient(&self, address: &str, from: IpAddr) -> Result<Host, Reason> {
         let host = address.rsplit_once('@').map_or("", |(_, host)| host);
         if !recordable(address) {
             return Err(Reason::RcptUnrecordable);
+        }
+        if self.levers.now().deferred(host) {
+            return Ok(Host::Unknown(Reason::LeverDomain));
         }
         Ok(self.api.host(host, from).await)
     }
@@ -959,6 +969,8 @@ pub mod tests {
         pub tls: bool,
         /// The log writer MX_HOST reports on.
         pub sink: Option<&'static Sink>,
+        /// A or B, for the levers and the records.
+        pub slot: Option<&'static str>,
     }
     impl Default for Settings {
         fn default() -> Self {
@@ -978,6 +990,7 @@ pub mod tests {
                 },
                 tls: false,
                 sink: None,
+                slot: None,
             }
         }
     }
@@ -1025,7 +1038,7 @@ pub mod tests {
             let api = FakeApi::start(Some(&store)).await;
             api.claim(HOST);
             let records = Arc::new(Records::new(
-                None,
+                settings.slot.map(Into::into),
                 Budgets {
                     connections: settings.caps.total,
                     spool_bytes: settings.spool,
@@ -1056,6 +1069,7 @@ pub mod tests {
                 networks: Networks::new(settings.network.unwrap_or(settings.spool / 4)),
                 connections: Arc::new(Mutex::new(admission::Limits::new(settings.caps))),
                 records,
+                levers: Levers::new(settings.slot.map(Into::into)),
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1307,7 +1321,7 @@ pub mod tests {
         reply.strip_prefix("250 2.0.0 Ok: ")
     }
     /// A message as it goes over the wire, with its end.
-    fn stuffed(body: &[u8]) -> Vec<u8> {
+    pub fn stuffed(body: &[u8]) -> Vec<u8> {
         let mut wire = vec![];
         let mut line_start = true;
         for (i, &b) in body.iter().enumerate() {
@@ -2392,6 +2406,30 @@ pub mod tests {
         assert_eq!(lab.api.host.calls(), 1);
         lab.holds(&[refusal]);
     }
+    /// A domain an operator deferred is answered for now before its host is looked up or a remembered answer is used, and
+    /// counted under its reason, until the deferral expires.
+    #[tokio::test]
+    async fn a_deferred_domain_is_answered_for_now_until_its_deferral_expires() {
+        let lab = Lab::start().await;
+        // Its host is looked up and remembered as claimed.
+        lab.delivers().await;
+        let looked = lab.api.host.calls();
+        let rule = json!({"kind": "domain", "domain": "example.net"});
+        lab.api.levers(1, &[(rule, Duration::from_secs(60))]);
+        assert_eq!(lab.server.levers.pull(&lab.server.api, true).await, Ok(1));
+        let mut client = lab.open().await;
+        assert_eq!(client.envelope(&[TO]).await, Err(LOOKUP_LATER.into()));
+        let under = client.say("RCPT TO:<b@in.t1.example.net>").await;
+        assert_eq!(under, LOOKUP_LATER);
+        assert_eq!(lab.api.host.calls(), looked);
+        let deferred = sum(&minutes(&lab), "replies", "rcpt/451:lever_domain:written");
+        assert_eq!(deferred, 2);
+        // Over, also while the API can't be reached: looked up as before, and delivered.
+        lab.api.config.always(Fault::Status(503));
+        pass(Duration::from_secs(60)).await;
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
     #[test]
     fn a_recordable_recipient_has_the_shape_the_api_takes() {
         for address in [
@@ -2744,6 +2782,7 @@ pub mod tests {
                 check_slots: 0,
                 handshakes: 0,
                 auth_bytes: None,
+                config: Default::default(),
             },
             false,
         );

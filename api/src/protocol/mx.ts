@@ -1,7 +1,8 @@
 /** Private RPC for our own inbound mail server. No OpenAPI/MCP registration. The server has already written the message to
  * staging/<id> in the pool's receiving bucket; this records it as an SES receipt is recorded. The caller names no
  * workspace, bucket or topic: they come from the pool's own row and from the recipients' claims. Before that it asks
- * whether a recipient's host is claimed and, for a host that wants it, whether the message would be dropped. */
+ * whether a recipient's host is claimed and, for a host that wants it, whether the message would be dropped. Every few
+ * seconds it also pulls the levers' rules (protocol/mx-config.ts). */
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -16,6 +17,7 @@ import { storageBinding } from '../mailbox/ingest/input.js';
 import { mailboxS3, STAGING_PREFIX } from '../mailbox/setup.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { mxLane } from './admission.js';
+import { CONFIG_SCOPE, CONFIG_SIGNATURE, configPull, configSignature, leverConfig } from './mx-config.js';
 
 const loadS3 = lazyModule(() => import('@aws-sdk/client-s3'));
 const bad = () => new ApiError(403, 'PROTOCOL_DENIED', 'Protocol access denied.');
@@ -51,7 +53,7 @@ const commit = z.object({
   helo: text(255),
   tls: z.boolean(),
 });
-const rpc = z.discriminatedUnion('op', [host, drops, commit]);
+const rpc = z.discriminatedUnion('op', [host, drops, commit, configPull]);
 const hostOf = (address: string) => address.split('@')[1]!;
 
 /** Whether any workspace has any claim on the name: the owners route() holds mail for (mailbox/ingest/receipts.ts), in any
@@ -129,8 +131,13 @@ export function registerMxInbound(app: App) {
     if (content !== c.req.header('x-bane-content')) throw bad();
     const q = rpc.safeParse(JSON.parse(raw));
     if (!q.success) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
-    const p = q.data, name = (p.op === 'host' ? p.host : hostOf(p.recipients[0]!)).toLowerCase();
+    const p = q.data, name = (p.op === 'host' ? p.host : p.op === 'config' ? CONFIG_SCOPE : hostOf(p.recipients[0]!)).toLowerCase();
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
+    // The levers' rules (protocol/mx-config.ts), signed over this very request.
+    if (p.op === 'config') {
+      const answer = JSON.stringify(await leverConfig(runtime.db, p));
+      return c.body(answer, 200, { 'content-type': 'application/json', [CONFIG_SIGNATURE]: configSignature(on.token, c.req.header('x-bane-timestamp')!, content, answer) });
+    }
     return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, caller));
   });
 }

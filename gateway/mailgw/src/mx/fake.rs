@@ -1,6 +1,6 @@
 //! In-process stand-ins for the object store (S3's PutObject and HeadObject) and for `POST /internal/v1/mx`, which fail
 //! on request. Each operation has a [`Script`]: what happens to its next calls, then to every later one.
-use super::api::PATH;
+use super::api::{CONFIG_SCOPE, CONFIG_SIGNATURE, PATH};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -332,6 +332,10 @@ pub struct FakeApi {
     pub host: Script,
     pub drops: Script,
     pub commit: Script,
+    /// The pulls of the levers' rules.
+    pub config: Script,
+    levers: Levers,
+    replay: Arc<AtomicBool>,
     claimed: Arc<Mutex<HashSet<String>>>,
     asked: Arc<Mutex<HashSet<String>>>,
     dropped: Arc<Mutex<HashSet<String>>>,
@@ -339,6 +343,8 @@ pub struct FakeApi {
     refused: Log,
     server: Server,
 }
+/// The levers' version and rules, each with its expiry.
+type Levers = Arc<Mutex<(u64, Vec<(Value, tokio::time::Instant)>)>>;
 /// The recorded messages by ID, with the hex SHA-256 of the body that recorded each.
 type Commits = Arc<Mutex<HashMap<String, (Value, String)>>>;
 impl FakeApi {
@@ -346,7 +352,10 @@ impl FakeApi {
     /// the API does.
     pub async fn start(store: Option<&FakeStore>) -> Self {
         let (host, commit) = (Script::default(), Script::default());
-        let drops = Script::default();
+        let (drops, config) = (Script::default(), Script::default());
+        let levers = Levers::default();
+        let replay = Arc::<AtomicBool>::default();
+        let last = Arc::<Mutex<Option<(Vec<u8>, String)>>>::default();
         let claimed = Arc::<Mutex<HashSet<String>>>::default();
         let asked = Arc::<Mutex<HashSet<String>>>::default();
         let dropped = Arc::<Mutex<HashSet<String>>>::default();
@@ -356,11 +365,44 @@ impl FakeApi {
             let (host, commit, claimed) = (host.clone(), commit.clone(), claimed.clone());
             let (drops, asked, dropped) = (drops.clone(), asked.clone(), dropped.clone());
             let (commits, refused) = (commits.clone(), refused.clone());
+            let (config, levers, replay) = (config.clone(), levers.clone(), replay.clone());
             move |request: &Request| {
                 let body = match check_signed(request) {
                     Ok(body) => body,
                     Err(why) => return refuse(&refused, 403, why),
                 };
+                if body["op"] == "config" {
+                    if let Err(why) = check_config(&body) {
+                        return refuse(&refused, 422, why);
+                    }
+                    // What is left of each rule's time, as the API reads it from its expiry: none once it is over.
+                    let (version, rules) = levers.lock().unwrap().clone();
+                    let rules: Vec<_> = rules
+                        .into_iter()
+                        .filter_map(|(mut rule, until)| {
+                            let left = until.checked_duration_since(tokio::time::Instant::now())?;
+                            rule["expiresInMs"] = json!(left.as_millis() as u64);
+                            Some(rule)
+                        })
+                        .collect();
+                    let answer = json!({"version":version,"slot":body["slot"],"nonce":body["nonce"],"rules":rules});
+                    let answer = answer.to_string().into_bytes();
+                    let signature = config_signature(request, &answer);
+                    // Replaying: the answer to an earlier request, as it was signed then.
+                    let mut last = last.lock().unwrap();
+                    let (answer, signature) = match (replay.load(Relaxed), last.clone()) {
+                        (true, Some(earlier)) => earlier,
+                        _ => (answer, signature),
+                    };
+                    *last = Some((answer.clone(), signature.clone()));
+                    let apply: Apply = Box::new(move |_| Reply {
+                        status: 200,
+                        headers: format!("{CONFIG_SIGNATURE}: {signature}\r\n"),
+                        length: answer.len(),
+                        body: answer,
+                    });
+                    return (config.call(&request.body), apply);
+                }
                 let hosts = claimed.lock().unwrap().clone();
                 if body["op"] == "host" {
                     let name = body["host"].as_str().unwrap_or_default();
@@ -421,6 +463,9 @@ impl FakeApi {
             host,
             drops,
             commit,
+            config,
+            levers,
+            replay,
             claimed,
             asked,
             dropped,
@@ -428,6 +473,24 @@ impl FakeApi {
             refused,
             server,
         }
+    }
+    /// The levers' rules from now on, under this version: each as the API words it, for this long from now.
+    pub fn levers(&self, version: u64, rules: &[(Value, Duration)]) {
+        let now = tokio::time::Instant::now();
+        let rules = rules.iter().map(|(rule, time)| (rule.clone(), now + *time));
+        *self.levers.lock().unwrap() = (version, rules.collect());
+    }
+    /// Answers every pull from now on with the answer to the one before, signed as it was.
+    pub fn replay(&self) {
+        self.replay.store(true, Relaxed);
+    }
+    /// What each pull told the API, in order.
+    pub fn pulls(&self) -> Vec<Value> {
+        let bodies = self.config.bodies();
+        bodies
+            .iter()
+            .map(|body| serde_json::from_slice(body).unwrap())
+            .collect()
     }
     pub fn claim(&self, host: &str) {
         self.claimed.lock().unwrap().insert(host.to_owned());
@@ -514,12 +577,36 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
     let host = match body["op"].as_str() {
         Some("host") => body["host"].as_str().unwrap_or_default().to_owned(),
         Some("commit" | "drops") => host_of(recipients(&body).next().unwrap_or_default()),
+        Some("config") => CONFIG_SCOPE.to_owned(),
         _ => return Err("an unknown operation"),
     };
     if scope != hex::encode(Sha256::digest(host.to_ascii_lowercase())) {
         return Err("a scope that isn't the host's");
     }
     Ok(body)
+}
+/// The API's signature of its answer to a pull: over the request's time and body, and the answer.
+fn config_signature(request: &Request, answer: &[u8]) -> String {
+    let header = |name: &str| request.headers.get(name).cloned().unwrap_or_default();
+    let (at, content) = (header("x-bane-timestamp"), header("x-bane-content"));
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+    let answered = hex::encode(Sha256::digest(answer));
+    mac.update(format!("MXCONFIG\n{at}\n{content}\n{answered}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+fn check_config(body: &Value) -> Result<(), &'static str> {
+    let slot = &body["slot"];
+    let nonce = body["nonce"].as_str().unwrap_or_default();
+    let hex = nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let known = (slot.is_null() || slot == "A" || slot == "B")
+        && (body["applied"].is_null() || body["applied"].is_u64())
+        && body["ready"].is_boolean()
+        && body["drained"].is_boolean()
+        && body.as_object().unwrap().len() == 6;
+    (hex && known).then_some(()).ok_or("not the agreed pull")
 }
 fn check_commit(body: &Value) -> Result<(), &'static str> {
     let id = body["id"].as_str().and_then(|id| id.strip_prefix("mx-"));

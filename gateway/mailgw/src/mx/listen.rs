@@ -3,6 +3,7 @@ use super::{
     api::Api,
     checks::Checks,
     config::Config,
+    levers::Levers,
     ready::{Dependency, Ready},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
     session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
@@ -106,6 +107,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         handshakes: HANDSHAKES,
     };
     let sink = Some(Sink::global());
+    let levers = Levers::new(config.slot.clone());
     let records = Arc::new(Records::new(
         config.slot,
         budgets,
@@ -140,6 +142,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
             paced: false,
         }))),
         records,
+        levers,
     };
     Ok((server, listener, health))
 }
@@ -170,7 +173,9 @@ pub async fn serve(
             loop {
                 tick.tick().await;
                 let stopping = *stop.borrow();
-                let ready = server.ready.ready() && !stopping;
+                // A drained server fails its health check, so the load balancer sends it nothing new; once the drain ends
+                // it takes mail again only if its own probes are green.
+                let ready = server.ready.ready() && !stopping && !server.levers.drained();
                 healthy.send_replace(ready);
                 let due =
                     reported.is_none_or(|(was, at)| was != ready || at.elapsed() >= HOST_EVERY);
@@ -180,6 +185,11 @@ pub async fn serve(
                 }
             }
         }
+    });
+    // The levers' rules, every few seconds: nothing that answers SMTP waits for them.
+    background.spawn({
+        let server = server.clone();
+        async move { server.levers.run(&server.api, &server.ready).await }
     });
     for dependency in [
         Dependency::Lookup,
@@ -265,17 +275,23 @@ pub async fn serve(
     server.records.flush(FLUSH).await;
     Ok(())
 }
-/// A place for a connection, or why there is none.
+/// A place for a connection, or why there is none. One snapshot of the levers' rules decides both of theirs.
 fn admit(server: &Server, peer: SocketAddr) -> Result<Slot, Reason> {
+    let levers = server.levers.now();
+    if levers.drained() {
+        return Err(Reason::LeverDrain);
+    }
     if !server.ready.ready() {
         return Err(Reason::OutOfService);
     }
     let connections = server.connections.clone();
+    let most = levers.connections(peer.ip());
     // Decided under the one lock, so that a connection ending meanwhile can't make it look like a fault.
-    Slot::try_take(connections, peer.ip(), Instant::now()).map_err(|full| match full {
+    Slot::try_take_within(connections, peer.ip(), Instant::now(), most).map_err(|full| match full {
         Full::Total => Reason::ConnGlobal,
         Full::Network => Reason::ConnNet,
         Full::Address => Reason::ConnIp,
+        Full::Lever => Reason::LeverNetwork,
         Full::Fault => Reason::AdmissionFault,
     })
 }
@@ -298,6 +314,9 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
     if stopping {
         reasons.push("draining");
     }
+    if server.levers.drained() {
+        reasons.push("drained");
+    }
     let budgets = server.records.budgets;
     let used = |limit: usize, free: usize| limit.saturating_sub(free) as u64;
     let open = server.connections.lock().map_or(0, |limits| limits.open());
@@ -310,6 +329,7 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
             check_slots: used(budgets.check_slots, server.scans.available_permits()),
             handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
             auth_bytes: server.checks.auth_bytes(),
+            config: server.levers.applied(),
         },
         last,
     );
@@ -323,11 +343,12 @@ fn report(ended: Result<(), tokio::task::JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, until},
+        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, until, within},
         ready,
         scan::tests::Fakes,
         session::tests::{
-            Client, HOST, LATER, Lab, REFUSED, Settings, TO, accepted, health, healthy, pass, sent,
+            BODY, Client, HOST, LATER, Lab, REFUSED, Settings, TO, accepted, health, healthy, pass,
+            sent, stuffed,
         },
         store,
     };
@@ -346,6 +367,20 @@ mod tests {
             ..Settings::default()
         })
         .await
+    }
+
+    /// The API gives these rules from now on, under this version, and the server has them at once.
+    async fn levers(lab: &Lab, version: u64, rules: &[(serde_json::Value, Duration)]) {
+        lab.api.levers(version, rules);
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Ok(version));
+    }
+    fn closed_for(lab: &Lab, reason: &str) -> usize {
+        let sessions = lab.records("MX_SESSION");
+        sessions
+            .iter()
+            .filter(|s| s["close_reason"] == reason)
+            .count()
     }
 
     /// A server built from a complete configuration as `run` builds it, on fakes of everything it uses.
@@ -599,6 +634,31 @@ mod tests {
         assert!(reasons.contains_key(&Reason::ConnIp), "{reasons:?}");
         assert_eq!(reasons.get(&Reason::AdmissionFault), None, "{reasons:?}");
     }
+    /// An operator's cap on a network refuses its new connections past it, leaves the connections already open and
+    /// other networks alone, and ends at its expiry.
+    #[tokio::test]
+    async fn a_network_lever_caps_its_new_connections_until_it_expires() {
+        let lab = Lab::start().await;
+        let mut first = lab.open().await;
+        let cap =
+            serde_json::json!({"kind": "network", "network": "127.0.0.0/24", "connections": 1});
+        levers(&lab, 1, &[(cap, Duration::from_secs(60))]).await;
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        until(|| closed_for(&lab, "lever_network") == 1).await;
+        let other = admit(&lab.server, "192.0.2.7:25".parse().unwrap());
+        assert!(other.is_ok());
+        drop(other);
+        let ours = admit(&lab.server, "127.0.0.9:25".parse().unwrap());
+        assert_eq!(ours.err(), Some(Reason::LeverNetwork));
+        first.envelope(&[TO]).await.unwrap();
+        let reply = first.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        // Over, also while the API can't be reached.
+        lab.api.config.always(Fault::Status(503));
+        pass(Duration::from_secs(60)).await;
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
     /// The last MX_HOST comes after every session has ended, refusals still being written included, so its counts are
     /// final.
     #[tokio::test]
@@ -658,7 +718,6 @@ mod tests {
             "probe_age_s",
             "probe_ms",
             "clock_error_ms",
-            "config_version",
             "cert_days",
         ] {
             assert!(first[unknown].is_null(), "{unknown}");
@@ -719,6 +778,147 @@ mod tests {
             }
         }
         lab.holds(&[]);
+    }
+    /// A drained server fails its health check and refuses new connections and new transactions, and still answers the
+    /// message whose body has started; then it closes that connection for now. Its pulls tell the API it is drained.
+    #[tokio::test]
+    async fn a_drained_server_finishes_the_message_in_progress_and_takes_nothing_new() {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        lab.healthy("200").await;
+        let mut sending = lab.open().await;
+        sending.envelope(&[TO]).await.unwrap();
+        sending.begin().await;
+        let mut idle = lab.open().await;
+        let drain = serde_json::json!({"kind": "drain", "slot": "A"});
+        levers(&lab, 1, &[(drain, Duration::from_secs(600))]).await;
+        within(lab.healthy("503")).await;
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        sending.send(&stuffed(BODY)).await;
+        let reply = sending.reply().await;
+        lab.arrived(&reply, BODY);
+        assert_eq!(sending.reply().await, REFUSED);
+        assert_eq!(idle.say("MAIL FROM:<s@example.org>").await, REFUSED);
+        drop((sending, idle));
+        until(|| closed_for(&lab, "lever_drain") == 3).await;
+        let drained = |lab: &Lab| {
+            let hosts = lab.records("MX_HOST");
+            hosts.iter().any(|h| {
+                h["reasons"] == serde_json::json!(["drained"]) && h["levers"]["drain"] == true
+            })
+        };
+        until(|| drained(&lab)).await;
+        assert_eq!(lab.server.levers.pull(&lab.server.api, true).await, Ok(1));
+        let told = lab.api.pulls().pop().unwrap();
+        let told = [&told["slot"], &told["drained"], &told["applied"]];
+        assert_eq!(serde_json::json!(told), serde_json::json!(["A", true, 1]));
+        lab.holds(&[]);
+    }
+    /// A drain ends at its expiry, and the server then takes mail again only once its own probes are green.
+    #[tokio::test]
+    async fn a_drain_ends_at_its_expiry_and_mail_resumes_only_on_green_probes() {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        let drain = serde_json::json!({"kind": "drain", "slot": "A"});
+        levers(&lab, 1, &[(drain, Duration::from_secs(60))]).await;
+        within(lab.healthy("503")).await;
+        // The API can't be reached from now on, so only the drain's own expiry ends it; and the store fails meanwhile.
+        lab.api.config.always(Fault::Status(503));
+        lab.store.put.always(Fault::Status(503));
+        lab.server.ready.fail(Dependency::Store);
+        pass(Duration::from_secs(60)).await;
+        assert!(!lab.server.levers.drained());
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        until(|| closed_for(&lab, "out_of_service") == 1).await;
+        assert_eq!(health(lab.health).await, "503");
+        lab.store.put.always(Fault::None);
+        within(fast(lab.healthy("200"))).await;
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
+    /// The rules in force stay while the API can't be reached or refuses the pull, each until it expires: an API that is
+    /// down only delays new rules.
+    #[tokio::test]
+    async fn the_rules_in_force_stay_while_the_api_is_down_until_they_expire() {
+        let lab = Lab::start().await;
+        let rule = serde_json::json!({"kind": "domain", "domain": "example.net"});
+        levers(&lab, 1, &[(rule, Duration::from_secs(60))]).await;
+        // The API has new rules, which the server can't get.
+        lab.api.levers(2, &[]);
+        for (fault, reason) in [
+            (Fault::Status(503), Reason::ConfigServerError),
+            (Fault::Close, Reason::ConfigTransport),
+            (Fault::Hang, Reason::ConfigTimeout),
+            (Fault::Status(401), Reason::ConfigDenied),
+        ] {
+            lab.api.config.always(fault);
+            let pulled = fast(lab.server.levers.pull(&lab.server.api, true)).await;
+            assert_eq!(pulled, Err(reason));
+            assert!(lab.server.levers.now().deferred(HOST));
+        }
+        assert_eq!(lab.deliver(BODY).await, "451 4.4.3 Try again later");
+        pass(Duration::from_secs(60)).await;
+        assert!(!lab.server.levers.now().deferred(HOST));
+        assert_eq!(lab.server.levers.now().version, Some(1));
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
+    /// Rules no pull has brought up to date for half a minute are stale: MX_HOST says so, with the version in force and
+    /// why the pulls failed, and says they are fresh again after the next pull.
+    #[tokio::test]
+    async fn rules_not_brought_up_to_date_for_half_a_minute_are_recorded_as_stale() {
+        let lab = Lab::start().await;
+        levers(&lab, 4, &[]).await;
+        lab.api.config.always(Fault::Status(503));
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Err(Reason::ConfigServerError));
+        pass(super::super::levers::STALE + Duration::from_secs(1)).await;
+        let stale = |lab: &Lab| {
+            let hosts = lab.records("MX_HOST");
+            hosts.into_iter().find(|h| h["config_stale"] == true)
+        };
+        until(|| stale(&lab).is_some()).await;
+        let host = stale(&lab).unwrap();
+        assert_eq!(host["config_version"], 4);
+        assert_eq!(host["config_reason"], "config_server_error");
+        assert!(host["config_age_s"].as_u64().unwrap() >= 30);
+        lab.api.config.always(Fault::None);
+        levers(&lab, 5, &[]).await;
+        let fresh = |lab: &Lab| {
+            let hosts = lab.records("MX_HOST");
+            let last = hosts.last().cloned().unwrap_or_default();
+            last["config_stale"] == false
+                && last["config_version"] == 5
+                && last["config_reason"].is_null()
+        };
+        until(|| fresh(&lab)).await;
+    }
+    /// An answer the API didn't sign for this very pull is not applied: one replayed from an earlier pull, or one without
+    /// a signature.
+    #[tokio::test]
+    async fn an_answer_not_signed_for_this_very_pull_is_not_applied() {
+        let lab = Lab::start().await;
+        levers(&lab, 1, &[]).await;
+        lab.api.replay();
+        let rule = serde_json::json!({"kind": "domain", "domain": "example.net"});
+        lab.api
+            .levers(2, &[(rule.clone(), Duration::from_secs(60))]);
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Err(Reason::ConfigSignature));
+        let unsigned =
+            serde_json::json!({"version": 3, "slot": null, "nonce": "0", "rules": [rule]});
+        let unsigned = Fault::Answer(200, unsigned.to_string().into_bytes());
+        lab.api.config.script([unsigned]);
+        let pulled = lab.server.levers.pull(&lab.server.api, true).await;
+        assert_eq!(pulled, Err(Reason::ConfigSignature));
+        assert_eq!(lab.server.levers.now().version, Some(1));
+        assert!(!lab.server.levers.now().deferred(HOST));
     }
     #[tokio::test]
     async fn health_follows_readiness() {

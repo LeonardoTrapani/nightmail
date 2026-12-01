@@ -112,7 +112,16 @@
     "clock_error_ms",
     "config_version",
     "config_age_s",
+    "config_ms",
+    "config_reason",
+    "config_stale",
+    "levers",
     "cert_days"
+  ],
+  "MX_HOST.levers": [
+    "drain",
+    "networks",
+    "domains"
   ],
   "MX_HOST.budgets": [
     "connections",

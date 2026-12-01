@@ -25,6 +25,11 @@ use tokio::{
 use zeroize::Zeroizing;
 
 pub const PATH: &str = "/internal/v1/mx";
+/// The scope every pull of the levers' rules is signed for. It has an '@', which no host has (a recipient's host follows
+/// its last '@'), so no lookup a sender can cause shares its admission lane.
+pub const CONFIG_SCOPE: &str = "@mx-config";
+/// The API's signature of its answer to a pull, over the request it answers and the answer's body.
+pub const CONFIG_SIGNATURE: &str = "x-bane-config-signature";
 const LOOKUP: Duration = Duration::from_secs(2);
 /// Lookups in flight at once, and from one client address. One more waits its turn for at most WAIT, then is answered
 /// "unknown".
@@ -121,6 +126,7 @@ enum Op {
     Lookup,
     Drops,
     Commit,
+    Config,
 }
 impl Op {
     /// Whether a refusal of this call with this status may name a code the server knows (`Answer::code`): the API's
@@ -166,6 +172,15 @@ impl Op {
                 CommitBadRequest,
                 CommitBadResponse,
                 CommitServerError,
+            ],
+            Op::Config => [
+                ConfigTimeout,
+                ConfigTransport,
+                ConfigDenied,
+                ConfigThrottled,
+                ConfigBadRequest,
+                ConfigBadResponse,
+                ConfigServerError,
             ],
         };
         if let Some(reason) = answer.code() {
@@ -273,6 +288,12 @@ fn hex_digest<S: Serializer>(digest: &[u8; 32], s: S) -> Result<S::Ok, S::Error>
 }
 fn milliseconds<S: Serializer>(date: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&date.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+/// What a request's signature covered: its time and the SHA-256 of its body, both as sent.
+struct Signed {
+    at: String,
+    content: String,
 }
 
 enum Answer {
@@ -399,6 +420,41 @@ impl Api {
         }
         answered
     }
+    /// The levers' rules (levers.rs): the answer's body, once the API's signature shows it answers this very request. A pull
+    /// says nothing about whether the API works for mail, so it never changes readiness.
+    pub async fn config(&self, body: &[u8]) -> Result<Vec<u8>, Reason> {
+        let cause = |answer| Err(Op::Config.cause(&answer));
+        let Some((request, signed)) = self.signed(CONFIG_SCOPE, body) else {
+            return cause(Answer::Nothing(Silence::Transport));
+        };
+        let until = Instant::now() + LOOKUP;
+        let mut answer = match timeout_at(until, request.send()).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return cause(Answer::Nothing(Silence::Transport)),
+            Err(_) => return cause(Answer::Nothing(Silence::Timeout)),
+        };
+        let status = answer.status().as_u16();
+        if status != 200 {
+            return cause(Answer::Http(status, vec![]));
+        }
+        let signature = answer.headers().get(CONFIG_SIGNATURE);
+        let signature = signature.and_then(|value| hex::decode(value.as_bytes()).ok());
+        let body = match timeout_at(until, read(&mut answer, ANSWER)).await {
+            Ok(Some(body)) => body,
+            Ok(None) => return cause(Answer::Nothing(Silence::Transport)),
+            Err(_) => return cause(Answer::Nothing(Silence::Timeout)),
+        };
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()) else {
+            return Err(Reason::ConfigSignature);
+        };
+        let answered = hex::encode(Sha256::digest(&body));
+        let Signed { at, content } = signed;
+        mac.update(format!("MXCONFIG\n{at}\n{content}\n{answered}").as_bytes());
+        match signature {
+            Some(signature) if mac.verify_slice(&signature).is_ok() => Ok(body),
+            _ => Err(Reason::ConfigSignature),
+        }
+    }
     /// Records a stored message: the number of receipts and holds that now exist for it, which is zero when the API
     /// answered that it recorded nothing. The API repeats its answer for a repeated ID, so a try whose answer was lost is
     /// sent again as it was.
@@ -505,11 +561,9 @@ impl Api {
             hosts.insert(name, (Instant::now(), host));
         }
     }
-    /// One signed call. The signature is as `remote.rs` makes it, for this path.
-    async fn call(&self, op: Op, scope: &str, body: &[u8], within: Duration) -> Answer {
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()) else {
-            return Answer::Nothing(Silence::Transport);
-        };
+    /// A request signed as `remote.rs` signs one, for this path, and what its signature covers.
+    fn signed(&self, scope: &str, body: &[u8]) -> Option<(reqwest::RequestBuilder, Signed)> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()).ok()?;
         let scope = hex::encode(Sha256::digest(scope));
         let content = hex::encode(Sha256::digest(body));
         let at = Utc::now().timestamp().to_string();
@@ -519,10 +573,17 @@ impl Api {
             .post(&self.url)
             .header("content-type", "application/json")
             .header("x-bane-scope", scope)
-            .header("x-bane-content", content)
-            .header("x-bane-timestamp", at)
+            .header("x-bane-content", &content)
+            .header("x-bane-timestamp", &at)
             .header("x-bane-signature", hex::encode(mac.finalize().into_bytes()))
             .body(body.to_vec());
+        Some((request, Signed { at, content }))
+    }
+    /// One signed call.
+    async fn call(&self, op: Op, scope: &str, body: &[u8], within: Duration) -> Answer {
+        let Some((request, _)) = self.signed(scope, body) else {
+            return Answer::Nothing(Silence::Transport);
+        };
         let until = Instant::now() + within;
         let mut answer = match timeout_at(until, request.send()).await {
             Ok(Ok(answer)) => answer,

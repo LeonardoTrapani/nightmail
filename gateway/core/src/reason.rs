@@ -79,6 +79,10 @@ reasons! {
     /// The server isn't ready: a dependency has failed for half a minute.
     OutOfService = "out_of_service",
     Draining = "draining",
+    /// An operator drained this server (a lever): it takes no new connection or transaction.
+    LeverDrain = "lever_drain",
+    /// An operator capped the new connections of the sender's network (a lever).
+    LeverNetwork = "lever_network",
     ConnGlobal = "conn_global",
     ConnIp = "conn_ip",
     ConnNet = "conn_net",
@@ -143,6 +147,8 @@ reasons! {
 
     // Temporary refusals.
     RcptLimit = "rcpt_limit",
+    /// An operator deferred mail for the recipient's domain (a lever).
+    LeverDomain = "lever_domain",
     TlsNotOffered = "tls_not_offered",
     TlsAlreadyActive = "tls_already_active",
     LookupSlotIp = "lookup_slot_ip",
@@ -220,6 +226,20 @@ reasons! {
     CommitBadRequest = "commit_bad_request",
     CommitBadResponse = "commit_bad_response",
     CommitServerError = "commit_server_error",
+    // Why a pull of the levers' rules wasn't applied: the rules in force stay until they expire.
+    ConfigTimeout = "config_timeout",
+    ConfigTransport = "config_transport",
+    ConfigDenied = "config_denied",
+    ConfigThrottled = "config_throttled",
+    ConfigBadRequest = "config_bad_request",
+    ConfigBadResponse = "config_bad_response",
+    ConfigServerError = "config_server_error",
+    /// The answer wasn't signed for this very request.
+    ConfigSignature = "config_signature",
+    /// Signed, but for another request or another slot.
+    ConfigMismatch = "config_mismatch",
+    /// Older than the rules in force.
+    ConfigVersionOld = "config_version_old",
 }
 
 impl Reason {
