@@ -3,7 +3,7 @@ import type { Ctx } from './types.js';
 
 // Content-Length is only an early rejection hint. Count the actual bytes before
 // handing any of them to JSON, Zod, or the atomic admission fast path.
-export async function boundRequestBody(c: Ctx, max = 12 * 1024 * 1024) {
+export async function boundRequestBody(c: Ctx, max = 12 * 1024 * 1024, signal?: AbortSignal) {
   const raw = c.req.raw;
   if (!raw.body || ['GET','HEAD','OPTIONS'].includes(raw.method) || c.get('boundedBody')) return;
   const tooLarge = () => new ApiError(413, 'REQUEST_TOO_LARGE', `Request exceeds the ${max / 1024} KiB limit.`);
@@ -11,9 +11,13 @@ export async function boundRequestBody(c: Ctx, max = 12 * 1024 * 1024) {
   const reader = raw.body.getReader();
   const chunks: Uint8Array[] = [];
   let block: Uint8Array | undefined, filled = 0, bytes = 0;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
+    if (signal?.aborted) { cancel(); throw signal.reason; }
     for (;;) {
       const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       bytes += value.byteLength;
       if (bytes > max) { void reader.cancel().catch(() => {}); throw tooLarge(); }
@@ -25,7 +29,10 @@ export async function boundRequestBody(c: Ctx, max = 12 * 1024 * 1024) {
         if (filled===block.length) { chunks.push(block); block=undefined; filled=0; }
       }
     }
-  } finally { reader.releaseLock(); }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
   if (block && filled) chunks.push(block.subarray(0,filled));
   c.req.raw = new Request(raw, { body: new ReadableStream({ start(controller) {
     for (const chunk of chunks) controller.enqueue(chunk);
