@@ -9,6 +9,12 @@ import { deriveEncryptionKey, loadConfig, migrationSettings } from './config.js'
 import { decrypt, reencryptWebhookSecrets } from './webhooks/crypto.js';
 import { ensureRegionSettings } from './ses/region-state.js';
 
+// Retain the explicit preflight for callers of the previous release. A database snapshot
+// cannot establish which ingress accepted existing mail or fence the next writer.
+if (process.argv.includes('--check-own-mx-cutover')) {
+  throw new Error('MX_READER_TRANSITION_UNSUPPORTED: This release cannot qualify an own-MX reader cutover or rollback. Keep the current reader and ingress for that population.');
+}
+
 const rotation = envNames('ROOT_SECRET').some(name => process.env[`PREVIOUS_${name}`]) || process.env.ENCRYPTION_KEY ? loadConfig(process.env) : null;
 const config = rotation ?? migrationSettings(process.env);
 

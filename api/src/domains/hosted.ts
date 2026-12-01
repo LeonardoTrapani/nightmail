@@ -209,6 +209,18 @@ export async function verifyHostedDomain(runtime: Runtime, a: Actor, domainId: s
   if ((await runtime.db.execute(followMxJob(a.workspaceId,sql`SELECT ${row.id}::text AS id,${row.token}::uuid AS token`))).rowCount || row.queued) a.wakeJobs=1;
   return derivedReadiness(row, runtime.config);
 }
+/** Called under the claim lock. A DNS or enable job may place new hosts, never move a retained
+ * host (including a primary row a re-add would take back) away from its staged receipts. */
+export async function receivingRegion(db: DbExecutor, wid: string, row: HostedDomain, config: Pick<Config,'mxInbound'>) {
+  if (!row.mx_host) return row.region;
+  if (!config.mxInbound) throw new ApiError(503,'MX_REGION_UNAVAILABLE','The own MX receiving region is not configured.',undefined,true);
+  const region=config.mxInbound.region;
+  const elsewhere=await db.execute(sql`SELECT FROM mailbox_domains WHERE workspace_id=${wid} AND (domain_id=${row.id} OR name=${row.name}) AND region<>${region} LIMIT 1`);
+  if (elsewhere.rowCount) throw new ApiError(503,'MX_REGION_TRANSITION','Retained receiving hosts must stay in their original ingress region.',undefined,true);
+  return region;
+}
+/** A check of a domain on our own MX hostname found its ownership TXT proof missing: counted, with no name. */
+const txtUnproved=()=>log('info',{code:'RECEIVING_MX_CHECK',reason:'txt_unproved'});
 /** A Hosted domain's own MX hostname (mailbox/dns.ts expectedMx), by its ID: null for Amazon SES, and always self-hosted. */
 export async function claimMxHost(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<string|null> {
   if (!runtime.config.multiTenant) return null;
@@ -252,9 +264,11 @@ export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinSc
   const shown=own?.status==='disabled' ? null : report.dns.find(r=>r.purpose==='receiving')?.name;
   report.receivingIssue=(established ? baneRecordIssue(established,row.name,ses,row.region,null) : null) ?? (shown && facts?.issue && facts.issue.host===shown ? facts.issue : null) ?? others.find(h=>h.issue)?.issue ?? null;
   if(row.receiving_host && report.receiving==='verified'){
-    const deadline=Math.min(proofUntil(row),proofTime(row.receiving_identity_at)+96*hour),blocking=deadline<=Date.now();
+    // Only legacy receiving has an SES identity deadline.
+    const identityAt=row.mx_host ? Infinity : proofTime(row.receiving_identity_at);
+    const deadline=Math.min(proofUntil(row),identityAt+96*hour),blocking=deadline<=Date.now();
     const stale=!!row.receiving_proof_missed_at || proofTime(row.receiving_proved_at)<Date.now()-24*hour;
-    if(stale || proofTime(row.receiving_identity_at)<Date.now()-48*hour){
+    if(stale || identityAt<Date.now()-48*hour){
       report.receivingIssue={code:stale?'proof_stale':'identity_stale',host:row.receiving_host,blocking,message:`${stale?'Recheck the ownership TXT record':'Recheck the SES domain identity'}. ${blocking?'New mail is held until verification succeeds.':`New mail will be held after ${new Date(deadline).toISOString()} if verification does not succeed.`}`};
       if(blocking)report.receiving='pending';
     }
@@ -278,9 +292,9 @@ export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinSc
 }
 const identityBinding = (row:Pick<HostedDomain,'name'|'region'|'connection'>,wid:string) => ({TenantName:claimTenantName(row.connection,wid), ResourceArn:`arn:aws:ses:${row.region}:${row.connection.aws_account_id}:identity/${row.name}`});
 
-// The caller holds the claim lock. Only a full identity check can change eligibility; an MX-only
-// observation may change routing but can never grant ownership or qualify an unverified SES identity.
-async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,ses:IdentityFacts['ses'],observation:DomainObservation|undefined,evidence:Pick<ClaimEvidence,'sending'|'sendingRevoked'|'identityVerified'|'proven'|'unavailable'|'definitive'>,dmarc=row.identity?.dmarc) {
+// The caller holds the claim lock. SES observations own the sending projection. On a pinned
+// claim only a DNS observation can move receiving; legacy receiving still checks the SES identity.
+async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,config:Pick<Config,'mxInbound'>,ses:IdentityFacts['ses'],observation:DomainObservation|undefined,evidence:Pick<ClaimEvidence,'sending'|'sendingRevoked'|'identityVerified'|'proven'|'unavailable'|'definitive'>,dmarc=row.identity?.dmarc) {
   const byo=row.connection.kind==='byo', established=establishedHost(row), seen=observation?.own;
   const ownRow=row.hosts.find(h=>h.own), others=row.hosts.filter(h=>!h.own);
   // Nightmail's MX is live at a host when it answers there, alone or beside another provider's (a backup MX while mail
@@ -315,21 +329,27 @@ async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,ses:Ide
     return {host:h.host,status:checkedHostStatus(h.status),lost_since:seed(h),live:allow(h,seenThere ? live(seenThere.mx) && !(seenThere.issue && refusedCodes.has(seenThere.issue.code)) : undefined)};
   };
   let input=[own,...others.map(evidenceFor)];
-  const regionReceives=row.claim_scope!=='account' && (byo || row.pool_receiving);
+  // A domain on our own MX hostname receives in our mail server's region, on its ownership proof alone (transitionClaim ownMx).
+  const ownMx=!!row.mx_host && !byo, sendingOnly=ownMx && evidence.sending!==undefined;
+  const regionReceives=!sendingOnly && row.claim_scope!=='account' && (byo || row.pool_receiving || ownMx);
   const transition=()=>{
-    const n=transitionClaim(row,{...evidence,regionReceives,byo},input);
     // The ownership grace preserves hosts still bound to their MX only. It cannot activate another host, revive a
     // disconnected claim, or overrule a negative SES observation.
-    if(!evidence.proven && evidence.identityVerified && !evidence.definitive && !evidence.unavailable && regionReceives && ['active','lost'].includes(row.receiving_state) && proofUntil(row)>Date.now()
-      && input.some(h=>h.status==='active' && h.live)) return transitionClaim(row,{...evidence,proven:true,regionReceives,byo},input.map(h=>({...h,live:h.status==='provisioning' ? false : h.live===undefined ? undefined : h.live && h.status==='active'})));
-    return n;
+    if(!evidence.proven && (evidence.identityVerified || ownMx) && !evidence.definitive && !evidence.unavailable && regionReceives && ['active','lost'].includes(row.receiving_state) && proofUntil(row)>Date.now()
+      && input.some(h=>h.status==='active' && h.live)) return transitionClaim(row,{...evidence,proven:true,regionReceives,byo,ownMx},input.map(h=>({...h,live:h.status==='provisioning' ? false : h.live===undefined ? undefined : h.live && h.status==='active'})));
+    const eligible=regionReceives && (!ownMx || evidence.proven || proofUntil(row)>Date.now());
+    return transitionClaim(row,{...evidence,regionReceives:eligible,byo,ownMx},input);
   };
   let next=transition();
-  const ref={name:row.name,token:row.token,connectionId:row.connection.id,workspaceId:wid,domainId:row.id,region:row.region};
+  const ref={name:row.name,token:row.token,connectionId:row.connection.id,workspaceId:wid,domainId:row.id,region:sendingOnly ? row.region : await receivingRegion(db,wid,row,config)};
   const apply=async()=>{
+    if (sendingOnly) {
+      // Preserve even a pending enable request while the independent DNS job runs.
+      return applyClaim(db,ref,next.claim,{...row.identity,ses,dmarc,proven:evidence.proven,mx:row.identity?.mx??null,note},null);
+    }
     // Managed sending identities confer no receiving rights (including Virginia). Only a
     // separately reviewed receiving binding may change that projection in phase 2.
-    if (row.connection.legacy===false) return applyClaim(db,ref,next.claim,{ses,dmarc,proven:evidence.proven,mx:row.identity?.mx??null,note,imported:row.identity?.imported,adopted:row.identity?.adopted},null);
+    if (row.connection.legacy===false && !ownMx) return applyClaim(db,ref,next.claim,{ses,dmarc,proven:evidence.proven,mx:row.identity?.mx??null,note,imported:row.identity?.imported,adopted:row.identity?.adopted},null);
     const mx=next.claim.receiving_state==='lost' ? row.identity?.mx ?? null : seen?.mx ?? row.identity?.mx ?? null;
     const writes:HostWrite[]=input.map((h,i)=>{
       const at=i===0 ? ownRow : others[i-1];
@@ -361,6 +381,7 @@ async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,ses:Ide
   // owners are told once (an identity that SES revoked or lost is another story, and has no email).
   if (row.sending_state==='lost' && next.claim.sending_state==='pending' && !evidence.definitive && !evidence.unavailable && !evidence.sendingRevoked)
     await (await wrapModuleLoad(() => import('../auth/notices.js'))).domainUnverified(db,wid,{id:row.id,name:row.name,lostSince:row.lost_since ? String(row.lost_since) : null});
+  if (sendingOnly) return {...row,sending_state:next.claim.sending_state,lost_since:next.claim.lost_since};
   if (row.connection.legacy===false) return next.claim;
   if (byo && (next.claim.receiving_host!==row.receiving_host || next.hosts.some((s,i)=>s.status==='provisioning' || hostRoutes(s.status)!==hostRoutes(input[i]!.status)))) await (await wrapModuleLoad(() => import('../mailbox/setup.js'))).queueReconcile(db,wid,row.region);
   return next.claim;
@@ -554,14 +575,21 @@ export function recheckJob(wid: string, source: SQL, mode:'manual'|'dashboard'|'
     ${mode==='dashboard' ? sql`AND jobs.created_at<=clock_timestamp()-interval '20 seconds'
       AND NOT (${deniedFailure} AND coalesce((jobs.payload->>'deniedRestart')::bigint,0)>${nowMs}-${DENIED_RESTART_MS}::bigint)` : sql``} RETURNING id`;
 }
+// The first domain check may establish a host directly from its published TXT and MX.
+// Once the owner has removed every host, neither a sending poll nor the sweep turns it back on.
+const checkPinnedMx = (row: HostedDomain) => !!row.mx_host && row.claim_scope!=='account'
+  && (!row.hosts.length || row.hosts.some(h=>!hostRemoved(h.status)));
 export const domainVerify: JobHandler = async (runtime,payload,job) => {
   if (!runtime.config.multiTenant || typeof payload.domainId!=='string') return;
   // A cutover job can arrive at the old consumer. Keep it pending, without consuming a retry or touching SES.
   if (payload.platformAccount && payload.platformAccount!==runtime.config.platformAccount) throw new JobDeferred(new Date(Date.now()+60_000).toISOString(),payload);
   const row=await hostedDomain(runtime.db,job.workspaceId,payload.domainId);
   if (!row || row.token!==payload.token || row.expired) return; // Deleted, reclaimed, disconnected or awaiting expiry cleanup.
+  if (payload.senderRecheck && (!row.mx_host || !sends(row))) return; // The scheduled sender may no longer be eligible.
   if (row.identity?.builtin) return; // Proven by its parent identity (builtin-domain.ts), never by DNS of its own.
   assertSharedAccount(runtime,row.connection);
+  // Receiving has its own DNS job: even a refused or throttled sending-identity check cannot hold it up.
+  if (checkPinnedMx(row)) await runtime.db.execute(followMxJob(job.workspaceId,sql`SELECT ${row.id}::text AS id,${row.token}::uuid AS token`));
   // Only previously proven claims keep polling beyond 72 hours (including recovery after lost proof).
   const poll=Number(payload.poll ?? 0);
   const {dashboard,deniedSince,deniedRestart,...background}=payload;
@@ -613,7 +641,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
     catch (e) {
       const ses=row.identity?.ses,reset=row.connection.kind==='shared' && !row.identity?.adopted && !row.identity?.imported && !ses?.VerifiedForSendingStatus &&
         (!ses?.VerificationStatus || ['PENDING','NOT_STARTED'].includes(ses.VerificationStatus)) && (!ses?.DkimAttributes?.Status || ses.DkimAttributes.Status==='NOT_STARTED');
-      if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND' || row.identity && !reset) throw e;
+      if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND' || payload.senderRecheck || row.identity && !reset) throw e;
     }
     // Recover an interrupted create, including a lost create acknowledgement before feedback forwarding was disabled.
     if (!identity || (!row.identity && identity.FeedbackForwardingStatus === true && ownsIdentity(identity,row.token))) {
@@ -651,8 +679,8 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
         // A newer MX observation, or an operator re-attestation made while SES was read, wins over this read.
         if (current.receiving_host!==row.receiving_host || current.identity.adopted.fingerprint!==row.identity!.adopted!.fingerprint) defer(5000);
         const attested=verified && sends(current);
-        await db.execute(sql`UPDATE domain_claims SET ${observeProof(attested)},receiving_identity_at=CASE WHEN ${verified} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${current.connection.id}`);
-        await saveObservation(db,current,job.workspaceId,ses,observation,{sending:attested,sendingRevoked:!verified,identityVerified:verified,proven:attested},dmarc);
+        if (!current.mx_host) await db.execute(sql`UPDATE domain_claims SET ${observeProof(attested)},receiving_identity_at=CASE WHEN ${verified} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${current.connection.id}`);
+        await saveObservation(db,current,job.workspaceId,runtime.config,ses,observation,{sending:attested,sendingRevoked:!verified,identityVerified:verified,proven:attested},dmarc);
       });
       return;
     }
@@ -666,7 +694,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
     const dkimSuccess=identity.DkimAttributes?.Status==='SUCCESS';
     const checkHostedTxt=row.check_txt || dkimSuccess || row.identity?.proven || sends(row) || row.receiving_host!==null;
     const [positive,dmarc,observation,upgrade]=await Promise.all([shared ? (checkHostedTxt ? ownershipTxt(row.name,row.token) : false) : identityVerified,tryObserveDmarc(row.name,identity.MailFromAttributes?.MailFromDomain),
-      scopedImport || row.connection.legacy===false ? undefined : receivingMx(runtime.db,row,job.workspaceId),scopedImport ? ownershipTxt(row.name,row.token).catch(()=>false) : false]); // Optional ownership lookup never blocks applying SES's sending evidence.
+      scopedImport || row.mx_host || row.connection.legacy===false ? undefined : receivingMx(runtime.db,row,job.workspaceId),scopedImport ? ownershipTxt(row.name,row.token).catch(()=>false) : false]); // Optional ownership lookup never blocks applying SES's sending evidence.
     const report=readiness(row,row.mx_host,identity,claimProof(row,positive));
     // The identity binds to the workspace tenant, which the tenant job owns; a verified domain waits for it here.
     if (shared && report.ready && row.connection.tenant_state!=='ready') {
@@ -700,8 +728,8 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
           if (trusted && !await exclusive()) defer(5000);
         }
       }
-      await db.execute(sql`UPDATE domain_claims SET ${observeProof(positive)}, receiving_identity_at=CASE WHEN ${current.connection.legacy===false} THEN receiving_identity_at WHEN ${identityVerified} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${current.connection.id}`);
-      return saveObservation(db,current,job.workspaceId,sesFacts(identity),observation,{sending:report.ready,sendingRevoked:current.identity?.imported && !report.ready,identityVerified,proven:positive},dmarc);
+      if (!current.mx_host) await db.execute(sql`UPDATE domain_claims SET ${observeProof(positive)}, receiving_identity_at=CASE WHEN ${current.connection.legacy===false} THEN receiving_identity_at WHEN ${identityVerified} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${current.connection.id}`);
+      return saveObservation(db,current,job.workspaceId,runtime.config,sesFacts(identity),observation,{sending:report.ready,sendingRevoked:current.identity?.imported && !report.ready,identityVerified,proven:positive},dmarc);
     });
     // A domain that has never had a DMARC answer (the resolver failed) retries soon, after its verification has committed.
     if (outcome && dmarc===undefined && row.identity?.dmarc===undefined) throw dnsUnavailable();
@@ -720,7 +748,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
         assertSharedAccount(runtime,current.connection);
         const ses=current.identity?.ses ?? {VerificationStatus:'PENDING'};
         const reset:IdentityFacts['ses']={...ses,VerificationStatus:'PENDING',VerifiedForSendingStatus:false,DkimAttributes:ses.DkimAttributes && {...ses.DkimAttributes,Status:'NOT_STARTED',SigningEnabled:false},MailFromAttributes:undefined};
-        await saveObservation(db,current,job.workspaceId,reset,undefined,{sending:false,identityVerified:false,proven:false,unavailable:e.code==='DOMAIN_UNAVAILABLE',definitive:true});
+        await saveObservation(db,current,job.workspaceId,runtime.config,reset,undefined,{sending:false,identityVerified:false,proven:false,unavailable:e.code==='DOMAIN_UNAVAILABLE',definitive:true});
       });
       if (e.code==='DOMAIN_UNAVAILABLE') return;
     } else if (e instanceof ApiError && e.code==='DOMAIN_DNS_UNAVAILABLE') {
@@ -733,18 +761,20 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
 export const domainMx:JobHandler=async(runtime,payload,job)=>{
   if (!runtime.config.multiTenant || typeof payload.domainId!=='string') return;
   const row=await hostedDomain(runtime.db,job.workspaceId,payload.domainId);
-  if (!row?.identity || row.token!==payload.token || row.identity.builtin) return;
+  // A domain on our own MX hostname is checked whether or not it has an SES identity; every other needs one.
+  if (!row || (!row.identity && !row.mx_host) || row.token!==payload.token || row.expired || row.identity?.builtin) return;
   assertSharedAccount(runtime,row.connection);
-  const checkReceiving=row.connection.legacy!==false && row.receiving_state!=='off';
+  const checkReceiving=row.mx_host ? checkPinnedMx(row) : row.connection.legacy!==false && row.receiving_state!=='off';
   // undefined preserves the locked row's last observation and its original expiry.
   // A definitive missing/invalid/ambiguous answer must still replace it.
   // An adopted claim never publishes an ownership TXT: its proof is the operator's attestation, renewed by domain.verify.
-  const [observation,dmarc,proof]=await Promise.all([checkReceiving ? receivingMx(runtime.db,row,job.workspaceId) : undefined,tryObserveDmarc(row.name,row.identity.ses.MailFromAttributes?.MailFromDomain), row.connection.kind==='shared' && !row.identity.adopted && (checkReceiving || row.receiving_host) ? ownershipTxt(row.name,row.token) : undefined]);
+  const [observation,dmarc,proof]=await Promise.all([checkReceiving ? receivingMx(runtime.db,row,job.workspaceId) : undefined,tryObserveDmarc(row.name,row.identity?.ses?.MailFromAttributes?.MailFromDomain), row.connection.kind==='shared' && (!row.identity?.adopted || row.mx_host) && (checkReceiving || row.receiving_host) ? ownershipTxt(row.name,row.token) : undefined]);
+  if (row.mx_host && proof===false) txtUnproved();
   if(!observation && dmarc===undefined) throw dnsUnavailable();
   // A sending promotion to Virginia doesn't move the existing Ohio ingress. Re-attest the
   // original account/host in Ohio; a successful Virginia SES read is not evidence for it.
   let retainedIdentity:boolean|undefined;
-  if(row.connection.kind==='shared' && row.connection.legacy===false && row.receiving_host && row.region!=='us-east-2'){
+  if(row.connection.kind==='shared' && row.connection.legacy===false && row.receiving_host && row.region!=='us-east-2' && !row.mx_host){
     const due=await runtime.db.execute(sql`SELECT FROM domain_claims dc JOIN mailbox_domains m ON m.workspace_id=dc.workspace_id AND m.domain_id=${row.id} AND m.region='us-east-2' AND m.status='active' AND m.receiving_host=dc.receiving_host WHERE dc.workspace_id=${job.workspaceId} AND dc.token=${row.token} AND coalesce(dc.receiving_identity_at,'-infinity')<now()-interval '24 hours'`);
     if(due.rowCount){
       if(!(await runtime.db.execute(sql`INSERT INTO job_schedule(workspace_id,wake_not_before) VALUES('domain.verify:platform',clock_timestamp()+interval '1 second') ON CONFLICT(workspace_id) DO UPDATE SET wake_not_before=excluded.wake_not_before WHERE job_schedule.wake_not_before<=clock_timestamp() RETURNING 1`)).rowCount)throw new JobDeferred(new Date(Date.now()+1500).toISOString());
@@ -755,15 +785,19 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
   }
   await runtime.db.transaction(async db=>{
     const current=await hostedDomain(db,job.workspaceId,row.id,true);
-    if (!current?.identity || current.token!==row.token || current.receiving_host!==row.receiving_host) return;
+    if (!current || current.expired || current.connection.id!==row.connection.id || (!current.identity && !current.mx_host) || current.token!==row.token || current.receiving_host!==row.receiving_host) return;
     assertSharedAccount(runtime,current.connection);
     if(proof!==undefined) await db.execute(sql`UPDATE domain_claims SET ${observeProof(proof)} WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${row.connection.id}`);
+    // Either an active receiving state or identity.proven elects this claim in the database. For
+    // DNS-first reservations only the verifier may run that election and its tag-checked cleanup.
+    // Keep the TXT observation; the already-queued verifier and the next MX check finish setup.
+    if (current.mx_host && current.dns_first && !current.ever_proven) return;
     if(retainedIdentity!==undefined)await db.execute(sql`UPDATE domain_claims SET receiving_identity_at=CASE WHEN ${retainedIdentity} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${row.connection.id}`);
     // Never grant receiving rights (notably to a Virginia sending binding) from a DMARC check.
     if(!observation) { await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(identity,'{dmarc}',${JSON.stringify(dmarc)}::jsonb) WHERE workspace_id=${job.workspaceId} AND name=${current.name} AND token=${current.token}`); return; }
     // Without NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE nothing renews the platform attestation: receiving ends with the usual proof grace.
-    const attested=!current.identity.adopted || platformClaim(runtime.config,job.workspaceId,current);
-    await saveObservation(db,current,job.workspaceId,current.identity.ses,observation,{sending:undefined,identityVerified:current.identity.ses.VerificationStatus==='SUCCESS',proven:proof??(current.identity.proven && attested)},dmarc);
+    const attested=!current.identity?.adopted || platformClaim(runtime.config,job.workspaceId,current);
+    await saveObservation(db,current,job.workspaceId,runtime.config,current.identity?.ses ?? {VerificationStatus:'PENDING'},observation,{sending:undefined,identityVerified:current.identity?.ses?.VerificationStatus==='SUCCESS',proven:proof??(!current.mx_host && !!current.identity?.proven && attested)},dmarc);
   });
   // A host still waiting for its MX is looked at again soon (followMxJob), until the follow-ups run out.
   const follow=typeof payload.follow==='number' ? payload.follow : null;

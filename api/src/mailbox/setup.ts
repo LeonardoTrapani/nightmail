@@ -380,12 +380,24 @@ const scheduleDnsPage:JobHandler=async(runtime,payload)=>{
     ), due AS (SELECT dc.token,dc.workspace_id,d.domain_id AS id,coalesce(j.created_at,dc.created_at) AS last_attempt,pc.legacy AND dc.identity ? 'adopted' AS attested FROM page d
       JOIN domain_claims dc ON d.workspace_id=dc.workspace_id AND d.name=dc.name AND d.connection_id=dc.connection_id
       JOIN regional_connections pc ON pc.id=d.connection_id AND pc.region=d.region AND ${connectionReady()}
-      LEFT JOIN jobs j ON j.id='domain.mx:'||dc.token WHERE dc.identity IS NOT NULL AND NOT dc.identity ? 'builtin' AND (${claimReceivable()} OR dc.sending_state IN ('verified','lost')) AND (j.id IS NULL OR (j.status NOT IN ('pending','running') AND j.created_at<=now()-interval '50 minutes'))
-      ORDER BY last_attempt,j.created_at NULLS FIRST,dc.token LIMIT ${dnsBatch}), verify AS (
+      LEFT JOIN jobs j ON j.id='domain.mx:'||dc.token WHERE (dc.identity IS NOT NULL OR dc.mx_host IS NOT NULL) AND NOT coalesce(dc.identity ? 'builtin',false) AND (${claimReceivable()} OR dc.sending_state IN ('verified','lost') OR dc.mx_host IS NOT NULL) AND (j.id IS NULL OR (j.status NOT IN ('pending','running') AND j.created_at<=now()-interval '50 minutes'))
+      ORDER BY last_attempt,j.created_at NULLS FIRST,dc.token LIMIT ${dnsBatch}), sender_due AS (
+      -- Independent of MX job age/status. Only pins eligible to send spend a sender-verification slot.
+      SELECT dc.token,d.domain_id AS id,d.workspace_id FROM page d JOIN domain_claims dc USING(workspace_id,name,connection_id)
+      JOIN regional_connections pc ON pc.id=d.connection_id AND pc.region=d.region AND ${connectionReady()}
+      LEFT JOIN jobs v ON v.id='domain.verify:'||dc.token
+      WHERE dc.mx_host IS NOT NULL AND dc.sending_state IN ('verified','lost') AND NOT coalesce(dc.identity ? 'builtin',false)
+        AND (v.id IS NULL OR (v.status IN ('completed','failed') AND v.created_at<=now()-interval '24 hours'))
+      ORDER BY v.created_at NULLS FIRST,dc.token LIMIT ${dnsBatch}
+    ), verify AS (
       INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.verify:'||dc.token,'domain.verify',d.workspace_id,jsonb_build_object('domainId',d.id,'token',dc.token) FROM due d JOIN domain_claims dc ON dc.token=d.token JOIN provider_connections pc ON pc.id=dc.connection_id
       -- The adopted platform root re-checks its pinned SES fingerprint daily even before it receives.
-      WHERE (dc.receiving_host IS NOT NULL OR d.attested) AND (dc.receiving_identity_at IS NULL OR dc.receiving_identity_at<now()-CASE WHEN pc.kind='byo' THEN interval '8 hours' ELSE interval '24 hours' END)
-      ON CONFLICT(id) DO UPDATE SET status='pending',payload=excluded.payload,available_at=now(),attempts=0,lease_until=NULL,last_error=NULL WHERE jobs.status IN ('completed','failed')), queued AS (
+      -- A domain on our own MX hostname receives without its SES identity: nothing to re-read for that.
+      WHERE (dc.receiving_host IS NOT NULL OR d.attested) AND dc.mx_host IS NULL AND (dc.receiving_identity_at IS NULL OR dc.receiving_identity_at<now()-CASE WHEN pc.kind='byo' THEN interval '8 hours' ELSE interval '24 hours' END)
+      UNION ALL SELECT 'domain.verify:'||token,'domain.verify',workspace_id,jsonb_build_object('domainId',id,'token',token,'senderRecheck',true) FROM sender_due
+      ON CONFLICT(id) DO UPDATE SET status='pending',payload=excluded.payload,available_at=now(),attempts=0,lease_until=NULL,last_error=NULL,
+        created_at=CASE WHEN excluded.payload ? 'senderRecheck' THEN now() ELSE jobs.created_at END
+      WHERE jobs.status IN ('completed','failed') AND (NOT excluded.payload ? 'senderRecheck' OR jobs.created_at<=now()-interval '24 hours')), queued AS (
       INSERT INTO jobs(id,type,workspace_id,payload,available_at)
       SELECT 'domain.mx:'||token,'domain.mx',workspace_id,jsonb_build_object('domainId',id,'token',token),
         now()+interval '1 hour'*(row_number() OVER(ORDER BY last_attempt,token)-1)/${dnsBatch} FROM due

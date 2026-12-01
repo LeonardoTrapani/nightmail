@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import type { S3Client } from '@aws-sdk/client-s3';
 import { serialize, type DefaultTreeAdapterMap } from 'parse5';
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
@@ -14,7 +14,7 @@ import { domains } from '../db/operations.js';
 import { regionalSending } from '../domains/claims.js';
 import { lockSendScope } from '../sending/scope.js';
 import { actorJson, admission, admitted, type Admitted, type Refused } from '../sending/admission.js';
-import { claimReceives, connectionReady } from '../core/states.js';
+import { claimReceives, connectionReady, poolReceives } from '../core/states.js';
 import { mailAttachments, mailboxAddresses, mailboxDomains, mailboxes, mailboxMessages, mailMessages, mailThreads, type MailAddress, type SendLimits } from '../db/mailbox.js';
 import { recordEvents, mailboxEventCtes } from './events.js';
 import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
@@ -235,6 +235,17 @@ export function envelopeParts(message: Pick<OutgoingMessage,'to'|'cc'|'bcc'>) {
   for(let i=0;i<all.length;i+=50){const part=all.slice(i,i+50),of=(k:string)=>part.filter(([kind])=>kind===k).map(([,a])=>a);parts.push({to:of('to'),cc:of('cc'),bcc:of('bcc')});}
   return parts;
 }
+/** On a pinned shared domain the pool owns the archive in ingress, while the immutable domain
+ * binding names the connection and region for send admission. Neither is chosen by the address. */
+export const pinnedMailboxPlacement = (runtime: Runtime, workspace: string, domain: SQL | string, ingress: SQL | string) => sql`
+  SELECT dc.name,b.connection_id,b.region,p.inbound_bucket FROM operation_domains o
+    JOIN domain_claims dc USING(workspace_id,name)
+    LEFT JOIN domain_sending_bindings b ON b.workspace_id=o.workspace_id AND b.domain_id=o.id AND b.connection_id=dc.connection_id AND b.region=o.region
+    LEFT JOIN regional_connections pc ON pc.id=b.connection_id AND pc.workspace_id=b.workspace_id AND pc.region=b.region AND pc.kind='shared' AND ${connectionReady()}
+    LEFT JOIN provider_pool_regions p ON p.aws_account_id=pc.aws_account_id AND p.region=${ingress} AND ${poolReceives()}
+      AND p.region=${runtime.config.mxInbound?.region ?? null}::text
+    WHERE o.id=${domain} AND o.workspace_id=${workspace} AND dc.mx_host IS NOT NULL AND dc.claim_scope<>'account'`;
+
 /** Queues an email from a mailbox through the sending pipeline and stores it in the conversation. Runs inside the caller's transaction. */
 export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message: OutgoingMessage) {
   const recipients = [...message.to, ...message.cc, ...message.bcc];
@@ -269,8 +280,13 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
       WHERE c.workspace_id=d.workspace_id AND c.region=d.region AND ${connectionReady(sql`c`)})` : sql`(SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id)`;
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const held = await lockSendScope(tx, message.scope.workspaceId);
-  const domain=(await tx.execute<{id:string;region:string;bucket:string|null}>(sql`SELECT d.id,d.region,${bucket} AS bucket
-    FROM mailbox_domains d WHERE d.id=${message.mailbox.domainId} AND d.workspace_id=${message.scope.workspaceId}`)).rows[0];
+  const hosted=runtime.config.multiTenant;
+  const sendRegion=hosted ? sql`coalesce(pin.region,d.region)` : sql`d.region`;
+  const archive=hosted ? sql`CASE WHEN pin.name IS NULL THEN ${bucket} WHEN pin.inbound_bucket IS NOT NULL THEN coalesce(${hostedSentBucket}::text,pin.inbound_bucket) END` : bucket;
+  const domain=(await tx.execute<{id:string;region:string;send_region:string;bucket:string|null}>(sql`SELECT d.id,d.region,
+    ${sendRegion} AS send_region,${archive} AS bucket
+    FROM mailbox_domains d ${hosted ? sql`LEFT JOIN LATERAL (${pinnedMailboxPlacement(runtime,message.scope.workspaceId,sql`d.domain_id`,sql`d.region`)}) pin ON true` : sql``}
+    WHERE d.id=${message.mailbox.domainId} AND d.workspace_id=${message.scope.workspaceId}`)).rows[0];
   const messageRowId = message.protocolArchive?.mid??id('msg');
   const sendingIds=message.attachments.map(f=>f.id);
   const references = referencesHeader(message.references);
@@ -286,11 +302,11 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   // recipients a message, so a larger envelope goes as several emails, To and Cc first: up to 50 of them see each other
   // in the headers SES writes. The mailbox message follows the first email's delivery.
   const emailIds:string[]=[];
-  for (const part of envelopeParts(message)) emailIds.push((await queueMailboxEmail(runtime, tx, held, message.actor, { ...(message.answering ? { builtinReply: { messageId: message.answering, mailboxId: current.id } } : {}),protocolEnvelope:!!message.protocolArchive,from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo, region: regionalSending(runtime)?message.region:domain?.region, subject: message.subject, html: message.html, text: message.text, mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed }, locked.replyAuthors)).emailId);
+  for (const part of envelopeParts(message)) emailIds.push((await queueMailboxEmail(runtime, tx, held, message.actor, { ...(message.answering ? { builtinReply: { messageId: message.answering, mailboxId: current.id } } : {}),protocolEnvelope:!!message.protocolArchive,from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo, region: regionalSending(runtime)?message.region:domain?.send_region, subject: message.subject, html: message.html, text: message.text, mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed }, locked.replyAuthors)).emailId);
   const emailId=emailIds[0]!;
   const stored=message.protocolArchive?.stored??true;
   if (!domain?.bucket) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_READY', 'The mailbox domain has no receiving setup; enable it again.');
-  if (!regionalSending(runtime) && message.region && domain.region !== message.region) throw new ApiError(422, 'MAILBOX_REGION_MISMATCH', 'Tracked mail must use the mailbox region.', 'region');
+  if (!regionalSending(runtime) && message.region && domain.send_region !== message.region) throw new ApiError(422, 'MAILBOX_REGION_MISMATCH', 'Tracked mail must use the mailbox region.', 'region');
   const files=!stored?[]:await Promise.all(message.attachments.map(async(file,index)=>{
     const attachmentId=`matt_${(await digest(`${messageRowId}:${index}`)).slice(0,32)}`;
     return {id:attachmentId,...message.scope,messageId:messageRowId,filename:file.filename,contentType:file.contentType,sizeBytes:file.size,contentId:file.contentId,disposition:file.disposition as 'inline'|'attachment',sha256:file.checksum,sourceId:file.id,bucket:domain.bucket!,storageKey:sentMailKey(message.scope.workspaceId,domain.bucket!,lifecycle==='ephemeral'?current.id:null,messageRowId,attachmentId)};

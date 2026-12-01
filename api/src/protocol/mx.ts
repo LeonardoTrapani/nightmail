@@ -105,15 +105,34 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       spfVerdict: scan(p.verdicts.spf), dkimVerdict: scan(p.verdicts.dkim), dmarcVerdict: scan(p.verdicts.dmarc),
       action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
   };
-  const queued = await runtime.db.transaction(async tx => {
+  const { queued, recorded } = await runtime.db.transaction(async tx => {
     await tx.execute(sql`SELECT set_config('lock_timeout',${String(WRITE_MS)},true),set_config('statement_timeout',${String(WRITE_MS)},true)`);
-    return acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
+    const queued = await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message, ownMx: true });
+    // Count durable addresses, not just rows: one workspace receipt can cover only part of this envelope.
+    // Checking after the write, in the same transaction, also sees a concurrent idempotent commit.
+    const { rows: [kept] } = await tx.execute<{ recorded: number; missing: boolean; incompatible: boolean }>(sql`
+      WITH receipts AS (SELECT recipients FROM mail_receipts WHERE bucket=${pool.bucket} AND region=${region} AND ses_message_id=${p.id}),
+      holds AS (SELECT * FROM mail_receipt_holds WHERE bucket=${pool.bucket} AND ses_message_id=${p.id}),
+      held AS (SELECT * FROM holds WHERE status='held' AND expires_at>now() AND region=${region} AND topic_arn=${pool.topic}
+        AND binding_workspace IS NULL AND notification @> '{"ownMx":true}'),
+      kept AS (SELECT addr FROM receipts CROSS JOIN jsonb_array_elements_text(recipients) a(addr)
+        UNION ALL SELECT addr FROM held h CROSS JOIN jsonb_array_elements_text(h.recipients) a(addr)
+          WHERE jsonb_array_length(h.owners->addr)>0 AND NOT EXISTS (
+            -- A claim's primary name can retain an owner even without a host in this ingress. Such a pin
+            -- cannot recover this object here: DNS upkeep may create a host but may never relocate one.
+            SELECT FROM domain_claims dc WHERE dc.mx_host IS NOT NULL AND (h.owners->addr) ? dc.workspace_id
+              AND split_part(addr,'@',2) IN (dc.name,dc.receiving_host) AND NOT EXISTS (
+                SELECT FROM mailbox_domains m JOIN operation_domains d ON d.workspace_id=m.workspace_id AND d.id=m.domain_id
+                WHERE d.workspace_id=dc.workspace_id AND d.name=dc.name AND m.region=h.region AND m.receiving_host=split_part(addr,'@',2))))
+      SELECT ((SELECT count(*) FROM receipts)+(SELECT count(*) FROM held))::int AS recorded,
+        EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(message.receipt.recipients)}::jsonb) a(addr)
+          WHERE (${takenIn(runtime.config,sql`addr`,sql`${p.verdicts.spam}::text`,sql`${p.verdicts.virus}::text`)}) AND NOT EXISTS(SELECT FROM kept WHERE kept.addr=a.addr)) AS missing,
+        EXISTS(SELECT FROM holds WHERE region<>${region} OR topic_arn<>${pool.topic} OR binding_workspace IS NOT NULL OR NOT notification @> '{"ownMx":true}') AS incompatible`);
+    if (kept!.incompatible || (kept!.recorded>0 && kept!.missing))
+      throw new ApiError(503,'MX_ENVELOPE_UNSETTLED','The complete envelope could not be recorded in this ingress.',undefined,true);
+    return { queued, recorded: kept!.recorded };
   });
   try { await wakeReceivedMail(runtime, queued); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Mailbox ingestion remains durable.' }); }
-  // What exists for the ID now, not what this call inserted: a repeated commit answers the same.
-  const { rows: [kept] } = await runtime.db.execute<{ recorded: number }>(sql`SELECT ((SELECT count(*) FROM mail_receipts WHERE bucket=${pool.bucket} AND ses_message_id=${p.id})
-    +(SELECT count(*) FROM mail_receipt_holds WHERE bucket=${pool.bucket} AND ses_message_id=${p.id} AND status='held'))::int AS recorded`);
-  const { recorded } = kept!;
   // Half of the hash: the log redacts a longer run of letters and digits as a credential.
   log('info', { code: 'MX_COMMIT', id: p.id, size: p.size, bodySha256: p.bodySha256.slice(0, 32), recorded, queued, peer: p.peer });
   return { recorded, queued };

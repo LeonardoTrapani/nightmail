@@ -118,7 +118,7 @@ export type IdentityFacts = {
 export type ReceivingSetup = { status: 'provisioning' } | { status: 'failed'; error: string | null };
 export const receivingSetup = (dc: SQL = sql`dc`) => sql`(SELECT CASE WHEN j.status IN ('pending','running') THEN jsonb_build_object('status','provisioning')
   WHEN j.status='failed' THEN jsonb_build_object('status','failed','error',j.last_error) END
-  FROM jobs j WHERE ${dc}.identity->>'receivingRequested' IS NOT NULL AND j.id='domain.verify:'||${dc}.token::text)`;
+  FROM jobs j WHERE ${dc}.identity->>'receivingRequested' IS NOT NULL AND j.id=(CASE WHEN ${dc}.mx_host IS NULL THEN 'domain.verify:' ELSE 'domain.mx:' END)||${dc}.token::text)`;
 export const setupError = (setup: Extract<ReceivingSetup, { status: 'failed' }>) => `Receiving setup failed${setup.error ? ` (${setup.error})` : ''}. Enable receiving again to retry.`;
 /** Labels of the ownership TXT record (`_<label>.<domain>`), current first. A claim shows the one it was made with
  * (domain_claims.proof_label: claims from before the rename keep `_bane`), and any of them proves any claim. */
@@ -143,6 +143,9 @@ export type ClaimEvidence = {
   /** The region can receive at all: the pool's catch-all is ready, or the connection is BYO. */
   regionReceives: boolean;
   byo: boolean;
+  /** The claim receives on our own MX hostname (domain_claims.mx_host): its receiving rests on the ownership proof alone,
+   *  never on the SES identity. Every other claim receives as before. */
+  ownMx?: boolean;
 };
 // Receiving hosts.
 /**
@@ -190,7 +193,9 @@ export const connectionReady = (pc: SQL = sql`pc`) => sql`${pc}.state='ready'`;
  *  workspace `w`, on a ready connection in the host's region, or the shared pool's once the host receives there. */
 export const hostTakesAddresses = (w: string, md: SQL = sql`md`) => sql`EXISTS (SELECT 1 FROM domain_claims dc JOIN provider_connections pc ON pc.id=dc.connection_id AND pc.workspace_id=dc.workspace_id AND ${connectionReady()}
   JOIN operation_domains d ON d.workspace_id=dc.workspace_id AND d.name=dc.name WHERE d.id=${md}.domain_id AND dc.workspace_id=${w} AND NOT domain_claim_expired(dc)
-  AND (d.region=pc.region OR (pc.kind='shared' AND ${md}.region='us-east-2' AND ${md}.status='active' AND ${claimReceives()})))`;
+  AND (d.region=pc.region OR (pc.kind='shared' AND ${md}.region='us-east-2' AND ${md}.status='active' AND ${claimReceives()})
+    -- A domain on our own MX hostname receives in our mail server's region, whatever region it sends from.
+    OR (dc.mx_host IS NOT NULL AND pc.kind='shared' AND dc.claim_scope<>'account' AND EXISTS (SELECT FROM domain_sending_bindings b WHERE b.domain_id=d.id AND b.connection_id=pc.id AND b.region=d.region))))`;
 /** Hosted sends (and anything that queues one) stop here until the SES tenant exists; BYO connections are always ready. */
 export const poolSends = (p: SQL = sql`p`) => sql`${p}.sending_state='ready'`;
 export const poolReceives = (p: SQL = sql`p`) => sql`${p}.receiving_state='ready'`;
@@ -213,13 +218,13 @@ export function transitionClaim(current: ClaimState, e: ClaimEvidence, hosts: Ho
   else if (current.sending_state === 'verified') sending = 'lost';
   else sending = expired(current.lost_since) ? 'pending' : 'lost';
   // Ownership counts while it is observed or while sending still holds it through its grace.
-  const owned = e.proven || sending === 'lost';
+  const owned = e.proven || (!e.ownMx && sending === 'lost');
   const routing = current.receiving_state === 'active' || current.receiving_state === 'lost';
   const receivingHeld = routing && !expired(current.receiving_lost_since);
   // A receive-only claim (identity verified, DKIM pending) gets the same grace when its TXT proof goes missing; a claim
   // whose sending grace just expired has already had it. During that grace every host keeps the state it had.
-  const mode = sending === 'failed' || e.definitive || !e.identityVerified || !e.regionReceives ? 'off'
-    : owned ? 'observe' : receivingHeld && !(current.sending_state === 'lost' && sending === 'pending') ? 'grace' : 'off';
+  const mode = e.unavailable || !e.regionReceives || (!e.ownMx && (sending === 'failed' || e.definitive || !e.identityVerified)) ? 'off'
+    : owned ? 'observe' : receivingHeld && (e.ownMx || !(current.sending_state === 'lost' && sending === 'pending')) ? 'grace' : 'off';
   const stamp = new Date(now).toISOString();
   const next = hosts.map((h): HostState => {
     if (h.status === 'disabled') return { status: 'disabled', lost_since: null };

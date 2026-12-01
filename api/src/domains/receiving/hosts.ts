@@ -8,7 +8,7 @@ import type { domains } from '../../db/operations.js';
 import { checkMx, expectedMx } from '../../mailbox/dns.js';
 import { queueReconcile } from '../../mailbox/setup.js';
 import { reservedPlatformName } from '../claims.js';
-import { derivedReadiness, dnsUnavailable, followMxJob, hostedDomain, recheckJob, type HostedDomain } from '../hosted.js';
+import { derivedReadiness, dnsUnavailable, followMxJob, hostedDomain, receivingRegion, recheckJob, type HostedDomain } from '../hosted.js';
 import { establishedHost, inspectReceivingHost, type ReceivingIssue } from './host.js';
 import { claimProjection, hostEnabled, hostGraceStart, hostRemoved as removed, hostRoutes } from '../../core/states.js';
 import { productName } from '../../brand.js';
@@ -60,7 +60,7 @@ export type HostView = ReturnType<typeof hostView>;
 // active rule set isn't Nightmail's to change. A domain added for sending only isn't received for either.
 function receivable(row: HostedDomain) {
   if (row.connection.kind === 'byo' && row.connection.legacy === false) throw new ApiError(409, 'RECEIVING_UNAVAILABLE', `${row.name} sends through your own AWS account, which ${productName} doesn’t receive for: it never changes an account’s receipt rules.`);
-  if (row.claim_scope === 'account' || row.connection.legacy === false) throw new ApiError(409, 'RECEIVING_UNAVAILABLE', `${row.name} can’t receive mail through ${productName}: it was added for sending only.`);
+  if (row.claim_scope === 'account' || (row.connection.legacy === false && !row.mx_host)) throw new ApiError(409, 'RECEIVING_UNAVAILABLE', `${row.name} can’t receive mail through ${productName}: it was added for sending only.`);
 }
 export async function hostRows(db: DbExecutor, workspaceId: string, domainId: string, lock = false) {
   // Also the hosts an earlier life of the domain left below its own row (a domain added again takes that row back).
@@ -124,27 +124,29 @@ async function writeHost(db: DbExecutor, c: Ctx, wid: string, row: HostedDomain,
     // The claim first, then its hosts: the order every receiving write takes. DNS was read before; the write is fenced on the token.
     const current = await hostedDomain(db, wid, row.id, true);
     if (!current || current.token !== row.token) throw new ApiError(409, 'DOMAIN_CHANGED', 'The domain changed while its DNS was checked. Try again.', undefined, true);
+    receivable(current);
     const rows = await hostRows(db, wid, row.id, true), own = rows.find(r => r.parentId === null);
     const same = rows.find(r => (r.receivingHost ?? r.name) === host);
     if (same && !removed(same.status)) return { row: same, created: false };
     if (rows.filter(r => !removed(r.status)).length >= MAX_HOSTS) throw new ApiError(409, 'RECEIVING_HOST_LIMIT', `A domain receives on at most ${MAX_HOSTS} hosts. Remove one first.`, 'name');
+    const region = await receivingRegion(db, wid, current, c.env.config);
     const facts = { mx, checkedAt: mx.checkedAt, issue, lostSince: null, lastError: null, updatedAt: new Date().toISOString() };
     const keep = (values: Partial<Row>) => ({ ...values, ...(input.catchAll ? { catchAll: input.catchAll } : {}), ...(input.metadata ? { metadata: input.metadata } : {}) });
     let saved: Row;
     if (same) {
       // A removed host comes back with its addresses. The domain's own row then stays where the owner put it back.
-      if (same.parentId === null) await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(coalesce(identity,'{}'::jsonb),'{receivingChoice}',to_jsonb(${host}::text)) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
+      if (same.parentId === null) await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(coalesce(identity,'{"ses":{}}'::jsonb),'{receivingChoice}',to_jsonb(${host}::text)) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
       [saved] = await db.update(mailboxDomains).set(keep({ ...facts, domainId: row.id, status: 'waiting_for_mx', enabledAt: null })).where(eq(mailboxDomains.id, same.id)).returning() as [Row];
     }
     else if (!own || (!input.beside && !establishedHost(current) && !removed(own.status) && !current.identity?.receivingChoice && !(await db.select({ id: mailboxes.id }).from(mailboxes).where(eq(mailboxes.domainId, own.id)).limit(1)).length)) {
       // The domain's own row: created by its first host, or an automatic suggestion nothing uses yet, which the added
       // host replaces. The choice keeps the suggestion from moving it again.
-      await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(coalesce(identity,'{}'::jsonb),'{receivingChoice}',to_jsonb(${host}::text)) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
+      await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(coalesce(identity,'{"ses":{}}'::jsonb),'{receivingChoice}',to_jsonb(${host}::text)) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
       if (own) [saved] = await db.update(mailboxDomains).set(keep({ ...facts, receivingHost: host, status: 'waiting_for_mx', enabledAt: null })).where(eq(mailboxDomains.id, own.id)).returning() as [Row];
       else {
         // A domain added again takes back its old row (and that row's addresses) by name, as the first check would.
         const [created] = await db.execute<Row>(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status,mx,checked_at,issue,catch_all,metadata)
-          VALUES (${id('mdom')},${wid},${row.id},${current.name},${current.region},${host},'waiting_for_mx',${JSON.stringify(mx)}::jsonb,${mx.checkedAt}::timestamptz,${issue ? JSON.stringify(issue) : null}::jsonb,
+          VALUES (${id('mdom')},${wid},${row.id},${current.name},${region},${host},'waiting_for_mx',${JSON.stringify(mx)}::jsonb,${mx.checkedAt}::timestamptz,${issue ? JSON.stringify(issue) : null}::jsonb,
             ${input.catchAll === 'create_address' ? 'create_mailbox' : 'store'},${JSON.stringify(input.metadata ?? {})}::jsonb)
           ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,
             mx=excluded.mx,checked_at=excluded.checked_at,issue=excluded.issue,lost_since=NULL,last_error=NULL,enabled_at=NULL,updated_at=now() RETURNING m.id`).then(r => r.rows);
@@ -158,7 +160,7 @@ async function writeHost(db: DbExecutor, c: Ctx, wid: string, row: HostedDomain,
     }
     await saveProjection(db, current, wid, rows.map(r => r.id === saved.id ? saved : r).concat(rows.some(r => r.id === saved.id) ? [] : [saved]));
     // Check it now rather than at the next hourly check: it routes as soon as its MX answers.
-    await db.execute(recheckJob(wid, sql`SELECT ${row.id}::text AS id,${current.token}::uuid AS token`));
+    if (!current.mx_host) await db.execute(recheckJob(wid, sql`SELECT ${row.id}::text AS id,${current.token}::uuid AS token`));
     await db.execute(followMxJob(wid, sql`SELECT ${row.id}::text AS id,${current.token}::uuid AS token`));
     await recordAudit(db, c, { action: 'inbound_host.create', workspaceId: wid, target: { type: 'inbound_host', id: saved.id }, after: { domainId: row.id, name: host, catchAll: saved.catchAll, confirm: !!input.confirm, restored: !!same } });
     return { row: saved, created: true };
@@ -183,16 +185,19 @@ export async function enableHosted(c: Ctx, domain: Domain) {
     // The claim first, then its hosts: the order every receiving write takes.
     const current = await hostedDomain(db, wid, domain.id, true);
     if (!current || current.token !== row.token) throw new ApiError(409, 'DOMAIN_CHANGED', 'The domain changed while receiving was enabled. Try again.', undefined, true);
-    if (!current.identity || current.receiving_setup?.status === 'provisioning' || current.hosts.some(h => hostRoutes(h.status) || (h.own && removed(h.status)))) return false;
+    receivable(current);
+    // A domain on our own MX hostname turns receiving on without an SES identity; every other needs one.
+    if ((!current.identity && !current.mx_host) || current.receiving_setup?.status === 'provisioning' || current.hosts.some(h => hostRoutes(h.status) || (h.own && removed(h.status)))) return false;
     if (!current.hosts.some(h => h.own)) {
       const host = derivedReadiness(current).dns.find(r => r.purpose === 'receiving')?.name ?? current.name;
       // A domain added again takes back its old row (and that row's addresses) by name, as the first check would.
-      await db.execute(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status) VALUES (${id('mdom')},${wid},${current.id},${current.name},${current.region},${host},'waiting_for_mx')
+      await db.execute(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status) VALUES (${id('mdom')},${wid},${current.id},${current.name},${await receivingRegion(db, wid, current, c.env.config)},${host},'waiting_for_mx')
         ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,
           lost_since=NULL,last_error=NULL,enabled_at=NULL,issue=NULL,mx=NULL,checked_at=NULL,updated_at=now()`);
     }
-    await db.execute(sql`UPDATE domain_claims SET identity=identity||jsonb_build_object('receivingRequested',now()) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
-    await db.execute(recheckJob(wid, sql`SELECT ${current.id}::text AS id,${current.token}::uuid AS token`));
+    await db.execute(sql`UPDATE domain_claims SET identity=coalesce(identity,'{"ses":{},"proven":false,"mx":null,"note":null}'::jsonb)||jsonb_build_object('receivingRequested',now()) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
+    const check=current.mx_host ? followMxJob : recheckJob;
+    await db.execute(check(wid, sql`SELECT ${current.id}::text AS id,${current.token}::uuid AS token`));
     await recordAudit(db, c, { action: 'inbound_domain.enable', workspaceId: wid, target: { type: 'domain', id: domain.id }, before: { status: current.receiving_state }, after: { name: current.name } });
     return true;
   });

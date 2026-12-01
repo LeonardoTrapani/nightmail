@@ -229,6 +229,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     const secret = input.credential ? randomSecret(secretPrefixes.addressKey) : null, credential = secret ? { id: id('mbk'), hash: await digest(secret), prefix: shownPrefix(secret) } : undefined;
     const p = {
       wid: v.workspaceId, actor: v.keyId, admin: v.admin, manageAddress, hosted: c.env.config.multiTenant, id: id('mbx'), input:{...input,limits:input.limits??(input.type==='persistent'?undefined:{messages:MAX_MESSAGES,bytes:MAX_BYTES})}, key: credential,
+      mxRegion: c.env.config.mxInbound?.region,
       sandboxHost: input.type === 'sandbox' ? `${(await digest(v.workspaceId)).slice(0, 24)}.sandbox.invalid` : undefined,
       locals: input.localPart ? [input.localPart] : [randomLocal(), randomLocal(), randomLocal()],
     };
