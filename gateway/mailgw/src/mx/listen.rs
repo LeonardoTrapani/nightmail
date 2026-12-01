@@ -1,15 +1,15 @@
 //! The MX mode's port: who gets a session, health, and the way down.
 use super::{
-    api::Api,
+    api::{self, Api, Probe},
     checks::Checks,
     config::Config,
-    ready::{Dependency, Ready},
+    ready::{self, Dependency, Probed, Ready, Recording, Stopwatch},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
     session::{
         self, ARRIVING, HANDSHAKES, HANDSHAKES_PER_NETWORK, Networks, SLOTS_PER_ADDRESS, Server,
         Shares, UPLOADS, Uploads,
     },
-    store::Store,
+    store::{self, Store},
 };
 use crate::admission::{Caps, Full, Slot};
 use anyhow::Result;
@@ -41,6 +41,11 @@ const DRAIN: Duration = Duration::from_secs(100);
 const LAST_REPLY: Duration = Duration::from_secs(1);
 /// How often the health endpoint's answer is brought up to date.
 const HEALTH: Duration = Duration::from_millis(250);
+/// The most one recording probe may take: its write, then as long as a commit's last try, with room for each to end on
+/// its own up to ready::LATE past its limit, so that this cuts off only a probe that is stuck.
+const RECORDING: Duration = store::PROBE
+    .saturating_add(api::LAST_TRY)
+    .saturating_add(Duration::from_secs(3));
 /// How long the last records may take to be written when the server stops.
 const FLUSH: Duration = Duration::from_secs(2);
 /// Refused connections being told so at once; one more is only closed.
@@ -83,20 +88,108 @@ fn started() {
 /// databases, say) is not working at once, so senders are greeted 421 rather than given 451 after a whole message, until
 /// the probes see it answer. The server starts either way.
 async fn first_probes(server: &Server) {
-    let (lookup, store, scanner) = tokio::join!(
+    let (lookup, recorded, scanner) = tokio::join!(
         server.api.probe(&server.hostname),
-        server.store.probe(),
+        recording(server),
         server.checks.probe(),
     );
+    let (stored, recorded) = (recorded.0, recorded.1 == Probed::Answered(true));
     let answered = [
         (Dependency::Lookup, lookup),
-        (Dependency::Store, store),
+        (Dependency::Store, stored),
+        (Dependency::Commit, recorded),
         (Dependency::Scanner, scanner),
     ];
     for (dependency, answered) in answered {
         if !answered {
             server.ready.fail(dependency);
         }
+    }
+}
+
+/// The recording probe: a small object stored as a message is, then recorded by the API as a message is, without a
+/// receipt. Two calls, so that either can go its own way: whether it was stored, and whether it was then recorded.
+/// Its result, a reason code and the time each call took, is kept for the health endpoint and the line a change of
+/// recording's state logs; no probe logs a line of its own. Nothing when a call ended long past its own limit
+/// (ready::LATE): that measured the runtime or the clock, not the store or the API.
+async fn recording(server: &Server) -> (bool, Probed) {
+    let start = Stopwatch::now();
+    let note = |state, store_ms, record_ms| {
+        let recording = Recording {
+            state,
+            at: Instant::now(),
+            ms: start.ms(),
+            store_ms,
+            record_ms,
+        };
+        server.ready.recorded(recording);
+    };
+    let Some(probe) = Probe::new() else {
+        // No key to write: recording isn't proved, and the store isn't judged.
+        note(Reason::ProbeKey, 0, 0);
+        return (true, Probed::Answered(false));
+    };
+    let stored = server.store.probe(&probe).await;
+    let store_ms = start.ms();
+    if let Some(late) = start.late(store::PROBE) {
+        note(Reason::ProbeLate, store_ms, 0);
+        return (true, late);
+    }
+    server.ready.report(Dependency::Store, stored.is_ok());
+    if let Err(reason) = stored {
+        note(reason, store_ms, 0);
+        return (false, Probed::Answered(false));
+    }
+    let asked = Stopwatch::now();
+    let recorded = server.api.recorded(&probe).await;
+    if let Some(late) = asked.late(api::LAST_TRY) {
+        note(Reason::ProbeLate, store_ms, asked.ms());
+        return (true, late);
+    }
+    note(recorded.err().unwrap_or(Reason::Ok), store_ms, asked.ms());
+    (true, Probed::Answered(recorded.is_ok()))
+}
+
+/// When a server's probes start after its first: anywhere in the first interval, so that servers started together
+/// don't probe in step.
+fn offset() -> Duration {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).ok();
+    let millis = u64::from_le_bytes(random) % ready::PROBE.as_millis() as u64;
+    Duration::from_millis(millis)
+}
+
+/// The health endpoint's answer: `503` while the server is out of service or stopping, with the last recording probe's
+/// result in the body (`probe_state`, `probe_age_s`, `probe_ms` and its two calls' times). The load balancer reads only
+/// the status.
+struct Health {
+    healthy: bool,
+    body: String,
+}
+impl Health {
+    fn of(server: &Server, stopping: bool) -> Self {
+        let healthy = server.ready.ready() && !stopping;
+        let probe = server.ready.recording();
+        let body = serde_json::json!({
+            "ready": healthy,
+            "probe_state": probe.map(|p| p.state.as_str()),
+            "probe_age_s": probe.map(|p| p.age_s()),
+            "probe_ms": probe.map(|p| p.ms),
+            "store_ms": probe.map(|p| p.store_ms),
+            "record_ms": probe.map(|p| p.record_ms),
+        });
+        Self {
+            healthy,
+            body: body.to_string(),
+        }
+    }
+}
+impl crate::Health for Health {
+    fn healthy(&self) -> bool {
+        self.healthy
+    }
+    fn body(&self) -> &str {
+        &self.body
     }
 }
 
@@ -161,7 +254,7 @@ pub async fn serve(
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut background = JoinSet::new();
-    let (healthy, answer) = watch::channel(true);
+    let (healthy, answer) = watch::channel(Health::of(&server, false));
     // The endpoint keeps answering (unhealthy) while the server drains, so it has a stop signal of its own.
     let (_answering, never) = watch::channel(false);
     background.spawn(async move {
@@ -179,8 +272,9 @@ pub async fn serve(
             loop {
                 tick.tick().await;
                 let stopping = *stop.borrow();
-                let ready = server.ready.ready() && !stopping;
-                healthy.send_replace(ready);
+                let answer = Health::of(&server, stopping);
+                let ready = answer.healthy;
+                healthy.send_replace(answer);
                 let due =
                     reported.is_none_or(|(was, at)| was != ready || at.elapsed() >= HOST_EVERY);
                 if due {
@@ -190,26 +284,29 @@ pub async fn serve(
             }
         }
     });
-    for dependency in [
-        Dependency::Lookup,
-        Dependency::Commit,
-        Dependency::Store,
-        Dependency::Scanner,
-    ] {
+    for dependency in [Dependency::Lookup, Dependency::Scanner] {
         let server = server.clone();
         background.spawn(async move {
             let probe = || async {
                 match dependency {
-                    Dependency::Lookup | Dependency::Commit => {
-                        server.api.probe(&server.hostname).await
-                    }
-                    Dependency::Store => server.store.probe().await,
-                    Dependency::Scanner => server.checks.probe().await,
+                    Dependency::Lookup => server.api.probe(&server.hostname).await,
+                    _ => server.checks.probe().await,
                 }
             };
             server.ready.watch(dependency, probe).await
         });
     }
+    // Recording is probed always, and its store write is the store's probe.
+    background.spawn({
+        let server = server.clone();
+        async move {
+            let probe = || async { recording(&server).await.1 };
+            let ready = &server.ready;
+            ready
+                .keep_probing(Dependency::Commit, RECORDING, offset(), probe)
+                .await
+        }
+    });
 
     let mut connections = JoinSet::new();
     let mut refusals = JoinSet::new();
@@ -323,6 +420,7 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
             handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
             arriving_bytes: used(budgets.arriving_bytes, server.arriving.available_permits()),
             auth_bytes: server.checks.auth_bytes(),
+            probe: server.ready.recording(),
         },
         last,
     );
@@ -336,17 +434,23 @@ fn report(ended: Result<(), tokio::task::JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, until},
+        api::Host,
+        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, really, still, until, within},
         ready,
         scan::tests::Fakes,
         session::tests::{
-            Client, HOST, LATER, Lab, REFUSED, Settings, TO, accepted, health, healthy, pass, sent,
+            Client, HOST, LATER, Lab, Log, REFUSED, Settings, TO, accepted, health, healthy, pass,
+            sent,
         },
         store,
     };
     use super::*;
+    use serde_json::json;
     use std::{collections::HashMap, env::VarError};
-    use tokio::task::JoinHandle;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        task::JoinHandle,
+    };
 
     async fn capped(total: u32, per_subnet: u32, per_ip: u32) -> Lab {
         Lab::with(Settings {
@@ -368,6 +472,7 @@ mod tests {
         objects: FakeStore,
         api: FakeApi,
         scanners: Fakes,
+        server: Arc<Server>,
         stop: watch::Sender<bool>,
         task: JoinHandle<Result<()>>,
     }
@@ -388,16 +493,55 @@ mod tests {
             let (addr, health_addr) =
                 (listener.local_addr().unwrap(), health.local_addr().unwrap());
             let (stop, stopping) = watch::channel(false);
-            let task = tokio::spawn(serve(Arc::new(server), listener, health, stopping));
+            let server = Arc::new(server);
+            let task = tokio::spawn(serve(server.clone(), listener, health, stopping));
             Self {
                 addr,
                 health: health_addr,
                 objects,
                 api,
                 scanners,
+                server,
                 stop,
                 task,
             }
+        }
+        /// Waits, with the clock running, for the first round of probes after the one at start (which comes after a
+        /// random offset), so that the probe loop is waiting on the clock before a test stops it.
+        async fn first_round(&self) {
+            until(|| self.server.ready.probe_rounds() >= 1).await;
+        }
+        /// Moves the stopped clock on by a probe interval and waits for that probe to have been counted.
+        async fn probed(&self) {
+            let rounds = self.server.ready.probe_rounds();
+            // Timers are rounded up to the millisecond.
+            tokio::time::advance(ready::PROBE + Duration::from_millis(1)).await;
+            until(|| self.server.ready.probe_rounds() > rounds).await;
+        }
+        /// Waits for the store to have had this many of the probe's writes.
+        async fn probed_store(&self, writes: usize) {
+            until(|| self.objects.probe.calls() >= writes).await;
+        }
+        /// The health endpoint's body.
+        async fn health_body(&self) -> serde_json::Value {
+            let mut tcp = TcpStream::connect(self.health).await.unwrap();
+            tcp.write_all(b"GET /health HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            tcp.read_to_string(&mut answer).await.unwrap();
+            let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str(body).unwrap()
+        }
+        /// Waits, with the clock stopped, for the health endpoint to say so once it has seen the server as it is now.
+        async fn shows(&self, status: &str) {
+            tokio::time::advance(HEALTH).await;
+            within(async {
+                while health(self.health).await != status {
+                    really(Duration::from_millis(5)).await;
+                }
+            })
+            .await
         }
         async fn greeting(&self) -> String {
             Client::connect(self.addr, Arc::default())
@@ -528,6 +672,223 @@ mod tests {
         started.arrived(&reply);
         assert_eq!(started.api.commits().len(), 2);
         started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_server_that_answers_lookups_but_cannot_record_goes_out_of_service_with_no_mail_until_it_records()
+     {
+        let (log, _guard) = Log::capture();
+        let started = Started::start(Fakes::start().await).await;
+        let (api, ready) = (&started.server.api, &started.server.ready);
+        // The probe at start and the first of the loop have recorded.
+        started.first_round().await;
+        assert_eq!(health(started.health).await, "200");
+        let body = started.health_body().await;
+        assert_eq!(
+            (&body["ready"], &body["probe_state"]),
+            (&json!(true), &json!("ok"))
+        );
+        // The API refuses to record, and no mail arrives.
+        started.api.probe.always(Fault::Status(503));
+        started.api.commit.always(Fault::Status(503));
+        let clock = still();
+        // Six probes fail, 25 seconds apart from the first to the last: in service.
+        for _ in 0..6 {
+            started.probed().await;
+        }
+        assert!(ready.ready());
+        // The seventh is 30 seconds after the first: out of service. (The line's first use may have been another test's,
+        // whose thread has no subscriber and turned it off.)
+        tracing::callsite::rebuild_interest_cache();
+        started.probed().await;
+        until(|| !ready.ready()).await;
+        started.shows("503").await;
+        assert_eq!(started.greeting().await, REFUSED);
+        // Why, on the health endpoint and on the one line that says recording stopped working; no probe logged a line.
+        let body = started.health_body().await;
+        assert_eq!(
+            (&body["ready"], &body["probe_state"]),
+            (&json!(false), &json!("probe_server_error"))
+        );
+        // The last probe ended now: the clock stands still.
+        assert_eq!(body["probe_age_s"], 0);
+        for timing in ["probe_ms", "store_ms", "record_ms"] {
+            assert!(body[timing].is_u64(), "{timing}");
+        }
+        let changed = log.lines("MX_DEPENDENCY");
+        assert_eq!(changed.len(), 1);
+        let line = &changed[0];
+        assert_eq!(
+            (&line["dependency"], &line["working"]),
+            (&json!("Commit"), &json!(false))
+        );
+        assert_eq!(
+            (&line["reason"], &line["probe_state"]),
+            (&json!("probe_failed"), &json!("probe_server_error"))
+        );
+        for timing in ["probe_ms", "store_ms", "record_ms"] {
+            assert!(line[timing].is_u64(), "{timing}");
+        }
+        assert!(log.lines("MX_STORE_FAILED").is_empty() && log.lines("MX_API_REFUSED").is_empty());
+        // Lookups are answered all the while, and say nothing about recording: it stays out of service.
+        for _ in 0..12 {
+            let host = api.host(HOST, "192.0.2.1".parse().unwrap()).await;
+            assert_eq!(host, Host::Claimed { ask: false });
+            assert!(api.probe("mx.example.net").await);
+            started.probed().await;
+        }
+        assert!(!ready.ready());
+        started.shows("503").await;
+        // Recording works again: the next probe sees it.
+        started.api.probe.always(Fault::None);
+        started.api.commit.always(Fault::None);
+        tracing::callsite::rebuild_interest_cache();
+        started.probed().await;
+        until(|| ready.ready()).await;
+        started.shows("200").await;
+        assert_eq!(started.health_body().await["probe_state"], "ok");
+        // It ages until the next probe.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        started.shows("200").await;
+        assert_eq!(started.health_body().await["probe_age_s"], 3);
+        let changed = log.lines("MX_DEPENDENCY");
+        assert_eq!(changed.len(), 2);
+        assert_eq!(
+            (
+                &changed[1]["working"],
+                &changed[1]["reason"],
+                &changed[1]["probe_state"]
+            ),
+            (&json!(true), &json!("probe_ok"), &json!("ok"))
+        );
+        drop(clock);
+        let reply = started.deliver().await;
+        started.arrived(&reply);
+        // Every probe wrote a new object of its own, and none recorded a message.
+        assert_eq!(started.api.commits().len(), 1);
+        assert_eq!(started.objects.objects(), 1);
+        assert_eq!(started.objects.probes(), started.objects.probe.calls());
+        assert_eq!(started.api.refused(), Vec::<String>::new());
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_healthy_server_stays_in_service_and_its_probes_leave_no_message() {
+        let started = Started::start(Fakes::start().await).await;
+        started.first_round().await;
+        let clock = still();
+        // Two minutes with no mail: a probe every five seconds, each stored and recorded.
+        let (stored, probes) = (started.objects.probe.calls(), started.api.probe.calls());
+        for _ in 0..24 {
+            started.probed().await;
+            assert!(started.server.ready.ready());
+        }
+        started.shows("200").await;
+        drop(clock);
+        assert!(started.greeting().await.starts_with("220 "));
+        assert_eq!(started.api.probe.calls(), probes + 24);
+        assert_eq!(started.objects.probe.calls(), stored + 24);
+        // Each is a new object of its own; no message is stored or recorded for them, and nothing they sent broke a
+        // contract.
+        assert_eq!(started.objects.probes(), stored + 24);
+        let keys: std::collections::HashSet<_> = started
+            .api
+            .probe
+            .bodies()
+            .iter()
+            .map(|body| serde_json::from_slice::<serde_json::Value>(body).unwrap()["key"].clone())
+            .collect();
+        assert_eq!(keys.len(), probes + 24);
+        assert_eq!(started.objects.objects(), 0);
+        assert_eq!(started.objects.put.calls(), 0);
+        assert!(started.api.commits().is_empty());
+        assert_eq!(started.api.commit.calls(), 0);
+        assert_eq!(started.objects.refused(), Vec::<String>::new());
+        assert_eq!(started.api.refused(), Vec::<String>::new());
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_failing_probe_neither_fails_a_message_nor_hides_that_it_was_recorded() {
+        let started = Started::start(Fakes::start().await).await;
+        started.first_round().await;
+        let clock = still();
+        // Only the probe is refused; messages are recorded.
+        started.api.probe.always(Fault::Status(503));
+        // A message every 25 seconds for a minute and a half: each is recorded, and each recording counts.
+        for _ in 0..4 {
+            let reply = started.deliver().await;
+            started.arrived(&reply);
+            for _ in 0..5 {
+                started.probed().await;
+            }
+            assert!(started.server.ready.ready());
+        }
+        assert_eq!(started.api.commits().len(), 4);
+        // The messages stop: half a minute of failed probes is out of service.
+        for _ in 0..2 {
+            started.probed().await;
+        }
+        until(|| !started.server.ready.ready()).await;
+        started.shows("503").await;
+        drop(clock);
+        assert_eq!(started.api.commits().len(), 4);
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_probe_cut_off_long_past_its_limit_says_nothing_and_one_cut_off_on_time_is_a_failure()
+    {
+        let started = Started::start(Fakes::start().await).await;
+        let ready = &started.server.ready;
+        started.first_round().await;
+        let clock = still();
+        // The store takes the probe's write and never answers.
+        started.objects.probe.always(Fault::Hang);
+        let writes = started.objects.probe.calls();
+        // Timers are rounded up to the millisecond.
+        tokio::time::advance(ready::PROBE + Duration::from_millis(1)).await;
+        started.probed_store(writes + 1).await;
+        // The clock moves on a minute at a time while each waits (as a stalled runtime would see it): nothing is counted.
+        for n in 2..=5 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            started.probed_store(writes + n).await;
+        }
+        assert!(ready.ready());
+        assert_eq!(started.health_body().await["probe_state"], "probe_late");
+        // Cut off on time, each is a failure of the store and of recording: out of service half a minute later.
+        for n in 6..=11 {
+            tokio::time::advance(store::PROBE + Duration::from_millis(1)).await;
+            started.probed_store(writes + n).await;
+        }
+        assert!(ready.ready());
+        tokio::time::advance(store::PROBE + Duration::from_millis(1)).await;
+        until(|| !ready.ready()).await;
+        started.shows("503").await;
+        assert_eq!(started.health_body().await["probe_state"], "store_timeout");
+        drop(clock);
+        started.stop().await;
+    }
+    #[test]
+    fn servers_start_probing_at_offsets_of_their_own_within_an_interval() {
+        let offsets: Vec<_> = (0..32).map(|_| offset()).collect();
+        assert!(offsets.iter().all(|offset| *offset < ready::PROBE));
+        assert!(offsets.iter().any(|offset| *offset != offsets[0]));
+    }
+    #[tokio::test]
+    async fn the_host_record_says_what_the_last_recording_probe_came_to() {
+        let lab = Lab::start().await;
+        until(|| lab.server.ready.probe_rounds() >= 1).await;
+        // Written every half minute: the next one has the probe's state, age and time.
+        let before = lab.records("MX_HOST").len();
+        pass(records::HOST_EVERY).await;
+        let host = lab.recorded("MX_HOST", before + 1).await.pop().unwrap();
+        assert_eq!(host["probe_state"], "ok");
+        assert!(host["probe_age_s"].is_u64() && host["probe_ms"].is_u64());
+        // A store that refuses writes: the next records say why.
+        lab.store.probe.always(Fault::Status(403));
+        let rounds = lab.server.ready.probe_rounds();
+        until(|| lab.server.ready.probe_rounds() > rounds + 1).await;
+        let before = lab.records("MX_HOST").len();
+        pass(records::HOST_EVERY).await;
+        let host = lab.recorded("MX_HOST", before + 1).await.pop().unwrap();
+        assert_eq!(host["probe_state"], "store_denied");
     }
     #[tokio::test]
     async fn a_server_whose_scanner_is_not_up_yet_starts_out_of_service() {
@@ -677,14 +1038,9 @@ mod tests {
             (&first["ready"], &first["reasons"]),
             (&serde_json::json!(true), &serde_json::json!([]))
         );
-        for unknown in [
-            "probe_state",
-            "probe_age_s",
-            "probe_ms",
-            "clock_error_ms",
-            "config_version",
-            "cert_days",
-        ] {
+        // The first may come before the first recording probe has ended, or after.
+        assert!(first["probe_state"].is_null() || first["probe_state"] == "ok");
+        for unknown in ["clock_error_ms", "config_version", "cert_days"] {
             assert!(first[unknown].is_null(), "{unknown}");
         }
         assert_eq!(

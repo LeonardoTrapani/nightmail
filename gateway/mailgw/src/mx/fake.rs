@@ -1,5 +1,7 @@
 //! In-process stand-ins for the object store (S3's PutObject and HeadObject) and for `POST /internal/v1/mx`, which fail
-//! on request. Each operation has a [`Script`]: what happens to its next calls, then to every later one.
+//! on request. Each operation has a [`Script`]: what happens to its next calls, then to every later one. The recording
+//! probe's calls have scripts of their own, which fail as the store's writes and the API's commits always do unless they
+//! are told otherwise: a broken way to record fails its probe too, and a probe takes none of a message's scripted faults.
 use super::api::PATH;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
@@ -83,6 +85,8 @@ pub struct Script(Arc<Mutex<Calls>>);
 struct Calls {
     next: VecDeque<Fault>,
     then: Fault,
+    /// `then` was set.
+    told: bool,
     count: usize,
     bodies: Vec<Vec<u8>>,
     forget: bool,
@@ -94,7 +98,8 @@ impl Script {
     }
     /// What happens to every call after those.
     pub fn always(&self, fault: Fault) {
-        self.0.lock().unwrap().then = fault;
+        let mut calls = self.0.lock().unwrap();
+        (calls.then, calls.told) = (fault, true);
     }
     pub fn calls(&self) -> usize {
         self.0.lock().unwrap().count
@@ -115,6 +120,18 @@ impl Script {
         }
         let then = calls.then.clone();
         calls.next.pop_front().unwrap_or(then)
+    }
+    /// A probe's call: its own faults, or else what every call of the operation it probes gets.
+    fn probe(&self, body: &[u8], of: &Script) -> Fault {
+        let mut calls = self.0.lock().unwrap();
+        calls.count += 1;
+        calls.bodies.push(body.to_vec());
+        let own = calls
+            .next
+            .pop_front()
+            .or_else(|| calls.told.then(|| calls.then.clone()));
+        drop(calls);
+        own.unwrap_or_else(|| of.0.lock().unwrap().then.clone())
     }
 }
 
@@ -198,6 +215,8 @@ pub struct FakeStore {
     /// The endpoint; objects are at `/{BUCKET}/staging/{id}`.
     pub url: String,
     pub put: Script,
+    /// Writes of the recording probe's objects.
+    pub probe: Script,
     objects: Objects,
     forget: Arc<AtomicBool>,
     only_new: Arc<AtomicBool>,
@@ -207,12 +226,13 @@ pub struct FakeStore {
 }
 impl FakeStore {
     pub async fn start() -> Self {
-        let put = Script::default();
+        let (put, probe) = (Script::default(), Script::default());
         let (objects, refused) = (Objects::default(), Log::default());
         let (forget, named) = (Arc::<AtomicBool>::default(), Log::default());
         let only_new = Arc::<AtomicBool>::default();
         let handler = {
-            let (put, forget, named) = (put.clone(), forget.clone(), named.clone());
+            let (put, probe, forget) = (put.clone(), probe.clone(), forget.clone());
+            let named = named.clone();
             let only_new = only_new.clone();
             let (objects, refused) = (objects.clone(), refused.clone());
             move |request: &Request| {
@@ -227,13 +247,16 @@ impl FakeStore {
                             true => 1 << 10,
                             false => usize::MAX,
                         };
-                        named.lock().unwrap().push(commit_named(request));
+                        if !probed(key) {
+                            named.lock().unwrap().push(commit_named(request));
+                        }
                         put_object(objects, key, request, keep)
                     }),
                     _ => Err("a method the store's credential doesn't have"),
                 };
                 match reply {
                     Ok(apply) if request.method == "HEAD" => (Fault::None, apply),
+                    Ok(apply) if probed(key) => (probe.probe(&request.body, &put), apply),
                     Ok(apply) => (put.call(&request.body), apply),
                     Err(why) => refuse(&refused, 403, why),
                 }
@@ -243,6 +266,7 @@ impl FakeStore {
         Self {
             url: server.url.clone(),
             put,
+            probe,
             objects,
             forget,
             only_new,
@@ -266,8 +290,15 @@ impl FakeStore {
         let objects = self.objects.lock().unwrap();
         objects.get(&format!("staging/{id}")).cloned()
     }
+    /// Messages' objects.
     pub fn objects(&self) -> usize {
-        self.objects.lock().unwrap().len()
+        let objects = self.objects.lock().unwrap();
+        objects.keys().filter(|key| !probed(key)).count()
+    }
+    /// The recording probe's objects.
+    pub fn probes(&self) -> usize {
+        let objects = self.objects.lock().unwrap();
+        objects.keys().filter(|key| probed(key)).count()
     }
     /// The commit each write named, in order.
     pub fn named(&self) -> Vec<String> {
@@ -277,6 +308,10 @@ impl FakeStore {
     pub fn refused(&self) -> Vec<String> {
         self.refused.lock().unwrap().clone()
     }
+}
+/// A key of the recording probe's objects.
+fn probed(key: &str) -> bool {
+    key.starts_with("staging/mx-probe-")
 }
 fn check_put(request: &Request, only_new: bool) -> Result<(), &'static str> {
     let header = |name: &str| request.headers.get(name).map(String::as_str);
@@ -288,7 +323,7 @@ fn check_put(request: &Request, only_new: bool) -> Result<(), &'static str> {
     }
     let named = commit_named(request);
     let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    if !(named.len() == 64 && named.bytes().all(hex)) && !request.path.contains("/mx-probe") {
+    if !(named.len() == 64 && named.bytes().all(hex)) {
         return Err("no commit named");
     }
     if header("if-match").is_some() || header("if-none-match").is_some_and(|value| value != "*") {
@@ -356,6 +391,8 @@ pub struct FakeApi {
     pub host: Script,
     pub drops: Script,
     pub commit: Script,
+    /// The recording probe.
+    pub probe: Script,
     claimed: Arc<Mutex<HashSet<String>>>,
     asked: Arc<Mutex<HashSet<String>>>,
     dropped: Arc<Mutex<HashSet<String>>>,
@@ -365,16 +402,18 @@ pub struct FakeApi {
     /// Commits answered, also when their client had gone.
     answered: Arc<AtomicUsize>,
     refused: Log,
+    /// The scope (its hex SHA-256) of every request, in order.
+    scopes: Log,
     server: Server,
 }
 /// The recorded messages by ID, with the hex SHA-256 of the body that recorded each.
 type Commits = Arc<Mutex<HashMap<String, (Value, String)>>>;
 impl FakeApi {
-    /// With a store, a commit is refused unless the object is there with its size and checksum and names this very body, as
-    /// the API does. A commit names its deadline and records nothing from then on, as the API does.
+    /// With a store, commits and probes check the object's size, checksum and request digest. A probe leaves no
+    /// receipt; a commit also checks its deadline and records nothing once it expires.
     pub async fn start(store: Option<&FakeStore>) -> Self {
         let (host, commit) = (Script::default(), Script::default());
-        let drops = Script::default();
+        let (drops, probe) = (Script::default(), Script::default());
         let claimed = Arc::<Mutex<HashSet<String>>>::default();
         let asked = Arc::<Mutex<HashSet<String>>>::default();
         let dropped = Arc::<Mutex<HashSet<String>>>::default();
@@ -383,17 +422,44 @@ impl FakeApi {
             Arc::<Mutex<Vec<i64>>>::default(),
             Arc::<AtomicUsize>::default(),
         );
+        let scopes = Log::default();
         let objects = store.map(|store| store.objects.clone());
         let handler = {
             let (host, commit, claimed) = (host.clone(), commit.clone(), claimed.clone());
             let (drops, asked, dropped) = (drops.clone(), asked.clone(), dropped.clone());
             let (commits, refused) = (commits.clone(), refused.clone());
             let (deadlines, answered) = (deadlines.clone(), answered.clone());
+            let (probe, scopes) = (probe.clone(), scopes.clone());
             move |request: &Request| {
+                let scope = request.headers.get("x-bane-scope").cloned();
+                scopes.lock().unwrap().push(scope.unwrap_or_default());
                 let body = match check_signed(request) {
                     Ok(body) => body,
                     Err(why) => return refuse(&refused, 403, why),
                 };
+                if body["op"] == "probe" {
+                    if let Err(why) = check_probe(&body) {
+                        return refuse(&refused, 422, why);
+                    }
+                    let objects = objects.clone();
+                    let sha256 = hex::encode(Sha256::digest(&request.body));
+                    let apply: Apply = Box::new(move |_| {
+                        let key = body["key"].as_str().unwrap_or_default();
+                        let kept = objects.is_none_or(|objects| {
+                            let objects = objects.lock().unwrap();
+                            let object = objects.get(&format!("staging/{key}"));
+                            object.is_some_and(|object| {
+                                same(object, &body) && object.commit == sha256
+                            })
+                        });
+                        let mismatch = json!({"error":{"code":"MX_OBJECT_MISMATCH"}});
+                        match kept {
+                            true => Reply::json(json!({"probed":true})),
+                            false => Reply::new(409, mismatch.to_string().into_bytes()),
+                        }
+                    });
+                    return (probe.probe(&request.body, &commit), apply);
+                }
                 let hosts = claimed.lock().unwrap().clone();
                 if body["op"] == "host" {
                     let name = body["host"].as_str().unwrap_or_default();
@@ -466,6 +532,7 @@ impl FakeApi {
             host,
             drops,
             commit,
+            probe,
             claimed,
             asked,
             dropped,
@@ -473,6 +540,7 @@ impl FakeApi {
             deadlines,
             answered,
             refused,
+            scopes,
             server,
         }
     }
@@ -517,6 +585,10 @@ impl FakeApi {
     /// The commits answered so far, also those whose client had gone.
     pub fn answered(&self) -> usize {
         self.answered.load(Relaxed)
+    }
+    /// The scope of every request, in order.
+    pub fn scopes(&self) -> Vec<String> {
+        self.scopes.lock().unwrap().clone()
     }
     /// Waits for a client to close before it took a whole answer: how much of it was sent.
     pub async fn cut_off(&self) -> usize {
@@ -585,6 +657,7 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
     let host = match body["op"].as_str() {
         Some("host") => body["host"].as_str().unwrap_or_default().to_owned(),
         Some("commit" | "drops") => host_of(recipients(&body).next().unwrap_or_default()),
+        Some("probe") => super::api::PROBE_SCOPE.to_owned(),
         _ => return Err("an unknown operation"),
     };
     if scope != hex::encode(Sha256::digest(host.to_ascii_lowercase())) {
@@ -610,6 +683,17 @@ fn check_commit(body: &Value) -> Result<(), &'static str> {
         return Err("not 1 to 100 recipients");
     }
     Ok(())
+}
+fn check_probe(body: &Value) -> Result<(), &'static str> {
+    let key = body["key"].as_str().unwrap_or_default();
+    let key = key.strip_prefix("mx-probe-").unwrap_or_default();
+    let ours = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    if key.is_empty() || key.len() > 64 || !key.chars().all(ours) {
+        return Err("a key that isn't the probe's");
+    }
+    let size = body["size"].as_u64().unwrap_or_default();
+    let known = (1..=1024).contains(&size) && body.as_object().unwrap().len() == 4;
+    known.then_some(()).ok_or("not the agreed probe")
 }
 fn check_drops(body: &Value) -> Result<(), &'static str> {
     if !(1..=100).contains(&recipients(body).count()) {

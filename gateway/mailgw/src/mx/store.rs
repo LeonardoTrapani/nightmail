@@ -1,5 +1,6 @@
 //! Writes a message to the object store. Nothing is ever read, listed or deleted there.
 use super::{
+    api::Probe,
     ready::{Dependency, Ready},
     spool::Stored,
 };
@@ -15,7 +16,6 @@ use aws_smithy_http_client::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mailgw_core::reason::Reason;
-use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -24,7 +24,8 @@ pub const BUDGET: Duration = Duration::from_secs(8);
 /// The first write, so a hung one leaves time for the second.
 const FIRST: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(100);
-const PROBE: Duration = Duration::from_secs(5);
+/// The most a probe's write may take.
+pub const PROBE: Duration = Duration::from_secs(5);
 /// The object's user metadata with the hex SHA-256 of its commit.
 const COMMIT: &str = "commit-sha256";
 
@@ -158,24 +159,50 @@ impl Store {
         )
         .await
     }
-    /// One byte, to see whether the store takes writes again. After the first probe the object is there, and the store's
-    /// refusal to replace it is as good an answer.
-    pub async fn probe(&self) -> bool {
-        let body = b"1";
-        let (written, _) = self
-            .write(
-                "mx-probe",
-                ByteStream::from_static(body),
-                1,
-                Sha256::digest(body).into(),
-                // No commit can name this key.
-                None,
-                Instant::now() + PROBE,
+    /// Writes the recording probe's object as a message's is written, to a key of its own: only a new object stored is an
+    /// answer, and otherwise the store's reason (store_exists when an object is there already). Neither logged nor
+    /// reported: the caller counts it.
+    pub async fn probe(&self, probe: &Probe) -> Result<(), Reason> {
+        let body = ByteStream::from(probe.object.clone());
+        let size = probe.object.len() as u64;
+        let until = Instant::now() + PROBE;
+        let (written, cause) = self
+            .send(
+                &probe.key,
+                body,
+                size,
+                probe.sha256,
+                Some(probe.request),
+                until,
             )
             .await;
-        matches!(written, Written::Stored | Written::Exists)
+        match written {
+            Written::Stored => Ok(()),
+            _ => Err(cause.unwrap_or(Reason::StoreRefused)),
+        }
     }
+    /// One write of a message, reported to readiness, and logged when it failed.
     async fn write(
+        &self,
+        id: &str,
+        body: ByteStream,
+        size: u64,
+        sha256: [u8; 32],
+        commit: Option<[u8; 32]>,
+        until: Instant,
+    ) -> (Written, Option<Reason>) {
+        let (written, cause) = self.send(id, body, size, sha256, commit, until).await;
+        // An object that is there already is an answer from a working store.
+        let answered = matches!(written, Written::Stored | Written::Exists);
+        self.ready.report(Dependency::Store, answered);
+        // Whether an object that is there already is a failure is for the caller to say.
+        if let Some(reason) = cause.filter(|_| written != Written::Exists) {
+            tracing::warn!(reason = reason.as_str(), ?written, "MX_STORE_FAILED");
+        }
+        (written, cause)
+    }
+    /// One write, and why it failed.
+    async fn send(
         &self,
         id: &str,
         body: ByteStream,
@@ -218,13 +245,6 @@ impl Store {
             }
             Err(_) => (Written::Unknown, Some(Reason::StoreTimeout)),
         };
-        // An object that is there already is an answer from a working store.
-        let answered = matches!(written, Written::Stored | Written::Exists);
-        self.ready.report(Dependency::Store, answered);
-        // Whether an object that is there already is a failure is for the caller to say.
-        if let Some(reason) = cause.filter(|_| written != Written::Exists) {
-            tracing::warn!(reason = reason.as_str(), ?written, "MX_STORE_FAILED");
-        }
         (written, cause)
     }
 }
@@ -256,6 +276,7 @@ pub mod tests {
     };
     use super::*;
     use aws_sdk_s3::config::Credentials;
+    use sha2::{Digest, Sha256};
 
     const ID: &str = "mx-01JDK4Z0000000000000000000";
     const NAMED: [u8; 32] = [0xab; 32];
@@ -401,9 +422,11 @@ pub mod tests {
         let (log, _guard) = Log::capture();
         let fake = FakeStore::start().await;
         let store = client(&fake, &Arc::default()).await;
-        // The probe's object is there after the first probe; the store refusing to replace it is an answer.
-        assert!(store.probe().await && store.probe().await);
-        assert_eq!(fake.put.calls(), 2);
+        // A probe's write logs nothing, stored or not.
+        let probe = Probe::new().unwrap();
+        assert_eq!(store.probe(&probe).await, Ok(()));
+        assert_eq!(store.probe(&probe).await, Err(Reason::StoreExists));
+        assert_eq!(fake.probe.calls(), 2);
         assert_eq!(log.lines("MX_STORE_FAILED").len(), 0);
         // A key taken on the first write is a failure.
         let (stored, _) = message(10).await;
@@ -421,11 +444,12 @@ pub mod tests {
         let body = b"1";
         let put = |condition: Option<&str>| {
             let mut put = reqwest::Client::new()
-                .put(format!("{}/{BUCKET}/staging/mx-probe", fake.url))
+                .put(format!("{}/{BUCKET}/staging/{ID}", fake.url))
                 .header(
                     "x-amz-checksum-sha256",
                     STANDARD.encode(Sha256::digest(body)),
                 )
+                .header("x-amz-meta-commit-sha256", "ab".repeat(32))
                 .header("authorization", "AWS4-HMAC-SHA256 x")
                 .body(body.to_vec());
             if let Some(condition) = condition {
@@ -487,7 +511,7 @@ pub mod tests {
         assert!(fake.object(ID).unwrap().bytes == bytes);
     }
     #[tokio::test]
-    async fn a_failed_store_is_not_ready_until_a_probe_writes() {
+    async fn a_failed_store_answers_the_probe_once_it_takes_writes_again() {
         let fake = FakeStore::start().await;
         let ready = Arc::new(Ready::default());
         let store = client(&fake, &ready).await;
@@ -500,24 +524,50 @@ pub mod tests {
         tokio::time::resume();
         assert!(store.put(ID, &stored, NAMED).await.result.is_err());
         assert!(!ready.ready());
-        assert!(!store.probe().await);
-        assert!(!ready.ready());
+        let failed = store.probe(&Probe::new().unwrap()).await;
+        assert_eq!(failed, Err(Reason::StoreServerError));
         fake.put.always(Fault::None);
-        assert!(store.probe().await);
-        assert!(ready.ready());
-        let probe = fake.object("mx-probe").unwrap();
-        assert_eq!((probe.bytes.len(), &*probe.commit), (1, ""));
-        // The probe's object is there now: the store refusing to replace it is an answer too, and brings it back.
-        fake.put.always(Fault::Status(500));
-        assert!(store.put(ID, &stored, NAMED).await.result.is_err());
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(30)).await;
-        tokio::time::resume();
-        assert!(store.put(ID, &stored, NAMED).await.result.is_err());
+        let probe = Probe::new().unwrap();
+        assert_eq!(store.probe(&probe).await, Ok(()));
+        assert_eq!(fake.object(&probe.key).unwrap().bytes, probe.object);
+        assert_eq!((fake.probes(), fake.objects(), fake.put.calls()), (1, 0, 4));
+        // Its caller counts it: a probe reports nothing itself.
         assert!(!ready.ready());
-        fake.put.always(Fault::None);
-        assert!(store.probe().await);
+    }
+    #[tokio::test]
+    async fn every_probe_stores_a_new_object_as_a_message_is_stored() {
+        let fake = FakeStore::start().await;
+        let ready = Arc::new(Ready::default());
+        let store = client(&fake, &ready).await;
+        // Each probe is a new object under a key of its own, with its checksum and the request it names.
+        let probes: Vec<_> = (0..3).map(|_| Probe::new().unwrap()).collect();
+        for probe in &probes {
+            // A message's ID is upper case after "mx-"; a key is flat under staging/.
+            assert!(probe.key.starts_with("mx-probe-") && !probe.key.contains('/'));
+            assert_eq!(store.probe(probe).await, Ok(()));
+            let object = fake.object(&probe.key).unwrap();
+            assert!(object.bytes == probe.object);
+            let sha256 = STANDARD.encode(Sha256::digest(&probe.object));
+            assert_eq!(object.sha256, sha256);
+            assert_eq!(object.commit, hex::encode(probe.request));
+        }
+        assert_eq!((fake.probe.calls(), fake.probes()), (3, 3));
+        // An object already there is no write: the probe fails, and nothing is replaced.
+        assert_eq!(store.probe(&probes[0]).await, Err(Reason::StoreExists));
+        assert_eq!((fake.probe.calls(), fake.probes()), (4, 3));
+        assert_eq!((fake.put.calls(), fake.objects()), (0, 0));
+        assert_eq!(fake.refused(), Vec::<String>::new());
+        // A store that refuses the write fails the probe with its reason, and a message's write isn't held up by it.
+        for (fault, reason) in [
+            (Fault::Status(503), Reason::StoreServerError),
+            (Fault::Status(403), Reason::StoreDenied),
+            (Fault::Close, Reason::StoreTransport),
+        ] {
+            fake.probe.always(fault);
+            assert_eq!(store.probe(&Probe::new().unwrap()).await, Err(reason));
+        }
+        let (stored, _) = message(10).await;
+        assert_eq!(store.put(ID, &stored, NAMED).await.result, Ok(()));
         assert!(ready.ready());
-        assert_eq!(fake.object("mx-probe").unwrap().bytes.len(), 1);
     }
 }

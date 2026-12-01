@@ -1479,7 +1479,9 @@ pub mod tests {
     /// The status of a health endpoint's answer.
     pub async fn health(addr: SocketAddr) -> String {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        tcp.write_all(b"GET /health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         let mut answer = String::new();
         tcp.read_to_string(&mut answer).await.unwrap();
         answer[9..12].to_owned()
@@ -3661,6 +3663,7 @@ pub mod tests {
                 handshakes: 0,
                 arriving_bytes: 0,
                 auth_bytes: None,
+                probe: None,
             },
             false,
         );

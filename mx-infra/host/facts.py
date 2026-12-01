@@ -1,7 +1,7 @@
 """Bounded projection of the gateway's v1 wire registry. Unknown strings never leave the host."""
 import re
 
-from record_model import ATTEMPT_FIELDS, U32, RECORDS, REASONS as WIRE_REASONS, project_value
+from record_model import ATTEMPT_FIELDS, U32, RECORDS, PROBE_STATES, REASONS as WIRE_REASONS, project_value
 
 PERMANENT = {
     ("command",500): "line_long line_discard_limit line_ending syntax_control syntax_verb syntax_helo syntax_args",
@@ -35,6 +35,8 @@ for prefix, choices in {
 REASONS.update(v+"_deadline" for v in "spf dkim dmarc checks scan rspamd clamd".split())
 REASONS.update(op+"_"+why for op in ("lookup","drops","commit","probe")
                for why in "timeout transport denied throttled bad_request bad_response server_error".split())
+REASONS.update(WIRE_REASONS)
+LEGACY_PROBE_STATES = REASONS | PROBE_STATES
 CODES = set("""MX_SESSION MX_MESSAGE MX_HOST MX_DEPENDENCY MX_SPAM_NOT_SCANNED MX_SPAM_SCAN_UNFINISHED
 MX_SCAN_FAILED MX_STORE_FAILED MX_COMMIT_TOO_LARGE MX_DRAIN_CUT_OFF""".split())
 SCANNED = {"accepted", "not_recorded", "commit failed", "commit too large", "checks unavailable", "not stored", "refused", "virus"}
@@ -149,6 +151,10 @@ def project(event, losses=None):
         result["verdicts"] = None
     if code == "MX_MESSAGE":
         message_signals(result)
+    if code == "MX_DEPENDENCY":
+        if one(event.get("probe_state"),PROBE_STATES):
+            result["probe_state"] = event["probe_state"]
+        result.update(fields(event,("probe_ms","store_ms","record_ms")))
     if code != "MX_HOST":
         return result
     boot = event.get("boot_id")
@@ -165,8 +171,7 @@ def project(event, losses=None):
     if "probe_state" in event:
         result["probe_state"] = {k:v for k,v in probes.items() if k in PROBES and
                                  (type(v) is bool or v is None or one(v,{"up","down","unknown","ready","failed"}))} if isinstance(probes,dict) else None
-        if one(probes,REASONS | {"ok","store_failed","commit_failed","commit_unreadable","object_mismatch",
-                                "object_check_failed","db_write_failed","commit_refused"}): result["probe_state"] = probes
+        if one(probes,LEGACY_PROBE_STATES): result["probe_state"] = probes
     if isinstance(event.get("budgets"),dict):
         result["budgets"] = {k:fields(v, {"used","limit"}) for k,v in event["budgets"].items() if k in BUDGETS and isinstance(v,dict)}
     if isinstance(event.get("minutes"),list):

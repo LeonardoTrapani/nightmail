@@ -1,5 +1,5 @@
-//! The signed client of `POST /internal/v1/mx`: is a host claimed, would a message be dropped, and record a message that
-//! is already stored.
+//! The signed client of `POST /internal/v1/mx`: is a host claimed, would a message be dropped, record a message that
+//! is already stored, and the probe of recording.
 use super::{
     ready::{Dependency, Ready},
     records::{Count, Records},
@@ -41,7 +41,7 @@ const HOSTS: usize = 10_000;
 /// One try to record a message, the last of them, and all of them. The last waits as long as the API may take, and no
 /// try starts too late for that: a message recorded after its sender was told to try again arrives twice.
 const TRY: Duration = Duration::from_secs(5);
-const LAST_TRY: Duration = Duration::from_secs(7);
+pub const LAST_TRY: Duration = Duration::from_secs(7);
 const COMMIT: Duration = Duration::from_secs(17);
 const LAST_START: Duration = COMMIT.saturating_sub(LAST_TRY);
 /// Between tries, doubling up to the second.
@@ -110,12 +110,14 @@ impl Answer {
         };
         Some(serde_json::from_slice::<Envelope>(body).ok()?.error.code)
     }
-    fn code(&self) -> Option<Reason> {
+    fn code(&self, op: Op) -> Option<Reason> {
         match self.api_code()? {
             "MX_OBJECT_UNAVAILABLE" => Some(Reason::ObjectUnavailable),
             "MX_REGION_UNAVAILABLE" => Some(Reason::RegionUnavailable),
-            "MX_DEADLINE" => Some(Reason::CommitDeadline),
-            "MX_COMMIT_UNKNOWN" => Some(Reason::CommitUnknown),
+            "MX_DEADLINE" if matches!(op, Op::Commit) => Some(Reason::CommitDeadline),
+            "MX_COMMIT_UNKNOWN" if matches!(op, Op::Commit) => Some(Reason::CommitUnknown),
+            "MX_OBJECT_MISMATCH" if matches!(op, Op::Probe) => Some(Reason::ObjectMismatch),
+            "MX_PROBE_WRITE_FAILED" if matches!(op, Op::Probe) => Some(Reason::DbWriteFailed),
             _ => None,
         }
     }
@@ -166,13 +168,15 @@ enum Op {
     Lookup,
     Drops,
     Commit,
+    Probe,
 }
 impl Op {
     /// Whether a refusal of this call with this status may name a code the server knows (`Answer::code`): the API's
     /// object, region and deadline answers are a commit's 503s. A commit's other refusals and failures are read too, to
     /// tell the API's own from a page of something on the way.
+    /// A recording probe also reads an object mismatch (409) or a write failure (503).
     fn names(self, status: u16) -> bool {
-        matches!((self, status), (Op::Commit, 400..))
+        matches!((self, status), (Op::Commit, 400..) | (Op::Probe, 409 | 503))
     }
     /// The cause of an answer that is no clear one, or of none.
     fn cause(self, answer: &Answer) -> Reason {
@@ -213,8 +217,17 @@ impl Op {
                 CommitBadResponse,
                 CommitServerError,
             ],
+            Op::Probe => [
+                ProbeTimeout,
+                ProbeTransport,
+                ProbeDenied,
+                ProbeThrottled,
+                ProbeBadRequest,
+                ProbeBadResponse,
+                ProbeServerError,
+            ],
         };
-        if let Some(reason) = answer.code() {
+        if let Some(reason) = answer.code(self) {
             return reason;
         }
         match answer {
@@ -319,6 +332,57 @@ fn hex_digest<S: Serializer>(digest: &[u8; 32], s: S) -> Result<S::Ok, S::Error>
 }
 fn milliseconds<S: Serializer>(date: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&date.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+/// The scope every probe is signed for, so that all of them share one admission lane at the API. It has an `@`, which no
+/// host does (a recipient's host is what follows its last `@`), so no lookup a sender can cause shares the lane.
+pub const PROBE_SCOPE: &str = "@mx-probe";
+
+/// The recording probe: a small object the store writes as it writes a message (its checksum, the one request that may
+/// check it, If-None-Match), and that request, which the API answers only after it checked the object and made the write
+/// a commit makes, rolled back. Every probe has a key of its own, lower case so it is never a message's ID, so every probe
+/// is a new write as a message's is; the bucket's staging lifecycle removes them after three days.
+pub struct Probe {
+    /// Under `staging/`.
+    pub key: String,
+    pub object: Vec<u8>,
+    pub sha256: [u8; 32],
+    body: Vec<u8>,
+    /// What the object names.
+    pub request: [u8; 32],
+}
+impl Probe {
+    /// Nothing when no random key can be made.
+    pub fn new() -> Option<Self> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).ok()?;
+        Some(Self::named(format!("mx-probe-{}", hex::encode(random))))
+    }
+    fn named(key: String) -> Self {
+        #[derive(Serialize)]
+        struct Op<'a> {
+            op: &'a str,
+            key: &'a str,
+            size: usize,
+            sha256: String,
+        }
+        let object = format!("Subject: probe\r\n\r\n{key}\r\n").into_bytes();
+        let sha256: [u8; 32] = Sha256::digest(&object).into();
+        let op = Op {
+            op: "probe",
+            key: &key,
+            size: object.len(),
+            sha256: hex::encode(sha256),
+        };
+        let body = serde_json::to_vec(&op).unwrap_or_default();
+        Self {
+            request: Sha256::digest(&body).into(),
+            key,
+            object,
+            sha256,
+            body,
+        }
+    }
 }
 
 enum Answer {
@@ -437,16 +501,29 @@ impl Api {
             Answer::Nothing(_) => Err(Op::Drops.cause(&answer)),
         }
     }
-    /// A signed lookup of the server's own name, to see whether the API answers again; an answer clears the failures of
-    /// lookups and of commits. It doesn't see whether a commit works, so when only that is broken the server turns ready
-    /// here and not ready again 30 seconds of failures later. Closing that needs a probe of the commit path, which the API
-    /// doesn't offer.
+    /// A signed lookup of the server's own name, to see whether lookups are answered again. It says nothing about
+    /// recording, which only the recording probe and real commits do.
     pub async fn probe(&self, hostname: &str) -> bool {
-        let answered = self.lookup(&hostname.to_ascii_lowercase()).await.is_ok();
-        if answered {
-            self.ready.report(Dependency::Commit, true);
+        self.lookup(&hostname.to_ascii_lowercase()).await.is_ok()
+    }
+    /// Whether the API recorded the probe as it records a message: it checked the stored object and made a commit's write.
+    /// Any other answer, a refusal of the probe itself included, is a failure, with its reason. None is logged: the
+    /// caller counts it. It waits as long as a commit's last try.
+    pub async fn recorded(&self, probe: &Probe) -> Result<(), Reason> {
+        #[derive(Deserialize)]
+        struct Probed {
+            probed: bool,
         }
-        answered
+        let answer = self
+            .call(Op::Probe, PROBE_SCOPE, &probe.body, LAST_TRY)
+            .await;
+        match &answer {
+            Answer::Http(200, body) => match serde_json::from_slice(body) {
+                Ok(Probed { probed: true }) => Ok(()),
+                _ => Err(Op::Probe.cause(&answer)),
+            },
+            _ => Err(Op::Probe.cause(&answer)),
+        }
     }
     /// The server is stopping: no try of a commit starts from now on that could still run at `at`.
     pub fn stop_by(&self, at: Instant) {
@@ -1913,11 +1990,138 @@ mod tests {
         }
         assert_eq!(fake.host.calls(), looked);
         assert!(start.elapsed() >= Duration::from_secs(30));
-        // Nor do they turn it ready again; only the probe does.
+        // Nor do they turn it ready again, and neither does the lookup probe: only recording does.
         assert_eq!(api.host("t1.example.net", ip(1)).await, CLAIMED_HOST);
-        assert!(!ready.ready());
         assert!(api.probe("mx1.example.net").await);
+        assert!(!ready.ready());
+        fake.commit.always(Fault::None);
+        assert!(api.commit(&request()).await.result.is_ok());
         assert!(ready.ready());
+    }
+    #[tokio::test]
+    async fn a_probe_and_a_lookup_of_any_host_never_share_a_lane() {
+        let objects = FakeStore::start().await;
+        let store = store::tests::client(&objects, &Arc::default()).await;
+        let fake = FakeApi::start(Some(&objects)).await;
+        let api = client(&fake, &Arc::default());
+        let probe = Probe::new().unwrap();
+        assert_eq!(store.probe(&probe).await, Ok(()));
+        assert_eq!(api.recorded(&probe).await, Ok(()));
+        // The hosts a sender could name that come closest to the probes' scope.
+        for host in ["mx-probe", "mx-probe.example.net", &probe.key] {
+            assert_eq!(api.host(host, ip(1)).await, Host::Unclaimed);
+        }
+        let scopes = fake.scopes();
+        assert_eq!(scopes.len(), 4);
+        assert!(
+            scopes[1..].iter().all(|scope| *scope != scopes[0]),
+            "{scopes:?}"
+        );
+        assert!(PROBE_SCOPE.contains('@'));
+    }
+    #[tokio::test]
+    async fn the_recording_probe_is_answered_only_once_its_object_was_checked_and_written() {
+        let objects = FakeStore::start().await;
+        let store = store::tests::client(&objects, &Arc::default()).await;
+        let fake = FakeApi::start(Some(&objects)).await;
+        let ready = Arc::new(Ready::default());
+        let api = client(&fake, &ready);
+        let probe = Probe::new().unwrap();
+        // Not stored yet, then stored.
+        assert_eq!(api.recorded(&probe).await, Err(Reason::ObjectMismatch));
+        assert_eq!(store.probe(&probe).await, Ok(()));
+        assert_eq!(api.recorded(&probe).await, Ok(()));
+        // Each probe has a key of its own, never a message's ID; another one's object isn't there.
+        let other = Probe::new().unwrap();
+        assert!(other.key != probe.key && other.key.starts_with("mx-probe-"));
+        assert!(other.key[3..].bytes().any(|b| b.is_ascii_lowercase()));
+        assert_eq!(api.recorded(&other).await, Err(Reason::ObjectMismatch));
+        // An object under the probe's key that isn't its own.
+        for fault in [Fault::WrongChecksum, Fault::WrongCommit] {
+            let objects = FakeStore::start().await;
+            let store = store::tests::client(&objects, &Arc::default()).await;
+            let fake = FakeApi::start(Some(&objects)).await;
+            objects.probe.script([fault.clone()]);
+            assert_eq!(store.probe(&probe).await, Ok(()));
+            let recorded = client(&fake, &Arc::default()).recorded(&probe).await;
+            assert_eq!(recorded, Err(Reason::ObjectMismatch), "{fault:?}");
+        }
+        // Every other answer is a failure, a refusal of the probe itself included, with its reason.
+        let failed = |status: u16, code: &str| {
+            let body = json!({"error":{"code":code,"message":"x","retryable":true}});
+            Fault::Answer(status, body.to_string().into_bytes())
+        };
+        use Reason::{
+            DbWriteFailed, ObjectMismatch, ObjectUnavailable, ProbeBadRequest, ProbeBadResponse,
+            ProbeDenied, ProbeServerError, ProbeThrottled, ProbeTimeout, ProbeTransport,
+            RegionUnavailable,
+        };
+        for (fault, reason) in [
+            (failed(503, "MX_PROBE_WRITE_FAILED"), DbWriteFailed),
+            (failed(503, "MX_OBJECT_UNAVAILABLE"), ObjectUnavailable),
+            (failed(503, "MX_REGION_UNAVAILABLE"), RegionUnavailable),
+            (failed(409, "MX_OBJECT_MISMATCH"), ObjectMismatch),
+            (failed(500, "INTERNAL_ERROR"), ProbeServerError),
+            (failed(429, "RATE_LIMITED"), ProbeThrottled),
+            (Fault::Status(429), ProbeThrottled),
+            (Fault::Status(400), ProbeBadRequest),
+            (Fault::Status(403), ProbeDenied),
+            (Fault::Status(409), ObjectMismatch),
+            (Fault::Answer(409, vec![]), ProbeBadRequest),
+            (failed(409, "CONFLICT"), ProbeBadRequest),
+            (failed(503, "MX_DEADLINE"), ProbeServerError),
+            (failed(503, "MX_COMMIT_UNKNOWN"), ProbeServerError),
+            (Fault::Status(422), ProbeBadRequest),
+            (Fault::Status(500), ProbeServerError),
+            (Fault::Status(503), ProbeServerError),
+            (Fault::Status(204), ProbeBadResponse),
+            (Fault::Answer(503, vec![b'{'; 10 << 20]), ProbeServerError),
+            (Fault::Close, ProbeTransport),
+            (Fault::Hang, ProbeTimeout),
+            (Fault::Answer(200, vec![]), ProbeBadResponse),
+            (Fault::Answer(200, b"{}".to_vec()), ProbeBadResponse),
+            (
+                Fault::Answer(200, b"{\"probed\":false}".to_vec()),
+                ProbeBadResponse,
+            ),
+            (
+                Fault::Answer(200, b"{\"probed\":\"true\"}".to_vec()),
+                ProbeBadResponse,
+            ),
+            (
+                Fault::Answer(200, b"{\"recorded\":1,\"queued\":1}".to_vec()),
+                ProbeBadResponse,
+            ),
+            (
+                Fault::Answer(201, b"{\"probed\":true}".to_vec()),
+                ProbeBadResponse,
+            ),
+        ] {
+            fake.probe.script([fault.clone()]);
+            assert_eq!(fast(api.recorded(&probe)).await, Err(reason), "{fault:?}");
+        }
+        // One that hangs is given up as a commit's last try is.
+        fake.probe.script([Fault::Hang]);
+        let start = Instant::now();
+        assert_eq!(fast(api.recorded(&probe)).await, Err(ProbeTimeout));
+        let took = start.elapsed();
+        assert!(
+            took >= LAST_TRY && took < LAST_TRY + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert_eq!(api.recorded(&probe).await, Ok(()));
+        // It records no message, and counts nothing itself: its caller does.
+        assert!(fake.commits().is_empty());
+        assert_eq!(fake.commit.calls(), 0);
+        assert!(ready.ready());
+        assert_eq!(fake.refused(), Vec::<String>::new());
+        // Its request is the one the object names, signed for the probes' one scope (the fake checks it).
+        let body = fake.probe.bodies().pop().unwrap();
+        assert_eq!(Sha256::digest(&body).as_slice(), probe.request);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sha256 = hex::encode(probe.sha256);
+        let op = json!({"op":"probe","key":probe.key,"size":probe.object.len(),"sha256":sha256});
+        assert_eq!(body, op);
     }
     #[tokio::test]
     async fn lookups_and_commits_are_judged_apart() {

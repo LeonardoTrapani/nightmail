@@ -49254,6 +49254,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // and an SES receipt and any other request work as ever. One error line, which the Operator health page raises at once.
     older = true;
     assert.equal(await checkMxDatabase(runtime.db), false);
+    const probeKey = 'mx-probe-' + Buffer.from(randomBytes(8)).toString('hex'), bytes = Buffer.from(probeKey);
+    const probe = { op: 'probe', key: probeKey, size: bytes.length, sha256: mxHash(bytes) };
+    f.staged.set('staging/' + probeKey, bytes); f.metadata.set('staging/' + probeKey, { 'commit-sha256': mxHash(JSON.stringify(probe)) });
+    const checked = await f.rpc(probe, '@mx-probe');
+    assert.deepEqual([checked.status, checked.body.error?.code], [503, 'MX_DB_UNSUPPORTED'], 'a database that cannot record must fail its recording probe');
     const refusedHere = f.stage(mxMessage(to), [to]);
     const unsupported = await f.rpc(refusedHere);
     assert.deepEqual([unsupported.status, unsupported.body.error?.code], [503, 'MX_DB_UNSUPPORTED']);
@@ -49266,11 +49271,59 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal((await f.receipts(ses.id)).length, 1);
     assert.equal((await app.fetch(new Request(PUBLIC_ORIGIN + '/health'), runtime)).status, 200);
     assert.deepEqual((await f.rpc({ op: 'host', host: f.host })).body, { claimed: true });
-    assert.equal(lines.filter(l => l.code === 'MX_DB_UNSUPPORTED' && l.level === 'error' && l.event !== 'request').length, 1);
+    assert.equal(lines.filter(l => l.code === 'MX_DB_UNSUPPORTED' && l.level === 'error' && l.event !== 'request' && l.event !== 'probe').length, 1);
     assert.ok((REQUESTS.errorLinesFirst as readonly string[]).includes('MX_DB_UNSUPPORTED'));
     // On PostgreSQL 17 and later it takes the commit.
     older = false;
     assert.equal(await checkMxDatabase(runtime.db), true);
+    // A supported database must actually arm the timer for this transaction.
+    atQuery = async (text, run) => {
+      const result = await run();
+      if (text.includes(' AS applied')) (result as { rows: Json[] }).rows[0]!.applied = null;
+      return result;
+    };
+    try {
+      for (const answer of [await f.rpc(probe, '@mx-probe'), await f.rpc(refusedHere)])
+        assert.deepEqual([answer.status, answer.body.error?.code], [503, 'MX_DEADLINE'], 'the database did not arm the recording timer');
+    } finally { atQuery = undefined; }
+    // Inspect both real timer settings that PostgreSQL returned for this signed try. A fresh
+    // seven-second database window would exceed the signed three seconds left to write.
+    const settings: string[] = [];
+    atQuery = async (_text, run) => {
+      const result = await run(), row = (result as { rows?: Json[] }).rows?.[0];
+      if (typeof row?.applied === 'string') settings.push(row.applied);
+      return result;
+    };
+    try {
+      const start = Date.now(), body = JSON.stringify(probe);
+      assert.deepEqual(await f.post(body, mxHeaders(body, '@mx-probe', f.key, start, mxPath, start + 4_500)), { status: 200, body: { probed: true } });
+      assert.equal(settings.length, 2, 'one transaction timer per probe phase');
+      for (const setting of settings) {
+        const amount = /^(\d+)(ms|s)$/.exec(setting);
+        assert.ok(amount, setting);
+        const ms = Number(amount[1]) * (amount[2] === 's' ? 1000 : 1);
+        assert.ok(ms > 0 && ms <= 3_000, 'database timer exceeds the signed write window: ' + setting);
+      }
+    } finally { atQuery = undefined; }
+    // The lookup succeeds. A failure reported by the write transaction after the object check
+    // must keep its prerequisite error code at the RPC boundary.
+    for (const code of ['MX_DB_UNSUPPORTED', 'MX_DEADLINE']) {
+      let writingProbe = false;
+      f.s3.onCheck = () => { writingProbe = true; };
+      atQuery = async (_text, run) => {
+        const result = await run(), row = (result as { rows?: Json[] }).rows?.[0];
+        if (writingProbe && row && 'applied' in row) {
+          if (code === 'MX_DB_UNSUPPORTED') row.supported = false;
+          else row.applied = null;
+        }
+        return result;
+      };
+      try {
+        const r = await f.rpc(probe, '@mx-probe');
+        assert.deepEqual([r.status, r.body.error?.code], [503, code], 'write-stage recording prerequisite');
+      } finally { f.s3.onCheck = undefined; atQuery = undefined; }
+    }
+    assert.deepEqual(await f.rpc(probe, '@mx-probe'), { status: 200, body: { probed: true } });
     assert.deepEqual((await f.rpc(refusedHere)).body, { recorded: 1, queued: 1 });
   });
   test('own MX: a Date no signature covers is trusted only when the delivery itself is authenticated; SES receipts as before', async t => {
@@ -50009,6 +50062,258 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.ok(answered < 2_500, `${answered.toFixed(0)} ms`);
       assert.deepEqual(await send(Date.now() + 5_000), { status: 200, body: { recorded: 1, queued: 0 } });
       assert.equal((await f.receipts(p.id)).length, 1);
+    });
+  });
+  test('own MX: the recording probe checks its object and makes a commit\'s write, answers only when all of it worked, and leaves nothing', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), lines: Json[] = [];
+      for (const level of ['info', 'warn', 'error'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      // As the mail server makes it: a key of its own, never a message's ID, an object naming its request, and the probes'
+      // one scope.
+      const key = `mx-probe-${Buffer.from(randomBytes(16)).toString('hex')}`, raw = Buffer.from(`Subject: probe\r\n\r\n${key}\r\n`);
+      const p: Json = { op: 'probe', key, size: raw.length, sha256: mxHash(raw) }, body = JSON.stringify(p);
+      const stage = (bytes = raw) => { f.staged.set('staging/' + key, bytes); f.modified.set('staging/' + key, new Date()); f.metadata.set('staging/' + key, { 'commit-sha256': mxHash(body) }); };
+      const probe = (q: Json = p) => f.rpc(q, '@mx-probe');
+      const counters = await import('./src/operator/health/counters.js');
+      await db.query('CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP');
+      counters.resetCounters(); t.after(counters.resetCounters);
+      const counted = async () => { await counters.flushCounters(runtime.db); return Object.fromEntries((await db.query("SELECT kind||' '||key AS k, sum(n)::int AS n FROM health_minutes WHERE kind='probe' OR (kind='route' AND key=$1) GROUP BY 1", ['POST ' + mxPath])).rows.map(r => [r.k, r.n])); };
+      // Nothing a commit can write, for this bucket or any other, and nothing metered.
+      const nothing = async (label: string) => {
+        assert.deepEqual(await f.written(), { receipts: 0, holds: 0, ignored: 0, jobs: 0 }, label);
+        assert.equal((await db.query("SELECT count(*)::int AS n FROM mail_ignored_staging WHERE starts_with(ses_message_id,'mx-probe')")).rows[0].n, 0, label);
+        assert.equal(await f.metered(), 0, label);
+      };
+      const refused = async (label: string, reply: Promise<{ status: number; body: Json }>, status: number, code: string) => {
+        const r = await reply;
+        assert.deepEqual([r.status, r.body.error?.code], [status, code], label);
+        await nothing(label);
+      };
+      // A probe's lines: only a failed one has one, of its own, with no request ID.
+      const requests = () => lines.filter(l => l.route === mxPath), probes = () => lines.filter(l => l.event === 'probe');
+      await refused('not stored', probe(), 409, 'MX_OBJECT_MISMATCH');
+      assert.deepEqual([requests().length, probes().length, probes()[0]!.code, 'requestId' in probes()[0]!], [1, 1, 'MX_OBJECT_MISMATCH', false]);
+      stage();
+      // Every success line would be written: none is, for a probe; and probes are counted apart from the route's requests.
+      assert.deepEqual(await counted(), { 'probe MX_OBJECT_MISMATCH': 1 });
+      const random = t.mock.method(Math, 'random', () => 0), seen = requests().length;
+      for (let i = 0; i < 3; i++) assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      random.mock.restore();
+      assert.equal(requests().length, seen);
+      assert.deepEqual(await counted(), { 'probe MX_OBJECT_MISMATCH': 1, 'probe ok': 3 });
+      // Its answer, success or failure, is marked so that the Worker writes no runtime line for it (and takes the mark off);
+      // other answers get theirs.
+      const { mxLane, runtimeLine } = await import('./src/protocol/admission.js');
+      const marked = async (q: Json) => { const raw = JSON.stringify(q), r = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body: raw, headers: mxHeaders(raw, '@mx-probe', f.key) })); return [r.status, r.headers.get('x-bane-probe'), runtimeLine(new Headers(r.headers), r.status, false)]; };
+      assert.deepEqual(await marked(p), [200, '1', false]);
+      assert.deepEqual(await marked({ ...p, key: 'mx-probe-' + 'f'.repeat(32) }), [409, '1', false]);
+      assert.equal(runtimeLine(new Headers(), 503, false), true);
+      const headers = new Headers({ 'x-bane-probe': '1' });
+      runtimeLine(headers, 200, false);
+      assert.equal(headers.get('x-bane-probe'), null);
+      // One lane for every probe, and no host's: a lookup of a host named like it is in another.
+      const probeLane = mxLane('POST', mxPath, new Headers(mxHeaders(body, '@mx-probe', f.key)), f.key), hostBody = JSON.stringify({ op: 'host', host: 'mx-probe' });
+      assert.equal(probeLane, `bane:mx:${mxHash('@mx-probe')}`);
+      for (const host of ['mx-probe', key]) assert.notEqual(mxLane('POST', mxPath, new Headers(mxHeaders(hostBody, host, f.key)), f.key), probeLane);
+      await nothing('probed');
+      // No new probe budget may be started at the exact end of the signed write window.
+      const now = Date.now(), clock = t.mock.method(Date, 'now', () => now);
+      const timers = t.mock.method(AbortSignal, 'timeout');
+      try {
+        const zero = await f.post(body, mxHeaders(body, '@mx-probe', f.key, now, mxPath, now + 1_500));
+        assert.equal(timers.mock.calls.some(call => call.arguments[0] === 0), false, 'no new work timer at the signed write cutoff');
+        assert.deepEqual([zero.status, zero.body.error?.code], [503, 'MX_DEADLINE']);
+      } finally { timers.mock.restore(); clock.mock.restore(); }
+      // An out-of-range signed try is invalid even when its deadline would otherwise allow a write.
+      const invalid = mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, Date.now() + 5_000, 8_000);
+      const rejected = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body, headers: invalid }));
+      assert.deepEqual([rejected.status, (await rejected.json() as Json).error?.code], [422, 'INVALID_REQUEST'], 'out-of-range signed probe try');
+      assert.equal(probes().at(-1)?.code, 'INVALID_REQUEST', 'invalid probe window is counted as a probe');
+      assert.equal(rejected.headers.get('x-bane-probe'), '1', 'invalid probe window is marked for the worker');
+      await refused('clock ahead', f.post(body, mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, Date.now() + 10_000, 5_000)), 503, 'MX_DEADLINE');
+      await refused('no signed deadline', f.post(body, mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, null)), 422, 'INVALID_REQUEST');
+      // It checked the object as a commit does: in the pool's bucket, with its checksum.
+      const heads = f.sent.filter(s => s.name === 'HeadObjectCommand' && s.input.Key === 'staging/' + key);
+      assert.equal(heads.length, 5);
+      assert.ok(heads.every(h => h.input.Bucket === f.bucket && h.input.ChecksumMode === 'ENABLED'));
+      // Deliver the timeouts explicitly while the object check is in progress. With the clock held
+      // fixed, a 3.8 s signed try has 2.3 s left for writing and 2.8 s for answering.
+      for (const [label, delay] of [['signed write budget', 2_300], ['whole RPC answer budget', 2_800]] as const) {
+        const start = Date.now(), elapsed = new AbortController(), hostClock = t.mock.method(Date, 'now', () => start);
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const active = t.mock.method(AbortSignal, 'timeout', (ms: number) => ms === delay ? elapsed.signal : timeout(ms));
+        let observed: boolean | undefined;
+        f.s3.onCheck = signal => { elapsed.abort(); observed = signal.aborted; };
+        try {
+          const r = await f.post(body, mxHeaders(body, '@mx-probe', f.key, start, mxPath, start + 3_800));
+          assert.equal(observed, true, label + ' cancels the object check');
+          assert.deepEqual([r.status, r.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE'], label);
+        } finally { active.mock.restore(); hostClock.mock.restore(); f.s3.onCheck = undefined; }
+      }
+      // On PostgreSQL's clock this try has expired; the host clock still gives it 5.5 s.
+      // This fixture owns its outer transaction, so the savepoint cannot rely on the owned timer check.
+      const behind = Date.now() - 12_000, hostClock = t.mock.method(Date, 'now', () => behind);
+      try { await refused('the PostgreSQL write window is closed', probe(), 503, 'MX_DEADLINE'); }
+      finally { hostClock.mock.restore(); }
+      // An object that isn't the one its request describes.
+      stage(Buffer.from(raw.toString('latin1').replace('probe', 'PROBE'), 'latin1'));
+      await refused('another object of its size', probe(), 409, 'MX_OBJECT_MISMATCH');
+      stage();
+      f.metadata.set('staging/' + key, { 'commit-sha256': mxHash(body + ' ') });
+      await refused('naming another request', probe(), 409, 'MX_OBJECT_MISMATCH');
+      stage();
+      f.unsummed.add('staging/' + key);
+      await refused('stored without a checksum', probe(), 409, 'MX_OBJECT_MISMATCH');
+      f.unsummed.clear();
+      f.s3.onCheck = () => { throw Object.assign(new Error('synthetic'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } }); };
+      await refused('the check fails', probe(), 503, 'MX_OBJECT_UNAVAILABLE');
+      f.s3.onCheck = undefined;
+      // The write gets only the remaining three-second probe budget.
+      const blocker = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
+      await blocker.connect();
+      t.after(() => blocker.end());
+      await blocker.query('BEGIN');
+      await blocker.query('INSERT INTO mail_ignored_staging(bucket,ses_message_id) VALUES($1,$2)', [f.bucket, key]);
+      const started = performance.now(), waited = await probe(), took = performance.now() - started;
+      await blocker.query('ROLLBACK');
+      assert.deepEqual([waited.status, waited.body.error?.code], [503, 'MX_PROBE_WRITE_FAILED']);
+      assert.ok(['55P03', '57014'].includes(probes().at(-1)?.reason), JSON.stringify(probes().at(-1)));
+      assert.ok(took > 2000 && took < 4000, String(took));
+      // The write must happen: a row already there (this fixture's own, uncommitted) is no write of the probe's.
+      await db.query("INSERT INTO mail_ignored_staging(bucket,ses_message_id,created_at) VALUES($1,$2,now()-interval '1 minute')", [f.bucket, key]);
+      const kept = await probe();
+      assert.deepEqual([kept.status, kept.body.error?.code, probes().at(-1)?.reason], [503, 'MX_PROBE_WRITE_FAILED', 'not_written']);
+      assert.equal((await counted())['probe MX_PROBE_WRITE_FAILED'], 2);
+      // The failure's SQLSTATE is counted too.
+      const sqlstates = (await db.query("SELECT key FROM health_minutes WHERE kind='sqlstate' AND key IN ('55P03','57014')")).rows;
+      assert.equal(sqlstates.length, 1, JSON.stringify(sqlstates));
+      await db.query('DELETE FROM mail_ignored_staging WHERE bucket=$1 AND ses_message_id=$2', [f.bucket, key]);
+      await nothing('after failed writes');
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      // Its key: no message's ID, nor anything else; and its size.
+      for (const other of [mxId(), 'mx-probe-', 'mx-probe-1-X', 'MX-PROBE-1', 'mx-probe-1/../x', 'mx-probe-' + 'a'.repeat(65), 'probe', 'staging/' + key]) {
+        f.staged.set('staging/' + other, raw);
+        await refused(JSON.stringify(other), probe({ ...p, key: other }), 422, 'INVALID_REQUEST');
+      }
+      for (const size of [0, 1025]) await refused(`size ${size}`, probe({ ...p, size }), 422, 'INVALID_REQUEST');
+      // Signed for the probes' one scope (not its own key), with this route's key, now.
+      for (const [label, headers] of [['unsigned', { 'content-type': 'application/json' }], ['another key', mxHeaders(body, '@mx-probe', randomUUID())], ['another scope', mxHeaders(body, f.host, f.key)],
+        ['its own key as the scope', mxHeaders(body, key, f.key)], ['61 seconds old', mxHeaders(body, '@mx-probe', f.key, Date.now() - 62_000)]] as [string, Record<string, string>][]) await refused(label, f.post(body, headers), 403, 'PROTOCOL_DENIED');
+      const on = runtime.config.mxInbound;
+      runtime.config.mxInbound = undefined; await refused('off', probe(), 403, 'PROTOCOL_DENIED');
+      runtime.config.mxInbound = { ...on!, region: 'eu-south-2' }; await refused('no pool there', probe(), 503, 'MX_REGION_UNAVAILABLE');
+      runtime.config.mxInbound = on;
+      // Beside real mail it changes nothing of it.
+      const to = `inbox@${f.host}`, m = f.stage(mxMessage(to), [to]);
+      assert.deepEqual(await f.rpc(m), { status: 200, body: { recorded: 1, queued: 1 } });
+      const written = await f.written();
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      assert.deepEqual(await f.written(), written);
+    });
+  });
+  test('own MX: the recording probe bounds its pool lookup before reading the region', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const { drizzle } = await import('drizzle-orm/node-postgres');
+      const f = await mxFixture(t, runtime, db, fetch);
+      const pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 1 });
+      const observer = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
+      await observer.connect();
+      const gate = 'probe_fixture_' + Buffer.from(randomBytes(8)).toString('hex');
+      await observer.query(`CREATE TABLE ${gate}(n int)`);
+      t.after(async () => {
+        try {
+          await observer.query('ROLLBACK'); await pool.end(); // also drops the session's dependent temporary view
+          await observer.query(`DROP TABLE ${gate}`);
+        } finally { await observer.end(); }
+      });
+      await observer.query(`INSERT INTO ${gate} VALUES(1)`);
+      const row = (await db.query('SELECT to_jsonb(p) AS value FROM provider_pool_regions p WHERE region=$1', [f.region])).rows[0].value;
+      const setup = await pool.connect();
+      const pid = (await setup.query('SELECT pg_backend_pid() AS id')).rows[0].id;
+      try {
+        await setup.query('CREATE TEMP TABLE sample AS SELECT * FROM public.provider_pool_regions WITH NO DATA');
+        await setup.query('INSERT INTO sample SELECT * FROM jsonb_populate_record(NULL::public.provider_pool_regions,$1::jsonb)', [JSON.stringify(row)]);
+        // No contention in the fail-first control. PostgreSQL exposes the synthetic region only to a lookup
+        // which has already installed both timeouts. A late timeout on just the writer cannot pass it.
+        await setup.query(`CREATE TEMP VIEW provider_pool_regions AS SELECT p.* FROM sample p CROSS JOIN ${gate}
+          WHERE (SELECT count(*) FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout') AND setting::int BETWEEN 1 AND 3000)=2`);
+      } finally { setup.release(); }
+      runtime.db = drizzle(pool);
+      const key = 'mx-probe-' + Buffer.from(randomBytes(8)).toString('hex'), bytes = Buffer.from(key);
+      const body = JSON.stringify({ op: 'probe', key, size: bytes.length, sha256: mxHash(bytes) });
+      f.staged.set('staging/' + key, bytes); f.metadata.set('staging/' + key, { 'commit-sha256': mxHash(body) });
+      const probe = (signal?: AbortSignal) => f.post(body, mxHeaders(body, '@mx-probe', f.key), { signal });
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } }, 'Postgres must see both budgets on the region lookup');
+      assert.equal((await observer.query('SELECT FROM mail_ignored_staging WHERE ses_message_id=$1', [key])).rowCount, 0);
+      // A cancelled waiter hands back the same unused checkout without running the lookup.
+      const held = await pool.connect(), caller = new AbortController();
+      const lateQueries = t.mock.method(held, 'query');
+      let returned = false;
+      const release = () => { if (!returned) { returned = true; held.release(); } };
+      const rescue = setTimeout(release, 1500);
+      try {
+        const waiting = probe(caller.signal);
+        for (let n = 0; n < 100 && pool.waitingCount === 0; n++) await new Promise(r => setTimeout(r, 5));
+        assert.equal(pool.waitingCount, 1);
+        caller.abort(); assert.equal((await waiting).status, 503);
+        assert.equal(returned, false, 'answered before the held checkout was available');
+      } finally { clearTimeout(rescue); release(); }
+      for (let n = 0; n < 100 && (pool.waitingCount || !pool.idleCount); n++) await new Promise(r => setTimeout(r, 5));
+      assert.deepEqual([pool.waitingCount, pool.idleCount, lateQueries.mock.callCount()], [0, 1, 0], 'late checkout returned without issuing SQL');
+      lateQueries.mock.restore();
+      assert.equal((await pool.query('SELECT pg_backend_pid() AS id')).rows[0].id, pid);
+      // Cancel one ordinary wait on a fixture-owned table. Keep observing from a different backend;
+      // a response alone does not prove that Postgres released the waiting session.
+      await observer.query('BEGIN'); await observer.query(`LOCK TABLE ${gate} IN ACCESS EXCLUSIVE MODE`);
+      const gone = new AbortController(), active = probe(gone.signal);
+      try {
+        let waiting = false;
+        for (let n = 0; n < 100 && !waiting; n++) {
+          await observer.query('SELECT pg_stat_clear_snapshot()');
+          waiting = (await observer.query("SELECT FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock'", [pid])).rowCount === 1;
+          if (!waiting) await new Promise(r => setTimeout(r, 5));
+        }
+        assert.ok(waiting, 'Postgres observed the synthetic lookup waiting');
+        const at = performance.now(); gone.abort();
+        assert.equal((await active).status, 503);
+        assert.ok(performance.now() - at < 900, 'active cancellation did not wait for the query timeout');
+        for (let n = 0; n < 100; n++) {
+          await observer.query('SELECT pg_stat_clear_snapshot()');
+          if (!(await observer.query('SELECT FROM pg_stat_activity WHERE pid=$1', [pid])).rowCount) break;
+          await new Promise(r => setTimeout(r, 5));
+        }
+        await observer.query('SELECT pg_stat_clear_snapshot()');
+        assert.equal((await observer.query('SELECT FROM pg_stat_activity WHERE pid=$1', [pid])).rowCount, 0, 'cancelled backend is gone while the fixture still holds its lock');
+      } finally { gone.abort(); await observer.query('ROLLBACK'); await active; }
+      assert.equal((await pool.query('SELECT 1 AS n')).rows[0].n, 1, 'pool remains usable after discard');
+      // Cancel while BEGIN has reached Postgres but its acknowledgement has not reached the
+      // transaction callback. No region read may follow that acknowledgement on the lost connection.
+      const opening = await pool.connect(), duringBegin = new AbortController();
+      const openingPid = (await opening.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      let begun!: () => void, resume!: () => void, readRegion = false;
+      const began = new Promise<void>(r => { begun = r; }), resumeBegin = new Promise<void>(r => { resume = r; });
+      const query = opening.query.bind(opening);
+      const hook = t.mock.method(opening, 'query', async (...args: Parameters<typeof query>) => {
+        const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string }).text;
+        if (text?.includes('FROM provider_pool_regions')) readRegion = true;
+        const value = await query(...args);
+        if (text?.toLowerCase() === 'begin') { begun(); await resumeBegin; }
+        return value;
+      });
+      opening.release();
+      const setupWait = probe(duringBegin.signal);
+      let rescued = false;
+      const safeguard = setTimeout(() => { rescued = true; begun(); resume(); }, 1500);
+      try {
+        await began;
+        duringBegin.abort(); assert.equal((await setupWait).status, 503);
+        assert.equal(rescued, false, 'answered before releasing the BEGIN acknowledgement');
+        assert.notEqual((await pool.query('SELECT pg_backend_pid() AS pid')).rows[0].pid, openingPid);
+      } finally { clearTimeout(safeguard); resume(); await setupWait; }
+      await new Promise(resolve => setImmediate(resolve));
+      hook.mock.restore();
+      assert.equal(readRegion, false, 'no lookup after a cancelled BEGIN');
+
     });
   });
   test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {
@@ -51155,6 +51460,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await f.inboxes(p.id)).length, 3);
       assert.equal(raw, mxReceived(p.id) + body, 'Only the Bcc field the sender left in is removed.');
       for (const address of [blind, copied]) assert.ok(!raw.includes(address), address);
+    });
+  });
+  test('the staging sweep lists past our own mail server\'s objects and still finds the orphans on both sides of them', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const { S3Client } = await import('@aws-sdk/client-s3'), { stagingJobs } = await import('./src/mailbox/ingest/staging.js'), { JobDeferred } = await import('./src/core/jobs.js');
+      const wid = runtime.config.workspaceId, old = new Date(Date.now() - 2 * 3600_000);
+      const bucket = 'fixture-pool-' + unique('b'), topic = `arn:aws:sns:${REGION}:111122223333:nightmail-inbound`;
+      const poolRuntime = { ...runtime, config: { ...runtime.config, multiTenant: true, aws: { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' } } };
+      await db.query('CREATE TEMP TABLE provider_pool_regions (LIKE public.provider_pool_regions INCLUDING ALL) ON COMMIT DROP');
+      await db.query("INSERT INTO provider_pool_regions(region,aws_account_id,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,'111122223333','ready',$2,$3)", [REGION, bucket, topic]);
+      // Orphans just before and just after our own range (staging/mx-…), and 3000 of our probes and messages in it.
+      const orphans = ['lzz-orphan', 'mw-orphan', 'mx', 'my-orphan', 'n0-orphan'];
+      const own = [...Array.from({ length: 2990 }, () => 'mx-probe-' + Buffer.from(randomBytes(16)).toString('hex')), ...Array.from({ length: 10 }, () => mxId())];
+      const keys = [...orphans, ...own].map(k => 'staging/' + k).sort();
+      const listed: (string | undefined)[] = [];
+      // As S3 lists: in key order, after StartAfter, at most MaxKeys.
+      t.mock.method(S3Client.prototype, 'send', async (cmd: any) => {
+        if (cmd.constructor.name !== 'ListObjectsV2Command') return {};
+        listed.push(cmd.input.StartAfter);
+        const after = keys.filter(k => k.startsWith(cmd.input.Prefix) && (!cmd.input.StartAfter || k > cmd.input.StartAfter));
+        return { Contents: after.slice(0, cmd.input.MaxKeys).map(Key => ({ Key, ETag: '"e"', LastModified: old })), IsTruncated: after.length > cmd.input.MaxKeys };
+      });
+      // The partition from l to q, run as the runner does: again after each deferral.
+      let payload: Json = { bucket, topic, shared: true, partition: 12, started: Date.now() };
+      for (let turn = 0; ; turn++) {
+        assert.ok(turn < 20);
+        try { await stagingJobs['mailbox.sweepStaging']!(poolRuntime, payload, { id: 'sweep-own', attempts: 1, workspaceId: wid }); break; }
+        catch (e) { if (!(e instanceof JobDeferred)) throw e; payload = (e as unknown as { payload: Json }).payload; }
+      }
+      const queued = (await db.query("SELECT payload->>'mid' AS mid FROM jobs WHERE type='mailbox.recoverStaging' AND payload->>'bucket'=$1 ORDER BY 1", [bucket])).rows.map(r => r.mid);
+      assert.deepEqual(queued, orphans);
+      // One page into our range at most, then past it.
+      assert.ok(listed.length <= 3, JSON.stringify(listed));
+      assert.ok(listed.includes('staging/mx-~'), JSON.stringify(listed));
     });
   });
   test('shared-pool staging redrive retires unattributed objects once, skips SES setup probe, and keeps mail_ignored_staging 5 days', async t => {

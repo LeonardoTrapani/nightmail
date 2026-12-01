@@ -14,9 +14,18 @@ export function gatewayLane(method: string, path: string, h: Headers, key: unkno
   return scope && `bane:protocol:${scope}`;
 }
 
-/** Our own inbound mail server's lane (protocol/mx.ts): its own key, one lane per recipient host. Its signature also covers
- * x-bane-deadline and x-bane-try-ms when there are: the moment, in milliseconds, the server gives up on the request, and
- * how long it waits for it. */
+/** On every answer to an authenticated recording probe of the inbound mail server: the Worker writes no runtime line for it
+ *  (its one record is the app's own: none for a success, one line without a request ID for a failure). */
+export const PROBE_HEADER = 'x-bane-probe';
+/** Whether the Worker writes its runtime line for this answer, and takes the probe mark off it. */
+export function runtimeLine(headers: Headers, status: number, feedbackIngress: boolean) {
+  const probe = headers.get(PROBE_HEADER) === '1';
+  headers.delete(PROBE_HEADER);
+  return !probe && !(feedbackIngress && [400, 429].includes(status));
+}
+
+/** The inbound MX signs a lane for each recipient host and a distinct one for recording probes. When present,
+ * x-bane-deadline and x-bane-try-ms are signed as part of the same request. */
 export function mxLane(method: string, path: string, h: Headers, key: unknown, now = Date.now()): string | null {
   if (method !== 'POST' || path !== '/internal/v1/mx') return null;
   const deadline = h.get('x-bane-deadline'), length = h.get('x-bane-try-ms');

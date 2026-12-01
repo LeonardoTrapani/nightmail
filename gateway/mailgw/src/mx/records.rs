@@ -564,10 +564,10 @@ impl Records {
             "ready": now.ready,
             "reasons": now.reasons,
             "final": last,
-            // The recording probe's, once there is one.
-            "probe_state": null,
-            "probe_age_s": null,
-            "probe_ms": null,
+            // The last recording probe's, once there is one.
+            "probe_state": now.probe.map(|p| p.state.as_str()),
+            "probe_age_s": now.probe.map(|p| p.age_s()),
+            "probe_ms": now.probe.map(|p| p.ms),
             "budgets": {
                 "connections": budget(Some(now.connections), Some(u64::from(self.budgets.connections))),
                 "spool_bytes": budget(Some(now.spool_bytes), Some(self.budgets.spool_bytes as u64)),
@@ -620,6 +620,8 @@ pub struct Host {
     pub arriving_bytes: u64,
     /// Used and the limit.
     pub auth_bytes: Option<(u64, u64)>,
+    /// What the last recording probe came to.
+    pub probe: Option<super::ready::Recording>,
 }
 
 /// The resident memory of this process, where the system says.
@@ -1291,6 +1293,33 @@ mod tests {
         let codes: Vec<_> = kept.iter().map(|r| r["code"].as_str().unwrap()).collect();
         assert_eq!(codes, ["MX_MESSAGE", "MX_SESSION", "MX_HOST"]);
     }
+    #[test]
+    fn a_failed_recording_heartbeat_keeps_the_probe_and_readiness_reasons() {
+        let records = Records::default();
+        records.host(
+            Host {
+                ready: false,
+                reasons: vec!["commit", Reason::NoEvidence.as_str()],
+                probe: Some(super::super::ready::Recording {
+                    state: Reason::ProbeServerError,
+                    at: Instant::now(),
+                    ms: 23,
+                    store_ms: 7,
+                    record_ms: 16,
+                }),
+                ..host()
+            },
+            false,
+        );
+        let kept = records.kept.lock().unwrap();
+        let beat = kept.last().unwrap();
+        assert_eq!(beat["probe_state"], "probe_server_error");
+        assert_eq!(beat["reasons"], json!(["commit", "no_evidence"]));
+        assert_eq!(beat["probe_ms"], 23);
+        // With --nocapture this wire row can be piped to verify_records.ts --heartbeat-stdin.
+        println!("{beat}");
+    }
+
     fn host() -> Host {
         Host {
             ready: true,
@@ -1301,6 +1330,7 @@ mod tests {
             handshakes: 0,
             arriving_bytes: 0,
             auth_bytes: None,
+            probe: None,
         }
     }
 
@@ -1673,6 +1703,7 @@ mod tests {
                 handshakes: 0,
                 arriving_bytes: 0,
                 auth_bytes: None,
+                probe: None,
             },
             false,
         );

@@ -224,4 +224,35 @@ const assembled = JSON.parse(execFileSync("python3",["-B","verify_host.py","--sp
   input:JSON.stringify(largeHost),encoding:"utf8"}));
 assert.deepEqual(assembled.minutes,largeHost.minutes,"split heartbeat lost a minute or reply count");
 assert.ok(valid(assembled),"intake rejected reassembled heartbeat");
+// A scalar from a failed recording is evidence, even when no mail arrived. Exercise both
+// host formats, including states older hosts never emitted and the entire readiness reason list.
+const probeFailures = [
+  "store_exists","store_denied","store_throttled","store_refused","store_server_error","store_transport","store_timeout","store_unknown",
+  "object_mismatch","object_unavailable","region_unavailable","db_write_failed","probe_key","probe_late","probe_cut_off",
+  "probe_timeout","probe_transport","probe_denied","probe_throttled","probe_bad_request","probe_bad_response","probe_server_error",
+];
+const down = ["lookup","commit","store","scanner","no_evidence","draining"];
+const failures = probeFailures.flatMap(probe_state => [
+  {...host,probe_state,probe_ms:23,probe_age_s:2,reasons:down},
+  {code:"MX_HOST",ready:false,probe_state,probe_ms:23,probe_age_s:2,reasons:down},
+]);
+if (process.argv.includes("--heartbeat-stdin")) {
+  const emitted = JSON.parse(readFileSync(0,"utf8"));
+  assert.equal(emitted.code,"MX_HOST");
+  assert.equal(emitted.probe_state,"probe_server_error");
+  assert.deepEqual(emitted.reasons,["commit","no_evidence"]);
+  failures.push(emitted);
+}
+const transition = {code:"MX_DEPENDENCY",dependency:"Commit",working:false,reason:"probe_failed",
+  probe_state:"probe_server_error",probe_ms:23,store_ms:7,record_ms:16};
+const samples = [...failures,transition];
+const received = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),
+  input:JSON.stringify(samples),encoding:"utf8"}));
+for (const [i,row] of samples.entries()) {
+  const fact = received[i];
+  assert.ok(fact,"shipper dropped "+row.probe_state);
+  assert.deepEqual(Object.fromEntries(Object.keys(row).map(key => [key,fact[key]])),row,"shipper changed a failed probe");
+  assert.ok(valid(fact),"intake rejected "+row.probe_state);
+}
+assert.ok(!valid({...host,message:"MX_HOST",probe_state:"private_text"}),"unregistered probe state accepted");
 console.log(`MX record shapes: ${Object.keys(paths).length} wire paths agree; ${reasons.length} registered reasons; session refusal sets and all nine minute buckets round-trip.`);

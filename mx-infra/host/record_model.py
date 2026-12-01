@@ -48,7 +48,16 @@ commit_encode commit_zero lookup_timeout lookup_transport lookup_denied lookup_t
 lookup_bad_response lookup_server_error drops_timeout drops_transport drops_denied drops_throttled
 drops_bad_request drops_bad_response drops_server_error commit_timeout commit_transport commit_denied
 commit_throttled commit_bad_request commit_bad_response commit_server_error commit_deadline commit_unknown
+object_mismatch db_write_failed probe_timeout probe_transport probe_denied probe_throttled probe_bad_request
+probe_bad_response probe_server_error probe_key probe_late probe_cut_off probe_ok probe_failed call_ok
+calls_failed no_evidence not_answered
 """.split())
+# The recording operation returns a store cause, a probe RPC cause, or its own bounded result.
+# Keep the scalar values accepted from gateways predating the recording probe as well.
+PROBE_STATES = {r for r in REASONS if r.startswith("store_") or r.startswith("probe_")} - {"probe_ok","probe_failed"}
+PROBE_STATES.update("""ok object_unavailable region_unavailable object_mismatch db_write_failed
+store_failed commit_failed commit_unreadable object_check_failed commit_refused""".split())
+HOST_REASONS = "lookup commit store scanner draining no_evidence".split()
 STAGES = "connect command tls mail rcpt data body eod".split()
 WRITES = "written failed none".split()
 MESSAGE_TIMES = """connect greeting tls_wait tls mail rcpt data eod slot checks spf dkim dmarc rspamd clamd
@@ -108,8 +117,8 @@ WIRE = {
         **{name+"_ms":COUNT for name in MESSAGE_TIMES},
     },
     "MX_HOST": {
-        "ready":BOOL, "final":BOOL, "reasons":array(choices("lookup commit store scanner draining".split()),5),
-        "probe_state":nullable(choices("ok store_failed commit_failed commit_unreadable object_mismatch object_check_failed db_write_failed commit_refused".split())),
+        "ready":BOOL, "final":BOOL, "reasons":array(choices(HOST_REASONS),len(HOST_REASONS)),
+        "probe_state":nullable(choices(PROBE_STATES)),
         "probe_age_s":COUNT, "probe_ms":COUNT,
         "budgets":record(dict.fromkeys(BUDGETS,record({"used":COUNT,"limit":COUNT}))),
         "in_flight":record(dict.fromkeys("sessions data checks commits".split(),UINT)),

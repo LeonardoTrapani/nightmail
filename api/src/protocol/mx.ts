@@ -1,10 +1,11 @@
 /** Private RPC for our own inbound mail server. No OpenAPI/MCP registration. The server has already written the message to
  * staging/<id> in the pool's receiving bucket; this records it as an SES receipt is recorded. The caller names no
  * workspace, bucket or topic: they come from the pool's own row and from the recipients' claims. Before that it asks
- * whether a recipient's host is claimed and, for a host that wants it, whether the message would be dropped. */
+ * whether a recipient's host is claimed and, for a host that wants it, whether the message would be dropped. Every few
+ * seconds it also probes recording (probed()), which leaves nothing behind. */
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { drizzle, NodePgTransaction } from 'drizzle-orm/node-postgres';
 import type { Pool as PgPool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { ApiError, databaseCodeOf, lazyModule } from '../core/errors.js';
@@ -17,7 +18,7 @@ import { acceptInboundNotification, MX_STORE_MS, mxIdPattern, mxIdTime, takenIn,
 import { storageBinding } from '../mailbox/ingest/input.js';
 import { mailboxS3, STAGING_PREFIX } from '../mailbox/setup.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
-import { mxLane } from './admission.js';
+import { mxLane, PROBE_HEADER } from './admission.js';
 
 const loadS3 = lazyModule(() => import('@aws-sdk/client-s3'));
 const bad = () => new ApiError(403, 'PROTOCOL_DENIED', 'Protocol access denied.');
@@ -43,6 +44,17 @@ const DEADLINE_SKEW_MS = 1000, ANSWER_MS = 500, TRY_MS = 7000;
 // Within that, the object is checked within CHECK_MS, and a writing statement is cancelled at WRITE_MS, waits for locks
 // included.
 const CHECK_MS = 3000, WRITE_MS = 4000;
+type SignedTry = { deadline: number; length: number; arrived: number; answerBy: AbortSignal };
+function recordingTime({ deadline, length, arrived, answerBy }: SignedTry) {
+  const until = deadline - DEADLINE_SKEW_MS - ANSWER_MS, remaining = until - Date.now();
+  const reason = deadline - arrived > length + DEADLINE_SKEW_MS ? 'auth_clock_skew' : remaining <= 0 || answerBy.aborted ? 'commit_deadline' : null;
+  return { until, remaining, reason };
+}
+const supportsRecording = sql`current_setting('transaction_timeout',true) IS NOT NULL`;
+const applyRecordingTimeout = (own: boolean) => sql`CASE WHEN ${own} AND ms BETWEEN 1 AND 2147483647 AND ${supportsRecording}
+  THEN set_config('transaction_timeout',ms::text || 'ms',true) END`;
+const databaseTimeLeft = (until: number) => sql`floor(extract(epoch FROM (to_timestamp(${until}::float8 / 1000) - clock_timestamp())) * 1000)::bigint`;
+
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const verdict = z.enum(['PASS', 'FAIL', 'GRAY', 'PROCESSING_FAILED']);
 // No control characters: the server removes them, and cuts to these lengths.
@@ -65,7 +77,88 @@ const commit = z.object({
   helo: text(255),
   tls: z.boolean(),
 });
-const rpc = z.discriminatedUnion('op', [host, drops, commit]);
+// A probe's object key is never a message's ID (mxIdPattern is upper case after "mx-"), so a probe can't check, record or
+// reopen anything of a message's. Every probe has a key of its own; all are signed for one scope, PROBE_SCOPE, so they share
+// one admission lane. The scope has an '@', which no host has (a recipient's host follows its last '@'), so no lookup a
+// sender can cause shares that lane.
+const probeKey = /^mx-probe-[0-9a-z-]{1,64}$/;
+export const PROBE_SCOPE = '@mx-probe';
+const probe = z.object({ op: z.literal('probe'), key: z.string().regex(probeKey), size: z.number().int().positive().max(1024), sha256: digest });
+const rpc = z.discriminatedUnion('op', [host, drops, commit, probe]);
+/** The probe failed in the database: its cause kept, so that the failure's SQLSTATE is counted and logged. */
+const writeFailed = (cause?: unknown) => Object.assign(new ApiError(503, 'MX_PROBE_WRITE_FAILED', 'The probe could not write.', undefined, true), { cause });
+/** Ends the probe's transaction once its write is in: rolled back. */
+class Probed<T> extends Error {
+  constructor(readonly value: T) { super(); }
+}
+
+/** Both SQL phases are rollback-only. Production owns the pg checkout from BEGIN through the rollback
+ * acknowledgement. A caller already in a transaction (the acceptance fixture) owns its connection:
+ * use a savepoint and await cleanup rather than releasing or detaching work on that connection. */
+async function probeTransaction<T>(db: Runtime['db'], signal: AbortSignal, until: number, writeUntil: number, work: (tx: Runtime['db']) => Promise<T>): Promise<T> {
+  const remaining = () => {
+    const ms = Math.floor(until - performance.now()) - 100; // leave time for rollback and the answer
+    if (ms <= 0 || signal.aborted) throw writeFailed();
+    return String(ms);
+  };
+  const transaction = async (connection: Runtime['db']) => {
+    try {
+      await connection.transaction(async tx => {
+        const ms = remaining();
+        const own = !(db instanceof NodePgTransaction);
+        const { rows: [set] } = await tx.execute<{ supported: boolean; live: boolean; applied: string | null }>(sql`WITH budget AS MATERIALIZED (SELECT ${databaseTimeLeft(writeUntil)} AS ms)
+          SELECT ${supportsRecording} AS supported, ms BETWEEN 1 AND 2147483647 AS live, ${applyRecordingTimeout(own)} AS applied,
+            set_config('statement_timeout',${ms},true),set_config('lock_timeout',${ms},true),
+            set_config('client_connection_check_interval','50ms',true) FROM budget`);
+        if (!set?.supported) throw unsupportedDatabase();
+        if (!set.live || (own && set.applied === null)) throw late();
+        remaining();
+        const result = await work(tx);
+        throw new Probed(result); // Drizzle awaits ROLLBACK (or ROLLBACK TO SAVEPOINT) before rethrowing.
+      });
+      throw writeFailed();
+    } catch (error) {
+      if (!(error instanceof Probed)) throw error;
+      remaining();
+      return error.value as T;
+    }
+  };
+  remaining();
+  const pool = (db as { $client?: PgPool }).$client;
+  if (db instanceof NodePgTransaction) return transaction(db);
+  if (!pool || !('totalCount' in pool)) throw writeFailed();
+  // pg cannot retract a pending connect. Don't stack periodic probes behind a previous waiter.
+  if (pool.waitingCount > 0) throw writeFailed();
+  return new Promise<T>((resolve, reject) => {
+    let active: PoolClient | undefined;
+    const lost = (error: Error) => { discard(); reject(error); };
+    const discard = () => {
+      const client = active;
+      if (!client) return;
+      active = undefined;
+      client.release(true); // evict and close even mid-BEGIN/query/ROLLBACK; never reuse an uncertain session
+      client.removeListener('error', lost);
+    };
+    const abort = () => { discard(); reject(writeFailed()); };
+    signal.addEventListener('abort', abort, { once: true });
+    void (async () => {
+      try {
+        const client = await pool.connect();
+        if (signal.aborted) { client.release(); return; } // late unused checkout
+        active = client;
+        client.on('error', lost);
+        remaining();
+        const value = await transaction(drizzle(client));
+        if (active !== client) return; // an error or abort already evicted it and settled the request
+        client.removeListener('error', lost);
+        active = undefined;
+        client.release();
+        resolve(value);
+      } catch (error) { discard(); reject(error); }
+      finally { signal.removeEventListener('abort', abort); }
+    })();
+  });
+}
 const hostOf = (address: string) => address.split('@')[1]!;
 
 /** Whether any workspace has any claim on the name: the owners route() holds mail for (mailbox/ingest/receipts.ts), in any
@@ -88,10 +181,11 @@ async function dropped(runtime: Runtime, p: z.infer<typeof drops>) {
   return { dropped: row!.dropped };
 }
 
-async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, { deadline, length, arrived, answerBy }: { deadline: number; length: number; arrived: number; answerBy: AbortSignal }, caller: AbortSignal) {
+async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, attempt: SignedTry, caller: AbortSignal) {
   // On this host's clock, the last moment anything may be written for this try. A refusal for time says why (the reason
   // registry's code), in which stage and how long each took, on the commit's own line: never an ID, address or content.
-  const until = deadline - DEADLINE_SKEW_MS - ANSWER_MS, left = () => until - Date.now();
+  const { arrived, answerBy } = attempt;
+  const { until, remaining: forHead, reason } = recordingTime(attempt), left = () => until - Date.now();
   let headMs: number | null = null, dbStarted: number | null = null;
   const timed = (reason: string, stage: 'arrival' | 'head' | 'db' | 'commit', error = late()) => {
     const now = Date.now();
@@ -99,9 +193,7 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     return Object.assign(error, { logReason: reason });
   };
   // The deadline lies no further ahead than the try's own length allows: else the server's clock runs ahead of ours.
-  if (deadline - arrived > length + DEADLINE_SKEW_MS) throw timed('auth_clock_skew', 'arrival');
-  const forHead = left();
-  if (forHead <= 0 || answerBy.aborted) throw timed('commit_deadline', 'arrival');
+  if (reason) throw timed(reason, 'arrival');
   const writeBy = AbortSignal.any([answerBy, AbortSignal.timeout(forHead)]);
   // The object's check ends with the try when that is sooner than its own limit.
   const signal = AbortSignal.any([caller, writeBy, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
@@ -174,11 +266,10 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       bound = most < WRITE_MS;
       const ms = String(Math.min(WRITE_MS, most));
       const { rows: [set] } = await tx.execute<{ ms: string | null; supported: boolean; xid: string | null; applied: string | null }>(sql`WITH budget AS MATERIALIZED (
-          SELECT floor(extract(epoch FROM (to_timestamp(${until}::float8 / 1000) - clock_timestamp())) * 1000)::bigint AS ms)
-        SELECT ms::text, current_setting('transaction_timeout',true) IS NOT NULL AS supported, ${own ? sql`pg_current_xact_id()::text` : sql`NULL::text`} AS xid,
+          SELECT ${databaseTimeLeft(until)} AS ms)
+        SELECT ms::text, ${supportsRecording} AS supported, ${own ? sql`pg_current_xact_id()::text` : sql`NULL::text`} AS xid,
           set_config('lock_timeout',${ms},true), set_config('statement_timeout',${ms},true),
-          CASE WHEN ${own} AND ms BETWEEN 1 AND 2147483647 AND current_setting('transaction_timeout',true) IS NOT NULL
-            THEN set_config('transaction_timeout',ms::text || 'ms',true) END AS applied
+          ${applyRecordingTimeout(own)} AS applied
         FROM budget`);
       if (own && !set!.supported) throw unsupportedDatabase();
       // A budget that has run out on Postgres's clock is refused: a timeout of 0 would be none.
@@ -348,10 +439,59 @@ function unsupportedDatabase() {
 /** At startup, where the own MX is on: says at once when the database can't take its commits. Never stops the API from
  * starting: everything else on such a database works, and only the own MX's commits are refused. */
 export async function checkMxDatabase(db: Pick<Runtime['db'], 'execute'>) {
-  const { rows: [row] } = await db.execute<{ supported: boolean }>(sql`SELECT current_setting('transaction_timeout',true) IS NOT NULL AS supported`);
+  const { rows: [row] } = await db.execute<{ supported: boolean }>(sql`SELECT ${supportsRecording} AS supported`);
   if (row?.supported) return true;
   unsupportedDatabase();
   return false;
+}
+
+/** The mail server's probe of recording, every few seconds while it runs: the checks and the write a commit makes, for a
+ * small object the server stored as it stores a message (staging/<key>, naming this request), with the write rolled back.
+ * The write is the commit's own statement (acceptInboundNotification) for a message with no recipients, which records it
+ * as ignored: so it reads the pool's receiving rows and writes a mail_ignored_staging row, in a transaction with
+ * the probe's remaining lock and statement budget, and the row is seen before the rollback. It answers only when all of that
+ * worked, and leaves nothing: no receipt, hold, row, job, meter or log line of its own. */
+async function probed(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof probe>, content: string, attempt: SignedTry, caller: AbortSignal) {
+  const { until: writeUntil, remaining, reason } = recordingTime(attempt);
+  if (reason) throw Object.assign(late(), { logReason: reason });
+  const ms = Math.min(CHECK_MS, remaining), until = performance.now() + ms;
+  const signal = AbortSignal.any([caller, attempt.answerBy, AbortSignal.timeout(ms)]), wid = runtime.config.workspaceId;
+  const { rows: [pool] } = await probeTransaction(runtime.db, signal, until, writeUntil, tx => tx.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
+    ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
+    FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`));
+  if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
+  const objectKey = STAGING_PREFIX + p.key;
+  const [{ HeadObjectCommand }, s3] = await Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding)]);
+  const head = await s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal })
+    .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
+      if (e.name === 'NotFound' || e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) return null;
+      throw unavailable();
+    }).finally(() => s3.destroy());
+  if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
+    || head.Metadata?.['commit-sha256'] !== content) throw mismatch();
+  if (signal.aborted) throw unavailable();
+  const at = new Date().toISOString(), status = { status: 'PASS' };
+  const message = {
+    notificationType: 'Received',
+    mail: { messageId: p.key, timestamp: at, source: '', commonHeaders: { from: [] } },
+    receipt: { timestamp: at, recipients: [], spamVerdict: status, virusVerdict: status, spfVerdict: status, dkimVerdict: status, dmarcVerdict: status,
+      action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
+  };
+  try {
+    await probeTransaction(runtime.db, signal, until, writeUntil, async tx => {
+      await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
+      signal.throwIfAborted();
+      const { rowCount } = await tx.execute(sql`SELECT FROM mail_ignored_staging WHERE bucket=${pool.bucket} AND ses_message_id=${p.key} AND created_at=now()`);
+      if (rowCount !== 1) throw Object.assign(writeFailed(), { logReason: 'not_written' });
+    });
+    return { probed: true };
+  } catch (ended) {
+    // Its request line says why: the database's error code, or that the row wasn't there.
+    const failed = writeFailed(ended);
+    if (ended instanceof ApiError && [failed.code, 'MX_DB_UNSUPPORTED', 'MX_DEADLINE'].includes(ended.code)) throw ended;
+    failed.logReason = ended instanceof ApiError ? ended.code : databaseCodeOf(ended) ?? 'unknown';
+    throw failed;
+  }
 }
 
 export function registerMxInbound(app: App) {
@@ -375,9 +515,25 @@ export function registerMxInbound(app: App) {
     if (content !== c.req.header('x-bane-content')) throw bad();
     const q = rpc.safeParse(JSON.parse(raw));
     if (!q.success) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
-    const p = q.data, name = (p.op === 'host' ? p.host : hostOf(p.recipients[0]!)).toLowerCase();
+    const p = q.data, name = (p.op === 'host' ? p.host : p.op === 'probe' ? PROBE_SCOPE : hostOf(p.recipients[0]!)).toLowerCase();
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
-    if (p.op === 'commit' && !(Number.isSafeInteger(deadline) && Number.isSafeInteger(length) && length > 0 && length <= TRY_MS)) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
-    return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, { deadline, length, arrived, answerBy }, caller));
+    const attempt = { deadline, length, arrived, answerBy };
+    if (p.op === 'probe') {
+      // Every few seconds from each server: counted apart from requests (app.ts logRequest), and logged only when it fails.
+      // Marked before it runs, so that its answer, whatever it is, is marked too: the Worker writes no runtime line for it.
+      c.set('probe', true);
+      c.header(PROBE_HEADER, '1');
+    }
+    if ((p.op === 'commit' || p.op === 'probe') && !(Number.isSafeInteger(deadline) && Number.isSafeInteger(length) && length > 0 && length <= TRY_MS)) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
+    if (p.op === 'probe') {
+      const answer = await probed(runtime, on, p, content, attempt, caller).catch((e: unknown) => {
+        if (e instanceof ApiError) throw e;
+        const failed = writeFailed(e);
+        failed.logReason = databaseCodeOf(e) ?? 'unknown';
+        throw failed;
+      });
+      return c.json(answer);
+    }
+    return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, attempt, caller));
   });
 }

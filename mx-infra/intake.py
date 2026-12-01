@@ -42,21 +42,21 @@ host = {**clock, "minutes":array(minute,2), "boot_id":{"type":"string","pattern"
         **dict.fromkeys(("probe_age_s","probe_ms"),{"anyOf":[count,gauge]}),
         "budgets":obj(dict.fromkeys(f.BUDGETS,obj({"used":count,"limit":count}))),
         "probe_state":nullable({"anyOf":[obj(dict.fromkeys(f.PROBES,{"enum":[True,False,None,"up","down","unknown","ready","failed"]})),
-                                         choices(f.REASONS | {"ok","store_failed","commit_failed","commit_unreadable",
-                                                 "object_mismatch","object_check_failed","db_write_failed","commit_refused"})]})}
+                                         choices(f.LEGACY_PROBE_STATES)]})}
 os_sample = {**clock,"memoryPct":number,"diskPct":number,"at":integer,"clock_warning":integer,
              **dict.fromkeys(("fd_free","conntrack_free","dnssec_good","dnssec_bogus","signature_age_s"),count)}
 # Older OS ticks have no projection-loss fields. Both counters are optional during the rollout.
 loss = {"projection_loss":obj(dict.fromkeys(f.CODES | {"other"}, wire.UINT)), "projection_loss_total":wire.UINT}
-extra = {"MX_HOST":host, "MX_MESSAGE":{**clock,"spamNotScanned":boolean,"scanAttempted":boolean,"commitFailed":boolean},
+transition = {"probe_state":choices(wire.PROBE_STATES), **dict.fromkeys(("probe_ms","store_ms","record_ms"),count)}
+extra = {"MX_HOST":host, "MX_DEPENDENCY":transition, "MX_MESSAGE":{**clock,"spamNotScanned":boolean,"scanAttempted":boolean,"commitFailed":boolean},
          "MX_SPAM_NOT_SCANNED":{"mailScan":boolean},"MX_SPAM_SCAN_UNFINISHED":{"mailScan":boolean}}
 
 # Reference common fields once. Validate the discriminator pair separately so a heartbeat cannot masquerade as an OS tick.
 codes = f.CODES | {"MX_HOST_OS"}
-fields = {**common, **host, **os_sample, **loss, **extra["MX_MESSAGE"], "mailScan":boolean,
+fields = {**common, **transition, **host, **os_sample, **loss, **extra["MX_MESSAGE"], "mailScan":boolean,
           "code":choices(codes), "message":choices(codes)}
 fact = obj(fields,"code","message")
-fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else {})
+fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else transition.get(key,{}) if code == "MX_DEPENDENCY" else {})
                       for key in ({"code","message"} | ((set(os_sample) | set(loss)) if code == "MX_HOST_OS" else set(common) | set(extra.get(code,{}))))},
                      "code","message",*(sorted(os_sample) if code == "MX_HOST_OS" else ())) for code in sorted(codes)]
 # The old shipper retained v=1 but never emitted the wire timestamp or level. Its closed model
