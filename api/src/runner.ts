@@ -1,6 +1,6 @@
 import { setTimeout } from 'node:timers/promises';
 import { Client } from 'pg';
-import { nodeLogFacetLane, nodeRuntime, postgresConnection } from './adapters/node.js';
+import { nodeLogFacetLane, nodeRuntime, postgresConnection, wokenLanes } from './adapters/node.js';
 import { drain,drainJobs,PriorityLane } from './dispatch.js';
 import { refreshPoolQuotas, type GateState } from './sending/quota.js';
 import { refreshDeliverabilitySources } from './operator/glass-deliverability.js';
@@ -23,7 +23,7 @@ import { ApiError, logError } from './core/errors.js';
 import { log, setLogContext } from './log.js';
 setLogContext({ service: 'runner', deploy: process.env.DEPLOY_SHA });
 try {
-  const { runtime, close } = nodeRuntime(process.env);
+  const { runtime, jobWake, close } = nodeRuntime(process.env);
   const concurrency = jobConcurrency(process.env.JOB_CONCURRENCY);
   let stopped = false; let lastCleanup = 0; let lastOutboundSync = 0; let lastRecovery = 0;
   let sharedSetup: Promise<void> | undefined, lastSharedSetup = 0;
@@ -83,7 +83,8 @@ try {
       await setTimeout(1000);
     }
   })();
-  const hooks=(async()=>{while(!stopped){try{if(await drainJobs(runtime,20,2,5000,'webhooks'))continue;}catch{log('warn',{code:'WEBHOOK_DRAIN_FAILED'});}await setTimeout(1000);}})();
+  // Webhook deliveries, and received mail as soon as a receipt commits: woken at once (adapters/node.ts nodeJobWake).
+  const hooks=wokenLanes(jobWake,()=>stopped,(pool,limit,lanes)=>drainJobs(runtime,limit,lanes,5000,pool));
   try {
     await queueStartupDiscovery(runtime);
     while (!stopped) {

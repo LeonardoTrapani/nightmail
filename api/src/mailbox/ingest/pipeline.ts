@@ -666,7 +666,8 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const entry:IncomingBatchEntry={m:message,files:attachments,verifiedFrom,allowCreate:!receipt.notification.stagingEtag,replyAuthorVerified:verifiedAuthor,plan,platformHosts:runtime.config.multiTenant?platformHosts(runtime.config):null,preview};
   return {entry,status,sizeBytes,rawMs};
 }
-const logIngested=(p:Planned,prepared:Prepared,rawMs:number,row:{wait_ms:number;hold_ms:number}|undefined,batch?:number)=>log('info',{code:'MAILBOX_MESSAGE_INGESTED',workspaceId:p.workspaceId,status:prepared.status,spam:p.spam,rawMs,waitMs:row?.wait_ms??0,holdMs:row?.hold_ms??0,lagMs:Date.now()-Date.parse(p.receipt.createdAt),bytes:prepared.sizeBytes,attachments:prepared.entry.files.length,...batch?{batch}:{}});
+// queue_ms: from the receipt's commit to the start of the batch that filed it (the wait for a consumer).
+const logIngested=(p:Planned,prepared:Prepared,rawMs:number,row:{wait_ms:number;hold_ms:number}|undefined,started:number,batch?:number)=>log('info',{code:'MAILBOX_MESSAGE_INGESTED',workspaceId:p.workspaceId,status:prepared.status,spam:p.spam,queue_ms:Math.max(0,started-Date.parse(p.receipt.createdAt)),rawMs,waitMs:row?.wait_ms??0,holdMs:row?.hold_ms??0,lagMs:Date.now()-Date.parse(p.receipt.createdAt),bytes:prepared.sizeBytes,attachments:prepared.entry.files.length,...batch?{batch}:{}});
 // Keep the aggregate parser input at the old single-message ceiling; larger streaming
 // copies need the whole budget for the multipart Bcc scrub. Never wait on another request.
 let mimeBytes=0;
@@ -752,6 +753,7 @@ async function finalizeIngestError(runtime: Runtime, payload: Record<string, unk
  * overlapped, and two or more ready messages committed under one ingest lane lock via mail_store_incoming_batch.
  */
 async function ingestBatch(runtime: Runtime, items: JobBatchItem[]): Promise<JobBatchOutcome[]> {
+  const started = Date.now();
   if (!items.length) return [];
   const workspaceId = items[0]!.job.workspaceId, pool = s3Pool(runtime, workspaceId);
   const outcomes = new Map<string, JobBatchOutcome>();
@@ -834,7 +836,7 @@ async function ingestBatch(runtime: Runtime, items: JobBatchItem[]): Promise<Job
       let runnable = 0;
       const committed = async (st: State, row: { queued_count: number; wait_ms: number; hold_ms: number } | undefined, batch?: number) => {
         runnable += row?.queued_count ?? 0;
-        logIngested(st.p!, st.prepared!, st.headMs! + st.prepared!.rawMs, row, batch);
+        logIngested(st.p!, st.prepared!, st.headMs! + st.prepared!.rawMs, row, started, batch);
         settle(st);
         stored.push(st);
         if (st.p!.sourceKey.startsWith(HELD_PREFIX)) await dropHeld(runtime, st.p!.s3, st.p!.receipt, workspaceId, st.p!.sesMessageId, st.p!.sourceKey);

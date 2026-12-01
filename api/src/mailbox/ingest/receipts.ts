@@ -122,24 +122,36 @@ export async function acceptInboundNotification(runtime:Runtime,input:{topicArn:
   return r.n;
 }
 
-/** A committed receipt shouldn't wait for delivery of a shared work-queue hint. Elect one Worker across
- * isolates per second. Claim immediately and check again at the end of the window for coalesced commits.
- * The ordinary consumer and cron keep the durable leases, retries and overflow moving. */
+/** How often the elected drainer looks again for receipts committed while its election stands: one indexed read of the
+ *  first due ingest job, at most ten a second, and only in the second after a receipt. */
+export const RECEIPT_RECHECK_MS=100;
+/** A committed receipt shouldn't wait for delivery of a shared work-queue hint. Elect one Worker across isolates per
+ * second; it claims at once. A receipt committed while the election stands starts no drainer of its own, so the elected
+ * one looks again every RECEIPT_RECHECK_MS until the second ends (no isolate can wake another's timer), then once more
+ * after the election has ended by the database's clock: a receipt committed after that wins an election of its own.
+ * Node has no detach: runtime.wake starts the runner's ingest lane (adapters/node.ts nodeJobWake).
+ * The ordinary consumer and cron keep the durable leases, retries and overflow moving; a lost wake costs only latency. */
 export async function wakeReceivedMail(runtime:Runtime, runnable:number) {
   if (!runnable) return;
   if (!runtime.detach) { await runtime.wake?.(runnable,'ingest'); return; }
   const key='scheduler:inbound-receipts';
-  const elected=await runtime.db.execute(sql`INSERT INTO job_schedule(workspace_id,wake_not_before)
+  const elected=await runtime.db.execute<{left_ms:number}>(sql`INSERT INTO job_schedule(workspace_id,wake_not_before)
     SELECT ${key},clock_timestamp()+interval '1 second' WHERE NOT EXISTS (
       SELECT FROM job_schedule WHERE workspace_id=${key} AND wake_not_before>clock_timestamp())
     ON CONFLICT(workspace_id) DO UPDATE SET wake_not_before=clock_timestamp()+interval '1 second'
-    WHERE job_schedule.wake_not_before IS NULL OR job_schedule.wake_not_before<=clock_timestamp() RETURNING 1`);
+    WHERE job_schedule.wake_not_before IS NULL OR job_schedule.wake_not_before<=clock_timestamp()
+    RETURNING greatest(0,ceil(extract(epoch FROM wake_not_before-clock_timestamp())*1000))::int AS left_ms`);
   if (!elected.rowCount) return;
+  const leftMs=Number(elected.rows[0]?.left_ms ?? 1000);
   void runtime.detach(async worker=>{
     try {
-      const closes=Date.now()+1000, limit=24;
+      const closes=Date.now()+leftMs, limit=24;
       const [{drainJobs},{nextWakeDelay}]=await Promise.all([import('../../dispatch.js'),import('../../core/jobs.js')]);
-      const ran=await drainJobs(worker,limit,3,5000,'ingest');
+      let ran=await drainJobs(worker,limit,3,5000,'ingest');
+      while (ran<limit && Date.now()+RECEIPT_RECHECK_MS<=closes) {
+        await new Promise(resolve=>setTimeout(resolve,RECEIPT_RECHECK_MS));
+        if (await nextWakeDelay(worker,'ingest')===0) ran+=await drainJobs(worker,limit-ran,3,5000,'ingest');
+      }
       const remaining=closes-Date.now();
       if (remaining>0) await new Promise(resolve=>setTimeout(resolve,remaining));
       const due=await nextWakeDelay(worker,'ingest');

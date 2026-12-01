@@ -48468,6 +48468,206 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
     });
   });
+  // Received mail is filed as soon as its receipt commits, and its webhook posted as soon as the filing commits
+  // (mailbox/ingest/receipts.ts wakeReceivedMail, adapters/node.ts nodeJobWake): from both receiving paths of one pool,
+  // our own server's commit and an SES-shaped notification as ses/sns-ingress.ts accepts it. The webhook's transport notes
+  // when it posts and how many messages were stored by then; the inbox wake, when each filing committed.
+  type WakeFixture = { runtime: import('./src/core/types.js').Runtime; db: pg.Client; local: (method: string, path: string, body?: Json) => Promise<Reply>; fetch: (request: Request) => Promise<Response> };
+  async function wakeLab(t: TestContext, { runtime, db, local, fetch }: WakeFixture) {
+    const { acceptInboundNotification, wakeReceivedMail } = await import('./src/mailbox/ingest/receipts.js');
+    const f = await mxFixture(t, runtime, db, fetch), to = 'inbox@' + f.host;
+    ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201);
+    ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/wake' }), 201);
+    const stored = async () => Number((await db.query("SELECT count(*)::int AS n FROM mail_messages WHERE workspace_id=$1 AND direction='inbound'", [f.wid])).rows[0].n);
+    const posts: { at: number; stored: number }[] = [], filings: number[] = [];
+    runtime.webhookFetch = async () => { posts.push({ at: performance.now(), stored: await stored() }); return { status: 204 }; };
+    const told = runtime.inboxWake!.notify.bind(runtime.inboxWake);
+    runtime.inboxWake!.notify = async (workspaceId, inboxes) => { if (workspaceId === f.wid) filings.push(performance.now()); return told(workspaceId, inboxes); };
+    const commit = async (via: 'ses' | 'mx') => {
+      const p = f.stage(mxMessage(to), [to], via === 'ses' ? unique('ses') : mxId());
+      if (via === 'mx') assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 1 } });
+      else {
+        const queued = await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+          receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(['spam', 'virus', 'spf', 'dkim', 'dmarc'].map(v => [v + 'Verdict', { status: 'PASS' }])),
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+        assert.equal(queued, 1);
+        await wakeReceivedMail(runtime, queued);
+      }
+      return p.id as string;
+    };
+    const filed = async (id: string) => (await f.messages(id)).length;
+    return { f, commit, filed, posts, filings, stored };
+  }
+  // A clock that stands still until the test moves it (setTimeout and Date), noting each timer's delay, so a test knows
+  // when the code it runs has gone to sleep. Real I/O goes on meanwhile: until() waits for it, giving up after ms of real
+  // time only when what it waits for never happens (a hang guard, not a latency bound).
+  function stillClock(t: TestContext) {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const mocked = globalThis.setTimeout, set: number[] = [];
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => { set.push(ms ?? 0); return mocked(fn, ms, ...args); }) as typeof setTimeout;
+    let moved = 0;
+    return { set, get moved() { return moved; }, move(ms: number) { moved += ms; t.mock.timers.tick(ms); },
+      stop() { globalThis.setTimeout = mocked; t.mock.timers.reset(); } };
+  }
+  const until = async (done: () => boolean | Promise<boolean>, ms = 10_000) => {
+    for (const end = performance.now() + ms; performance.now() < end;) { if (await done()) return true; await new Promise(resolve => setImmediate(resolve)); }
+    return done();
+  };
+  // The runner's lanes (runner.ts) on a wake of their own, as another process than the API's that committed the receipt.
+  async function runnerLanes(t: TestContext, runtime: import('./src/core/types.js').Runtime) {
+    const [{ nodeJobWake, wokenLanes, postgresConnection }, { drainJobs }] = await Promise.all([import('./src/adapters/node.js'), import('./src/dispatch.js')]);
+    const pools = [new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 2 }), new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 2 })];
+    const api = nodeJobWake(pools[0]!, postgresConnection(FIXTURE_DATABASE_URL)), runner = nodeJobWake(pools[1]!, postgresConnection(FIXTURE_DATABASE_URL));
+    const worker: import('./src/core/types.js').Runtime = { ...runtime, wake: runner.wake, detach: undefined }, drained = { ingest: 0, webhooks: 0 };
+    let busy = 0, stopped = false;
+    const lanes = wokenLanes(runner, () => stopped, async (pool, limit, concurrency) => { drained[pool]++; busy++; try { return await drainJobs(worker, limit, concurrency, 5000, pool); } finally { busy--; } });
+    // A lane asleep on a timer the still clock dropped (a failed test) never ends: give the lanes two seconds.
+    const stop = async () => { if (stopped) return; stopped = true; runner.lanes.ingest.wake(); runner.lanes.webhook.wake(); await Promise.race([lanes, new Promise(resolve => setTimeout(resolve, 2000))]); await Promise.all([api.close(), runner.close()]); await Promise.all(pools.map(p => p.end())); };
+    cleanup(t, stop);
+    return { api, runner, worker, drained, get busy() { return busy; }, stop };
+  }
+
+  test('received mail wake: on Workers a receipt committed while another isolate holds the drain is filed one recheck later, not at the end of its second', async t => {
+    await simulatedSesFixture(t, async fixture => {
+      const { RECEIPT_RECHECK_MS } = await import('./src/mailbox/ingest/receipts.js');
+      const { runtime, db } = fixture, lab = await wakeLab(t, fixture), clock = stillClock(t);
+      try {
+        for (const via of ['mx', 'ses'] as const) {
+          await db.query("DELETE FROM job_schedule WHERE workspace_id='scheduler:inbound-receipts'");
+          const drains: Promise<void>[] = [];
+          let done = false;
+          runtime.detach = work => { const run = work(runtime); drains.push(run); return run; };
+          runtime.wake = async () => {};
+          const mark = clock.set.length, first = await lab.commit(via);
+          assert.equal(drains.length, 1, via + ': the first receipt elects the drainer');
+          assert.ok(await until(async () => await lab.filed(first) === 1 && clock.set.slice(mark).some(ms => ms > 0)), via + ': it files the first, then sleeps');
+          const second = await lab.commit(via);
+          assert.equal(drains.length, 1, via + ': the second starts no drainer of its own');
+          clock.move(RECEIPT_RECHECK_MS);
+          assert.ok(await until(async () => await lab.filed(second) === 1), via + ': filed one recheck after its commit, ' + clock.moved + ' ms on the still clock');
+          void Promise.all(drains).then(() => { done = true; });
+          for (let i = 0; i < 40 && !done; i++) { clock.move(RECEIPT_RECHECK_MS); await until(() => done, 50); }
+          assert.ok(done, via + ': the drainer ends with its second');
+        }
+      } finally { clock.stop(); }
+    });
+  });
+
+  test('received mail wake: on Node a receipt the API commits is filed by the runner at once, and its webhook posted once the filing has committed', async t => {
+    await simulatedSesFixture(t, async fixture => {
+      const { runtime } = fixture, lab = await wakeLab(t, fixture), clock = stillClock(t);
+      try {
+        const lanes = await runnerLanes(t, runtime);
+        runtime.wake = lanes.api.wake; // The API process commits; the runner's lanes file and post.
+        // Listening: the runner catches up on anything committed before it heard (one pass of each lane).
+        assert.ok(await until(() => lanes.drained.ingest >= 1 && lanes.busy === 0));
+        for (const via of ['mx', 'ses'] as const) {
+          const posted = lab.posts.length, id = await lab.commit(via);
+          assert.ok(await until(async () => lab.posts.length > posted && lanes.busy === 0), via + ': filed and posted without the poll\'s second');
+          assert.deepEqual([await lab.filed(id), lab.posts.length - posted, clock.moved], [1, 1, 0], via);
+          assert.equal(lab.posts.at(-1)!.stored, await lab.stored(), via + ': the webhook is about a message already stored');
+        }
+        await lanes.stop();
+      } finally { clock.stop(); }
+    });
+  });
+
+  test('received mail wake: a lost wake leaves the receipt to the poll, and two wakes file it once and post its webhook once', async t => {
+    await simulatedSesFixture(t, async fixture => {
+      const [{ drain, drainJobs }, { followDueJobs }, { wakeReceivedMail, RECEIPT_RECHECK_MS }] = await Promise.all([import('./src/dispatch.js'), import('./src/core/jobs.js'), import('./src/mailbox/ingest/receipts.js')]);
+      const { runtime, db } = fixture, lab = await wakeLab(t, fixture), clock = stillClock(t);
+      try {
+        const lanes = await runnerLanes(t, runtime);
+        assert.ok(await until(() => lanes.drained.ingest >= 1 && lanes.busy === 0));
+        const quiet = () => until(() => lanes.busy === 0);
+        // Node: the notify never reaches the runner. The receipt waits, still pending, until the runner's main loop polls.
+        runtime.wake = async () => {};
+        const lost = await lab.commit('mx'), posted = lab.posts.length, passes = lanes.drained.ingest;
+        await quiet();
+        assert.deepEqual([await lab.filed(lost), lanes.drained.ingest], [0, passes], 'Nothing woke the runner');
+        await drain(lanes.worker, 20, 2, 5000, new Map(), false, undefined, 'work');
+        assert.ok(await until(async () => lab.posts.length > posted && lanes.busy === 0));
+        assert.deepEqual([await lab.filed(lost), lab.posts.length - posted], [1, 1], 'The poll files it; its webhook is posted once');
+        // Workers: the drainer never starts. The minute's cron drains it.
+        runtime.detach = () => Promise.reject(new Error('Lost with its isolate.'));
+        const dropped = await lab.commit('ses');
+        assert.equal(await lab.filed(dropped), 0);
+        runtime.detach = undefined;
+        await followDueJobs(lanes.worker, () => drainJobs(lanes.worker, 100, 2, 10000, 'work'), async () => {}, 0, 'work');
+        assert.equal(await lab.filed(dropped), 1, 'The cron files it');
+        await quiet();
+        // Two wakes for one receipt: on Node, the API's notify twice and the runner's own lane twice.
+        runtime.wake = async (n, kind) => { await lanes.api.wake(n, kind); await lanes.api.wake(n, kind); await lanes.runner.wake(n, kind); await lanes.runner.wake(n, kind); };
+        const twice = await lab.commit('mx'), before = lab.posts.length;
+        assert.ok(await until(async () => lab.posts.length > before && lanes.busy === 0));
+        lanes.runner.lanes.ingest.wake(); lanes.runner.lanes.webhook.wake();
+        await until(() => lanes.busy > 0, 100); await quiet();
+        assert.deepEqual([await lab.filed(twice), lab.posts.length - before], [1, 1], 'Node: filed once, posted once');
+        // On Workers, two drainers at once (each its own isolate's election).
+        await lanes.stop();
+        const drains: Promise<void>[] = [];
+        runtime.wake = async () => {};
+        runtime.detach = work => { const run = work(runtime); drains.push(run); return run; };
+        await db.query("DELETE FROM job_schedule WHERE workspace_id='scheduler:inbound-receipts'");
+        const both = await lab.commit('ses');
+        await db.query("DELETE FROM job_schedule WHERE workspace_id='scheduler:inbound-receipts'");
+        await wakeReceivedMail(runtime, 1);
+        assert.equal(drains.length, 2);
+        let done = false;
+        void Promise.all(drains).then(() => { done = true; });
+        for (let i = 0; i < 40 && !done; i++) { clock.move(RECEIPT_RECHECK_MS); await until(() => done, 50); }
+        assert.ok(done);
+        assert.equal(await lab.filed(both), 1, 'Workers: filed once');
+        assert.deepEqual((await db.query("SELECT status,count(*)::int AS n FROM jobs WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 GROUP BY 1", [lab.f.wid, both])).rows, [{ status: 'completed', n: 1 }]);
+        // Its webhook, through the queue's consumer: posted once.
+        const queuedPosts = lab.posts.length;
+        while (await drainJobs(runtime, 20, 2, 5000, 'webhooks')) { /* fan-out, then the delivery */ }
+        assert.equal(lab.posts.length - queuedPosts, 1, 'Workers: posted once');
+      } finally { clock.stop(); }
+    });
+  });
+
+  // Timed (NIGHTMAIL_BENCH=1): from the call that commits a receipt to its filing's commit and to its webhook's post, on
+  // the runner's poll (NIGHTMAIL_WAKE_ARM=before: no wake, as before this change) or its woken lanes, and on Workers'
+  // elected drainer, for both sources. On Workers the second receipt of each pair commits inside the first one's second.
+  test('received mail wake: commit to filing and to the webhook, timed', { skip: !BENCH }, async t => {
+    await simulatedSesFixture(t, async fixture => {
+      const [{ drain, drainJobs }, { setTimeout: sleep }] = await Promise.all([import('./src/dispatch.js'), import('node:timers/promises')]);
+      const { runtime } = fixture, lab = await wakeLab(t, fixture), runs = Number(process.env.NIGHTMAIL_WAKE_RUNS ?? 20);
+      const woken = process.env.NIGHTMAIL_WAKE_ARM !== 'before', report: Record<string, { filed: number[]; posted: number[] }> = {};
+      const sample = async (key: string, via: 'ses' | 'mx', gap = 0) => {
+        const filings = lab.filings.length, posts = lab.posts.length, at = performance.now();
+        await lab.commit(via);
+        for (let i = 0; i < 5000 && !(lab.filings.length > filings && lab.posts.length > posts); i++) await sleep(2);
+        assert.ok(lab.filings.length > filings && lab.posts.length > posts);
+        (report[key] ??= { filed: [], posted: [] }).filed.push(lab.filings[filings]! - at);
+        report[key]!.posted.push(lab.posts[posts]!.at - at);
+        if (gap) await sleep(gap);
+      };
+      // Node: the runner's main loop (drain, then a second's sleep when idle) and its webhook lane, woken or not.
+      const lanes = await runnerLanes(t, runtime);
+      let stopped = false;
+      const main = (async () => { while (!stopped) if (!await drain(lanes.worker, 20, 2, 5000, new Map(), false, undefined, 'work')) await sleep(1000); })();
+      const hooks = woken ? null : (async () => { await lanes.stop(); while (!stopped) if (!await drainJobs(lanes.worker, 20, 2, 5000, 'webhooks')) await sleep(1000); })();
+      if (woken) runtime.wake = lanes.api.wake; else { runtime.wake = undefined; lanes.worker.wake = undefined; }
+      for (const via of ['mx', 'ses'] as const) for (let i = 0; i < runs; i++) await sample('node ' + via, via, Math.random() * 1000);
+      stopped = true; await main; await hooks; await lanes.stop();
+      // Workers: the elected drainer; the queues' consumers start at once (both arms), the cron is not waited for.
+      const drains: Promise<void>[] = [];
+      runtime.detach = work => { const run = work(runtime); drains.push(run); return run; };
+      runtime.wake = async (_n, kind) => { void (kind === 'webhook' ? drainJobs(runtime, 100, 6, 10000, 'webhooks') : drainJobs(runtime, 100, 6, 10000, 'work')); };
+      for (const via of ['mx', 'ses'] as const) for (let i = 0; i < runs; i++) {
+        await sample('workers ' + via + ' elected', via);
+        await sleep(Math.random() * 600);
+        await sample('workers ' + via + ' in its second', via);
+        await Promise.all(drains); await sleep(50);
+      }
+      const pct = (xs: number[], p: number) => Math.round([...xs].sort((a, b) => a - b)[Math.max(0, Math.ceil(p / 100 * xs.length) - 1)]!);
+      for (const [key, { filed, posted }] of Object.entries(report))
+        t.diagnostic('WAKE_BENCH ' + JSON.stringify({ arm: woken ? 'after' : 'before', series: key, n: filed.length, filed_ms: [50, 95, 99].map(p => pct(filed, p)), posted_ms: [50, 95, 99].map(p => pct(posted, p)) }));
+    });
+  });
   test('own MX: a repeated commit records one receipt and answers the same, also when the mail was held', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;

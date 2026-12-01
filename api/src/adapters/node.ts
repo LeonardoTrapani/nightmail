@@ -174,7 +174,91 @@ export function nodeInboxWake(connection: ConstructorParameters<typeof Client>[0
     async close() { closed = true; const client = await listener; listener = null; await client?.end().catch(() => {}); },
   };
 }
-export function nodeRuntime(env: Record<string, string | undefined>): { runtime: Runtime; close: () => Promise<void> } {
+const JOBS_CHANNEL = 'nightmail_jobs';
+type WokenKind = 'ingest' | 'webhook';
+/** One of the runner's lanes (runner.ts): sleep() ends at once when woken, and a wake that comes while the lane works ends
+ *  its next sleep, so no wake is lost and any number of them make one more pass. One sleeper at a time. */
+export class LaneWake {
+  private pending = false;
+  private end?: () => void;
+  wake() { const end = this.end; if (end) { this.end = undefined; end(); } else this.pending = true; }
+  /** True when woken, false when ms ran out. */
+  sleep(ms: number): Promise<boolean> {
+    if (this.pending) { this.pending = false; return Promise.resolve(true); }
+    return new Promise(resolve => {
+      const woken = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { if (this.end === woken) this.end = undefined; resolve(false); }, Math.max(0, ms));
+      this.end = woken;
+    });
+  }
+}
+export type NodeJobWake = { wake: NonNullable<Runtime['wake']>; lanes: Record<WokenKind, LaneWake>; listen(): void; close(): Promise<void> };
+/**
+ * Runtime.wake on Node. A committed receipt (mailbox/ingest/receipts.ts wakeReceivedMail) and a filing that queued webhook
+ * deliveries (core/jobs.ts wakeWebhooks) wake this process's lane at once, and every other process's by a pg_notify on
+ * JOBS_CHANNEL, since the API commits receipts and the runner files them. The callers wake only after their commit, and
+ * the notify is not awaited, so neither the commit's answer nor the filing waits for it. Other kinds of work still wait
+ * for the runner's poll, as before. The runner listens (listen(), from its lanes); a lost notify or listener leaves the
+ * work to the runner's ordinary poll, a second away.
+ */
+export function nodeJobWake(pool: Pool, connection: ConstructorParameters<typeof Client>[0]): NodeJobWake {
+  const self = `${process.pid}.${Math.random().toString(36).slice(2, 10)}`, lanes = { ingest: new LaneWake(), webhook: new LaneWake() };
+  const sending = new Set<Promise<unknown>>();
+  let listener: Promise<Client | null> | null = null, lastListen = 0, closed = false;
+  const listen = () => {
+    if (closed || listener || Date.now() - lastListen < 15_000) return;
+    lastListen = Date.now();
+    listener = (async () => {
+      const client = new Client(connection);
+      client.on('error', () => { listener = null; void client.end().catch(() => {}); });
+      client.on('end', () => { listener = null; });
+      client.on('notification', message => {
+        const [kind, from] = (message.payload ?? '').split(':');
+        if (from !== self && (kind === 'ingest' || kind === 'webhook')) lanes[kind].wake();
+      });
+      await client.connect();
+      await client.query(`LISTEN ${JOBS_CHANNEL}`);
+      if (closed) { await client.end(); return null; }
+      // Anything committed while this process wasn't listening.
+      lanes.ingest.wake(); lanes.webhook.wake();
+      return client;
+    })().catch(() => { listener = null; return null; });
+  };
+  return {
+    lanes, listen,
+    async wake(_readyJobs, kind) {
+      if (kind !== 'ingest' && kind !== 'webhook') return;
+      lanes[kind].wake();
+      if (closed) return;
+      const sent: Promise<unknown> = pool.query('SELECT pg_notify($1,$2)', [JOBS_CHANNEL, `${kind}:${self}`])
+        .catch(() => log('warn', { code: 'QUEUE_WAKE_FAILED', reason: 'notify_failed', message: 'The jobs are durable; the runner\'s poll claims them.' }))
+        .finally(() => sending.delete(sent));
+      sending.add(sent);
+    },
+    async close() { closed = true; await Promise.all(sending); const client = await listener; listener = null; await client?.end().catch(() => {}); },
+  };
+}
+/** The runner's lanes a wake starts at once (runner.ts), until stopped() says so. Webhook deliveries drain as before and
+ *  sleep a second when idle, or until woken. Received mail drains only on a wake: one pass, and one more for wakes that came
+ *  meanwhile. The runner's main loop still claims ingest jobs on its own poll, so a lost wake costs latency only. */
+export function wokenLanes(wake: NodeJobWake, stopped: () => boolean, drain: (pool: 'ingest' | 'webhooks', limit: number, concurrency: number) => Promise<number>) {
+  const webhooks = (async () => {
+    while (!stopped()) {
+      wake.listen();
+      try { if (await drain('webhooks', 20, 2)) continue; } catch { log('warn', { code: 'WEBHOOK_DRAIN_FAILED' }); }
+      await wake.lanes.webhook.sleep(1000);
+    }
+  })();
+  const ingest = (async () => {
+    while (!stopped()) {
+      wake.listen();
+      if (!await wake.lanes.ingest.sleep(1000)) continue;
+      try { await drain('ingest', 24, 3); } catch { log('warn', { code: 'MAILBOX_RECEIPT_DRAIN_FAILED' }); }
+    }
+  })();
+  return Promise.all([webhooks, ingest]).then(() => {});
+}
+export function nodeRuntime(env: Record<string, string | undefined>): { runtime: Runtime; jobWake: NodeJobWake; close: () => Promise<void> } {
   const pool = new Pool({ ...postgresConnection(env.DATABASE_URL), max: 10, idleTimeoutMillis: 30000 });
   // pg evicts failed idle clients, but an unhandled pool error also terminates Node.
   // Keep the API/runner alive to reconnect; never log the error's client/config data.
@@ -182,6 +266,7 @@ export function nodeRuntime(env: Record<string, string | undefined>): { runtime:
   const inboxWake = nodeInboxWake(postgresConnection(env.DATABASE_URL));
   const counters = new Pool({ ...postgresConnection(env.DATABASE_URL), max: 2, connectionTimeoutMillis: 1000, idleTimeoutMillis: 30000 });
   counters.on('error', () => log('error', { code: 'DEPRECATED_COUNTER_POOL_ERROR' }));
-  const runtime: Runtime = { db: drizzle(pool), deprecatedCallDb: drizzle(counters), storage: s3Storage(env), config: loadConfig(env), webhookFetch: nodeWebhookFetch, inboxWake };
-  return { runtime, close: async () => { await inboxWake.close(); await Promise.all([pool.end(), counters.end()]); } };
+  const jobWake = nodeJobWake(pool, postgresConnection(env.DATABASE_URL));
+  const runtime: Runtime = { db: drizzle(pool), deprecatedCallDb: drizzle(counters), storage: s3Storage(env), config: loadConfig(env), webhookFetch: nodeWebhookFetch, inboxWake, wake: jobWake.wake };
+  return { runtime, jobWake, close: async () => { await Promise.all([inboxWake.close(), jobWake.close()]); await Promise.all([pool.end(), counters.end()]); } };
 }
