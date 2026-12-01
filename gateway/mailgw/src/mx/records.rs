@@ -1188,6 +1188,22 @@ mod tests {
 
     /// The record shape, in the one file infra's checks read too.
     const SCHEMA: &str = include_str!("records.schema.json");
+    #[test]
+    fn gateway_schema_matches_the_private_intake() {
+        type Shape = std::collections::BTreeMap<String, Vec<String>>;
+        let mut schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        schema.as_object_mut().unwrap().remove("_");
+        let mut gateway: Shape = serde_json::from_value(schema).unwrap();
+        for fields in gateway.values_mut() {
+            fields.sort();
+        }
+        let intake: Shape =
+            serde_json::from_str(include_str!("../../../../mx-infra/intake-shape.json")).unwrap();
+        for path in gateway.keys().chain(intake.keys()) {
+            assert_eq!(gateway.get(path), intake.get(path), "intake shape: {path}");
+        }
+    }
+
     fn fields(path: &str) -> Vec<String> {
         let schema: Value = serde_json::from_str(SCHEMA).unwrap();
         let fields = schema[path]
@@ -1275,6 +1291,33 @@ mod tests {
         let codes: Vec<_> = kept.iter().map(|r| r["code"].as_str().unwrap()).collect();
         assert_eq!(codes, ["MX_MESSAGE", "MX_SESSION", "MX_HOST"]);
     }
+    #[test]
+    fn a_failed_recording_heartbeat_keeps_the_probe_and_readiness_reasons() {
+        let records = Records::default();
+        records.host(
+            Host {
+                ready: false,
+                reasons: vec!["commit", Reason::NoEvidence.as_str()],
+                probe: Some(super::super::ready::Recording {
+                    state: Reason::ProbeServerError,
+                    at: Instant::now(),
+                    ms: 23,
+                    store_ms: 7,
+                    record_ms: 16,
+                }),
+                ..host()
+            },
+            false,
+        );
+        let kept = records.kept.lock().unwrap();
+        let beat = kept.last().unwrap();
+        assert_eq!(beat["probe_state"], "probe_server_error");
+        assert_eq!(beat["reasons"], json!(["commit", "no_evidence"]));
+        assert_eq!(beat["probe_ms"], 23);
+        // With --nocapture this wire row can be piped to verify_records.ts --heartbeat-stdin.
+        println!("{beat}");
+    }
+
     fn host() -> Host {
         Host {
             ready: true,
