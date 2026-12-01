@@ -165,6 +165,8 @@ reasons! {
     ClamdConnect = "clamd_connect",
     ClamdStall = "clamd_stall",
     ClamdProtocol = "clamd_protocol",
+    /// The server is stopping, and the message couldn't be checked, stored and recorded before its drain ends.
+    DrainBudget = "drain_budget",
 
     // How a session without a message body is counted when it wasn't refused at all.
     NoTransaction = "no_transaction",
@@ -220,6 +222,11 @@ reasons! {
     CommitBadRequest = "commit_bad_request",
     CommitBadResponse = "commit_bad_response",
     CommitServerError = "commit_server_error",
+    /// The API answered that the try's deadline had passed or couldn't be met: nothing was written.
+    CommitDeadline = "commit_deadline",
+    /// The API answered that it doesn't know whether the try was recorded (its connection to the database was lost at
+    /// COMMIT and the outcome couldn't be asked in time).
+    CommitUnknown = "commit_unknown",
 }
 
 impl Reason {

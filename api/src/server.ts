@@ -134,6 +134,8 @@ try {
     return response;
   }, port: Number(process.env.PORT ?? 8787), hostname: process.env.HOST ?? '0.0.0.0' }, info => {
     log('info', { code: 'API_READY', port: info.port, liveSesEnabled: runtime.config.liveEnabled });
+    // The own MX's commits need PostgreSQL 17 or later: said at start, not at the first message.
+    if (runtime.config.multiTenant && runtime.config.mxInbound) void import('./protocol/mx.js').then(mx => mx.checkMxDatabase(runtime.db)).catch(() => {});
   });
   server.on('error', error => {
     logError(error, { code: 'LISTEN_FAILED' }); // Unable to bind the API port: check PORT and HOST.

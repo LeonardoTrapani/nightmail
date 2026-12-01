@@ -14,10 +14,14 @@ export function gatewayLane(method: string, path: string, h: Headers, key: unkno
   return scope && `bane:protocol:${scope}`;
 }
 
-/** Our own inbound mail server's lane (protocol/mx.ts): its own key, one lane per recipient host. */
+/** Our own inbound mail server's lane (protocol/mx.ts): its own key, one lane per recipient host. Its signature also covers
+ * x-bane-deadline and x-bane-try-ms when there are: the moment, in milliseconds, the server gives up on the request, and
+ * how long it waits for it. */
 export function mxLane(method: string, path: string, h: Headers, key: unknown, now = Date.now()): string | null {
   if (method !== 'POST' || path !== '/internal/v1/mx') return null;
-  const scope = signedScope(path, h, key, now);
+  const deadline = h.get('x-bane-deadline'), length = h.get('x-bane-try-ms');
+  if ((deadline === null) !== (length === null) || deadline !== null && !(/^\d{13}$/.test(deadline) && /^\d{1,6}$/.test(length!))) return null;
+  const scope = signedScope(path, h, key, now, deadline === null ? '' : `\n${deadline}\n${length}`);
   return scope && `bane:mx:${scope}`;
 }
 
