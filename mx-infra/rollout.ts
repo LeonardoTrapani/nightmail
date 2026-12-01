@@ -8,8 +8,12 @@ export type Slot = { revision: string; ami: string; instanceType: string; apiOri
 type Resource = { type: string; urn: string; id?: string; delete?: boolean; protect?: boolean; outputs?: { tags?: Record<string,string> } };
 export type Snapshot = { version: number; deployment: { resources?: Resource[]; pending_operations?: unknown[] } };
 export type MergePins = { recording: string | null; records: string | null };
-// Set each to its reviewed merge commit on dev. A branch name or a configurable bypass is not a release floor.
-export const merged: MergePins = { recording: null, records: null };
+// Both recording and structured records are present at this merged dev release.
+const devRelease = "fe220ca1a8db450ebc75594c0623e6707cdff2dc";
+export const merged = {
+  dev: { recording: devRelease, records: devRelease },
+  production: { recording: null, records: null },
+} satisfies Record<"dev" | "production", MergePins>;
 const sha = /^[0-9a-f]{40}$/;
 export const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trimEnd();
@@ -106,8 +110,8 @@ export const operator = {
     // No refresh, decryption or state writes. An unreadable checkpoint is never mistaken for an empty one.
     return JSON.parse(read(["stack","export","--stack",stack,"--non-interactive"]));
   },
-  releases(slots: Slot[]) {
-    releaseFloor(slots, merged, (base, tip) => {
+  releases(slots: Slot[], pins: MergePins) {
+    releaseFloor(slots, pins, (base, tip) => {
       try { git("merge-base","--is-ancestor",base,tip); return true; } catch { return false; }
     });
   },

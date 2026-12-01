@@ -4,12 +4,13 @@ import { staging, stagingEnv, productionRetention } from "./staging";
 import { monitor } from "./alarms";
 import { sampleTargets } from "./targets";
 import { hostLogs } from "./logs";
-import { changedSlot, drill, fingerprint, inspectSnapshot, maintenance, operator, type Slot } from "./rollout";
+import { changedSlot, drill, fingerprint, inspectSnapshot, maintenance, merged, operator, type Slot } from "./rollout";
 
 const cfg = new p.Config();
 const stage = p.getStack();
 const accounts: Record<string,string> = { dev: "905840579680", production: "009882681002" };
-if (!Object.hasOwn(accounts, stage)) throw new Error("Select dev or production");
+if (stage !== "dev" && stage !== "production") throw new Error("Select dev or production");
+const releasePins = merged[stage];
 const entryName = stage === "production" ? "inbound.mx.nightmail.dev" : "inbound.mx-lab.dev.nightmail.dev";
 const enabled = cfg.getBoolean("enabled") === true;
 
@@ -25,7 +26,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       JSON.stringify(awsCfg.getObject("allowedAccountIds")) !== JSON.stringify([accounts[stage]]))
     throw new Error("Pin the Ohio region and the stage's single AWS account before enabling");
   const slots = cfg.getObject<Slot[]>("slots") ?? [];
-  io.releases(slots);
+  io.releases(slots, releasePins);
   if (slots.length !== 2) throw new Error("Exactly two slot releases are required");
   function validateSlot(s: Slot) {
     if (!/^[a-f0-9]{40}$/.test(s.revision) || !/^ami-[0-9a-f]{17}$/.test(s.ami) ||
@@ -71,7 +72,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
     const intended = cfg.requireObject<Slot>("recoveryRelease");
     validateSlot(intended);
     amis.add(intended.ami);
-    io.releases([intended]);
+    io.releases([intended], releasePins);
     const target = release(intended, slotIndex!);
     if (!target.logId) throw new Error("No checkpoint log API for the intended recovery release");
     const bound = fingerprint(target.render(target.logId));

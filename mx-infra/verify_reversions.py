@@ -77,7 +77,7 @@ CASES = [
     Undo(26, 'metadata deny', 'host/probe.py',
          'result not in (errno.ENETUNREACH', 'result not in (0, errno.ENETUNREACH', 'host', 'StopIteration'),
     Undo(27, 'release gate wired', 'stack.ts',
-         '  io.releases(slots);', '  // release gate omitted'),
+         '  io.releases(slots, releasePins);', '  // release gate omitted'),
     Undo(28, 'pin contains recording', 'rollout.ts',
          'for (const slot of slots) if (!sha.test(slot.revision) || !ancestor(commit, slot.revision) || !ancestor(slot.revision, "origin/dev"))', 'for (const slot of slots) if (feature !== "recording" && (!sha.test(slot.revision) || !ancestor(commit, slot.revision) || !ancestor(slot.revision, "origin/dev")))'),
     Undo(29, 'pin contains records', 'rollout.ts',

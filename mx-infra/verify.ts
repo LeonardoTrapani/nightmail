@@ -4,7 +4,7 @@ import { Validator } from "jsonschema";
 import { render as velocity } from "velocityjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyPeer, type Slot, type Snapshot } from "./rollout";
+import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyPeer, type MergePins, type Slot, type Snapshot } from "./rollout";
 import { lifecycleRules, copiedMailExpiryRules } from "../api/src/mail-controls";
 import { verifyRetention } from "./staging";
 import * as p from "@pulumi/pulumi";
@@ -78,7 +78,12 @@ const io = {
     assert.deepEqual(args,["stack","export","--stack",stage,"--non-interactive"],"self-managed checkpoint selection");
     return JSON.stringify(empty);
   }),
-  releases: (s: Slot[]) => releaseFloor(s, pins, () => true),
+  releases: (s: Slot[], actual: MergePins) => {
+    const qualified = "fe220ca1a8db450ebc75594c0623e6707cdff2dc";
+    const floor = stage === "dev" ? qualified : null;
+    assert.deepEqual(actual, {recording:floor, records:floor}, "stack selected the wrong release floor");
+    releaseFloor(s, pins, () => true);
+  },
   bootstrap: () => template,
   peer: () => { throw new Error("unexpected peer check"); }
 };
@@ -208,7 +213,9 @@ await p.runtime.runInPulumiStack(async () => {
       assert.throws(() => releaseFloor(slots,pins,(base,tip) => !(base === pin && tip === "origin/dev")), /enable blocked/);
     }
     assert.throws(() => releaseFloor(slots,pins,(base,tip) => !(base === slots[1].revision && tip === "origin/dev")), /reviewed dev descendant/);
-    await assert.rejects(() => build({...io, releases:operator.releases}), /enable blocked/);
+    // Exercise the real configured floors without requiring git history in the mock checkout.
+    const check = () => build({...io, releases:(s, actual) => releaseFloor(s,actual,(_base,tip) => tip === "origin/dev")});
+    await assert.rejects(check, stage === "dev" ? /not a reviewed dev descendant/ : /enable blocked/);
     for (const [feature,missing] of Object.entries(pins))
       for (const slot of slots)
         await assert.rejects(() => build({...io, releases: s => releaseFloor(s,pins,
