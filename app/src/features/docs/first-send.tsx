@@ -54,11 +54,6 @@ export function TestSentLine({ id, simulated, onLeave, onSettled }: { id: string
     <span data-shown={shown === 'other' || undefined} aria-hidden={shown !== 'other' || undefined}>{status ? label(status) : ''}{as}. {logs}</span>
   </span>
 }
-/** The longest TestSentLine (delivered, with the spam hint), never shown: a slot that holds it keeps the line's height
- *  from the start, so the delivered line moves nothing under it. */
-export function TestSentSizer(_: { to: string }) {
-  return <>Delivered. Check spam too. <span className="first-send-logs">View in Logs</span></>
-}
 
 // `onLeave` runs before View in Logs opens the email: onboarding finishes there, so the dashboard opens instead of sending
 // the browser back to the step it came from. `ready`: whether it can send, where the caller knows better than the domain's

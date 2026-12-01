@@ -164,37 +164,50 @@
 /* Key hints (keys.tsx) take ui.css's one treatment inside a button; it hides them on touch screens and below 900 px. */
 
 
-/* Get started (get-started.tsx): two tabs whose panels share one cell (the taller sets the
-   height, so switching moves nothing below), the optional test email, then Go to dashboard. The shown panel comes in from
-   the side of its tab. */
+/* Get started (get-started.tsx): the first email's row, then two tabs, each panel as tall as its own content, then Skip
+   (Go to dashboard) right under them. The column starts at the top, a little down the page, so nothing below can move
+   what is above it; the first email's lines and the key's are laid out from the start, so they move nothing at all; a
+   tab or Show prompt moves Skip, which glides there (useGlideAfter). The shown panel comes in from the side of its tab. */
+.onb-get-started { padding-top: clamp(0px, 6vh, var(--space-40)); }
+/* The first email: its button, and under it one line that says where it goes and then how it went. Every line shares one
+   cell; a new one fades in. */
+.onb-first { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-8); min-width: 0; }
+/* Sent: the button stays as a quiet done label in the same row, its words on the column's edge, so nothing under it moves. */
+.onb-first > .ui-button[data-done] { justify-content: flex-start; padding-inline: 0; background: none; color: var(--color-muted); opacity: 1; cursor: default; }
+.onb-first__label { justify-items: center; }
+.onb-first__label > span { display: inline-flex; align-items: center; gap: var(--space-6); }
+.onb-first__label > span:last-child { justify-self: start; }
+.onb-first__line { justify-items: start; font-size: var(--text-sm); line-height: var(--leading-sm); overflow-wrap: anywhere; }
+.onb-first__line > [data-active]:not(:first-child) { animation: onboarding-fade 200ms ease-out both; }
+.onb-first__line a { color: var(--color-text); text-decoration: underline; text-decoration-color: var(--color-border-strong); text-underline-offset: 3px; }
+@media (hover: hover) and (pointer: fine) { .onb-first__line a:hover { text-decoration-color: currentColor; } }
+.onb-first__line a:focus-visible { text-decoration-color: currentColor; }
+.onb-first__done { display: inline-flex; align-items: center; gap: var(--space-6); color: var(--color-text); }
+.onb-first__done > svg { flex: none; color: var(--color-success); }
 .onb-start { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; }
 .onb-panels { display: grid; min-width: 0; }
 .onb-panel { grid-area: 1 / 1; display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; }
-.onb-panel:not([data-active]) { visibility: hidden; }
+.onb-panel:not([data-active]) { display: none; }
 .onb-panel[data-enter='left'] { animation: onb-from-left 300ms var(--ease-out-strong) both; }
 .onb-panel[data-enter='right'] { animation: onb-from-right 300ms var(--ease-out-strong) both; }
 @keyframes onb-from-left { from { opacity: 0; transform: translateX(-24px); } }
 @keyframes onb-from-right { from { opacity: 0; transform: translateX(24px); } }
 .onb-panel__line { margin: 0; font-size: var(--text-sm); line-height: var(--leading-sm); }
 /* The agent prompt (AgentPromptPanel, docs/developer.css) fills what the panel has left, at least eight lines. */
-.onb-panel .agent-prompt__box { flex: 1 1 0; height: 0; min-height: 168px; margin-top: var(--space-4); }
+/* The agent prompt shows only when asked (Show prompt), at a fixed height that scrolls. */
+.onb-panel .agent-prompt__box { flex: none; height: 216px; margin-top: var(--space-4); animation: onboarding-rise 200ms var(--ease-out-strong) both; }
+.onb-panel .agent-prompt__box[data-hidden] { display: none; }
 .onb-key { display: flex; flex-direction: column; gap: var(--space-8); }
 .onb-key__slot { justify-items: start; align-items: center; min-height: var(--onb-control-height); }
 .onb-key__secret { align-self: stretch; width: 100%; min-height: var(--onb-control-height); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border-radius: var(--radius-sm); background: var(--color-layer-1); font-size: var(--text-sm); line-height: var(--leading-sm); }
+/* The key on one line, fading where it runs out (Copy takes all of it), so it never wraps a stray tail onto a second. */
+.onb-key__secret > code { min-width: 0; overflow: hidden; white-space: nowrap; overflow-wrap: normal; mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); }
+.onb-panel__line[data-hidden] { visibility: hidden; }
 .onb-send { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
 .onb-send__copy[data-pending] { visibility: hidden; }
 /* Its words start on the column: the ghost button's inset hangs outside it. */
 .onb-docs { align-self: flex-start; margin-inline-start: calc(-1 * var(--space-12)); }
-/* A one-time screen: the column sits in the middle of the page when it has room, and scrolls from the top when it doesn't. */
-.onboarding-step:has(> .onb-get-started) { margin-block: auto; }
-.onb-start-test { display: flex; flex-direction: column; gap: var(--space-8); }
-.onb-start-test .first-send-test { flex-direction: column; align-items: flex-start; gap: var(--space-8); }
-.onb-start-time { margin: 0; font-size: var(--text-sm); line-height: var(--leading-sm); visibility: hidden; }
-.onb-start-time[data-shown] { visibility: visible; animation: onboarding-fade 200ms ease-out both; }
-.onb-num { color: var(--color-text); font-family: var(--font-mono); font-weight: var(--font-weight-bold); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.onb-start-test .first-send-test > .muted { font-size: var(--text-sm); line-height: var(--leading-sm); overflow-wrap: anywhere; }
-.onb-test-line { justify-items: start; }
-/* Try again after a failed test email: a quiet link at the end of its line. */
+/* Try again after a failed first email: a quiet link at the end of its line. */
 .onb-retry { padding: 0; border: 0; background: none; color: var(--color-text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 /* Skip's two labels share one cell, so the button keeps its width when it turns into Go to dashboard. */
 .onb-finish-label { justify-items: center; }
@@ -218,7 +231,8 @@
   /* An agent's waiting card sits at the bottom of the screen (app.css), clear of the header's controls; the page always
      ends with room for it, so at the end of the page it covers nothing. Reserved whether or not one shows: the card comes
      later, and making room then would move the page. */
-  .page-surface.onboarding-surface { padding-bottom: calc(env(safe-area-inset-bottom) + var(--space-40) + var(--space-40)); }
+  .page-surface.onboarding-surface { padding-bottom: 0; }
+  .onboarding-step, .onboarding-step:has(.onboarding-actions) { padding-bottom: calc(env(safe-area-inset-bottom) + var(--space-40) + var(--space-40)); }
   .onboarding-signout > svg { display: block; }
   .onboarding-signout-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
   .onboarding-surface .ui-button--md { height: 44px; }
@@ -236,10 +250,9 @@
   .onboarding-surface .ui-input { height: 44px; font-size: var(--text-lg); }
   .onboarding-connect-actions { flex-direction: column; align-items: stretch; }
   .onboarding-actions .ui-button { flex: 1; }
-  /* Get started: full-width actions. The test email's line is one line at any phone width (it names no address), held by
-     its sizer, so nothing keeps a second line for it. */
-  .onb-key__slot > span:first-child, .onb-key__slot .ui-button, .onb-start-test .first-send-test > .ui-button { width: 100%; }
+  /* Get started: full-width actions; the first email's line under its button. */
+  .onb-key__slot > span:first-child, .onb-key__slot .ui-button, .onb-first > .ui-button { width: 100%; }
   .onb-key__slot { justify-items: stretch; }
-  .onb-start-test .first-send-test { align-items: stretch; }
-  .onb-panel .agent-prompt__box { min-height: 200px; }
+  .onb-get-started { padding-top: 0; }
+  .onb-panel .agent-prompt__box { height: 200px; }
 }

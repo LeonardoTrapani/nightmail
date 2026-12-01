@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type UIEvent } from 'react'
-import { Check } from 'lucide-react'
+import { Check, ChevronRight } from 'lucide-react'
 import { CopyButton, SectionHeader } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { isMailbox } from '../../lib/private-address'
@@ -123,13 +123,15 @@ export function useAgentSetup(enabled: boolean): AgentSetup | null {
     } }
 }
 
+/** The agent's own name from its key's ("Claude Code, set up 2026-12-01" is Claude Code's), so the line names it in full. */
+const agentName = (keyName: string) => keyName.replace(/, set up \d{4}-\d{2}-\d{2}$/, '')
 // Every state is laid out in one cell, so the line never changes the section's height.
 // The line reserves this name's width: a longer one (an agent's own name) is cut to it, so the line never wraps further.
 const sampleKey = 'Agent, set up 0000-00-00'
 const setupLines: Record<AgentSetupState, (keyName: string) => ReactNode> = {
   idle: () => null,
   waiting: () => 'Waiting for your agent to use the setup token. It works once, for 15 minutes.',
-  connected: keyName => <>Your agent connected. Its key is <strong className="agent-setup-status__key" title={keyName}>{keyName}</strong>, under API keys.</>,
+  connected: keyName => <>Your agent connected. Its key, <strong title={keyName}>{agentName(keyName)}</strong>, is under API keys.</>,
   expired: () => 'The setup token expired before your agent used it. Copy the prompt again for a new one.',
   replaced: () => 'A newer copy replaced this setup token. Use the prompt you copied last.',
   failed: () => 'Couldn’t add a setup token, so the copied prompt connects with a device code instead.',
@@ -149,27 +151,31 @@ export function AgentSetupStatus({ setup, idle }: { setup: AgentSetup | null; id
 }
 
 /**
- * The agent prompt as Get started and the docs show it, one source for both: Copy (the primary action), a line saying
- * what copying does (for an owner or admin, AgentSetupStatus: copying adds a setup token, then whether the agent used
- * it), and the prompt as the agent will read it, in a box that scrolls with its edges fading where it runs on. `value`:
- * the prompt, or a function that makes it when Copy is pressed (with a fresh setup token); `preview` is what the box
- * shows. `pending`: the prompt is still loading; Copy keeps its place, hidden. A fragment, so the page lays it out.
+ * The agent prompt as Get started and the docs show it, one source for both: Copy (the primary action unless `variant`
+ * says otherwise), a line saying what copying does (for an owner or admin, AgentSetupStatus: copying adds a setup token,
+ * then whether the agent used it), and the prompt as the agent will read it, in a box that scrolls with its edges fading
+ * where it runs on. `collapsed` (Get started): the box keeps its place but shows only when Show prompt asks for it, so
+ * the screen isn't a wall of text nobody has to read. `value`: the prompt, or a function that makes it when Copy is
+ * pressed (with a fresh setup token); `preview` is what the box shows. `pending`: the prompt is still loading; Copy keeps
+ * its place, hidden. A fragment, so the page lays it out.
  */
-export function AgentPromptPanel({ value, preview, setup, idle, line, pending = false }: { value: string | (() => Promise<string>); preview: string; setup: AgentSetup | null; idle?: ReactNode; line: ReactNode; pending?: boolean }) {
+export function AgentPromptPanel({ value, preview, setup, idle, line, pending = false, variant = 'primary', collapsed = false }: { value: string | (() => Promise<string>); preview: string; setup: AgentSetup | null; idle?: ReactNode; line: ReactNode; pending?: boolean; variant?: 'primary' | 'secondary'; collapsed?: boolean }) {
+  const [shown, setShown] = useState(!collapsed)
   return <>
-    <div className="agent-prompt__actions" data-pending={pending || undefined} inert={pending}><CopyButton value={value} label="Copy agent prompt" look="button" text="Copy agent prompt" variant="primary" /></div>
+    <div className="agent-prompt__actions" data-pending={pending || undefined} inert={pending}><CopyButton value={value} label="Copy agent prompt" look="button" text="Copy agent prompt" variant={variant} /></div>
     {setup ? <AgentSetupStatus setup={setup} idle={idle} /> : <p className="muted agent-prompt__line">{line}</p>}
-    <PromptBox text={preview} />
+    {collapsed && <button type="button" className="agent-prompt__toggle" aria-expanded={shown} aria-controls="agent-prompt-box" onClick={() => setShown(open => !open)}><ChevronRight size={14} aria-hidden />{shown ? 'Hide prompt' : 'Show prompt'}</button>}
+    <PromptBox text={preview} hidden={!shown} />
   </>
 }
-function PromptBox({ text }: { text: string }) {
+function PromptBox({ text, hidden = false }: { text: string; hidden?: boolean }) {
   const ref = useRef<HTMLElement>(null)
   const fade = (node: HTMLElement) => {
     node.style.setProperty('--fade-top', `${Math.min(24, node.scrollTop)}px`)
     node.style.setProperty('--fade-bottom', `${Math.min(24, node.scrollHeight - node.clientHeight - node.scrollTop)}px`)
   }
   useEffect(() => { if (ref.current) fade(ref.current) }, [text])
-  return <pre className="developer-code developer-code--prompt agent-prompt__box"><code ref={ref} tabIndex={0} aria-label="Agent prompt" onScroll={(event: UIEvent<HTMLElement>) => fade(event.currentTarget)}><MaskedText text={text} /></code></pre>
+  return <pre id="agent-prompt-box" className="developer-code developer-code--prompt agent-prompt__box" data-hidden={hidden || undefined} inert={hidden}><code ref={ref} tabIndex={0} aria-label="Agent prompt" onScroll={(event: UIEvent<HTMLElement>) => fade(event.currentTarget)}><MaskedText text={text} /></code></pre>
 }
 
 // The hosted MCP server, set up as you: the same URL and one-line setups as Connect an agent (connect-agent.tsx).
