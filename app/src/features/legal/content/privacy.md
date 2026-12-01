@@ -1,7 +1,7 @@
 ---
 title: Privacy Policy
 description: How Anomaly handles personal data in Nightmail: what we collect about customers, how we process the mail customers send and receive, screening and AI, retention, and your rights.
-updated: 28 November 2026
+updated: 30 November 2026
 effective: 20 November 2026
 changes: abuseHolds
 ---
@@ -40,7 +40,7 @@ Nightmail handles personal data in two different roles.
 | **Website and dashboard usage** | Pages you open, links and sign-in controls you click, the referring host, campaign tags, country, device class and viewport. To count daily visitors, our server combines your IP address and browser user agent with a new random secret each UTC day. We keep the resulting code, not the IP address or user agent, in usage records and discard the old secret. Dashboard dialogs, form errors and error messages may be tied to your account and workspace IDs. Never what you type, email addresses or message content. Nothing is stored on your device, and nothing is recorded when your browser sends Do Not Track or Global Privacy Control. Kept 400 days and used to improve the product. | Your browser |
 | **Technical logs** | Request logs (method, path, status, timing and error codes), and connection logs from the IMAP and SMTP gateway, which may include the connecting IP address. Request logs are kept about 3 days; gateway logs 30 days. | Our systems |
 
-**Cookies.** Nightmail uses a session cookie (up to 7 days) and short-lived sign-in cookies (10 minutes). After a refused sign-in, one of them holds your email address so the page can show where we'll write to you. The Nightmail website and dashboard use **no analytics or advertising cookies**, and dashboard usage records store nothing on your device.
+**Cookies.** Nightmail uses a session cookie (up to 7 days) and short-lived sign-in cookies (up to 30 minutes). After a refused sign-in, one of them holds your email address so the page can show where we'll write to you. The Nightmail website and dashboard use **no analytics or advertising cookies**, and dashboard usage records store nothing on your device.
 
 ## 3. Data in our customers' mail
 

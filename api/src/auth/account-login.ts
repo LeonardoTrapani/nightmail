@@ -8,7 +8,7 @@ import type { AccountRequestMetrics, Actor, Ctx, DbExecutor, Runtime } from '../
 import { setCookie } from 'hono/cookie';
 import { onboardNewUser, pendingInvitation } from './workspaces.js';
 import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, type ProviderIdentity } from './account-policy.js';
-import { AUTH_STATE_SECONDS } from './state.js';
+import { AUTH_STATE_SECONDS, SIGN_IN_SECONDS } from './state.js';
 import { clientIpHeader, productName, requestHeader } from '../brand.js';
 import { METHOD_ACR } from '../config.js';
 import { ANALYTICS_SESSION_PARAM } from '../analytics-events.js';
@@ -202,7 +202,7 @@ export async function beginAccountLogin(runtime: Runtime, returnUrl: URL, peer: 
   const endInsert = timer('flow-insert-db');
   try {
     await runtime.db.execute(sql`INSERT INTO nightmail_login_flows(state_hash,cookie_hash,issuer,client_id,nonce,verifier,return_url,expires_at)
-      VALUES (${await digest(state)},${await digest(binding)},${metadata.issuer},${client.client_id},${nonce},${verifier},${returnUrl.href},now()+interval '10 minutes')`);
+      VALUES (${await digest(state)},${await digest(binding)},${metadata.issuer},${client.client_id},${nonce},${verifier},${returnUrl.href},now()+make_interval(secs=>${SIGN_IN_SECONDS}::int))`);
   } finally { endInsert(); }
   return { url:url.href, binding };
 }
@@ -598,7 +598,7 @@ export async function accountBrowserRoute(c: Ctx) {
       if (issue) throw new ApiError(403,'SIGN_IN_DENIED',issue.message);
       throw error;
     });
-    setCookie(c,cookieName(runtime,'login'),start.binding,cookieOptions(runtime,600));
+    setCookie(c,cookieName(runtime,'login'),start.binding,cookieOptions(runtime,SIGN_IN_SECONDS));
     return c.json({url:start.url});
   }
   if (path === '/api/auth/callback/account' && c.req.method === 'GET') {
@@ -632,7 +632,7 @@ export async function accountBrowserRoute(c: Ctx) {
       // not on "Sign-in didn't finish".
       const repeat = error instanceof FlowGone && readCookie(runtime,c.req.raw.headers,'waitlist') !== null;
       const issue = error instanceof AccountLimit ? {reason:'account_limit'} : error instanceof Waitlisted || repeat ? {reason:'waitlist'} : loginIssue(error, runtime.config.accountRequiredAcr);
-      // The waitlist screen names the address it joined: readable by the page, for as long as a sign-in cookie lives.
+      // The waitlist screen names the address it joined: readable by the page, for 10 minutes.
       if (error instanceof Waitlisted) setCookie(c,cookieName(runtime,'waitlist'),error.email,{...cookieOptions(runtime,600),httpOnly:false});
       // What failed, never a token or a claim: the error class, the issuer's error code and the library's message.
       const failure = error as { name?: string; error?: unknown; status?: unknown; message?: unknown };

@@ -2308,6 +2308,7 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
     const start = await request('/api/auth/sign-in/account','POST','',{callbackURL});
     assert.equal(start.status,200);
     const code = randomUUID(), state = pushed!.get('state')!, cookie = start.headers.getSetCookie()[0]!.split(';')[0]!, from = ip();
+    assert.match(start.headers.getSetCookie()[0]!,/^__Host-nightmail\.login=.*; Max-Age=1800;/,'The browser keeps its half for as long as the sign-in may take');
     flows.set(code,{person:p,nonce:pushed!.get('nonce')!});
     // replay: the browser asks for the same callback again, with the cookies it holds then.
     const callback = (cookie: string) => app.fetch(new Request(origin+'/api/auth/callback/account?'+new URLSearchParams({code,state,iss:issuer}),{headers:{cookie,'sec-fetch-site':'cross-site','x-nightmail-client-ip':from}}),runtime);
@@ -2371,8 +2372,16 @@ test('Sign-up limit: places admit proven mailboxes, oldest waiting first, one ea
   const cards = async () => (await db.query(`SELECT DISTINCT j.id,j.workspace_id,j.payload FROM jobs j JOIN workspace_members m ON m.workspace_id=j.workspace_id
     JOIN nightmail_oidc_identities i ON i.user_id=m.user_id WHERE j.type='operator.alert' AND i.issuer=$1 ORDER BY j.id`,[issuer])).rows;
   // Staff sign up as before and take no place; one is the operator who sets the limit.
-  const staff = await signIn(someone(`staff-${randomUUID()}@example.org`,googleAcr,'google','example.org'));
+  const operator = someone(`staff-${randomUUID()}@example.org`,googleAcr,'google','example.org'), staff = await signIn(operator);
   assert.ok(staff.session && !await placeOf(staff.account));
+  // A started sign-in may take 30 minutes: back after 25 it finishes, back after 31 it is refused like one that never began.
+  for (const [minutes, account, auth] of [[25,staff.account,null],[31,null,'error']] as const) {
+    const finish = await begin(operator);
+    assert.equal((await db.query('UPDATE nightmail_login_flows SET expires_at=expires_at-make_interval(mins=>$2) WHERE issuer=$1',[issuer,minutes])).rowCount,1);
+    const back = await finish();
+    assert.deepEqual([back.account,back.auth,Boolean(back.session)],[account,auth,!auth],`Back after ${minutes} minutes`);
+  }
+  await db.query('DELETE FROM nightmail_login_flows WHERE issuer=$1',[issuer]);
   await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator','sign-up limit acceptance fixture')",[staff.account]);
   // The operator's numbers are the gate's: a place is a sign-up or one held for the waitlist, each counted once.
   const places = async () => {

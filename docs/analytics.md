@@ -13,7 +13,7 @@ Off, the dashboard sends nothing (`/v1/me` and `/health` answer `analytics: fals
 
 ## Nothing on the device
 
-No cookie, `localStorage`, `sessionStorage` or IndexedDB entry. The server computes a visitor code; the browser never receives it. The session ID is random and lives in the page's memory, so each page load is a new session. The dashboard’s own signed-in events carry the account and workspace IDs from its session; public-hook events do not. A signed-out page (the homepage and sign-in) carries neither. When someone signs in from it, the page puts its session ID in the sign-in return URL (`analyticsSession`), which the API keeps with the sign-in for up to 10 minutes. The callback then writes one `sign_in` event with that session ID and the account ID, and removes the parameter before it redirects, so the browser never opens a URL that carries it (`api/src/auth/account-login.ts`).
+No cookie, `localStorage`, `sessionStorage` or IndexedDB entry. The server computes a visitor code; the browser never receives it. The session ID is random and lives in the page's memory, so each page load is a new session. The dashboard’s own signed-in events carry the account and workspace IDs from its session; public-hook events do not. A signed-out page (the homepage and sign-in) carries neither. When someone signs in from it, the page puts its session ID in the sign-in return URL (`analyticsSession`), which the API keeps with the sign-in for up to 30 minutes. The callback then writes one `sign_in` event with that session ID and the account ID, and removes the parameter before it redirects, so the browser never opens a URL that carries it (`api/src/auth/account-login.ts`).
 
 ## What is never recorded
 
