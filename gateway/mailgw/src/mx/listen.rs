@@ -154,8 +154,17 @@ pub async fn serve(
     health: TcpListener,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    // Bootstrap on the same signed path as subsequent updates. A failed attempt starts the listeners out of service.
+    let stopping = *stop.borrow();
+    server
+        .levers
+        .report(&server.api, false, stopping)
+        .await
+        .ok();
     let mut background = JoinSet::new();
-    let (healthy, answer) = watch::channel(true);
+    let (healthy, answer) = watch::channel(
+        server.ready.ready() && server.levers.now().refusal().is_none() && !*stop.borrow(),
+    );
     // The endpoint keeps answering (unhealthy) while the server drains, so it has a stop signal of its own.
     let (_answering, never) = watch::channel(false);
     background.spawn(async move {
@@ -175,7 +184,8 @@ pub async fn serve(
                 let stopping = *stop.borrow();
                 // A drained server fails its health check, so the load balancer sends it nothing new; once the drain ends
                 // it takes mail again only if its own probes are green.
-                let ready = server.ready.ready() && !stopping && !server.levers.drained();
+                let ready =
+                    server.ready.ready() && !stopping && server.levers.now().refusal().is_none();
                 healthy.send_replace(ready);
                 let due =
                     reported.is_none_or(|(was, at)| was != ready || at.elapsed() >= HOST_EVERY);
@@ -187,9 +197,51 @@ pub async fn serve(
         }
     });
     // The levers' rules, every few seconds: nothing that answers SMTP waits for them.
+    let (announced, mut stopped_report) = watch::channel(false);
+    background.spawn({
+        let (server, mut stop) = (server.clone(), stop.clone());
+        async move {
+            let mut tick = interval(super::levers::PULL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // Announce shutdown immediately when possible, then on every pull during in-flight DATA.
+                tokio::select! {
+                    _ = tick.tick() => (),
+                    Ok(()) = stop.changed() => (),
+                }
+                let stopping = *stop.borrow_and_update();
+                let applied = server
+                    .levers
+                    .report(&server.api, server.ready.ready(), stopping)
+                    .await;
+                if stopping && applied.is_ok() {
+                    announced.send_replace(true);
+                }
+            }
+        }
+    });
     background.spawn({
         let server = server.clone();
-        async move { server.levers.run(&server.api, &server.ready).await }
+        async move {
+            let mut tick = interval(super::ready::PROBE);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if server.levers.needs_probes() {
+                    let start = Instant::now();
+                    let round = async {
+                        let (lookup, store, scans) = tokio::join!(
+                            server.api.lookup(&server.hostname),
+                            server.store.probe(),
+                            server.checks.probe(),
+                        );
+                        lookup.is_ok() && store && scans && server.ready.ready()
+                    };
+                    let green = timeout(super::ready::PROBE, round).await == Ok(true);
+                    server.levers.probed(start, green);
+                }
+            }
+        }
     });
     for dependency in [
         Dependency::Lookup,
@@ -273,13 +325,18 @@ pub async fn serve(
     // process exits, unless its output is stuck.
     host(&server, false, true, true);
     server.records.flush(FLUSH).await;
+    // Even a process with no active DATA has a chance to withdraw its acknowledgment. An unavailable API
+    // cannot hold shutdown indefinitely; the last acknowledgment also ages out independently at the API.
+    timeout(super::levers::PULL, stopped_report.wait_for(|done| *done))
+        .await
+        .ok();
     Ok(())
 }
 /// A place for a connection, or why there is none. One snapshot of the levers' rules decides both of theirs.
 fn admit(server: &Server, peer: SocketAddr) -> Result<Slot, Reason> {
     let levers = server.levers.now();
-    if levers.drained() {
-        return Err(Reason::LeverDrain);
+    if let Some(reason) = levers.refusal() {
+        return Err(reason);
     }
     if !server.ready.ready() {
         return Err(Reason::OutOfService);
@@ -314,8 +371,11 @@ fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
     if stopping {
         reasons.push("draining");
     }
-    if server.levers.drained() {
-        reasons.push("drained");
+    match server.levers.now().refusal() {
+        Some(Reason::LeverDrain) => reasons.push("drained"),
+        Some(Reason::ConfigPending) => reasons.push("config_pending"),
+        Some(_) => reasons.push("drain_probes"),
+        None => (),
     }
     let budgets = server.records.budgets;
     let used = |limit: usize, free: usize| limit.saturating_sub(free) as u64;
@@ -343,7 +403,7 @@ fn report(ended: Result<(), tokio::task::JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, until, within},
+        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, still, until, within},
         ready,
         scan::tests::Fakes,
         session::tests::{
@@ -396,12 +456,16 @@ mod tests {
     impl Started {
         /// With these scanners as they are now; it is in service once it has had its first probes.
         async fn start(scanners: Fakes) -> Self {
+            Self::with_config(scanners, Fault::None).await
+        }
+        async fn with_config(scanners: Fakes, config_fault: Fault) -> Self {
             tokio_rustls::rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
             let objects = FakeStore::start().await;
             let api = FakeApi::start(Some(&objects)).await;
             api.claim(HOST);
+            api.config.always(config_fault);
             let config = complete(&api, &objects, &scanners, "").unwrap();
             let (mut server, listener, health) = open(config).await.unwrap();
             // Credentials come from the process's environment, which a test can't set.
@@ -779,6 +843,41 @@ mod tests {
         }
         lab.holds(&[]);
     }
+    #[tokio::test]
+    async fn a_restarted_slot_waits_for_its_first_applied_config() {
+        let started = Started::with_config(Fakes::start().await, Fault::Status(503)).await;
+        assert_eq!(started.greeting().await, REFUSED);
+        assert_eq!(health(started.health).await, "503");
+        started.api.config.always(Fault::None);
+        within(fast(healthy(started.health, "200"))).await;
+        assert!(started.greeting().await.starts_with("220 "));
+        started.stop().await;
+    }
+    #[tokio::test]
+    async fn a_stopping_slot_reports_that_it_cannot_serve() {
+        let lab = Lab::start().await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        lab.stop.send_replace(true);
+        within(lab.healthy("503")).await;
+        let before = lab.api.pulls().len();
+        pass(Duration::from_secs(6)).await;
+        until(|| lab.api.pulls().len() > before).await;
+        let last = lab.api.pulls().pop().unwrap();
+        assert_eq!(last["stopping"], true);
+        assert_eq!(last["ready"], false);
+        drop(client);
+    }
+    #[tokio::test]
+    async fn an_idle_shutdown_withdraws_its_last_serving_report() {
+        let lab = Lab::start().await;
+        lab.stop.send_replace(true);
+        lab.task.await.unwrap().unwrap();
+        let last = lab.api.pulls().pop().unwrap();
+        assert_eq!(last["stopping"], true);
+        assert_eq!(last["ready"], false);
+    }
     /// A drained server fails its health check and refuses new connections and new transactions, and still answers the
     /// message whose body has started; then it closes that connection for now. Its pulls tell the API it is drained.
     #[tokio::test]
@@ -817,6 +916,39 @@ mod tests {
         assert_eq!(serde_json::json!(told), serde_json::json!(["A", true, 1]));
         lab.holds(&[]);
     }
+    #[tokio::test]
+    async fn a_quiet_drained_slot_reports_changes_in_its_probes() {
+        let lab = Lab::with(Settings {
+            slot: Some("A"),
+            ..Settings::default()
+        })
+        .await;
+        let reported = |ready: bool| {
+            let last = lab.api.pulls().pop().unwrap_or_default();
+            last["drained"] == true && last["ready"] == ready
+        };
+        // Without a completed round for this drain the slot cannot report ready, even while its normal
+        // readiness is green. Freeze the periodic probes while observing the first acknowledgment.
+        {
+            let _clock = still();
+            levers(
+                &lab,
+                1,
+                &[(
+                    serde_json::json!({"kind":"drain","slot":"A"}),
+                    Duration::from_secs(600),
+                )],
+            )
+            .await;
+            assert_eq!(lab.server.levers.pull(&lab.server.api, true).await, Ok(1));
+            assert!(reported(false));
+        }
+        within(fast(until(|| reported(true)))).await;
+        lab.store.put.always(Fault::Status(503));
+        within(fast(until(|| reported(false)))).await;
+        lab.store.put.always(Fault::None);
+        within(fast(until(|| reported(true)))).await;
+    }
     /// A drain ends at its expiry, and the server then takes mail again only once its own probes are green.
     #[tokio::test]
     async fn a_drain_ends_at_its_expiry_and_mail_resumes_only_on_green_probes() {
@@ -825,17 +957,19 @@ mod tests {
             ..Settings::default()
         })
         .await;
+        let mut idle = lab.open().await;
         let drain = serde_json::json!({"kind": "drain", "slot": "A"});
         levers(&lab, 1, &[(drain, Duration::from_secs(60))]).await;
         within(lab.healthy("503")).await;
         // The API can't be reached from now on, so only the drain's own expiry ends it; and the store fails meanwhile.
         lab.api.config.always(Fault::Status(503));
         lab.store.put.always(Fault::Status(503));
-        lab.server.ready.fail(Dependency::Store);
+
         pass(Duration::from_secs(60)).await;
         assert!(!lab.server.levers.drained());
+        assert_eq!(idle.say("MAIL FROM:<s@example.org>").await, REFUSED);
         assert_eq!(lab.connect().await.reply().await, REFUSED);
-        until(|| closed_for(&lab, "out_of_service") == 1).await;
+        until(|| closed_for(&lab, "out_of_service") == 2).await;
         assert_eq!(health(lab.health).await, "503");
         lab.store.put.always(Fault::None);
         within(fast(lab.healthy("200"))).await;
@@ -888,6 +1022,13 @@ mod tests {
         assert_eq!(host["config_version"], 4);
         assert_eq!(host["config_reason"], "config_server_error");
         assert!(host["config_age_s"].as_u64().unwrap() >= 30);
+        assert_eq!(
+            lab.server.levers.pull(&lab.server.api, true).await,
+            Err(Reason::ConfigServerError)
+        );
+        let report = lab.api.pulls().pop().unwrap();
+        assert_eq!(report["configReason"], "config_server_error");
+        assert!(report["appliedAgeMs"].as_u64().unwrap() >= 30_000);
         lab.api.config.always(Fault::None);
         levers(&lab, 5, &[]).await;
         let fresh = |lab: &Lab| {

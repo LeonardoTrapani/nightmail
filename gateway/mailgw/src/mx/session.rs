@@ -335,15 +335,20 @@ async fn session(
         let mut src = &buffer[..read];
         loop {
             // A drained server finishes the messages whose body has started, and takes no new transaction.
-            let drained = message.is_none() && server.levers.drained();
-            if message.is_none() && (messages == MESSAGES || *stop.borrow() || drained) {
-                let reason = match *stop.borrow() {
-                    true => Reason::Draining,
-                    false if drained => Reason::LeverDrain,
-                    false => Reason::MessageLimit,
+            if message.is_none() {
+                let refusal = if *stop.borrow() {
+                    Some(Reason::Draining)
+                } else {
+                    server
+                        .levers
+                        .now()
+                        .refusal()
+                        .or((messages == MESSAGES).then_some(Reason::MessageLimit))
                 };
-                let answer = Answer::of(Stage::Command, reason, UNAVAILABLE);
-                return close(&mut stream, log, answer, UNAVAILABLE).await;
+                if let Some(reason) = refusal {
+                    let answer = Answer::of(Stage::Command, reason, UNAVAILABLE);
+                    return close(&mut stream, log, answer, UNAVAILABLE).await;
+                }
             }
             let started = Instant::now();
             // The record of the message this step's reply ends, written once the reply is.
@@ -1074,13 +1079,17 @@ pub mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (stop, stopping) = watch::channel(false);
+            let addr = listener.local_addr().unwrap();
+            let health_addr = health.local_addr().unwrap();
+            let task = tokio::spawn(listen::serve(server.clone(), listener, health, stopping));
+            until(|| server.levers.now().version.is_some()).await;
             Self {
                 store,
                 api,
                 checks: scripted,
-                addr: listener.local_addr().unwrap(),
-                health: health.local_addr().unwrap(),
-                task: tokio::spawn(listen::serve(server.clone(), listener, health, stopping)),
+                addr,
+                health: health_addr,
+                task,
                 server,
                 stop,
                 replies: Arc::default(),

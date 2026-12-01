@@ -53,7 +53,7 @@ export interface OperatorHealth {
   errors: { kind: 'code' | 'sqlstate' | 'error'; code: string; count: number }[] | null; requests: { count: number; errors: number } | null
   settings?: { feature: string; settings: string[] }[]
   /** Hosted: the own MX levers in force and each slot's last pull of their rules; null when they could not be read. */
-  mx?: { version: number; levers: { id: string; kind: string; slot: string | null; code: string; expiresAt: string }[]; slots: { slot: string; version: number | null; ready: boolean; drained: boolean; ageSeconds: number; stale: boolean }[] } | null
+  mx?: { version: number; levers: { id: string; kind: string; slot: string | null; code: string; expiresAt: string }[]; slots: { slot: string; version: number | null; ready: boolean; drained: boolean; stopping: boolean; ageSeconds: number | null; reason: string | null; stale: boolean }[] } | null
   database: { connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number; diskBytes: number | null } | null
 }
 /**

@@ -135,7 +135,11 @@ export function registerMxInbound(app: App) {
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
     // The levers' rules (protocol/mx-config.ts), signed over this very request.
     if (p.op === 'config') {
-      const answer = JSON.stringify(await leverConfig(runtime.db, p));
+      const answer = JSON.stringify(await runtime.db.transaction(async tx => {
+        // The gateway abandons a pull after two seconds. Do not leave its state update waiting on a slot row.
+        await tx.execute(sql`SELECT set_config('lock_timeout','300ms',true),set_config('statement_timeout','1200ms',true)`);
+        return leverConfig(tx, p);
+      }));
       return c.body(answer, 200, { 'content-type': 'application/json', [CONFIG_SIGNATURE]: configSignature(on.token, c.req.header('x-bane-timestamp')!, content, answer) });
     }
     return c.json(p.op === 'host' ? await claimed(runtime, name) : p.op === 'drops' ? await dropped(runtime, p) : await record(runtime, on, p, content, caller));

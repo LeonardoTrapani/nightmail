@@ -514,7 +514,7 @@ impl Api {
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
-    async fn lookup(&self, name: &str) -> Result<Host, Reason> {
+    pub(super) async fn lookup(&self, name: &str) -> Result<Host, Reason> {
         #[derive(Deserialize)]
         struct Claim {
             claimed: bool,

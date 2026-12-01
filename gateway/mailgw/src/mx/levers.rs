@@ -6,7 +6,6 @@
 //! snapshot of the rules.
 use super::{
     api::Api,
-    ready::Ready,
     records::{Applied, ms},
 };
 use chrono::Utc;
@@ -21,7 +20,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::time::{Instant, MissedTickBehavior, interval};
+use tokio::time::Instant;
 
 /// Between two pulls.
 pub const PULL: Duration = Duration::from_secs(5);
@@ -35,15 +34,18 @@ const V4: (u8, u8) = (8, 24);
 const V6: (u8, u8) = (16, 48);
 
 /// The rules in force, as the last answer gave them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Rules {
     /// The API's version of them; none before the first answer.
     pub version: Option<u64>,
+    // Retain the end time until a probe round started after it has passed.
     drain: Option<Instant>,
+    drain_started: Option<Instant>,
+    probed: Option<Instant>,
     networks: Vec<Network>,
     domains: Vec<(String, Instant)>,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Network {
     base: IpAddr,
     prefix: u8,
@@ -62,6 +64,20 @@ impl Rules {
     /// This server takes no new work: no new connection, and no new transaction on one that is open.
     pub fn drained(&self) -> bool {
         self.drain.is_some_and(live)
+    }
+    /// A server with no config yet, or still checking a completed drain, takes no new mail.
+    pub fn refusal(&self) -> Option<Reason> {
+        if self.version.is_none() {
+            Some(Reason::ConfigPending)
+        } else if self.drained() {
+            Some(Reason::LeverDrain)
+        } else {
+            self.drain.map(|_| Reason::OutOfService)
+        }
+    }
+    fn probe_ready(&self) -> bool {
+        self.drain.is_none()
+            || (self.drained() && self.probed.is_some_and(|at| at.elapsed() < 2 * PULL))
     }
     /// The most connections each IPv4 /24 or IPv6 /48 of this address's network may have open, when a rule says.
     pub fn connections(&self, ip: IpAddr) -> Option<u32> {
@@ -158,6 +174,7 @@ impl Levers {
     pub fn now(&self) -> Arc<Rules> {
         self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    #[cfg(test)]
     pub fn drained(&self) -> bool {
         self.now().drained()
     }
@@ -178,26 +195,43 @@ impl Levers {
             domains,
         }
     }
-    /// Asks the API every `PULL`; never returns.
-    pub async fn run(&self, api: &Api, ready: &Ready) {
-        let mut tick = interval(PULL);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            self.pull(api, ready.ready()).await.ok();
+    pub fn needs_probes(&self) -> bool {
+        self.now().drain.is_some()
+    }
+    /// Only a round started after release can reopen admission. An older round cannot certify a newer drain.
+    pub fn probed(&self, started: Instant, green: bool) {
+        let mut current = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        if current.drain_started.is_none_or(|at| at > started) {
+            return;
+        }
+        let rules = Arc::make_mut(&mut current);
+        rules.probed = green.then_some(started);
+        if green && rules.drain.is_some_and(|end| end <= started) {
+            rules.drain = None;
+            rules.drain_started = None;
         }
     }
-    /// One pull: the version applied, or why the rules stay as they were. `ready` is this server's own readiness, which
-    /// the API reads before it lets the other slot be drained.
+    /// One pull. The state describes the previous answer, which actually reached this process.
+    #[cfg(test)]
     pub async fn pull(&self, api: &Api, ready: bool) -> Result<u64, Reason> {
+        self.report(api, ready, false).await
+    }
+    pub async fn report(&self, api: &Api, ready: bool, stopping: bool) -> Result<u64, Reason> {
         let nonce = self.nonce();
         let current = self.now();
+        let (age, reason) = {
+            let pulled = self.pulled.lock().unwrap_or_else(|e| e.into_inner());
+            (pulled.at.map(ms), pulled.reason.map(Reason::as_str))
+        };
         let body = json!({
             "op": "config",
             "slot": self.slot,
             "nonce": nonce,
             "applied": current.version,
-            "ready": ready,
+            "appliedAgeMs": age,
+            "configReason": reason,
+            "stopping": stopping,
+            "ready": ready && !stopping && current.version.is_some() && current.probe_ready(),
             "drained": current.drained(),
         })
         .to_string();
@@ -227,7 +261,7 @@ impl Levers {
         if answer.nonce != nonce || answer.slot != self.slot {
             return Err(Reason::ConfigMismatch);
         }
-        let rules = rules(answer, self.slot.as_deref(), sent)?;
+        let mut rules = rules(answer, self.slot.as_deref(), sent)?;
         let mut current = self.rules.write().unwrap_or_else(|e| e.into_inner());
         let version = rules.version.unwrap_or_default();
         if current.version.is_some_and(|applied| version < applied) {
@@ -236,6 +270,14 @@ impl Levers {
         if current.version != rules.version {
             let (drain, networks, domains) = rules.counts();
             tracing::info!(version, drain, networks, domains, "MX_LEVERS");
+        }
+        if rules.drain.is_some() && !current.drained() {
+            rules.drain_started = Some(Instant::now());
+        } else if let Some(previous_end) = current.drain {
+            // An end received early takes effect now. Expiry alone makes the same transition, even offline.
+            rules.drain.get_or_insert(previous_end.min(Instant::now()));
+            rules.drain_started = current.drain_started;
+            rules.probed = current.probed;
         }
         *current = Arc::new(rules);
         Ok(version)

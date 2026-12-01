@@ -42114,7 +42114,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await observe('listed'),{status:'listed',held:true,checked:true});
         const { healthTick } = await import('./src/operator/health/routes.js');
         await healthTick(runtime,{}, {force:true});
-        assert.ok(ok(await local('GET','/v1/operator/health')).alerts.some((a:Json)=>a.key==='link-domain-held:'+root && a.severity==='critical'));
+        assert.ok(ok(await local('GET', '/v1/operator/health')).alerts.some((a:Json)=>a.key==='link-domain-held:'+root && a.severity==='critical'));
         assert.deepEqual(await observe('unknown'),{status:'unknown',held:true,checked:true});
         const reason = {reason:'Synthetic operator reviewed domain'};
         error(await local('POST',resume,reason),403,'OPERATOR_REQUIRED');
@@ -49254,7 +49254,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const f = await mxFixture(t, runtime, db, fetch);
     // One server's pull, as levers.rs sends it, and the answer with what its signature must be over this very request.
     const pull = async (slot: 'A' | 'B' | null, extra: Json = {}) => {
-      const raw = JSON.stringify({ op: 'config', slot, nonce: randomUUID().replaceAll('-', ''), applied: null, ready: true, drained: false, ...extra }), headers = mxHeaders(raw, '@mx-config', f.key);
+      const raw = JSON.stringify({ op: 'config', slot, nonce: randomUUID().replaceAll('-', ''), applied: 0, appliedAgeMs: 0, configReason: null, stopping: false, ready: true, drained: false, ...extra }), headers = mxHeaders(raw, '@mx-config', f.key);
       const response = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body: raw, headers })), text = await response.text();
       const signed = (request: Record<string, string>) => createHmac('sha256', f.key).update(['MXCONFIG', request['x-bane-timestamp'], request['x-bane-content'], mxHash(text)].join('\n')).digest('hex');
       return { status: response.status, body: JSON.parse(text) as Json, signature: response.headers.get('x-bane-config-signature'), headers, raw, signed };
@@ -49263,13 +49263,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const end = (id: string) => local('POST', `/v1/operator/mx/levers/${id}/end`, { reason: 'The drill is over, end it' });
     const operator = (role: 'operator' | 'operator:read' | null) => role ? db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,$2,'own MX levers fixture') ON CONFLICT (user_id) DO UPDATE SET role=$2", [manager!.userId, role])
       : db.query('DELETE FROM platform_operators WHERE user_id=$1', [manager!.userId]);
-    return { ...f, pull, start, end, operator };
+    // Only the independent target sampler supplies these fields outside the fixture.
+    const targets = () => db.query('CREATE TEMP TABLE mx_hosts(slot text PRIMARY KEY, target_state text, target_at timestamptz) ON COMMIT DROP');
+    const sample = (slot: string, state = 'healthy', seconds = 0) => db.query(`INSERT INTO mx_hosts VALUES ($1,$2,statement_timestamp() + make_interval(secs => $3))
+      ON CONFLICT (slot) DO UPDATE SET target_state=excluded.target_state,target_at=excluded.target_at`, [slot, state, seconds]);
+    return { ...f, pull, start, end, operator, targets, sample };
   }
   test('own MX: only an operator starts or ends a lever, each start and end is audited and logged without its target, and a server pulls those in force for its own slot', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await leverFixture(t, runtime, db, local, fetch), lines: Json[] = [];
       t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
-      const { receivingClaimsPaused } = await import('./src/operator/mx-levers.js');
       const drainA = { kind: 'drain', slot: 'A' };
       error(await f.start(drainA), 403, 'OPERATOR_REQUIRED');
       await f.operator('operator:read');
@@ -49277,41 +49280,42 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(ok(await local('GET', '/v1/operator/mx/levers')), { version: 0, levers: [], slots: [] });
       await f.operator('operator');
       for (const slot of ['A', 'B'] as const) assert.equal((await f.pull(slot)).status, 200);
+      await f.targets(); await f.sample('B');
       const drain = ok(await f.start(drainA), 201), network = ok(await f.start({ kind: 'network', network: '198.51.100.0/24', connections: 2 }), 201);
-      const domain = ok(await f.start({ kind: 'domain', domain: 'Deferred.Example' }), 201), claims = ok(await f.start({ kind: 'claims', minutes: 1440 }), 201);
-      assert.deepEqual([drain, network, domain, claims].map(l => [l.kind, l.target, l.connections, l.inForce]), [['drain', 'A', null, true], ['network', '198.51.100.0/24', 2, true], ['domain', 'deferred.example', null, true], ['claims', null, null, true]]);
-      assert.deepEqual([drain, network, domain, claims].map(l => l.version), [1, 2, 3, 4].map(n => drain.version + n - 1), 'Each start takes the next version.');
-      assert.equal(await receivingClaimsPaused(runtime.db), true);
+      const domain = ok(await f.start({ kind: 'domain', domain: 'Deferred.Example' }), 201);
+      error(await f.start({ kind: 'claims' }), 409, 'MX_CLAIMS_UNAVAILABLE');
+      assert.deepEqual([drain, network, domain].map(l => [l.kind, l.target, l.connections, l.inForce]), [['drain', 'A', null, true], ['network', '198.51.100.0/24', 2, true], ['domain', 'deferred.example', null, true]]);
+      assert.deepEqual([drain, network, domain].map(l => l.version), [1, 2, 3].map(n => drain.version + n - 1), 'Each start takes the next version.');
       // A's pull has its own drain and every network and domain lever, each with the time it has left; B's has no drain; neither has claims.
       const a = await f.pull('A', { applied: 3 }), b = await f.pull('B');
       assert.equal(a.signature, a.signed(a.headers), 'The answer is signed over this very request.');
       assert.notEqual(a.signature, a.signed(b.headers), 'and over no other.');
-      assert.deepEqual([a.body.version, a.body.slot, a.body.nonce], [claims.version, 'A', JSON.parse(a.raw).nonce]);
+      assert.deepEqual([a.body.version, a.body.slot, a.body.nonce], [domain.version, 'A', JSON.parse(a.raw).nonce]);
       assert.deepEqual(a.body.rules.map(({ expiresInMs, ...rule }: Json) => rule), [{ kind: 'drain', slot: 'A' }, { kind: 'network', network: '198.51.100.0/24', connections: 2 }, { kind: 'domain', domain: 'deferred.example' }]);
       assert.ok(a.body.rules.every((rule: Json) => rule.expiresInMs > 590_000 && rule.expiresInMs <= 600_000));
       assert.deepEqual(b.body.rules.map((rule: Json) => rule.kind), ['network', 'domain']);
-      assert.deepEqual((await db.query("SELECT slot,version::int AS version,ready,drained FROM mx_config_pulls ORDER BY slot")).rows, [{ slot: 'A', version: 3, ready: true, drained: false }, { slot: 'B', version: null, ready: true, drained: false }]);
+      assert.deepEqual((await db.query("SELECT slot,version::int AS version,ready,drained FROM mx_config_pulls ORDER BY slot")).rows, [{ slot: 'A', version: 3, ready: true, drained: false }, { slot: 'B', version: 0, ready: true, drained: false }]);
       // Ended early, a lever leaves the next pull, under a newer version.
-      for (const lever of [drain, claims]) assert.equal(ok(await f.end(lever.id)).inForce, false);
+      await f.pull('A', { applied: domain.version, drained: true });
+      assert.equal(ok(await f.end(drain.id)).inForce, false);
       error(await f.end(drain.id), 409, 'MX_LEVER_NOT_IN_FORCE');
-      assert.equal(await receivingClaimsPaused(runtime.db), false);
       const after = await f.pull('A');
-      assert.deepEqual([after.body.version, after.body.rules.map((rule: Json) => rule.kind)], [claims.version + 2, ['network', 'domain']]);
+      assert.deepEqual([after.body.version, after.body.rules.map((rule: Json) => rule.kind)], [domain.version + 1, ['network', 'domain']]);
       // At its expiry too, without a version of its own.
       await db.query("UPDATE mx_levers SET created_at=now()-interval '2 minutes',expires_at=now()-interval '1 second' WHERE id=$1", [network.id]);
       assert.deepEqual((await f.pull('A')).body.rules.map((rule: Json) => rule.kind), ['domain']);
       const listed = ok(await local('GET', '/v1/operator/mx/levers'));
-      assert.deepEqual([listed.version, listed.levers.map((l: Json) => [l.kind, l.inForce]), listed.slots.map((s: Json) => [s.slot, s.stale])], [claims.version + 2, [['domain', true], ['claims', false], ['network', false], ['drain', false]], [['A', false], ['B', false]]]);
+      assert.deepEqual([listed.version, listed.levers.map((l: Json) => [l.kind, l.inForce]), listed.slots.map((s: Json) => [s.slot, s.stale])], [domain.version + 1, [['domain', true], ['network', false], ['drain', false]], [['A', false], ['B', false]]]);
       // The Health page shows what is in force and each slot's pull, naming no network or domain.
       const health = ok(await local('GET', '/v1/operator/health'));
       assert.deepEqual(health.mx.levers.map((l: Json) => [l.kind, l.slot, l.code]), [['domain', null, 'drill']]);
-      assert.deepEqual(health.mx.slots.map((s: Json) => [s.slot, s.version, s.stale]), [['A', null, false], ['B', null, false]]);
+      assert.deepEqual(health.mx.slots.map((s: Json) => [s.slot, s.version, s.stale]), [['A', 0, false], ['B', 0, false]]);
       // Audited for staff with the target and the reason; logged with neither.
       const audit = (await db.query("SELECT action,operator_id,reason,after FROM hosted_operator_audit WHERE workspace_id='platform' AND action LIKE 'mx-lever-%' ORDER BY at")).rows;
-      assert.deepEqual(audit.map(r => [r.action, r.operator_id, r.reason]), [...Array(4).fill(['mx-lever-start', manager!.userId, 'Drill of the own MX levers']), ...Array(2).fill(['mx-lever-end', manager!.userId, 'The drill is over, end it'])]);
-      assert.deepEqual(audit.slice(0, 4).map(r => r.after.target), ['A', '198.51.100.0/24', 'deferred.example', null]);
+      assert.deepEqual(audit.map(r => [r.action, r.operator_id, r.reason]), [...Array(3).fill(['mx-lever-start', manager!.userId, 'Drill of the own MX levers']), ['mx-lever-end', manager!.userId, 'The drill is over, end it']]);
+      assert.deepEqual(audit.slice(0, 3).map(r => r.after.target), ['A', '198.51.100.0/24', 'deferred.example']);
       const logged = lines.filter(line => line.code === 'MX_LEVER');
-      assert.deepEqual(logged.map(line => [line.action, line.kind, line.reason]), [['start', 'drain', 'drill'], ['start', 'network', 'drill'], ['start', 'domain', 'drill'], ['start', 'claims', 'drill'], ['end', 'drain', 'drill'], ['end', 'claims', 'drill']]);
+      assert.deepEqual(logged.map(line => [line.action, line.kind, line.reason]), [['start', 'drain', 'drill'], ['start', 'network', 'drill'], ['start', 'domain', 'drill'], ['end', 'drain', 'drill']]);
       assert.doesNotMatch(JSON.stringify(lines), /198\.51\.100|deferred\.example|Drill of the own/);
     });
   });
@@ -49320,26 +49324,108 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const f = await leverFixture(t, runtime, db, local, fetch);
       await f.operator('operator');
       const drain = (slot: string) => f.start({ kind: 'drain', slot });
-      // B has never pulled, is not ready, says it is drained, or pulled over 30 seconds ago: A stays.
-      error(await drain('A'), 409, 'MX_OTHER_SLOT_UNHEALTHY');
-      for (const state of [{ ready: false }, { drained: true }]) { await f.pull('B', state); error(await drain('A'), 409, 'MX_OTHER_SLOT_UNHEALTHY'); }
-      await f.pull('B');
-      await db.query("UPDATE mx_config_pulls SET pulled_at=now()-interval '31 seconds' WHERE slot='B'");
-      error(await drain('A'), 409, 'MX_OTHER_SLOT_UNHEALTHY');
-      await f.pull('B'); await f.pull('A');
+      const denied = async (slot: string) => error(await drain(slot), 409, 'MX_OTHER_SLOT_UNHEALTHY');
+      // A gateway launched before apply ages and shutdown were reported may still receive rules.
+      // Its request alone is not evidence to drain a peer.
+      assert.equal((await f.pull('B', { stopping: undefined, appliedAgeMs: undefined, configReason: undefined })).status, 200);
+      await denied('A');
+      await f.pull('B'); await denied('A'); // No target evidence source installed.
+      await f.targets(); await denied('A'); // No sample. B had been serving continuously for two minutes.
+      await db.query("UPDATE mx_config_pulls SET serving_since=statement_timestamp()-interval '2 minutes' WHERE slot='B'");
+      for (const [state, offset] of [['unhealthy', 0], ['healthy', -91], ['healthy', 60]] as const) {
+        await f.sample('B', state, offset); await denied('A');
+      }
+      for (const state of [{ applied: null, appliedAgeMs: null }, { ready: false }, { drained: true }, { stopping: true }, { configReason: 'config_bad_response' }, { appliedAgeMs: 31_000 }]) {
+        await f.pull('B', state); await f.sample('B'); await denied('A');
+      }
+      await f.pull('B'); await f.pull('A'); await f.sample('B');
       const a = ok(await drain('A'), 201);
-      // With A drained, B can't be.
-      error(await drain('B'), 409, 'MX_OTHER_SLOT_UNHEALTHY');
-      // A's drain ends early only while A says it is ready, in a pull of the last 30 seconds.
-      await f.pull('A', { ready: false, drained: true });
+      await denied('B');
+      await f.pull('A'); // Last pre-apply report.
       error(await f.end(a.id), 409, 'MX_SLOT_NOT_READY');
-      await f.pull('A', { drained: true });
-      await db.query("UPDATE mx_config_pulls SET pulled_at=now()-interval '31 seconds' WHERE slot='A'");
-      error(await f.end(a.id), 409, 'MX_SLOT_NOT_READY');
-      await f.pull('A', { drained: true });
+      for (const state of [{ applied: 0 }, { ready: false }, { drained: false }, { stopping: true }, { appliedAgeMs: 31_000 }]) {
+        await f.pull('A', { applied: a.version, drained: true, ...state });
+        error(await f.end(a.id), 409, 'MX_SLOT_NOT_READY');
+      }
+      await f.pull('A', { applied: a.version, drained: true });
       assert.equal(ok(await f.end(a.id)).inForce, false);
-      await f.pull('A');
-      assert.equal(ok(await drain('B'), 201).target, 'B');
+      await f.pull('A', { applied: 0 }); await f.sample('A'); await denied('B');
+      const ended = (await f.pull('A')).body.version;
+      await f.pull('A', { applied: ended }); await denied('B'); // NLB last saw A before A acknowledged its return.
+      await f.sample('A'); const b = ok(await drain('B'), 201);
+      // Expiry changes no version. First the slot acknowledges serving again; only a subsequent
+      // target observation can establish its return, and later five-second pulls preserve that observation.
+      await f.pull('B', { applied: b.version, drained: true });
+      await db.query("UPDATE mx_levers SET created_at=now()-interval '2 minutes',expires_at=now()-interval '1 second' WHERE id=$1", [b.id]);
+      await f.sample('B'); await denied('A');
+      await f.pull('B', { applied: b.version }); await denied('A');
+      await f.sample('B'); await f.pull('B', { applied: b.version });
+      assert.equal(ok(await drain('A'), 201).target, 'A');
+    });
+  });
+  test('own MX: Health ages the last applied rules even while a slot keeps requesting them', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await leverFixture(t, runtime, db, local, fetch);
+      await f.operator('operator');
+      const slots = async () => ok(await local('GET', '/v1/operator/health')).mx.slots;
+      assert.deepEqual((await slots()).map((s: Json) => [s.slot, s.version, s.ageSeconds, s.stale]), [['A', null, null, true], ['B', null, null, true]]);
+      assert.equal((await f.pull('A', { appliedAgeMs: 31_000, configReason: 'config_signature' })).status, 200);
+      const [a] = await slots();
+      assert.equal(a.version, 0); assert.ok(a.ageSeconds >= 31); assert.equal(a.stale, true); assert.equal(a.reason, 'config_signature');
+      await f.pull('A'); const [fresh] = await slots();
+      assert.equal(fresh.stale, false); assert.equal(fresh.reason, null);
+      await db.query("UPDATE mx_config_pulls SET pulled_at=pulled_at-interval '40 seconds' WHERE slot='A'");
+      const [late] = await slots(); assert.ok(late.ageSeconds >= 40); assert.equal(late.stale, true);
+    });
+  });
+  test('own MX: overlapping lever changes commit their versions in order and share one active limit', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const [{ createApp }, { drizzle }] = await Promise.all([import('./src/app.js'), import('drizzle-orm/node-postgres')]);
+      const staff = await sessionFixture(t, { staff: true }), other = await sessionFixture(t, { staff: true });
+      const actors = [staff.userId, other.userId], first = await fixtureDatabase(t), second = await fixtureDatabase(t);
+      const app = createApp(), one = drizzle(first), two = drizzle(second);
+      const firstPid = (await first.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const secondPid = (await second.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      cleanup(t, async () => {
+        await first.query('DELETE FROM hosted_operator_audit WHERE operator_id=ANY($1::text[])', [actors]);
+        await first.query('DELETE FROM mx_levers WHERE created_by=ANY($1::text[])', [actors]);
+        await first.query('DELETE FROM platform_operators WHERE user_id=ANY($1::text[])', [actors]);
+      });
+      await first.query("INSERT INTO platform_operators(user_id,role,reason) SELECT actor,'operator','lever fixture' FROM unnest($1::text[]) actor", [actors]);
+      await first.query(`INSERT INTO mx_levers(id,kind,target,code,created_by,expires_at)
+        SELECT $1||n,'domain','fixture.example','drill',$1,now()+interval '1 hour' FROM generate_series(1,199) n`, [staff.userId]);
+      const post = async (conn: typeof runtime.db, actor: SessionFixture, ending?: string) => {
+        const body = ending ? { reason: 'Finish the fixture' } : { kind: 'domain', domain: 'new.example', code: 'drill', minutes: 10, reason: 'Exercise the cap' };
+        const path = '/v1/operator/mx/levers' + (ending ? '/' + ending + '/end' : '');
+        const response = await app.fetch(new Request(PUBLIC_ORIGIN + path, { method: 'POST', headers: { origin: PUBLIC_ORIGIN, cookie: actor.cookie, 'content-type': 'application/json' },
+          body: JSON.stringify(body) }), { ...runtime, db: conn, config: { ...runtime.config, multiTenant: true, workspaceId: 'default' } });
+        return { status: response.status, body: await response.json(), headers: response.headers };
+      };
+      // Hold the first response's changes uncommitted while the other connection starts a distinct change.
+      // Observe the database wait itself; the test does not assume how fast the second request will reach Postgres.
+      const overlap = async (endFirst?: string, endSecond?: string) => {
+        let pending: Promise<Reply> | undefined, done = false;
+        try {
+          await one.transaction(async tx => {
+            ok(await post(tx, staff, endFirst), endFirst ? 200 : 201);
+            pending = post(two, other, endSecond).finally(() => { done = true; });
+            const deadline = Date.now() + 5000;
+            while (!done && Date.now() < deadline) {
+              const wait = await db.query(`SELECT $1::int = ANY(pg_blocking_pids($2)) AND EXISTS
+                (SELECT FROM pg_locks WHERE pid=$2 AND locktype='advisory' AND NOT granted) AS waiting`, [firstPid, secondPid]);
+              if (wait.rows[0].waiting) return;
+              await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            assert.fail('The second change must wait for the first transaction.');
+          });
+        } finally { if (pending) await pending; }
+        return pending!;
+      };
+      error(await overlap(), 409, 'MX_LEVER_LIMIT');
+      assert.equal((await first.query('SELECT count(*)::int AS n FROM mx_levers WHERE created_by=$1', [staff.userId])).rows[0].n, 200);
+      ok(await overlap(staff.userId + '1', staff.userId + '2'));
+      const ends = (await first.query('SELECT ended_version FROM mx_levers WHERE id=ANY($1) ORDER BY id', [[staff.userId+'1', staff.userId+'2']])).rows;
+      assert.equal(Number(ends[1].ended_version), Number(ends[0].ended_version) + 1);
     });
   });
   test('own MX: a lever names a whole network or a domain, for a minute to a day', async t => {

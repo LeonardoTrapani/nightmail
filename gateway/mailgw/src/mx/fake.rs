@@ -605,7 +605,10 @@ fn check_config(body: &Value) -> Result<(), &'static str> {
         && (body["applied"].is_null() || body["applied"].is_u64())
         && body["ready"].is_boolean()
         && body["drained"].is_boolean()
-        && body.as_object().unwrap().len() == 6;
+        && body["stopping"].is_boolean()
+        && (body["appliedAgeMs"].is_null() || body["appliedAgeMs"].is_u64())
+        && (body["configReason"].is_null() || body["configReason"].is_string())
+        && body.as_object().unwrap().len() == 9;
     (hex && known).then_some(()).ok_or("not the agreed pull")
 }
 fn check_commit(body: &Value) -> Result<(), &'static str> {

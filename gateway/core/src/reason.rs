@@ -227,6 +227,7 @@ reasons! {
     CommitBadResponse = "commit_bad_response",
     CommitServerError = "commit_server_error",
     // Why a pull of the levers' rules wasn't applied: the rules in force stay until they expire.
+    ConfigPending = "config_pending",
     ConfigTimeout = "config_timeout",
     ConfigTransport = "config_transport",
     ConfigDenied = "config_denied",

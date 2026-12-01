@@ -16,7 +16,7 @@ const perSecond = (rate: number) => `${rate >= 10 ? Math.round(rate) : Math.roun
 const size = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(bytes < 10 * 1024 ** 3 ? 1 : 0)} GB`
 const measuredAgo = (at: string) => { const text = ago(at); return !text || text === '0m' ? 'Just now' : `${text} ago` }
 const errorKind = { code: 'Failed requests', sqlstate: 'Database', error: 'Log lines' } as const
-const mxLever: Record<string, string> = { drain: 'Drained', network: 'Network capped', domain: 'Domain deferred', claims: 'New receiving paused' }
+const mxLever: Record<string, string> = { drain: 'Drain requested', network: 'Network cap requested', domain: 'Domain deferral requested', claims: 'Claims pause unavailable' }
 
 function rows(health: OperatorHealth): Row[] {
   const open = new Map(health.alerts.map(alert => [alert.key, alert.severity]))
@@ -47,9 +47,12 @@ function rows(health: OperatorHealth): Row[] {
     // Own MX: each lever in force until its expiry, and each slot's last pull of their rules, a warning when stale.
     ...(health.mx?.levers ?? []).map(lever => ({ id: `mx-lever:${lever.id}`, area: 'Own MX', what: `${mxLever[lever.kind] ?? label(lever.kind)}${lever.slot ? ` ${lever.slot}` : ''}`,
       now: `Until ${shortDateTime(lever.expiresAt)} UTC`, detail: label(lever.code), state: 'warning' as const })),
+    ...(health.mx === null ? [{ id: 'mx-unknown', area: 'Own MX', what: 'Slot status', now: 'Unknown', detail: 'Could not read the current rules', state: 'warning' as const }] : []),
     ...(health.mx?.slots ?? []).map(slot => ({ id: `mx-slot:${slot.slot}`, area: 'Own MX', what: `Slot ${slot.slot}`,
-      now: slot.stale ? `No rules for ${span(slot.ageSeconds)}` : `Rules v${slot.version ?? '—'}${health.mx && slot.version !== health.mx.version ? ` of v${health.mx.version}` : ''}`,
-      detail: [`pulled ${span(slot.ageSeconds)} ago`, slot.drained ? 'drained' : slot.ready ? 'ready' : 'not ready'].join(' · '), state: slot.stale ? 'warning' as const : 'ok' as const })),
+      now: slot.version === null ? 'No confirmed rules' : `Rules v${slot.version}${slot.version !== health.mx?.version ? ` of v${health.mx?.version}` : ''}`,
+      detail: [slot.ageSeconds !== null ? `applied ${span(slot.ageSeconds)} ago` : 'apply time unknown', slot.reason && label(slot.reason),
+        slot.stopping ? 'stopping' : slot.drained ? 'drained' : slot.stale ? 'readiness unknown' : slot.ready ? 'ready' : 'not ready'].filter(Boolean).join(' · '),
+      state: state(slot.stale || !slot.ready || slot.stopping || slot.drained || !!slot.reason || slot.version !== health.mx?.version) })),
     // A setting that was set but not valid: the Worker turned that feature off (OPTIONAL_FEATURE_DISABLED). Names only.
     ...(health.settings ?? []).map(item => ({ id: `setting:${item.feature}`, area: 'Setting', what: item.settings.join(', '), now: 'Turned off: not a valid value', detail: label(item.feature), state: 'warning' as const })),
   ]
@@ -63,7 +66,7 @@ function rows(health: OperatorHealth): Row[] {
 const columns: Column<Row>[] = [
   { ...columnDef(healthColumnDefs, 'area'), render: row => <span className="muted">{row.area}</span> },
   { ...columnDef(healthColumnDefs, 'what'), render: row => <span className={row.area === 'Alert' ? 'op-cell' : 'op-cell op-health-what'} title={row.what}>{row.what}</span> },
-  { ...columnDef(healthColumnDefs, 'state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={row.area === 'Alert' ? label(row.state) : 'Behind'} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
+  { ...columnDef(healthColumnDefs, 'state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={row.area === 'Alert' || row.area === 'Own MX' ? label(row.state) : 'Behind'} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
   { ...columnDef(healthColumnDefs, 'now'), render: row => <span className="op-cell" title={row.now}>{row.now}</span> },
   { ...columnDef(healthColumnDefs, 'detail'), render: row => row.detail ? <span className="op-cell muted" title={row.detail}>{row.detail}</span> : <span className="muted">—</span>, cardRender: row => row.detail || null },
 ]
@@ -82,7 +85,8 @@ export function HealthView() {
       Connections: d ? `${number(d.connections)} of ${number(d.maxConnections)}` : '—',
       Database: d ? `${size(d.sizeBytes)}${d.diskBytes ? ` of ${size(d.diskBytes)}` : ''}` : '—',
     } : undefined} />
-    <DataTable loading={query.isPending} skeletonRows={8} rows={health ? rows(health) : []} rowKey={row => row.id} columns={columns}
+    {query.isError && health && <ErrorState error={query.error} onRetry={() => void query.refetch()} />}
+    <DataTable loading={query.isPending} skeletonRows={8} rows={health ? rows(query.isError && health.mx !== undefined ? { ...health, mx: null } : health) : []} rowKey={row => row.id} columns={columns}
       empty={<EmptyState title={health?.generatedAt ? 'Nothing to show' : 'Nothing measured yet'} description={health?.generatedAt ? undefined : 'The first figures arrive within a minute of the job runner starting.'} />} />
   </>
 }

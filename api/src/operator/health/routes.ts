@@ -156,8 +156,8 @@ const Health = z.object({
     sizeBytes: z.number(), diskBytes: z.number().nullable().describe('DATABASE_DISK_GB, when set.') }).nullable(),
   settings: z.array(z.object({ feature: z.string(), settings: z.array(z.string()) })).optional().describe('Optional features this Worker turned off because their setting was set but not valid, or only in part (OPTIONAL_FEATURE_DISABLED in its log): their names, never a value.'),
   mx: z.object({ version: z.number().int(), levers: z.array(z.object({ id: z.string(), kind: z.string(), slot: z.string().nullable().describe('The slot a drain names; what a network or domain lever names is in GET /v1/operator/mx/levers.'), code: z.string(), expiresAt: z.string() })),
-    slots: z.array(z.object({ slot: z.string(), version: z.number().int().nullable(), ready: z.boolean(), drained: z.boolean(), ageSeconds: z.number().int(), stale: z.boolean() })) }).nullable().optional()
-    .describe('Hosted: the own MX levers in force (src/operator/mx-levers.ts) and the version of the rules each slot applied at its last pull; stale: no pull for over 30 seconds. Null: they could not be read.'),
+    slots: z.array(z.object({ slot: z.string(), version: z.number().int().nullable(), ready: z.boolean(), drained: z.boolean(), stopping: z.boolean(), ageSeconds: z.number().int().nullable(), reason: z.string().nullable(), stale: z.boolean() })) }).nullable().optional()
+    .describe('Hosted: the own MX levers in force (src/operator/mx-levers.ts) and the version of the rules each slot applied at its last pull; stale: no confirmed apply for 30 seconds. Null: they could not be read.'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
 type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'mx'>;
@@ -654,7 +654,13 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
   // Hosted only: a read that fails leaves the rest of the page as it is.
   const mx = runtime.config.multiTenant ? await (await import('../mx-levers.js')).leverHealth(runtime.db).then(health => ({ version: health.version,
     levers: health.levers.map(({ id, kind, target, code, expiresAt }) => ({ id, kind, slot: kind === 'drain' ? target : null, code, expiresAt })),
-    slots: health.slots.map(({ slot, version, ready, drained, ageSeconds, stale }) => ({ slot, version, ready, drained, ageSeconds, stale })) }), () => null) : undefined;
+    slots: (runtime.config.mxInbound ? ['A','B'] : health.slots.map(s => s.slot)).map(slot => {
+      const report = health.slots.find(s => s.slot === slot);
+      const { version, ready, drained, stopping, ageSeconds, reason, stale } = report ?? {
+        version: null, ready: false, drained: false, stopping: false, ageSeconds: null, reason: null, stale: true,
+      };
+      return { slot, version, ready, drained, stopping, ageSeconds, reason, stale };
+    }) }), () => null) : undefined;
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
     alerts: alerts.filter(alert => isKind(alert.kind)).map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind) })), ...measured,
     settings: disabledSettings(), ...(mx === undefined ? {} : { mx }) };
