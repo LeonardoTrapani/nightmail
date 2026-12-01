@@ -3,3 +3,21 @@ config:
   aws:allowedAccountIds: ['905840579680']
   nightmail-mx:enabled: false
   nightmail-mx:entryName: inbound.mx-lab.dev.nightmail.dev
+  nightmail-mx:alarmEmail: ryan@anoma.ly
+  nightmail-mx:drillRecipient: drill@standup.mx-lab.dev.nightmail.dev
+  nightmail-mx:healthSubscriber: https://dev.nightmail.dev/v1/events/mx
+  # Both slots stay off until their revisions contain the reviewed recording probe and records.
+  nightmail-mx:slots:
+    - ami: ami-0764618e562d41deb
+      revision: d5fbd7b7417fe6f38c2bd971ac50c8c5015ca742
+      instanceType: m7g.large
+      apiOrigin: https://dev.nightmail.dev
+      tokenParameter: /nightmail/mx/dev/api-token
+      bucket: nightmail-905840579680-mail-us-east-2
+    - ami: ami-0764618e562d41deb
+      revision: d5fbd7b7417fe6f38c2bd971ac50c8c5015ca742
+      instanceType: m7g.large
+      apiOrigin: https://dev.nightmail.dev
+      tokenParameter: /nightmail/mx/dev/api-token
+      bucket: nightmail-905840579680-mail-us-east-2
+encryptionsalt: v1:448UwZ4rzM4=:v1:OqIFhqWYTlyzFv2B:EbV6LkUfOr+duxQ68Sik7sc2v0asog==
