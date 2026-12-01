@@ -262,6 +262,23 @@ struct Minute {
     /// the sessions), and the lines of them not written.
     refused: BTreeMap<Reason, u64>,
     sampled_out: BTreeMap<Reason, u64>,
+    /// Messages whose body started and whose checks gave verdicts, by check (CHECKS), and of them those whose check could
+    /// not decide (PROCESSING_FAILED). An ordinary GRAY is a decision.
+    checks: [Check; 5],
+    /// Messages whose bytes may be in staging (stored, already there, or a write whose answer was lost) and whose recording
+    /// did not confirm that it recorded any recipient.
+    staged_unconfirmed: u64,
+}
+/// The checks of a message's verdicts, in their order.
+const CHECKS: [&str; 5] = ["spf", "dkim", "dmarc", "spam", "virus"];
+#[derive(Clone, Copy, Default)]
+struct Check {
+    reached: u64,
+    not_evaluated: u64,
+}
+/// Whether a message's stored bytes were left without a confirmed record, by its store and commit states.
+fn staged_unconfirmed(store: Option<&str>, commit: Option<&str>) -> bool {
+    matches!(store, Some("stored" | "exists" | "unknown")) && commit != Some("recorded")
 }
 impl Minute {
     fn json(&self, closed: bool) -> Value {
@@ -279,6 +296,17 @@ impl Minute {
             "replies": counts(&self.replies),
             "sessions_without_body": by_reason(&self.refused),
             "sampled_out": by_reason(&self.sampled_out),
+            "checks": Value::Object(
+                CHECKS
+                    .iter()
+                    .zip(self.checks)
+                    .map(|(name, check)| {
+                        let counts = json!({"reached": check.reached, "not_evaluated": check.not_evaluated});
+                        ((*name).to_owned(), counts)
+                    })
+                    .collect()
+            ),
+            "staged_unconfirmed": self.staged_unconfirmed,
         })
     }
 }
@@ -970,7 +998,39 @@ impl MessageLog {
         if !self.going {
             return;
         }
-        self.records.minute(|minute| minute.messages_ended += 1);
+        // A virus decision can end checks before a verdict vector is returned. A terminal rspamd
+        // cause still represents one unevaluated spam check, even when a verdict also records it.
+        let spam_skipped = self.check_causes.iter().any(|reason| {
+            matches!(
+                reason,
+                Reason::RspamdSkipped
+                    | Reason::RspamdError
+                    | Reason::RspamdOversize
+                    | Reason::RspamdUnreadable
+                    | Reason::RspamdSoftReject
+                    | Reason::RspamdAction
+            )
+        });
+        let verdicts = self.verdicts;
+        let staged = staged_unconfirmed(self.store_state, self.commit_state);
+        self.records.minute(|minute| {
+            minute.messages_ended += 1;
+            if let Some(verdicts) = verdicts {
+                for ((name, check), verdict) in CHECKS.iter().zip(&mut minute.checks).zip(verdicts)
+                {
+                    check.reached += 1;
+                    check.not_evaluated += u64::from(
+                        verdict == "PROCESSING_FAILED" || (*name == "spam" && spam_skipped),
+                    );
+                }
+            }
+            if verdicts.is_none() && spam_skipped {
+                let spam = &mut minute.checks[3];
+                spam.reached += 1;
+                spam.not_evaluated += 1;
+            }
+            minute.staged_unconfirmed += u64::from(staged);
+        });
         let mut fields = Map::new();
         fields.insert("session".into(), json!(self.session));
         let stage = match (answer, self.dot) {
@@ -1244,6 +1304,11 @@ mod tests {
                 }
                 for minute in record["minutes"].as_array().unwrap() {
                     assert_eq!(keys(minute, "minute"), fields("MX_HOST.minutes[]"));
+                    let checks = &minute["checks"];
+                    assert_eq!(keys(checks, "checks"), fields("MX_HOST.minutes[].checks"));
+                    for check in checks.as_object().unwrap().values() {
+                        assert_eq!(keys(check, "check"), fields("MX_HOST.minutes[].checks.*"));
+                    }
                 }
                 let (path, log) = nested("log");
                 if !log.is_null() {
@@ -1354,6 +1419,76 @@ mod tests {
             Some(&(SAMPLE_FIRST + 5))
         );
         assert_eq!(minutes.current.sampled_out.get(&Reason::NeedRcpt), Some(&5));
+    }
+    /// Each message whose body started counts once in its minute under every check that gave a verdict, and as undecided
+    /// where that verdict is PROCESSING_FAILED (a GRAY is a decision); and once as stored without a confirmed record when its
+    /// bytes may be in staging and its commit did not confirm a recording.
+    #[test]
+    fn checks_and_unconfirmed_stores_are_counted_by_minute() {
+        let records = Arc::new(Records::default());
+        let end = |verdicts: Option<Verdicts>,
+                   store: Option<&'static str>,
+                   commit: Option<&'static str>| {
+            let mut log = records.session(Instant::now());
+            let mut message = log.message(&Envelope::default(), 1);
+            message.going();
+            log.body();
+            message.check_causes = vec![Reason::RspamdSkipped, Reason::RspamdSkipped];
+            if verdicts.is_some_and(|v| v[3] != "PROCESSING_FAILED") {
+                message.check_causes.clear();
+            }
+            message.verdicts = verdicts;
+            message.store_state = store;
+            message.commit_state = commit;
+            message.end(
+                Answer::of(Stage::Eod, Reason::Accepted, b"250 x"),
+                None,
+                Instant::now(),
+            );
+            log.end(Reason::Quit);
+        };
+        let failed = "PROCESSING_FAILED";
+        end(
+            Some(["PASS", "GRAY", "FAIL", failed, "PASS"]),
+            Some("stored"),
+            Some("recorded"),
+        );
+        end(
+            Some([failed, "PASS", "PASS", failed, "PASS"]),
+            Some("stored"),
+            Some("unknown"),
+        );
+        end(None, Some("unknown"), None);
+        end(Some(["PASS"; 5]), Some("exists"), Some("refused"));
+        end(Some(["PASS"; 5]), Some("stored"), Some("zero"));
+        end(Some(["PASS"; 5]), Some("refused"), None);
+        // A DATA answered before its 354 has no body: it counts in neither, whatever its states say.
+        let mut log = records.session(Instant::now());
+        let mut message = log.message(&Envelope::default(), 1);
+        message.verdicts = Some([failed; 5]);
+        message.store_state = Some("stored");
+        message.end(
+            Answer::of(Stage::Data, Reason::NeedRcpt, b"503 x"),
+            None,
+            Instant::now(),
+        );
+        log.end(Reason::Quit);
+        let minutes = records.minutes.lock().unwrap();
+        let json = minutes.current.json(false);
+        for (name, reached, undecided) in [
+            ("spf", 5, 1),
+            ("dkim", 5, 0),
+            ("dmarc", 5, 0),
+            ("spam", 6, 3),
+            ("virus", 5, 0),
+        ] {
+            assert_eq!(
+                json["checks"][name],
+                json!({"reached":reached,"not_evaluated":undecided}),
+                "{name}"
+            );
+        }
+        assert_eq!(json["staged_unconfirmed"], 4);
     }
     /// A session is counted and kept under every reason it was refused for: a cheap refusal after (or before) a real one
     /// can't hide the real one among the cheap one's sampled-out lines.

@@ -347,7 +347,7 @@ export default {
     const pathname = getPath(request);
     // The events host (BYO_EVENTS_ORIGIN) takes AWS's signed notifications and nothing else.
     let eventsHost: string | undefined; try { eventsHost = new URL(String((env as { BYO_EVENTS_ORIGIN?: unknown }).BYO_EVENTS_ORIGIN)).host; } catch { eventsHost = undefined; }
-    if (eventsHost && url.host === eventsHost && pathname !== '/health' && !(request.method === 'POST' && (pathname === '/v1/events/ses' || pathname === '/v1/events/cloudformation'))) return fastSecure(new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }));
+    if (eventsHost && url.host === eventsHost && pathname !== '/health' && !(request.method === 'POST' && (pathname === '/v1/events/ses' || pathname === '/v1/events/cloudformation' || pathname === '/v1/events/mx'))) return fastSecure(new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }));
     // The link domain and customers' own link hosts (src/domains/link-hosts.ts) answer the links in customer mail and nothing else.
     // With either on, every host that is none of this installation's own came through the link zone's route.
     const own = [String((env as { PUBLIC_URL?: unknown }).PUBLIC_URL), ...String((env as { PREVIOUS_PUBLIC_URLS?: unknown }).PREVIOUS_PUBLIC_URLS ?? '').split(',')]

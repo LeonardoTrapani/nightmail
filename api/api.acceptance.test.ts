@@ -49419,6 +49419,227 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const address of [blind, copied]) assert.ok(!raw.includes(address), address);
     });
   });
+  // Own MX health (src/operator/health/mx.ts): a host's MX_HOST record as mx-infra's forwarder sends it, and its minutes.
+  const mxChecks = (over: Json = {}) => Object.fromEntries(['spf', 'dkim', 'dmarc', 'spam', 'virus'].map(check => [check, { reached: 0, not_evaluated: 0, ...over[check] }]));
+  const mxMinute = (at: number, extra: Json = {}): Json => ({ at: new Date(Math.floor(at / 60_000) * 60_000).toISOString().replace('.000Z', 'Z'), closed: true, gap_minutes: 0, sessions_started: 0, sessions_ended: 0,
+    messages_started: 0, messages_ended: 0, accept_errors: 0, lookup_hits: 0, lookup_misses: 0, replies: {}, sessions_without_body: {}, sampled_out: {}, checks: mxChecks(), staged_unconfirmed: 0, ...extra });
+  const mxHostRecord = (extra: Json = {}): Json => ({ ready: true, reasons: [], final: false, probe_state: null, probe_age_s: null, probe_ms: null,
+    budgets: { connections: { used: 3, limit: 4096 }, spool_bytes: { used: 0, limit: 2147483648 }, rss_bytes: { used: 52428800, limit: null } },
+    in_flight: { sessions: 3, data: 1, checks: 0, commits: 0 }, minutes_lost: 0, clock_steps_back: 0, uptime_s: 3600, clock_error_ms: 4, config_version: null, config_age_s: null, cert_days: 80, ...extra });
+  // Whatever an alert says, it names no IP address and no mail address.
+  const noAddress = (text: string) => { assert.doesNotMatch(text, /\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^\w:])(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}(?![\w:])|[0-9a-f]{0,4}::[0-9a-f]{1,4}|@|\.(?:org|com|net|dev|example)\b/i, text); };
+
+  test('own MX health: each host condition is one alert for that host with a key that holds from tick to tick and words that say what is wrong; an unknown host neither opens nor clears its other alerts; only counts decide', async () => {
+    const { evaluate, emptyMemory } = await import('./src/operator/health/routes.js');
+    type Sample = import('./src/operator/health/routes.js').Sample;
+    let memory = emptyMemory(), now = 1_800_000_000;
+    const minuteOf = (ago: number) => (Math.floor(now / 60) - ago) * 60;
+    const host = (slot: 'A' | 'B', extra: Json = {}, age = 10) => ({ slot, madeAt: now - age, host: mxHostRecord(extra) as never, targetState: 'healthy', targetReason: null, targetAt: now - 20 });
+    const sample = (mx: Partial<NonNullable<Sample['mx']>>): Sample => ({ queues: [], late: [], failed: [], campaigns: [], counters: [], database: null,
+      mx: { now, hosts: [host('A'), host('B')], minutes: [], baseline: { at: now, total: 100_000, reasons: { conn_ip: 2_000, unclaimed: 500 } }, ...mx } });
+    const minutes = (slot: 'A' | 'B', counts: Json, ago = 1) => [{ slot, minute: minuteOf(ago), counts: mxMinute(minuteOf(ago) * 1000, counts) as never }];
+    const all: string[] = [];
+    const tick = (s: Sample) => { const result = evaluate(s, memory, now, null); memory = result.rollup.memory; now += 60; for (const f of result.findings) all.push(f.key, f.words); return result; };
+    const lines = (s: Sample) => tick(s).findings.filter(f => f.kind.startsWith('mx-')).map(f => `${f.key} ${f.severity} ${f.value}: ${f.words}`);
+
+    // Both hosts ready and quiet: nothing open, both shown.
+    const quiet = tick(sample({}));
+    assert.deepEqual([quiet.findings.filter(f => f.kind.startsWith('mx-')), quiet.rollup.mx!.hosts.map(h => [h.slot, h.state, h.target.state, h.behind])], [[], [['A', 'ready', 'healthy', false], ['B', 'ready', 'healthy', false]]]);
+    const boundary = tick(sample({ hosts: [{ ...host('A', {}, 90.1), targetAt: now - 90.1 }, { ...host('B'), targetAt: now + 1 }] }));
+    assert.deepEqual(boundary.rollup.mx!.hosts.map(h => [h.state,h.target.state]), [['unknown','unknown'],['ready','unknown']]);
+    const capacity = tick(sample({ minutes: minutes('A', { replies: { 'data/452:spool_open:written': 5, 'tls/454:tls_not_offered:written': 3, 'data/452:upload_ip:written': 10 } }) }));
+    assert.equal(capacity.rollup.mx!.hosts[0]!.window!.deferred, 8, 'Only the server’s own 452 and 454 replies count as capacity.');
+    // A permanent refusal outside the allowlist pages at its first; one on it never does.
+    assert.deepEqual(lines(sample({ minutes: minutes('A', { replies: { 'eod/554:commit_zero:written': 1, 'rcpt/550:unclaimed:written': 30, 'eod/250:accepted:written': 40 } }) })),
+      ['mx-illegal-5xx:A critical 1: Slot A refused mail for good 1 time in 10 min with a reply it must never give, mostly `eod/554:commit_zero`.']);
+    // Deferrals for its own sake, of the replies at that stage: 10% of 100 at the end of data; a sender's own limit is not one.
+    assert.deepEqual(lines(sample({ minutes: minutes('A', { replies: { 'eod/250:accepted:written': 90, 'eod/451:commit_deadline:written': 10, 'connect/421:conn_ip:written': 400, 'connect/220:ok:written': 100 } }) })).filter(l => l.startsWith('mx-service')),
+      ['mx-service-refusals:A warning 0.1: Slot A told senders to try later in 10% of its eod replies in 10 min (10 of 100), mostly `eod/451:commit_deadline`.']);
+    // Sparse traffic: more than half of at least three.
+    const sparse = (deferred: number, accepted: number) => lines(sample({ minutes: minutes('B', { replies: { 'eod/451:spool_finish:written': deferred, 'eod/250:accepted:written': accepted } }) })).filter(l => l.startsWith('mx-service')).length;
+    assert.deepEqual([sparse(3, 1), sparse(2, 0), sparse(4, 100)], [1, 0, 0]);
+    // A reason three times its usual share by enough replies: 50 for what a sender causes, 10 for anything else; none without a 7-day baseline.
+    const surge = (replies: Json, baseline?: Json) => lines(sample({ minutes: minutes('A', { replies }), ...(baseline ? { baseline: baseline as never } : {}) })).filter(l => l.startsWith('mx-reason-surge'));
+    assert.deepEqual(surge({ 'connect/421:conn_ip:written': 300, 'connect/220:ok:written': 700 }),
+      ['mx-reason-surge:A:conn_ip warning 300: Slot A answered `conn_ip` 300 times in 10 min, 30% of its replies against 2% over the last 7 days.']);
+    assert.deepEqual([surge({ 'connect/421:conn_ip:written': 40, 'connect/220:ok:written': 60 }).length, surge({ 'rcpt/451:lookup_timeout:written': 12, 'rcpt/250:ok:written': 88 }).length,
+      surge({ 'rcpt/451:lookup_timeout:written': 12, 'rcpt/250:ok:written': 88 }, { at: now, total: 999, reasons: {} }).length], [0, 1, 0]);
+    // Checks that could not decide: more than 2% of the messages that reached them, at least three; and stored copies without a record.
+    assert.deepEqual(lines(sample({ minutes: [...minutes('B', { checks: mxChecks({ spam: { reached: 60, not_evaluated: 2 }, dkim: { reached: 200, not_evaluated: 3 } }), staged_unconfirmed: 4 }, 3),
+      ...minutes('B', { checks: mxChecks({ spam: { reached: 40, not_evaluated: 1 } }), staged_unconfirmed: 1 }, 12)] })),
+      ['mx-not-scanned:B:spam warning 0.03: Slot B\'s spam check could not decide on 3 of 100 messages in 15 min (3%).',
+        'mx-staged-unconfirmed:B warning 5: Slot B stored 5 messages in 15 min whose recording was never confirmed, so their stored copies may have no receipt.']);
+    // Not ready for two ticks; a clock off by over 200 ms for two; a certificate within 30 days warns and within 7 pages.
+    memory = emptyMemory();
+    const unwell = () => sample({ hosts: [host('A', { ready: false, reasons: ['commit', 'scanner'], clock_error_ms: -250, cert_days: 20 }), host('B', { cert_days: 5 })] });
+    // Critical first, as every tick orders them.
+    assert.deepEqual(lines(unwell()), ['mx-certificate:B critical 5: Slot B\'s TLS certificate expires in 5 days.', 'mx-certificate:A warning 20: Slot A\'s TLS certificate expires in 20 days.']);
+    const steady = [lines(unwell()), lines(unwell()), lines(unwell())];
+    assert.deepEqual(steady[0], ['mx-certificate:B critical 5: Slot B\'s TLS certificate expires in 5 days.', 'mx-not-ready:A warning 1: Slot A reports it is not ready (`commit`, `scanner`), so it tells senders to try later.',
+      'mx-clock:A warning 250: Slot A\'s clock uncertainty is 250 ms, more than 200 ms, so its times can\'t be compared with ours.',
+      'mx-certificate:A warning 20: Slot A\'s TLS certificate expires in 20 days.']);
+    assert.deepEqual([steady[1], steady[2]], [steady[0], steady[0]], 'A condition that lasts keeps its one key per host.');
+
+    // B silent for over 90 seconds: unknown, an alert of its own; its other alerts are left as they were (their streaks too),
+    // while A's still open and clear as its counts say.
+    memory = emptyMemory();
+    const failing = minutes('B', { replies: { 'eod/554:commit_zero:written': 2 } });
+    tick(sample({ hosts: [host('A', { ready: false }), host('B', { ready: false })], minutes: failing }));
+    const silent = tick(sample({ hosts: [host('A'), host('B', { ready: false }, 91)], minutes: failing }));
+    assert.deepEqual([silent.findings.filter(f => f.kind.startsWith('mx-')).map(f => f.key + ' ' + f.words), silent.rollup.mx!.hosts.map(h => [h.slot, h.state, h.window === null])],
+      [['mx-host-unknown:B Slot B has sent no record for 2 min, so its state is unknown.'], [['A', 'ready', false], ['B', 'unknown', true]]]);
+    assert.deepEqual(['mx-illegal-5xx:B', 'mx-not-ready:B', 'mx-host-unknown:B', 'mx-illegal-5xx:A', 'mx-reason-surge:B:conn_ip', 'queue-behind:B'].map(silent.blindKey), [true, true, false, false, true, false]);
+    assert.deepEqual([silent.rollup.memory.streaks['mx-not-ready:B'], silent.rollup.memory.streaks['mx-not-ready:A']], [1, undefined], 'An unknown host keeps its streaks; a known one starts over.');
+    const never = tick(sample({ hosts: [host('A')] }));
+    assert.deepEqual([never.findings.filter(f => f.kind.startsWith('mx-')).map(f => f.words), never.rollup.mx!.hosts[1]!.ageSeconds], [['Slot B has sent no record yet, so its state is unknown.'], null]);
+    // A read that failed is unknown for the whole section; off, there is no section and nothing to hold.
+    const blind = tick({ ...sample({}), mx: null }), off = tick({ ...sample({}), mx: undefined });
+    assert.deepEqual([[...blind.blind].includes('mx'), blind.rollup.mx, [...off.blind].includes('mx'), off.rollup.mx], [true, null, false, null]);
+    // A host running the previous version can report readiness and replies without measuring scans or storage.
+    const oldMinute = mxMinute(now * 1000); delete oldMinute.checks; delete oldMinute.staged_unconfirmed;
+    const priorVersion = tick(sample({ hosts: [host('A', { clock_error_ms: null, cert_days: null }), host('B')],
+      minutes: [{ slot: 'A', minute: minuteOf(0), counts: oldMinute as never }] }));
+    assert.deepEqual([priorVersion.rollup.mx!.hosts[0]!.state, priorVersion.rollup.mx!.hosts[0]!.window!.notScanned,
+      priorVersion.rollup.mx!.hosts[0]!.window!.stagedUnconfirmed], ['ready', null, null]);
+    for (const key of ['mx-clock:A','mx-certificate:A','mx-not-scanned:A:spam','mx-staged-unconfirmed:A']) assert.ok(priorVersion.blindKey(key), key);
+    for (const text of all) noAddress(text);
+  });
+  test('own MX health: the allowlist of permanent refusals is the gateway\'s, and so are the counts\' check names', async () => {
+    const { MX } = await import('./src/operator/health/thresholds.js');
+    const rust = await readFile(new URL('../gateway/core/src/reason.rs', import.meta.url), 'utf8');
+    const codes = Object.fromEntries([...rust.matchAll(/^\s+([A-Z][A-Za-z0-9]*) = "([a-z0-9_]+)",$/gm)].map(m => [m[1], m[2]]));
+    const table = rust.slice(rust.indexOf('pub const PERMANENT'), rust.indexOf('};', rust.indexOf('pub const PERMANENT')));
+    const gateway = [...table.matchAll(/\((\w+), (\d{3}), (\w+)\)/g)].map(m => `${m[1]!.toLowerCase()}/${m[2]}:${codes[m[3]!]}`).sort();
+    const ours = MX.PERMANENT.split(';').flatMap(group => { const [place, reasons] = group.split(':') as [string, string]; return reasons.split(',').map(reason => `${place}:${reason}`); }).sort();
+    assert.ok(gateway.length >= 28 && !gateway.some(entry => entry.endsWith(':undefined')));
+    assert.deepEqual(ours, gateway);
+    const schema = JSON.parse(await readFile(new URL('../gateway/mailgw/src/mx/records.schema.json', import.meta.url), 'utf8'));
+    assert.deepEqual([schema['MX_HOST.minutes[].checks'], schema['MX_HOST.minutes[].checks.*'], schema['MX_HOST.minutes[]'].includes('staged_unconfirmed')], [['spf', 'dkim', 'dmarc', 'spam', 'virus'], ['reached', 'not_evaluated'], true]);
+  });
+  test('own MX health: its topic is the exact ARN or nothing; any other value, or a self-hosted installation, leaves it off and says so on Health, and both stages ship it empty', async () => {
+    const { loadConfig, disabledSettings } = await import('./src/config.js');
+    const hosted = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET }, arn = 'arn:aws:sns:us-east-2:111122223333:nightmail-mx-dev-target-health';
+    assert.equal(loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, arn);
+    for (const value of ['', undefined]) assert.equal(loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: value }).mxHealthTopic, undefined);
+    assert.ok(!disabledSettings().some(item => item.feature === 'mxHealth'), 'Empty is off, not a mistake.');
+    for (const value of ['arn:aws:sns:us-east-2:111122223333:nightmail mx', 'nightmail-mx-dev-target-health', 'https://sns.us-east-2.amazonaws.com/', arn + '\n']) {
+      const config = loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: value });
+      assert.deepEqual([config.mxHealthTopic, config.multiTenant], [undefined, true], value);
+    }
+    assert.equal(loadConfig({ ...hosted, MULTI_TENANT: 'false', NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, undefined);
+    assert.deepEqual(disabledSettings().find(item => item.feature === 'mxHealth'), { feature: 'mxHealth', settings: ['NIGHTMAIL_MX_HEALTH_TOPIC'] });
+    // The dedicated events hostname routes POST through the same signed receiver.
+    const { registerHooks } = await import('node:module');
+    const hook = registerHooks({ resolve(specifier, context, next) {
+      return specifier === 'cloudflare:workers' ? { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {} export class WorkerEntrypoint {}' } : next(specifier, context);
+    } });
+    const worker = (await import('./src/worker.js').finally(() => hook.deregister())).default as unknown as { fetch(request: Request, env: unknown): Promise<Response> };
+    const eventsOrigin = 'https://events.example';
+    const response = await worker.fetch(new Request(eventsOrigin + '/v1/events/mx', { method:'POST', body:'{}' }), { ...hosted, BYO_EVENTS_ORIGIN:eventsOrigin, NIGHTMAIL_MX_HEALTH_TOPIC:arn,
+      WAKE_QUEUE:{}, ATTACHMENTS:{}, ADMISSION:{ limit: async () => ({ success:true }) } });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json() as Json).error.code, 'SNS_INVALID_ENVELOPE');
+    for (const name of ['wrangler.dev.jsonc', 'wrangler.prod.jsonc']) assert.match(await readFile(new URL(name, import.meta.url), 'utf8'), /^\s*"NIGHTMAIL_MX_HEALTH_TOPIC": "",$/m, name);
+  });
+  test('own MX health: host reports are taken only signed, from the pinned topic; a repeated or late record never adds counts; Health shows both hosts; each condition is one alert row per host that keeps its key and clears when it ends, and none names an address', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { healthTick } = await import('./src/operator/health/routes.js'), path = '/v1/events/mx', region = 'us-east-2';
+      const topic = `arn:aws:sns:${region}:111122223333:nightmail-mx-dev-target-health`, other = `arn:aws:sns:${region}:111122223333:nightmail-mx-production-target-health`;
+      const clean = () => db.query("DELETE FROM mx_host_minutes; DELETE FROM mx_hosts; DELETE FROM health_alerts WHERE kind LIKE 'mx-%'; DELETE FROM health_hours WHERE kind='mx_reply'");
+      await clean(); cleanup(t, async () => { await clean(); });
+      const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey, pem = await selfSignedPem(privateKey), certUrl = `https://sns.${region}.amazonaws.com/${snsCertName()}`;
+      const fetched: string[] = [];
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => { fetched.push(String(input)); return String(input) === certUrl ? new Response(pem) : new Response(null); });
+      const signed = (values: Json, key = privateKey) => ({ ...values, SigningCertURL: certUrl, SignatureVersion: '2',
+        Signature: Buffer.from(sign('RSA-SHA256', Buffer.from(Object.entries(values).map(([k, v]) => `${k}\n${v}\n`).join('')), key)).toString('base64') });
+      const notify = (message: Json | string, arn = topic, key = privateKey) => local('POST', path, signed({ Message: typeof message === 'string' ? message : JSON.stringify(message), MessageId: randomUUID(), Timestamp: new Date().toISOString(), TopicArn: arn, Type: 'Notification' }, key), 'live', { 'content-type': 'text/plain; charset=UTF-8' });
+      const boot = randomUUID().replaceAll('-', ''), boot2 = randomUUID().replaceAll('-', ''), at = Date.now();
+      const report = (slot: 'A' | 'B', seq: number, minutes: Json[], extra: Json = {}, bootId = boot) => ({ v: 1, code: 'MX_HOST_MINUTES', slot, boot_id: bootId, seq, at: new Date().toISOString(), host: mxHostRecord(), minutes, ...extra });
+      const stored = async () => (await db.query("SELECT slot,boot_id=$1 AS first,seq::int,closed,(counts->'replies'->>'eod/250:accepted:written')::int AS accepted FROM mx_host_minutes ORDER BY slot,minute,boot_id=$1 DESC", [boot])).rows;
+
+      // Off: the route is not there.
+      assert.equal(runtime.config.mxHealthTopic, undefined);
+      error(await notify(report('A', 1, [mxMinute(at)])), 404, 'NOT_FOUND');
+      runtime.config.mxHealthTopic = topic;
+      // Another topic is refused before any certificate is fetched; a signature that does not verify is refused.
+      error(await notify(report('A', 1, [mxMinute(at)]), other), 403, 'SNS_TOPIC_NOT_ALLOWED');
+      assert.deepEqual(fetched, []);
+      error(await notify(report('A', 1, [mxMinute(at)]), topic, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey), 403, 'SNS_INVALID_SIGNATURE');
+      assert.deepEqual([fetched, await stored()], [[certUrl], []]);
+      // The subscription is confirmed at the URL SNS signed.
+      const subscribe = `https://sns.${region}.amazonaws.com/?${new URLSearchParams({ Action: 'ConfirmSubscription', TopicArn: topic, Token: 'fixture' })}`;
+      ok(await local('POST', path, signed({ Message: 'Confirm', MessageId: randomUUID(), SubscribeURL: subscribe, Timestamp: new Date().toISOString(), Token: 'fixture', TopicArn: topic, Type: 'SubscriptionConfirmation' }), 'live', { 'content-type': 'text/plain' }), 202);
+      assert.equal(fetched.at(-1), subscribe);
+
+      // A minute is the newest record's: a later seq of the boot replaces it, an earlier or repeated one changes nothing,
+      // another boot of the slot is a row of its own.
+      const ago = (minutes: number, extra: Json = {}) => mxMinute(at - minutes * 60_000, extra), accepted = (n: number) => ({ replies: { 'eod/250:accepted:written': n, 'connect/220:ok:written': n } });
+      assert.deepEqual(ok(await notify(report('A', 5, [ago(1, accepted(4)), { ...ago(0, accepted(1)), closed: false }])), 202), { accepted: true });
+      ok(await notify(report('A', 4, [{ ...ago(0, accepted(9)), closed: false }])), 202);
+      assert.deepEqual((await db.query('SELECT seq::int FROM mx_hosts')).rows, [{ seq: 5 }], 'A slot keeps its boot\'s newest record.');
+      assert.deepEqual((await stored()).map(r => [r.seq, r.accepted]), [[5, 4], [5, 1]], 'An older snapshot cannot replace either minute.');
+      const sixth = report('A', 6, [ago(0, accepted(2))]);
+      ok(await notify(sixth), 202); ok(await notify(sixth), 202);
+      ok(await notify(report('A', 1, [ago(0, accepted(3))], {}, boot2)), 202);
+      assert.deepEqual(await stored(), [{ slot: 'A', first: true, seq: 5, closed: true, accepted: 4 }, { slot: 'A', first: true, seq: 6, closed: true, accepted: 2 }, { slot: 'A', first: false, seq: 1, closed: true, accepted: 3 }]);
+      // A minute as old as those already folded into hours is not taken back, and a report from over an hour ago or far
+      // ahead is not taken at all; one that is not a host report is refused.
+      ok(await notify(report('A', 7, [ago(181, accepted(50))])), 202);
+      assert.deepEqual([ok(await notify(report('A', 8, [ago(0)], { at: new Date(at - 61 * 60_000).toISOString() })), 202), ok(await notify(report('A', 9, [ago(0)], { at: new Date(at + 6 * 60_000).toISOString() })), 202)], [{ accepted: false }, { accepted: false }]);
+      for (const bad of [report('A', 10, [ago(0, { replies: { 'rcpt/550:unclaimed:203.0.113.9': 1 } })]), report('A', 10, [ago(0)], { slot: 'C' }), report('A', 10, [ago(0)], { boot_id: 'x' }), { ...report('A', 10, [ago(0)]), host: { ...mxHostRecord(), reasons: ['mail.example.org'] } }, 'not json'])
+        error(await notify(bad as Json), 400, 'MX_HEALTH_INVALID');
+      assert.equal((await stored()).length, 3);
+      assert.deepEqual((await db.query('SELECT slot,seq::int FROM mx_hosts')).rows, [{ slot: 'A', seq: 7 }]);
+      // The load balancer's view: the newest sample wins.
+      const targets = (state: string, sampledAt: number) => ({ v: 1, code: 'MX_TARGET_HEALTH', stage: 'dev', sampledAt: new Date(sampledAt).toISOString().replace('Z', '+00:00'), slots: [{ slot: 'A', state, reason: state === 'healthy' ? null : 'Target.FailedHealthChecks' }, { slot: 'B', state: 'healthy', reason: null }] });
+      ok(await notify(targets('healthy', at)), 202); ok(await notify(targets('unhealthy', at - 30_000)), 202);
+
+      // Health: A ready with its last ten minutes of both boots, B known only to the load balancer.
+      const tick = () => healthTick(runtime, { queues: [] }, { force: true });
+      const open = async () => (await db.query("SELECT key,kind,severity,words,extract(epoch FROM since)::float8 AS since FROM health_alerts WHERE kind LIKE 'mx-%' ORDER BY key")).rows;
+      await tick();
+      const page = ok(await local('GET', '/v1/operator/health'));
+      const [a, b] = page.mx.hosts;
+      assert.deepEqual([a.slot, a.state, a.target.state, a.window.messages, a.window.replies, a.inFlight.sessions, a.budgets.find((x: Json) => x.name === 'connections'), b.state, b.target.state, b.window],
+        ['A', 'ready', 'healthy', 0, 18, 3, { name: 'connections', used: 3, limit: 4096 }, 'unknown', 'healthy', null]);
+      assert.deepEqual((await open()).map(row => [row.key, row.severity, row.words]), [['mx-host-unknown:B', 'warning', 'Slot B has sent no record yet, so its state is unknown.']]);
+
+      // A refusal it must never give: one critical row for A, the same row tick after tick.
+      ok(await notify(report('A', 11, [ago(0, { replies: { 'eod/554:commit_zero:written': 2 } })])), 202);
+      await tick();
+      const first = (await open()).find(row => row.kind === 'mx-illegal-5xx');
+      await tick(); await tick();
+      assert.deepEqual((await open()).filter(row => row.kind === 'mx-illegal-5xx').map(row => [row.key, row.severity, row.since === first.since]), [['mx-illegal-5xx:A', 'critical', true]]);
+      // B reports the same and then falls silent: its row stays, however long ago it was last seen.
+      ok(await notify(report('B', 1, [ago(0, { replies: { 'eod/554:commit_zero:written': 1 } })])), 202);
+      await tick();
+      assert.deepEqual((await open()).filter(row => row.kind === 'mx-illegal-5xx').map(row => row.key), ['mx-illegal-5xx:A', 'mx-illegal-5xx:B']);
+      await db.query("UPDATE mx_hosts SET made_at=now()-interval '5 minutes' WHERE slot='B'");
+      // A's minute ends its window; both rows were last seen long enough ago to clear if nothing held them.
+      await db.query("UPDATE mx_host_minutes SET minute=minute-interval '20 minutes' WHERE slot='A'");
+      await db.query("UPDATE health_alerts SET seen_at=now()-interval '4 minutes' WHERE kind LIKE 'mx-%'");
+      await tick();
+      assert.deepEqual((await open()).map(row => row.key), ['mx-host-unknown:B', 'mx-illegal-5xx:B'], 'A clears; B, unknown, neither opens nor clears.');
+      // A delayed AWS sample is evidence only for its original time, independently of either gateway.
+      await db.query("UPDATE mx_hosts SET target_at=now()-interval '91 seconds' WHERE slot='A'");
+      await tick();
+      const timed = ok(await local('GET', '/v1/operator/health')).mx.hosts;
+      assert.deepEqual(timed.map((h: Json) => [h.state, h.target.state]), [['ready', 'unknown'], ['unknown', 'healthy']]);
+      // A read of the section that fails clears nothing either.
+      await db.query("UPDATE health_alerts SET seen_at=now()-interval '4 minutes' WHERE kind LIKE 'mx-%'");
+      await db.query('ALTER TABLE mx_hosts RENAME TO mx_hosts_away');
+      try { await tick(); } finally { await db.query('ALTER TABLE mx_hosts_away RENAME TO mx_hosts'); }
+      assert.deepEqual((await open()).map(row => row.key), ['mx-host-unknown:B', 'mx-illegal-5xx:B']);
+      for (const row of await open()) { noAddress(row.key); noAddress(row.words); }
+      noAddress(JSON.stringify(ok(await local('GET', '/v1/operator/health')).mx));
+
+      // Minutes past two hours are folded into their hour's replies and deleted.
+      await db.query("UPDATE mx_host_minutes SET minute=minute-interval '3 hours'");
+      await tick();
+      assert.deepEqual([(await stored()).length, (await db.query("SELECT key,sum(n)::int AS n FROM health_hours WHERE kind='mx_reply' AND key LIKE 'eod/%' GROUP BY key ORDER BY key")).rows],
+        [0, [{ key: 'eod/250:accepted:written', n: 7 }, { key: 'eod/554:commit_zero:written', n: 3 }]]);
+    });
+  });
   test('shared-pool staging redrive retires unattributed objects once, skips SES setup probe, and keeps mail_ignored_staging 5 days', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const { S3Client } = await import('@aws-sdk/client-s3');

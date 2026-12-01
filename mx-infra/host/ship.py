@@ -135,6 +135,8 @@ def clock_quality(fact, os_sample, ts):
     # An F1 heartbeat owns its clock field (including null); the measured OS gauge is sent separately.
     if not (fact.get("v") == 1 and fact["code"] == "MX_HOST"):
         fact["clock_error_ms"] = os_sample["clock_error_ms"] if fresh else None
+    else:
+        fact["os_clock_error_ms"] = os_sample["clock_error_ms"] if fresh else None
     fact["ack_clock_known"] = os_sample["ack_clock_known"] if fresh else False
 
 def heartbeat(fact, cid, prior, planned, os_sample, ts):

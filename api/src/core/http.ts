@@ -95,7 +95,7 @@ export function hasSessionCookie(headers: Headers): boolean {
   return Boolean(cookie && /(?:^|;\s*)(?:__Host-)?(?:nightmail|bane)\.session_token(?:\.\d+)?=[^;\s]/.test(cookie));
 }
 /** The routes Amazon SNS posts signed notifications to: SES feedback and connected accounts' stack requests. */
-export const snsIngress = (path: string) => path === '/v1/events/ses' || path === '/v1/events/cloudformation';
+export const snsIngress = (path: string) => path === '/v1/events/ses' || path === '/v1/events/cloudformation' || path === '/v1/events/mx';
 export function publicFailureBucket(path: string, status: number, headers?: Headers): 'auth' | 'unsubscribe' | null {
   // SNS callers share egress addresses; reject untrusted topics/signatures without charging that pool.
   if (status < 400 || status >= 500 || snsIngress(path)) return null;

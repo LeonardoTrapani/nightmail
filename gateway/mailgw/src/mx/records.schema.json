@@ -1,5 +1,5 @@
 {
-  "_": "The MX's record shape, version 1 (records.rs). Every record the gateway writes has exactly these fields; the gateway's tests check each one they see against this file. A path names a record (its code) or an object inside one; [] is each element of a list. Null is a value, not a missing field. MX_MESSAGE is written for every message whose body started (its 354 was written), never sampled. MX_SESSION of a session with no message body is sampled; MX_SESSION.refusals is the sorted set of reasons it was refused for, and MX_HOST minutes' sessions_without_body counts such a session once under each of them, or under no_transaction when it has none, so the counts can add up to more than the sessions.",
+  "_": "The MX's record shape, version 1 (records.rs). Every record the gateway writes has exactly these fields; the gateway's tests check each one they see against this file. A path names a record (its code) or an object inside one; [] is each element of a list. Null is a value, not a missing field. MX_MESSAGE is written for every message whose body started (its 354 was written), never sampled. MX_SESSION of a session with no message body is sampled; MX_SESSION.refusals is the sorted set of reasons it was refused for, and MX_HOST minutes' sessions_without_body counts such a session once under each of them, or under no_transaction when it has none, so the counts can add up to more than the sessions. MX_HOST minutes' checks count, by check, the messages whose body started and whose checks gave verdicts (reached) and of them those that came to PROCESSING_FAILED (not_evaluated); a terminal spam-not-scanned cause also counts once, even without a verdict vector; staged_unconfirmed counts the messages whose bytes may be in staging and whose recording was never confirmed.",
   "MX_SESSION": [
     "timestamp",
     "level",
@@ -148,7 +148,20 @@
     "lookup_misses",
     "replies",
     "sessions_without_body",
-    "sampled_out"
+    "sampled_out",
+    "checks",
+    "staged_unconfirmed"
+  ],
+  "MX_HOST.minutes[].checks": [
+    "spf",
+    "dkim",
+    "dmarc",
+    "spam",
+    "virus"
+  ],
+  "MX_HOST.minutes[].checks.*": [
+    "reached",
+    "not_evaluated"
   ],
   "MX_HOST.sampling": [
     "first",
