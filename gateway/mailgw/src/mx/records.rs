@@ -563,10 +563,10 @@ impl Records {
             "ready": now.ready,
             "reasons": now.reasons,
             "final": last,
-            // The recording probe's, once there is one.
-            "probe_state": null,
-            "probe_age_s": null,
-            "probe_ms": null,
+            // The last recording probe's, once there is one.
+            "probe_state": now.probe.map(|p| p.state.as_str()),
+            "probe_age_s": now.probe.map(|p| p.age_s()),
+            "probe_ms": now.probe.map(|p| p.ms),
             "budgets": {
                 "connections": budget(Some(now.connections), Some(u64::from(self.budgets.connections))),
                 "spool_bytes": budget(Some(now.spool_bytes), Some(self.budgets.spool_bytes as u64)),
@@ -618,6 +618,8 @@ pub struct Host {
     pub handshakes: u64,
     /// Used and the limit.
     pub auth_bytes: Option<(u64, u64)>,
+    /// What the last recording probe came to.
+    pub probe: Option<super::ready::Recording>,
 }
 
 /// The resident memory of this process, where the system says.
@@ -1282,6 +1284,7 @@ mod tests {
             check_slots: 0,
             handshakes: 0,
             auth_bytes: None,
+            probe: None,
         }
     }
 
@@ -1653,6 +1656,7 @@ mod tests {
                 check_slots: 0,
                 handshakes: 0,
                 auth_bytes: None,
+                probe: None,
             },
             false,
         );

@@ -220,6 +220,36 @@ reasons! {
     CommitBadRequest = "commit_bad_request",
     CommitBadResponse = "commit_bad_response",
     CommitServerError = "commit_server_error",
+
+    // The recording probe's state (MX_HOST probe_state, the health endpoint): ok, or why it didn't record. A store
+    // write's cause is the store's own code above; these are the rest.
+    /// The stored object isn't the one the probe's request describes.
+    ObjectMismatch = "object_mismatch",
+    /// The API's write of the probe failed in the database.
+    DbWriteFailed = "db_write_failed",
+    ProbeTimeout = "probe_timeout",
+    ProbeTransport = "probe_transport",
+    ProbeDenied = "probe_denied",
+    ProbeThrottled = "probe_throttled",
+    ProbeBadRequest = "probe_bad_request",
+    ProbeBadResponse = "probe_bad_response",
+    ProbeServerError = "probe_server_error",
+    /// No random key could be made for the probe's object.
+    ProbeKey = "probe_key",
+    /// The probe ended more than a second past its own limit: it tells nothing.
+    ProbeLate = "probe_late",
+    /// The probe as a whole ran out of its time.
+    ProbeCutOff = "probe_cut_off",
+
+    // Why a dependency turned working or not (MX_DEPENDENCY).
+    ProbeOk = "probe_ok",
+    ProbeFailed = "probe_failed",
+    CallOk = "call_ok",
+    CallsFailed = "calls_failed",
+    /// No evidence about recording for half a minute while it is probed.
+    NoEvidence = "no_evidence",
+    /// No answer when the server started.
+    NotAnswered = "not_answered",
 }
 
 impl Reason {

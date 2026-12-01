@@ -53,6 +53,11 @@ function traceEnvelope(bytes:Uint8Array,region:string,mid:string) {
   return ADDRESS.test(addr) && Number.isFinite(time)?{addr,time,spamVerdict,virusVerdict}:null;
 }
 
+// Our own mail server's objects (staging/mx-…, protocol/mx.ts) are never orphaned SES receipts, and its probes write one
+// every few seconds from each server: a page that would start among them starts after them, so a sweep doesn't walk them.
+const OWN=STAGING_PREFIX+'mx-',PAST_OWN=STAGING_PREFIX+'mx-~';
+const pastOwn=(after:string|undefined)=>after!==undefined && after>=OWN && after<PAST_OWN?PAST_OWN:after;
+
 const stagingJob:JobHandler=async(runtime,payload,job)=>{
   const bucket=String(payload.bucket);
   const {rows:[r]}=await runtime.db.execute<{region:string;topic:string;owner:string|null}>(sql`WITH bindings AS (${resources(runtime)}) SELECT region,topic,owner FROM bindings WHERE bucket=${bucket} AND topic=${String(payload.topic)} AND owner IS NOT DISTINCT FROM ${payload.shared===true?null:job.workspaceId}::text`);
@@ -66,7 +71,7 @@ const stagingJob:JobHandler=async(runtime,payload,job)=>{
       const bounds=['','2','4','6','8','B','H','N','T','Z','b','g','l','q','v','z'];
       const p=runtime.config.multiTenant && Number.isInteger(payload.partition)?Number(payload.partition):0;
       const end=runtime.config.multiTenant && payload.partition!==undefined?bounds[p+1]:undefined;
-      const page=await s3.send(new ListObjectsV2Command({Bucket:bucket,ExpectedBucketOwner:account,Prefix:STAGING_PREFIX,StartAfter:typeof payload.after==='string'?payload.after:p?STAGING_PREFIX+bounds[p]:undefined,MaxKeys:256}));
+      const page=await s3.send(new ListObjectsV2Command({Bucket:bucket,ExpectedBucketOwner:account,Prefix:STAGING_PREFIX,StartAfter:pastOwn(typeof payload.after==='string'?payload.after:p?STAGING_PREFIX+bounds[p]:undefined),MaxKeys:256}));
       const objects=(page.Contents??[]).flatMap(o=>{
         const mid=o.Key?.slice(STAGING_PREFIX.length);
         // An mx- object is our own mail server's (protocol/mx.ts): uncommitted, it was never acknowledged and simply expires.

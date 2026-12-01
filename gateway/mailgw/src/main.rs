@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -863,9 +863,27 @@ async fn next_hint(rx: &mut watch::Receiver<hints::Generation>) -> Result<hints:
     Ok(*rx.borrow_and_update())
 }
 
-async fn health_listener(
+/// What a health endpoint answers: whether it is healthy, and a body that says more.
+pub trait Health: Send + Sync + 'static {
+    fn healthy(&self) -> bool;
+    fn body(&self) -> &str {
+        ""
+    }
+}
+impl Health for bool {
+    fn healthy(&self) -> bool {
+        *self
+    }
+}
+
+/// The most of a health check's headers that is read. A check's whole request is read before it is answered, so the
+/// connection closes cleanly after the answer: one closed with input left unread is reset, and a load balancer may count
+/// that as a failed check. A request whose headers don't end within this, or within the deadline, is closed unanswered.
+const HEALTH_HEADERS: usize = 8 << 10;
+
+async fn health_listener<H: Health>(
     l: TcpListener,
-    ready: watch::Receiver<bool>,
+    ready: watch::Receiver<H>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
@@ -875,14 +893,25 @@ async fn health_listener(
             _=stop.changed()=>return Ok(()),
             Some(res)=tasks.join_next()=>if res.is_err(){tracing::warn!("health task failed")},
             v=l.accept()=>{
-                let Ok((mut s,_))=v else{tokio::time::sleep(Duration::from_millis(100)).await;continue};
+                let Ok((s,_))=v else{tokio::time::sleep(Duration::from_millis(100)).await;continue};
                 if tasks.len()<32 {
                     let ready=ready.clone();
                     tasks.spawn(async move {let _result=timeout(Duration::from_secs(2),async{
+                        let mut s=tokio::io::BufReader::new(s);
                         let mut line=Vec::new();
-                        while line.len()<128 {let b=s.read_u8().await?;line.push(b);if b==b'\n'{break}}
-                        let status=match line.as_slice(){b"GET /health HTTP/1.1\r\n"|b"GET /health HTTP/1.0\r\n"=>if *ready.borrow(){"200 OK"}else{"503 Service Unavailable"},_=>"404 Not Found"};
-                        s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await
+                        (&mut s).take(128).read_until(b'\n',&mut line).await?;
+                        if line.len()<128&&!line.ends_with(b"\n") {return Ok(())}
+                        // Answered only once the blank line that ends the headers has been read, within the cap.
+                        let mut left=HEALTH_HEADERS;
+                        while line.ends_with(b"\n") {
+                            let mut header=Vec::new();
+                            left-=(&mut s).take(left as u64).read_until(b'\n',&mut header).await?;
+                            if !header.ends_with(b"\n") {return Ok(())}
+                            if header==b"\r\n"||header==b"\n" {break}
+                        }
+                        let (status,body)=match line.as_slice(){b"GET /health HTTP/1.1\r\n"|b"GET /health HTTP/1.0\r\n"=>{let answer=ready.borrow();(if answer.healthy(){"200 OK"}else{"503 Service Unavailable"},answer.body().to_owned())},_=>("404 Not Found",String::new())};
+                        s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
+                        s.shutdown().await
                     }).await;});
                 }
             }
@@ -986,10 +1015,68 @@ mod tests {
         for (online, status) in [(false, "503"), (true, "200"), (false, "503")] {
             ready.send_replace(online);
             let mut s = TcpStream::connect(addr).await.unwrap();
-            s.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+            s.write_all(b"GET /health HTTP/1.1\r\n\r\n").await.unwrap();
             let mut response = String::new();
             s.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        }
+        stop.send_replace(true);
+        task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn a_health_check_is_answered_once_its_whole_request_is_read_and_closed_cleanly() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (_ready, rx) = watch::channel(true);
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(health_listener(tcp, rx, shutdown));
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let headers =
+            "Host: 10.0.0.1:8080\r\nUser-Agent: ELB-HealthChecker/2.0\r\nConnection: close\r\n\r\n";
+        // Its request line, then its headers: nothing is answered before they have ended.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        let mut early = [0; 1];
+        assert!(
+            timeout(Duration::from_millis(200), s.read(&mut early))
+                .await
+                .is_err()
+        );
+        s.write_all(headers.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).await.unwrap();
+        assert_eq!(response, OK);
+        // All of it at once, as a load balancer sends it: each answer is read whole, to a clean end.
+        for request in [
+            format!("GET /health HTTP/1.1\r\n{headers}"),
+            format!("GET /health HTTP/1.0\r\n{}", headers.replace("\r\n", "\n")),
+        ] {
+            for _ in 0..20 {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                s.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                s.read_to_string(&mut response).await.unwrap();
+                assert_eq!(response, OK, "{request:?}");
+            }
+        }
+        // Headers that end within 8 KiB, the blank line included, are answered; ones that don't are not, also when the
+        // 8 KiB end exactly at the end of a header line.
+        let headers = |size: usize| format!("X: {}\r\n", "a".repeat(size - 5));
+        for (request, answered) in [
+            (format!("{}\r\n", headers(HEALTH_HEADERS - 2)), true),
+            (format!("{}\r\n", headers(HEALTH_HEADERS)), false),
+            (format!("{}\r\n", headers(HEALTH_HEADERS - 1)), false),
+            (format!("X: {}\r\n\r\n", "a".repeat(HEALTH_HEADERS)), false),
+        ] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let request = format!("GET /health HTTP/1.1\r\n{request}");
+            s.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            let read = s.read_to_string(&mut response).await;
+            match answered {
+                true => assert_eq!(response, OK),
+                false => assert!(read.is_err() || response.is_empty(), "{response}"),
+            }
         }
         stop.send_replace(true);
         task.await.unwrap().unwrap();

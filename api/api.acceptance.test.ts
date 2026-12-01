@@ -49188,6 +49188,118 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await refused('no pool there', f.rpc(p), 503, 'MX_REGION_UNAVAILABLE');
     });
   });
+  test('own MX: the recording probe checks its object and makes a commit\'s write, answers only when all of it worked, and leaves nothing', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), lines: Json[] = [];
+      for (const level of ['info', 'warn', 'error'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      // As the mail server makes it: a key of its own, never a message's ID, an object naming its request, and the probes'
+      // one scope.
+      const key = `mx-probe-${Buffer.from(randomBytes(16)).toString('hex')}`, raw = Buffer.from(`Subject: probe\r\n\r\n${key}\r\n`);
+      const p: Json = { op: 'probe', key, size: raw.length, sha256: mxHash(raw) }, body = JSON.stringify(p);
+      const stage = (bytes = raw) => { f.staged.set('staging/' + key, bytes); f.modified.set('staging/' + key, new Date()); f.metadata.set('staging/' + key, { 'commit-sha256': mxHash(body) }); };
+      const probe = (q: Json = p) => f.rpc(q, '@mx-probe');
+      const counters = await import('./src/operator/health/counters.js');
+      await db.query('CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL) ON COMMIT DROP');
+      counters.resetCounters(); t.after(counters.resetCounters);
+      const counted = async () => { await counters.flushCounters(runtime.db); return Object.fromEntries((await db.query("SELECT kind||' '||key AS k, sum(n)::int AS n FROM health_minutes WHERE kind='probe' OR (kind='route' AND key=$1) GROUP BY 1", ['POST ' + mxPath])).rows.map(r => [r.k, r.n])); };
+      // Nothing a commit can write, for this bucket or any other, and nothing metered.
+      const nothing = async (label: string) => {
+        assert.deepEqual(await f.written(), { receipts: 0, holds: 0, ignored: 0, jobs: 0 }, label);
+        assert.equal((await db.query("SELECT count(*)::int AS n FROM mail_ignored_staging WHERE starts_with(ses_message_id,'mx-probe')")).rows[0].n, 0, label);
+        assert.equal(await f.metered(), 0, label);
+      };
+      const refused = async (label: string, reply: Promise<{ status: number; body: Json }>, status: number, code: string) => {
+        const r = await reply;
+        assert.deepEqual([r.status, r.body.error?.code], [status, code], label);
+        await nothing(label);
+      };
+      // A probe's lines: only a failed one has one, of its own, with no request ID.
+      const requests = () => lines.filter(l => l.route === mxPath), probes = () => lines.filter(l => l.event === 'probe');
+      await refused('not stored', probe(), 409, 'MX_OBJECT_MISMATCH');
+      assert.deepEqual([requests().length, probes().length, probes()[0]!.code, 'requestId' in probes()[0]!], [1, 1, 'MX_OBJECT_MISMATCH', false]);
+      stage();
+      // Every success line would be written: none is, for a probe; and probes are counted apart from the route's requests.
+      assert.deepEqual(await counted(), { 'probe MX_OBJECT_MISMATCH': 1 });
+      const random = t.mock.method(Math, 'random', () => 0), seen = requests().length;
+      for (let i = 0; i < 3; i++) assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      random.mock.restore();
+      assert.equal(requests().length, seen);
+      assert.deepEqual(await counted(), { 'probe MX_OBJECT_MISMATCH': 1, 'probe ok': 3 });
+      // Its answer, success or failure, is marked so that the Worker writes no runtime line for it (and takes the mark off);
+      // other answers get theirs.
+      const { mxLane, runtimeLine } = await import('./src/protocol/admission.js');
+      const marked = async (q: Json) => { const raw = JSON.stringify(q), r = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body: raw, headers: mxHeaders(raw, '@mx-probe', f.key) })); return [r.status, r.headers.get('x-bane-probe'), runtimeLine(new Headers(r.headers), r.status, false)]; };
+      assert.deepEqual(await marked(p), [200, '1', false]);
+      assert.deepEqual(await marked({ ...p, key: 'mx-probe-' + 'f'.repeat(32) }), [409, '1', false]);
+      assert.equal(runtimeLine(new Headers(), 503, false), true);
+      const headers = new Headers({ 'x-bane-probe': '1' });
+      runtimeLine(headers, 200, false);
+      assert.equal(headers.get('x-bane-probe'), null);
+      // One lane for every probe, and no host's: a lookup of a host named like it is in another.
+      const probeLane = mxLane('POST', mxPath, new Headers(mxHeaders(body, '@mx-probe', f.key)), f.key), hostBody = JSON.stringify({ op: 'host', host: 'mx-probe' });
+      assert.equal(probeLane, `bane:mx:${mxHash('@mx-probe')}`);
+      for (const host of ['mx-probe', key]) assert.notEqual(mxLane('POST', mxPath, new Headers(mxHeaders(hostBody, host, f.key)), f.key), probeLane);
+      await nothing('probed');
+      // It checked the object as a commit does: in the pool's bucket, with its checksum.
+      const heads = f.sent.filter(s => s.name === 'HeadObjectCommand' && s.input.Key === 'staging/' + key);
+      assert.equal(heads.length, 5);
+      assert.ok(heads.every(h => h.input.Bucket === f.bucket && h.input.ChecksumMode === 'ENABLED'));
+      // An object that isn't the one its request describes.
+      stage(Buffer.from(raw.toString('latin1').replace('probe', 'PROBE'), 'latin1'));
+      await refused('another object of its size', probe(), 409, 'MX_OBJECT_MISMATCH');
+      stage();
+      f.metadata.set('staging/' + key, { 'commit-sha256': mxHash(body + ' ') });
+      await refused('naming another request', probe(), 409, 'MX_OBJECT_MISMATCH');
+      stage();
+      f.unsummed.add('staging/' + key);
+      await refused('stored without a checksum', probe(), 409, 'MX_OBJECT_MISMATCH');
+      f.unsummed.clear();
+      f.s3.onCheck = () => { throw Object.assign(new Error('synthetic'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } }); };
+      await refused('the check fails', probe(), 503, 'MX_OBJECT_UNAVAILABLE');
+      f.s3.onCheck = undefined;
+      // A write that waits on a lock is given up at the commit's lock timeout.
+      const blocker = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
+      await blocker.connect();
+      t.after(() => blocker.end());
+      await blocker.query('BEGIN');
+      await blocker.query('INSERT INTO mail_ignored_staging(bucket,ses_message_id) VALUES($1,$2)', [f.bucket, key]);
+      const started = performance.now(), waited = await probe(), took = performance.now() - started;
+      await blocker.query('ROLLBACK');
+      assert.deepEqual([waited.status, waited.body.error?.code], [503, 'MX_PROBE_WRITE_FAILED']);
+      assert.ok(['55P03', '57014'].includes(probes().at(-1)?.reason), JSON.stringify(probes().at(-1)));
+      assert.ok(took > 3500 && took < 7000, String(took));
+      // The write must happen: a row already there (this fixture's own, uncommitted) is no write of the probe's.
+      await db.query("INSERT INTO mail_ignored_staging(bucket,ses_message_id,created_at) VALUES($1,$2,now()-interval '1 minute')", [f.bucket, key]);
+      const kept = await probe();
+      assert.deepEqual([kept.status, kept.body.error?.code, probes().at(-1)?.reason], [503, 'MX_PROBE_WRITE_FAILED', 'not_written']);
+      assert.equal((await counted())['probe MX_PROBE_WRITE_FAILED'], 2);
+      // The failure's SQLSTATE is counted too.
+      const sqlstates = (await db.query("SELECT key FROM health_minutes WHERE kind='sqlstate' AND key IN ('55P03','57014')")).rows;
+      assert.equal(sqlstates.length, 1, JSON.stringify(sqlstates));
+      await db.query('DELETE FROM mail_ignored_staging WHERE bucket=$1 AND ses_message_id=$2', [f.bucket, key]);
+      await nothing('after failed writes');
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      // Its key: no message's ID, nor anything else; and its size.
+      for (const other of [mxId(), 'mx-probe-', 'mx-probe-1-X', 'MX-PROBE-1', 'mx-probe-1/../x', 'mx-probe-' + 'a'.repeat(65), 'probe', 'staging/' + key]) {
+        f.staged.set('staging/' + other, raw);
+        await refused(JSON.stringify(other), probe({ ...p, key: other }), 422, 'INVALID_REQUEST');
+      }
+      for (const size of [0, 1025]) await refused(`size ${size}`, probe({ ...p, size }), 422, 'INVALID_REQUEST');
+      // Signed for the probes' one scope (not its own key), with this route's key, now.
+      for (const [label, headers] of [['unsigned', { 'content-type': 'application/json' }], ['another key', mxHeaders(body, '@mx-probe', randomUUID())], ['another scope', mxHeaders(body, f.host, f.key)],
+        ['its own key as the scope', mxHeaders(body, key, f.key)], ['61 seconds old', mxHeaders(body, '@mx-probe', f.key, Date.now() - 62_000)]] as [string, Record<string, string>][]) await refused(label, f.post(body, headers), 403, 'PROTOCOL_DENIED');
+      const on = runtime.config.mxInbound;
+      runtime.config.mxInbound = undefined; await refused('off', probe(), 403, 'PROTOCOL_DENIED');
+      runtime.config.mxInbound = { ...on!, region: 'eu-south-2' }; await refused('no pool there', probe(), 503, 'MX_REGION_UNAVAILABLE');
+      runtime.config.mxInbound = on;
+      // Beside real mail it changes nothing of it.
+      const to = `inbox@${f.host}`, m = f.stage(mxMessage(to), [to]);
+      assert.deepEqual(await f.rpc(m), { status: 200, body: { recorded: 1, queued: 1 } });
+      const written = await f.written();
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      assert.deepEqual(await f.written(), written);
+    });
+  });
   test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;
@@ -49417,6 +49529,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await f.inboxes(p.id)).length, 3);
       assert.equal(raw, mxReceived(p.id) + body, 'Only the Bcc field the sender left in is removed.');
       for (const address of [blind, copied]) assert.ok(!raw.includes(address), address);
+    });
+  });
+  test('the staging sweep lists past our own mail server\'s objects and still finds the orphans on both sides of them', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const { S3Client } = await import('@aws-sdk/client-s3'), { stagingJobs } = await import('./src/mailbox/ingest/staging.js'), { JobDeferred } = await import('./src/core/jobs.js');
+      const wid = runtime.config.workspaceId, old = new Date(Date.now() - 2 * 3600_000);
+      const bucket = 'fixture-pool-' + unique('b'), topic = `arn:aws:sns:${REGION}:111122223333:nightmail-inbound`;
+      const poolRuntime = { ...runtime, config: { ...runtime.config, multiTenant: true, aws: { accessKeyId: 'synthetic-fixture', secretAccessKey: 'synthetic-fixture' } } };
+      await db.query('CREATE TEMP TABLE provider_pool_regions (LIKE public.provider_pool_regions INCLUDING ALL) ON COMMIT DROP');
+      await db.query("INSERT INTO provider_pool_regions(region,aws_account_id,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,'111122223333','ready',$2,$3)", [REGION, bucket, topic]);
+      // Orphans just before and just after our own range (staging/mx-…), and 3000 of our probes and messages in it.
+      const orphans = ['lzz-orphan', 'mw-orphan', 'mx', 'my-orphan', 'n0-orphan'];
+      const own = [...Array.from({ length: 2990 }, () => 'mx-probe-' + Buffer.from(randomBytes(16)).toString('hex')), ...Array.from({ length: 10 }, () => mxId())];
+      const keys = [...orphans, ...own].map(k => 'staging/' + k).sort();
+      const listed: (string | undefined)[] = [];
+      // As S3 lists: in key order, after StartAfter, at most MaxKeys.
+      t.mock.method(S3Client.prototype, 'send', async (cmd: any) => {
+        if (cmd.constructor.name !== 'ListObjectsV2Command') return {};
+        listed.push(cmd.input.StartAfter);
+        const after = keys.filter(k => k.startsWith(cmd.input.Prefix) && (!cmd.input.StartAfter || k > cmd.input.StartAfter));
+        return { Contents: after.slice(0, cmd.input.MaxKeys).map(Key => ({ Key, ETag: '"e"', LastModified: old })), IsTruncated: after.length > cmd.input.MaxKeys };
+      });
+      // The partition from l to q, run as the runner does: again after each deferral.
+      let payload: Json = { bucket, topic, shared: true, partition: 12, started: Date.now() };
+      for (let turn = 0; ; turn++) {
+        assert.ok(turn < 20);
+        try { await stagingJobs['mailbox.sweepStaging']!(poolRuntime, payload, { id: 'sweep-own', attempts: 1, workspaceId: wid }); break; }
+        catch (e) { if (!(e instanceof JobDeferred)) throw e; payload = (e as unknown as { payload: Json }).payload; }
+      }
+      const queued = (await db.query("SELECT payload->>'mid' AS mid FROM jobs WHERE type='mailbox.recoverStaging' AND payload->>'bucket'=$1 ORDER BY 1", [bucket])).rows.map(r => r.mid);
+      assert.deepEqual(queued, orphans);
+      // One page into our range at most, then past it.
+      assert.ok(listed.length <= 3, JSON.stringify(listed));
+      assert.ok(listed.includes('staging/mx-~'), JSON.stringify(listed));
     });
   });
   test('shared-pool staging redrive retires unattributed objects once, skips SES setup probe, and keeps mail_ignored_staging 5 days', async t => {

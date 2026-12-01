@@ -20,7 +20,7 @@ import { authenticate, registerAuth, requireReceivingConsent } from './auth/keys
 import { withRegionSettings } from './ses/region-state.js';
 import { countEnqueued } from './core/jobs.js';
 import { noticeResponse, noticeText, retiringOperations } from './docs/deprecation.js';
-import { countRequest } from './operator/health/counters.js';
+import { countProbe, countRequest } from './operator/health/counters.js';
 import { SLOW_REQUEST_MS } from './log.js';
 import { authenticatedCreates } from './core/idempotency.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
@@ -259,6 +259,12 @@ function logRequest(c: Ctx, durationMs: number, retiringRoutes: ReadonlyMap<stri
   const noticeDay = notice ? new Date().toISOString().slice(0, 10) : undefined;
   if (notice && noticeDay) noticeResponse(c, notice, workspace || c.get('rateLimitedWorkspace'), noticeDay);
   const activeMs = Math.max(0, durationMs - (c.get('pollWaitMs') ?? 0));
+  if (c.get('probe')) {
+    countProbe({ status, durationMs: activeMs, code, databaseCode: failure?.databaseCode });
+    if (status < 400) return;
+    log(status >= 500 ? 'error' : 'warn', { event: 'probe', route, method: c.req.method, status, durationMs, code, reason: failure?.reason, databaseCode: failure?.databaseCode });
+    return;
+  }
   countRequest({ route, method: c.req.method, status, durationMs: activeMs, workspace: workspace || undefined, code, databaseCode: failure?.databaseCode });
   log(status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info', {
     event: 'request', requestId: c.get('requestId'), route, method: c.req.method, status, durationMs, slow: durationMs >= SLOW_REQUEST_MS || undefined,
