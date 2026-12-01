@@ -32,6 +32,7 @@ const values = z.object({
   // Off by default; off, a domain added then receives through Amazon SES as before (enrollment paused), and one added while
   // it was on keeps our hostname and keeps receiving there. A domain never changes where it points because of this.
   NIGHTMAIL_RECEIVING_MX_HOST: optional(z.string().trim().toLowerCase().max(240).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/)),
+  NIGHTMAIL_MX_STAGING_RETENTION: z.enum(['on', 'off']).default('off'),
   NIGHTMAIL_RECEIVING_MX: z.enum(['on', 'off']).default('off'),
   // The SNS topic our own inbound mail server's hosts report through (src/operator/health/mx.ts): its exact ARN, or empty.
   NIGHTMAIL_MX_HEALTH_TOPIC: optional(z.string().regex(/^arn:aws:sns:[a-z]{2}(?:-[a-z]+)+-\d:\d{12}:[A-Za-z0-9_-]{1,256}$/)),
@@ -329,7 +330,7 @@ const featureSettings = {
   domainConnect: ['DOMAIN_CONNECT_PRIVATE_KEY', 'DOMAIN_CONNECT_KEY_ID'],
   analyticsPush: ['ANALYTICS_PUSH_URL', 'ANALYTICS_PUSH_SECRET'],
   mailGateway: ['MAILGW_API_TOKEN', 'MAILGW_PUBLIC_DOMAIN'], mxInbound: ['MX_INBOUND_TOKEN', 'NIGHTMAIL_MX_INBOUND_REGION'], receivingMx: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'],
-  mxHealth: ['NIGHTMAIL_MX_HEALTH_TOPIC'],
+  mxHealth: ['NIGHTMAIL_MX_HEALTH_TOPIC'], mxStagingRetention: ['NIGHTMAIL_MX_STAGING_RETENTION'],
   stripe: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_AUTOMATIC_TAX', 'STRIPE_API_BASE'],
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
@@ -375,6 +376,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     ignored.add('receivingMx');
     log('error', { code: 'RECEIVING_MX_IGNORED', reason: 'unsupported', settings: featureSettings.receivingMx });
   }
+  let protectIgnoredKeys = false;
   let parsed = values.safeParse(raw);
   if (!parsed.success) {
     const invalid = new Set(parsed.error.issues.map(issue => issue.path[0]));
@@ -386,6 +388,8 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
         if (feature === 'builtinDomains') raw.NIGHTMAIL_BUILTIN_SEND_SCOPE = 'members';
         if (feature === 'listHygiene') raw.NIGHTMAIL_HYGIENE_LISTS = 'off';
         if (feature === 'dnsHygiene') raw.NIGHTMAIL_HYGIENE_DNS = 'off';
+        // An ambiguous lifecycle setting must not shorten retention of ignored staging keys.
+        if (feature === 'mxStagingRetention') protectIgnoredKeys = true;
         if (feature === 'placementShadow') raw.NIGHTMAIL_PLACEMENT_SHADOW = 'false';
       }
     }
@@ -492,6 +496,8 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   return {
     // Retained internal storage namespace, not an installation setting or browser-provided tenant ID.
     workspaceId: 'default', multiTenant: v.MULTI_TENANT === 'true', authSecret: v.NIGHTMAIL_ROOT_SECRET, previousAuthSecret: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET,mailGatewayToken:v.MAILGW_API_TOKEN,
+    mxStagingRetention: v.MULTI_TENANT !== 'true' ? undefined : protectIgnoredKeys ? 'protect' :
+      v.NIGHTMAIL_MX_STAGING_RETENTION === 'on' ? 'on' : undefined,
     mxInbound, receivingMx: RECEIVING_MX_SUPPORTED && receivingMxOn && mxInbound ? v.NIGHTMAIL_RECEIVING_MX_HOST : undefined,
     mxHealthTopic: v.MULTI_TENANT === 'true' ? v.NIGHTMAIL_MX_HEALTH_TOPIC : undefined,
     mailServers: v.MAILGW_API_TOKEN ? mailServerHosts(v.MAILGW_PUBLIC_DOMAIN ?? url.hostname) : undefined,

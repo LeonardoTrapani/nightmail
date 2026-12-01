@@ -86,6 +86,8 @@ export interface Config {
   authSecret: string;
   mailGatewayToken?:string;
   /** Our own inbound mail server (src/protocol/mx.ts), hosted only; absent while it is off. */
+  /** Invalid configuration retains keys longer but does not accept the extended bucket policy. */
+  mxStagingRetention?: 'on' | 'protect';
   mxInbound?: { token: string; region: string };
   /** While NIGHTMAIL_RECEIVING_MX is on (and mxInbound is set): the one hostname a domain added now points its MX record at. */
   receivingMx?: string;

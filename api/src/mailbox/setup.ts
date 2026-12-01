@@ -15,7 +15,7 @@ import { checkMx } from './dns.js';
 import { copyWorkspaceRaw } from './mime.js';
 import { getRegionSettings } from '../ses/region-state.js';
 import { awsError, canonical, feedbackUrl, policyReady, POOL_INSTALLATION, setupResources } from '../ses/setup.js';
-import { bucketPolicy, copiedMailExpiryRules, deliveryPolicy, inboundPolicy, lifecycleRules, publicAccessBlock, receiptRule, redrivePolicy, STAGING_PREFIX } from '../mail-controls.js';
+import { bucketPolicy, copiedMailExpiryRules, deliveryPolicy, inboundPolicy, lifecycleRules, productionMxBucket, publicAccessBlock, receiptRule, redrivePolicy, STAGING_PREFIX } from '../mail-controls.js';
 import { platformCredentials, workspaceConnection, workspaceCredentials,type ReadyConnection } from '../ses/byo/credentials.js';
 import { activateReceiving, claimReceivable, connectionReady, hostEnabled, hostRoutesSql, noteReconcileFailure, selfHostedFrom } from '../core/states.js';
 
@@ -201,13 +201,15 @@ async function poolRead<T>(resource:string,work:()=>Promise<T>) {
 function jsonMatches(value:string|undefined,want:unknown) {
   try {return !!value && canonical(JSON.parse(value))===canonical(want);} catch {return false;}
 }
-export function poolLifecycleMatches(bucket:string,actual:LifecycleRule[]|undefined) {
+export function poolLifecycleMatches(bucket:string,actual:LifecycleRule[]|undefined,mxRetention=false) {
   // S3 may return an empty Filter instead of Prefix:"", and the SDK returns a Date rather than its wire timestamp.
   const rules=actual?.map(r=>({...r,...(r.Filter && !Object.keys(r.Filter).length?{Filter:{Prefix:''}}:{}),
     ...(r.Expiration?.Date instanceof Date?{Expiration:{...r.Expiration,Date:r.Expiration.Date.toJSON()?.replace(/\.000Z$/,'Z')??null}}:{})}));
   const oldRules=lifecycleRules(true);
   if (!bucket.startsWith('nightmail-')) return canonical(rules)===canonical(oldRules);
-  const renamed=oldRules.map(r=>({...r,ID:r.ID.replace(/^bane-/,'nightmail-')}));
+  // Before the S3 apply, the updated verifier/retention worker must also accept the exact old rules.
+  const sixDays=mxRetention && bucket===productionMxBucket && rules?.some(r=>r.ID==='nightmail-staging' && r.Expiration?.Days===6);
+  const renamed=(sixDays?lifecycleRules(true,6):oldRules).map(r=>({...r,ID:r.ID.replace(/^bane-/,'nightmail-')}));
   const mirrors=renamed.flatMap(r=>'Tag' in r.Filter?[{...r,ID:r.ID+'-renamed-tag',Filter:{Tag:{...r.Filter.Tag,Key:'nightmail-kind'}}}]:[]);
   return canonical(rules)===canonical([...renamed,...mirrors,...copiedMailExpiryRules(bucket)]);
 }
@@ -219,7 +221,7 @@ async function verifyPoolRegion(runtime:Runtime,region:string,account:string,sig
   const block=await poolRead(`${bucket} PublicAccessBlock`,()=>s3.send(new sdk.s3.GetPublicAccessBlockCommand(b),opts));
   if (canonical(block.PublicAccessBlockConfiguration)!==canonical(publicAccessBlock)) throw receivingDrift(`${bucket} PublicAccessBlock`);
   const lifecycle=await poolRead(`${bucket} LifecycleConfiguration`,()=>s3.send(new sdk.s3.GetBucketLifecycleConfigurationCommand(b),opts));
-  if (!poolLifecycleMatches(bucket,lifecycle.Rules)) throw receivingDrift(`${bucket} LifecycleConfiguration`);
+  if (!poolLifecycleMatches(bucket,lifecycle.Rules,runtime.config.mxStagingRetention==='on')) throw receivingDrift(`${bucket} LifecycleConfiguration`);
   const {Attributes:a}=await poolRead(topicArn,()=>sns.send(new sdk.sns.GetTopicAttributesCommand({TopicArn:topicArn}),opts));
   if (a?.Owner!==account || a.TopicArn!==topicArn || !policyReady(a.Policy,inboundPolicy(topicArn,region,account,rulePrefix))) throw receivingDrift(`${topicArn} Policy`);
   if (!jsonMatches(a.DeliveryPolicy,deliveryPolicy)) throw receivingDrift(`${topicArn} DeliveryPolicy`);

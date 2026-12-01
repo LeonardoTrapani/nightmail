@@ -5,10 +5,11 @@ export const publicAccessBlock = { BlockPublicAcls: true, IgnorePublicAcls: true
 export const deliveryPolicy = {http:{defaultHealthyRetryPolicy:{minDelayTarget:20,maxDelayTarget:120,numRetries:30,numNoDelayRetries:0,numMinDelayRetries:2,numMaxDelayRetries:24,backoffFunction:'exponential'},disableSubscriptionOverrides:true}};
 export const redrivePolicy = (region:string,account:string,prefix:'bane'|'nightmail'='bane') => ({deadLetterTargetArn:`arn:aws:sqs:${region}:${account}:${prefix}-inbound-dead-letters`});
 
-export function lifecycleRules(pool:boolean) {
+export const productionMxBucket = 'nightmail-009882681002-mail-us-east-2';
+export function lifecycleRules(pool:boolean, stagingDays: 3 | 6 = 3) {
   const expire = (ID:string, Filter:{Prefix:string}|{Tag:{Key:string;Value:string}}, Days:number) => ({ ID, Status:'Enabled' as const, Filter, Expiration:{Days} });
   const kind = (Value:string) => ({Tag:{Key:'bane-kind',Value}});
-  return [expire('bane-staging',{Prefix:STAGING_PREFIX},3), expire('bane-unattributed',{Prefix:'quarantine/'},30),
+  return [expire('bane-staging',{Prefix:STAGING_PREFIX},stagingDays), expire('bane-unattributed',{Prefix:'quarantine/'},30),
     expire('bane-unreferenced-upload',kind('orphan'),1), expire('bane-raw-retention',kind('raw'),90), expire('bane-legacy-raw',{Prefix:'raw/'},90),
     ...(!pool ? [expire('bane-legacy-downloads',kind('legacy-raw'),1)] : []),
     {ID:'bane-abort-uploads',Status:'Enabled' as const,Filter:{Prefix:''},AbortIncompleteMultipartUpload:{DaysAfterInitiation:1}}];
@@ -17,7 +18,7 @@ export function lifecycleRules(pool:boolean) {
 // CopyObject reset LastModified during the production Ohio bucket migration. These tagged
 // copies keep their original expiry dates. The writer and verifier must agree on the exact list.
 export function copiedMailExpiryRules(bucket:string) {
-  if (bucket!=='nightmail-009882681002-mail-us-east-2') return [];
+  if (bucket!==productionMxBucket) return [];
   return ['2026-11-16','2026-11-17','2026-11-18','2026-11-19','2026-12-12','2026-12-15','2026-12-16','2027-02-10'].map(date=>({
     ID:`nightmail-copy-expiry-${date}`,Status:'Enabled' as const,
     Filter:{Tag:{Key:'nightmail-copy-expiry',Value:date}},Expiration:{Date:`${date}T00:00:00Z`},

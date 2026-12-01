@@ -45162,6 +45162,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const base=[...retention,...retention.flatMap(r=>'Tag' in r.Filter?[{...r,ID:r.ID+'-renamed-tag',Filter:{Tag:{...r.Filter.Tag,Key:'nightmail-kind'}}}]:[])];
     const copies=copiedMailExpiryRules(prod).map(r=>({...r,Expiration:{Date:new Date(r.Expiration.Date)}}));
     assert.equal(copies.length,8);assert.ok(poolLifecycleMatches(prod,[...copies,...base].reverse()));
+    const {loadConfig}=await import(`./src/config.js?mx-retention=${randomUUID()}`) as typeof import('./src/config.js');
+    const config={PUBLIC_URL:'https://fixture.invalid',NIGHTMAIL_ROOT_SECRET:'fixture-'.repeat(5),ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',MULTI_TENANT:'true'};
+    assert.equal(loadConfig(config).mxStagingRetention,undefined);
+    assert.equal(loadConfig({...config,NIGHTMAIL_MX_STAGING_RETENTION:'on'}).mxStagingRetention,'on');
+    assert.equal(loadConfig({...config,NIGHTMAIL_MX_STAGING_RETENTION:'typo'}).mxStagingRetention,'protect');
+    assert.equal(loadConfig({...config,MULTI_TENANT:'false',NIGHTMAIL_MX_STAGING_RETENTION:''}).mxStagingRetention,undefined);
+    const six=base.map(r=>r.ID==='nightmail-staging'?{...r,Expiration:{Days:6}}:r);
+    assert.ok(poolLifecycleMatches(prod,[...base,...copies],true));
+    assert.ok(poolLifecycleMatches(prod,[...six,...copies],true));
+    assert.ok(!poolLifecycleMatches(prod,[...six,...copies]));
+    assert.ok(!poolLifecycleMatches(dev,six,true));
+    assert.ok(!poolLifecycleMatches(prod,[...six,...copies.slice(1)],true));
     assert.ok(poolLifecycleMatches(dev,base));assert.ok(!poolLifecycleMatches(dev,[...base,...copies]));
     assert.ok(!poolLifecycleMatches(prod,[...base,...copies.slice(1)]),'a missing expiry is drift');
     const [first,...rest]=copies,other={...first!,Expiration:{Date:new Date(first!.Expiration.Date.getTime()+86400_000)}};
@@ -52720,6 +52732,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await pruneMailboxEvents(runtime);
       const left = (await db.query("SELECT ses_message_id FROM mail_ignored_staging WHERE bucket=$1 ORDER BY ses_message_id", [poolBucket])).rows.map(r => r.ses_message_id);
       assert.deepEqual(left, ['keep-4d', 'redrive-orphan-1']);
+      // The longer policy applies to this one pool; simultaneous rows in another bucket still expire at five days.
+      const { productionMxBucket } = await import('./src/mail-controls.js');
+      const sixDays = unique('six-days'), nineDays = unique('nine-days');
+      await db.query(`INSERT INTO mail_ignored_staging(bucket,ses_message_id,created_at) VALUES
+        ($1,$3,now()-interval '6 days'),($1,$4,now()-interval '9 days'),($2,$3,now()-interval '6 days')`,
+        [productionMxBucket, poolBucket, sixDays, nineDays]);
+      await pruneMailboxEvents({ ...poolRuntime, config: { ...poolRuntime.config, mxStagingRetention: 'on' } });
+      const retained = await db.query('SELECT bucket, ses_message_id FROM mail_ignored_staging WHERE bucket IN ($1,$2) AND ses_message_id IN ($3,$4)',
+        [productionMxBucket, poolBucket, sixDays, nineDays]);
+      assert.deepEqual(retained.rows, [{ bucket: productionMxBucket, ses_message_id: sixDays }]);
     });
   });
 
