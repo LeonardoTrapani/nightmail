@@ -16,11 +16,12 @@ async function selfSignedPem(key:import('node:crypto').KeyObject) {
 }
 
 // Offline IAM evaluation of checked-in identity policies: wildcard ARNs (* any run, ? exactly one
-// character), the condition operators these documents use, and explicit Deny. No AWS call.
+// character), the condition operators these documents use, and explicit Deny. No AWS call. As in IAM, action names
+// match in any case and condition values only in their own.
 type IamStatement={Effect:string;Action?:string|string[];NotAction?:string|string[];Resource?:string|string[];NotResource?:string|string[];Condition?:Record<string,Record<string,string|string[]>>};
 function iamAllows(statements:IamStatement[],action:string,resource:string,context:Record<string,string|string[]>) {
-  const like=(pattern:string,value:string)=>new RegExp('^'+pattern.replace(/[.+^${}()|[\]\\]/g,'\\$&').replaceAll('*','.*').replaceAll('?','.')+'$','is').test(value);
-  const matches=(list:string|string[]|undefined,not:string|string[]|undefined,value:string)=>list!==undefined ? [list].flat().some(p=>like(p,value)) : not!==undefined && ![not].flat().some(p=>like(p,value));
+  const like=(pattern:string,value:string,flags='s')=>new RegExp('^'+pattern.replace(/[.+^${}()|[\]\\]/g,'\\$&').replaceAll('*','.*').replaceAll('?','.')+'$',flags).test(value);
+  const matches=(list:string|string[]|undefined,not:string|string[]|undefined,value:string)=>list!==undefined ? [list].flat().some(p=>like(p,value,'is')) : not!==undefined && ![not].flat().some(p=>like(p,value,'is'));
   const condition=(op:string,key:string,want:string|string[])=>{
     // A policy variable (${aws:ResourceTag/x}) stands for that key's value in the same request.
     const have=context[key],values=have===undefined?[]:[have].flat(),wanted=[want].flat().map(w=>{const v=/^\$\{([^}]+)\}$/.exec(w)?.[1];return v===undefined?w:String(context[v]??'');});
@@ -28,6 +29,7 @@ function iamAllows(statements:IamStatement[],action:string,resource:string,conte
       case 'StringEquals':case 'Bool':case 'ArnEquals':return values.length>0 && values.some(v=>wanted.includes(v));
       case 'StringLike':case 'ArnLike':return values.length>0 && values.some(v=>wanted.some(w=>like(w,v)));
       case 'StringNotEquals':return !values.some(v=>wanted.includes(v));
+      case 'StringNotLike':return !values.some(v=>wanted.some(w=>like(w,v)));
       case 'StringNotEqualsIfExists':return !values.length || !values.some(v=>wanted.includes(v));
       case 'ForAnyValue:StringLike':return values.some(v=>wanted.some(w=>like(w,v)));
       case 'ForAllValues:StringLike':return values.every(v=>wanted.some(w=>like(w,v)));
@@ -53685,6 +53687,63 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
     }
     assert.ok(checked>=50*templates.length,'Every purpose contributes its calls.');
+  });
+
+  test('runtime IAM: a name can be created again while IAM still sees the removed identity\'s tags, and nothing else about tagging is wider',async()=>{
+    const {render}=await import(new URL('../infra/aws-shared/runtime-policies.mjs',import.meta.url).href);
+    const matched=(op:string,have:string)=>iamAllows([{Effect:'Allow',Action:'ses:GetAccount',Resource:'*',Condition:{[op]:{'aws:RequestTag/x':'abc'}}}],'SES:getaccount','*',{'aws:RequestTag/x':have});
+    assert.deepEqual(['StringEquals','StringLike','StringNotEquals','StringNotLike'].map(op=>[matched(op,'abc'),matched(op,'ABC')]),[[true,false],[true,false],[false,true],[false,true]],'The evaluator compares condition values as IAM does, in their own case.');
+    const account='905840579680',documents=Object.values(render('--fresh',{account,origin:'https://dev.bane.mx'}));
+    const boundary=JSON.parse((await readFile(new URL('../infra/aws-shared/runtime-boundary-policy.json',import.meta.url),'utf8')).replaceAll('YOUR_AWS_ACCOUNT_ID',account)).Statement as IamStatement[];
+    // As checked in, and as the nightmail-runtime user's policies are rendered (infra/pulumi/nightmail-dev.ts prepareRuntime).
+    // The checked-in boundary names the bane: tags only, so it bounds that rendering alone.
+    const renamed=(json:string)=>json.replaceAll('bane-','nightmail-').replaceAll('bane:','nightmail:').replaceAll('"bane"','"nightmail"').replaceAll('/Bane-','/Nightmail-');
+    for(const [prefix,json,bounds] of [['bane',JSON.stringify(documents),[boundary]],['nightmail',renamed(JSON.stringify(documents)),[]]] as [string,string,IamStatement[][]][]) {
+      const granted=(JSON.parse(json) as {Statement:IamStatement[]}[]).flatMap(d=>d.Statement);
+      const keys=['owner','installation-id','purpose','domain-claim'],claim=randomUUID(),earlier=randomUUID();
+      const own=(token:string)=>({owner:prefix,'installation-id':`${prefix}:pool`,purpose:'domain-identity','domain-claim':token}) as Record<string,string>;
+      const without=(tags:Record<string,string>,key:string)=>Object.fromEntries(Object.entries(tags).filter(([k])=>k!==key));
+      // Refusals are the user's own policies', without counting on its permissions boundary; what is allowed must pass both.
+      const allows=(action:string,request:Record<string,string>,resource:Record<string,string>,{region='us-east-2',name='identity/example.com',owner=account,by=[granted]}={})=>{
+        const context={'aws:RequestedRegion':region,'aws:TagKeys':Object.keys(request).map(k=>`${prefix}:${k}`),
+          ...Object.fromEntries(Object.entries(request).map(([k,v])=>[`aws:RequestTag/${prefix}:${k}`,v])),...Object.fromEntries(Object.entries(resource).map(([k,v])=>[`aws:ResourceTag/${prefix}:${k}`,v]))};
+        return by.every(statements=>iamAllows(statements,action,`arn:aws:ses:${region}:${owner}:${name}`,context));
+      };
+      // A tagged create is authorized as both actions.
+      const create=(request:Record<string,string>,resource:Record<string,string>,where={})=>['ses:CreateEmailIdentity','ses:TagResource'].every(action=>allows(action,request,resource,where));
+      for(const region of ['us-east-1','us-east-2']){
+        assert.ok(create(own(claim),own(claim),{region,by:[granted,...bounds]}),`${prefix} ${region}: a new name`);
+        assert.ok(create(own(claim),own(earlier),{region,by:[granted,...bounds]}),`${prefix} ${region}: a name removed moments ago, still seen with its earlier claim`);
+      }
+      const wrong:Record<string,string>[]=[{owner:'other-system'},{'installation-id':`${prefix}:other`},{purpose:'workspace-tenant'},{purpose:'builtin-domains'}],malformed=['','claim',claim+'0',claim.replace(/-4/,'-1'),claim.replaceAll('-','')];
+      const refused:[string,Record<string,string>,Record<string,string>][]=[
+        // What a request may write.
+        ...wrong.map(tag=>[`request ${JSON.stringify(tag)}`,{...own(claim),...tag},own(earlier)] as [string,Record<string,string>,Record<string,string>]),
+        ...malformed.map(token=>[`request claim "${token}"`,own(token),own(earlier)] as [string,Record<string,string>,Record<string,string>]),
+        ...keys.map(key=>[`request without ${key}`,without(own(claim),key),own(earlier)] as [string,Record<string,string>,Record<string,string>]),
+        ['a fifth tag',{...own(claim),extra:'1'},own(earlier)],
+      ];
+      const foreign:[string,Record<string,string>][]=[
+        // What an identity must already carry to be tagged at all: the pool's own tags, whatever its claim.
+        ['untagged',{}],...wrong.map(tag=>[JSON.stringify(tag),{...own(earlier),...tag}] as [string,Record<string,string>]),
+        ...malformed.map(token=>[`claim "${token}"`,own(token)] as [string,Record<string,string>]),...keys.map(key=>[`no ${key}`,without(own(earlier),key)] as [string,Record<string,string>]),
+      ];
+      for(const region of ['us-east-1','us-east-2']){
+        for(const [label,request,resource] of refused){
+          assert.equal(create(request,resource,{region}),false,`${prefix} ${region} create: ${label}`);
+          assert.equal(allows('ses:TagResource',request,resource,{region}),false,`${prefix} ${region} tag: ${label}`);
+          assert.equal(allows('ses:CreateEmailIdentity',request,{},{region}),false,`${prefix} ${region} create a new name: ${label}`);
+        }
+        for(const [label,resource] of foreign)assert.equal(allows('ses:TagResource',own(claim),resource,{region}),false,`${prefix} ${region} tag an identity: ${label}`);
+        assert.equal(allows('ses:UntagResource',own(claim),own(claim),{region}),false,'Tags are never removed.');
+        for(const name of ['identity/someone@example.com',`configuration-set/${prefix}-transactional`])assert.equal(allows('ses:TagResource',own(claim),own(earlier),{region,name}),false,name);
+        assert.equal(allows('ses:TagResource',own(claim),own(earlier),{region,owner:'438095551154'}),false,'another account');
+      }
+      assert.equal(allows('ses:TagResource',own(claim),own(earlier),{region:'eu-west-1'}),false,'another region');
+      // Neither rendering reaches an identity tagged for the other.
+      const other=prefix==='bane'?'nightmail':'bane',crossed=Object.fromEntries(Object.entries(own(earlier)).map(([k,v])=>[`aws:ResourceTag/${other}:${k}`,v]));
+      assert.equal(iamAllows(granted,'ses:TagResource',`arn:aws:ses:us-east-2:${account}:identity/example.com`,{'aws:RequestedRegion':'us-east-2','aws:TagKeys':keys.map(k=>`${prefix}:${k}`),...Object.fromEntries(Object.entries(own(claim)).map(([k,v])=>[`aws:RequestTag/${prefix}:${k}`,v])),...crossed}),false,'tagged for the other rendering');
+    }
   });
 
   test('inbound IAM confines receiving storage and BYO sending cannot use another installation\'s identities',async()=>{

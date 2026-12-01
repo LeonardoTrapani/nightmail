@@ -47,8 +47,8 @@
     {
       "Effect": "Allow", "Action": "ses:TagResource", "Resource": ["arn:aws:ses:us-east-1:YOUR_AWS_ACCOUNT_ID:identity/?*.??*", "arn:aws:ses:us-east-2:YOUR_AWS_ACCOUNT_ID:identity/?*.??*"],
       "Condition": {
-        "StringLike": {"aws:ResourceTag/bane:domain-claim": "????????-????-4???-????-????????????"},
-        "StringEquals": {"aws:RequestTag/bane:domain-claim": "${aws:ResourceTag/bane:domain-claim}", "aws:ResourceTag/bane:owner": "bane", "aws:ResourceTag/bane:installation-id": "bane:pool", "aws:ResourceTag/bane:purpose": "domain-identity", "aws:RequestTag/bane:owner": "bane", "aws:RequestTag/bane:installation-id": "bane:pool", "aws:RequestTag/bane:purpose": "domain-identity"},
+        "StringLike": {"aws:ResourceTag/bane:domain-claim": "????????-????-4???-????-????????????", "aws:RequestTag/bane:domain-claim": "????????-????-4???-????-????????????"},
+        "StringEquals": {"aws:ResourceTag/bane:owner": "bane", "aws:ResourceTag/bane:installation-id": "bane:pool", "aws:ResourceTag/bane:purpose": "domain-identity", "aws:RequestTag/bane:owner": "bane", "aws:RequestTag/bane:installation-id": "bane:pool", "aws:RequestTag/bane:purpose": "domain-identity"},
         "ForAllValues:StringEquals": {"aws:TagKeys": ["bane:domain-claim", "bane:owner", "bane:installation-id", "bane:purpose"]}
       }
     },
