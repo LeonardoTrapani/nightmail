@@ -49257,7 +49257,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       f.s3.onCheck = () => { throw Object.assign(new Error('synthetic'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } }); };
       await refused('the check fails', probe(), 503, 'MX_OBJECT_UNAVAILABLE');
       f.s3.onCheck = undefined;
-      // A write that waits on a lock is given up at the commit's lock timeout.
+      // The write gets only the remaining three-second probe budget.
       const blocker = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
       await blocker.connect();
       t.after(() => blocker.end());
@@ -49267,7 +49267,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await blocker.query('ROLLBACK');
       assert.deepEqual([waited.status, waited.body.error?.code], [503, 'MX_PROBE_WRITE_FAILED']);
       assert.ok(['55P03', '57014'].includes(probes().at(-1)?.reason), JSON.stringify(probes().at(-1)));
-      assert.ok(took > 3500 && took < 7000, String(took));
+      assert.ok(took > 2000 && took < 4000, String(took));
       // The write must happen: a row already there (this fixture's own, uncommitted) is no write of the probe's.
       await db.query("INSERT INTO mail_ignored_staging(bucket,ses_message_id,created_at) VALUES($1,$2,now()-interval '1 minute')", [f.bucket, key]);
       const kept = await probe();
@@ -49298,6 +49298,111 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const written = await f.written();
       assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
       assert.deepEqual(await f.written(), written);
+    });
+  });
+  test('own MX: the recording probe bounds its pool lookup before reading the region', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const { drizzle } = await import('drizzle-orm/node-postgres');
+      const f = await mxFixture(t, runtime, db, fetch);
+      const pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 1 });
+      const observer = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
+      await observer.connect();
+      const gate = 'probe_fixture_' + Buffer.from(randomBytes(8)).toString('hex');
+      await observer.query(`CREATE TABLE ${gate}(n int)`);
+      t.after(async () => {
+        try {
+          await observer.query('ROLLBACK'); await pool.end(); // also drops the session's dependent temporary view
+          await observer.query(`DROP TABLE ${gate}`);
+        } finally { await observer.end(); }
+      });
+      await observer.query(`INSERT INTO ${gate} VALUES(1)`);
+      const row = (await db.query('SELECT to_jsonb(p) AS value FROM provider_pool_regions p WHERE region=$1', [f.region])).rows[0].value;
+      const setup = await pool.connect();
+      const pid = (await setup.query('SELECT pg_backend_pid() AS id')).rows[0].id;
+      try {
+        await setup.query('CREATE TEMP TABLE sample AS SELECT * FROM public.provider_pool_regions WITH NO DATA');
+        await setup.query('INSERT INTO sample SELECT * FROM jsonb_populate_record(NULL::public.provider_pool_regions,$1::jsonb)', [JSON.stringify(row)]);
+        // No contention in the fail-first control. PostgreSQL exposes the synthetic region only to a lookup
+        // which has already installed both timeouts. A late timeout on just the writer cannot pass it.
+        await setup.query(`CREATE TEMP VIEW provider_pool_regions AS SELECT p.* FROM sample p CROSS JOIN ${gate}
+          WHERE (SELECT count(*) FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout') AND setting::int BETWEEN 1 AND 3000)=2`);
+      } finally { setup.release(); }
+      runtime.db = drizzle(pool);
+      const key = 'mx-probe-' + Buffer.from(randomBytes(8)).toString('hex'), bytes = Buffer.from(key);
+      const body = JSON.stringify({ op: 'probe', key, size: bytes.length, sha256: mxHash(bytes) });
+      f.staged.set('staging/' + key, bytes); f.metadata.set('staging/' + key, { 'commit-sha256': mxHash(body) });
+      const probe = (signal?: AbortSignal) => f.post(body, mxHeaders(body, '@mx-probe', f.key), { signal });
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } }, 'Postgres must see both budgets on the region lookup');
+      assert.equal((await observer.query('SELECT FROM mail_ignored_staging WHERE ses_message_id=$1', [key])).rowCount, 0);
+      // A cancelled waiter hands back the same unused checkout without running the lookup.
+      const held = await pool.connect(), caller = new AbortController();
+      const lateQueries = t.mock.method(held, 'query');
+      let returned = false;
+      const release = () => { if (!returned) { returned = true; held.release(); } };
+      const rescue = setTimeout(release, 1500);
+      try {
+        const waiting = probe(caller.signal);
+        for (let n = 0; n < 100 && pool.waitingCount === 0; n++) await new Promise(r => setTimeout(r, 5));
+        assert.equal(pool.waitingCount, 1);
+        caller.abort(); assert.equal((await waiting).status, 503);
+        assert.equal(returned, false, 'answered before the held checkout was available');
+      } finally { clearTimeout(rescue); release(); }
+      for (let n = 0; n < 100 && (pool.waitingCount || !pool.idleCount); n++) await new Promise(r => setTimeout(r, 5));
+      assert.deepEqual([pool.waitingCount, pool.idleCount, lateQueries.mock.callCount()], [0, 1, 0], 'late checkout returned without issuing SQL');
+      lateQueries.mock.restore();
+      assert.equal((await pool.query('SELECT pg_backend_pid() AS id')).rows[0].id, pid);
+      // Cancel one ordinary wait on a fixture-owned table. Keep observing from a different backend;
+      // a response alone does not prove that Postgres released the waiting session.
+      await observer.query('BEGIN'); await observer.query(`LOCK TABLE ${gate} IN ACCESS EXCLUSIVE MODE`);
+      const gone = new AbortController(), active = probe(gone.signal);
+      try {
+        let waiting = false;
+        for (let n = 0; n < 100 && !waiting; n++) {
+          await observer.query('SELECT pg_stat_clear_snapshot()');
+          waiting = (await observer.query("SELECT FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock'", [pid])).rowCount === 1;
+          if (!waiting) await new Promise(r => setTimeout(r, 5));
+        }
+        assert.ok(waiting, 'Postgres observed the synthetic lookup waiting');
+        const at = performance.now(); gone.abort();
+        assert.equal((await active).status, 503);
+        assert.ok(performance.now() - at < 900, 'active cancellation did not wait for the query timeout');
+        for (let n = 0; n < 100; n++) {
+          await observer.query('SELECT pg_stat_clear_snapshot()');
+          if (!(await observer.query('SELECT FROM pg_stat_activity WHERE pid=$1', [pid])).rowCount) break;
+          await new Promise(r => setTimeout(r, 5));
+        }
+        await observer.query('SELECT pg_stat_clear_snapshot()');
+        assert.equal((await observer.query('SELECT FROM pg_stat_activity WHERE pid=$1', [pid])).rowCount, 0, 'cancelled backend is gone while the fixture still holds its lock');
+      } finally { gone.abort(); await observer.query('ROLLBACK'); await active; }
+      assert.equal((await pool.query('SELECT 1 AS n')).rows[0].n, 1, 'pool remains usable after discard');
+      // Cancel while BEGIN has reached Postgres but its acknowledgement has not reached the
+      // transaction callback. No region read may follow that acknowledgement on the lost connection.
+      const opening = await pool.connect(), duringBegin = new AbortController();
+      const openingPid = (await opening.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      let begun!: () => void, resume!: () => void, readRegion = false;
+      const began = new Promise<void>(r => { begun = r; }), resumeBegin = new Promise<void>(r => { resume = r; });
+      const query = opening.query.bind(opening);
+      const hook = t.mock.method(opening, 'query', async (...args: Parameters<typeof query>) => {
+        const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string }).text;
+        if (text?.includes('FROM provider_pool_regions')) readRegion = true;
+        const value = await query(...args);
+        if (text?.toLowerCase() === 'begin') { begun(); await resumeBegin; }
+        return value;
+      });
+      opening.release();
+      const setupWait = probe(duringBegin.signal);
+      let rescued = false;
+      const safeguard = setTimeout(() => { rescued = true; begun(); resume(); }, 1500);
+      try {
+        await began;
+        duringBegin.abort(); assert.equal((await setupWait).status, 503);
+        assert.equal(rescued, false, 'answered before releasing the BEGIN acknowledgement');
+        assert.notEqual((await pool.query('SELECT pg_backend_pid() AS pid')).rows[0].pid, openingPid);
+      } finally { clearTimeout(safeguard); resume(); await setupWait; }
+      await new Promise(resolve => setImmediate(resolve));
+      hook.mock.restore();
+      assert.equal(readRegion, false, 'no lookup after a cancelled BEGIN');
+
     });
   });
   test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {

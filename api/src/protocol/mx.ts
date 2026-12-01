@@ -5,6 +5,8 @@
  * seconds it also probes recording (probed()), which leaves nothing behind. */
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
+import { drizzle, NodePgTransaction } from 'drizzle-orm/node-postgres';
+import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { ApiError, databaseCodeOf, lazyModule } from '../core/errors.js';
 import { boundRequestBody } from '../core/request-body.js';
@@ -63,7 +65,72 @@ const rpc = z.discriminatedUnion('op', [host, drops, commit, probe]);
 /** The probe failed in the database: its cause kept, so that the failure's SQLSTATE is counted and logged. */
 const writeFailed = (cause?: unknown) => Object.assign(new ApiError(503, 'MX_PROBE_WRITE_FAILED', 'The probe could not write.', undefined, true), { cause });
 /** Ends the probe's transaction once its write is in: rolled back. */
-class Probed extends Error {}
+class Probed<T> extends Error {
+  constructor(readonly value: T) { super(); }
+}
+
+/** Both SQL phases are rollback-only. Production owns the pg checkout from BEGIN through the rollback
+ * acknowledgement. A caller already in a transaction (the acceptance fixture) owns its connection:
+ * use a savepoint and await cleanup rather than releasing or detaching work on that connection. */
+async function probeTransaction<T>(db: Runtime['db'], signal: AbortSignal, until: number, work: (tx: Runtime['db']) => Promise<T>): Promise<T> {
+  const remaining = () => {
+    const ms = Math.floor(until - performance.now()) - 100; // leave time for rollback and the answer
+    if (ms <= 0 || signal.aborted) throw writeFailed();
+    return String(ms);
+  };
+  const transaction = async (connection: Runtime['db']) => {
+    try {
+      await connection.transaction(async tx => {
+        const ms = remaining();
+        await tx.execute(sql`SELECT set_config('statement_timeout',${ms},true),set_config('lock_timeout',${ms},true),
+          set_config('client_connection_check_interval','50ms',true)`);
+        remaining();
+        const result = await work(tx);
+        throw new Probed(result); // Drizzle awaits ROLLBACK (or ROLLBACK TO SAVEPOINT) before rethrowing.
+      });
+      throw writeFailed();
+    } catch (error) {
+      if (!(error instanceof Probed)) throw error;
+      remaining();
+      return error.value as T;
+    }
+  };
+  remaining();
+  const pool = (db as { $client?: Pool }).$client;
+  if (db instanceof NodePgTransaction) return transaction(db);
+  if (!pool || !('totalCount' in pool)) throw writeFailed();
+  // pg cannot retract a pending connect. Don't stack periodic probes behind a previous waiter.
+  if (pool.waitingCount > 0) throw writeFailed();
+  return new Promise<T>((resolve, reject) => {
+    let active: PoolClient | undefined;
+    const lost = (error: Error) => { discard(); reject(error); };
+    const discard = () => {
+      const client = active;
+      if (!client) return;
+      active = undefined;
+      client.release(true); // evict and close even mid-BEGIN/query/ROLLBACK; never reuse an uncertain session
+      client.removeListener('error', lost);
+    };
+    const abort = () => { discard(); reject(writeFailed()); };
+    signal.addEventListener('abort', abort, { once: true });
+    void (async () => {
+      try {
+        const client = await pool.connect();
+        if (signal.aborted) { client.release(); return; } // late unused checkout
+        active = client;
+        client.on('error', lost);
+        remaining();
+        const value = await transaction(drizzle(client));
+        if (active !== client) return; // an error or abort already evicted it and settled the request
+        client.removeListener('error', lost);
+        active = undefined;
+        client.release();
+        resolve(value);
+      } catch (error) { discard(); reject(error); }
+      finally { signal.removeEventListener('abort', abort); }
+    })();
+  });
+}
 const hostOf = (address: string) => address.split('@')[1]!;
 
 /** Whether any workspace has any claim on the name: the owners route() holds mail for (mailbox/ingest/receipts.ts), in any
@@ -134,14 +201,15 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
 /** The mail server's probe of recording, every few seconds while it runs: the checks and the write a commit makes, for a
  * small object the server stored as it stores a message (staging/<key>, naming this request), with the write rolled back.
  * The write is the commit's own statement (acceptInboundNotification) for a message with no recipients, which records it
- * as ignored: so it reads the pool's receiving rows and writes a mail_ignored_staging row, in a transaction with the
- * commit's lock and statement timeouts, and the row is seen before the rollback. It answers only when all of that
+ * as ignored: so it reads the pool's receiving rows and writes a mail_ignored_staging row, in a transaction with
+ * the probe's remaining lock and statement budget, and the row is seen before the rollback. It answers only when all of that
  * worked, and leaves nothing: no receipt, hold, row, job, meter or log line of its own. */
 async function probed(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof probe>, content: string, caller: AbortSignal) {
+  const until = performance.now() + CHECK_MS;
   const signal = AbortSignal.any([caller, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
-  const { rows: [pool] } = await runtime.db.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
+  const { rows: [pool] } = await probeTransaction(runtime.db, signal, until, tx => tx.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
     ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
-    FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`);
+    FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`));
   if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
   const objectKey = STAGING_PREFIX + p.key;
   const [{ HeadObjectCommand }, s3] = await Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding)]);
@@ -160,17 +228,21 @@ async function probed(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     receipt: { timestamp: at, recipients: [], spamVerdict: status, virusVerdict: status, spfVerdict: status, dkimVerdict: status, dmarcVerdict: status,
       action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
   };
-  const ended: unknown = await runtime.db.transaction(async tx => {
-    await tx.execute(sql`SELECT set_config('lock_timeout',${String(WRITE_MS)},true),set_config('statement_timeout',${String(WRITE_MS)},true)`);
-    await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
-    const { rowCount } = await tx.execute(sql`SELECT FROM mail_ignored_staging WHERE bucket=${pool.bucket} AND ses_message_id=${p.key} AND created_at=now()`);
-    throw rowCount === 1 ? new Probed() : writeFailed();
-  }).catch((e: unknown) => e);
-  if (ended instanceof Probed) return { probed: true };
-  // Its request line says why: the database's error code, or that the row wasn't there.
-  const failed = writeFailed(ended);
-  failed.logReason = ended instanceof ApiError ? (ended.code === failed.code ? 'not_written' : ended.code) : databaseCodeOf(ended) ?? 'unknown';
-  throw failed;
+  try {
+    await probeTransaction(runtime.db, signal, until, async tx => {
+      await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
+      signal.throwIfAborted();
+      const { rowCount } = await tx.execute(sql`SELECT FROM mail_ignored_staging WHERE bucket=${pool.bucket} AND ses_message_id=${p.key} AND created_at=now()`);
+      if (rowCount !== 1) throw Object.assign(writeFailed(), { logReason: 'not_written' });
+    });
+    return { probed: true };
+  } catch (ended) {
+    // Its request line says why: the database's error code, or that the row wasn't there.
+    const failed = writeFailed(ended);
+    if (ended instanceof ApiError && ended.code === failed.code) throw ended;
+    failed.logReason = ended instanceof ApiError ? ended.code : databaseCodeOf(ended) ?? 'unknown';
+    throw failed;
+  }
 }
 
 export function registerMxInbound(app: App) {
