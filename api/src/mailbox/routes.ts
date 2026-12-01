@@ -14,7 +14,7 @@ import { auditContext, auditInsert, recordAudit } from '../auth/audit.js';
 import { domains } from '../db/operations.js';
 import { claimSends, connectionReady, HOST_STATUSES, hostEnabled, hostRemoved, hostRemovedSql, hostTakesAddresses, primaryHostOrder, receivingSetup, selfHostedFrom, setupError, type ReceivingSetup } from '../core/states.js';
 import { mailboxAddresses, mailboxDomains, mailboxes, mailboxKeys, mailboxThreads, mailMessages, type MailboxPermission } from '../db/mailbox.js';
-import { expectedMx, checkMx, mxBlocksEnable } from './dns.js';
+import { expectedMx, checkMx, countOwnMxCheck, mxBlocksEnable } from './dns.js';
 import { eventView, inboundEventTypes, latestCursor, readEvents, recordEvents } from './events.js';
 import { queueReconcile,saveMailboxMx } from './setup.js';
 import { CLAIM_UNROUTED_INLINE, claimUnroutedBatch, checkRuleCapacity, checkTemporaryMailboxRouting, createMailbox, htmlToPlain, lockMailboxLane, queueClaimUnrouted, validateRule, ADDRESS, type Scope } from './store.js';
@@ -32,7 +32,7 @@ import { registerLogs } from '../logs/routes.js';
 import { registerInboundOverview } from './inbound/overview.js';
 import { AddressState, assertInboundRecipients, createInboundThreadRoute, InboundAddressId, inboundReplyTarget, queueInboundThreadMessage, registerInboundThreadReads, replyToInboundThreadRoute, visibleThreadAddresses } from './inbound/threads.js';
 import { inboxKeyBearer, inboxKeyPrefix, legacyAddressOperations, productName } from '../brand.js';
-import { followMxJob, receivingIssueSchema } from '../domains/hosted.js';
+import { claimMxHost, followMxJob, receivingIssueSchema } from '../domains/hosted.js';
 import { addHost, enableHosted, listHosts, planReceiving, receiveInTransaction, removeHost, updateHost } from '../domains/receiving/hosts.js';
 
 const security: Record<string, string[]>[] = [{ bearerAuth: [] }, { dashboardSession: [] }, { secureDashboardSession: [] }];
@@ -165,20 +165,21 @@ async function domainViews(c: Ctx, rows: (typeof domains.$inferSelect)[]) {
   const counts = ids.length ? await c.env.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, ids)).groupBy(mailboxes.domainId) : [];
   const shared=c.env.config.regionalSending && rows.some(row=>row.region!=='us-east-2') && (await c.env.db.execute(sql`SELECT FROM provider_connections WHERE workspace_id=${access(c).workspaceId} AND kind='shared'`)).rowCount;
   // Hosted: the setup enableInboundDomain asked for, shown until the domain routes.
-  const setups = c.env.config.multiTenant ? new Map((await c.env.db.execute<{ id: string; setup: ReceivingSetup | null }>(sql`SELECT d.id,${receivingSetup()} AS setup FROM operation_domains d
-    JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${access(c).workspaceId} AND d.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(rows.map(row => row.id))}::jsonb))`)).rows.map(r => [r.id, r.setup])) : null;
+  const setups = c.env.config.multiTenant ? new Map((await c.env.db.execute<{ id: string; setup: ReceivingSetup | null; mx_host: string | null }>(sql`SELECT d.id,${receivingSetup()} AS setup,dc.mx_host FROM operation_domains d
+    JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${access(c).workspaceId} AND d.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(rows.map(row => row.id))}::jsonb))`)).rows.map(r => [r.id, r])) : null;
   return rows.map(row => {
     const primary = shown.get(row.id), own = all.find(item => item.domainId === row.id && item.parentId === null);
     // Until its own host routes (or waits for a BYO receipt rule), a domain whose setup was asked for shows that setup.
-    const setup = !primary || (primary.parentId === null && primary.status === 'waiting_for_mx') ? setups?.get(row.id) : null;
+    const claim = setups?.get(row.id), mxHost = claim?.mx_host ?? null;
+    const setup = !primary || (primary.parentId === null && primary.status === 'waiting_for_mx') ? claim?.setup : null;
     const state = primary && setup ? { ...primary, status: setup.status, lastError: setup.status === 'failed' ? setupError(setup) : null } : primary;
     const host=state?.receivingHost ?? state?.name ?? row.name;
     const region=state?.region ?? (shared?'us-east-2':row.region);
     // The domain's other hosts: subdomains self-hosted, any host hosted.
     const others = all.filter(item => item.domainId === row.id && item.id !== state?.id && (c.env.config.multiTenant || item.parentId === own?.id) && !hostRemoved(item.status)).length;
-    return { id: row.id, name: host, region, status: state?.status ?? setup?.status ?? 'off' as const, dns: [expectedMx(host, region)], mx: state?.mx ?? null, lastError: state?.lastError ?? (setup?.status === 'failed' ? setupError(setup) : null),
+    return { id: row.id, name: host, region, status: state?.status ?? setup?.status ?? 'off' as const, dns: [expectedMx(host, region, mxHost)], mx: state?.mx ?? null, lastError: state?.lastError ?? (setup?.status === 'failed' ? setupError(setup) : null),
       enabledAt: isoTime(state?.enabledAt), checkedAt: isoTime(state?.checkedAt), catchAll: state?.catchAll ?? 'store' as const, addressCount: counts.find(item => item.domainId === state?.id)?.count ?? 0,
-      subdomains: { enabled: own?.acceptSubdomains ?? false, count: others, dns: [expectedMx(`*.${row.name}`, region)] } };
+      subdomains: { enabled: own?.acceptSubdomains ?? false, count: others, dns: [expectedMx(`*.${row.name}`, region, mxHost)] } };
   });
 }
 /** Hosted: whether a domain's claim is verified (it may receive once its MX is live), for createInboundAddress's answer. */
@@ -193,8 +194,9 @@ async function operationDomain(c: Ctx, domainId: string) {
 /** A host below the domain's own row, as the subdomain operations show it: active until it is removed. */
 async function subdomainViews(runtime: Runtime, domain: typeof domains.$inferSelect, parent: typeof mailboxDomains.$inferSelect, rows: (typeof mailboxDomains.$inferSelect)[]) {
   const counts = rows.length ? await runtime.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, rows.map(row => row.id))).groupBy(mailboxes.domainId) : [];
+  const mxHost = await claimMxHost(runtime, domain.workspaceId, domain.id);
   return rows.map(row => ({ id: row.id, name: row.receivingHost ?? row.name, parentDomainId: domain.id, parentName: domain.name, status: hostRemoved(row.status) ? 'disabled' as const : 'active' as const, metadata: row.metadata,
-    dns: [expectedMx(row.receivingHost ?? row.name, parent.region)], mx: row.mx ?? null, catchAll: row.catchAll, addressCount: counts.find(item => item.domainId === row.id)?.count ?? 0, createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! }));
+    dns: [expectedMx(row.receivingHost ?? row.name, parent.region, mxHost)], mx: row.mx ?? null, catchAll: row.catchAll, addressCount: counts.find(item => item.domainId === row.id)?.count ?? 0, createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! }));
 }
 /** A Nightmail domain and its own receiving row, which its other hosts hang off. Self-hosted, that row must be receiving. */
 async function receivingParent(c: Ctx, domainId: string) {
@@ -286,16 +288,18 @@ function registerReceivingDomains(app: App) {
     if (c.env.config.multiTenant) {
       // Every host of the domain, not only the one this answer's mx reads: the same DNS check the hourly sweep runs, now.
       if ((await c.env.db.execute(followMxJob(row.workspaceId, sql`SELECT d.id,dc.token FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${row.workspaceId} AND d.id=${row.id}`))).rowCount) { const actor = c.get('actor'); if (actor) actor.wakeJobs = Math.max(actor.wakeJobs ?? 0, 1); }
-      const [view] = await domainViews(c, [row]);
-      const mx = await checkMx(view!.name, view!.region);
+      const [view] = await domainViews(c, [row]), mxHost = await claimMxHost(c.env, row.workspaceId, row.id);
+      const mx = await checkMx(view!.name, view!.region, mxHost);
       const hostRows = await listHosts(c, row);
       const hosts = await Promise.all(hostRows.slice(0, 20).map(async h => ({
         id: h.id, name: h.name, status: h.status,
-        mx: h.status === 'removed' ? h.mx : h.name === view!.name ? mx : await checkMx(h.name, view!.region),
+        mx: h.status === 'removed' ? h.mx : h.name === view!.name ? mx : await checkMx(h.name, view!.region, mxHost),
       })));
+      for (const h of hosts) if (h.status !== 'removed' && h.mx) countOwnMxCheck(h.mx, mxHost);
+      if (!hosts.some(h => h.name === view!.name)) countOwnMxCheck(mx, mxHost);
       return c.json({ ...view!, mx, hosts }, 200);
     }
-    const mx = await checkMx(row.name, row.region);
+    const mx = await checkMx(row.name, row.region, null);
     await saveMailboxMx(c.env.db,row.workspaceId,row.id,mx);
     const [view] = await domainViews(c, [row]);
     const hostRows = await listHosts(c, row);
@@ -315,7 +319,7 @@ function registerReceivingDomains(app: App) {
       throw new ApiError(503, 'SES_UNAVAILABLE', 'Could not read the domain’s SES verification status.', undefined, true);
     });
     if (identity.VerificationStatus !== 'SUCCESS') throw new ApiError(409, 'DOMAIN_NOT_VERIFIED', 'Verify the domain in SES before enabling mailboxes.');
-    const mx = await checkMx(row.name, row.region);
+    const mx = await checkMx(row.name, row.region, null);
     if (mx.state === 'error' && !input.force) throw new ApiError(503, 'MX_LOOKUP_FAILED', 'Could not verify the current MX records. Retry before enabling receiving.', undefined, true);
     if (mxBlocksEnable(mx) && !input.force) throw new ApiError(409, 'MX_CONFLICT', `${mx.message} Retry with force=true to continue anyway.`);
     await c.env.db.transaction(async tx => {
@@ -562,7 +566,7 @@ function registerAddresses(app: App) {
     if (runnable) try { await c.env.wake?.(runnable,'webhook'); } catch { /* durable */ }
     if (claimQueued) try { await c.env.wake?.(1); } catch { /* durable */ }
     // Until its host routes mail here, the answer says which MX record to publish (and whether this call turned receiving on).
-    const receiving = domain.status === 'active' ? undefined : { domainId: domain.domainId, host, turnedOn, status: domain.status, verified: c.env.config.multiTenant ? await domainVerified(c, domain.domainId) : true, dns: [expectedMx(host, domain.region)] };
+    const receiving = domain.status === 'active' ? undefined : { domainId: domain.domainId, host, turnedOn, status: domain.status, verified: c.env.config.multiTenant ? await domainVerified(c, domain.domainId) : true, dns: [expectedMx(host, domain.region, await claimMxHost(c.env, scope.workspaceId, domain.domainId))] };
     // A forward that emailed its recipient queued that email: the job runner takes it now.
     if (forward && !forward.verified) c.get('actor').wakeJobs = 1;
     const forwardView = forward ? { ...await endpointView(c.env, scope.workspaceId, endpointRowOf(forward)), confirmation: forward.verified ? 'skipped' as const : 'emailed' as const } : undefined;

@@ -41,7 +41,7 @@ export function hostName(name: string, domain: string) {
   return host;
 }
 
-type ClaimFacts = Pick<HostedDomain, 'receiving_state' | 'receiving_host' | 'receiving_lost_since' | 'identity'> & Partial<Pick<HostedDomain, 'receiving_setup'>>;
+type ClaimFacts = Pick<HostedDomain, 'receiving_state' | 'receiving_host' | 'receiving_lost_since' | 'identity' | 'mx_host'> & Partial<Pick<HostedDomain, 'receiving_setup'>>;
 /** One host as the API shows it. Hosted, `claim` keeps the domain's own row's issue and the primary host's MX grace, as every Worker writes them. */
 export function hostView(row: Row, addressCount: number, claim?: ClaimFacts | null) {
   const host = row.receivingHost ?? row.name, own = row.parentId === null;
@@ -50,7 +50,7 @@ export function hostView(row: Row, addressCount: number, claim?: ClaimFacts | nu
   // Hosted, the domain's own host is pending while the setup enableInboundDomain asked for runs, and failed if it gave up.
   const failed = row.status === 'failed' || (own && row.status === 'waiting_for_mx' && claim?.receiving_setup?.status === 'failed');
   const status: HostStatusView = removed(row.status) ? 'removed' : failed ? 'failed' : row.status !== 'active' ? 'pending' : lost ? 'lost' : row.mx?.state === 'mixed' ? 'mixed' : 'active';
-  return { id: row.id, domainId: row.domainId, name: host, status, catchAll: row.catchAll, dns: [expectedMx(host, row.region)], mx: row.mx ?? null, issue, addressCount, metadata: row.metadata,
+  return { id: row.id, domainId: row.domainId, name: host, status, catchAll: row.catchAll, dns: [expectedMx(host, row.region, claim?.mx_host ?? null)], mx: row.mx ?? null, issue, addressCount, metadata: row.metadata,
     createdAt: new Date(row.createdAt).toISOString(), updatedAt: new Date(row.updatedAt).toISOString() };
 }
 export type HostView = ReturnType<typeof hostView>;
@@ -189,7 +189,7 @@ export async function enableHosted(c: Ctx, domain: Domain) {
       // A domain added again takes back its old row (and that row's addresses) by name, as the first check would.
       await db.execute(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status) VALUES (${id('mdom')},${wid},${current.id},${current.name},${current.region},${host},'waiting_for_mx')
         ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,
-          lost_since=NULL,last_error=NULL,enabled_at=NULL,issue=NULL,updated_at=now()`);
+          lost_since=NULL,last_error=NULL,enabled_at=NULL,issue=NULL,mx=NULL,checked_at=NULL,updated_at=now()`);
     }
     await db.execute(sql`UPDATE domain_claims SET identity=identity||jsonb_build_object('receivingRequested',now()) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
     await db.execute(recheckJob(wid, sql`SELECT ${current.id}::text AS id,${current.token}::uuid AS token`));
@@ -210,7 +210,7 @@ async function addSelfHosted(c: Ctx, wid: string, domain: Domain, input: AddInpu
   const [own] = (await hostRows(c.env.db, wid, domain.id)).filter(r => r.parentId === null);
   if (!own || !hostEnabled(own.status)) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_ENABLED', `Enable receiving for ${domain.name} before adding hosts.`);
   if (host === domain.name) return { view: (await views(c.env.db, [own]))[0]!, created: false };
-  const mx = await checkMx(host, own.region);
+  const mx = await checkMx(host, own.region, null);
   const result = await c.env.db.transaction(async tx => {
     // One lock per domain row keeps accept_subdomains consistent with its active hosts.
     const [fresh] = await tx.select({ acceptSubdomains: mailboxDomains.acceptSubdomains }).from(mailboxDomains).where(eq(mailboxDomains.id, own.id)).for('no key update');
@@ -255,7 +255,7 @@ export async function planReceiving(c: Ctx, wid: string, host: string, address: 
   if (own.expired) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_ENABLED', `${own.name} was released: its ownership record wasn’t published within 72 hours. Add it again with POST /v1/domains, then create ${address}.`, 'address');
   const row = await hostedDomain(c.env.db, wid, own.id);
   if (!row) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_ENABLED', `Connect ${own.name} to a sending connection before creating addresses on it.`, 'address');
-  const mx = `${host} MX 10 ${derivedReadiness(row).dns.find(r => r.purpose === 'receiving')?.value ?? expectedMx(host, row.region).value}`;
+  const mx = `${host} MX 10 ${derivedReadiness(row).dns.find(r => r.purpose === 'receiving')?.value ?? expectedMx(host, row.region, row.mx_host).value}`;
   const call = (confirm: boolean) => `POST /v1/inbound/domains/${own.id}/hosts with {"name":"${host}"${confirm ? ',"confirm":true' : ''}}`;
   if (!mayAddHosts) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_ENABLED', `${host} doesn’t receive mail yet. An owner or admin can turn it on with ${call(false)} and publish ${mx}; then create ${address}.`, 'address');
   try { return { row, plan: await planHost(c, wid, row, { name: host }) }; }

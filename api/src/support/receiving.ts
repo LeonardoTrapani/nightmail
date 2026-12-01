@@ -41,7 +41,7 @@ export function registerSupportReceiving(app: App, meta: SupportMeta, WorkspaceF
     const list = narrowed(c);
     if (!list.length) return c.json({ data: [], truncated: false }, 200);
     const { hostView } = await wrapModuleLoad(() => import('../domains/receiving/hosts.js'));
-    type Claim = { id: string; name: string; receiving_state: 'off' | 'pending' | 'active' | 'lost'; receiving_host: string | null; receiving_lost_since: string | null; identity: { issue?: unknown } | null; receiving_setup: ReceivingSetup | null; claimed: boolean };
+    type Claim = { id: string; name: string; receiving_state: 'off' | 'pending' | 'active' | 'lost'; receiving_host: string | null; receiving_lost_since: string | null; identity: { issue?: unknown } | null; receiving_setup: ReceivingSetup | null; mx_host: string | null; claimed: boolean };
     const { rows, claims, counts } = await supportRead(c.env.db, async tx => {
       // A test (sandbox) domain never receives: left out.
       const rows = await tx.select().from(mailboxDomains).where(and(inArray(mailboxDomains.workspaceId, list), sql`${mailboxDomains.name} NOT LIKE '%.sandbox.invalid'`))
@@ -49,7 +49,7 @@ export function registerSupportReceiving(app: App, meta: SupportMeta, WorkspaceF
       // A host's domain is its own row's (the row without a parent): every host below it receives for the same domain.
       const domainIds = [...new Set(rows.map(row => row.domainId))];
       const claims = domainIds.length ? (await tx.execute<Claim>(sql`SELECT d.id, d.name, dc.receiving_state, dc.receiving_host, dc.receiving_lost_since::text, jsonb_build_object('issue', dc.identity -> 'issue') AS identity,
-          ${receivingSetup()} AS receiving_setup, dc.workspace_id IS NOT NULL AS claimed
+          ${receivingSetup()} AS receiving_setup, dc.mx_host, dc.workspace_id IS NOT NULL AS claimed
         FROM operation_domains d LEFT JOIN domain_claims dc ON dc.workspace_id = d.workspace_id AND dc.name = d.name WHERE d.workspace_id = ANY(${ids(list)}) AND d.id = ANY(${ids(domainIds)})`)).rows : [];
       const counts = rows.length ? (await tx.execute<{ id: string; n: number }>(sql`SELECT domain_id AS id, count(*)::int AS n FROM mailboxes WHERE workspace_id = ANY(${ids(list)}) AND domain_id = ANY(${ids(rows.map(row => row.id))}) GROUP BY 1`)).rows : [];
       return { rows, claims, counts };

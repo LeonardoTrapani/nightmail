@@ -319,7 +319,7 @@ export async function reconcileRegion(runtime: Runtime, region: string, workspac
       if (row.parentId) continue;
       if (row.status === 'disabling') { await runtime.db.update(mailboxDomains).set({ status: 'disabled', lastError: null, updatedAt: now }).where(and(eq(mailboxDomains.id, row.id), eq(mailboxDomains.status, 'disabling'))); continue; }
       if (row.status !== 'provisioning') continue;
-      const mx = await checkMx(row.name, region);
+      const mx = await checkMx(row.name, region, null);
       await runtime.db.update(mailboxDomains).set({ status: mx.state === 'active' ? 'active' : 'waiting_for_mx', mx, checkedAt: mx.checkedAt, enabledAt: row.enabledAt ?? now, lastError: null, updatedAt: now })
         .where(and(eq(mailboxDomains.id, row.id), eq(mailboxDomains.status, row.status)));
     }
@@ -405,7 +405,7 @@ export async function refreshMailboxDns(runtime: Runtime) {
   }
   const rows = await runtime.db.select().from(mailboxDomains).where(and(isNull(mailboxDomains.parentId), inArray(mailboxDomains.status, ['waiting_for_mx', 'active']), sql`(${mailboxDomains.checkedAt} IS NULL OR ${mailboxDomains.checkedAt} < now() - interval '50 minutes')`)).limit(50);
   for (const row of rows) {
-    const mx = await checkMx(row.name, row.region);
+    const mx = await checkMx(row.name, row.region, null);
     await saveMailboxMx(runtime.db,row.workspaceId,row.domainId,mx);
   }
 }

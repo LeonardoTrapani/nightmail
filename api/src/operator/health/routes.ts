@@ -154,7 +154,7 @@ const Health = z.object({
   requests: z.object({ count: z.number().int(), errors: z.number().int() }).nullable().describe('The last 15 minutes.'),
   database: z.object({ connections: z.number().int(), maxConnections: z.number().int(), longTransactions: z.number().int(), oldestTransactionSeconds: z.number().int(), slowQueries: z.number().int(), lockWaits: z.number().int(),
     sizeBytes: z.number(), diskBytes: z.number().nullable().describe('DATABASE_DISK_GB, when set.') }).nullable(),
-  settings: z.array(z.object({ feature: z.string(), settings: z.array(z.string()) })).optional().describe('Optional features this Worker turned off because their setting was set but not valid, or only in part (OPTIONAL_FEATURE_DISABLED in its log): their names, never a value.'),
+  settings: z.array(z.object({ feature: z.string(), settings: z.array(z.string()), reason: z.enum(['invalid', 'unsupported']).describe('invalid: set but not valid, or only in part. unsupported: valid, but this build ignores it for now (RECEIVING_MX_IGNORED).') })).optional().describe('Optional features this Worker turned off because their setting was set but not valid, or only in part (OPTIONAL_FEATURE_DISABLED in its log): their names, never a value.'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
 type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings'>;

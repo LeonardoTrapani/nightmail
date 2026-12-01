@@ -1,5 +1,6 @@
 import type { MxReport } from '../db/mailbox.js';
 import { productName } from '../brand.js';
+import { log } from '../log.js';
 
 // Known inbound mail hosts. Used only to name what currently receives a domain's mail.
 const PROVIDERS: [RegExp, string][] = [
@@ -27,8 +28,15 @@ const PROVIDERS: [RegExp, string][] = [
 ];
 
 export const inboundHost = (region: string) => `inbound-smtp.${region}.amazonaws.com`;
-export const expectedMx = (domain: string, region: string): MxReport['expected'] => ({ type: 'MX', name: domain, value: inboundHost(region), priority: 10 });
-const provider = (host: string) => PROVIDERS.find(([pattern]) => pattern.test(host))?.[1] ?? null;
+/**
+ * The one MX record a receiving host publishes. `mxHost` is its domain's claim's own MX hostname (domain_claims.mx_host),
+ * set when the domain was added while NIGHTMAIL_RECEIVING_MX was on; null for every other domain, which points at Amazon
+ * SES's inbound host in the host's region.
+ */
+export const expectedMx = (domain: string, region: string, mxHost: string | null): MxReport['expected'] => ({ type: 'MX', name: domain, value: mxHost ?? inboundHost(region), priority: 10 });
+const provider = (host: string, mxHost: string | null) => host === mxHost ? productName : PROVIDERS.find(([pattern]) => pattern.test(host))?.[1] ?? null;
+/** Who a report's expected record names: Amazon SES, or the product (productName) for our own MX hostname. */
+export const expectedProvider = (report: Pick<MxReport, 'expected'>) => PROVIDERS.find(([pattern]) => pattern.test(report.expected.value))?.[1] ?? productName;
 
 type DohAnswer = { name: string; type: number; data: string };
 // `signal` lets a caller share one time budget across several lookups; alone, each lookup gets 5 seconds.
@@ -47,9 +55,19 @@ export async function delegatedZone(name: string, signal?: AbortSignal): Promise
   } catch { return null; }
 }
 
+/**
+ * What the check of a host of a domain on our own MX hostname found that keeps its setup from being complete, counted
+ * with no name: no record, a record that points elsewhere (or refuses mail, or a CNAME), or ours beside another record.
+ * Only for the host a check settles on (observeReceiving, Check MX now), never for the candidates it probed on the way.
+ */
+const OWN_MX_REASONS: Partial<Record<MxReport['state'], string>> = { missing: 'mx_missing', null_mx: 'mx_wrong_target', cname: 'mx_wrong_target', conflict: 'mx_wrong_target', mixed: 'mx_extra' };
+export function countOwnMxCheck(report: MxReport, mxHost: string | null) {
+  const reason = mxHost ? OWN_MX_REASONS[report.state] : undefined;
+  if (reason) log('info', { code: 'RECEIVING_MX_CHECK', reason });
+}
 /** Reads public MX/CNAME records over DNS-over-HTTPS and classifies who receives the domain's mail. Read-only. */
-export async function checkMx(domain: string, region: string, signal?: AbortSignal): Promise<MxReport> {
-  const expected = expectedMx(domain, region);
+export async function checkMx(domain: string, region: string, mxHost: string | null, signal?: AbortSignal): Promise<MxReport> {
+  const expected = expectedMx(domain, region, mxHost);
   const base = { expected, checkedAt: new Date().toISOString() };
   let mx: { status: number; answers: DohAnswer[] };
   try { mx = await resolve(domain, 'MX', signal); }
@@ -64,20 +82,22 @@ export async function checkMx(domain: string, region: string, signal?: AbortSign
   const records = mx.answers.filter(answer => mx.status===0 && answer.type === 15).map(answer => {
     const [priority, host = ''] = answer.data.trim().split(/\s+/);
     const name = host.replace(/\.$/, '').toLowerCase();
-    return { priority: Number(priority) || 0, host: name, provider: provider(name) };
+    return { priority: Number(priority) || 0, host: name, provider: provider(name, mxHost) };
   }).sort((a, b) => a.priority - b.priority);
   const providers = [...new Set(records.map(record => record.provider ?? record.host))];
   if (!records.length) return { ...base, state: 'missing', records, providers, message: `No MX record yet. Add ${expected.value} (priority ${expected.priority}) to start receiving.` };
   if (records.length === 1 && !records[0]!.host) return { ...base, state: 'null_mx', records, providers, message: `${domain} publishes a null MX, which tells senders it accepts no mail. Replace it with ${expected.value}.` };
   const ours = records.filter(record => record.host === expected.value);
-  if (ours.length === records.length) return { ...base, state: 'active', records, providers, message: 'MX points to Amazon SES in this region. Mail is being received.' };
+  // On our own hostname, setup is complete with the one record it asks for; more of ours still take the mail (live).
+  if (ours.length === records.length && mxHost && records.length > 1) return { ...base, state: 'mixed', records, providers, message: `Keep one MX record, ${expected.value} (priority ${expected.priority}), and remove the other ${records.length - 1}.` };
+  if (ours.length === records.length) return { ...base, state: 'active', records, providers, message: mxHost ? `MX matches ${expected.value}.` : 'MX points to Amazon SES in this region. Mail is being received.' };
   const others = records.filter(record => record.host !== expected.value);
   if (ours.length) {
     // Senders try the lowest preference first: another host at the same or a lower value takes part of the mail; a higher one is a backup.
     const best = Math.min(...ours.map(record => record.priority));
     return { ...base, state: 'mixed', records, providers, ...(others.some(record => record.priority <= best) ? { split: true } : {}), message: mixedMessage(others, best) };
   }
-  if (records.every(record => /^inbound-smtp\.[a-z0-9-]+\.amazonaws\.com$/.test(record.host))) return { ...base, state: 'wrong_region', records, providers, message: `MX points to Amazon SES in another region. Change it to ${expected.value}.` };
+  if (!mxHost && records.every(record => /^inbound-smtp\.[a-z0-9-]+\.amazonaws\.com$/.test(record.host))) return { ...base, state: 'wrong_region', records, providers, message: `MX points to Amazon SES in another region. Change it to ${expected.value}.` };
   const split = records.length > 1;
   return { ...base, state: 'conflict', records, providers, ...(split ? { split } : {}), message: `${providers.join(', ')} currently receives mail for ${domain}${split ? ` through ${records.length} MX records` : ''}. Changing the MX record moves all of its mail to ${productName}; use a subdomain to keep the existing mailboxes.` };
 }

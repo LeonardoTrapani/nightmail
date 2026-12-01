@@ -108,13 +108,13 @@ export type Readiness = z.infer<typeof domainSchema>;
 export const noDnsIssue = (name: string) => ({ code: 'no_dns' as const, message: `No DNS found for ${name}: check the spelling, or that the domain is registered.` });
 export type DomainRef = Pick<Readiness,'id'|'name'|'region'>;
 type ProofTimes={receiving_proved_at?:Date|string|null;receiving_identity_at?:Date|string|null;receiving_proof_missed_at?:Date|string|null};
-export type HostedDomain = DomainRef & ClaimState & ProofTimes & { setup_check: SetupCheck | null; connection: ReadyConnection & { tenant_state: TenantState;legacy?:boolean }; token: string; proof_label: ProofLabel; identity: IdentityFacts | null; claim_scope:'account'|'exclusive'|'txt'; pool_receiving:boolean; receiving_setup:ReceivingSetup|null; expired:boolean; check_txt:boolean; created_at:string; ever_proven:boolean; dns_first:boolean; hosts: ReceivingHostRow[] };
+export type HostedDomain = DomainRef & ClaimState & ProofTimes & { setup_check: SetupCheck | null; connection: ReadyConnection & { tenant_state: TenantState;legacy?:boolean }; token: string; proof_label: ProofLabel; identity: IdentityFacts | null; claim_scope:'account'|'exclusive'|'txt'; pool_receiving:boolean; receiving_setup:ReceivingSetup|null; expired:boolean; check_txt:boolean; created_at:string; ever_proven:boolean; dns_first:boolean; hosts: ReceivingHostRow[]; mx_host:string|null };
 /** The domain's receiving hosts, its own row first: what every hosted read of a claim carries. `d` is operation_domains. */
 export const unavailableDomain = () => new ApiError(409, 'DOMAIN_UNAVAILABLE', 'This SES identity is unavailable for this domain claim.');
 export const ownsIdentity = (identity: GetEmailIdentityCommandOutput, token: string) => hasTags(identity.Tags, [{ Key: claimTag, Value: token }]);
 export function hostedDomainSelect(wid:string, domainId:string, lock:SQL=sql``) {
   return sql`SELECT d.id,d.name,d.region,to_jsonb(pc) AS connection,dc.token,dc.proof_label,dc.claim_scope,dc.sending_state,dc.receiving_state,dc.receiving_host,dc.lost_since,dc.receiving_lost_since,dc.identity,
-    dc.receiving_proved_at,dc.receiving_identity_at,dc.receiving_proof_missed_at,dc.created_at,dc.ever_proven,dc.dns_first,dc.setup_check,domain_claim_expired(dc) AS expired,dc.created_at <= now()-interval '1 hour' AS check_txt,${domainHosts()} AS hosts,${receivingSetup()} AS receiving_setup,
+    dc.receiving_proved_at,dc.receiving_identity_at,dc.receiving_proof_missed_at,dc.created_at,dc.ever_proven,dc.dns_first,dc.setup_check,dc.mx_host,domain_claim_expired(dc) AS expired,dc.created_at <= now()-interval '1 hour' AS check_txt,${domainHosts()} AS hosts,${receivingSetup()} AS receiving_setup,
     EXISTS(SELECT 1 FROM provider_pool_regions p WHERE p.region=pc.region AND p.aws_account_id=pc.aws_account_id AND ${poolReceives()}) AS pool_receiving
     FROM operation_domains d JOIN domain_claims dc ON dc.name=d.name AND dc.workspace_id=d.workspace_id
     JOIN domain_sending_bindings b ON b.domain_id=d.id AND b.connection_id=dc.connection_id AND b.region=d.region
@@ -153,7 +153,7 @@ async function ownershipTxt(domain: string, token: string) {
   return false;
 }
 const state = (verified:boolean) => verified ? 'verified' as const : 'pending' as const;
-export function readiness(row: DomainRef, value: Partial<GetEmailIdentityCommandOutput>, hosted?: { token:string; label:ProofLabel; shared:boolean; regional?:boolean; proven:boolean; imported?:boolean; txtOwned?:boolean }, mx?:MxReport|null, note?:string|null, observation?:DmarcObservation|null): Readiness {
+export function readiness(row: DomainRef, mxHost: string | null, value: Partial<GetEmailIdentityCommandOutput>, hosted?: { token:string; label:ProofLabel; shared:boolean; regional?:boolean; proven:boolean; imported?:boolean; txtOwned?:boolean }, mx?:MxReport|null, note?:string|null, observation?:DmarcObservation|null): Readiness {
   const dkim = value.DkimAttributes, suffix = dkim?.SigningHostedZone;
   const signed = dkim?.Status === 'SUCCESS' && dkim.SigningEnabled === true;
   const dns: z.infer<typeof domainSchema>['dns'] = [];
@@ -177,7 +177,9 @@ export function readiness(row: DomainRef, value: Partial<GetEmailIdentityCommand
     if (!verified && verificationStatus === 'SUCCESS') verificationStatus = 'PENDING';
   }
   const ready = verified && signed;
-  dns.push({...(mx?.expected ?? expectedMx(row.name,hosted?.shared && hosted.regional ? 'us-east-2' : row.region)),purpose:'receiving',status:state(mx?.state==='active'),...(note ? {note} : {})});
+  // A domain on its own MX hostname shows it even beside a check stored before it had one.
+  const region=hosted?.shared && hosted.regional ? 'us-east-2' : row.region;
+  dns.push({...(mx?.expected && !mxHost ? mx.expected : expectedMx(mx?.expected.name ?? row.name,region,mxHost)),purpose:'receiving',status:state(mx?.state==='active'),...(note ? {note} : {})});
   const dmarc=dmarcView(observation,value);
   if(dmarc?.status==='missing' && observation?.recommend) dns.push({name:`_dmarc.${row.name}`,type:'TXT',value:'v=DMARC1; p=none',purpose:'dmarc',status:'pending',note:`Recommended only if no policy exists. ${productName} does not collect aggregate reports.`});
   return { id: row.id, name: row.name, region: row.region, verificationStatus, verified, dkimStatus: dkim?.Status ?? 'NOT_STARTED', dmarc, ready, sending:state(ready),receiving:state(mx?.state==='active' && value.VerificationStatus==='SUCCESS' && (hosted?.proven ?? true)), mailFromDomain: mailFrom?.MailFromDomain ?? null, mailFromStatus: mailFrom?.MailFromDomainStatus ?? null, dnsStatus: dnsUnavailableReason ? 'unavailable' as const : 'available' as const, dnsUnavailableReason, dns };
@@ -187,7 +189,9 @@ export function readiness(row: DomainRef, value: Partial<GetEmailIdentityCommand
 const platformClaim = (config:Config,wid:string,row:{name:string;identity:IdentityFacts|null;connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}}) =>
   !!row.identity?.adopted && row.connection.kind==='shared' && row.connection.legacy!==false && platformDomainOwner(config,wid) && platformHosts(config).includes(row.name);
 const claimProof = (row: {connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean};token:string;proof_label:ProofLabel;identity?:IdentityFacts|null;claim_scope?:string}, proven=false) => ({ token:row.token,label:row.proof_label,shared:row.connection.kind==='shared',regional:row.connection.legacy===false,proven,imported:row.connection.kind==='byo' && row.identity?.imported===true,txtOwned:row.claim_scope==='txt' });
-type ClaimRow = DomainRef & ClaimState & ProofTimes & { setup_check?:SetupCheck|null; token:string; proof_label:ProofLabel; identity:IdentityFacts|null; connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}; created_at?:string|Date; ever_proven?:boolean; dns_first?:boolean; hosts?:ReceivingHostRow[] };
+type ClaimRow = DomainRef & ClaimState & ProofTimes & { setup_check?:SetupCheck|null; token:string; proof_label:ProofLabel; identity:IdentityFacts|null; connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}; created_at?:string|Date; ever_proven?:boolean; dns_first?:boolean; hosts?:ReceivingHostRow[];
+  /** The claim's own MX hostname (dns.ts expectedMx): null for Amazon SES. */
+  mx_host:string|null };
 const hour=3600_000;
 const proofTime=(at:Date|string|null|undefined)=>at?new Date(at).getTime():0;
 const proofUntil=(row:ProofTimes)=>Math.min(proofTime(row.receiving_proved_at)+72*hour,row.receiving_proof_missed_at?proofTime(row.receiving_proof_missed_at)+48*hour:Infinity);
@@ -205,6 +209,12 @@ export async function verifyHostedDomain(runtime: Runtime, a: Actor, domainId: s
   if ((await runtime.db.execute(followMxJob(a.workspaceId,sql`SELECT ${row.id}::text AS id,${row.token}::uuid AS token`))).rowCount || row.queued) a.wakeJobs=1;
   return derivedReadiness(row, runtime.config);
 }
+/** A Hosted domain's own MX hostname (mailbox/dns.ts expectedMx), by its ID: null for Amazon SES, and always self-hosted. */
+export async function claimMxHost(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<string|null> {
+  if (!runtime.config.multiTenant) return null;
+  const {rows:[row]}=await runtime.db.execute<{mx_host:string|null}>(sql`SELECT dc.mx_host FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${wid} AND d.id=${domainId}`);
+  return row?.mx_host ?? null;
+}
 /** The readiness document is derived: SES/DNS facts give the records, the explicit states give every boolean. */
 export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinScope'>): Readiness {
   const facts=row.identity, held=sends(row);
@@ -213,7 +223,7 @@ export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinSc
     receiving:state(row.receiving_state==='active' || row.receiving_state==='lost'), mailFromDomain:facts.ses.MailFromAttributes?.MailFromDomain ?? null, mailFromStatus:facts.ses.MailFromAttributes?.MailFromDomainStatus ?? null,
     dnsStatus:'available', dnsUnavailableReason:null, dns:[], releasesAt:null, receivingIssue:null, builtIn:true,
     ...(config ? { limits: { scope: config.builtinScope, ...BUILTIN_CAPS[config.builtinScope], unsupported: [...BUILTIN_UNSUPPORTED], summary: builtinLimitsText(config.builtinScope) } } : {}) };
-  const report=readiness(row,facts?.ses ?? {VerificationStatus:'PENDING'},claimProof(row,(facts?.proven ?? false) || held),facts?.mx,facts?.note,facts?.dmarc);
+  const report=readiness(row,row.mx_host,facts?.ses ?? {VerificationStatus:'PENDING'},claimProof(row,(facts?.proven ?? false) || held),facts?.mx,facts?.note,facts?.dmarc);
   if(row.dns_first && !row.ever_proven){
     if(!report.dns.some(record=>record.name===proofRecordName(row.proof_label,row.name))) report.dns.unshift({name:proofRecordName(row.proof_label,row.name),type:'TXT',value:row.token,purpose:'sending',status:'pending'});
     report.dnsUnavailableReason='Publish the ownership TXT record first. DKIM records follow after DNS proof.';
@@ -233,6 +243,12 @@ export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinSc
   const template=report.dns.find(r=>r.purpose==='receiving');
   report.dns=report.dns.flatMap(r=>r.purpose!=='receiving' ? [r] : own?.status==='disabled' ? [] : [{...r,name:receivingName(r.name),status:state(established!==null)}]);
   if (template) report.dns.push(...others.map(h=>({name:h.host,type:'MX' as const,value:template.value,priority:template.priority,purpose:'receiving' as const,status:state(h.status==='active' || h.status==='provisioning')})));
+  // On our own MX hostname a host may route (mail reaching us is taken) before its DNS is set up: a record is verified only
+  // once its host's last check found exactly that one record, and the domain reads as receiving only when all are.
+  if (row.mx_host) {
+    report.dns=report.dns.map(r=>r.purpose!=='receiving' || r.status!=='verified' || hosts.find(h=>h.host===r.name)?.mx?.state==='active' ? r : {...r,status:'pending' as const});
+    if (report.receiving==='verified' && report.dns.some(r=>r.purpose==='receiving' && r.status!=='verified')) report.receiving='pending';
+  }
   const shown=own?.status==='disabled' ? null : report.dns.find(r=>r.purpose==='receiving')?.name;
   report.receivingIssue=(established ? baneRecordIssue(established,row.name,ses,row.region,null) : null) ?? (shown && facts?.issue && facts.issue.host===shown ? facts.issue : null) ?? others.find(h=>h.issue)?.issue ?? null;
   if(row.receiving_host && report.receiving==='verified'){
@@ -651,7 +667,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
     const checkHostedTxt=row.check_txt || dkimSuccess || row.identity?.proven || sends(row) || row.receiving_host!==null;
     const [positive,dmarc,observation,upgrade]=await Promise.all([shared ? (checkHostedTxt ? ownershipTxt(row.name,row.token) : false) : identityVerified,tryObserveDmarc(row.name,identity.MailFromAttributes?.MailFromDomain),
       scopedImport || row.connection.legacy===false ? undefined : receivingMx(runtime.db,row,job.workspaceId),scopedImport ? ownershipTxt(row.name,row.token).catch(()=>false) : false]); // Optional ownership lookup never blocks applying SES's sending evidence.
-    const report=readiness(row,identity,claimProof(row,positive));
+    const report=readiness(row,row.mx_host,identity,claimProof(row,positive));
     // The identity binds to the workspace tenant, which the tenant job owns; a verified domain waits for it here.
     if (shared && report.ready && row.connection.tenant_state!=='ready') {
       // Platform setup delay is not a failure to prove ownership.
@@ -783,7 +799,7 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
   const allowed = a.domains.length ? or(...a.domains.map(parent => or(eq(domains.name, parent), like(domains.name, `%.${parent}`)))) : undefined;
   const where = and(scoped(domains, a), allowed, q.region ? eq(domains.region, region(c.env, q.region)) : c.env.config.multiTenant ? undefined : inArray(domains.region, c.env.config.regions), q.cursor ? lt(domains.id, q.cursor) : undefined);
   if (c.env.config.multiTenant) {
-    const [rows,quota]=await Promise.all([c.env.db.select({row:domains,hosts:sql<ReceivingHostRow[]>`${domainHosts(sql`${domains}`)}`,token:domainClaims.token,proof_label:domainClaims.proofLabel,claim_scope:domainClaims.claimScope,sending_state:domainClaims.sendingState,receiving_state:domainClaims.receivingState,receiving_host:domainClaims.receivingHost,receiving_proved_at:sql<string>`domain_claims.receiving_proved_at`,receiving_identity_at:sql<string>`domain_claims.receiving_identity_at`,receiving_proof_missed_at:sql<string>`domain_claims.receiving_proof_missed_at`,lost_since:domainClaims.lostSince,receiving_lost_since:domainClaims.receivingLostSince,identity:domainClaims.identity,created_at:domainClaims.createdAt,ever_proven:domainClaims.everProven,setup_check:sql<SetupCheck|null>`domain_claims.setup_check`,kind:sql<'shared'|'byo'>`pc.kind`,legacy:sql<boolean>`pc.legacy`}).from(domains)
+    const [rows,quota]=await Promise.all([c.env.db.select({row:domains,hosts:sql<ReceivingHostRow[]>`${domainHosts(sql`${domains}`)}`,token:domainClaims.token,proof_label:domainClaims.proofLabel,claim_scope:domainClaims.claimScope,sending_state:domainClaims.sendingState,receiving_state:domainClaims.receivingState,receiving_host:domainClaims.receivingHost,receiving_proved_at:sql<string>`domain_claims.receiving_proved_at`,receiving_identity_at:sql<string>`domain_claims.receiving_identity_at`,receiving_proof_missed_at:sql<string>`domain_claims.receiving_proof_missed_at`,lost_since:domainClaims.lostSince,receiving_lost_since:domainClaims.receivingLostSince,identity:domainClaims.identity,created_at:domainClaims.createdAt,ever_proven:domainClaims.everProven,setup_check:sql<SetupCheck|null>`domain_claims.setup_check`,mx_host:domainClaims.mxHost,kind:sql<'shared'|'byo'>`pc.kind`,legacy:sql<boolean>`pc.legacy`}).from(domains)
       .innerJoin(domainClaims,and(eq(domainClaims.name,domains.name),eq(domainClaims.workspaceId,domains.workspaceId)))
       .innerJoin(sql`regional_connections pc`,sql`pc.id=${domainClaims.connectionId} AND pc.workspace_id=${domains.workspaceId} AND pc.region=${domains.region} AND ${connectionReady()}`)
       .where(where).orderBy(desc(domains.id)).limit(q.limit+1),a.domains.length || q.countedElsewhere ? undefined : domainQuota(c.env.db,a.workspaceId)]);
@@ -795,7 +811,7 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
     const data = rows.slice(0, q.limit).map(({row,mx,status}) => {
       const cached = reports.find(report => report.region === row.region)?.report?.domains.find(domain => domain.name === row.name);
       const ready = cached?.verificationStatus === 'SUCCESS' && cached.sendingEnabled === true, verified = cached?.sendingEnabled === true;
-      return { ...readiness(row,{},undefined,mx),verificationStatus: cached?.verificationStatus ?? 'NOT_STARTED', verified, dkimStatus: ready ? 'SUCCESS' : 'NOT_STARTED', ready,sending:state(ready),receiving:state(status==='active' && mx?.state==='active' && verified),dnsUnavailableReason: 'Open the domain to refresh DNS details.' };
+      return { ...readiness(row,null,{},undefined,mx),verificationStatus: cached?.verificationStatus ?? 'NOT_STARTED', verified, dkimStatus: ready ? 'SUCCESS' : 'NOT_STARTED', ready,sending:state(ready),receiving:state(status==='active' && mx?.state==='active' && verified),dnsUnavailableReason: 'Open the domain to refresh DNS details.' };
     });
     return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };
   }
@@ -803,7 +819,7 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
   for (const {row,mx,status} of rows.slice(0, q.limit)) {
     if (data.length) await new Promise(resolve => setTimeout(resolve, 1000));
     const identity=await sesCall(async ({ GetEmailIdentityCommand })=>(await getSes(c.env,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })),{region:row.region});
-    const report=readiness(row,identity,undefined,mx,undefined,await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain));if(status!=='active')report.receiving='pending';data.push(report);
+    const report=readiness(row,null,identity,undefined,mx,undefined,await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain));if(status!=='active')report.receiving='pending';data.push(report);
   }
   return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };
 }

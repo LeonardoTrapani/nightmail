@@ -21,6 +21,7 @@ import {registerInboxFolders,LegacyRole,isLegacyRole,Role,Location,flagNames,fla
 import {registerInboxPasswords} from './passwords.js';
 import { replyText } from '../store.js';
 import { productName, secretPrefixes, shownPrefix } from '../../brand.js';
+import { claimMxHost } from '../../domains/hosted.js';
 
 // Agent inboxes: `mailboxes` rows with kind='inbox'. One SQL function creates them; ingest and the
 // hourly sweep share the store and retention functions in migration 107.
@@ -239,6 +240,9 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
       SELECT r FROM made`)).rows[0]!;
     if (r.error) {
       if (r.error === 'INBOX_CREATE_RATE') c.header('Retry-After', String(60 - new Date().getUTCSeconds()));
+      // The database names Amazon SES's host; a domain on its own MX hostname publishes that instead.
+      const mxHost = r.error === 'RECEIVING_NOT_ACTIVE' && r.domainId ? await claimMxHost(c.env, v.workspaceId, r.domainId) : null;
+      if (mxHost && r.domain) r.mx = `${r.domain} MX 10 ${mxHost}`;
       throw createError(r, input, r.error === 'ADDRESS_TAKEN' && input.localPart && r.domain ? await holderOf(c.env.db, v.workspaceId, `${input.localPart}@${r.domain}`.toLowerCase()) : null);
     }
     if (r.replay) return c.json(r.inbox, 200);

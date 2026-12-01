@@ -49,6 +49,12 @@
     "MAILGW_PUBLIC_DOMAIN": "nightmail.dev",
     // NIGHTMAIL_MX_INBOUND_REGION is not set, so our own inbound mail server (src/protocol/mx.ts) is off. Setting it here
     // turns it on while MX_INBOUND_TOKEN is bound.
+    // Our own MX hostname. While NIGHTMAIL_RECEIVING_MX is on (and our own inbound mail server is), a domain added then points
+    // its receiving MX record here, for good (src/mailbox/dns.ts); domains added before never change. Off: domains added
+    // from then on receive through Amazon SES as before (enrollment paused), and those already on this name keep receiving
+    // here. Turning it on, or back off, is a pull request that changes this line.
+    "NIGHTMAIL_RECEIVING_MX_HOST": "inbound.mx.nightmail.dev",
+    "NIGHTMAIL_RECEIVING_MX": "off",
     // The earlier origin: still served, its /mcp audience valid for tokens minted there, and bane.mx stays a platform
     // domain (its adopted claim keeps receiving support@ and friends). Removed by the cutover.
     "PREVIOUS_PUBLIC_URLS": "https://bane.mx",

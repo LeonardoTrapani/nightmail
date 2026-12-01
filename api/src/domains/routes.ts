@@ -26,6 +26,7 @@ import { productName, requestHeaderNames } from '../brand.js';
 import { PostalAddress, postalAddressText } from '../sending/outbound-content.js';
 import { withLinkRecords, checkLinkHost, forgetLinkHost } from './link-domains.js';
 import { type DomainRef, sesCall, readiness, domainLinkRecords, account, DomainPage, domainPage, domainReader, domainSchema, allowedDomain, type Readiness, noDnsIssue, loadOperationsSesv2, derivedReadiness, recoverIdentity, identityQuotaAlert, releaseClaim, sesFacts, recheckJob, hostedDomain, ownsIdentity, unavailableDomain, dnsUnavailable, hostedDomainSelect, verifyHostedDomain, deleteClaimIdentity, identityJournalEntry, hostedRefusal, sesContext, type SesCallContext } from './hosted.js';
+import { expectedMx } from '../mailbox/dns.js';
 import { workspaceActor, scoped } from '../webhooks/crypto.js';
 
 const RegionalAccepted = z.object({ operationId: z.string(), regions: z.array(z.string()) });
@@ -42,7 +43,7 @@ const builtinDomainFixed = () => new ApiError(409, 'BUILTIN_DOMAIN', `This is th
 async function domainReadiness(runtime: Runtime, row: DomainRef, identity?: GetEmailIdentityCommandOutput, mode:'create'|'read'|'verify'='read') {
   const [stored]=await runtime.db.select({mx:mailboxDomains.mx,status:mailboxDomains.status}).from(mailboxDomains).where(and(eq(mailboxDomains.domainId,row.id),isNull(mailboxDomains.parentId)));
   identity??=await sesCall(async ({ GetEmailIdentityCommand }) => (await getSes(runtime,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })),{region:row.region});
-  const report=readiness(row,identity,undefined,stored?.mx,undefined,mode==='create' ? null : await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain,mode==='verify'));
+  const report=readiness(row,null,identity,undefined,stored?.mx,undefined,mode==='create' ? null : await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain,mode==='verify'));
   if (stored?.status!=='active') report.receiving='pending';
   return report;
 }
@@ -170,9 +171,9 @@ export function registerDomainsAndSettings(app: App) {
       const report=await c.env.db.transaction(async db=>{
         const current=await hostedDomain(db,a.workspaceId,row.id,true) ?? notFound('Domain');
         if (current.identity?.builtin) throw builtinDomainFixed();
-        // The receiving host's MX points to inbound-smtp; a MAIL FROM subdomain needs its own MX to feedback-smtp. One name can't hold both.
+        // The receiving host's MX points to where its mail is received; a MAIL FROM subdomain needs its own MX to feedback-smtp. One name can't hold both.
         const receivingHosts=new Set([...derivedReadiness(current).dns.filter(r=>r.purpose==='receiving').map(r=>r.name),...current.hosts.filter(h=>h.status!=='disabled').map(h=>h.host)]);
-        if (mailFromDomain && receivingHosts.has(mailFromDomain)) throw new ApiError(409,'MAIL_FROM_RECEIVING_CONFLICT',`${mailFromDomain} is one of ${row.name}’s receiving hosts, so its MX points to inbound-smtp.${row.region}.amazonaws.com. A custom MAIL FROM subdomain needs its own MX to feedback-smtp.${row.region}.amazonses.com. Use another subdomain, such as email.${row.name}.`);
+        if (mailFromDomain && receivingHosts.has(mailFromDomain)) throw new ApiError(409,'MAIL_FROM_RECEIVING_CONFLICT',`${mailFromDomain} is one of ${row.name}’s receiving hosts, so its MX points to ${expectedMx(mailFromDomain,row.region,current.mx_host).value}. A custom MAIL FROM subdomain needs its own MX to feedback-smtp.${row.region}.amazonses.com. Use another subdomain, such as email.${row.name}.`);
         const client=await getSes({...c.env,config:{...c.env.config,workspaceId:a.workspaceId,regions:[row.region]}},row.region,{...current.connection,identitySession:{name:row.name,purpose:'mailFrom'}});
         if (current.identity?.imported) throw new ApiError(409,'IMPORTED_IDENTITY_READ_ONLY','Manage this imported identity’s MAIL FROM settings in AWS.');
         const context=sesContext(c.env,a.workspaceId,row.region,current.connection); hostedPool=context.hostedPool;

@@ -54,7 +54,7 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
 // index.html for GET), so a route missing there is unreachable on Cloudflare while the Node server still serves it.
 // The Worker's own fetch also hands GET/HEAD outside its API prefixes to the assets binding.
 {
-  const before = failed, { createOpenApiApp } = await import('../src/app.js');
+  const before = failed, { createOpenApiApp } = await import('../src/app.js'), { receivingMxStageProblems } = await import('../src/config.js');
   const glob = (p: string) => new RegExp('^' + p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') + '$');
   const routes = (await createOpenApiApp()).routes.filter(r => r.path !== '*' && r.path !== '/*');
   const paths = [...new Set(routes.map(r => r.path.replace(/:[^/]+/g, 'x').replaceAll('*', 'x')))];
@@ -64,6 +64,8 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
     const parsed = ts.parseConfigFileTextToJson(name, readFileSync(new URL(name, api), 'utf8'));
     if (parsed.error) { fail('Worker routes', `api/${name} does not parse: ${ts.flattenDiagnosticMessageText(parsed.error.messageText, ' ')}`, `api/${name}`); continue; }
     const rules: string[] = (configs[name] = parsed.config).assets.run_worker_first;
+    // The own-MX receiving switch: this build ignores it on (config.ts RECEIVING_MX_SUPPORTED), so a stage may not ask for it.
+    for (const where of receivingMxStageProblems(parsed.config)) fail('Receiving MX', `api/${name} ${where} sets NIGHTMAIL_RECEIVING_MX on, which this build ignores until receiving on our own MX hostname without SES is in (config.ts RECEIVING_MX_SUPPORTED). Keep it off; turning it on is its own pull request after that.`, `api/${name}`);
     const first = (path: string) => rules.some(r => !r.startsWith('!') && glob(r).test(path)) && !rules.some(r => r.startsWith('!') && glob(r.slice(1)).test(path));
     for (const path of paths.filter(p => !first(p))) fail('Worker routes', `${path} is an API route but api/${name} assets.run_worker_first does not match it, so Cloudflare answers it from static assets (405 or the dashboard HTML). Add its prefix (for example "/${path.split('/')[1]}/*") to run_worker_first in both wrangler configs.`, `api/${name}`);
   }
