@@ -324,3 +324,7 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `createBillingCardSetup` | Human step: a person saves a card in Stripe Checkout from the dashboard; card details never reach Nightmail or an agent. |
 | `deleteBillingPaymentMethod` | Human step: a signed-in owner or admin removes the saved card in the dashboard. |
 | `sendFeedback` | `sendFeedback` · `send` · admin |
+| `listSenders` | `senders` · `list` · admin |
+| `createSender` | `senders` · `create` · admin |
+| `getSender` | `senders` · `get` · admin |
+| `updateSender` | `senders` · `update` · admin |

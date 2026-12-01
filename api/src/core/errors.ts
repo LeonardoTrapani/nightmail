@@ -154,7 +154,7 @@ const RESTRICTED_AREAS: [RegExp, string][] = [
   [/^\/v1\/billing(?:\/|$)/, 'Billing needs'], [/^\/v1\/campaigns(?:\/|$)/, 'A campaign’s audience and delivery need'],
   [/^\/v1\/(?:contacts|lists|segments|topics|contact-imports|audience-query|app-events|flows)(?:\/|$)/, 'The workspace audience needs'], [/^\/v1\/newsletters(?:\/|$)/, 'Newsletters need'],
   [/^\/v1\/(?:templates|template-assets)(?:\/|$)/, 'Templates need'], [/^\/v1\/webhooks(?:\/|$)/, 'Webhooks need'], [/^\/v1\/regions(?:\/|$)/, 'Region settings need'],
-  [/^\/v1\/settings(?:\/|$)/, 'Workspace settings need'], [/^\/v1\/(?:metrics|sender-score|usage)(?:\/|$)/, 'Workspace-wide numbers need'],
+  [/^\/v1\/settings(?:\/|$)/, 'Workspace settings need'], [/^\/v1\/senders(?:\/|$)/, 'Senders need'], [/^\/v1\/(?:metrics|sender-score|usage)(?:\/|$)/, 'Workspace-wide numbers need'],
 ];
 export const restrictedArea = (path: string, flows = true) => (flows || !flowsPrefix(path) ? RESTRICTED_AREAS.find(([pattern]) => pattern.test(path))?.[1] : undefined) ?? 'This needs';
 /** Reading received mail: messages, threads, their attachments and events, which a key limited to addresses also reads. */

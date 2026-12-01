@@ -87,6 +87,10 @@
     // Flows (src/flows/): automated mail an app's events start. Off: every flows route answers 404 and MCP lists none of
     // its tools. Turning it on is a pull request that changes this line.
     "NIGHTMAIL_FLOWS": "off",
+    // Senders (src/senders/): sub-tenants inside a workspace, each with its own daily limit carved from the workspace's.
+    // Off: every senders route answers 404, MCP lists none of their tools and no send is judged by them. Turning it on is
+    // a pull request that changes this line.
+    "NIGHTMAIL_SENDERS": "off",
     // The fence in the Idempotency-Key protocol (src/core/idempotency.ts completeHeld): a keyed send that prepares outside
     // its transaction (a screened or template send, an upload) commits only while its claim is still its own. Off: today's
     // statement. Turning it on, or back off, is a pull request that changes this line.

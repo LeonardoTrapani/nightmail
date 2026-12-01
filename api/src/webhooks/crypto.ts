@@ -177,8 +177,10 @@ export const outwardEvent = <T extends { data: Record<string, unknown> }>(event:
 export async function publishEvent(runtime: Runtime, event: PublishedEvent, wake = true): Promise<void> {
   if (!eventTypes.includes(event.type)) throw new ApiError(422, 'INVALID_EVENT_TYPE', 'Unknown webhook event type.');
   const readyJobs = await runtime.db.transaction(async tx => {
-    const inserted = await tx.insert(events).values(event).onConflictDoNothing().returning({ id: events.id });
+    // The stored data, which an email's sender adds to (migration 624 operation_events_sender), is what its webhooks get.
+    const inserted = await tx.insert(events).values(event).onConflictDoNothing().returning({ id: events.id, data: events.data });
     if (!inserted.length) return 0;
+    const stored = { ...event, data: inserted[0]!.data };
     const endpoints = await tx.select().from(webhooks).where(and(scoped(webhooks, event), eq(webhooks.paused, false)));
     const queued = endpoints.filter(endpoint =>
       endpoint.eventTypes.includes(event.type) && (!endpoint.regions || event.region === null || endpoint.regions.includes(event.region))
@@ -186,7 +188,7 @@ export async function publishEvent(runtime: Runtime, event: PublishedEvent, wake
     if (!queued.length) return 0;
     for (let offset = 0; offset < queued.length; offset += 1000) {
       const group = queued.slice(offset, offset + 1000);
-      await tx.insert(deliveries).values(group.map(({ endpoint, deliveryId }) => ({ id: deliveryId, workspaceId: event.workspaceId, webhookId: endpoint.id, eventId: event.id, payload: event })));
+      await tx.insert(deliveries).values(group.map(({ endpoint, deliveryId }) => ({ id: deliveryId, workspaceId: event.workspaceId, webhookId: endpoint.id, eventId: event.id, payload: stored })));
       await tx.insert(jobs).values(group.map(({ deliveryId }) => ({ id: rowId('job'), type: 'operation.webhook', workspaceId: event.workspaceId, payload: { deliveryId, generation: 0 } })));
     }
     return queued.length;

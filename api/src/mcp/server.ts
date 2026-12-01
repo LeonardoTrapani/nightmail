@@ -13,7 +13,10 @@ import { inboxKeyBearer, mcpServerName, productName } from '../brand.js';
 import { setResponseByteLimit, withMemory } from '../core/isolate-memory.js';
 import { EVENTS_EXTENSION, EventsError, MESSAGE_RECEIVED, serveEvents, type EventsCredential } from './events.js';
 import { callSupportTool, SUPPORT_INSTRUCTIONS, SUPPORT_TOOL_NAMES, supportTools } from './support.js';
+import { senderKeyRefusal } from '../senders/gate.js';
 
+/** A key bound to a child sender only sends over REST (senders/gate.ts): MCP refuses it before listing anything. */
+const sendsOnly = (key: Actor) => { if (key.senderId) throw senderKeyRefusal(key.senderId); return key; };
 type ObjectValue = Record<string, any>;
 const INPUT_LIMIT = 12 * 1024 * 1024;
 const MCP_REST_RESPONSE_LIMIT = 4 * 1024 * 1024;
@@ -253,8 +256,9 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
   const credential = request.headers.get('authorization')?.match(/^(?:Bearer|DPoP)\s+(.+)$/i)?.[1];
   const redact = (text: string) => credential ? text.split(credential).join('[REDACTED]') : text;
   // Members, invitations and Activity are Hosted-only; SES region writes are self-hosted-only (Hosted answers 409). Flows'
-  // operations exist only while NIGHTMAIL_FLOWS is on: off, they are not listed, described or callable, like no tool at all.
-  const allowed = ([, op]: [string, McpOperation]) => (op.feature !== 'flows' || runtime.config.flows === true) && (inbox ? !!op.inbox && inbox.permissions.includes(op.inbox) : (!op.memberAdmin || runtime.config.multiTenant) && (!op.selfHostedOnly || !runtime.config.multiTenant) && authorized(op, connection ? connection.listing : key!.key));
+  // and senders' operations exist only while NIGHTMAIL_FLOWS and NIGHTMAIL_SENDERS are on: off, they are not listed,
+  // described or callable, like no tool at all.
+  const allowed = ([, op]: [string, McpOperation]) => (op.feature !== 'flows' || runtime.config.flows === true) && (op.feature !== 'senders' || runtime.config.senders === true) && (inbox ? !!op.inbox && inbox.permissions.includes(op.inbox) : (!op.memberAdmin || runtime.config.multiTenant) && (!op.selfHostedOnly || !runtime.config.multiTenant) && authorized(op, connection ? connection.listing : key!.key));
   const operations = new Map([...catalog].filter(allowed));
   const params = new URL(request.url).searchParams;
   // rituals is the rules toolset's name from before the rename, kept for URLs configured with it.
@@ -662,7 +666,7 @@ export function registerMcp(app: App): void {
     const inboxKey = bearer && inboxKeyBearer.test(bearer) ? bearer : undefined;
     const response = preflight ? new Response(null, { status: 204 })
       : inboxKey ? await handler({ inbox: await (await import('../mailbox/routes.js')).authorizeInboxKey(c, inboxKey), bearer: inboxKey })
-      : bearer && workspaceBearer(bearer) ? await handler({ key: await bearerActor(c, bearer), bearer })
+      : bearer && workspaceBearer(bearer) ? await handler({ key: sendsOnly(await bearerActor(c, bearer)), bearer })
       : await withMcpAuthorization(c.env, c.req.raw, connection => handler({ connection }));
     // Authorization and the protocol SDK answer with their own responses, which never reach onError: name the failure
     // from the status and the stage it came from. Never from the body.

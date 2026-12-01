@@ -1390,6 +1390,11 @@ function decisions(builtinHost: string, caps: Record<'members' | 'anyone', { per
   add('INVALID_SCHEDULE', 'only'); add('SCHEDULED_EMAIL_LIMIT_EXCEEDED', 'only', { cap: 100000 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'the floor', { cap: 10000 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'the ceiling', { cap: 200000 }); add('REGION_SETTINGS_NOT_INITIALIZED', 'only');
   for (const c of ['SENDER_DOMAIN_FORBIDDEN', 'PLATFORM_SENDER_REFUSED', 'SENDER_DOMAIN_NOT_VERIFIED', 'TRUSTED_POOL_DISABLED', 'REGION_NOT_CONFIGURED', 'SES_SETUP_REQUIRED', 'DUPLICATE_ATTACHMENT', 'ATTACHMENT_NOT_FOUND', 'ATTACHMENT_LIMIT_EXCEEDED', 'DUPLICATE_CONTENT_ID', 'ATTACHMENT_METADATA_INVALID', 'ENCODED_MESSAGE_TOO_LARGE']) add(c, 'only', item);
   add('SENDER_REGION_MISMATCH', 'only', item, { body: { region: 'us-west-2' } }); add('CONNECTION_REQUIRED', 'regional', { ...item, regional: true }); add('CONNECTION_REQUIRED', 'not regional', { ...item, regional: false });
+  // Senders (migration 624): a workspace with a child, its sender the From domain's.
+  const child = 'snd_' + 'a1'.repeat(16), sibling = 'snd_' + 'b2'.repeat(16);
+  add('SENDER_DOMAIN_NOT_ASSIGNED', 'assigned to a child, sent as the root', { ...item, sender: null, owner: child }); add('SENDER_DOMAIN_NOT_ASSIGNED', 'not assigned to the child sending', { ...item, sender: sibling, owner: null });
+  add('SENDER_DOMAIN_NOT_ASSIGNED', "another child's", { ...item, sender: sibling, owner: child }); add('SENDER_PAUSED', 'only', { sender: child }); add('SENDER_NOT_FOUND', 'only');
+  add('SENDER_LIMIT_REACHED', 'only', { sender: child, cap: 100, used: 100, incoming: 1, resetAt: at }); add('SENDER_LIMIT_REACHED', 'more than the limit', { sender: child, cap: 5, used: 0, incoming: 10, resetAt: at }, { body: ten });
   add('TENANT_NOT_READY', 'being set up', { ...item, failed: false }); add('TENANT_NOT_READY', 'failed', { ...item, failed: true }); add('TENANT_NOT_READY', 'no state', { ...item, failed: null }); add('BULK_DMARC_REQUIRED', 'only', { ...item, host: 'sub.hosted.example' });
   for (const c of ['HOSTED_AUTO_PAUSE_REQUIRED', 'CAMPAIGN_PENDING_LIMIT_EXCEEDED', 'SENDER_BINDING_CHANGED', 'NOT_FOUND', 'CAMPAIGN_ARCHIVED', 'CAMPAIGN_LOCKED']) add(c, 'only');
   add('BUILTIN_DOMAIN_RECIPIENT', 'only', host, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'minute', { ...host, window: 'minute', cap: caps.members.perMinute, resetAt: at }, { body: own }); add('BUILTIN_DOMAIN_LIMIT', 'day', { ...host, window: 'day', cap: caps.members.perDay, resetAt: at }, { body: own });
@@ -1441,6 +1446,8 @@ const REACH: Record<string, string> = {
   HOSTED_AUTO_PAUSE_REQUIRED: NO_CAMPAIGN, CAMPAIGN_PENDING_LIMIT_EXCEEDED: NO_CAMPAIGN, SENDER_BINDING_CHANGED: NO_CAMPAIGN, NOT_FOUND: NO_CAMPAIGN, CAMPAIGN_ARCHIVED: NO_CAMPAIGN, CAMPAIGN_LOCKED: NO_CAMPAIGN,
   BUILTIN_DOMAIN_RECIPIENT: 'reachable: a built-in sender, only in a race (assertBuiltinRecipients refuses first, with its own body)', BUILTIN_DOMAIN_LIMIT: 'reachable: a built-in sender', BUILTIN_DOMAIN_UNSUPPORTED: 'not reachable: assertBuiltinInput refuses the same sends first, with its own body', BUILTIN_DOMAIN_UNAVAILABLE: "reachable: only a workspace whose built-in domain the configuration's parent no longer matches", BUILTIN_DOMAIN_REVOKED: 'reachable: a built-in sender', OWN_DOMAIN_VERIFIED: 'reachable: a built-in sender, only in a race (assertBuiltinStillSends refuses first, with its own body)',
   INVALID_CONTENT: 'reachable: more than 15 headers, the unsubscribe headers included (TOO_MANY_HEADERS)', CONTENT_TOO_LARGE_TO_SCREEN: 'reachable',
+  SENDER_DOMAIN_NOT_ASSIGNED: 'reachable: a workspace with a child sender, from a domain assigned to the child', SENDER_PAUSED: 'not reachable: needs a sender named (senderId, or a key made for one)',
+  SENDER_LIMIT_REACHED: 'not reachable: needs a sender named (senderId, or a key made for one)', SENDER_NOT_FOUND: 'not reachable: needs a sender named (senderId, or a key made for one)',
 };
 /** The codes of a switch in the source, between two marks; every case must be one this reads. */
 function casesOf(file: string, from: string, to: string) {

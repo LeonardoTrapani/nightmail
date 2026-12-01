@@ -27,8 +27,9 @@ import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { addresses, clientIpHeader, headerPrefix, healthService, productName, requestHeaderNames } from './brand.js';
 import { FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN } from './core/capabilities.js';
 import { flowsRoute } from './flows/gate.js';
+import { senderKeyRefusal, senderKeyRoute, sendersRoute } from './senders/gate.js';
 
-type RouteGroup = 'linked-images' | 'analytics' | 'disk-alert' | 'auth-ui' | 'mcp' | 'auth' | 'agent-setup' | 'feedback' | 'operator' | 'support' | 'audience' | 'flows' | 'audience-query' | 'newsletters' | 'templates' | 'sending-emails' | 'sending-other' | 'ops-domains' | 'ops-events' | 'ops-other' | 'ses-regions' | 'mailbox' | 'workspaces' | 'provider-connections' | 'public-stats' | 'overview' | 'billing';
+type RouteGroup = 'linked-images' | 'analytics' | 'disk-alert' | 'auth-ui' | 'mcp' | 'auth' | 'agent-setup' | 'feedback' | 'operator' | 'support' | 'audience' | 'flows' | 'audience-query' | 'newsletters' | 'templates' | 'sending-emails' | 'sending-other' | 'ops-domains' | 'ops-events' | 'ops-other' | 'ses-regions' | 'mailbox' | 'workspaces' | 'provider-connections' | 'public-stats' | 'overview' | 'billing' | 'senders';
 // Internal areas: /v1/operator/* answers only Nightmail operators and /v1/support/* only support grants (src/support/routes.ts).
 const operatorPath = (pathname: string) => pathname === '/v1/operator' || pathname.startsWith('/v1/operator/');
 const supportPath = (pathname: string) => pathname === '/v1/support' || pathname.startsWith('/v1/support/');
@@ -65,6 +66,8 @@ function routeGroupFor(pathname: string): RouteGroup | null {
   if (pathname === '/v1/workspaces' || pathname.startsWith('/v1/workspaces/')) return 'workspaces';
   if (pathname === '/v1/connection' || pathname.startsWith('/v1/connection/')) return 'provider-connections';
   if (pathname === '/v1/overview' || pathname.startsWith('/v1/overview/')) return 'overview';
+  // Senders (src/senders/): while NIGHTMAIL_SENDERS is off, the 404 of a path no route answers (senders/gate.ts).
+  if (sendersRoute(pathname)) return 'senders';
   return null;
 }
 
@@ -117,6 +120,7 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
       case 'provider-connections': return (await import('./ses/byo/connections.js')).registerProviderConnections;
       case 'public-stats': return (await import('./analytics/public-stats.js')).registerPublicStats;
       case 'overview': return (await import('./domains/overview-setup.js')).registerOverviewSetup;
+      case 'senders': return (await import('./senders/routes.js')).registerSenders;
       case 'operator':
       case 'support': {
         const [{ registerOperator }, { registerAudit }, { registerSupport, registerSupportOperator }, { registerSupportConversations }, { registerSupportInbox }, { registerUiNotes }] = await Promise.all([import('./operator/routes.js'), import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js')]);
@@ -136,8 +140,8 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
 // method-specific route, or an `app.all` handler such as /mcp (a handler takes the context alone; middleware also
 // takes `next`). Wildcard prefixes (`/api/auth/*`) are the last resort, and a request that reached notFound is unmatched.
 function routeOf(c: Ctx) {
-  // A flows route while flows are off is a path no route answers, in the log and the counters too, however it was refused.
-  if (c.get('failure')?.unmatched || flowsOff(c)) return 'unmatched';
+  // A flows or senders route while it is off is a path no route answers, in the log and the counters too, however it was refused.
+  if (c.get('failure')?.unmatched || featureOff(c)) return 'unmatched';
   const routes = c.req.matchedRoutes, exact = routes.filter(route => !route.path.endsWith('*'));
   return (exact.findLast(route => route.method !== 'ALL') ?? exact.findLast(route => route.handler.length < 2)
     ?? routes.findLast(route => route.method !== 'ALL'))?.path ?? 'unmatched';
@@ -155,8 +159,11 @@ const ROUTE_HINTS: [RegExp, RegExp, string][] = [
   [/./, /^\/v1\/(?:inbound\/rules|automations|inbound\/automations)(?:\/|$)/, 'Receiving rules: GET /v1/rules; routes: GET /v1/routing/routes.'],
   [/./, /^\/v1\/webhook-endpoints(?:\/|$)/, 'Sending event webhooks: GET /v1/webhooks; received mail webhooks: GET /v1/inbound/webhooks; forward destinations: GET /v1/endpoints.'],
 ];
-/** A flows route while flows are off (flows/gate.ts): it answers as a path no route answers. */
-const flowsOff = (c: Ctx) => !c.env?.config?.flows && flowsRoute(c.req.method, c.req.path);
+/** A flows route while flows are off (flows/gate.ts), or a senders route while senders are (senders/gate.ts): it answers as a
+ *  path no route answers. */
+const featureOff = (c: Ctx) => (!c.env?.config?.flows && flowsRoute(c.req.method, c.req.path)) || (!c.env?.config?.senders && sendersRoute(c.req.path));
+/** The routes a request may be told of: none of a switch that is off. */
+const offered = (config: Runtime['config'] | undefined, route: { method: string; template: string }) => (config?.flows || !flowsRoute(route.method, route.template)) && (config?.senders || !sendersRoute(route.template));
 // Matched routes whose raw body is bounded below the 12 MiB default before anything parses it ('*' is any method). A
 // route switched off is not matched, so it keeps the unknown-route bound.
 const BODY_LIMITS: [method: string, path: RegExp, bytes: number][] = [
@@ -398,7 +405,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     // MCP has its own streaming reader after OAuth; inbound authenticates its
     // own scoped keys. Unknown routes and public forms are not upload routes.
     if (c.req.path!=='/internal/v1/mail' && c.req.path!=='/internal/v1/mx' && c.req.path!=='/mcp' && !/^\/v1\/inboxes(?:\/|$)/.test(c.req.path) && !c.req.path.startsWith('/v1/inbound/')) {
-      const matched=c.req.matchedRoutes.some(r=>r.method===c.req.method && !r.path.endsWith('*')) && !flowsOff(c);
+      const matched=c.req.matchedRoutes.some(r=>r.method===c.req.method && !r.path.endsWith('*')) && !featureOff(c);
       // The raw-byte attachment upload reads and bounds its own body (a whole file, up to 25 MiB) once it holds the
       // isolate memory for it (sending/mime.ts), so it is not buffered here first.
       if (!(c.req.method==='POST' && c.req.path==='/v1/attachments/upload' && c.get('actor')))
@@ -442,15 +449,18 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   // recorded launch responses also contain audience counts. The MCP listing uses the same predicate (core/access.ts).
   app.use('/v1/*', (c, next) => {
     const flows = c.env.config.flows === true;
-    if (unrestrictedRoute(c.req.path, flows) && c.get('actor')?.domains.length) throw unrestrictedRequired(c.get('actor'), restrictedArea(c.req.path, flows), requiredOf(c));
+    if (unrestrictedRoute(c.req.path, flows, c.env.config.senders === true) && c.get('actor')?.domains.length) throw unrestrictedRequired(c.get('actor'), restrictedArea(c.req.path, flows), requiredOf(c));
     return next();
   });
+  // A key bound to a child sender only sends, as that sender (senders/gate.ts): every other path refuses it, before anything
+  // reads or writes for the route.
+  app.use('/v1/*', (c, next) => { const a = c.get('actor'); if (a?.senderId && !senderKeyRoute(c.req.method, c.req.path)) throw senderKeyRefusal(a.senderId); return next(); });
   app.use('/v1/*', (c, next) => { const refusal = agentSetupRefusal(c.get('actor'), c.req.path, c.req.method); if (refusal) throw refusal; return next(); });
   // Path guards are shared with the MCP listing (core/access.ts). Mailbox paths check receiving consent after mailboxAuth.
   app.use('/v1/*', (c, next) => receivingConsentRoute(c.req.path) && !mailboxRoute(c.req.path) && !filteredInboxPasswords(c) ? requireReceivingConsent(c, next) : next());
-  // While flows are off their routes are paths no route answers: after authentication and the refusals every path gets
-  // (a sender-domain key's 403 on /v1/contacts/*), before anything that reads or writes for a route (idempotency claims).
-  app.use('/v1/*', async (c, next) => flowsOff(c) ? unmatched(c) : next());
+  // While flows or senders are off their routes are paths no route answers: after authentication and the refusals every path
+  // gets (a sender-domain key's 403 on /v1/contacts/*), before anything that reads or writes for a route (idempotency claims).
+  app.use('/v1/*', async (c, next) => featureOff(c) ? unmatched(c) : next());
   // Idempotency-Key on every create that does not handle it itself (inbound paths register their own after inbox auth).
   app.use('/v1/*', (c, next) => mailboxRoute(c.req.path) ? next() : authenticatedCreates(c, next));
   // These areas have read or send routes as well as manage routes. An MX member's
@@ -503,7 +513,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
   // Flows routes are not offered while flows are off, so no advice names one (flows/gate.ts).
   function unmatched(c: Ctx) {
     c.set('failure', { code: 'NOT_FOUND', unmatched: true });
-    const routes = c.env?.config?.flows ? routeTable(app) : routeTable(app).filter(r => !flowsRoute(r.method, r.template));
+    const routes = routeTable(app).filter(r => offered(c.env?.config, r));
     const advice = /^\/v1\//.test(c.req.path) ? unmatchedAdvice(routes, c.req.method, c.req.path) : null;
     if (advice?.details.allowedMethods) c.header('Allow', (advice.details.allowedMethods as string[]).join(', '));
     return c.json({ error: { code: 'NOT_FOUND', message: `Route not found: no endpoint answers ${c.req.method} on this path.${routeHint(c.req.method, c.req.path)}${advice ? ` ${advice.message}` : ''} Public operations are listed in /openapi.json, /llms.txt and /docs.md.`, requestId: c.get('requestId'), retryable: false, ...(advice ? { details: [advice.details] } : {}) } }, 404);
@@ -561,12 +571,12 @@ export async function createOpenApiApp(): Promise<App> {
     import('./mailbox/routes.js'), import('./auth/workspaces.js'), import('./ses/byo/connections.js'), import('./mcp/server.js'), import('./analytics/public-stats.js'), import('./domains/overview-setup.js'), import('./operator/routes.js'),
     import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js'),
   ]));
-  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }, { registerAppEvents }, { registerFlows }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js'), import('./flows/events.js'), import('./flows/routes.js')]));
+  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }, { registerAppEvents }, { registerFlows }, { registerSenders }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js'), import('./flows/events.js'), import('./flows/routes.js'), import('./senders/routes.js')]));
   registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAppEvents(full); registerFlows(full); registerAudienceQuery(full); registerNewsletters(full);
   registerTemplates(full); registerSending(full); registerOperations(full); registerSesRegions(full); registerMailbox(full);
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);
-  registerBilling(full); registerStripeWebhook(full); registerFeedback(full);
+  registerBilling(full); registerStripeWebhook(full); registerFeedback(full); registerSenders(full);
   const [{ registerSupportNotes }, { registerSupportActions }, { registerAnalytics }, { registerAbuse }, { registerAbuseAlerts }, { registerDiskAlert }, { registerHealth }, { registerGlass }, { registerLinkedImages }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await wrapModuleLoad(() => Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./analytics/routes.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/disk-alert.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./sending/linked-images.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]));
   registerSupportNotes(full); registerSupportActions(full); registerSupportStaffMail(full); registerFeedbackTriage(full); registerSupportAgents(full); registerAnalytics(full); registerAbuse(full); registerAbuseAlerts(full); registerDiskAlert(full); registerHealth(full); registerGlass(full); registerLinkedImages(full);
   return full;
@@ -605,8 +615,8 @@ export function createApp(options: { fallback?: MiddlewareHandler<AppEnv> } = {}
     fetch: (async (request: Request, env?: Runtime, executionCtx?: import('hono').ExecutionContext) => {
       const pathname = getPath(request);
       const group = routeGroupFor(pathname);
-      // While flows are off their group is not even loaded: the base shell answers, as for a path no route answers.
-      if (!group || (group === 'flows' && env?.config?.flows !== true)) return getBase().fetch(request, env, executionCtx);
+      // While flows or senders are off their group is not even loaded: the base shell answers, as for a path no route answers.
+      if (!group || (group === 'flows' && env?.config?.flows !== true) || (group === 'senders' && env?.config?.senders !== true)) return getBase().fetch(request, env, executionCtx);
       let target: App;
       try { target = await getGroupApp(group); }
       catch (error) {

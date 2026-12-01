@@ -366,6 +366,10 @@ export type ApiKey = {
          */
         client: string | null;
     } | null;
+    /**
+     * Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains.
+     */
+    senderId?: string;
 };
 
 export type CreateApiKey = {
@@ -386,6 +390,10 @@ export type CreateApiKey = {
      * When the key stops working. Omit or null for a key that never expires; an inbox key also ends with its inbox, and its expiry is at most that end.
      */
     expiresAt?: string | null;
+    /**
+     * A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled.
+     */
+    senderId?: string;
 };
 
 /**
@@ -2169,6 +2177,10 @@ export type SendEmailInput = {
      */
     screen?: boolean;
     /**
+     * Send as this sender (listSenders): its daily limit and status apply, and every From must be at a domain assigned to it. Omit, or give the root sender’s ID, to send as the workspace itself; a key made for a sender always sends as it. Only where senders are enabled.
+     */
+    senderId?: string;
+    /**
      * Track a conversation through this receivable address. Use explicit subject and text/html. Requires unrestricted manage permission; From and Reply-To must belong to the address.
      */
     replyAddressId?: string;
@@ -2204,6 +2216,10 @@ export type SendEmailBatchInput = {
      * Up to 100 messages. Their html and text together may hold 10 MiB (413 BATCH_CONTENT_TOO_LARGE).
      */
     emails: Array<BatchSendEmailItem>;
+    /**
+     * Send every message as this sender (listSenders), as sendEmail senderId does.
+     */
+    senderId?: string;
 };
 
 export type BatchSendEmailItem = {
@@ -2354,6 +2370,10 @@ export type Email = {
      */
     createdAt: string;
     updatedAt: string;
+    /**
+     * The child sender it was sent as (listSenders); null for the workspace itself. Only where senders are enabled.
+     */
+    senderId?: string | null;
 };
 
 export type EmailDetail = {
@@ -8008,6 +8028,70 @@ export type FeedbackRequest = {
      * What you were trying to do, in a sentence or two.
      */
     context?: string;
+};
+
+export type Sender = {
+    id: string;
+    /**
+     * Null for the root sender, the workspace itself.
+     */
+    parentId: string | null;
+    name: string;
+    clientReference: string | null;
+    /**
+     * paused: its sends are refused with 403 SENDER_PAUSED; other senders are unaffected. The root is always active.
+     */
+    status: 'active' | 'paused';
+    /**
+     * A child’s daily limit. Null for the root, whose limit is the workspace’s own.
+     */
+    dailyLimit: number | null;
+    /**
+     * The domains assigned to it. The root’s is empty: it sends from every domain not assigned to a child.
+     */
+    domains: Array<string>;
+    createdAt: string;
+    updatedAt: string;
+};
+
+export type CreateSender = {
+    name: string;
+    /**
+     * Your own ID for it (a customer or account ID in your system), unique in the workspace.
+     */
+    clientReference?: string;
+    /**
+     * Recipients it may send to in any rolling 24 hours. The children’s limits together may not exceed the workspace’s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE).
+     */
+    dailyLimit: number;
+    /**
+     * The root sender’s ID: a child hangs under the root (one level for now). Omit for the root.
+     */
+    parentId?: string;
+    /**
+     * Domains of this workspace (domain names, as createDomain added them) assigned to it: their mail then goes only through it. Replaces what it had; a domain assigned to another child is refused (409 DOMAIN_ASSIGNED).
+     */
+    domains?: Array<string>;
+};
+
+export type UpdateSender = {
+    name?: string;
+    /**
+     * null removes it.
+     */
+    clientReference?: string | null;
+    /**
+     * Recipients it may send to in any rolling 24 hours. The children’s limits together may not exceed the workspace’s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE).
+     */
+    dailyLimit?: number;
+    /**
+     * paused stops a child’s sends at once; active resumes them.
+     */
+    status?: 'active' | 'paused';
+    /**
+     * Domains of this workspace (domain names, as createDomain added them) assigned to it: their mail then goes only through it. Replaces what it had; a domain assigned to another child is refused (409 DOMAIN_ASSIGNED).
+     */
+    domains?: Array<string>;
 };
 
 export type BindMcpConnectionData = {
@@ -31003,3 +31087,273 @@ export type SendFeedbackResponses = {
 };
 
 export type SendFeedbackResponse = SendFeedbackResponses[keyof SendFeedbackResponses];
+
+export type ListSendersData = {
+    body?: never;
+    path?: never;
+    query?: {
+        cursor?: string;
+        limit?: number;
+    };
+    url: '/v1/senders';
+};
+
+export type ListSendersErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type ListSendersError = ListSendersErrors[keyof ListSendersErrors];
+
+export type ListSendersResponses = {
+    /**
+     * Success
+     */
+    200: {
+        data: Array<Sender>;
+        nextCursor: string | null;
+    };
+};
+
+export type ListSendersResponse = ListSendersResponses[keyof ListSendersResponses];
+
+export type CreateSenderData = {
+    body: CreateSender;
+    path?: never;
+    query?: never;
+    url: '/v1/senders';
+};
+
+export type CreateSenderErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type CreateSenderError = CreateSenderErrors[keyof CreateSenderErrors];
+
+export type CreateSenderResponses = {
+    /**
+     * Success
+     */
+    201: Sender;
+};
+
+export type CreateSenderResponse = CreateSenderResponses[keyof CreateSenderResponses];
+
+export type GetSenderData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/senders/{id}';
+};
+
+export type GetSenderErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetSenderError = GetSenderErrors[keyof GetSenderErrors];
+
+export type GetSenderResponses = {
+    /**
+     * Success
+     */
+    200: Sender;
+};
+
+export type GetSenderResponse = GetSenderResponses[keyof GetSenderResponses];
+
+export type UpdateSenderData = {
+    body: UpdateSender;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/senders/{id}';
+};
+
+export type UpdateSenderErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type UpdateSenderError = UpdateSenderErrors[keyof UpdateSenderErrors];
+
+export type UpdateSenderResponses = {
+    /**
+     * Success
+     */
+    200: Sender;
+};
+
+export type UpdateSenderResponse = UpdateSenderResponses[keyof UpdateSenderResponses];

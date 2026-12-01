@@ -39,7 +39,9 @@ export type Refused = { allowed: false; code: string; item?: number; reason?: st
    * and Retry-After's seconds; for a send scheduled for later, the marketing scheduled within a day of it and a day's budget. */
   step?: number; steps?: number; used?: number; fits?: number; retryAfter?: number; scheduled?: boolean; backlog?: number | null; budget?: number | null;
   /** RAMP_PAUSED: the quarantined campaign and its pause code. */
-  campaignId?: string; pauseCode?: string };
+  campaignId?: string; pauseCode?: string;
+  /** The senders' refusals (migration 624): the child the send went through, and the sender the From domain is assigned to (null: the root). */
+  sender?: string | null; owner?: string | null };
 
 /** The installation's side of every decision: limits, sending mode and policy. */
 async function policy(runtime: Runtime) {
@@ -89,12 +91,16 @@ export type AdmissionRequest = {
   /** Replaces the installation's built-in policy for this one decision: only a reply builtinReplyException allowed. */
   builtin?: ReturnType<typeof builtinPolicy>;
 };
-/** The send_admission(...) call. `actor` is a jsonb {id, domains}; `assets` the attachment IDs the sender may use. */
+/** The send_admission(...) call. `actor` is a jsonb {id, domains, sender}; `assets` the attachment IDs the sender may use. */
 export async function admission(runtime: Runtime, workspaceId: SQL | string, actor: SQL, request: AdmissionRequest, extra?: SQL, assets: SQL = sql`'[]'::jsonb`) {
   const req = sql`${JSON.stringify({ ...await policy(runtime), ...request, locks: typeof request.locks === 'string' ? request.locks : 'held' })}::jsonb${extra ? sql` || ${extra}` : sql``}`;
   return sql`send_admission(${workspaceId}, ${actor}, ${req}, ${assets})`;
 }
-export const actorJson = (a: { keyId: string; domains: string[] }) => sql`${JSON.stringify({ id: a.keyId, domains: a.domains })}::jsonb`;
+// `sender`: the child sender the send goes through (senders/gate.ts sendThrough); none for the root. It is the only thing a
+// send adds for senders: whether a workspace's domains are assigned is its data's (migration 624), so a send that names no
+// sender is the same statement, with the same parameters, whatever NIGHTMAIL_SENDERS says (the Rust front mirrors them:
+// scripts/rust-send-fixtures.ts, rust-hosted-fixtures.ts).
+export const actorJson = (a: { keyId: string; domains: string[]; senderId?: string }) => sql`${JSON.stringify({ id: a.keyId, domains: a.domains, ...(a.senderId ? { sender: a.senderId } : {}) })}::jsonb`;
 
 const count = (value: number) => value.toLocaleString('en-US');
 export const duplicateAttachment = () => new ApiError(422, 'DUPLICATE_ATTACHMENT', 'An attachment can appear only once per message.');
@@ -137,6 +143,18 @@ export function refusal(runtime: Runtime, d: Refused, local: { batch?: boolean; 
     case 'RAMP_PAUSED': {
       const error = new ApiError(409, d.code, `Marketing from this workspace is paused: campaign ${d.campaignId} was paused automatically (${d.pauseCode}). Review that campaign and resume it first, or cancel it. Transactional mail still sends.`);
       error.details = [{ campaignId: d.campaignId, pauseCode: d.pauseCode }];
+      return error;
+    }
+    // Senders (src/senders/, migration 624).
+    case 'SENDER_NOT_FOUND': return new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
+    case 'SENDER_PAUSED': return new ApiError(403, d.code, `Sender ${d.sender} is paused: its mail is refused until it is resumed (updateSender status active). Other senders are unaffected.`);
+    case 'SENDER_DOMAIN_NOT_ASSIGNED': return item(new ApiError(403, d.code, d.owner
+      ? `This domain is assigned to sender ${d.owner}: send as that sender (senderId, or a key made for it).`
+      : d.sender ? `This domain isn't assigned to sender ${d.sender}: it sends only from its own domains (updateSender domains).` : 'This domain isn\u2019t assigned to a sender.', 'from'));
+    case 'SENDER_LIMIT_REACHED': {
+      const resetAt = new Date(d.resetAt!).toISOString(), incoming = d.incoming ?? 0;
+      const error = new ApiError(429, d.code, `Sender ${d.sender} sends to at most ${count(d.cap!)} recipients in any 24 hours; ${count(d.used ?? 0)} are used. Rolling usage expires from ${resetAt}.${incoming > d.cap! ? ' This submission exceeds its whole limit.' : ''}`, undefined, incoming <= d.cap!, resetAt);
+      error.details = [{ senderId: d.sender, dailyLimit: d.cap, used: d.used, requested: incoming, resetAt }];
       return error;
     }
     case 'INVALID_SCHEDULE': return new ApiError(422, d.code, `Schedule between now and ${SEND_LIMITS.schedule.horizonSeconds / 86_400} days from now.`, 'scheduledAt');

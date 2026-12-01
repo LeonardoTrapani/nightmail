@@ -99,6 +99,9 @@ const resources: Record<string, { label: string; actions: Record<string, string>
   } },
   // One action: listed as that action's own arguments, with no action argument (resolveAction in mcp.ts takes the one).
   sendFeedback: { label: 'Tell Nightmail what got in your way, or ask support (answered by email to a person)', actions: { send: 'sendFeedback' } },
+  senders: { label: 'Senders: sub-tenants sending from their own domains within a daily limit carved from the workspace\u2019s', actions: {
+    list: 'listSenders', get: 'getSender', create: 'createSender', update: 'updateSender',
+  } },
   webhooks: { label: 'Outbound webhooks', actions: {
     list: 'listWebhooks', get: 'getWebhook', create: 'createWebhook', update: 'updateWebhook', delete: 'deleteWebhook', rotateSecret: 'rotateWebhookSecret', test: 'testWebhook', deliveries: 'listWebhookDeliveries', delivery: 'getWebhookDelivery', retry: 'retryWebhookDelivery',
   } },

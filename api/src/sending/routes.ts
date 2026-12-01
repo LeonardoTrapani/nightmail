@@ -26,6 +26,7 @@ import { sentCampaignEmail, sentCampaignContent, visibleEmailContent } from '../
 import { attachmentRows, validateHtmlUrls, saveAttachment, uploadBody, attachmentDownload, bytesDigest } from './mime.js';
 import { workspacePostalAddress, admitEmails, sendCall, type SendReceipt } from './front-door.js';
 import { releaseJobId, scheduleTime, scheduledEvent, queueRelease } from './scheduled.js';
+import { sendThrough, unknownSenderField } from '../senders/gate.js';
 import { registerCampaigns } from '../campaigns/routes.js';
 
 export function registerSending(app: App) {
@@ -52,8 +53,10 @@ export function registerSending(app: App) {
     return c.json(await advisoryCheck(c.env, a, mail, mail === input ? 'draft' : 'email'), 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/emails/send', operationId: 'sendEmail', description: `${SCREEN_LIMIT_NOTE} ${RAMP_NOTE} ${BUILTIN_NOTE} ${ATTACHMENT_NOTE}`, tags: ['Emails'], security, request: { headers: SendIdempotencyHeaders, body: json(SingleSendInput) }, responses: { 202: response(SingleReceipt), ...errors } }), async c => {
-    const a = actor(c, 'send'); const input = normalizeSender(c.req.valid('json'));
-    const replyAddressId = input.replyAddressId ?? input.replyMailboxId;
+    const input = normalizeSender(c.req.valid('json'));
+    if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    const a = actor(c, 'send'), replyAddressId = input.replyAddressId ?? input.replyMailboxId;
+    await sendThrough(c, a, input.senderId, { scheduled: !!input.scheduledAt, tracked: !!replyAddressId }, input.attachments.length > 0);
     if (replyAddressId) {
       if (a.domains.length || !a.permissions.includes('manage')) throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
       if (input.html) await validateHtmlUrls(input.html);
@@ -67,7 +70,10 @@ export function registerSending(app: App) {
     return c.json(SingleReceipt.parse({ ...result, ...recipientWarnings(sendRecipients(input)) }), 202);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/emails/batch', operationId: 'sendEmailBatch', description: `${SCREEN_LIMIT_NOTE} ${RAMP_NOTE} ${BUILTIN_NOTE} ${ATTACHMENT_NOTE}`, tags: ['Emails'], security, request: { headers: SendIdempotencyHeaders, body: json(BatchInput) }, responses: { 202: response(BatchReceipt), ...errors } }), async c => {
-    const a = actor(c, 'send'); const input = c.req.valid('json');
+    const input = c.req.valid('json');
+    if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    const a = actor(c, 'send');
+    await sendThrough(c, a, input.senderId, { scheduled: false, tracked: false }, input.emails.some(m => m.attachments.length > 0));
     if (batchContent(input.emails) > SEND_LIMITS.batchContentChars) throw new ApiError(413, 'BATCH_CONTENT_TOO_LARGE', `Combined batch body content may not exceed ${SEND_LIMITS.batchContentChars / 1024 / 1024} MiB.`);
     const result = await batchMemory(input.emails, () => admitEmails(sendCall(c), a, input), { workspaceId: a.workspaceId, signal: c.req.raw.signal });
     const receipts = (result as { data: SendReceipt[] }).data;
@@ -109,7 +115,7 @@ export function registerSending(app: App) {
       q.from ? gte(emails.createdAt, q.from) : undefined, q.to ? lt(emails.createdAt, q.to) : undefined,
       search ? sql`sending_log_text(${emails.id},${emails.campaignId},${emails.providerId},${emails.from},${emails.subject},${emails.to} || ${emails.cc} || ${emails.bcc}) ILIKE ${search}` : undefined,
     );
-    type RawEmailRow = { untrusted_content: boolean; id: string; region: string; campaign_id: string | null; from_address: string; from_name: string | null; kind: 'transactional' | 'marketing'; to_addresses: string[]; cc_addresses: string[]; bcc_addresses: string[]; subject: string; status: EmailStatus; provider_id: string | null; simulated: boolean; attempt_started_at: string | null; error_code: string | null; suppression_reason: string | null; scheduled_at: string | null; created_at: string; updated_at: string; candidate_count: number };
+    type RawEmailRow = { untrusted_content: boolean; id: string; region: string; campaign_id: string | null; from_address: string; from_name: string | null; kind: 'transactional' | 'marketing'; to_addresses: string[]; cc_addresses: string[]; bcc_addresses: string[]; subject: string; status: EmailStatus; provider_id: string | null; simulated: boolean; attempt_started_at: string | null; error_code: string | null; suppression_reason: string | null; scheduled_at: string | null; created_at: string; updated_at: string; sender_id: string | null; candidate_count: number };
     const { rows } = await budgetedRead(c.env.db, db => db.execute<RawEmailRow>(sql`
       WITH candidate AS (
         SELECT (${sentUntrustedContent}) AS untrusted_content,
@@ -121,7 +127,7 @@ export function registerSending(app: App) {
           ${emails.subject} AS subject, ${emails.status} AS status, ${emails.providerId} AS provider_id,
           ${emails.simulated} AS simulated, ${emails.attemptStartedAt} AS attempt_started_at,
           ${emails.errorCode} AS error_code, ${emails.suppressionReason} AS suppression_reason,
-          ${emails.scheduledAt} AS scheduled_at, ${emails.createdAt} AS created_at, ${emails.updatedAt} AS updated_at,
+          ${emails.scheduledAt} AS scheduled_at, ${emails.createdAt} AS created_at, ${emails.updatedAt} AS updated_at, sending_emails.sender_id,
           (octet_length(${emails.to}::text) + octet_length(${emails.cc}::text) + octet_length(${emails.bcc}::text) + octet_length(${emails.subject}) + 512) AS row_bytes
         FROM ${emails} WHERE ${where}
         ORDER BY ${emails.createdAt} DESC, ${emails.id} DESC LIMIT ${q.limit + 1}
@@ -140,7 +146,7 @@ export function registerSending(app: App) {
       SELECT untrusted_content, p.id, region, campaign_id, from_address, coalesce(p.own_from_name, r.from_name) AS from_name, kind,
         to_addresses, cc_addresses, bcc_addresses, subject, status, provider_id, simulated,
         attempt_started_at::text, error_code, suppression_reason, scheduled_at::text,
-        created_at::text, updated_at::text,
+        created_at::text, updated_at::text, sender_id,
         (SELECT count(*)::int FROM candidate) AS candidate_count
       FROM page p LEFT JOIN reviewed r ON r.id = p.review_id AND r.workspace_id = p.workspace_id
       ORDER BY rn`), readLimit(READ_LIMIT.emails));
@@ -151,7 +157,7 @@ export function registerSending(app: App) {
       from: r.from_address, fromName: r.from_name, kind: r.kind, to: r.to_addresses, cc: r.cc_addresses,
       bcc: r.bcc_addresses, subject: r.subject, status: r.status, providerId: r.provider_id,
       simulated: r.simulated, attemptStartedAt: r.attempt_started_at, errorCode: r.error_code,
-      suppressionReason: r.suppression_reason, scheduledAt: r.scheduled_at, createdAt: r.created_at, updatedAt: r.updated_at,
+      suppressionReason: r.suppression_reason, scheduledAt: r.scheduled_at, createdAt: r.created_at, updatedAt: r.updated_at, ...(c.env.config.senders ? { senderId: r.sender_id } : {}),
     })));
     const rawById = new Map(rawPage.map(r => [r.id, r.created_at]));
     const bounded = buildBoundedPageJson(items, candidateCount > items.length, maxBytes);
@@ -162,7 +168,7 @@ export function registerSending(app: App) {
     return c.body(payload, 200, { 'content-type': 'application/json; charset=UTF-8' }) as never;
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/emails/{id}', operationId: 'getEmail', tags: ['Emails'], security, request: { params: IdParams }, responses: { 200: response(Email), ...errors } }), async c => {
-    const a = actor(c), [row] = await c.env.db.select(emailColumns).from(emails).where(mailWhere(a, c.req.valid('param').id)).limit(1);
+    const a = actor(c), [row] = await c.env.db.select({ ...emailColumns, ...(c.env.config.senders ? { senderId: sql<string | null>`sending_emails.sender_id` } : {}) }).from(emails).where(mailWhere(a, c.req.valid('param').id)).limit(1);
     return c.json(emailView(listedSubject(a, row ?? notFound('Email'))), 200);
   });
   const emailSnapshotBytes = async (db: DbExecutor, a: Actor, emailId: string) => {

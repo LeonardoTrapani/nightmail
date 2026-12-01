@@ -68,6 +68,7 @@ Object.assign(SKIP, {
 });
 SKIP.retryInboundWebhookDelivery='Requires an exhausted run-owned inbound delivery; retries and leases are exercised offline.';
 SKIP.sendFeedback='Files a ticket in the support inbox that staff read; covered by isolated acceptance.';
+for (const op of ['createSender', 'updateSender'] as const) SKIP[op] = 'A child sender carves the shared fixture\u2019s daily limit and is never deleted; covered by isolated acceptance.';
 SKIP.identifyContact='Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
 SKIP.trackAppEvent='Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
 for (const op of ['getFlowSchema', 'createFlow', 'updateFlowDraft', 'listFlows', 'getFlow', 'validateFlow', 'simulateFlow', 'requestFlowActivation', 'pauseFlow', 'getFlowVersion', 'getFlowVersionEmail', 'getFlowActivationReview', 'getFlowActivationReviewEmail', 'approveFlowActivation', 'sendFlowTestEmail', 'getFlowStats', 'listFlowEnrollments', 'getFlowEnrollment'] as const) SKIP[op] = 'Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
@@ -538,6 +539,11 @@ async function audience() {
     const after = (await api('getContact', { path: c })).topics.find(row => row.topicId === tp.id);
     check(after?.subscribed === false && after.chosen && (await api('getContact', { path: c })).marketingConsent === 'subscribed', 'topic opt-out not recorded on its own');
     check((await api('listContactConsentEvents', { path: c })).data.some(row => row.topicId === tp.id && row.status === 'unsubscribed'), 'no topic consent record');
+  });
+  await step('Senders: the workspace\u2019s root sender, listed and read', async () => {
+    const root = (await api('listSenders', { query: { limit: 100 } })).data.find(row => row.parentId === null);
+    check(!!root && root.status === 'active' && root.dailyLimit === null, 'no root sender');
+    check((await api('getSender', { path: { id: root!.id } })).id === root!.id, 'root sender not read');
   });
   const added = await api('addListMembers', { path: l, body: { contactIds: [c.id] } });
   check(added.added === 1, 'did not add exactly one member');

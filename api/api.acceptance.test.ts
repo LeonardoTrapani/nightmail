@@ -921,7 +921,7 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   assert.deepEqual(resourceInventory().map(x=>x.operation).sort(), [...catalog.keys()].sort());
   // The listing's byte budget is measured as sent, for the largest credential (Hosted MCP members and invitations).
   const plain = resourceTools(catalog);
-  assert.equal(plain.length, 33);
+  assert.equal(plain.length, 34);
   // tools/list leaves out the hints that equal the MCP spec's defaults: every tool it can list (each operation's Code Mode
   // tool, each plain resource tool and describe_tool, the workspace tools) keeps the same effective hints, and keeps
   // destructiveHint wherever it was set.
@@ -4761,7 +4761,8 @@ describe('Public contract and authentication', () => {
     // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
     assert.deepEqual(unreleased, new Set(unreleasedOperations));
     const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt',
-      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued', 'FlowStats', 'FlowEnrollmentSummary', 'FlowEnrollment'];
+      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued', 'FlowStats', 'FlowEnrollmentSummary', 'FlowEnrollment',
+      'Sender', 'CreateSender', 'UpdateSender'];
     for (const schema of theirs) {
       assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
     }
@@ -7381,9 +7382,10 @@ describe('Hosted MCP OAuth and tools', () => {
       const [{ createApp, createOpenApiApp }, { createRegisteredDocument }, { dispatchAsActor }, { getMcpGrantActor }, { OPERATION_PERMISSIONS, permissionExtension, permissionOf }] = await Promise.all([
         import('./src/app.js'), import('./src/docs/openapi-docs.js'), import('./src/auth/keys.js'), import('./src/mcp/auth.js'), import('./src/core/operation-permissions.js')]);
       type Row = import('./src/core/operation-permissions.js').OperationPermission;
-      // Flows on too: switched off, their routes answer 404 to every credential (flows/gate.ts), which says nothing of their guards.
-      runtime.config.multiTenant = true; runtime.config.flows = true;
-      cleanup(t, async () => { runtime.config.multiTenant = false; runtime.config.flows = false; });
+      // Flows and senders on too: switched off, their routes answer 404 to every credential (flows/gate.ts, senders/paths.ts),
+      // which says nothing of their guards.
+      runtime.config.multiTenant = true; runtime.config.flows = true; runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.multiTenant = false; runtime.config.flows = false; runtime.config.senders = false; });
       runtime.config.apiRateLimitPerMinute = 1_000_000;
       // Agent inboxes keep their mail in object storage: a map stands in for the bucket.
       const objects = new Map<string, Uint8Array>();
@@ -8824,8 +8826,8 @@ describe('Hosted MCP OAuth and tools', () => {
           if(op.method!=='get')continue;gets++;
           const path=op.path.replace(/\{([^}]+)\}/g,(_,field:string)=>encodeURIComponent(dummy((spec.paths[op.path].get.parameters??[]).find((p:Json)=>p.in==='path'&&p.name===field)?.schema)));
           const status=(await dispatchAsActor(app,new Request(`${PUBLIC_ORIGIN}${path}`,{headers:{accept:'application/json'}}),runtime,grantActor,{requestId:`req_${'0'.repeat(32)}`,clientIp:null,userAgent:null})).status;
-          // A switched-off feature (flows/gate.ts) is neither listed nor answered: its routes are the unknown-route 404.
-          if(op.feature==='flows'&&!runtime.config.flows){assert.deepEqual([receiving.has(name),status],[false,404],name);continue;}
+          // A switched-off feature (flows/gate.ts, senders/paths.ts) is neither listed nor answered: its routes are the unknown-route 404.
+          if(op.feature&&!runtime.config[op.feature]){assert.deepEqual([receiving.has(name),status],[false,404],name);continue;}
           assert.equal(receiving.has(name),status!==401&&status!==403,`${name}: listed=${receiving.has(name)}, REST ${status}`);
         }
         assert.ok(gets>=80,String(gets));
@@ -8887,8 +8889,8 @@ describe('Hosted MCP OAuth and tools', () => {
           if (op.method !== 'get') continue; gets++;
           const path = op.path.replace(/\{([^}]+)\}/g, (_, field: string) => encodeURIComponent(dummy((spec.paths[op.path].get.parameters ?? []).find((p: Json) => p.in === 'path' && p.name === field)?.schema)));
           const reply = await request('GET', path, bearer);
-          // A switched-off feature (flows/gate.ts) is neither listed nor answered: its routes are the unknown-route 404.
-          if (op.feature === 'flows' && !runtime.config.flows) { if (ops.has(name) || reply.status !== 404) mismatches.push(`${label} ${name}: listed=${ops.has(name)}, REST ${reply.status} while flows are off`); continue; }
+          // A switched-off feature (flows/gate.ts, senders/paths.ts) is neither listed nor answered: its routes are the unknown-route 404.
+          if (op.feature && !runtime.config[op.feature]) { if (ops.has(name) || reply.status !== 404) mismatches.push(`${label} ${name}: listed=${ops.has(name)}, REST ${reply.status} while ${op.feature} are off`); continue; }
           if (ops.has(name) !== (reply.status !== 401 && reply.status !== 403)) mismatches.push(`${label} ${name}: listed=${ops.has(name)}, REST ${reply.status} ${reply.body?.error?.code}`);
         }
         assert.ok(gets >= 80, String(gets));
@@ -20752,8 +20754,8 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink',
         // Keep their receipts in flow_input_receipts for 30 days (src/flows/inputs.ts), never here.
         'identifyContact', 'trackAppEvent',
-        // A create the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
-        'createFlow',
+        // Creates the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
+        'createFlow', 'createSender',
         // A request for a review: its key replays the same review (flows/activation.ts).
         'requestFlowActivation',
         // A flow's test email keeps its key: SEND_PATH's partial indexes (migration 390) name only the routes they did.
@@ -65175,5 +65177,212 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
     }
     console.log('flows: sending on overlapping connections: ' + races + ' races, ' + sent + ' sent, ' + wiped + ' erasures; ' + JSON.stringify(Object.fromEntries(outcomes)));
     assert.deepEqual(errors(), []);
+  });
+});
+
+
+// ---- Senders (src/senders/): sub-tenants inside a workspace, NIGHTMAIL_SENDERS ----
+// Every shard's own server runs with senders off (NIGHTMAIL_SENDERS unset, and self-hosted). The tests below switch them on in
+// an in-process runtime only: inside the simulated fixture's transaction that always rolls back, or, for sends that must really
+// run at the same time, on a Hosted database of their own that is dropped afterwards.
+describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
+  const rpcHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
+  const seen = (reply: Reply) => ({ status: reply.status, allow: reply.headers.get('allow'), body: reply.body?.error ? { ...reply.body, error: { ...reply.body.error, requestId: undefined } } : reply.body });
+  const toolNames = async (request: typeof http, secret: string) => ok(await request('POST', '/mcp?codemode=false', secret, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders)).result.tools.map((tool: Json) => tool.name as string);
+  const domainName = (label: string) => `${unique(label)}.example`;
+
+  test('the senders switch is on only for Hosted with NIGHTMAIL_SENDERS=on, and a bad value turns it off without failing, logged once and listed on the Health page', async t => {
+    const { loadConfig, disabledSettings } = await import(`./src/config.js?senders=${randomUUID()}`) as typeof import('./src/config.js');
+    const lines: string[] = [];
+    t.mock.method(console, 'error', (line: string) => { lines.push(line); });
+    const base = { PUBLIC_URL: 'https://app.example.org', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google' };
+    assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_SENDERS: 'on' }).senders, true);
+    assert.equal(loadConfig({ ...base, NIGHTMAIL_SENDERS: 'on' }).senders, false, 'self-hosted: off');
+    assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_SENDERS: 'off' }).senders, false);
+    assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true' }).senders, false, 'default: off');
+    assert.deepEqual(disabledSettings(), []);
+    for (let i = 0; i < 2; i++) assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_SENDERS: 'yes' }).senders, false, 'a bad value: off, and the configuration still loads');
+    assert.deepEqual(disabledSettings(), [{ feature: 'senders', settings: ['NIGHTMAIL_SENDERS'], reason: 'invalid' }]);
+    assert.deepEqual(lines.map(line => JSON.parse(line)).filter(line => line.code === 'OPTIONAL_FEATURE_DISABLED').map(line => line.feature), ['senders']);
+  });
+
+  test('switched off, every senders path answers as a sibling path no route answers, and sends, keys, emails and MCP answer as before', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
+      runtime.config.multiTenant = true;
+      cleanup(t, async () => { runtime.config.multiTenant = false; });
+      assert.notEqual(runtime.config.senders, true);
+      const wid = runtime.config.workspaceId;
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-off'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const scoped = ok(await local('POST', '/v1/api-keys', { name: unique('senders-off-scoped'), permissions: ['read', 'send', 'manage'], domains: ['example.com'] }), 201).secret as string;
+      const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0]?.id as string;
+      assert.ok(root, 'The workspace got its root sender when it was made (migration 620).');
+      for (const [method, path, body] of [['GET', '/v1/senders', undefined], ['POST', '/v1/senders', { name: 'Child', dailyLimit: 1 }], ['GET', `/v1/senders/${root}`, undefined],
+        ['PATCH', `/v1/senders/${root}`, { name: 'Renamed' }], ['OPTIONS', '/v1/senders', undefined]] as const) for (const credential of [key, scoped, MANAGER]) {
+        const [off, other] = [await request(method, path, credential, body), await request(method, path.replace('/v1/senders', '/v1/sendersx'), credential, body)];
+        assert.equal(off.status, 404, `${method} ${path}`);
+        assert.equal(JSON.stringify(seen(off)), JSON.stringify(seen(other)).replaceAll('sendersx', 'senders'), `${method} ${path}`);
+      }
+      // A field that isn't one yet, as the strict schemas answered it.
+      const sent = mail();
+      assert.equal(error(await request('POST', '/v1/emails/send', key, { ...sent, senderId: root }), 422, 'VALIDATION_FAILED').message, 'Request fields are invalid: senderId is not a supported field.');
+      assert.equal(error(await request('POST', '/v1/emails/batch', key, { emails: [sent], senderId: root }), 422, 'VALIDATION_FAILED').field, 'senderId');
+      assert.match(error(await local('POST', '/v1/api-keys', { name: unique('senders-off-key'), senderId: root }), 422, 'VALIDATION_FAILED').message, /senderId is not a field of a key/);
+      // Mail a child sent while senders were on reads as before: no senderId, in the list, the email and its webhook payload.
+      const email = 'email_' + randomUUID().replaceAll('-', ''), child = 'snd_' + randomUUID().replaceAll('-', '');
+      await db.query("INSERT INTO senders(id,workspace_id,parent_id,name,daily_limit) VALUES ($1,$2,$3,'Child',5)", [child, wid, root]);
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,sender_id)
+        VALUES ($1,$2,$3,'fixture','sender@example.com','["recipient@example.com"]','[]','[]','Senders off',jsonb_build_object('testCampaignId',null,'kind','transactional','from','sender@example.com',
+          'to',jsonb_build_array('recipient@example.com'),'cc','[]'::jsonb,'bcc','[]'::jsonb,'replyTo','[]'::jsonb,'region',$3::text,'subject','Senders off','text','Senders off',
+          'attachments','[]'::jsonb,'tracking',false,'headers','[]'::jsonb),true,$4)`, [email, wid, REGION, child]);
+      const listed = ok(await request('GET', '/v1/emails', key)).data.find((row: Json) => row.id === email);
+      assert.ok(listed && !('senderId' in listed) && !('senderId' in ok(await request('GET', `/v1/emails/${email}`, key))));
+      // A key made for a child while senders were on works only while they are.
+      const childKey = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+      secrets.add(childKey);
+      await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains,sender_id) VALUES ($1,$2,'Child key',$3,$4,'["send"]','[]',$5)`, [unique('key'), wid, createHash('sha256').update(childKey).digest('hex'), childKey.slice(0, 11), child]);
+      error(await request('POST', '/v1/emails/send', childKey, mail()), 401, 'AUTH_INVALID');
+      const names = await toolNames(request, key);
+      assert.ok(names.includes('listDomains') && !names.some((name: string) => /Sender\b|Senders\b/.test(name)), names.join(','));
+    });
+  });
+
+  test('a paused child is refused and its siblings still send; a child key sends only as its child from its domains and reaches nothing else; mail, webhooks and the list carry senderId', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, [a, b, unassigned] = [domainName('senders-a'), domainName('senders-b'), domainName('senders-root')];
+      for (const name of [a, b, unassigned]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const senders = page(await request('GET', '/v1/senders', key));
+      assert.equal(senders.length, 1);
+      const root = senders[0]!;
+      assert.deepEqual([root.parentId, root.dailyLimit, root.status, root.domains], [null, null, 'active', []]);
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', clientReference: 'cust-a', dailyLimit: 100, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', parentId: root.id, dailyLimit: 100, domains: [b] }), 201);
+      assert.deepEqual([childA.parentId, childA.domains, childA.clientReference, childB.parentId], [root.id, [a], 'cust-a', root.id]);
+      error(await request('POST', '/v1/senders', key, { name: 'Grandchild', parentId: childA.id, dailyLimit: 1 }), 422, 'SENDER_DEPTH_LIMIT');
+      error(await request('POST', '/v1/senders', key, { name: 'Twin', clientReference: 'cust-a', dailyLimit: 1 }), 409, 'SENDER_EXISTS');
+      error(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a] }), 409, 'DOMAIN_ASSIGNED');
+      error(await request('PATCH', `/v1/senders/${root.id}`, key, { status: 'paused' }), 422, 'SENDER_ROOT_FIXED');
+      const send = (secret: string, from: string, extra: Json = {}) => request('POST', '/v1/emails/send', secret, mail({ from: `hello@${from}`, ...extra }));
+      // Mail from a child's domain goes through that child; the root sends from the rest.
+      const fromA = ok(await send(key, a, { senderId: childA.id }), 202).id, fromRoot = ok(await send(key, unassigned), 202).id, viaRootId = ok(await send(key, unassigned, { senderId: root.id }), 202).id;
+      assert.match(error(await send(key, a), 403, 'SENDER_DOMAIN_NOT_ASSIGNED').message, new RegExp(childA.id));
+      error(await send(key, a, { senderId: childB.id }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await send(key, a, { senderId: 'snd_missing' }), 404, 'NOT_FOUND');
+      error(await send(key, a, { senderId: childA.id, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 422, 'SENDER_SEND_UNSUPPORTED');
+      error(await request('POST', '/v1/emails/batch', key, { senderId: childA.id, emails: [mail({ from: `hello@${a}` }), mail({ from: `hello@${b}` })] }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      ok(await request('POST', '/v1/emails/batch', key, { senderId: childA.id, emails: [mail({ from: `hello@${a}` }), mail({ from: `news@${a}` })] }), 202);
+      // Paused: A's mail is refused, B's still goes; resumed, A sends again.
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      error(await send(key, a, { senderId: childA.id }), 403, 'SENDER_PAUSED');
+      ok(await send(key, b, { senderId: childB.id }), 202);
+      // A key made for B: it sends only as B, from B's domains, and nothing else.
+      const bKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-b-key'), senderId: childB.id }), 201);
+      assert.deepEqual([bKey.senderId, bKey.permissions, bKey.domains], [childB.id, ['send'], []]);
+      assert.equal(page(await request('GET', '/v1/api-keys', key)).find((row: Json) => row.id === bKey.id)?.senderId, childB.id);
+      error(await request('POST', '/v1/api-keys', key, { name: unique('senders-bad-key'), senderId: childB.id, permissions: ['read', 'send'] }), 422, 'VALIDATION_FAILED');
+      error(await request('POST', '/v1/api-keys', key, { name: unique('senders-root-key'), senderId: root.id }), 422, 'SENDER_ROOT_FIXED');
+      error(await request('PATCH', `/v1/api-keys/${bKey.id}`, key, { permissions: ['send', 'read'] }), 422, 'SENDER_KEY_FIXED');
+      const fromB = ok(await send(bKey.secret, b), 202).id;
+      ok(await send(bKey.secret, b, { senderId: childB.id }), 202);
+      error(await send(bKey.secret, b, { senderId: root.id }), 403, 'SENDER_KEY_RESTRICTED');
+      error(await send(bKey.secret, a, { senderId: childA.id }), 403, 'SENDER_KEY_RESTRICTED');
+      error(await send(bKey.secret, a), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await send(bKey.secret, unassigned), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${unassigned}` })] }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      // The workspace's attachments are not B's: its key can't name one (a key without sender domains would see them all).
+      const file = 'attachment_' + randomUUID().replaceAll('-', '');
+      await db.query("INSERT INTO sending_attachments(id,workspace_id,filename,content_type,size,disposition,storage_key,checksum,uploaded_by) VALUES ($1,$2,'private.pdf','application/pdf',4,'attachment',$1,'fixture',NULL)", [file, wid]);
+      assert.equal(error(await send(bKey.secret, b, { attachments: [file] }), 403, 'SENDER_KEY_RESTRICTED').field, 'attachments');
+      assert.equal(error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${b}`, attachments: [file] })] }), 403, 'SENDER_KEY_RESTRICTED').field, 'attachments');
+      for (const [method, path, body] of [['GET', '/v1/emails', undefined], ['GET', `/v1/emails/${fromB}`, undefined], ['GET', '/v1/senders', undefined], ['POST', '/v1/senders', { name: 'Mine', dailyLimit: 1 }],
+        ['POST', '/v1/attachments', { filename: 'a.txt', contentType: 'text/plain', content: 'YQ==' }], ['GET', '/v1/me', undefined], ['POST', '/v1/api-keys', { name: 'Escalate', permissions: ['manage'] }]] as const)
+        error(await request(method, path, bKey.secret, body), 403, 'SENDER_KEY_RESTRICTED');
+      error(await request('POST', '/mcp?codemode=false', bKey.secret, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders), 403, 'SENDER_KEY_RESTRICTED');
+      // The record of each send: the child it went through (null for the root), in the list, the email and its webhook.
+      const hook = ok(await local('POST', '/v1/webhooks', { url: `https://example.com/hooks/${unique('senders')}`, eventTypes: ['email.sent'] }), 201);
+      const expected: Record<string, string | null> = { [fromA]: childA.id, [fromRoot]: null, [viaRootId]: null, [fromB]: childB.id };
+      const listed = new Map(page(await request('GET', '/v1/emails?limit=100', key)).map((row: Json) => [row.id, row]));
+      for (const [id, sender] of Object.entries(expected)) {
+        assert.equal(listed.get(id)?.senderId, sender, id);
+        assert.equal(ok(await request('GET', `/v1/emails/${id}`, key)).senderId, sender, id);
+      }
+      await run('email.dispatch');
+      const payloads = new Map((await db.query("SELECT payload->'data'->>'emailId' AS email, payload->'data' AS data FROM operation_deliveries WHERE webhook_id=$1", [hook.id])).rows.map(row => [row.email, row.data]));
+      for (const [id, sender] of Object.entries(expected)) assert.deepEqual([payloads.has(id), payloads.get(id)?.senderId], [true, sender], id);
+      assert.deepEqual((await db.query('SELECT sender_id FROM sending_emails WHERE workspace_id=$1 AND id=ANY($2) ORDER BY id', [wid, Object.keys(expected)])).rows.map(row => row.sender_id).sort(), Object.values(expected).sort());
+    });
+  });
+});
+
+describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
+  type Run = import('./src/core/types.js').Runtime;
+  const w = hostedWorkspace('main'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+  // Its own database and a Hosted LIVE runtime in this process on it, senders on: nothing can send (hosted.env) and no
+  // runner or dispatcher is started, so every send is admitted and stays queued.
+  let database: Awaited<ReturnType<typeof hostedDatabase>>, side: pg.Pool, runtime: Run, close: (() => Promise<unknown>) | undefined, app: { fetch: (request: Request, runtime: Run) => Response | Promise<Response> };
+  before(async () => {
+    database = await hostedDatabase(FIXTURE_DATABASE_URL!);
+    side = new pg.Pool({ connectionString: database.url.href, max: 4, connectionTimeoutMillis: 5_000, statement_timeout: 20_000 });
+    const [{ nodeRuntime }, { createApp }] = await Promise.all([import('./src/adapters/node.js'), import('./src/app.js')]);
+    const made = nodeRuntime({ ...await hostedEnvFile(), NIGHTMAIL_SENDERS: 'on', DATABASE_URL: database.url.href, PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'), JEV_ENDPOINT: 'https://screen.synthetic.invalid/v1' });
+    runtime = made.runtime; close = made.close; app = createApp() as unknown as typeof app;
+    assert.ok(runtime.config.senders && runtime.config.hostedScreen && runtime.config.screen);
+    secrets.add(secret);
+    await side.query("INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'Senders',$3,$4,'[\"read\",\"send\",\"manage\"]','[]')", [unique('key'), w, createHash('sha256').update(secret).digest('hex'), secret.slice(0, 11)]);
+  });
+  // No request here deadlocked: counted exactly once every connection to the database has closed.
+  after(async () => {
+    await close?.().catch(() => {}); await side?.end().catch(() => {});
+    if (database) try { assert.equal(await settledDeadlocks(database.url), 0, 'deadlocks among the concurrent sends'); } finally { await database.drop().catch(() => {}); }
+  });
+
+  test('children carve the workspace\u2019s daily limit (409 past it, however many are made at once), and sends at once through children and the root never pass a child\u2019s limit or the workspace\u2019s', async t => {
+    // The classifier: every email is clean.
+    t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.ok(String(url instanceof Request ? url.url : url).startsWith('https://screen.synthetic.invalid'), String(url)); return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); });
+    const api = (key: string, method: string, path: string, body?: Json) => http(method, path, key, body, {}, 20_000, PUBLIC_ORIGIN, request => Promise.resolve(app.fetch(request, runtime)));
+    const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
+    // The workspace sends to at most 6 recipients a day. Two more domains for its children, made as the seed makes its own.
+    await q('UPDATE sender_standing SET daily_limit=6 WHERE workspace_id=$1', [w]);
+    const [a, b] = ['senders-a.example', 'senders-b.example'];
+    for (const name of [a, b]) {
+      await q(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,identity) VALUES ($1,$2,$2,'verified',jsonb_build_object('dmarc',jsonb_build_object('status','reject','checkedAt',(extract(epoch FROM now())*1000)::bigint),
+        'ses',jsonb_build_object('DkimAttributes',jsonb_build_object('SigningEnabled',true,'Status','SUCCESS'))))`, [name, w]);
+      await q("INSERT INTO operation_domains(id,name,workspace_id,region) VALUES ($1,$2,$3,'us-east-2')", ['dom_' + createHash('md5').update(name).digest('hex'), name, w]);
+    }
+    const create = (name: string, dailyLimit: number, domains: string[] = []) => api(secret, 'POST', '/v1/senders', { name, dailyLimit, domains });
+    const childA = ok(await create('A', 4, [a]), 201);
+    const over = error(await create('Too big', 3), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
+    assert.deepEqual(over.details, [{ workspaceDailyLimit: 6, carved: 4, available: 2 }]);
+    // Two children made at once for the last 2: one fits.
+    const raced = await Promise.all([create('B1', 2, [b]), create('B2', 2)]);
+    assert.deepEqual(raced.map(r => r.status).sort(), [201, 409]);
+    const childB = ok(raced.find(r => r.status === 201)!, 201);
+    if (childB.name !== 'B1') ok(await api(secret, 'PATCH', `/v1/senders/${childB.id}`, { domains: [b] }));
+    error(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 5 }), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
+    assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 3 })).dailyLimit, 3);
+    assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 4 })).dailyLimit, 4);
+    // A paused child's limit stays carved.
+    ok(await api(secret, 'PATCH', `/v1/senders/${childB.id}`, { status: 'paused' }));
+    error(await create('C', 1), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
+    ok(await api(secret, 'PATCH', `/v1/senders/${childB.id}`, { status: 'active' }));
+    const [aKey, bKey] = [ok(await api(secret, 'POST', '/v1/api-keys', { name: 'A', senderId: childA.id }), 201).secret as string, ok(await api(secret, 'POST', '/v1/api-keys', { name: 'B', senderId: childB.id }), 201).secret as string];
+    // Twenty one-recipient sends at once: eight through A (limit 4), six through B (limit 2) and six through the root.
+    const send = (key: string, from: string) => api(key, 'POST', '/v1/emails/send', { from: `hello@${from}`, to: `${unique('senders')}@example.net`, subject: 'Senders', text: 'Synthetic: nothing is sent.' });
+    const attempts = [...Array.from({ length: 8 }, () => ['a', aKey, a] as const), ...Array.from({ length: 6 }, () => ['b', bKey, b] as const), ...Array.from({ length: 6 }, () => ['root', hostedToken('main'), 'example.com'] as const)];
+    const replies = await Promise.all(attempts.map(async ([who, key, from]) => ({ who, reply: await send(key, from) })));
+    const accepted: Record<string, number> = { a: 0, b: 0, root: 0 };
+    for (const { who, reply } of replies) {
+      if (reply.status === 202) { accepted[who]!++; continue; }
+      const code = error(reply, 429).code;
+      assert.ok(code === 'SEND_LIMIT_REACHED' || (who !== 'root' && code === 'SENDER_LIMIT_REACHED'), `${who}: ${code}`);
+    }
+    assert.ok(accepted.a! <= 4 && accepted.b! <= 2, JSON.stringify(accepted));
+    assert.equal(accepted.a! + accepted.b! + accepted.root!, 6, JSON.stringify(accepted));
+    const stored = Object.fromEntries((await q('SELECT sender_id, sum(jsonb_array_length(to_addresses))::int AS n FROM sending_emails WHERE workspace_id=$1 GROUP BY 1', [w])).map(r => [r.sender_id ?? 'root', r.n]));
+    assert.deepEqual(stored, Object.fromEntries(Object.entries({ [childA.id]: accepted.a, [childB.id]: accepted.b, root: accepted.root }).filter(([, n]) => n)));
+    // Its limit counted the child's own mail: with the workspace full, A is refused at its limit or the workspace's, never sent.
+    error(await send(aKey, a), 429);
   });
 });

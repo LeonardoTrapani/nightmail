@@ -189,10 +189,11 @@ export const workspaceBearer = (token: string) => /^(?:nm|bane|os)_/.test(token)
 const revokedVia = sql`CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
   AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END`;
 /** The key a secret names, if it works now. `ended`: a revoked or expired key too, flagged, so its refusal can say when
- *  and how it ended in the same statement (charge it with NOT credential.ended, so the refused request is never charged). */
+ *  and how it ended in the same statement (charge it with NOT credential.ended, so the refused request is never charged),
+ *  and the child sender it may be bound to (bearerActor; the send fast path never sees such a key). */
 const apiKeyRow = (c: Ctx, hash: string, ended = false) => sql`
   SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
-    ${ended ? sql`k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, ${revokedVia} AS revoked_via,
+    ${ended ? sql`k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, ${revokedVia} AS revoked_via,
       (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended,` : sql``} ${c.env.config.apiRateLimitPerMinute}::int AS max_requests
   FROM api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
   WHERE k.hash = ${hash} ${ended ? sql`` : sql`AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`}`;
@@ -256,18 +257,21 @@ export async function bearerActor(c: Ctx, token: string): Promise<Actor> {
   const idem = c.req.method==='POST' && ['/v1/emails/send','/v1/emails/batch'].includes(c.req.path) ? c.req.header('Idempotency-Key') : undefined;
   const gate = idem!==undefined && validIdempotencyKey(idem) ? idempotencyGate(c.req.path,idem) : undefined;
   const key = await timed(c, 'budget-db', () => chargeCredential<Pick<Actor, 'permissions' | 'domains'> & { id: string; workspace_id: string; grant_id:string|null; agent_setup: boolean; expires_at: string | null;
-    revoked_at: string | null; revoked_via: AuditVia | null; ended: boolean }>(c, apiKeys, apiKeyRow(c, hash, true), sql`NOT credential.ended${gate ? sql` AND ${gate}` : sql``}`));
+    revoked_at: string | null; revoked_via: AuditVia | null; ended: boolean; sender_id: string | null }>(c, apiKeys, apiKeyRow(c, hash, true), sql`NOT credential.ended${gate ? sql` AND ${gate}` : sql``}`));
   // One statement either way: an unknown secret costs what a working one does.
   if (!key) throw unknownKey();
   if (key.revoked_at) throw keyRevoked(key.revoked_at, key.revoked_via, key.agent_setup);
   if (key.ended) throw keyExpired(key.expires_at!);
+  // A key made for a child sender works only while senders are on (senders/gate.ts), and never takes the send fast path,
+  // whose statement reads no sender: its fingerprint is never remembered.
+  if (key.sender_id && !c.env.config.senders) throw unknownKey();
   let grant:Actor|null=null;
   if (key.grant_id) {
     const {getMcpGrantActor}=await wrapModuleLoad(()=>import('../mcp/auth.js'));
     grant=await getMcpGrantActor(c.env,'mcp_'+key.grant_id,key.workspace_id,undefined,'lasting');
     if (grant?.workspaceId!==key.workspace_id || !grant.permissions.includes('manage')) throw new ApiError(401,'AUTH_INVALID','The originating management approval is no longer active.');
-  } else rememberFingerprint(hash);
-  return { grantId:grant?.grantId, receivingConsent:grant?.receivingConsent, userId:grant?.userId, keyId: key.id, workspaceId: key.workspace_id, permissions: key.permissions, domains: key.domains, credential: 'apiKey', ...(key.agent_setup ? { agentSetup: true } : {}) };
+  } else if (!key.sender_id) rememberFingerprint(hash);
+  return { grantId:grant?.grantId, receivingConsent:grant?.receivingConsent, userId:grant?.userId, keyId: key.id, workspaceId: key.workspace_id, permissions: key.permissions, domains: key.domains, credential: 'apiKey', ...(key.agent_setup ? { agentSetup: true } : {}), ...(key.sender_id ? { senderId: key.sender_id } : {}) };
 }
 
 export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -327,6 +331,7 @@ const KeySchema = z.object({ id: z.string(), name: z.string(),
   lastChange: LastChange.nullable().describe('The newest entry in its history (listApiKeyChanges): when it was created, changed or revoked, and by whom. Null when none is kept (after a year).'),
   agent: z.object({ client: z.string().nullable().describe('What the agent said it is (client_name), its claim, never verified. Null when it didn\'t say.') }).nullable()
     .describe('A key an agent got through agent setup (exchangeAgentSetupToken or the device flow): the agent it was made for. Null for every other key.'),
+  senderId: z.string().optional().describe('Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains.'),
 }).openapi('ApiKey');
 export const AgentTokenRecord = z.object({ id: z.string(), grantId: z.string(), permissions: z.array(z.enum(['read', 'send', 'manage'])), domains: z.array(z.string()), purpose: z.string(), expiresAt: z.string(), createdAt: z.string(), lastUsedAt: z.string().nullable(), revokedAt: z.string().nullable() }).openapi('AgentTokenRecord');
 const KeyAccessInput = z.discriminatedUnion('type', [
@@ -345,6 +350,7 @@ const KeyInput = z.object({ name: KeyName,
   domains: SenderDomains.optional().describe('Workspace keys: sender domains it is limited to, including their subdomains. Defaults to all.'),
   access: KeyAccessInput.optional().describe('What the key is limited to. Defaults to the workspace. A key for addresses or an inbox takes its permissions in access.mail and can never send from other addresses, read other mail or manage the workspace.'),
   expiresAt: KeyExpiry.optional().describe('When the key stops working. Omit or null for a key that never expires; an inbox key also ends with its inbox, and its expiry is at most that end.'),
+  senderId: z.string().min(1).max(120).optional().describe('A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled.'),
 }).strict().openapi('CreateApiKey');
 const AddressIds = z.array(z.string().min(1).max(120)).max(500);
 const KeyUpdate = z.object({ name: KeyName.optional(),
@@ -415,7 +421,7 @@ const workspaceAccess = { type: 'workspace' as const, addressIds: null, inboxId:
  *  by authentication (mailbox.ts authorizeInboxKey), the key list and updateApiKey, so all three report one access. */
 export const createdInboxes = (workspaceId: SQL, keyId: SQL) => sql`to_jsonb(ARRAY(SELECT b.id FROM mailboxes b WHERE b.workspace_id=${workspaceId} AND b.created_by=${keyId}
   AND b.kind='inbox' AND b.delete_after>now() ORDER BY b.id LIMIT 1000))`;
-const keyView = (key: typeof apiKeys.$inferSelect) => ({ id: key.id, name: key.name, permissions: key.permissions, domains: key.domains, prefix: key.prefix,
+const keyView = (key: typeof apiKeys.$inferSelect) => ({ ...(key.senderId ? { senderId: key.senderId } : {}), id: key.id, name: key.name, permissions: key.permissions, domains: key.domains, prefix: key.prefix,
   createdAt: isoTime(key.createdAt)!, lastUsedAt: isoTime(key.lastUsedAt), revokedAt: isoTime(key.revokedAt), access: workspaceAccess, expiresAt: isoTime(key.expiresAt),
   agent: key.agentSetupId ? { client: key.agentClient } : null });
 /** expiresAt as asked: unchanged (undefined), never (null), or a time to come. Ending a key now is revoking it. */
@@ -515,6 +521,7 @@ async function updateWorkspaceKey(tx: DbExecutor, c: Ctx, a: Actor, keyId: strin
   const row = await holdKeyAdmin(tx, c, false, { id: keyId, lock: async () => (await tx.select().from(apiKeys).where(and(eq(apiKeys.workspaceId, a.workspaceId), eq(apiKeys.id, keyId))).for('update'))[0] });
   if (!row) throw new ApiError(404, 'NOT_FOUND', 'API key was not found.');
   if (row.revokedAt) throw inactiveKey();
+  if (row.senderId && (input.permissions || input.domains || input.addDomains || input.removeDomains)) throw new ApiError(422, 'SENDER_KEY_FIXED', `This key is made for sender ${row.senderId}: it only sends, from that sender\u2019s domains (updateSender domains). Its name and expiry can change.`, input.permissions ? 'permissions' : 'domains');
   await approvalMadeKey(tx, a, 'api_key', row.id);
   const asked = askedExpiry(input.expiresAt), expiresAt = asked === undefined ? isoTime(row.expiresAt) : asked;
   const next = { name: input.name ?? row.name, permissions: input.permissions ? [...new Set(input.permissions)] : row.permissions, domains: nextDomains(row.domains, input), expiresAt };
@@ -523,6 +530,15 @@ async function updateWorkspaceKey(tx: DbExecutor, c: Ctx, a: Actor, keyId: strin
   const [updated] = await tx.update(apiKeys).set(next).where(eq(apiKeys.id, row.id)).returning();
   await recordAudit(tx, c, { action: 'api_key.update', workspaceId: a.workspaceId, target: { type: 'api_key', id: row.id }, before: keySummary(row), after: keySummary(next) });
   return updated!;
+}
+/** createApiKey with senderId: a key for a child sender of this workspace, which only sends (send, no domains, no access). */
+async function senderKey(c: Ctx, workspaceId: string, input: z.infer<typeof KeyInput>) {
+  if (!c.env.config.senders) throw await keyInputRefusal(c, [{ code: 'unrecognized_keys', path: [], message: '', keys: ['senderId'] }], 'json', 'createApiKey');
+  const field = input.access ? 'access' : input.domains?.length ? 'domains' : input.permissions && (input.permissions.length !== 1 || input.permissions[0] !== 'send') ? 'permissions' : null;
+  if (field) throw new ApiError(422, 'VALIDATION_FAILED', 'A key for a sender only sends, as that sender and from its domains: leave out access and domains, and permissions or give ["send"].', field);
+  const { rows: [sender] } = await c.env.db.execute<{ child: boolean }>(sql`SELECT parent_id IS NOT NULL AS child FROM senders WHERE workspace_id = ${workspaceId} AND id = ${input.senderId!}`);
+  if (!sender) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
+  if (!sender.child) throw new ApiError(422, 'SENDER_ROOT_FIXED', 'The root sender is the workspace itself, which every workspace key sends as: make the key without senderId.', 'senderId');
 }
 export function registerAuth(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/agent-tokens', operationId: 'createAgentToken', tags: ['Auth'], security, description: 'A short-lived, nonrefreshable token for temporary scripts. Requires an MCP approval and never exceeds it. A manage token makes no change that outlasts it: no API keys, webhooks, endpoints, routes, rules, mail client passwords or inbox connections.', request: { body: json(z.object({
@@ -569,6 +585,7 @@ export function registerAuth(app: App) {
     description: 'One key type with permissions. By default a workspace key (permissions, optional sender domains). With access, a key limited to receiving addresses or to one agent inbox (bearer nm_mbx_…): it reads and, with send, replies only there, and never reaches the rest of the workspace. expiresAt ends it at a chosen time. The secret is returned once; everything else about the key changes later on the same secret (updateApiKey). A key created over MCP, or with a key that was, is tied to that approval: approval and nextStep in the result say until when.',
     request: { body: json(KeyInput) }, responses: { 201: response(KeySchema.extend({ secret: z.string(), nextStep: z.string().optional().describe('Only for a key tied to an MCP approval: what it depends on and how to make a lasting one.') })), ...errors } }), async c => {
     const auth = manageKeys(c); const input = c.req.valid('json'), access = input.access ?? { type: 'workspace' as const };
+    if (input.senderId !== undefined) await senderKey(c, auth.workspaceId, input);
     // Read after the key's transaction commits: the tie it recorded, with the approval's current end.
     const tied = async (keyId: string) => {
       const approval = auth.grantId ? await approvalTie(c.env, auth.workspaceId, ['api_key', 'key'], keyId) : null;
@@ -584,11 +601,11 @@ export function registerAuth(app: App) {
     const secret = randomSecret(secretPrefixes.apiKey);
     const [key] = await c.env.db.transaction(async tx => {
       await holdKeyAdmin(tx, c, false);
-      const rows = await tx.insert(apiKeys).values({ id: id('key'), workspaceId: auth.workspaceId, name: input.name, permissions, domains, expiresAt, hash: await digest(secret), prefix: shownPrefix(secret) }).returning();
+      const rows = await tx.insert(apiKeys).values({ id: id('key'), workspaceId: auth.workspaceId, name: input.name, permissions, domains, expiresAt, hash: await digest(secret), prefix: shownPrefix(secret), senderId: input.senderId ?? null }).returning();
       // A key created by an MCP agent lives only as long as the approval that created it.
       if (auth.grantId) await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${auth.grantId},${auth.workspaceId},'api_key',${rows[0]!.id})`);
       await recordAudit(tx, c, { action: 'api_key.create', workspaceId: auth.workspaceId, target: { type: 'api_key', id: rows[0]!.id },
-        after: { name: input.name, permissions, domains, expiresAt: expiresAt ?? undefined, prefix: rows[0]!.prefix.slice(0, 9), mcpGrant: auth.grantId ?? undefined } });
+        after: { name: input.name, permissions, domains, expiresAt: expiresAt ?? undefined, prefix: rows[0]!.prefix.slice(0, 9), mcpGrant: auth.grantId ?? undefined, senderId: input.senderId } });
       return rows;
     });
     return c.json({ ...keyView(key!), ...await tied(key!.id), lastChange: await lastChange(c, auth.workspaceId, key!.id), secret }, 201);
@@ -598,16 +615,16 @@ export function registerAuth(app: App) {
     const auth = manageKeys(c); const q = c.req.valid('query'), w = auth.workspaceId, active = q.includeRevoked === 'false', after = q.cursor ? sql`AND id > ${q.cursor}` : sql``;
     // One cursor over both tables. A limited key has no workspace permissions or domains: its access says what it may do.
     const { rows } = await c.env.db.execute<{ id: string; name: string; prefix: string; permissions: ('read' | 'send' | 'manage')[]; domains: string[]; created_at: string; last_used_at: string | null; revoked_at: string | null;
-      expires_at: string | null; address_ids: string[] | null; inbox_id: string | null; mail: ('read' | 'send' | 'modify' | 'create')[]; created_inbox_ids: string[]; limited: boolean; agent: { client: string | null } | null }>(sql`
+      expires_at: string | null; address_ids: string[] | null; inbox_id: string | null; mail: ('read' | 'send' | 'modify' | 'create')[]; created_inbox_ids: string[]; limited: boolean; agent: { client: string | null } | null; sender_id: string | null }>(sql`
       SELECT * FROM (SELECT id, name, prefix, permissions, domains, created_at::text, last_used_at::text, revoked_at::text, expires_at::text, NULL::jsonb AS address_ids, NULL::text AS inbox_id, '[]'::jsonb AS mail, '[]'::jsonb AS created_inbox_ids, false AS limited,
-            CASE WHEN agent_setup_id IS NULL THEN NULL ELSE jsonb_build_object('client', agent_client) END AS agent
+            CASE WHEN agent_setup_id IS NULL THEN NULL ELSE jsonb_build_object('client', agent_client) END AS agent, sender_id
           FROM api_keys WHERE workspace_id = ${w} ${active ? sql`AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())` : sql``} ${after}
         UNION ALL SELECT id, name, prefix, '[]'::jsonb, '[]'::jsonb, created_at::text, last_used_at::text, revoked_at::text, expires_at::text, mailbox_ids, inbox_id, permissions,
-            CASE WHEN permissions ? 'create' THEN ${createdInboxes(sql`mailbox_keys.workspace_id`, sql`mailbox_keys.id`)} ELSE '[]'::jsonb END, true, NULL::jsonb
+            CASE WHEN permissions ? 'create' THEN ${createdInboxes(sql`mailbox_keys.workspace_id`, sql`mailbox_keys.id`)} ELSE '[]'::jsonb END, true, NULL::jsonb, NULL::text
           FROM mailbox_keys WHERE workspace_id = ${w} ${active ? sql`AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())` : sql``} ${after}) k
       ORDER BY id LIMIT ${q.limit + 1}`);
     const shown = rows.slice(0, q.limit), ids = shown.map(r => r.id), [ties, changes] = await Promise.all([approvalTies(c.env, w, ['api_key', 'key'], ids), lastChanges(c.env.db, w, ids)]);
-    const data = shown.map(r => ({ id: r.id, name: r.name, permissions: r.permissions, domains: r.domains, prefix: r.prefix,
+    const data = shown.map(r => ({ ...(r.sender_id ? { senderId: r.sender_id } : {}), id: r.id, name: r.name, permissions: r.permissions, domains: r.domains, prefix: r.prefix,
       createdAt: isoTime(r.created_at)!, lastUsedAt: isoTime(r.last_used_at), revokedAt: isoTime(r.revoked_at), expiresAt: isoTime(r.expires_at),
       access: r.limited ? { type: r.inbox_id ? 'inbox' as const : 'addresses' as const, addressIds: r.address_ids, inboxId: r.inbox_id, mail: r.mail, createdInboxIds: r.created_inbox_ids } : workspaceAccess,
       approval: ties.get(r.id) ?? null, lastChange: changes.get(r.id) ?? null, agent: r.agent }));

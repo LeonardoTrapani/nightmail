@@ -6,6 +6,7 @@ import { resourceInventory } from './resources.js';
 import { productName } from '../brand.js';
 import { permissionOf } from '../core/operation-permissions.js';
 import { flowsRoute } from '../flows/gate.js';
+import { sendersRoute } from '../senders/paths.js';
 
 type ObjectValue = Record<string, any>;
 /** Toolsets group tools for advertising only; authority comes from the grant and the API. */
@@ -53,8 +54,9 @@ export interface McpOperation {
   readonly view?: (response: ObjectValue) => ObjectValue;
   /** What the operation needs, as its OpenAPI document states it (operation-permissions.ts): describe_tool returns it. */
   readonly requires?: ReturnType<typeof permissionOf>;
-  /** A flows operation (flows/gate.ts): not listed, described or callable while NIGHTMAIL_FLOWS is off. */
-  readonly feature?: 'flows';
+  /** A flows or senders operation (flows/gate.ts, senders/paths.ts): not listed, described or callable while its switch
+   *  (NIGHTMAIL_FLOWS, NIGHTMAIL_SENDERS) is off. */
+  readonly feature?: 'flows' | 'senders';
 }
 // Over MCP an invitation is named by its address. Its ID is the secret in its link, which createWorkspaceInvitation
 // returns once, to a caller allowed to make it: listing shows the rest, and revoking takes the address (a workspace has
@@ -235,7 +237,7 @@ const TAG_TOOLSET: Record<string, Toolset> = {
   'Agent inboxes': 'inboxes', 'Inbound addresses': 'inboxes', 'Inbound threads': 'inboxes', 'Inbound events': 'inboxes',
   Routing: 'routing', Rules: 'rules', Endpoints: 'endpoints', 'Inbound webhooks': 'endpoints',
   Emails: 'sending', Campaigns: 'sending', Newsletters: 'sending', Templates: 'sending', Audience: 'sending', Consent: 'sending', Flows: 'sending', Attachments: 'admin', Metrics: 'sending',
-  Auth: 'admin', ApiKeys: 'admin', Settings: 'admin', Feedback: 'admin', Workspaces: 'admin', Billing: 'admin', Domains: 'admin', Regions: 'admin', Webhooks: 'admin', 'Inbound domains': 'admin',
+  Auth: 'admin', ApiKeys: 'admin', Settings: 'admin', Feedback: 'admin', Workspaces: 'admin', Billing: 'admin', Domains: 'admin', Regions: 'admin', Webhooks: 'admin', 'Inbound domains': 'admin', Senders: 'admin',
 };
 // listEmailEvents and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
 // Flows reads that return a template's text written in the workspace: a version's email, its copy and subjects, a simulated run's subjects.
@@ -296,7 +298,7 @@ const DESCRIPTIONS: Record<string, string> = {
 const PATH_IDS: Record<string, string> = {
   'mcp-connections': 'connectionId', agents: 'agentId', 'agent-tokens': 'tokenId', 'api-keys': 'keyId', keys: 'keyId',
   contacts: 'contactId', lists: 'listId', newsletters: 'newsletterId', segments: 'segmentId', topics: 'topicId', 'contact-imports': 'importId', templates: 'templateId', 'template-assets': 'assetId',
-  emails: 'emailId', payments: 'paymentId', attachments: 'attachmentId', campaigns: 'campaignId', domains: 'domainId', webhooks: 'webhookId', routes: 'routeId', inboxes: 'inboxId', flows: 'flowId',
+  emails: 'emailId', payments: 'paymentId', attachments: 'attachmentId', campaigns: 'campaignId', domains: 'domainId', webhooks: 'webhookId', routes: 'routeId', inboxes: 'inboxId', flows: 'flowId', senders: 'senderId',
 };
 
 function descriptionFor(name: string, operation: ObjectValue): string {
@@ -402,7 +404,7 @@ export function buildMcpCatalog(app: App): ReadonlyMap<string, McpOperation> {
       operations.set(name, Object.freeze({ tool, method, path, queryParameters, write, confirm, apiArgs, pollPage, toolset, receiving, inbound: receiving || toolset === 'inboxes', inbox: INBOX_PERMISSIONS[name], untrustedContent: UNTRUSTED_READS.has(name), permission, ownerOnly, mailbox,
         receivingConsent: receivingConsentRoute(path), unrestricted: unrestrictedRoute(path), keyAdmin: keyAdminRoute(method, path), agentTokenMint: agentTokenMintRoute(method, path),
         receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), validateOutput,
-        ...(flowsRoute(method, path) ? { feature: 'flows' as const } : {}) }));
+        ...(flowsRoute(method, path) ? { feature: 'flows' as const } : sendersRoute(path) ? { feature: 'senders' as const } : {}) }));
     }
   }
   // The sole non-REST primitive is a constrained long poll of the inbox message operation.

@@ -168,7 +168,7 @@ export async function idempotent<T extends Record<string, unknown>>(db: Database
  * getting a duplicate.
  */
 export const AUTHENTICATED_CREATES = [
-  /^\/v1\/(?:contacts|lists|newsletters|segments|topics|contact-imports|templates|template-assets|webhooks|api-keys|agent-tokens|endpoints|inbox-connections)$/,
+  /^\/v1\/(?:contacts|lists|newsletters|segments|topics|contact-imports|templates|template-assets|webhooks|api-keys|agent-tokens|endpoints|inbox-connections|senders)$/,
   /^\/v1\/template-assets\/import$/,
   /^\/v1\/routing\/routes$/,
   /^\/v1\/(?:rules\/recipes|workspaces|audience-query\/plan|feedback)$/,

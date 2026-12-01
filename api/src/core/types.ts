@@ -48,6 +48,9 @@ export interface Actor {
   /** An API key an agent received through agent setup (agent-setup.ts): it never administers keys or reaches billing
    *  (keyAdminRefusal, agentSetupRefusal). */
   agentSetup?: boolean;
+  /** The child sender this request sends as (senders/gate.ts sendThrough): its key's (api_keys.sender_id), or the senderId a
+   *  workspace key named. Unset for the root. */
+  senderId?: string;
   // Number of emails queued per region, for a bounded post-commit wake.
   dispatchTargets?: Map<string, { count: number; priority: boolean }>;
   dispatchAccount?: { aws_account_id: string; kind: ReadyConnection['kind']; maxSendRate?: number };
@@ -112,6 +115,8 @@ export interface Config {
   supportAgentAccess?: boolean;
   /** Hosted: flows, automated mail an app's events start (src/flows/, NIGHTMAIL_FLOWS=on). Off unless set: their routes answer 404 (flows/gate.ts). */
   flows?: boolean;
+  /** Hosted: senders, sub-tenants inside a workspace (src/senders/, NIGHTMAIL_SENDERS=on). Off unless set: their routes answer 404 (senders/gate.ts). */
+  senders?: boolean;
   /** A keyed send that prepares outside its transaction commits only while its claim is still its own (core/idempotency.ts, NIGHTMAIL_CLAIM_FENCE=on). Off unless set. */
   claimFence?: boolean;
   /** Hosted: email a domain's owners once when it is still pending an hour after it was added (src/domains/setup.ts, DOMAIN_SETUP_REMINDER=on). Off unless set. */
