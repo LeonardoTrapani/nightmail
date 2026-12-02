@@ -27,6 +27,7 @@
     // Connected AWS accounts' SNS topics and stacks report here, and their role allows only this host.
     "BYO_EVENTS_ORIGIN": "https://events.nightmail.dev",
     "NIGHTMAIL_MAIL_STORE": "r2",
+    "NIGHTMAIL_MX_STAGING_RETENTION": "on",
     "PUBLIC_URL": "https://nightmail.dev",
     // The link domain (src/domains/link-domains.ts): every customer's campaign and marketing links go here. A name of the
     // nightmailedge.com zone, served by the */* route.
