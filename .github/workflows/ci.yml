@@ -125,12 +125,18 @@ jobs:
             # request opened, so a branch that has since merged dev would answer for dev's own changes.
             head=$PR_HEAD; BASE=$(git merge-base "$head" "$(git rev-parse HEAD^1)")
           elif [[ $GITHUB_EVENT_NAME == merge_group ]]; then
-            # The first parent already includes every earlier entry. Only the PR merged in as the
-            # second parent can waive a break introduced between that base and this queue commit.
+            # The first parent already includes every earlier entry. Only the PR this entry merges in can waive a
+            # break introduced between that base and this queue commit: the second parent of a merge commit, or,
+            # when the queue squashes and there is none, the PR the queue ref names once its head merged onto that
+            # base is shown to give this commit's tree (api-breaking-squashed.sh, which answers false on any doubt).
             BASE=$(git rev-parse "$head^1"); ALLOWED=false
             if ! git diff --quiet "$BASE" "$head" -- api/openapi.json && [[ $QUEUE_REF =~ ^refs/heads/gh-readonly-queue/dev/pr-([0-9]+)-[0-9a-f]+$ ]]; then
-              entry=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}")
-              ALLOWED=$(jq -r --arg head "$(git rev-parse "$head^2")" '.base.ref == "dev" and .head.sha == $head and any(.labels[]; .name == "api-breaking")' <<< "$entry")
+              if git rev-parse --quiet --verify "$head^2" >/dev/null; then
+                entry=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}")
+                ALLOWED=$(jq -r --arg head "$(git rev-parse "$head^2")" '.base.ref == "dev" and .head.sha == $head and any(.labels[]; .name == "api-breaking")' <<< "$entry")
+              else
+                ALLOWED=$(bash .github/scripts/api-breaking-squashed.sh "${BASH_REMATCH[1]}" "$BASE" "$head")
+              fi
             fi
           else
             repo="repos/$GITHUB_REPOSITORY"
