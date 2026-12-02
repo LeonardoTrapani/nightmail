@@ -18,7 +18,7 @@ import { acceptInboundNotification, MX_STORE_MS, mxIdPattern, mxIdTime, takenIn,
 import { storageBinding } from '../mailbox/ingest/input.js';
 import { mailboxS3, STAGING_PREFIX } from '../mailbox/setup.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
-import { mxLane, PROBE_HEADER } from './admission.js';
+import { mxIdentity, PROBE_HEADER } from './admission.js';
 import { CONFIG_SCOPE, CONFIG_SIGNATURE, configPull, configSignature, leverConfig } from './mx-config.js';
 
 const loadS3 = lazyModule(() => import('@aws-sdk/client-s3'));
@@ -29,7 +29,7 @@ const late = () => new ApiError(503, 'MX_DEADLINE', 'The mail server has given u
 const unknown = () => new ApiError(503, 'MX_COMMIT_UNKNOWN', 'Whether this attempt was recorded is not known.', undefined, true);
 const unsupported = () => new ApiError(503, 'MX_DB_UNSUPPORTED', 'Own MX needs PostgreSQL 17 or later.', undefined, true);
 const mismatch = () => new ApiError(409, 'MX_OBJECT_MISMATCH', 'The staged object is missing or is not the one this request describes.');
-const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+const sha256 = (value: string|Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 const MAX_OBJECT = 40 * 1024 * 1024; // Ingest reads no larger staged object (mailbox/mime.ts).
 const CLOCK_SKEW_MS = 5 * 60_000;
@@ -498,7 +498,8 @@ async function probed(runtime: Runtime, { region }: NonNullable<Config['mxInboun
 export function registerMxInbound(app: App) {
   app.post('/internal/v1/mx', async c => {
     const runtime = c.env, on = runtime.config.multiTenant ? runtime.config.mxInbound : undefined;
-    if (!on || !mxLane(c.req.method, c.req.path, c.req.raw.headers, on.token)) throw bad();
+    const identity = await mxIdentity(c.req.raw,on);
+    if (!on || !identity) throw bad();
     const caller = c.req.raw.signal; // The bounded body's request is another one.
     const deadline = Number(c.req.header('x-bane-deadline') ?? NaN), length = Number(c.req.header('x-bane-try-ms') ?? NaN);
     // The operation is inside the body. Even before parsing it, the signed try limits how long to read it.
@@ -512,9 +513,12 @@ export function registerMxInbound(app: App) {
       // The body hasn't identified the operation yet. Its request line carries the reason.
       throw Object.assign(late(), { logReason: 'commit_deadline' });
     }
-    const raw = await c.req.text(), content = sha256(raw);
+    const bytes = new Uint8Array(await c.req.arrayBuffer()), content = sha256(bytes);
     if (content !== c.req.header('x-bane-content')) throw bad();
-    const q = rpc.safeParse(JSON.parse(raw));
+    let parsed: unknown;
+    try { parsed = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)); }
+    catch { throw new ApiError(400, 'INVALID_JSON', 'Request body is not valid JSON.'); }
+    const q = rpc.safeParse(parsed);
     if (!q.success) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
     const p = q.data, name = (p.op === 'host' ? p.host : p.op === 'config' ? CONFIG_SCOPE : p.op === 'probe' ? PROBE_SCOPE : hostOf(p.recipients[0]!)).toLowerCase();
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
@@ -525,12 +529,13 @@ export function registerMxInbound(app: App) {
     }
     // The levers' rules (protocol/mx-config.ts), signed over this very request.
     if (p.op === 'config') {
+      if (identity.slot ? p.slot !== identity.slot : on.ring && (!p.slot || !on.ring.legacySlots.includes(p.slot))) throw bad();
       const answer = JSON.stringify(await runtime.db.transaction(async tx => {
         // The gateway abandons a pull after two seconds. Do not leave its state update waiting on a slot row.
         await tx.execute(sql`SELECT set_config('lock_timeout','300ms',true),set_config('statement_timeout','1200ms',true)`);
         return leverConfig(tx, p);
       }));
-      return c.body(answer, 200, { 'content-type': 'application/json', [CONFIG_SIGNATURE]: configSignature(on.token, c.req.header('x-bane-timestamp')!, content, answer) });
+      return c.body(answer, 200, { 'content-type': 'application/json', 'cache-control':'no-store', ...(!identity.slot && on.token ? {[CONFIG_SIGNATURE]:configSignature(on.token,c.req.header('x-bane-timestamp')!,content,answer)} : {}) });
     }
     const attempt = { deadline, length, arrived, answerBy };
     if ((p.op === 'commit' || p.op === 'probe') && !(Number.isSafeInteger(deadline) && Number.isSafeInteger(length) && length > 0 && length <= TRY_MS)) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');

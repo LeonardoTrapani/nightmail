@@ -119,7 +119,7 @@ CASES = [
     Undo(47, 'slot API', 'stack.ts',
          'MAILGW_MX_API_URL: s.apiOrigin', 'MAILGW_MX_API_URL: slots[0].apiOrigin'),
     Undo(48, 'slot parameter', 'stack.ts',
-         'replaceAll("@PARAMETER@",s.tokenParameter)', 'replaceAll("@PARAMETER@",slots[0].tokenParameter)'),
+         'replaceAll("@PARAMETER@",s.signingKeyParameter ?? s.tokenParameter!)', 'replaceAll("@PARAMETER@",slots[0].signingKeyParameter ?? slots[0].tokenParameter!)'),
     Undo(49, 'slot bucket', 'stack.ts',
          '...stagingEnv(s.bucket)', '...stagingEnv(slots[0].bucket)'),
     Undo(50, 'slot identity', 'stack.ts',

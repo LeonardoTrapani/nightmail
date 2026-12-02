@@ -413,10 +413,48 @@ enum Answer {
     Nothing(Silence),
 }
 
+pub enum RequestKey {
+    Legacy(Zeroizing<String>),
+    Slot {
+        key: Box<ed25519_dalek::SigningKey>,
+        kid: String,
+    },
+}
+impl From<String> for RequestKey {
+    fn from(value: String) -> Self {
+        Self::Legacy(Zeroizing::new(value))
+    }
+}
+#[cfg(test)]
+impl From<&str> for RequestKey {
+    fn from(value: &str) -> Self {
+        Self::from(value.to_owned())
+    }
+}
+impl RequestKey {
+    pub fn seed(value: Zeroizing<String>) -> Result<Self> {
+        ensure!(
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid MX signing seed"
+        );
+        let mut seed = Zeroizing::new([0; 32]);
+        hex::decode_to_slice(value.as_bytes(), seed.as_mut_slice())?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let kid = hex::encode(Sha256::digest(key.verifying_key().as_bytes()));
+        Ok(Self::Slot {
+            key: Box::new(key),
+            kid,
+        })
+    }
+}
 pub struct Api {
     client: reqwest::Client,
     url: String,
-    key: Zeroizing<String>,
+    key: RequestKey,
+    audience: String,
     hosts: Mutex<HashMap<String, (Instant, Host)>>,
     lookups: Semaphore,
     /// Each client address's share of them, while it has lookups waiting or in flight.
@@ -428,21 +466,30 @@ pub struct Api {
     stops: OnceLock<Instant>,
 }
 impl Api {
-    pub fn new(url: &str, key: String, ready: Arc<Ready>, records: Arc<Records>) -> Result<Self> {
-        let url = reqwest::Url::parse(url)?;
+    pub fn new(
+        origin: &str,
+        key: RequestKey,
+        ready: Arc<Ready>,
+        records: Arc<Records>,
+    ) -> Result<Self> {
+        let url = reqwest::Url::parse(origin)?;
         ensure!(
-            key.len() >= 32
+            (matches!(key, RequestKey::Legacy(_)) || url.origin().ascii_serialization() == origin)
+                && !matches!(&key,RequestKey::Legacy(v) if v.len() < 32)
                 && (url.scheme() == "https"
-                    || url.scheme() == "http"
+                    || matches!(key, RequestKey::Legacy(_))
+                        && url.scheme() == "http"
                         && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))),
             "invalid MX API configuration"
         );
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             url: url.join(PATH)?.to_string(),
-            key: Zeroizing::new(key),
+            key,
+            audience: origin.to_owned(),
             hosts: Mutex::default(),
             lookups: Semaphore::new(LOOKUPS),
             addresses: Mutex::default(),
@@ -563,7 +610,7 @@ impl Api {
     /// says nothing about whether the API works for mail, so it never changes readiness.
     pub async fn config(&self, body: &[u8]) -> Result<Vec<u8>, Reason> {
         let cause = |answer| Err(Op::Config.cause(&answer));
-        let Some((request, signed)) = self.signed(CONFIG_SCOPE, body, LOOKUP) else {
+        let Some((request, signed)) = self.signed(CONFIG_SCOPE, body, LOOKUP, Utc::now()) else {
             return cause(Answer::Nothing(Silence::Transport));
         };
         let until = Instant::now() + LOOKUP;
@@ -583,7 +630,10 @@ impl Api {
             Ok(None) => return cause(Answer::Nothing(Silence::Transport)),
             Err(_) => return cause(Answer::Nothing(Silence::Timeout)),
         };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()) else {
+        let RequestKey::Legacy(token) = &self.key else {
+            return Ok(body);
+        };
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(token.as_bytes()) else {
             return Err(Reason::ConfigSignature);
         };
         let answered = hex::encode(Sha256::digest(&body));
@@ -772,17 +822,29 @@ impl Api {
         scope: &str,
         body: &[u8],
         within: Duration,
+        now: chrono::DateTime<Utc>,
     ) -> Option<(reqwest::RequestBuilder, Signed)> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()).ok()?;
         let scope = hex::encode(Sha256::digest(scope));
         let content = hex::encode(Sha256::digest(body));
-        let now = Utc::now();
         let at = now.timestamp().to_string();
         let length = within.as_millis().to_string();
         let deadline = (now.timestamp_millis() + within.as_millis() as i64).to_string();
-        mac.update(
-            format!("POST\n{PATH}\n{at}\n{content}\n{scope}\n{deadline}\n{length}").as_bytes(),
-        );
+        let fields = format!("POST\n{PATH}\n{at}\n{content}\n{scope}\n{deadline}\n{length}");
+        let signature = match &self.key {
+            RequestKey::Legacy(token) => {
+                let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).ok()?;
+                mac.update(fields.as_bytes());
+                hex::encode(mac.finalize().into_bytes())
+            }
+            RequestKey::Slot { key, kid } => {
+                use ed25519_dalek::Signer;
+                let bytes = format!(
+                    "nightmail-mx-request-v2\n{}\n{kid}\n{fields}",
+                    self.audience
+                );
+                hex::encode(key.sign(bytes.as_bytes()).to_bytes())
+            }
+        };
         let request = self
             .client
             .post(&self.url)
@@ -792,13 +854,17 @@ impl Api {
             .header("x-bane-timestamp", &at)
             .header("x-bane-deadline", deadline)
             .header("x-bane-try-ms", length)
-            .header("x-bane-signature", hex::encode(mac.finalize().into_bytes()))
+            .header("x-bane-signature", signature)
             .body(body.to_vec());
+        let request = match &self.key {
+            RequestKey::Slot { kid, .. } => request.header("x-bane-key-id", kid),
+            _ => request,
+        };
         Some((request, Signed { at, content }))
     }
     /// One signed call.
     async fn call(&self, op: Op, scope: &str, body: &[u8], within: Duration) -> Answer {
-        let Some((request, _)) = self.signed(scope, body, within) else {
+        let Some((request, _)) = self.signed(scope, body, within, Utc::now()) else {
             return Answer::Nothing(Silence::Transport);
         };
         let until = Instant::now() + within;
@@ -1509,10 +1575,37 @@ mod tests {
         assert_eq!(fake.refused(), Vec::<String>::new());
     }
     #[tokio::test]
+    async fn a_slot_signs_the_wire_fields_for_its_https_origin() {
+        let seed = || RequestKey::seed(Zeroizing::new("2a".repeat(32))).unwrap();
+        let client = |origin| Api::new(origin, seed(), Arc::default(), Arc::default());
+        for origin in [
+            "http://localhost",
+            "https://user@mx.example",
+            "https://mx.example/other",
+            "https://mx.example?q",
+        ] {
+            assert!(client(origin).is_err());
+        }
+        let at = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+        let (request, _) = client("https://mx.example")
+            .unwrap()
+            .signed("a.example", b"{}", LOOKUP, at)
+            .unwrap();
+        let request = request.build().unwrap();
+        assert_eq!(
+            request.headers()["x-bane-key-id"],
+            "b600306cfa76723fdec395e53a9b3d9fdb78b1e2d7a23c32fcbcd2dc6d0c4092"
+        );
+        assert_eq!(
+            request.headers()["x-bane-signature"],
+            "8d3cff8e4c072cfb90cf4716e1517844c47abc0631d0c4fea32b85c1cf4ed19e2819340418f75ca06f400ffac00a164a106b42beaf4daa0a6b0af279e5563f0f"
+        );
+    }
+    #[tokio::test]
     async fn a_request_signed_with_another_key_is_refused() {
         let fake = claimed().await;
         let key = KEY.replace("test", "fake");
-        let api = Api::new(&fake.url, key, Arc::default(), Arc::default()).unwrap();
+        let api = Api::new(&fake.url, key.into(), Arc::default(), Arc::default()).unwrap();
         assert!(matches!(
             api.host("t1.example.net", ip(1)).await,
             Host::Unknown(_)

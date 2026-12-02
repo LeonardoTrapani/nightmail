@@ -1,4 +1,5 @@
-import {gatewayLane,mxLane,runtimeLine} from './protocol/admission.js';
+import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
+import {gatewayLane,mxRequestLane,runtimeLine} from './protocol/admission.js';
 import { getPath } from 'hono/utils/url';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Config, FeedbackItem, Runtime } from './core/types.js';
@@ -52,8 +53,8 @@ function clientEncoding(request: Request): 'br' | 'gzip' | null {
 }
 
 // Our own inbound mail server's key (protocol/mx.ts), only while it is on, as loadConfig decides: no lane of its own otherwise.
-const mxInboundKey = (env: Env) => ('MULTI_TENANT' in env ? env.MULTI_TENANT : undefined) === 'true' && setting(env, 'MX_INBOUND_REGION')
-  && 'MX_INBOUND_TOKEN' in env ? env.MX_INBOUND_TOKEN : undefined;
+const mxInboundKey = (env: Env) => 'MULTI_TENANT' in env && env.MULTI_TENANT === 'true' && /^[a-z]{2}(?:-[a-z]+)+-\d$/.test(setting(env,'MX_INBOUND_REGION') ?? '')
+  ? mxCredentials('MX_INBOUND_TOKEN' in env ? env.MX_INBOUND_TOKEN : undefined, mxRingSetting(env), 'PUBLIC_URL' in env ? env.PUBLIC_URL : undefined) : undefined;
 
 // /llms.txt: the API's, with the website's own pages under its title when the dashboard build lists them (site-index.ts).
 async function withSitePages(response: Response, assets: Fetcher, url: URL): Promise<Response> {
@@ -417,7 +418,7 @@ export default {
       // verifies the signature before looking up a topic or queuing feedback.
       const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
-        ?? mxLane(request.method,pathname,request.headers,mxInboundKey(env));
+        ?? await mxRequestLane(request,pathname === '/internal/v1/mx' ? mxInboundKey(env) : undefined);
       if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied({ limiter: 'worker' });
       const admissionMs = performance.now() - admissionStarted;
       const headers = new Headers(request.headers);

@@ -52,7 +52,7 @@ CI, nightly and deploy use Blacksmith Ubuntu 24.04 (4 vCPUs for builds, tests an
 1. **Prove the commit.** Merge to `dev`. Wait for the main dev deploy and its live E2E for the merge SHA. Its successful `ci.yml` run on `gh-readonly-queue/dev/…` already proves the exact commit; the queue bot’s all-skipped dev push CI is never proof. A direct dev push still needs full push CI. PR checks or a green result for a different SHA do not count. Nothing ships to production automatically.
 2. **Promote it.** Fast-forward `production` to that SHA: `git push origin <sha>:refs/heads/production`. Only this push starts a production deployment. Under the stage lock, Authorize checks that the SHA is on `dev`, descends from the last healthy production deploy and has both proofs. Only `thdxr` and `R44VC0RP` may push; privileged jobs recheck the branch tip and the `PROD_DEPLOY_ENABLED` freeze switch. No separate reviewer approval is needed.
 3. **Verify it.** Watch the production push run through the Worker (`/health` and `/health/ready`, which loads the full runtime and verifies PostgreSQL) and support health checks. The branch names the release; if a push is pending or fails, `GITHUB_REPOSITORY=anomalyco/nightmail bash .github/scripts/deployed-sha.sh production` reports the last healthy main Worker SHA. Retry the full push run while it is still the tip, or fix forward. To undo a change, prove a revert on `dev` and fast-forward to it; never move `production` backwards.
-4. **Emergency rollback (< 10 seconds).** If a bad Worker deploy spikes errors and waiting ~10–15 minutes for a revert through `dev` is too slow, run `wrangler rollback --config api/wrangler.prod.jsonc` from `api/` (safe only when the bad deploy ran no destructive or incompatible schema migration). Immediately follow up with a revert PR on `dev` and fast-forward `production` to it so Git history and `deployed-sha.sh` match live production again.
+4. **Emergency Worker rollback.** If a bad Worker deploy spikes errors and waiting ~10–15 minutes for a revert through `dev` is too slow, run `node api/scripts/rollback-worker.mjs production <version-uuid>` from a current full checkout with the stage lock held. It checks the immutable version’s deploy SHA against the latest reviewed stage rollback floor before invoking Wrangler. Use this only if the bad deploy ran no destructive or incompatible schema migration; direct dashboard and CLI rollbacks do not check the floor. Immediately follow up with a revert PR on `dev` and fast-forward `production` to it so Git history and `deployed-sha.sh` match live production again.
 
 **Pulumi only runs when it has work.** `.github/scripts/pulumi-has-work.sh` compares the commit being deployed with the last healthy main Worker SHA for that stage, not the previous branch tip. Pulumi runs when one of these changed in that range:
 
@@ -291,3 +291,13 @@ CLOUDFLARE_API_TOKEN=<Workers Observability read> NIGHTLY_AWS_PROFILE_DEV=bane-d
 ```
 
 **Why Workers Logs and not something new:** it already holds every Worker line at no extra cost, it is queryable over the API, and the Node processes write the same shape to CloudWatch. Workers Analytics Engine would give exact per-route counters for longer, but it needs a new binding on the production Worker and cannot take the gateway's or runner's events; Logpush to R2 adds a job, a bucket and a query engine for volumes this small; and Postgres has 25 connections in production to spend on mail, not logs. If traffic grows past what sampled lines can estimate, add an Analytics Engine data point in `logRequest` next to the line.
+
+### MX signing rollback floor
+
+Read the stage's integer in `api/mx-key-floor.json` from the current reviewed release.
+Before shipping or rolling back, require the candidate to contain the first commit on
+the release's **first-parent** history with that stage and integer (zero has no floor).
+Resolve on the current release's history, never from the candidate alone. Refuse an
+unreadable history or missing floor. A key retirement or reduction of legacy access
+increments that stage's integer in the same PR. Check every public fingerprint
+annotation against the slot's independently supplied public key before queueing.

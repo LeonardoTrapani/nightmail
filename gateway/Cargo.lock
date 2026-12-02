@@ -1997,6 +1997,7 @@ dependencies = [
  "aws-smithy-http-client",
  "base64 0.22.1",
  "chrono",
+ "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
  "hex",

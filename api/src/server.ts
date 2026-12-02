@@ -1,4 +1,4 @@
-import {gatewayLane,laneAdmission,minuteCounter,mxLane} from './protocol/admission.js';
+import {gatewayLane,laneAdmission,minuteCounter,mxRequestLane} from './protocol/admission.js';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getPath } from 'hono/utils/url';
@@ -113,7 +113,7 @@ try {
     const client = clientAddress(front, connection.incoming.socket.remoteAddress, request.headers.get(clientIpHeader));
     const address = admissionPeer(client ?? 'unknown');
     const lane = gatewayLane(request.method,getPath(request),request.headers,runtime.config.mailGatewayToken)
-      ?? mxLane(request.method,getPath(request),request.headers,runtime.config.mxInbound?.token);
+      ?? await mxRequestLane(request,runtime.config.mxInbound);
     if (!(snsIngress(getPath(request)) && request.method==='POST')) {
       const refused = lane ? lanes(lane) : peers(address);
       if (refused) return typeof refused === 'string' ? admissionDenied({ map: 'peer', limiter: refused }) : admissionDenied({ map: refused.map, limiter: refused.limiter }, refused.logged);

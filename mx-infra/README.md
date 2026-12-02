@@ -99,3 +99,28 @@ Dev needs the entire separate two-zone network, four EIPs, two fresh hosts/volum
 | Hold one target's dependency down, then both; restore one | Sustained failure gives 503/421, warning after two one-minute samples. Either A can reach the surviving target. At zero, critical on one sample; fail-open may reach an unready host but cannot produce a durable 250 without its dependencies. |
 | Start DATA, drain its target, then finish both within and beyond the 100 s budget | Fresh sessions move to the other target once converged; an existing transaction can finish on its original connection, or closes without a final 250 at cutoff. An idle command times out at the gateway before the 350 s NLB idle reset; progressing DATA can last longer than 350 s. |
 | Reboot one host; from the host and scanner namespaces verify DNSSEC, private health and telemetry | Only the NLB reaches health externally; scanner metadata TCP cannot connect on v4/v6 and an unexpected reachability result prevents gateway start. A signed zone validates, a deliberately bogus zone SERVFAILs. Inject a synthetic dependency transition/scan failure/failed commit: correct host counts, independent SNS alert and target state/recovery; no addresses or content in exported records. |
+
+### Slot request keys
+
+In Ohio, use one SSM Standard SecureString per slot:
+`/nightmail/production/mx/A/ed25519-seed` and `/nightmail/production/mx/B/ed25519-seed`
+(dev uses `/nightmail/dev/mx/{A,B}/ed25519-seed`). Each value is **64 lowercase hex digits**,
+encoding 32 independently generated random seed bytes, with no prefix, whitespace or newline.
+Give only the raw Ed25519 public key (32 bytes, lowercase hex) and its SHA-256 fingerprint to
+the API release owner. The slot role reads only its own parameter.
+
+1. Publish the stage's keys in `NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS`, a JSON string:
+   `{audience, keys:[{slot,publicKey}], retired:[{slot,kid}], legacySlots:[]}`.
+   Leave the region unset until activation. For a live HMAC upgrade, initially list both
+   legacy slots and keep the existing API token. Requests with a key ID never try HMAC.
+2. Change one slot from `tokenParameter` to `signingKeyParameter` and pin a release
+   supporting slot keys. The gateway uses `MAILGW_MX_SIGNING_KEY_FILE` (or
+   `MAILGW_MX_SIGNING_KEY` locally). It talks only to its configured HTTPS origin.
+   Prove a config pull, recording probe and accepted delivery; remove that slot from
+   `legacySlots` and repeat for its peer. An old shared token still authorizes mail
+   calls while either legacy slot remains; only config reports identify a slot.
+   An empty legacy list rejects HMAC even with the token bound. Then remove the token.
+3. Rotate by trusting old and new public keys for the same slot before changing the
+   SSM value and restarting that gateway. Prove it with the old private key absent;
+   move the old fingerprint to `retired`. If compromised, retire first, verify rejection
+   on every serving version and isolate that host. See the rollback floor in `docs/ci.md`.

@@ -33,6 +33,7 @@
     "@hono/node-server": "2.1.6",
     "@hono/zod-openapi": "^1.6.3",
     "@modelcontextprotocol/server": "2.4.0",
+    "@noble/curves": "2",
     "@smithy/fetch-http-handler": "^5.8.0",
     "acorn": "^8",
     "devalue": "6.0.3",

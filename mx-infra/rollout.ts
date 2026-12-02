@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-export type Slot = { revision: string; ami: string; instanceType: string; apiOrigin: string; tokenParameter: string;
+export type Slot = { revision: string; ami: string; instanceType: string; apiOrigin: string; tokenParameter?: string; signingKeyParameter?: string;
   bucket: string; imageDigest?: string; logApiId?: string };
 type Resource = { type: string; urn: string; id?: string; delete?: boolean; protect?: boolean; outputs?: { tags?: Record<string,string> } };
 export type Snapshot = { version: number; deployment: { resources?: Resource[]; pending_operations?: unknown[] } };

@@ -39,7 +39,7 @@ pub struct Config {
     /// Which of the two hosts this is, A or B, for the records.
     pub slot: Option<String>,
     pub api_url: String,
-    pub api_token: String,
+    pub api_key: super::api::RequestKey,
     pub store: store::Config,
     /// ClamAV's daemon, as `host:port`.
     pub clamd_addr: String,
@@ -99,13 +99,24 @@ impl Config {
         };
         let api_url = required("MAILGW_MX_API_URL")?;
         ensure!(private(&api_url), invalid("MAILGW_MX_API_URL"));
-        let api_token = match optional("MAILGW_MX_API_TOKEN_FILE")? {
+        let seed = match optional("MAILGW_MX_SIGNING_KEY_FILE")? {
             Some(path) => {
-                fs::read_to_string(path).context("MAILGW_MX_API_TOKEN_FILE can't be read")?
+                Some(fs::read_to_string(path).context("MAILGW_MX_SIGNING_KEY_FILE can't be read")?)
             }
-            None => required("MAILGW_MX_API_TOKEN")?,
+            None => optional("MAILGW_MX_SIGNING_KEY")?,
         };
-        ensure!(api_token.len() >= 32, invalid("MAILGW_MX_API_TOKEN"));
+        let api_key = if let Some(seed) = seed {
+            super::api::RequestKey::seed(zeroize::Zeroizing::new(seed))?
+        } else {
+            let api_token = match optional("MAILGW_MX_API_TOKEN_FILE")? {
+                Some(path) => {
+                    fs::read_to_string(path).context("MAILGW_MX_API_TOKEN_FILE can't be read")?
+                }
+                None => required("MAILGW_MX_API_TOKEN")?,
+            };
+            ensure!(api_token.len() >= 32, invalid("MAILGW_MX_API_TOKEN"));
+            super::api::RequestKey::from(api_token)
+        };
         let endpoint = optional("MAILGW_MX_S3_ENDPOINT")?;
         ensure!(
             endpoint.as_deref().is_none_or(private),
@@ -159,7 +170,7 @@ impl Config {
             cert_expires,
             slot,
             api_url,
-            api_token,
+            api_key,
             store: store::Config {
                 bucket: required("MAILGW_MX_BUCKET")?,
                 region: required("MAILGW_MX_REGION")?,
@@ -449,7 +460,9 @@ mod tests {
         fs::write(&path, token).unwrap();
         let config = read(&[setting, ("MAILGW_MX_API_TOKEN", "")]).unwrap();
         fs::remove_file(path.as_path()).unwrap();
-        assert_eq!(config.api_token, token);
+        assert!(
+            matches!(config.api_key, super::super::api::RequestKey::Legacy(ref value) if value.as_str() == token)
+        );
         assert_eq!(error(&[setting]), "MAILGW_MX_API_TOKEN_FILE can't be read");
     }
     #[test]

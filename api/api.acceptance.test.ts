@@ -50417,6 +50417,58 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await f.receipts(longest.id))[0].recipients.length, 100);
     });
   });
+  test('own MX: each slot signs for its stage and retires independently during cutover', async t => {
+    await simulatedSesFixture(t, async ({runtime,db,fetch}) => {
+      const {ed25519} = await import('@noble/curves/ed25519.js');
+      const {mxCredentials,verifyMxKey} = await import('./src/protocol/mx-keys.js');
+      const f = await mxFixture(t,runtime,db,fetch), audience='https://mx.example';
+      const seed=Buffer.alloc(32,42), publicKey=Buffer.from(ed25519.getPublicKey(seed)).toString('hex');
+      const kid=mxHash(Buffer.from(publicKey,'hex'));
+      const policy={audience,keys:[{slot:'A',publicKey}],retired:[],legacySlots:['B']};
+      const auth=mxCredentials(f.key,JSON.stringify(policy),audience)!;
+      runtime.config.mxInbound={region:f.region,...auth};
+      const headers=(raw:string,scope:string,at=Date.now())=>{
+        const h=mxHeaders(raw,scope,f.key,at,mxPath,at+2000,2000);
+        const fields=['nightmail-mx-request-v2',audience,kid,'POST',mxPath,...['timestamp','content','scope','deadline','try-ms'].map(k=>h['x-bane-'+k])];
+        return {...h,'x-bane-key-id':kid,'x-bane-signature':Buffer.from(ed25519.sign(Buffer.from(fields.join('\n')),seed)).toString('hex')};
+      };
+      const vector=headers('{}','a.example',1800000000000);
+      assert.equal(vector['x-bane-signature'],'8d3cff8e4c072cfb90cf4716e1517844c47abc0631d0c4fea32b85c1cf4ed19e2819340418f75ca06f400ffac00a164a106b42beaf4daa0a6b0af279e5563f0f');
+      assert.equal((await verifyMxKey(new Headers(vector),auth.ring!,1800000000000))?.slot,'A');
+      const post=(value:Json,scope:string)=>{const raw=JSON.stringify(value);return fetch(new Request(audience+mxPath,{method:'POST',headers:headers(raw,scope),body:raw}));};
+      assert.equal((await post({op:'host',host:f.host},f.host)).status,200);
+      const to='canary@'+f.host;
+      assert.equal((await post({op:'drops',recipients:[to],spam:'PASS',virus:'PASS'},f.host)).status,200);
+      const commit=f.stage(mxMessage(to),[to]);
+      assert.equal((await post(commit,f.host)).status,200);
+      const key='mx-probe-'+Buffer.from(randomBytes(16)).toString('hex'), bytes=Buffer.from('probe');
+      const probe={op:'probe',key,size:bytes.length,sha256:mxHash(bytes)};
+      f.staged.set('staging/'+key,bytes);f.modified.set('staging/'+key,new Date());f.metadata.set('staging/'+key,{'commit-sha256':mxHash(JSON.stringify(probe))});
+      assert.equal((await post(probe,'@mx-probe')).status,200);
+      const pull={op:'config',slot:'A',nonce:Buffer.from(randomBytes(16)).toString('hex'),applied:0,ready:true,drained:false};
+      assert.equal((await post(pull,'@mx-config')).status,200);
+      assert.equal((await post({...pull,slot:'B'},'@mx-config')).status,403);
+      assert.equal((await f.rpc(pull,'@mx-config')).status,403);
+      assert.equal((await f.rpc({...pull,slot:'B'},'@mx-config')).status,200);
+      const raw=JSON.stringify({op:'host',host:f.host}), signed=headers(raw,f.host);
+      const atOrigin=(body:string,h:Record<string,string>,path=mxPath)=>fetch(new Request(audience+path,{method:'POST',body,headers:h}));
+      assert.equal((await atOrigin(raw,signed)).status,200);
+      for (const k of ['timestamp','content','scope','deadline','try-ms','key-id','signature']) assert.equal((await atOrigin(raw,{...signed,['x-bane-'+k]:''})).status,403,k);
+      assert.equal((await atOrigin(raw+' ',signed)).status,403);
+      assert.equal((await atOrigin(raw,signed,mxPath+'?x')).status,403);
+      runtime.config.mxInbound={...mxCredentials(f.key,JSON.stringify({...policy,keys:[],retired:[{slot:'A',kid}]}),audience),region:f.region};
+      assert.equal((await f.rpc({...pull,slot:'B'},'@mx-config')).status,200);
+      assert.equal((await atOrigin(raw,signed)).status,403);
+      const closed=mxCredentials(f.key,JSON.stringify({...policy,legacySlots:[]}),audience)!;
+      runtime.config.mxInbound={...closed,region:f.region};
+      assert.equal((await f.rpc({op:'host',host:f.host})).status,403);
+      const rotated={...policy,keys:[{slot:'A',publicKey:Buffer.from(ed25519.getPublicKey(randomBytes(32))).toString('hex')}],retired:[{kid,slot:'A'}],legacySlots:[]};
+      runtime.config.mxInbound={...mxCredentials(f.key,JSON.stringify(rotated),audience),region:f.region};
+      assert.equal((await atOrigin(raw,signed)).status,403);
+      assert.equal(mxCredentials(f.key,JSON.stringify({...rotated,keys:policy.keys}),audience),undefined);
+      assert.equal(mxCredentials(f.key,JSON.stringify(policy),'https://other.example'),undefined);
+    });
+  });
   test('own MX: its key and lane are its own, and both its settings turn it on', async t => {
     const { gatewayLane, mxLane } = await import('./src/protocol/admission.js'), { loadConfig } = await import('./src/config.js');
     const key = randomUUID(), headers = new Headers(mxHeaders('{}', 'a.example', key));
@@ -50444,6 +50496,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(await keyFor({ MULTI_TENANT: 'true', ...set }), `bane:mx:${mxHash('a.example')}`);
     assert.deepEqual(refusals.filter(line => line.code === 'ADMISSION_RATE_LIMITED').map(line => line.limiter), ['worker'], 'The edge names its limiter on the refusal.');
     for (const env of [{ ...set }, { MULTI_TENANT: 'true', MX_INBOUND_TOKEN: key }, { MULTI_TENANT: 'true', NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' }, { MULTI_TENANT: 'false', ...set }]) assert.match(await keyFor(env), /^bane:default:/);
+    for (const invalid of [null, {}, false, 'bad JSON']) {
+      const env = { ...hosted, ...set, NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS: invalid };
+      assert.equal(loadConfig(env).mxInbound,undefined);
+      assert.match(await keyFor(env),/^bane:default:/);
+    }
     // The running server has neither setting.
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);

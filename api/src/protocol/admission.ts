@@ -1,4 +1,5 @@
 import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import {verifyMxKey, type MxAuth} from './mx-keys.js';
 import { log } from '../log.js';
 
 /** The ingress lane is authenticated, not a trusted header. The handler independently
@@ -28,10 +29,26 @@ export function runtimeLine(headers: Headers, status: number, feedbackIngress: b
  * x-bane-deadline and x-bane-try-ms are signed as part of the same request. */
 export function mxLane(method: string, path: string, h: Headers, key: unknown, now = Date.now()): string | null {
   if (method !== 'POST' || path !== '/internal/v1/mx') return null;
+  if (h.has('x-bane-key-id')) return null;
   const deadline = h.get('x-bane-deadline'), length = h.get('x-bane-try-ms');
   if ((deadline === null) !== (length === null) || deadline !== null && !(/^\d{13}$/.test(deadline) && /^\d{1,6}$/.test(length!))) return null;
   const scope = signedScope(path, h, key, now, deadline === null ? '' : `\n${deadline}\n${length}`);
   return scope && `bane:mx:${scope}`;
+}
+
+/** Admission and the RPC both authenticate the exact endpoint. A keyed request never falls back to HMAC. */
+export async function mxIdentity(request: Request, auth: MxAuth|undefined) {
+  if (!auth || request.method !== 'POST' || !request.url.endsWith('/internal/v1/mx')) return null;
+  const url = new URL(request.url);
+  if (url.pathname !== '/internal/v1/mx' || url.search || url.hash) return null;
+  const h=request.headers;
+  if (h.has('x-bane-key-id')) return auth.ring?.audience === url.origin ? verifyMxKey(h,auth.ring,Date.now()) : null;
+  const lane=mxLane(request.method,url.pathname,h,auth.token);
+  return lane ? {scope:h.get('x-bane-scope')!,slot:null} : null;
+}
+export async function mxRequestLane(request:Request, auth:MxAuth|undefined) {
+  const identity=await mxIdentity(request,auth);
+  return identity ? 'bane:mx:'+identity.scope : null;
 }
 
 /** Why a counter refused (the operator records' \`limiter\`): the key's own counter is spent, or the shared one it was given. */

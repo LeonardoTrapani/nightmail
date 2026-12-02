@@ -3,8 +3,10 @@
 // --base is the commit this change lands on (the PR's base tip, the merge group's base, or the previous dev tip).
 // Locally it defaults to the merge-base with dev. docs/ci.md explains each failure and how to fix it.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { register } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 import { registeredDocument } from './registered-document.js';
@@ -24,6 +26,88 @@ function fail(check: string, message: string, file?: string, line?: number) {
   console.log(`::error${where},title=${check}::${message.replaceAll('\n', '%0A')}`);
 }
 const warn = (check: string, message: string, file?: string) => console.log(`::warning${file ? ` file=${file}` : ''},title=${check}::${message}`);
+
+// Key ownership and rollback floors follow the reviewed stage config, not the machine running this check.
+{
+  const {parseRing} = await import('../src/protocol/mx-keys.js');
+  const floorFile = 'api/mx-key-floor.json';
+  const floor = JSON.parse(readFileSync(new URL('../'+floorFile,api),'utf8'));
+  const previousFloor = JSON.parse(atBase(floorFile) ?? '{"dev":0,"production":0}');
+  const owners = new Map<string,string>();
+  for (const stage of ['dev','production']) {
+    const file = 'api/wrangler.'+(stage === 'dev' ? 'dev' : 'prod')+'.jsonc';
+    const audience = stage === 'dev' ? 'https://dev.nightmail.dev' : 'https://nightmail.dev';
+    function ring(source:string, before:boolean) {
+      const config = ts.parseConfigFileTextToJson(file,source).config;
+      const vars = config.vars;
+      if (vars.PUBLIC_URL !== audience || Object.keys(config.env ?? {}).length ||
+          Object.keys(vars).some(k=>/MX_INBOUND_PUBLIC_KEYS$/.test(k) && k !== 'NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS')) throw Error('Expected a single stage key list and canonical origin');
+      if (before && !('NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS' in vars)) return {keys:[],retired:[],legacySlots:[]};
+      return parseRing(vars.NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS,audience);
+    }
+    try {
+      const next=ring(readFileSync(new URL('../'+file,api),'utf8'),false), before=ring(atBase(file)!,true);
+      let advance=false;
+      for (const k of [...next.keys,...next.retired]) {
+        if (owners.has(k.kid)) throw Error('A fingerprint already belongs to another stage: '+k.kid);
+        owners.set(k.kid,stage+':'+k.slot);
+      }
+      for (const k of before.retired) if (!next.retired.some(n=>n.kid===k.kid && n.slot===k.slot)) throw Error('Keep retired fingerprints with their original slot: '+k.kid);
+      for (const k of before.keys) if (!next.keys.some(n=>n.kid===k.kid && n.slot===k.slot) && !next.retired.some(n=>n.kid===k.kid && n.slot===k.slot))
+        throw Error('Retire a removed fingerprint under its original slot: '+k.kid);
+      for (const group of ['keys','retired'] as const) for (const k of next[group]) if (!before[group].some(n=>n.kid===k.kid)) {
+        console.log(`::notice file=${file},title=MX public key::${stage} slot ${k.slot} ${group==='keys'?'added':'retired'} ${k.kid}`);
+        if (group==='retired') advance=true;
+      }
+      if (before.keys.length || before.retired.length || before.legacySlots.length || previousFloor[stage] > 0) {
+        if (next.legacySlots.some(slot=>!before.legacySlots.some(s=>s===slot))) throw Error('A migrated stage cannot restore legacy slot access');
+        if (next.legacySlots.length<before.legacySlots.length) advance=true;
+      }
+      if (!Number.isSafeInteger(previousFloor[stage]) || floor[stage] !== previousFloor[stage]+Number(advance)) throw Error('Advance this stage’s rollback floor once when retiring a key or removing legacy access');
+    } catch (e) { fail('MX key policy',String(e),file); }
+  }
+}
+
+// Exercise the rollback command against a local stage branch and a recording Wrangler executable.
+{
+  const file = 'api/scripts/rollback-worker.mjs';
+  const dir = mkdtempSync(join(tmpdir(), 'nightmail-mx-rollback-'));
+  try {
+    // The generated Worker types add required bindings to ProcessEnv; this child gets only the listed variables.
+    const env: NodeJS.Dict<string> = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' };
+    const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: dir, env: env as NodeJS.ProcessEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
+    mkdirSync(join(dir, 'api/scripts'), { recursive: true });
+    mkdirSync(join(dir, 'api/node_modules/.bin'), { recursive: true });
+    copyFileSync(new URL(file, root), join(dir, file));
+
+    run('git', ['init', '-q', '-b', 'production']);
+    const commit = (message: string) => run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--allow-empty', '-qm', message]);
+    writeFileSync(join(dir, 'api/mx-key-floor.json'), JSON.stringify({ dev: 0, production: 1 }));
+    run('git', ['add', 'api/mx-key-floor.json']);
+    commit('Release at the rollback floor');
+    const candidate = run('git', ['rev-parse', 'HEAD']);
+    commit('Current release at the same floor');
+    run('git', ['remote', 'add', 'origin', dir]);
+
+    const id = '12345678-1234-1234-1234-123456789012';
+    const version = { id, resources: { bindings: [{ name: 'DEPLOY_SHA', type: 'plain_text', text: candidate }] } };
+    writeFileSync(join(dir, 'api/node_modules/.bin/wrangler'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+require('node:fs').appendFileSync('wrangler-calls', JSON.stringify(args) + '\\n');
+if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)}));
+`, { mode: 0o755 });
+    run(process.execPath, [file, 'production', id]);
+    const calls = readFileSync(join(dir, 'api/wrangler-calls'), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    const config = ['--config', 'wrangler.prod.jsonc'];
+    if (!isDeepStrictEqual(calls, [['versions', 'view', id, '--json', ...config], ['rollback', id, ...config]]))
+      throw new Error('Expected the approved Worker version to be rolled back exactly once with the production config.');
+    console.log('MX Worker rollback: approved version passed to Wrangler.');
+  } catch (error) {
+    fail('MX Worker rollback', String(error), file);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 // 1. Every OpenAPI operation is called or explicitly skipped in the live E2E (dev deploys broke twice on this).
 // The live run enforces it again at the end; this catches it before merge. A string literal ('op'), an object

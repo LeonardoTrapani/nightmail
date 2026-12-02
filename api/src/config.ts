@@ -1,3 +1,4 @@
+import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
 import { parseListRiskLines } from './audience/hygiene/risk-lines.js';
 import { parseRampLines } from './standing/ramp-lines.js';
 import { createPrivateKey, hkdfSync } from 'node:crypto';
@@ -25,7 +26,8 @@ const values = z.object({
   MAILGW_API_TOKEN: optional(z.string().min(32)),
   // Our own inbound mail server (src/protocol/mx.ts, hosted only): the key it signs with, and the region whose shared
   // receiving bucket it stores into. Off unless both are set.
-  MX_INBOUND_TOKEN: optional(z.string().min(32)),
+  NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS: optional(z.string()),
+  MX_INBOUND_TOKEN: z.unknown().optional(),
   NIGHTMAIL_MX_INBOUND_REGION: optional(z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/)),
   // Hosted, with our own inbound mail server on: the one hostname a domain added while NIGHTMAIL_RECEIVING_MX is on
   // points its receiving MX record at, recorded on its claim when it is added (domain_claims.mx_host, src/mailbox/dns.ts).
@@ -329,7 +331,7 @@ const featureSettings = {
   supportLogs: ['CF_OBSERVABILITY_TOKEN', 'CF_OBSERVABILITY_ACCOUNT_ID', 'CF_OBSERVABILITY_SCRIPT'],
   domainConnect: ['DOMAIN_CONNECT_PRIVATE_KEY', 'DOMAIN_CONNECT_KEY_ID'],
   analyticsPush: ['ANALYTICS_PUSH_URL', 'ANALYTICS_PUSH_SECRET'],
-  mailGateway: ['MAILGW_API_TOKEN', 'MAILGW_PUBLIC_DOMAIN'], mxInbound: ['MX_INBOUND_TOKEN', 'NIGHTMAIL_MX_INBOUND_REGION'], receivingMx: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'],
+  mailGateway: ['MAILGW_API_TOKEN', 'MAILGW_PUBLIC_DOMAIN'], mxInbound: ['NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS','MX_INBOUND_TOKEN', 'NIGHTMAIL_MX_INBOUND_REGION'], receivingMx: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'],
   mxHealth: ['NIGHTMAIL_MX_HEALTH_TOPIC'], mxStagingRetention: ['NIGHTMAIL_MX_STAGING_RETENTION'],
   stripe: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_AUTOMATIC_TAX', 'STRIPE_API_BASE'],
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
@@ -400,9 +402,10 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   if (Boolean(v.ANALYTICS_PUSH_URL) !== Boolean(v.ANALYTICS_PUSH_SECRET)) disabled('analyticsPush');
   if (Boolean(v.STRIPE_SECRET_KEY) !== Boolean(v.STRIPE_WEBHOOK_SECRET)) disabled('stripe');
   if (v.MAILGW_PUBLIC_DOMAIN && !v.MAILGW_API_TOKEN) disabled('mailGateway');
-  if (v.NIGHTMAIL_MX_INBOUND_REGION && !v.MX_INBOUND_TOKEN) disabled('mxInbound');
+  const auth = mxCredentials(v.MX_INBOUND_TOKEN, mxRingSetting(input), v.PUBLIC_URL);
+  if (v.NIGHTMAIL_MX_INBOUND_REGION && !auth) disabled('mxInbound');
   // Customers are told to point their MX at our own name only while our own server receives there.
-  const mxInbound = v.MULTI_TENANT === 'true' && v.MX_INBOUND_TOKEN && v.NIGHTMAIL_MX_INBOUND_REGION ? { token: v.MX_INBOUND_TOKEN, region: v.NIGHTMAIL_MX_INBOUND_REGION } : undefined;
+  const mxInbound = v.MULTI_TENANT === 'true' && auth && v.NIGHTMAIL_MX_INBOUND_REGION ? { ...auth, region: v.NIGHTMAIL_MX_INBOUND_REGION } : undefined;
   if (RECEIVING_MX_SUPPORTED && receivingMxOn && !(mxInbound && v.NIGHTMAIL_RECEIVING_MX_HOST)) disabled('receivingMx');
   // Hosted only, like the server it reports on.
   if (v.NIGHTMAIL_MX_HEALTH_TOPIC && v.MULTI_TENANT !== 'true') disabled('mxHealth');

@@ -343,7 +343,7 @@ if (incident) {
     const host = hosts.find(h => h.tags.Name.endsWith("-"+z));
     assert.equal(host.ami, slots[i].ami);
     assert.equal(host.instanceType, slots[i].instanceType);
-    assert.ok(host.userData.includes(slots[i].revision) && host.userData.includes(slots[i].tokenParameter));
+    assert.ok(host.userData.includes(slots[i].revision) && host.userData.includes(slots[i].tokenParameter!));
     const env = Buffer.from(host.userData.match(/printf %s (\S+) \| base64/)[1], "base64").toString();
     assert.ok(!env.includes("MAILGW_MX_API_TOKEN="));
     for (const value of [slots[i].apiOrigin, slots[i].bucket, "MAILGW_MX_SLOT="+z.toUpperCase()]) assert.ok(env.includes(value));

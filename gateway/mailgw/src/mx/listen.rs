@@ -242,7 +242,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         tls: config.tls.map(|tls| TlsAcceptor::from(Arc::new(tls))),
         api: Api::new(
             &config.api_url,
-            config.api_token,
+            config.api_key,
             ready.clone(),
             records.clone(),
         )?,

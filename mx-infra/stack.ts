@@ -33,13 +33,15 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   io.releases(slots, releasePins);
   if (slots.length !== 2) throw new Error("Exactly two slot releases are required");
   const imageRepo = accounts[stage]+".dkr.ecr.us-east-2.amazonaws.com/nightmail-inbound-mx";
-  function validateSlot(s: Slot) {
+  function validateSlot(s: Slot, i: number) {
     if (stage === "production" && (s.instanceType !== "m7g.xlarge" || !s.imageDigest))
       throw new Error("Production slots need m7g.xlarge and a prebuilt image digest");
     if (s.imageDigest !== undefined && (typeof s.imageDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(s.imageDigest)))
       throw new Error("Invalid MX image digest");
     if (!/^[a-f0-9]{40}$/.test(s.revision) || !/^ami-[0-9a-f]{17}$/.test(s.ami) ||
-        !["m7g.large","m7g.xlarge"].includes(s.instanceType) || !/^\/[a-zA-Z0-9_./-]+$/.test(s.tokenParameter) ||
+        !["m7g.large","m7g.xlarge"].includes(s.instanceType) || !(s.signingKeyParameter !== undefined
+          ? s.tokenParameter === undefined && s.signingKeyParameter === `/nightmail/${stage}/mx/${i ? 'B' : 'A'}/ed25519-seed`
+          : typeof s.tokenParameter === 'string' && /^\/[a-zA-Z0-9_./-]+$/.test(s.tokenParameter) && !/\/ed25519-seed$/i.test(s.tokenParameter)) ||
         typeof s.bucket !== "string" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(s.bucket) ||
         (s.logApiId !== undefined && !/^[a-z0-9]{10}$/.test(s.logApiId)))
       throw new Error("Invalid MX slot release");
@@ -63,6 +65,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   const email = cfg.require("alarmEmail");
   function release(s: Slot, i: number) {
     const zone = i ? "b" : "a", template = io.bootstrap(s.revision);
+    if (s.signingKeyParameter && !template.includes("@SIGNING_MODE@")) throw new Error("The pinned gateway must support slot keys");
     if (s.imageDigest && !template.includes("@GATEWAY_IMAGE@"))
       throw new Error("The pinned host bootstrap must support prebuilt MX images");
     const env = { MAILGW_MX_HOSTNAME: entryName, MAILGW_MX_SLOT: zone.toUpperCase(), MAILGW_MX_API_URL: s.apiOrigin,
@@ -71,7 +74,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
     const logId = s.logApiId ?? state.hosts[i]?.outputs?.tags?.MxLogApi;
     const render = (api: string) => ({ ami: s.ami, instanceType: s.instanceType, userData: template
       .replaceAll("@GATEWAY_IMAGE@",s.imageDigest ? imageRepo+"@"+s.imageDigest : "")
-      .replaceAll("@REVISION@",s.revision).replaceAll("@ENV64@",env64).replaceAll("@PARAMETER@",s.tokenParameter)
+      .replaceAll("@REVISION@",s.revision).replaceAll("@ENV64@",env64).replaceAll("@PARAMETER@",s.signingKeyParameter ?? s.tokenParameter!).replaceAll("@SIGNING_MODE@",s.signingKeyParameter ? "ed25519" : "hmac")
       .replaceAll("@LOG_URL@",`https://${api}.execute-api.us-east-2.amazonaws.com/live/${zone}`) });
     return { logId, render };
   }
@@ -93,7 +96,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   let audit = state.lastRecovery;
   if (recovery !== undefined) {
     const intended = cfg.requireObject<Slot>("recoveryRelease");
-    validateSlot(intended);
+    validateSlot(intended,slotIndex!);
     sameArtifact(intended,slots[1-slotIndex!]);
     checkImages.push(intended);
     amis.add(intended.ami);
@@ -218,13 +221,13 @@ function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL,
   const stageGrant = staging(vpc, hostSg, zones.map(z => z.routes));
   const logs = hostLogs(stage, vpc, hostSg, zones);
   const hosts = zones.map((z,i) => {
-    const { ami, instanceType, tokenParameter, bucket } = slots[i];
+    const { ami, instanceType, signingKeyParameter, tokenParameter, bucket } = slots[i];
     const role = new aws.iam.Role("gateway-"+z.zone, { assumeRolePolicy: JSON.stringify({ Version: "2012-10-17", Statement: [
       { Effect: "Allow", Action: "sts:AssumeRole", Principal: { Service: "ec2.amazonaws.com" } }] }) });
     const profile = new aws.iam.InstanceProfile("gateway-"+z.zone, { role: role.name }, { protect: true });
     const keyAccess = new aws.iam.RolePolicy("read-api-key-"+z.zone, { role: role.name, policy: JSON.stringify({
       Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: "ssm:GetParameter",
-        Resource: `arn:aws:ssm:us-east-2:${accounts[stage]}:parameter${tokenParameter}` }] }) });
+        Resource: `arn:aws:ssm:us-east-2:${accounts[stage]}:parameter${signingKeyParameter ?? tokenParameter}` }] }) });
     const storage = stageGrant(z.zone, bucket, role);
     if (slots[i].imageDigest) storage.push(new aws.iam.RolePolicy("pull-image-"+z.zone, { role: role.name,
       policy: JSON.stringify({Version:"2012-10-17",Statement:[

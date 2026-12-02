@@ -88,7 +88,7 @@ export interface Config {
   /** Our own inbound mail server (src/protocol/mx.ts), hosted only; absent while it is off. */
   /** Invalid configuration retains keys longer but does not accept the extended bucket policy. */
   mxStagingRetention?: 'on' | 'protect';
-  mxInbound?: { token: string; region: string };
+  mxInbound?: import('../protocol/mx-keys.js').MxAuth & {region:string};
   /** While NIGHTMAIL_RECEIVING_MX is on (and mxInbound is set): the one hostname a domain added now points its MX record at. */
   receivingMx?: string;
   /** The SNS topic our own inbound mail server's hosts report their minutes and targets through (src/operator/health/mx.ts); absent while it is off. */

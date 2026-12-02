@@ -427,7 +427,7 @@ with tempfile.TemporaryDirectory() as d:
     secret = "synthetic-test-only-token-0123456789"
     env = {**os.environ, "PATH":d+":"+os.environ["PATH"], "ARGS":d+"/args", "C":d,"host":"mx.example.test","FIXTURE":secret}
     stubs = """
-aws() { printf '%s' "$FIXTURE"; }
+aws() { printf '%s\\n' "$FIXTURE"; }
 ip() { echo 'dev eth0 src 10.84.0.42'; }
 git() { echo synthetic; }
 chown() { printf '%s' "$1" > "$C/ownership"; }
@@ -442,11 +442,20 @@ chown() { printf '%s' "$1" > "$C/ownership"; }
     assert secret not in "\n".join(args) and not any(a.startswith("MAILGW_MX_API_TOKEN=") for a in args)
     assert (tmp/"token").read_text() == secret and (tmp/"token").stat().st_mode & 0o777 == 0o440
     assert (tmp/"ownership").read_text() == "0:65532"
+    (tmp/"signing-mode").write_text("ed25519")
+    def seed_start(seed):
+        (tmp/"token").unlink(missing_ok=True)
+        return subprocess.run(["/bin/bash","-euc",stubs+gateway[gateway.index("umask 077"):].replace("/run/mx-gateway",d)],
+                              env={**env,"FIXTURE":seed}).returncode
+    assert seed_start("ab"*32) == 0
+    assert "MAILGW_MX_SIGNING_KEY_FILE=/run/mx-token" in (tmp/"args").read_text().splitlines()
+    assert seed_start(secret) != 0
+    assert seed_start("ab"*32+"\n") != 0
     # Bind the checked registry digest to the Docker invocation (and reject a mismatched config on restart).
     pinned = "registry.example.test/nightmail-inbound-mx@sha256:"+"a"*64
     (tmp/"image").write_text(pinned)
     (tmp/"docker").write_text('#!/bin/sh\nif [ "$1" = image ]; then echo "$IMAGE_METADATA"; else printf "%s\\n" "$@" > "$ARGS"; fi\n')
-    launch = stubs+"ip=192.0.2.1\n"+gateway[gateway.index("rev=$(git "):]
+    launch = stubs+"file_env=MAILGW_MX_API_TOKEN_FILE=/run/mx-token\nip=192.0.2.1\n"+gateway[gateway.index("rev=$(git "):]
     for metadata in ("linux/amd64 synthetic","linux/arm64 wrong","linux/arm64 synthetic"):
         (tmp/"args").unlink(missing_ok=True)
         check = subprocess.run(["/bin/bash","-euc",launch],env={**env,"IMAGE_METADATA":metadata})
