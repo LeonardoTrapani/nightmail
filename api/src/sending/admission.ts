@@ -32,7 +32,9 @@ export type AdmissionMail = { host: string; region?: string; kind: 'transactiona
   recipients?: string[] };
 export type AdmittedAsset = { id: string; size: number; contentId: string | null; contentType: string };
 export type Admitted = { allowed: true; mails: { region: string; binding: SendingBinding | null; connection: ReadyConnection | null }[]; billing: BillingGate | null; assets: AdmittedAsset[]; shared: boolean };
-export type Released = { allowed: true; hostedLeft: number | null; nextChangeAt: string | null; billing: { enforced: boolean; freeSentLeft: number; affordable: number; availableUc: string } | null };
+export type Released = { allowed: true; hostedLeft: number | null; nextChangeAt: string | null; billing: { enforced: boolean; freeSentLeft: number; affordable: number; availableUc: string } | null;
+  /** A release as a child sender (migration 628): the recipients its daily limit has left in the rolling 24 hours, and when the oldest of what it counts leaves it. Absent for the workspace itself. */
+  senderLeft?: number; senderResetAt?: string };
 export type Refused = { allowed: false; code: string; item?: number; reason?: string | null; cap?: number; window?: 'hour' | 'day' | 'minute'; reserved?: boolean; field?: string; resetAt?: string;
   allowance?: HostedAllowance; incoming?: number; marketing?: number; regional?: boolean; failed?: boolean; host?: string; billing: BillingGate | null;
   /** RAMP_LIMIT_REACHED (ramp_refusal, migration 501): the step (from 1) of `steps`, what the hour holds, how many more fit

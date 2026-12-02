@@ -45,6 +45,9 @@ const spread = (ms: number) => Math.floor(Math.random() * ms);
 /**
  * The release job: at its time, a scheduled email is admitted by send_admission as a send made then, under its row lock:
  * standing and holds, the Hosted daily limit, the balance, the dispatch queue, and its region and binding resolved again.
+ * A send scheduled through a child sender is admitted as that sender (sending_emails.sender_id) whatever NIGHTMAIL_SENDERS
+ * says now: held while that sender is paused (SENDER_PAUSED) until it is resumed, refused past its daily limit
+ * (SENDER_LIMIT_REACHED) as one past the workspace's is.
  * Admitted, it moves scheduled -> queued with created_at now (so the hour it is charged and billed in is this one, as an
  * immediate send's) for the dispatcher. Refused, it is rejected with the refusal's code: a reject event and
  * email.rejected, nothing charged. Canceled or already released meanwhile: nothing to do; moved later: it waits.
@@ -76,11 +79,12 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
   async function release() { return runtime.db.transaction(async tx => {
     // Its time by the database's clock, which the job runner's claim also reads.
     const [row] = await tx.select({ status: emails.status, scheduledAt: emails.scheduledAt, actorKeyId: emails.actorKeyId, from: emails.from, snapshot: emails.snapshot, simulated: emails.simulated,
+      senderId: sql<string | null>`sending_emails.sender_id`,
       early: sql<boolean>`${emails.scheduledAt} > clock_timestamp()`, waits: sql<boolean>`${emails.scheduledAt} + make_interval(secs => ${RELEASE_GRACE_MS / 1000}) > clock_timestamp()` })
       .from(emails).where(and(eq(emails.workspaceId, wid), eq(emails.id, emailId))).for('update');
     if (row?.status !== 'scheduled') return null;
     if (row.early) throw new JobDeferred(row.scheduledAt!);
-    const s = row.snapshot, files = [...new Set(s.attachments)], marketing = s.kind === 'marketing' || !!s.bulk;
+    const s = row.snapshot, sender = row.senderId, files = [...new Set(s.attachments)], marketing = s.kind === 'marketing' || !!s.bulk;
     const mail: AdmissionMail = { host: row.from.split('@')[1]!.toLowerCase(), region: s.requestedRegion, kind: s.kind, attachments: files, bodyBytes: contentBytes(s) };
     const heldSince = typeof payload.heldSince === 'string' ? Date.parse(payload.heldSince) : null;
     // Held: it stays scheduled, at the time it tries again, and its job keeps when its RAMP_HOLD_MS started (now for a pause).
@@ -93,9 +97,10 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
       const since = code !== 'RAMP_LIMIT_REACHED' || heldSince === null ? new Date().toISOString() : payload.heldSince;
       return { held: new JobDeferred(at, { ...payload, heldBy: code, heldSince: since }) };
     };
-    // Its sender's authority is the dispatcher's to recheck at the claim, as for any queued mail.
+    // The child sender it was scheduled as goes with it, whatever NIGHTMAIL_SENDERS says now; the From domain's authority
+    // is the dispatcher's to recheck at the claim, as for any queued mail.
     const admit = async (ramped: boolean) => {
-      const decision = await admission(runtime, wid, actorJson({ keyId: row.actorKeyId, domains: [] }), { stage: 'send', locks: 'take', mails: [mail],
+      const decision = await admission(runtime, wid, actorJson({ keyId: row.actorKeyId, domains: [], ...(sender ? { senderId: sender } : {}) }), { stage: 'send', locks: 'take', mails: [mail],
         ...charges(runtime, [{ recipients: hostedCost(s.to, s.cc, s.bcc), marketing, ...(ramped ? { snapshot: s } : {}) }]) }, undefined, sql`${JSON.stringify(files)}::jsonb`);
       return (await tx.execute<{ s: Admitted | Refused }>(sql`SELECT ${decision} AS s`)).rows[0]!.s;
     };
@@ -134,6 +139,7 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
     // held, the workspace's own pauses hold it too.
     if (d.code === 'RAMP_LIMIT_REACHED') return hold(d.code, Date.parse(d.resetAt!) + spread(HOLD_SPREAD_MS));
     if (d.code === 'RAMP_PAUSED') return hold(d.code, Date.now() + HOLD_RECHECK_MS + spread(HOLD_RECHECK_MS), { campaignId: d.campaignId, pauseCode: d.pauseCode });
+    if (d.code === 'SENDER_PAUSED') return hold(d.code, Date.now() + HOLD_RECHECK_MS + spread(HOLD_RECHECK_MS));
     if (heldSince !== null && (d.code === 'HOSTED_SENDING_PAUSED' || d.code === 'MARKETING_HELD')) return hold(d.code, Date.now() + HOLD_RECHECK_MS + spread(HOLD_RECHECK_MS));
     if (RELEASE_WAITS.has(d.code) && row.waits) throw new JobDeferred(new Date(Date.now() + RELEASE_RETRY_MS).toISOString());
     const { rows: [rejected] } = await tx.execute<{ n: number }>(sql`WITH rejected AS (UPDATE sending_emails SET status='rejected',error_code=${d.code},updated_at=clock_timestamp()

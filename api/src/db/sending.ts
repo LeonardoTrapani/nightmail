@@ -120,6 +120,8 @@ export const campaigns = pgTable('sending_campaigns', {
   sourceTemplateId: text('source_template_id'), sourceTemplateRevision: integer('source_template_revision'),
   state: text('state').$type<CampaignState>().notNull().default('draft'), reviewId: text('review_id'), scheduledAt: time('scheduled_at'), archivedAt: time('archived_at'),
   actorKeyId: text('actor_key_id'), simulated: boolean('simulated').notNull().default(false), requestId: text('request_id'),
+  // The child sender it was launched as (migration 627, src/senders/): its run releases as that sender. Null for the workspace itself.
+  senderId: text('sender_id'),
   total: integer('total').notNull().default(0), prepared: integer('prepared').notNull().default(0), expanded: integer('expanded').notNull().default(0), canceled: integer('canceled').notNull().default(0),
   error: jsonb('error').$type<CampaignFailure>(),
   // Paced delivery: optional cap per rolling 24-hour window, share of the send rate, pause and why releasing waits.

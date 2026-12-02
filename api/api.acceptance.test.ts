@@ -67035,7 +67035,6 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.match(error(await send(key, a), 403, 'SENDER_DOMAIN_NOT_ASSIGNED').message, new RegExp(childA.id));
       error(await send(key, a, { senderId: childB.id }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       error(await send(key, a, { senderId: 'snd_missing' }), 404, 'NOT_FOUND');
-      error(await send(key, a, { senderId: childA.id, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 422, 'SENDER_SEND_UNSUPPORTED');
       error(await request('POST', '/v1/emails/batch', key, { senderId: childA.id, emails: [mail({ from: `hello@${a}` }), mail({ from: `hello@${b}` })] }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       ok(await request('POST', '/v1/emails/batch', key, { senderId: childA.id, emails: [mail({ from: `hello@${a}` }), mail({ from: `news@${a}` })] }), 202);
       // Paused: A's mail is refused, B's still goes; resumed, A sends again.
@@ -67230,6 +67229,223 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     assert.equal(carries(JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8'))), 0, 'api/openapi.json is the published reference, regenerated.');
     assert.doesNotMatch(await readFile(new URL('../sdk/src/types.gen.ts', import.meta.url), 'utf8'), /^\s*senderId\??:/m, 'The SDK declares no senderId field.');
   });
+
+  test('a scheduled send through a child sender is released as that child at its time, held while it is paused and refused past its limit, whatever the senders switch says', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, domain = domainName('senders-later');
+      await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [domain, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-later-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const child = ok(await request('POST', '/v1/senders', key, { name: 'Customer', dailyLimit: 2, domains: [domain] }), 201);
+      const childKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-later-child'), senderId: child.id }), 201).secret as string;
+      const at = new Date(Date.now() + 3_600_000).toISOString();
+      const schedule = (secret: string, extra: Json = {}) => request('POST', '/v1/emails/send', secret, mail({ from: `hello@${domain}`, scheduledAt: at, ...extra }));
+      const row = async (id: string) => (await db.query('SELECT status, error_code, sender_id FROM sending_emails WHERE id=$1', [id])).rows[0];
+      const release = async (...ids: string[]) => { await elapse(db, ids, 3_601_000); await run('sending.release'); };
+      // S1: scheduled through the child, by its ID or with a key made for it, it waits as that child; a tracked conversation still can't go through one.
+      const first = ok(await schedule(key, { senderId: child.id }), 202).id as string, second = ok(await schedule(childKey), 202).id as string;
+      assert.deepEqual([await row(first), await row(second)], [{ status: 'scheduled', error_code: null, sender_id: child.id }, { status: 'scheduled', error_code: null, sender_id: child.id }]);
+      assert.equal(error(await request('POST', '/v1/emails/send', key, mail({ from: `hello@${domain}`, senderId: child.id, replyAddressId: unique('address') })), 422, 'SENDER_SEND_UNSUPPORTED').field, 'replyAddressId');
+      // S2: at its time it is admitted as the child and dispatches as usual.
+      await release(first);
+      assert.deepEqual(await row(first), { status: 'queued', error_code: null, sender_id: child.id });
+      await run('email.dispatch');
+      assert.equal((await row(first)).status, 'accepted');
+      // Paused, and with senders switched off, it stays scheduled for a later try, with the event that says why; resumed, it goes.
+      assert.equal(ok(await request('PATCH', `/v1/senders/${child.id}`, key, { status: 'paused' })).status, 'paused');
+      runtime.config.senders = false;
+      await release(second);
+      const held = (await db.query('SELECT status, sender_id, scheduled_at FROM sending_emails WHERE id=$1', [second])).rows[0];
+      assert.deepEqual([held.status, held.sender_id, held.scheduled_at.getTime() > Date.now() + 25 * 60_000, held.scheduled_at.getTime() < Date.now() + 65 * 60_000], ['scheduled', child.id, true, true], 'It waits to try again later.');
+      assert.deepEqual((await db.query("SELECT data->>'code' AS code FROM sending_email_events WHERE email_id=$1 AND type='dispatch_deferred'", [second])).rows, [{ code: 'SENDER_PAUSED' }]);
+      runtime.config.senders = true;
+      assert.equal(ok(await request('PATCH', `/v1/senders/${child.id}`, key, { status: 'active' })).status, 'active');
+      await release(second);
+      assert.deepEqual(await row(second), { status: 'queued', error_code: null, sender_id: child.id });
+      await run('email.dispatch');
+      assert.equal((await row(second)).status, 'accepted');
+      // Its limit counted the child's two mails: a third is refused at its time, with the switch off too.
+      const third = ok(await schedule(key, { senderId: child.id }), 202).id as string;
+      runtime.config.senders = false;
+      await release(third);
+      assert.deepEqual(await row(third), { status: 'rejected', error_code: 'SENDER_LIMIT_REACHED', sender_id: child.id });
+      // A stored template is judged by the same limits. Without a send time the child's spent limit refuses it before
+      // anything renders; with one the limit is asked as at that time (nothing is charged now), so it gets as far as the
+      // render, which this fixture's simulated SES refuses (422, not the limit's 429).
+      runtime.config.senders = true;
+      const template = (extra: Json = {}) => ({ from: `hello@${domain}`, to: `${unique('senders')}@example.net`, region: REGION, template: { name: 'senders-template', data: {} }, ...extra });
+      error(await request('POST', '/v1/emails/send', key, { ...template(), senderId: child.id }), 429, 'SENDER_LIMIT_REACHED');
+      error(await request('POST', '/v1/emails/send', key, { ...template(), senderId: child.id, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 422, 'SIMULATED_TEMPLATE_UNSUPPORTED');
+    });
+  });
+
+  test('a campaign from a child sender\u2019s domain goes through that sender: its run releases no more than its daily limit has left, holds while it is paused, and fails once the domain is taken from it', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run, jobs }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, [a, b, unassigned] = [domainName('senders-run-a'), domainName('senders-run-b'), domainName('senders-run-root')];
+      for (const name of [a, b, unassigned]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-run-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 2, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 100, domains: [b] }), 201);
+      const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0].id as string;
+      const list = ok(await local('POST', '/v1/lists', { name: unique('senders-run') }), 201);
+      await db.query(`INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent) SELECT 'con_'||md5($1||n::text),$1,'senders-run-'||n||'@example.net','subscribed' FROM generate_series(1,3) n`, [wid]);
+      await db.query('INSERT INTO audience_list_members(workspace_id,list_id,contact_id) SELECT workspace_id,$2,id FROM audience_contacts WHERE workspace_id=$1', [wid, list.id]);
+      const draft = async (from = `hello@${a}`) => ok(await local('POST', '/v1/campaigns', { name: unique('senders-run'), from, subject: 'Senders', html: '<p>Synthetic: nothing is sent.</p>', audience: { listId: list.id } }), 201);
+      const senderOf = async (id: string) => (await db.query('SELECT sender_id FROM sending_campaigns WHERE id=$1', [id])).rows[0].sender_id as string | null;
+      const view = async (id: string) => ok(await local('GET', `/v1/campaigns/${id}`));
+      const released = async (id: string) => (await db.query('SELECT sender_id FROM sending_emails WHERE campaign_id=$1 ORDER BY review_ordinal', [id])).rows;
+      const runs = async (n: number) => { for (let i = 0; i < n && (await jobs('campaign.run')).some(job => job.status === 'pending'); i++) await run('campaign.run'); };
+      // C1: the From domain's sender is the campaign's, with no senderId; senderId is optional and must name that sender.
+      const [byDomain, byId, byOther, byUnknown, byRoot, elsewhere, scheduled] = [await draft(), await draft(), await draft(), await draft(), await draft(), await draft(`hello@${unassigned}`), await draft()];
+      ok(await local('POST', `/v1/campaigns/${byDomain.id}/send`, { revision: byDomain.revision }), 202);
+      assert.equal(await senderOf(byDomain.id), childA.id);
+      ok(await local('POST', `/v1/campaigns/${byId.id}/send`, { revision: byId.revision, senderId: childA.id }), 202);
+      assert.equal(await senderOf(byId.id), childA.id);
+      error(await local('POST', `/v1/campaigns/${byOther.id}/send`, { revision: byOther.revision, senderId: childB.id }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      assert.equal(error(await local('POST', `/v1/campaigns/${byUnknown.id}/send`, { revision: byUnknown.revision, senderId: 'snd_missing' }), 404, 'NOT_FOUND').field, 'senderId');
+      error(await local('POST', `/v1/campaigns/${byRoot.id}/send`, { revision: byRoot.revision, senderId: root }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      ok(await local('POST', `/v1/campaigns/${elsewhere.id}/send`, { revision: elsewhere.revision }), 202);
+      assert.equal(await senderOf(elsewhere.id), null, 'A domain assigned to nobody goes through the workspace itself.');
+      ok(await local('POST', `/v1/campaigns/${scheduled.id}/schedule`, { revision: scheduled.revision, scheduledAt: new Date(Date.now() + 86_400_000).toISOString() }), 202);
+      assert.equal(await senderOf(scheduled.id), childA.id, 'So does a scheduled one.');
+      for (const c of [byDomain, byId, elsewhere, scheduled]) ok(await local('POST', `/v1/campaigns/${c.id}/cancel`));
+      // C2: launched as A, while A is paused its run releases nobody and looks again in five minutes; resumed, it releases A's
+      // limit and waits for the rest. A launch while it is paused is refused before anything is captured.
+      const held = await draft();
+      ok(await local('POST', `/v1/campaigns/${held.id}/send`, { revision: held.revision }), 202);
+      const paused = await draft();
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      error(await local('POST', `/v1/campaigns/${paused.id}/send`, { revision: paused.revision }), 403, 'SENDER_PAUSED');
+      assert.equal(await senderOf(paused.id), null);
+      await runs(6);
+      let seen = await view(held.id);
+      assert.deepEqual([seen.state, seen.delivery.expanded, await released(held.id)], ['sending', 0, []]);
+      const deferred = (await jobs('campaign.run')).find(job => job.status === 'pending' && job.payload?.campaignId === held.id);
+      assert.ok(deferred && Math.abs(deferred.available_at.getTime() - (Date.now() + 5 * 60_000)) < 60_000, 'It looks again in five minutes.');
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+      runtime.config.senders = false;
+      try { await runs(4); } finally { runtime.config.senders = true; }
+      seen = await view(held.id);
+      assert.deepEqual([seen.state, seen.delivery.expanded, seen.delivery.waiting?.reason], ['sending', 2, 'hosted_daily_quota']);
+      assert.ok(Date.parse(seen.delivery.waiting.until) > Date.now() + 23 * 3_600_000, 'It waits for the child\u2019s rolling day.');
+      assert.deepEqual(await released(held.id), [{ sender_id: childA.id }, { sender_id: childA.id }]);
+      // A second campaign counts the first one's mail: nothing is left of A's limit.
+      const afterLimit = await draft();
+      ok(await local('POST', `/v1/campaigns/${afterLimit.id}/send`, { revision: afterLimit.revision }), 202);
+      await runs(4);
+      seen = await view(afterLimit.id);
+      assert.deepEqual([seen.state, seen.delivery.expanded, seen.delivery.waiting?.reason, (await released(afterLimit.id)).length], ['sending', 0, 'hosted_daily_quota', 0]);
+      // C3: the domain taken from A after the launch refuses the next release, and the campaign fails.
+      const lost = await draft();
+      ok(await local('POST', `/v1/campaigns/${lost.id}/send`, { revision: lost.revision }), 202);
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
+      await runs(6);
+      const failed = await view(lost.id);
+      assert.deepEqual([failed.state, failed.delivery.error?.code], ['failed', 'SENDER_DOMAIN_NOT_ASSIGNED']);
+    });
+  });
+
+  test('a campaign test goes through its sender too; with senders switched off senderId is the field it was, a launch from a sender\u2019s domain is refused as before, and a launched campaign keeps its sender', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run, jobs }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, [a, b] = [domainName('senders-test-a'), domainName('senders-test-b')];
+      for (const name of [a, b]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-test-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 4, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 100, domains: [b] }), 201);
+      const childKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-test-child'), senderId: childA.id }), 201).secret as string;
+      const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0].id as string;
+      const list = ok(await local('POST', '/v1/lists', { name: unique('senders-test') }), 201);
+      await db.query(`INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent) SELECT 'con_'||md5($1||n::text),$1,'senders-test-'||n||'@example.net','subscribed' FROM generate_series(1,3) n`, [wid]);
+      await db.query('INSERT INTO audience_list_members(workspace_id,list_id,contact_id) SELECT workspace_id,$2,id FROM audience_contacts WHERE workspace_id=$1', [wid, list.id]);
+      const draft = async () => ok(await local('POST', '/v1/campaigns', { name: unique('senders-test'), from: `hello@${a}`, subject: 'Senders', html: '<p>Synthetic: nothing is sent.</p>', audience: { listId: list.id } }), 201);
+      const view = async (id: string) => ok(await local('GET', `/v1/campaigns/${id}`));
+      const released = async (id: string) => (await db.query('SELECT sender_id FROM sending_emails WHERE campaign_id=$1 ORDER BY review_ordinal', [id])).rows;
+      const runs = async (n: number) => { for (let i = 0; i < n && (await jobs('campaign.run')).some(job => job.status === 'pending'); i++) await run('campaign.run'); };
+      const c = await draft(), campaignTest = (body: Json) => local('POST', `/v1/campaigns/${c.id}/test`, body);
+      // C4: a test from A's domain is A's mail; senderId is optional there with C1's rule; a paused A refuses it.
+      ok(await campaignTest({ to: 'tester@example.net' }), 202);
+      ok(await campaignTest({ to: 'tester@example.net', senderId: childA.id }), 202);
+      assert.deepEqual((await db.query("SELECT sender_id FROM sending_emails WHERE workspace_id=$1 AND snapshot->>'testCampaignId'=$2", [wid, c.id])).rows, [{ sender_id: childA.id }, { sender_id: childA.id }]);
+      error(await campaignTest({ to: 'tester@example.net', senderId: childB.id }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await campaignTest({ to: 'tester@example.net', senderId: root }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      assert.equal(error(await campaignTest({ to: 'tester@example.net', senderId: 'snd_missing' }), 404, 'NOT_FOUND').field, 'senderId');
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      error(await campaignTest({ to: 'tester@example.net' }), 403, 'SENDER_PAUSED');
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+      // C6: a key made for A still reaches no campaign route.
+      for (const path of [`/v1/campaigns/${c.id}/send`, `/v1/campaigns/${c.id}/test`, `/v1/campaigns/${c.id}/schedule`])
+        error(await request('POST', path, childKey, { revision: c.revision }), 403, 'SENDER_KEY_RESTRICTED');
+      // C5: with senders off senderId is the unknown field it was, and a launch from A's domain is refused as before.
+      runtime.config.senders = false;
+      try {
+        assert.equal(error(await request('POST', '/v1/emails/send', key, mail({ from: `hello@${a}`, senderId: childA.id })), 422, 'VALIDATION_FAILED').message, 'Request fields are invalid: senderId is not a supported field.');
+        for (const [path, body] of [['send', { revision: c.revision, senderId: childA.id }], ['schedule', { revision: c.revision, senderId: childA.id, scheduledAt: new Date(Date.now() + 86_400_000).toISOString() }], ['test', { to: 'tester@example.net', senderId: childA.id }]] as const)
+          assert.equal(error(await local('POST', `/v1/campaigns/${c.id}/${path}`, body), 422, 'VALIDATION_FAILED').message, 'Request fields are invalid: senderId is not a supported field.');
+        // Each route refuses senderId before the actor is resolved and the campaign is read: a campaign that isn't there is
+        // still this 422, where the same request without the field is answered from the campaign (its 404).
+        const missing = 'cmp_' + '0'.repeat(32);
+        for (const [path, body] of [['send', { revision: 1 }], ['schedule', { revision: 1, scheduledAt: new Date(Date.now() + 86_400_000).toISOString() }], ['test', { to: 'tester@example.net' }]] as const) {
+          assert.equal(error(await local('POST', `/v1/campaigns/${missing}/${path}`, { ...body, senderId: childA.id }), 422, 'VALIDATION_FAILED').message, 'Request fields are invalid: senderId is not a supported field.');
+          assert.equal(error(await local('POST', `/v1/campaigns/${missing}/${path}`, body), 404, 'NOT_FOUND').message, 'Campaign was not found.');
+        }
+        const refused = await draft();
+        error(await local('POST', `/v1/campaigns/${refused.id}/send`, { revision: refused.revision }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      } finally { runtime.config.senders = true; }
+      // Launched as A, a campaign keeps A's sender with the switch off: its limit still cuts the run.
+      const limited = await draft();
+      ok(await local('POST', `/v1/campaigns/${limited.id}/send`, { revision: limited.revision }), 202);
+      runtime.config.senders = false;
+      try { await runs(4); } finally { runtime.config.senders = true; }
+      const cut = await view(limited.id);
+      assert.deepEqual([cut.state, cut.delivery.expanded, cut.delivery.waiting?.reason], ['sending', 2, 'hosted_daily_quota']);
+      assert.deepEqual(await released(limited.id), [{ sender_id: childA.id }, { sender_id: childA.id }]);
+      // And a pause holds it: nobody is released, and the run looks again in five minutes.
+      const held = await draft();
+      ok(await local('POST', `/v1/campaigns/${held.id}/send`, { revision: held.revision }), 202);
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      runtime.config.senders = false;
+      try { await runs(6); } finally { runtime.config.senders = true; }
+      const waiting = await view(held.id);
+      assert.deepEqual([waiting.state, waiting.delivery.expanded, await released(held.id)], ['sending', 0, []]);
+      const deferred = (await jobs('campaign.run')).find(job => job.status === 'pending' && job.payload?.campaignId === held.id);
+      assert.ok(deferred && Math.abs(deferred.available_at.getTime() - (Date.now() + 5 * 60_000)) < 60_000, 'It looks again in five minutes.');
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+    });
+  });
+
+  test('a campaign cut by its sender\u2019s daily limit and the workspace\u2019s hourly allowance at one number waits for the sender\u2019s day, not the next hour', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, pool = '111122223344', domain = domainName('senders-cut'), from = `news@${domain}`;
+      Object.assign(runtime.config, { multiTenant: true, liveEnabled: true, aws: { accessKeyId: 'fixture-platform', secretAccessKey: 'fixture-only' } });
+      await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,inbound_bucket) VALUES ($1,$2,$3,'ready','fixture')`, [REGION, pool, `arn:aws:sns:${REGION}:${pool}:bane-feedback`]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [wid, REGION, pool]);
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ($1,$2,$2,'verified')`, [domain, wid]);
+      await gradedSender(db, wid, 1000);
+      // 250 marketing an hour, and a child whose whole day is those same 250: a release cut by both at once waits for the day.
+      assert.equal(ok(await local('GET', '/v1/sender-score')).limit.marketingPerHour, 250);
+      const child = ok(await local('POST', '/v1/senders', { name: 'Customer', dailyLimit: 250, domains: [domain] }), 201);
+      const list = ok(await local('POST', '/v1/lists', { name: unique('senders-cut') }), 201);
+      await db.query(`WITH c AS (INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent) SELECT 'con_'||md5($1||n),$1,'senders-cut-'||n||'@example.net','subscribed' FROM generate_series(1,300)n RETURNING id)
+        INSERT INTO audience_list_members(workspace_id,list_id,contact_id) SELECT $1,$2,id FROM c`, [wid, list.id]);
+      const c = ok(await local('POST', '/v1/campaigns', { name: 'Senders newsletter', from, subject: 'Senders', html: '<p>Fixture.</p>', audience: { listId: list.id } }), 201), path = `/v1/campaigns/${c.id}`;
+      ok(await local('POST', `${path}/send`, { revision: c.revision }), 202);
+      assert.equal((await db.query('SELECT sender_id FROM sending_campaigns WHERE id=$1', [c.id])).rows[0].sender_id, child.id, 'The From domain’s child is the campaign’s sender.');
+      await db.query('UPDATE sending_campaigns SET probe_cleared_at=now() WHERE id=$1', [c.id]); // A clean list; the probe is tested elsewhere.
+      for (let i = 0; i < 6; i++) { await db.query(`UPDATE sending_emails SET status='delivered',provider_id='senders-cut-'||id WHERE campaign_id=$1 AND status='queued'`, [c.id]); await run('campaign.run'); }
+      const held = ok(await local('GET', path)).delivery;
+      assert.deepEqual([held.expanded, held.waiting?.reason], [250, 'hosted_daily_quota']);
+      // The sender's rolling day is about 24 hours away; the Hosted hour is at most 60 minutes away, so the later wait is the day.
+      const until = Date.parse(held.waiting.until);
+      assert.ok(until > Date.now() + 23 * 3_600_000 && until <= Date.now() + 24 * 3_600_000 + 60_000, 'It waits for the sender’s day, not the next hour.');
+    });
+  });
 });
 
 describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
@@ -67380,6 +67596,37 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
       await q('DELETE FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]);
       await q('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, domain]);
       await q('DELETE FROM operation_domains WHERE workspace_id=$1 AND name=$2', [w, domain]);
+    }
+  });
+
+  test('a release as a child sender answers what its daily limit has left and when that resets; the workspace\u2019s own release answers neither', async t => {
+    // This describe's tests share one workspace and its seed: make this child, its domain and its mail here and remove
+    // them, so no other test counts this mail or sends from this domain.
+    const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
+    const child = 'snd_' + randomUUID().replaceAll('-', ''), domain = 'senders-release.example', email = 'email_' + randomUUID().replaceAll('-', '');
+    const [root] = await q('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [w]);
+    try {
+      assert.ok(root, 'The workspace got its root sender when it was made (migration 620).');
+      await q("INSERT INTO senders(id,workspace_id,parent_id,name,daily_limit) VALUES ($1,$2,$3,'Release',3)", [child, w, root.id]);
+      await q("INSERT INTO domain_claims(name,workspace_id,sending_state,sender_id) VALUES ($1,$2,'verified',$3)", [domain, w, child]);
+      await q(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,sender_id)
+        VALUES ($1,$2,'us-east-2','fixture',$3,'["recipient@example.net"]','[]','[]','Release','{}',false,'delivered','release-fixture',$4)`, [email, w, `hello@${domain}`, child]);
+      const [{ admission, actorJson }, { sql }] = await Promise.all([import('./src/sending/admission.js'), import('drizzle-orm')]);
+      const released = async (actor: { keyId: string; domains: string[]; senderId?: string }, host: string) =>
+        (await runtime.db.execute<{ s: import('./src/sending/admission.js').Released }>(sql`SELECT ${await admission(runtime, w, actorJson(actor), {
+          stage: 'release', locks: 'none', mails: [{ host, kind: 'transactional', attachments: [], bodyBytes: 0 }] })} AS s`)).rows[0]!.s;
+      // One of the child's three is spent: two are left, until that mail's day resets.
+      const asChild = await released({ keyId: 'fixture', domains: [], senderId: child }, domain);
+      assert.deepEqual([asChild.allowed, asChild.senderLeft], [true, 2]);
+      assert.ok(Math.abs(Date.parse(asChild.senderResetAt!) - (Date.now() + 24 * 3_600_000)) < 60_000, 'The day resets 24 hours after the oldest mail it counts.');
+      // The workspace's own release, from its own domain, answers neither key.
+      const asRoot = await released({ keyId: 'fixture', domains: [] }, 'example.com');
+      assert.equal(asRoot.allowed, true);
+      assert.deepEqual([asRoot.senderLeft, asRoot.senderResetAt], [undefined, undefined]);
+    } finally {
+      await q('DELETE FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, email]);
+      await q('DELETE FROM senders WHERE workspace_id=$1 AND id=$2', [w, child]);
+      await q('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, domain]);
     }
   });
 });

@@ -305,6 +305,8 @@ async function frozenPostalAddress(runtime: Runtime, a: Actor, row: RunRow) {
 }
 /** How long a campaign launched before link hosts, and its queued email, wait before looking for their link host again. */
 export const LINK_RECORD_RECHECK_MS = 15 * 60_000;
+/** How long a campaign launched as a child sender waits while that sender is paused, before it looks again. */
+const SENDER_PAUSED_RECHECK_MS = 5 * 60_000;
 // sending: release the next recipients into the dispatch queue within the buffer, pacing, rate share and SES quota.
 // Returns 'again' when another release can start at once, 'done' when this run has nothing more to do, and waits in
 // place (JobDeferred on the same job row) otherwise.
@@ -521,6 +523,9 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
       decision: sql<Released | Refused>`${release}`,
       rate: sql<number>`coalesce((SELECT max_send_rate FROM ${limits_} WHERE workspace_id=${a.workspaceId} AND region=${draft.region}),0)`,
     }).from(emails).where(and(scope(emails, a), isNotNull(emails.campaignId), inArray(emails.status, ['queued', 'attempting'])));
+    // A campaign launched as a child sender waits in place while that sender is paused: it stays 'sending', releases nobody
+    // and records no hold, and looks again in five minutes until the sender is active (the deferral rolls this back).
+    if (!buffer!.decision.allowed && buffer!.decision.code === 'SENDER_PAUSED') throw new JobDeferred(new Date(Date.now() + SENDER_PAUSED_RECHECK_MS).toISOString(), payload);
     // A capped campaign opens a new 24-hour window when the previous one has elapsed (or on its first release); with a
     // plan, each window after the first is its next batch.
     const opening = dailyCap(campaign) !== null && (!campaign.windowStartedAt || Date.now() - Date.parse(campaign.windowStartedAt) >= DAY_MS);
@@ -565,7 +570,9 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     if (chunk.some(recipient => !isSupportedContentHash(recipient.content_hash))) throw unsupportedHashFormat();
     const delivered = campaign.deliveredOnly ? await deliveredBefore(db, a.workspaceId, campaign.id, chunk.map(r => r.recipient.email)) : null;
     const stopped = await stoppedDomains(db, campaign.id), stoppedAt = (email: string) => stopped.size > 0 && stopped.has(email.slice(email.lastIndexOf('@') + 1).toLowerCase());
-    const affordable = allowed.hostedLeft ?? Number.POSITIVE_INFINITY;
+    // The release affords what both limits have left: the workspace's Hosted allowance and, as a child sender, its daily limit.
+    const hostedLeft = allowed.hostedLeft ?? Number.POSITIVE_INFINITY, senderLeft = allowed.senderLeft ?? Number.POSITIVE_INFINITY;
+    const affordable = Math.min(hostedLeft, senderLeft);
     // The processed prefix: every recipient up to the last affordable one that is sent; skipped ones cost nothing.
     const processed: typeof chunk = [], recipients: typeof chunk = [];
     for (const r of chunk) {
@@ -575,7 +582,10 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     }
     let hostedUntil: string | null = null, balanceUntil: string | null = null;
     if (processed.length < chunk.length) {
-      hostedUntil = allowed.nextChangeAt!;
+      // Wait until the limit that cut the prefix lets more in: the sender's rolling day when its limit is the smaller, the
+      // Hosted allowance when that one is, and the later of the two instants when both ran out together (one recorded reason).
+      hostedUntil = senderLeft < hostedLeft ? allowed.senderResetAt! : senderLeft > hostedLeft ? allowed.nextChangeAt!
+        : new Date(Math.max(Date.parse(allowed.senderResetAt!), Date.parse(allowed.nextChangeAt!))).toISOString();
       if (!processed.length) {
         await db.execute(holdCampaign(ref, 'hosted_daily_quota', hostedUntil));
         return {count:0, completed:false, hostedUntil, balanceUntil: null as string | null};
@@ -606,8 +616,11 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     if (runtime.config.linkHost && releaseOrigin === `https://${runtime.config.linkHost}` && prepared.length) await recordLinkUse(db, a.workspaceId, runtime.config.linkHost, prepared.length);
     const tpl = row.review.screen?.template;
     const stub={kind:'marketing',deferredCampaign:true,...(!draft.linkOrigin && releaseOrigin ? {linkOrigin:releaseOrigin} : {}),...(tpl ? { screenVerdict: { status: 'passed', spam: tpl.spam, model: tpl.model, digest: tpl.key } } : {})};
-    if (prepared.length) await db.execute(sql`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,campaign_id,review_id,review_ordinal,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,scheduled_at)
-      SELECT p.id,${a.workspaceId},${a.keyId},${draft.region},${campaign.id},${campaign.reviewId},p.ordinal,${draft.from},jsonb_build_array(p.address),'[]','[]',p.subject,${JSON.stringify(stub)}::jsonb,${campaign.simulated},true,${campaign.scheduledAt}
+    // The campaign's mail carries its sender (sending_emails.sender_id), the column and value added only when it has one,
+    // as a send's insert does (sending/front-door.ts).
+    const sender = a.senderId;
+    if (prepared.length) await db.execute(sql`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,campaign_id,review_id,review_ordinal,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,scheduled_at${sender ? sql`,sender_id` : sql``})
+      SELECT p.id,${a.workspaceId},${a.keyId},${draft.region},${campaign.id},${campaign.reviewId},p.ordinal,${draft.from},jsonb_build_array(p.address),'[]','[]',p.subject,${JSON.stringify(stub)}::jsonb,${campaign.simulated},true,${campaign.scheduledAt}${sender ? sql`,${sender}::text` : sql``}
       FROM jsonb_to_recordset(${JSON.stringify(prepared)}::jsonb) p(id text,ordinal int,address text,subject text)`);
     const expanded = processed[processed.length - 1]!.ordinal, skipped = processed.length - recipients.length;
     await db.execute(recordExpanded(ref, expanded, windowStart, windowUsed + prepared.length, balanceUntil ?? hostedUntil, skipped, balanceUntil ? 'balance' : 'hosted_daily_quota', windowIndex));
@@ -649,6 +662,9 @@ export const runCampaign: JobHandler = async (runtime, payload, job) => {
       if (row.simulated !== isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'The campaign was launched with a different SES configuration. No more recipients were queued.');
       if (!row.review) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_INVALID', 'The frozen message source is missing.');
       a.keyId = row.actorKeyId ?? a.keyId;
+      // The campaign releases as the sender it was launched as, whatever NIGHTMAIL_SENDERS says now: a hold reads the
+      // campaign's own sender.
+      a.senderId = row.senderId ?? undefined;
       if (row.state === 'preparing') {
         if (row.review.capturedAt === null) await captureStep(runtime, a, row, job.id);
         else if (row.review.capturedCount !== null) await finalizeCapture(runtime, a, row, job.id);

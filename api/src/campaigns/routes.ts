@@ -26,6 +26,7 @@ import { statsDue, storedStats, queueCampaignsStats, listedStats, queueCampaignS
 import { assertBlockContent, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignMessage, admitCampaignTest } from './views.js';
 import { linkAttachments, attachmentRows, bytesDigest } from '../sending/mime.js';
 import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayScreenAtAccept, prepareFrontDoor } from '../sending/front-door.js';
+import { campaignThrough, unknownSenderField } from '../senders/gate.js';
 import { campaignRef, launch, cancelCampaignWork, reserveCampaign, hostedAutoPauseRequired } from './launch.js';
 
 export function registerCampaigns(app: App) {
@@ -208,13 +209,18 @@ export function registerCampaigns(app: App) {
     return c.json({ id: campaignId, deleted: true as const }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/test', operationId: 'testCampaign', description: `Send the current draft, personalized with data, to one address as a transactional test. It shows the footer as recipients get it (the Unsubscribe link, a placeholder here, and the workspace’s postal address, if set) without List-Unsubscribe headers, and needs no postal address. On Hosted sending a test goes only to an address the workspace has proven is its own: a member’s verified email, an address at one of its currently verified domains or their subdomains (its receiving addresses and inboxes there included; not a domain whose verification lapsed), or the SES mailbox simulator (422 TEST_RECIPIENT_NOT_OWNED otherwise; send the campaign to reach anyone else), a workspace sends at most ${CAMPAIGN_TESTS.perHour} tests a clock hour (429 CAMPAIGN_TEST_LIMIT, retryable at resetAt), and each test is screened on its own, with the campaign limit (${screenBytes(SCREEN.campaignBytes)} bytes of screened text by default; 422 CONTENT_TOO_LARGE_TO_SCREEN with error.details[0] { screenedBytes, limitBytes } over it).`, tags: ['Campaigns'], security, request: { params: IdParams, headers: SendIdempotencyHeaders, body: json(TestCampaign) }, responses: { 202: response(Receipt), ...errors } }), async c => {
-    const a = actor(c, 'send'), input = c.req.valid('json'), campaignId = c.req.valid('param').id;
+    const input = c.req.valid('json');
+    // While senders are off senderId is not a field of this body: refused as the strict schema would, before anything else.
+    if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    const a = actor(c, 'send'), campaignId = c.req.valid('param').id;
     // With its key claimed, read and render the draft, then admit the test in one statement that locks the campaign
     // and requires the revision it rendered. A replay rechecks that the caller may still read the campaign.
     const result = await claimedSend(sendCall(c), a, input, async () => {
       const { row, footer } = await campaignWithFooter(c.env, a, campaignId);
       if (row.archivedAt) throw new ApiError(409, 'CAMPAIGN_ARCHIVED', 'Restore this campaign before sending a test.');
       const message = await campaignMessage(c.env, row.draft, { id: 'test-recipient', email: input.to, properties: input.data }, true, null);
+      // The test goes through the sender its From domain is assigned to, or the one the caller names (senders/gate.ts).
+      await campaignThrough(c, c.env.db, a, row.draft.from, input.senderId);
       await admitCampaignTest(c.env, a, input.to);
       // The footer as recipients get it, its link the placeholder on the link host they get: a test is transactional,
       // without List-Unsubscribe, and refused as the launch would be when there is no link host.
@@ -229,10 +235,14 @@ export function registerCampaigns(app: App) {
     return c.json(Receipt.parse(result), 202);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/send', operationId: 'sendCampaign', description: 'Accept the current revision for durable background delivery: small audiences (<=5,000 list members) freeze immediately while larger audiences freeze in the background during preparing, every message is validated before sending, then recipients are released into the dispatch queue. The 202 queued count is recipients expected (not SES acceptance or delivery); delivery.total on GET /v1/campaigns/{id} is authoritative once the audience is frozen. ' + CAMPAIGN_POSTAL_NOTE + ' ' + CAMPAIGN_SCREEN_NOTE + ' ' + CAMPAIGN_CAPTURE_NOTE, tags: ['Campaigns'], security, request: { params: IdParams, headers: IdempotencyHeaders, body: json(CampaignSend) }, responses: { 202: response(CampaignQueued), ...errors } }), async c => {
-    const a = actor(c, 'send'); const input = c.req.valid('json'); const result = await idempotent(c.env.db, keyed(c, a), input, db => launch(c.env, db, a, c.req.valid('param').id, input, c.get('requestId'), c), { replayed: campaignReplay(a, c.req.valid('param').id) }); return c.json(CampaignQueued.parse(result), 202);
+    const input = c.req.valid('json');
+    if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    const a = actor(c, 'send'); const result = await idempotent(c.env.db, keyed(c, a), input, db => launch(c.env, db, a, c.req.valid('param').id, input, c.get('requestId'), c), { replayed: campaignReplay(a, c.req.valid('param').id) }); return c.json(CampaignQueued.parse(result), 202);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/schedule', operationId: 'scheduleCampaign', description: 'Accept the current revision for durable scheduled delivery. Small audiences (<=5,000 list members) freeze immediately while larger audiences freeze and validate in the background during preparing; no recipient is materialized or sent before scheduledAt. The 202 queued count is recipients expected; delivery.total on GET /v1/campaigns/{id} is authoritative once the audience is frozen. ' + CAMPAIGN_POSTAL_NOTE + ' ' + CAMPAIGN_SCREEN_NOTE + ' ' + CAMPAIGN_CAPTURE_NOTE, tags: ['Campaigns'], security, request: { params: IdParams, headers: IdempotencyHeaders, body: json(CampaignSchedule) }, responses: { 202: response(CampaignQueued), ...errors } }), async c => {
-    const a = actor(c, 'send'); const input = c.req.valid('json');
+    const input = c.req.valid('json');
+    if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
+    const a = actor(c, 'send');
     const result = await idempotent(c.env.db, keyed(c, a), input, db => launch(c.env, db, a, c.req.valid('param').id, input, c.get('requestId'), c), { replayed: campaignReplay(a, c.req.valid('param').id) }); return c.json(CampaignQueued.parse(result), 202);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/cancel', operationId: 'cancelCampaign', description: 'Stop a preparing, scheduled, sending, paused or failed campaign: unreleased recipients are never materialized and queued mail is canceled; mail already attempting or accepted is reported as inFlight.', tags: ['Campaigns'], security, request: { params: IdParams, headers: IdempotencyHeaders }, responses: { 200: response(CampaignCanceled), ...errors } }), async c => {

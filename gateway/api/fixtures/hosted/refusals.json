@@ -524,7 +524,7 @@
   },
   "sqlFiles": {
     "ramp_refusal": "api/migrations/501_marketing_ramp.sql",
-    "send_admission": "api/migrations/624_sender_sends.sql"
+    "send_admission": "api/migrations/628_sender_release.sql"
   },
   "unknown": [
     {"decision":{"allowed":false,"billing":null,"code":"SOMETHING_NEW","item":0},"headers":{"content-type":"application/json"},"requestLog":{"code":"INTERNAL_ERROR","level":"error","status":500},"response":"{\"error\":{\"code\":\"INTERNAL_ERROR\",\"message\":\"Unknown admission refusal SOMETHING_NEW.\",\"requestId\":\"req_<ID>\",\"retryable\":false}}","sequences":"S1","status":500,"variant":"a code refusal() does not know"},

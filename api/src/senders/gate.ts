@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
-import type { Actor, Ctx } from '../core/types.js';
+import type { Actor, Ctx, DbExecutor } from '../core/types.js';
 
 export { sendersRoute } from './paths.js';
 
@@ -15,9 +15,10 @@ export const unknownSenderField = () => Object.assign(new ApiError(422, 'VALIDAT
 /**
  * The sender a send goes through, set on the request's actor, which admission reads (sending/admission.ts actorJson,
  * send_admission): a key bound to a child sends as that child, and a workspace key names one with senderId (the root's
- * ID, or none, is the root). A send through a child goes now: it can't be scheduled or tracked as a conversation yet.
- * A child's key sends no attachments: it can't upload one, and any it named would be the workspace's (sending/front-door.ts
- * visibleAssets reads a key without sender domains as one that sees them all).
+ * ID, or none, is the root). A send through a child can be scheduled, and is released as that child at its time
+ * (sending/scheduled.ts); it still can't be tracked as a conversation. A child's key sends no attachments: it can't upload
+ * one, and any it named would be the workspace's (sending/front-door.ts visibleAssets reads a key without sender domains
+ * as one that sees them all).
  */
 export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined, later: { scheduled: boolean; tracked: boolean }, attachments: boolean) {
   if (!c.env.config.senders) {
@@ -32,8 +33,35 @@ export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined
     if (!row) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
     if (row.child) a.senderId = senderId;
   }
-  if (a.senderId && (later.scheduled || later.tracked)) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
-    'Mail through a child sender goes now: scheduledAt and tracked conversations (replyAddressId) are not supported for it yet.', later.scheduled ? 'scheduledAt' : 'replyAddressId');
+  if (a.senderId && later.tracked) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
+    'A tracked conversation (replyAddressId) is not supported through a child sender yet.', 'replyAddressId');
+}
+
+/**
+ * The sender a campaign goes through, at its launch and for a test of it, set on the request's actor as sendThrough sets a
+ * send's. Unlike a send, a campaign need not name it: it goes through the sender its From domain is assigned to, the most
+ * specific of the workspace's domains the address is at (domain_claims.sender_id), or the workspace itself when that is
+ * none. A senderId the caller does give is set as given (the root's ID is the workspace itself; one that is no sender of
+ * this workspace is 404 NOT_FOUND) and admission, which decides again under its locks, refuses it when it is not the
+ * domain's sender (403 SENDER_DOMAIN_NOT_ASSIGNED), as it refuses a paused one (403 SENDER_PAUSED). While senders are
+ * off nothing is derived, so a campaign from a domain assigned to a sender is refused as before, and senderId is the
+ * unknown field it then is (unknownSenderField). `db` is the caller's executor: a launch reads inside its transaction.
+ */
+export async function campaignThrough(c: Ctx, db: DbExecutor, a: Actor, from: string, senderId: string | undefined): Promise<void> {
+  if (!c.env.config.senders) {
+    if (senderId !== undefined) throw unknownSenderField();
+    return;
+  }
+  if (senderId !== undefined) {
+    const { rows: [row] } = await db.execute<{ child: boolean }>(sql`SELECT parent_id IS NOT NULL AS child FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${senderId}`);
+    if (!row) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
+    if (row.child) a.senderId = senderId;
+    return;
+  }
+  const host = from.slice(from.lastIndexOf('@') + 1).toLowerCase();
+  const { rows: [row] } = await db.execute<{ sender_id: string | null }>(sql`SELECT dc.sender_id FROM domain_claims dc WHERE dc.workspace_id = ${a.workspaceId}
+    AND (dc.name = ${host} OR right(${host}, length(dc.name) + 1) = '.' || dc.name) ORDER BY length(dc.name) DESC LIMIT 1`);
+  if (row?.sender_id) a.senderId = row.sender_id;
 }
 
 /**

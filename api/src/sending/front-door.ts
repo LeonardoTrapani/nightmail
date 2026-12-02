@@ -558,8 +558,9 @@ export async function claimedSend(call: SendCall, a: Actor, body: unknown, work:
     { prepare: async () => { prepared = await work(); }, fence: call.runtime.config.claimFence, replayed: options.replayed && ((db, receipt) => 'id' in receipt ? options.replayed!(db, receipt) : Promise.resolve()), timings: call.timings });
 }
 /** Renders each stored template through SES in the region a check-only decision resolves (no lock is held). */
-async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean) {
-  const cfg = runtime.config, check = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'send', locks: 'none', mails: admissionMails(runtime, out), ...charges(runtime, out) },
+async function renderTemplates(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean, scheduledAt?: string) {
+  const cfg = runtime.config, check = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'send', locks: 'none', mails: admissionMails(runtime, out),
+    ...(scheduledAt ? scheduledCharges(runtime, out, scheduledAt) : charges(runtime, out)) },
     undefined, actorAssets(a, out.flatMap(m => m.snapshot.attachments)));
   const decided = admitted(runtime, (await runtime.db.execute<{ s: Admitted | Refused }>(sql`SELECT ${check} AS s`)).rows[0]!.s, a.workspaceId,
     { batch, invalid: i => out[i]!.invalid, oversize: i => out[i]!.oversize });
@@ -600,7 +601,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   const screened = mayScreenAtAccept(call.runtime, out), needsPrep = out.some(m => m.template) || screened;
   if (!needsPrep) return admitSends(call, input, out, { actor: a }, { batch, scheduledAt });
   return claimedSend(call, a, input, async () => {
-    if (out.some(m => m.template)) await renderTemplates(call.runtime, a, out, batch);
+    if (out.some(m => m.template)) await renderTemplates(call.runtime, a, out, batch, scheduledAt);
     if (screened) await prepareFrontDoor(call.runtime, a, out, batch, scheduledAt, undefined, call.timings);
     return { out };
   }, { batch, scheduledAt });

@@ -16,6 +16,7 @@ import { postalAddressRequired } from '../sending/outbound-content.js';
 import { linkChoice } from '../domains/link-domains.js';
 import { canonical } from '../core/idempotency.js';
 import { admission, actorJson, admitted, type Refused, type Admitted, refusal } from '../sending/admission.js';
+import { campaignThrough } from '../senders/gate.js';
 import { scope, type Pacing, type ConsentConfirmation, findCampaign, readyCampaign, loadScreen, campaignSendRegion, sharedConnection, probeSize, captureTimedOut, now, CAMPAIGN_RENDERER_VERSION } from '../sending/schemas.js';
 import { queueCampaignStats } from './stats.js';
 import { editable, renderCampaignContent, sendReadiness } from './views.js';
@@ -92,7 +93,7 @@ export function backgroundFailure(error: unknown) {
 // and the workspace's admission row, which every send in the workspace takes, are locked after it, only for what decides
 // the launch: the admission, the review, the reserve and the state change. The capture stays in this transaction, so
 // the frozen list is one snapshot and a launch that fails or is cancelled before it commits leaves nothing behind.
-export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaignId: string, input: { revision: number; scheduledAt?: string; pacing?: z.infer<typeof Pacing>; consent?: z.infer<typeof ConsentConfirmation>; confirmRequiredNotice?: true }, requestId: string | undefined, c: Ctx) {
+export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaignId: string, input: { revision: number; scheduledAt?: string; pacing?: z.infer<typeof Pacing>; consent?: z.infer<typeof ConsentConfirmation>; confirmRequiredNotice?: true; senderId?: string }, requestId: string | undefined, c: Ctx) {
   // A campaign launch is one job that must start now; ask the response path for an uncoalesced scheduler wake.
   a.wakeJobs = Math.max(a.wakeJobs ?? 0, 12);
   if (input.scheduledAt && (Date.parse(input.scheduledAt) <= Date.now() || Date.parse(input.scheduledAt) > Date.now() + 365 * 86400000)) throw new ApiError(422, 'INVALID_SCHEDULE', 'Schedule between now and one year from now.');
@@ -108,6 +109,9 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   // shows the same one. Without it the launch is refused after the admission check below, before anything is captured.
   const postalAddress = await workspacePostalAddress(runtime, db, a.workspaceId);
   const draft = { ...readyCampaign(row.draft), ...postalAddress ? { postalAddress } : {} };
+  // The campaign goes through the sender its From domain is assigned to (senders/gate.ts): admission refuses a paused
+  // sender, or a senderId that isn't that sender, at the first decision below, before anything is captured.
+  await campaignThrough(c, db, a, draft.from, input.senderId);
   // A required notice: still allowed for this workspace, and confirmed by the sender as having no promotion.
   await requiredNoticesAllowed(db, draft, a.workspaceId);
   if (draft.requiredNotice && !input.confirmRequiredNotice) throw new ApiError(422, 'REQUIRED_NOTICE_UNCONFIRMED', 'Confirm that this is a required notice with no promotion (confirmRequiredNotice: true).', 'confirmRequiredNotice');
@@ -203,7 +207,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
     details: { source: consent.source, revision: row.revision, reviewId, recipients: queued, verdict: readiness?.verdict ?? null } });
   if (ids.length) await db.insert(attachmentLinks).values(ids.map(attachmentId => ({ workspaceId: a.workspaceId, attachmentId, ownerType: 'review' as const, ownerId: reviewId }))).onConflictDoNothing();
   const ref = campaignRef(a, campaignId);
-  const moved = await db.execute(launchCampaign(ref, { reviewId, resolvedRegion:route.region!==row.draft.region ? route.region : undefined, actorKeyId: a.keyId, simulated: isSimulatedSes(runtime), total: queued, requestId: requestId ?? null, scheduledAt: input.scheduledAt ?? null,
+  const moved = await db.execute(launchCampaign(ref, { reviewId, resolvedRegion:route.region!==row.draft.region ? route.region : undefined, actorKeyId: a.keyId, senderId: a.senderId ?? null, simulated: isSimulatedSes(runtime), total: queued, requestId: requestId ?? null, scheduledAt: input.scheduledAt ?? null,
     pacePerDay: input.pacing?.perDay ?? null, autoPause: input.pacing?.autoPause ?? true, rateShare: input.pacing ? input.pacing.rateShare ?? 0.5 : null,
     pacePlan: plan, firstBatch: plan ? readiness?.plan?.firstBatch ?? null : null, rampRequiredCap: readiness?.required?.maxPerDay ?? null, consent }));
   if (!moved.rows.length) throw new ApiError(409, 'CAMPAIGN_LOCKED', 'The campaign changed while it was being sent; fetch it and try again.');
