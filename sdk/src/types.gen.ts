@@ -8039,7 +8039,7 @@ export type Sender = {
     name: string;
     clientReference: string | null;
     /**
-     * paused: its sends are refused with 403 SENDER_PAUSED; other senders are unaffected. The root is always active.
+     * paused: its sends are refused with 403 SENDER_PAUSED and the mail it already queued waits until it is active again; other senders are unaffected. The root is always active.
      */
     status: 'active' | 'paused';
     /**
@@ -8085,7 +8085,7 @@ export type UpdateSender = {
      */
     dailyLimit?: number;
     /**
-     * paused stops a child’s sends at once; active resumes them.
+     * paused stops a child’s sends at once and holds the mail it already queued; active resumes them and sends what was held.
      */
     status?: 'active' | 'paused';
     /**

@@ -67020,10 +67020,68 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
         assert.equal(listed.get(id)?.senderId, sender, id);
         assert.equal(ok(await request('GET', `/v1/emails/${id}`, key)).senderId, sender, id);
       }
+      // A is paused by now, so the mail it queued earlier would wait: resume it here (the next test covers that hold).
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
       await run('email.dispatch');
       const payloads = new Map((await db.query("SELECT payload->'data'->>'emailId' AS email, payload->'data' AS data FROM operation_deliveries WHERE webhook_id=$1", [hook.id])).rows.map(row => [row.email, row.data]));
       for (const [id, sender] of Object.entries(expected)) assert.deepEqual([payloads.has(id), payloads.get(id)?.senderId], [true, sender], id);
       assert.deepEqual((await db.query('SELECT sender_id FROM sending_emails WHERE workspace_id=$1 AND id=ANY($2) ORDER BY id', [wid, Object.keys(expected)])).rows.map(row => row.sender_id).sort(), Object.values(expected).sort());
+    });
+  });
+
+  test('pausing a child holds the mail it already queued, at the lease and at the claim, until it is resumed, whatever the senders switch says; its siblings and the root still send', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, [a, b, unassigned] = [domainName('senders-hold-a'), domainName('senders-hold-b'), domainName('senders-hold-root')];
+      for (const name of [a, b, unassigned]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-hold-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 100, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 100, domains: [b] }), 201);
+      const send = (from: string, extra: Json = {}) => request('POST', '/v1/emails/send', key, mail({ from: `hello@${from}`, ...extra }));
+      const [fromA, fromB, fromRoot] = [ok(await send(a, { senderId: childA.id }), 202).id, ok(await send(b, { senderId: childB.id }), 202).id, ok(await send(unassigned), 202).id];
+      // Paused, A's mail waits at the lease: the dispatcher never selects it, while its sibling's and the root's go.
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      await run('email.dispatch');
+      assert.deepEqual((await db.query('SELECT status, lease_until, attempt_started_at FROM sending_emails WHERE id=$1', [fromA])).rows, [{ status: 'queued', lease_until: null, attempt_started_at: null }]);
+      assert.deepEqual((await db.query('SELECT status FROM sending_emails WHERE id=ANY($1) ORDER BY id', [[fromB, fromRoot]])).rows.map(row => row.status), ['accepted', 'accepted']);
+      // Switching senders off must not release a paused sender's mail.
+      runtime.config.senders = false;
+      await run('email.dispatch');
+      assert.deepEqual((await db.query('SELECT status, attempt_started_at FROM sending_emails WHERE id=$1', [fromA])).rows, [{ status: 'queued', attempt_started_at: null }]);
+      runtime.config.senders = true;
+      // Resumed, it sends as usual, still recorded as the child's.
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+      await run('email.dispatch');
+      assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [fromA])).rows, [{ status: 'accepted', sender_id: childA.id }]);
+      // The claim, for mail leased just before the pause: leased while A was active, it is left queued and elects nothing.
+      const { leaseDue, prepareMail, batchAttachments, claimGroup } = await import('./src/sending/claim.js');
+      const { initialGate, loadDispatchTransport } = await import('./src/sending/quota.js');
+      const fromA2 = ok(await send(a, { senderId: childA.id }), 202).id;
+      const leases = await leaseDue(runtime, await loadDispatchTransport(runtime), REGION, 24, initialGate(), [], new Map());
+      const leased = leases.find(item => item.mail.id === fromA2);
+      assert.ok(leased, 'A dispatcher run leases the child\u2019s mail while it is active.');
+      assert.ok(leased.owner, 'The lease is ready to send: SES settings are set for the workspace.');
+      assert.equal((await db.query('SELECT lease_until IS NOT NULL AS leased FROM sending_emails WHERE id=$1', [fromA2])).rows[0].leased, true);
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      const prepared = await prepareMail({ ...leased, owner: leased.owner }, batchAttachments(runtime, [leased]));
+      const claim = await claimGroup(runtime, [prepared], new Map(), runtime.db);
+      assert.equal(claim.statuses.has(fromA2), false, 'The claim elected nothing for a child paused after the lease.');
+      assert.deepEqual((await db.query('SELECT status, attempt_started_at FROM sending_emails WHERE id=$1', [fromA2])).rows, [{ status: 'queued', attempt_started_at: null }]);
+      // Nor does switching senders off release it at the claim: pausing alone decides.
+      runtime.config.senders = false;
+      try {
+        const off = await claimGroup(runtime, [prepared], new Map(), runtime.db);
+        assert.equal(off.statuses.has(fromA2), false, 'Switching senders off does not release the held mail at the claim either.');
+        assert.deepEqual((await db.query('SELECT status, attempt_started_at FROM sending_emails WHERE id=$1', [fromA2])).rows, [{ status: 'queued', attempt_started_at: null }]);
+      } finally { runtime.config.senders = true; }
+      // The lease would run out by itself in two minutes; clear it so the next run can lease the row again.
+      await db.query('UPDATE sending_emails SET lease_until = NULL WHERE id=$1', [fromA2]);
+      await run('email.dispatch');
+      assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1', [fromA2])).rows[0].status, 'queued');
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+      await run('email.dispatch');
+      assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [fromA2])).rows, [{ status: 'accepted', sender_id: childA.id }]);
     });
   });
 });
@@ -67096,5 +67154,86 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
     assert.deepEqual(stored, Object.fromEntries(Object.entries({ [childA.id]: accepted.a, [childB.id]: accepted.b, root: accepted.root }).filter(([, n]) => n)));
     // Its limit counted the child's own mail: with the workspace full, A is refused at its limit or the workspace's, never sent.
     error(await send(aKey, a), 429);
+  });
+
+  test('a claim never waits for a sender that is being changed and spends no burst allowance on a paused one: it leaves its mail queued, and claims it once the sender sends again', async t => {
+    // The classifier: this test's one send is clean.
+    t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.ok(String(url instanceof Request ? url.url : url).startsWith('https://screen.synthetic.invalid'), String(url)); return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); });
+    const api = (key: string, method: string, path: string, body?: Json) => http(method, path, key, body, {}, 20_000, PUBLIC_ORIGIN, request => Promise.resolve(app.fetch(request, runtime)));
+    const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
+    // The other test in this describe carves the workspace's daily limit between its children; the seed's own (none) lets this
+    // child fit whichever runs first.
+    await q('UPDATE sender_standing SET daily_limit=NULL WHERE workspace_id=$1', [w]);
+    const domain = 'senders-in-flight.example';
+    await q(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,identity) VALUES ($1,$2,$2,'verified',jsonb_build_object('dmarc',jsonb_build_object('status','reject','checkedAt',(extract(epoch FROM now())*1000)::bigint),
+      'ses',jsonb_build_object('DkimAttributes',jsonb_build_object('SigningEnabled',true,'Status','SUCCESS'))))`, [domain, w]);
+    await q("INSERT INTO operation_domains(id,name,workspace_id,region) VALUES ($1,$2,$3,'us-east-2')", ['dom_' + createHash('md5').update(domain).digest('hex'), domain, w]);
+    const child = ok(await api(secret, 'POST', '/v1/senders', { name: 'In flight', dailyLimit: 1, domains: [domain] }), 201);
+    const id = ok(await api(secret, 'POST', '/v1/emails/send', { from: `hello@${domain}`, to: `${unique('senders')}@example.net`, subject: 'Senders', text: 'Synthetic: nothing is sent.', senderId: child.id }), 202).id;
+    const { claimGroup } = await import('./src/sending/claim.js');
+    let rootId: string | undefined;
+    try {
+      const [row] = await q('SELECT * FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, id]);
+      // The one-element Prepared by hand: claimGroup reads the stored row's fields and these owner flags only (src/sending/claim.ts),
+      // and nothing in this describe prepares or dispatches mail.
+      // What leaseDue builds from the lease's connection row for a live Hosted runtime: the pinned route the claim compares the
+      // binding against carries this topic, and the shared pool's tenant is what makes the claim spend its burst allowance.
+      const [connection] = await q('SELECT feedback_topic_arn, kind, pool_tenant_name FROM regional_sending_connections WHERE workspace_id=$1 AND region=$2', [w, row.region]);
+      assert.ok(connection, 'The workspace has its live Hosted connection in the region the send was queued for.');
+      const prepared = [{
+        mail: { id: row.id, workspaceId: row.workspace_id, region: row.region, dispatchVersion: row.dispatch_version, campaignId: row.campaign_id, actorKeyId: row.actor_key_id, snapshot: row.snapshot },
+        snapshot: row.snapshot, review: null,
+        owner: { runtime, a: { workspaceId: w }, feedbackTopic: connection.feedback_topic_arn,
+          tenantName: connection.kind === 'shared' ? connection.pool_tenant_name ?? `bane-${w}` : undefined },
+      }] as unknown as Parameters<typeof claimGroup>[1];
+      // The change this test stands in for: updateSender holds the child's row for writing before it commits the pause.
+      const blocker = await side.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT 1 FROM senders WHERE id=$1 FOR UPDATE', [child.id]);
+        const started = performance.now();
+        const held = await claimGroup(runtime, prepared, new Map(), runtime.db);
+        const waited = performance.now() - started;
+        assert.ok(waited < 2_000, `The claim waited ${waited.toFixed(0)} ms for a sender being changed.`);
+        assert.equal(held.statuses.has(id), false, 'Mail of a sender being changed is left for the next lease.');
+        assert.deepEqual(await q('SELECT status FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, id]), [{ status: 'queued' }]);
+      } finally {
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
+      // The claim the budget condition is for: two emails at once, the workspace's own (no sender) and the paused child's. The
+      // workspace's is elected, so budget is read for the whole group; the paused child's must spend none of the allowance in it.
+      assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${child.id}`, { status: 'paused' })).status, 'paused');
+      // The held-row claim above spent allowance in a minute that may have turned since; start this measurement from 0.
+      await q('DELETE FROM hosted_burst_windows WHERE workspace_id=$1', [w]);
+      rootId = ok(await api(secret, 'POST', '/v1/emails/send', { from: 'hello@example.com', to: `${unique('senders')}@example.net`, subject: 'Senders', text: 'Synthetic: nothing is sent.' }), 202).id;
+      const [rootRow] = await q('SELECT * FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, rootId]);
+      const group = [prepared[0]!, {
+        mail: { id: rootRow.id, workspaceId: rootRow.workspace_id, region: rootRow.region, dispatchVersion: rootRow.dispatch_version, campaignId: rootRow.campaign_id, actorKeyId: rootRow.actor_key_id, snapshot: rootRow.snapshot },
+        snapshot: rootRow.snapshot, review: null, owner: prepared[0]!.owner,
+      }] as unknown as Parameters<typeof claimGroup>[1];
+      const paused = await claimGroup(runtime, group, new Map(), runtime.db);
+      assert.equal(paused.statuses.get(rootRow.id), 'attempting', 'The workspace\u2019s own mail goes ahead and is elected.');
+      assert.equal(paused.statuses.has(id), false, 'Mail of a paused sender stays queued and is not elected.');
+      assert.deepEqual(await q('SELECT status FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, id]), [{ status: 'queued' }]);
+      // The split transactional buckets of migration 457 (hosted_burst_ok: '#tx' and '#tx:<domain>'): one recipient is the
+      // workspace's '#tx' row and its domain's '#tx:example.com' row, and nothing names the paused child's domain.
+      assert.deepEqual(await q('SELECT scope, used FROM hosted_burst_windows WHERE workspace_id=$1 ORDER BY scope', [w]),
+        [{ scope: '#tx', used: 1 }, { scope: '#tx:example.com', used: 1 }]);
+      // Active again: the claim spends the child's domain bucket, the control that this measurement sees its spend when it is spent.
+      assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${child.id}`, { status: 'active' })).status, 'active');
+      assert.equal((await claimGroup(runtime, prepared, new Map(), runtime.db)).statuses.get(id), 'attempting', 'With the sender active again, the claim elects it.');
+      assert.deepEqual(await q('SELECT used FROM hosted_burst_windows WHERE workspace_id=$1 AND scope=$2', [w, `#tx:${domain}`]), [{ used: 1 }]);
+      // Nothing is left attempting for the other test in this describe.
+      await q("UPDATE sending_emails SET status='canceled' WHERE workspace_id=$1 AND id=$2", [w, id]);
+      await q("UPDATE sending_emails SET status='canceled' WHERE workspace_id=$1 AND id=$2", [w, rootId]);
+    } finally {
+      // The other test counts the workspace's mail by sender and carves its children's limits: leave neither behind.
+      await q('DELETE FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, id]);
+      if (rootId) await q('DELETE FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, rootId]);
+      await q('DELETE FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]);
+      await q('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, domain]);
+      await q('DELETE FROM operation_domains WHERE workspace_id=$1 AND name=$2', [w, domain]);
+    }
   });
 });

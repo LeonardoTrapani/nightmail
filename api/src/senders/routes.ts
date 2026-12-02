@@ -11,7 +11,7 @@ import { hostedAllowance, type HostedAllowance } from '../sending/hosted-sending
  * level for now. A child sends from the domains assigned to it, through the workspace's own sending (its SES tenant, its
  * standing, its bounce and complaint lines), within a daily limit carved from the workspace's: the children's limits
  * together never exceed the workspace's own daily limit, and each child's recipients count against both (send_admission,
- * migration 624). Pausing a child stops its sends alone. Billing, members and sign-in stay the workspace's.
+ * migration 624). Pausing a child stops its sends alone, the mail it already queued included (gate.ts senderSends). Billing, members and sign-in stay the workspace's.
  */
 const DomainName = z.string().trim().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/);
 const Name = z.string().trim().min(1).max(100);
@@ -20,7 +20,7 @@ const DailyLimit = z.number().int().min(0).max(100_000_000).describe('Recipients
 const Domains = z.array(DomainName).max(50).describe('Domains of this workspace (domain names, as createDomain added them) assigned to it: their mail then goes only through it. Replaces what it had; a domain assigned to another child is refused (409 DOMAIN_ASSIGNED).');
 export const Sender = z.object({
   id: z.string(), parentId: z.string().nullable().describe('Null for the root sender, the workspace itself.'), name: z.string(), clientReference: z.string().nullable(),
-  status: z.enum(['active', 'paused']).describe('paused: its sends are refused with 403 SENDER_PAUSED; other senders are unaffected. The root is always active.'),
+  status: z.enum(['active', 'paused']).describe('paused: its sends are refused with 403 SENDER_PAUSED and the mail it already queued waits until it is active again; other senders are unaffected. The root is always active.'),
   dailyLimit: z.number().int().nullable().describe('A child\u2019s daily limit. Null for the root, whose limit is the workspace\u2019s own.'),
   domains: z.array(z.string()).describe('The domains assigned to it. The root\u2019s is empty: it sends from every domain not assigned to a child.'),
   createdAt: z.string(), updatedAt: z.string(),
@@ -32,7 +32,7 @@ const SenderInput = z.object({
 }).strict().openapi('CreateSender');
 const SenderPatch = z.object({
   name: Name.optional(), clientReference: ClientReference.nullable().optional().describe('null removes it.'), dailyLimit: DailyLimit.optional(),
-  status: z.enum(['active', 'paused']).optional().describe('paused stops a child\u2019s sends at once; active resumes them.'), domains: Domains.optional(),
+  status: z.enum(['active', 'paused']).optional().describe('paused stops a child\u2019s sends at once and holds the mail it already queued; active resumes them and sends what was held.'), domains: Domains.optional(),
 }).strict().openapi('UpdateSender');
 
 type Row = { id: string; parent_id: string | null; name: string; client_reference: string | null; status: 'active' | 'paused'; daily_limit: number | null; domains: string[]; created_at: string; updated_at: string };
@@ -116,7 +116,7 @@ export function registerSenders(app: App) {
     return c.json(view(await read(c.env.db, a.workspaceId, c.req.valid('param').id)), 200);
   });
   app.openapi(createRoute({ method: 'patch', path: '/v1/senders/{id}', operationId: 'updateSender', summary: 'Update a sender', tags, security,
-    description: 'Rename a sender or change its clientReference; for a child also its daily limit (a higher one must still fit under the workspace\u2019s), its domains, or pause it (status paused: its sends are refused at once) and resume it. The root\u2019s limit and status are the workspace\u2019s own.',
+    description: 'Rename a sender or change its clientReference; for a child also its daily limit (a higher one must still fit under the workspace\u2019s), its domains, or pause it (status paused: its sends are refused at once, and mail it already queued is held until it is resumed) and resume it. The root\u2019s limit and status are the workspace\u2019s own.',
     request: { params: IdParams, body: json(SenderPatch) }, responses: { 200: response(Sender), ...errors } }), async c => {
     const a = actor(c, 'manage'), input = c.req.valid('json'), id = c.req.valid('param').id;
     await c.env.db.transaction(async tx => {

@@ -16,6 +16,7 @@ import { dmarcForwardableSql } from '../mailbox/ingest/receipts.js';
 import { tieAllows } from '../mcp/approval-ties.js';
 import { principal } from '../protocol/gateway.js';
 import { sendingConnections, regionalSender, verifiedClaim } from '../domains/claims.js';
+import { senderSends } from '../senders/gate.js';
 import { claimsOnly } from './scope.js';
 import { heldStream, probationReason } from './hosted-sending.js';
 import { credentialFingerprint, discoveryTarget } from '../ses/region-state.js';
@@ -49,7 +50,9 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
     -- simplified to a text comparison and can scan the kind index over delivered mail.
     ${priorityOnly ? sql`AND ${transactional} > false` : sql``}
     ${allowance && Object.values(allowance).some(n => n < MAX_ENVELOPE) ? sql`AND ${cost} <= CASE WHEN ${transactional} THEN ${allowance.transactional}::int WHEN o.customer THEN ${allowance.customer}::int ELSE ${allowance.marketing}::int END` : sql``}
-    ${deferred.length ? sql`AND ${transactional} BETWEEN (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='marketing').map(d=>d.workspace_id))}::text[])) AND NOT (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='transactional').map(d=>d.workspace_id))}::text[]))` : sql``}`;
+    ${deferred.length ? sql`AND ${transactional} BETWEEN (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='marketing').map(d=>d.workspace_id))}::text[])) AND NOT (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='transactional').map(d=>d.workspace_id))}::text[]))` : sql``}
+    -- A paused child sender's queued mail waits for it to be resumed: never a candidate here, so never locked.
+    AND ${senderSends(sql`e`)}`;
   // Look up each due stream separately: the immediate ordered index contains no future mail,
   // and the scheduled index can stop at this statement's cutoff. Merge only bounded pages.
   const page = (size: SQL, lock = false, exclude = sql``) => {
@@ -66,6 +69,9 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
     SELECT workspace_id FROM sending_emails WHERE ${queued} AND (snapshot->>'kind') = 'transactional'
       AND (scheduled_at IS NULL OR scheduled_at <= statement_timestamp()) AND ${available}
       ${deferredTx.length ? sql`AND NOT (workspace_id = ANY(${sql.param(deferredTx)}::text[]))` : sql``}
+      -- This window is the region's oldest transactional rows, so a paused sender's backlog at its
+      -- head would hide every other workspace's transactional mail from a priority-only run.
+      AND ${senderSends(sql`sending_emails`)}
     ORDER BY created_at, id LIMIT ${limit}
   ) t`;
   const seek=(after:SQL)=>sql`SELECT workspace_id FROM (
@@ -467,6 +473,8 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           WHERE d.email_id=x.id AND cause.reason IS NOT NULL ORDER BY d.n LIMIT 1) AS suppression_reason
       FROM input x
     ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
+        -- A paused sender's mail spends no allowance here; the election below still decides, under the sender's lock.
+        AND (SELECT ${senderSends(sql`se`)} FROM sending_emails se WHERE se.workspace_id=x.workspace_id AND se.id=x.id)
         THEN hosted_burst_ok(x.workspace_id,split_part(x.sender,'@',2),jsonb_array_length(x.destinations),NOT x.held_stream) ELSE true END` : sql`true`} AS allowed
       FROM input x JOIN eligibility el USING(id) ORDER BY x.workspace_id,x.sender,x.id), claimed AS (
       UPDATE sending_emails e SET simulated = ${isSimulatedSes(runtime)},
@@ -485,6 +493,9 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
         ${runtime.config.multiTenant ? sql`AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=x.workspace_id AND pc.paused_at IS NULL
           AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE)
           AND NOT EXISTS (SELECT 1 FROM sponsor_state ss WHERE ss.workspace_id=x.workspace_id AND ss.paused)` : sql``}
+        -- A sender paused since this row was leased leaves it queued, as a paused connection does: not updated,
+        -- so not returned, and its lease runs out.
+        AND ${senderSends(sql`e`, true)}
       RETURNING e.id,e.workspace_id,e.status,e.region,e.simulated,e.error_code,e.suppression_reason,e.dispatch_version
     ), token AS (
       INSERT INTO operation_unsubscribe_tokens(token_hash, workspace_id, email, page_url, topic_id)

@@ -7001,7 +7001,7 @@ export const getSender = <ThrowOnError extends boolean = false>(options: Options
 /**
  * Update a sender
  *
- * Rename a sender or change its clientReference; for a child also its daily limit (a higher one must still fit under the workspace’s), its domains, or pause it (status paused: its sends are refused at once) and resume it. The root’s limit and status are the workspace’s own.
+ * Rename a sender or change its clientReference; for a child also its daily limit (a higher one must still fit under the workspace’s), its domains, or pause it (status paused: its sends are refused at once, and mail it already queued is held until it is resumed) and resume it. The root’s limit and status are the workspace’s own.
  */
 export const updateSender = <ThrowOnError extends boolean = false>(options: Options<UpdateSenderData, ThrowOnError>): RequestResult<UpdateSenderResponses, UpdateSenderErrors, ThrowOnError> => (options.client ?? client).patch<UpdateSenderResponses, UpdateSenderErrors, ThrowOnError>({
     security: [

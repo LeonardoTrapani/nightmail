@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
 import type { Actor, Ctx } from '../core/types.js';
 
@@ -35,3 +35,24 @@ export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined
   if (a.senderId && (later.scheduled || later.tracked)) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
     'Mail through a child sender goes now: scheduledAt and tracked conversations (replyAddressId) are not supported for it yet.', later.scheduled ? 'scheduledAt' : 'replyAddressId');
 }
+
+/**
+ * Mail a paused child sender already queued stays queued until it is resumed (updateSender status active). Over a
+ * sending_emails row `e`: the root's mail, or a child's whose sender is this workspace's and active now. The dispatcher
+ * asks it whatever NIGHTMAIL_SENDERS says, so a paused sender's mail never goes out because the switch was turned off:
+ * at the lease (sending/claim.ts leaseDue), which only reads, and at the claim (claimCtes), before it spends the
+ * workspace's burst allowance and, with `lock`, at its election, for mail leased just before a pause.
+ * The root's mail (sender_id NULL: every row of a workspace without children) is decided by the first arm alone, written
+ * first and as an OR on purpose: nothing else is run for it, no index holds sender_id for these rows
+ * (sending_emails_sender_day is partial on sender_id IS NOT NULL) so the condition is only ever a filter on rows the
+ * statement already reads, and the column's null fraction keeps the planner's row estimates where they were.
+ * Unlocked, the other arm is sender_active (migration 626): one lookup by the senders' key for a row that has a sender,
+ * priced so the planner leases mail without a sender by the plan it had.
+ * Locked, at the election, which reaches each row by its key, the sender's own row is read and shared, so a pause that
+ * commits first is seen and one that comes after waits for the claim; SKIP LOCKED because updateSender holds that row
+ * before a domain claim the election may already hold, so the claim never waits for it: a sender being changed right
+ * now leaves its mail queued for the next lease. A sender that no longer exists, or is another workspace's, sends nothing.
+ */
+export const senderSends = (e: SQL, lock = false) => lock
+  ? sql`(${e}.sender_id IS NULL OR EXISTS (SELECT 1 FROM senders sp WHERE sp.workspace_id=${e}.workspace_id AND sp.id=${e}.sender_id AND sp.status='active' FOR SHARE SKIP LOCKED))`
+  : sql`(${e}.sender_id IS NULL OR sender_active(${e}.workspace_id, ${e}.sender_id))`;
