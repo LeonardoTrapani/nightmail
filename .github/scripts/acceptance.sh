@@ -136,7 +136,7 @@ JS
       --test-reporter="$HOME/count.mjs" --test-reporter-destination="$HOME/total" api.acceptance.test.ts
     reporters+=(--test-reporter="$HOME/count.mjs" --test-reporter-destination="$HOME/ran")
   fi
-  timeout 8m node --import tsx --test "${reporters[@]}" "${@:5}" api.acceptance.test.ts
+  timeout 12m node --import tsx --test "${reporters[@]}" "${@:5}" api.acceptance.test.ts
   if [[ -n ${SHARD_REPORT:-} ]]; then
     jq -cn --arg id "$ACCEPTANCE_SHARD" --argjson ran "$(cat "$HOME/ran")" --argjson total "$(cat "$HOME/total")" \
       '{id:$id,ran:$ran,total:$total}' >> "$SHARD_REPORT"

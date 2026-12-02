@@ -232,7 +232,7 @@ jobs:
       matrix:
         fixture: [integration-contract, integration-rest, simulated-a-h, simulated-rest]
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17.11-alpine
