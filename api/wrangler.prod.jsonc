@@ -97,7 +97,7 @@
     // The fence in the Idempotency-Key protocol (src/core/idempotency.ts completeHeld): a keyed send that prepares outside
     // its transaction (a screened or template send, an upload) commits only while its claim is still its own. Off: today's
     // statement. Turning it on, or back off, is a pull request that changes this line.
-    "NIGHTMAIL_CLAIM_FENCE": "off",
+    "NIGHTMAIL_CLAIM_FENCE": "on",
     // Built-in <name>-xx.nightmail.email domain for every workspace (src/domains/builtin-domain.ts). On since 2026-11-25 (Ryan approved, Statusglass A112).
     // Unset it to stop built-in sending and receiving at once (kill switch).
     "NIGHTMAIL_BUILTIN_DOMAIN": "nightmail.email",
