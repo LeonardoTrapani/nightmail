@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { Button, ConfirmDialog, CopyButton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, KeyValues, Pagination, StatusBadge, Tabs, useToast } from '../../components/ui'
+import { Button, ConfirmDialog, CopyButton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Identifier, KeyValues, Pagination, StatusBadge, Tabs, useToast } from '../../components/ui'
 import { useApiDef, useApiMutation } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
@@ -32,6 +32,8 @@ const past = (value: string | null) => value !== null && Date.parse(value) <= Da
 const keyState = (key: ApiKey) => key.revokedAt ? 'Revoked' : past(key.expiresAt) ? key.access.type === 'inbox' ? 'Ended' : 'Expired' : null
 // An expired key can be given a later expiry, so it keeps its actions; a revoked or ended one has none.
 const keyLocked = (key: ApiKey) => Boolean(key.revokedAt) || keyState(key) === 'Ended'
+// A key made for a sender sends from the domains assigned to that sender: its own list is empty.
+const keyDomains = (key: ApiKey) => key.senderId ? 'A sender’s domains' : domainScope(key.domains)
 const tokenState = (token: AgentTokenSummary) => token.revokedAt ? 'Revoked' : past(token.expiresAt) ? 'Expired' : null
 const agentState = (agent: Agent) => agent.status === 'revoked' ? 'Revoked' : agent.status === 'expired' ? 'Expired' : null
 // Another member's agent can only lose the tokens it made here, so once none is active there is nothing to revoke.
@@ -112,7 +114,7 @@ export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeF
 
   const keyAccess = (key: ApiKey): { first: ReactNode; second: string } => {
     const { access } = key
-    if (access.type === 'workspace') return { first: accessLabel(key.permissions, key.domains.length === 0), second: domainScope(key.domains) }
+    if (access.type === 'workspace') return { first: accessLabel(key.permissions, key.domains.length === 0), second: keyDomains(key) }
     if (access.type === 'inbox') return { first: <>Inbox: <PrivateAddress value={address(access.inboxId ?? '')} /></>, second: mailLabel(access.mail) }
     if (access.addressIds?.length === 0) return { first: 'Creates inboxes', second: 'Reads only the inboxes it created' }
     return { first: access.addressIds ? <>Addresses: <AddressList values={access.addressIds.map(address)} /></> : 'Every address', second: mailLabel(access.mail) }
@@ -142,7 +144,7 @@ export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeF
   // Everything a row shows, in full: the table and the phone's cards clip long names, scopes and address lists.
   const details = (row: Row): [string, ReactNode][] => {
     const { first, second } = access(row)
-    if (row.kind === 'key') return [['Type', typeName.key], ...(row.key.agent ? [['Client', row.key.agent.client ? <><bdi>{row.key.agent.client}</bdi><span className="muted"> · as the agent named itself</span></> : <span className="muted">The agent didn’t name itself</span>] as [string, ReactNode]] : []), ['Access', first], [row.key.access.type === 'workspace' ? 'Domains' : 'Mail', second], ['Key prefix', <code>{row.key.prefix}</code>], ['Created', date(row.key.createdAt)], ['Expires', row.key.expiresAt ? `${past(row.key.expiresAt) ? 'Ended ' : ''}${shortDateTime(row.key.expiresAt)} UTC` : 'Never'], ['Last used', lastUsed(row.key.lastUsedAt)], ...(row.key.lastChange ? [['Last changed', <>{date(row.key.lastChange.at)} · <Who actor={row.key.lastChange.actor} /></>] as [string, ReactNode]] : []), ...(row.key.approval ? [['Agent approval', tiedTo(row.key.approval)] as [string, ReactNode]] : []), ...(row.key.revokedAt ? [['Revoked', date(row.key.revokedAt)] as [string, ReactNode]] : [])]
+    if (row.kind === 'key') return [['Type', typeName.key], ...(row.key.agent ? [['Client', row.key.agent.client ? <><bdi>{row.key.agent.client}</bdi><span className="muted"> · as the agent named itself</span></> : <span className="muted">The agent didn’t name itself</span>] as [string, ReactNode]] : []), ['Access', first], ...(row.key.senderId ? [['Sender', <Identifier value={row.key.senderId} copyLabel="Copy sender ID" />] as [string, ReactNode]] : []), [row.key.access.type === 'workspace' ? 'Domains' : 'Mail', second], ['Key prefix', <code>{row.key.prefix}</code>], ['Created', date(row.key.createdAt)], ['Expires', row.key.expiresAt ? `${past(row.key.expiresAt) ? 'Ended ' : ''}${shortDateTime(row.key.expiresAt)} UTC` : 'Never'], ['Last used', lastUsed(row.key.lastUsedAt)], ...(row.key.lastChange ? [['Last changed', <>{date(row.key.lastChange.at)} · <Who actor={row.key.lastChange.actor} /></>] as [string, ReactNode]] : []), ...(row.key.approval ? [['Agent approval', tiedTo(row.key.approval)] as [string, ReactNode]] : []), ...(row.key.revokedAt ? [['Revoked', date(row.key.revokedAt)] as [string, ReactNode]] : [])]
     if (row.kind === 'agent') return [['Type', typeName.agent], ['Access', first], ['Client', row.agent.clientId], ['Account', row.agent.own ? 'You' : <PrivateAddress value={row.agent.userEmail} />], ['Signed in', date(row.agent.createdAt)], ['Last used', lastUsed(row.agent.lastUsedAt)], ['Status', agentState(row.agent) ?? 'Active']]
     if (row.kind === 'token') return [['Type', typeName.token], ['Access', first], ['Domains', second], ['Expires', tokenState(row.token) ?? `${shortDateTime(row.token.expiresAt)} UTC`], ['Last used', lastUsed(row.token.lastUsedAt)]]
     return [['Type', typeName.app], ['Access', first], ['Inbox', second], ['Created', date(row.password.createdAt)]]
@@ -179,7 +181,7 @@ export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeF
 // state beside the title; what it can reach, then its prefix, ID and dates; a key's changes in a second tab, loaded
 // with the dialog. Both tabs share one cell sized by the details, and the changes scroll inside it, so neither switching
 // tabs nor the history arriving moves the footer.
-const accessFacts = new Set(['Type', 'Access', 'Domains', 'Mail', 'Inbox', 'Client', 'Account', 'Agent approval'])
+const accessFacts = new Set(['Type', 'Access', 'Sender', 'Domains', 'Mail', 'Inbox', 'Client', 'Account', 'Agent approval'])
 // What identifies the key; the rest (created, last used, expires) is its dates.
 const keyFacts = new Set(['Key prefix', 'ID'])
 const stateOf = (row: Row) => row.kind === 'key' ? keyState(row.key) : row.kind === 'token' ? tokenState(row.token) : row.kind === 'agent' ? agentState(row.agent) : null

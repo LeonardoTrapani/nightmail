@@ -66998,6 +66998,21 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     assert.deepEqual(lines.map(line => JSON.parse(line)).filter(line => line.code === 'OPTIONAL_FEATURE_DISABLED').map(line => line.feature), ['senders']);
   });
 
+  test('GET /v1/me says senders: true only where senders are on, and is the same answer otherwise', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const on = ok(await local('GET', '/v1/me'));
+      runtime.config.senders = false;
+      const off = ok(await local('GET', '/v1/me'));
+      runtime.config.senders = true;
+      assert.equal(on.senders, true);
+      assert.equal(Object.hasOwn(off, 'senders'), false);
+      const { senders: _, ...rest } = on;
+      assert.deepEqual(rest, off);
+    });
+  });
+
   test('switched off, every senders path answers as a sibling path no route answers, and sends, keys, emails and MCP answer as before', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       runtime.config.multiTenant = true;

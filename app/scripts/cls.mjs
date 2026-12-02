@@ -222,6 +222,7 @@ const pages = ids => [
   ['Flow · member', `/flows/${ids.flow}`, { user: 'flo', from: '/flows' }],
   ['Flow · review · member', `/flows/${ids.flow}/review/${ids.flowReview}`, { user: 'flo', from: `/flows/${ids.flow}` }],
   ['Flows · none', '/flows', { user: 'ash', from: '/audience' }],
+  ['Senders · none', '/senders', { user: 'ash', from: '/api-keys' }],
   ['Newsletter · one draft', `/newsletters/${ids.newsletterDraft}`, { user: 'lou', from: `/newsletters/${ids.newsletterSecond}` }],
   ['Newsletter · new', `/newsletters/${ids.newsletterNew}`, { user: 'sol', from: '/campaigns' }],
   ['New newsletter', '/newsletters/new', { user: 'mara', from: '/campaigns', click: 'New newsletter' }],
@@ -259,6 +260,7 @@ const pages = ids => [
   ['Domain · parking', `/domains/${ids.parkedDomain}`, { user: 'nia', from: '/domains' }],
   ['Domain · change name dialog', `/domains/${ids.noDnsDomain}`, { user: 'nia', dialog: 'Change name' }],
   ['API keys', '/api-keys', { from: '/overview' }],
+  ['Senders', '/senders', { from: '/api-keys' }],
   // SMTP & IMAP: what an app's own SMTP settings or a mail app takes, and the app passwords listed under IMAP's (the
   // fixture has a mail gateway).
   ['SMTP & IMAP', '/smtp-imap', { from: '/api-keys' }],
@@ -517,6 +519,8 @@ const pages = ids => [
   ['API keys · SMTP login dialog', '/api-keys?create=smtp', {}],
   // Edit key: a row's menu, then Edit; the dialog opens once the key's domains have loaded.
   ['API keys · edit key dialog', '/api-keys', { menu: ['Actions for Production', 'Edit', 'Edit key'] }],
+  ['Senders · create sender dialog', '/senders', { dialog: 'Create sender' }],
+  ['Senders · edit sender dialog', '/senders', { menu: ['Actions for Acme', 'Edit', 'Edit sender'] }],
   ['Mail routing · new address dialog', '/receiving', { dialog: 'New address' }],
   // The address builder over the list for the chosen address (one it can draw): its flow, read back from its route and rules.
   ['Mail routing · address builder dialog', `/receiving?open=${ids.address}`, { dialog: 'Edit' }],
@@ -635,6 +639,7 @@ const phonePages = new Set([
   'Onboarding · get started provisioning',
   'Onboarding · get started own domain',
   'API keys',
+  'Senders',
   'SMTP & IMAP',
   'Settings',
   'Settings · members',

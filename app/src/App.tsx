@@ -18,6 +18,7 @@ import { isReceivedId } from './features/logs/rows'
 import { EmailDetailSkeleton, LogsRouteSkeleton } from './features/logs/skeletons'
 import { NewsletterRouteSkeleton } from './features/newsletters/skeletons'
 import { FlowsRouteSkeleton } from './features/flows/skeletons'
+import { SendersRouteSkeleton } from './features/senders/skeletons'
 import { OverviewRouteSkeleton } from './features/overview/skeletons'
 import { SettingsRouteSkeleton, SmtpImapRouteSkeleton } from './features/settings/skeletons'
 const onboarding = chunk(() => import('./features/onboarding'))
@@ -27,6 +28,7 @@ const campaigns = chunk(() => import('./features/campaigns'))
 const newsletters = chunk(() => import('./features/newsletters'))
 const audience = chunk(() => import('./features/audience'))
 const flows = chunk(() => import('./features/flows'))
+const senders = chunk(() => import('./features/senders'))
 const settings = chunk(() => import('./features/settings'))
 const docs = chunk(() => import('./features/docs'))
 const inbound = chunk(() => import('./features/inbound'))
@@ -55,6 +57,7 @@ const NewsletterPage = newsletters.page(m => m.NewsletterPage)
 const NewNewsletterPage = newsletters.page(m => m.NewNewsletterPage)
 const NewslettersPage = newsletters.page(m => m.NewslettersPage)
 const FlowsPage = flows.page(m => m.FlowsPage)
+const SendersPage = senders.page(m => m.SendersPage)
 const FlowPage = flows.page(m => m.FlowPage)
 const FlowReviewPage = flows.page(m => m.FlowReviewPage)
 const ContactsPage = audience.page(m => m.ContactsPage)
@@ -231,6 +234,8 @@ const routes = <>
       <Route handle={{ skeleton: <FlowsRouteSkeleton kind="list" /> }} path="flows" element={<FlowsPage />} /><Route handle={{ skeleton: <FlowsRouteSkeleton kind="flow" /> }} path="flows/:id" element={<FlowPage />} />
       <Route handle={{ skeleton: <FlowsRouteSkeleton kind="review" /> }} path="flows/:id/review/:reviewId" element={<FlowReviewPage />} />
     </Route>
+    {/* Registered always; the page answers Page not found where senders are off (GET /v1/me senders). */}
+    <Route handle={{ preload: senders.preload, skeleton: <SendersRouteSkeleton /> }} path="senders" element={<SendersPage />} />
     <Route handle={{ preload: settings.preload }}>
       <Route handle={{ skeleton: <SettingsRouteSkeleton kind="keys" /> }} path="api-keys" element={<ApiKeysPage />} /><Route handle={{ skeleton: <SmtpImapRouteSkeleton /> }} path="smtp-imap" element={<SmtpImapPage />} />
       <Route handle={{ skeleton: <SettingsRouteSkeleton kind="domains" /> }} path="domains" element={<DomainsPage />} /><Route handle={{ skeleton: <SettingsRouteSkeleton kind="domain" /> }} path="domains/:id" element={<DomainDetailPage />} />

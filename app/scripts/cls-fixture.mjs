@@ -156,6 +156,8 @@ export async function start(repo, { dist = 'app/dist', log = () => {}, servers =
       NIGHTMAIL_LINK_HOST: 'links.edge.northwind.example',
       // Flows (automations): on, so their pages and the activation review are measured; off they are unknown addresses.
       NIGHTMAIL_FLOWS: 'on',
+      // Senders (child senders under a workspace): on, so their pages and dialogs are measured; off they are unknown addresses.
+      NIGHTMAIL_SENDERS: 'on',
     });
     execFileSync('node', ['--import', 'tsx', 'src/migrate.ts'], { cwd: api, env: envFor(0), stdio: ['ignore', 'ignore', 'inherit'] });
     log('postgres: migrated');
@@ -924,6 +926,22 @@ async function flows(fx, dana, people) {
     resumeFlow: resumed.id, resumeReview, staleFlow: changed.id, staleReview, buildTrigger, buildPartial, buildComplete, oddDraft, hostileDraft, twinDraft, eightDraft, wordyFlow: wordyFlow.id };
 }
 
+// Senders: three verified domains of their own (a domain assigned to a sender refuses mail that is not sent as it, so
+// none of them is one the fixture sends from), three children under the workspace and a key for one of them. The domains
+// are SQL claims, like Dana's others; the senders and the key go through the API, as their pages read them.
+async function senders(fx, dana) {
+  const { db } = fx;
+  const conn = await hosted(db, 'ws_northwind');
+  await domain(db, 'ws_northwind', conn, 'mail.acme-fixture.example');
+  await domain(db, 'ws_northwind', conn, 'news.acme-fixture.example');
+  await domain(db, 'ws_northwind', conn, 'mail.globex-fixture.example');
+  const acme = await dana.api('POST', '/v1/senders', { name: 'Acme', dailyLimit: 5000, clientReference: 'cust_1042', domains: ['mail.acme-fixture.example', 'news.acme-fixture.example'] }, 201);
+  const globex = await dana.api('POST', '/v1/senders', { name: 'Globex', dailyLimit: 1200, domains: ['mail.globex-fixture.example'] }, 201);
+  await dana.api('POST', '/v1/senders', { name: 'Initech', dailyLimit: 250, domains: [] }, 201);
+  await dana.api('PATCH', `/v1/senders/${globex.id}`, { status: 'paused' }, 200);
+  await dana.api('POST', '/v1/api-keys', { name: 'Acme production', permissions: ['send'], senderId: acme.id }, 201);
+}
+
 export async function seed(fx) {
   const { db } = fx;
   const dana = await fx.signIn('dana', 'dana@northwind.example', 'Dana Rivera', { id: 'ws_northwind', name: 'Northwind' });
@@ -1075,6 +1093,9 @@ export async function seed(fx) {
   const { noticeReasons } = await tsImport(join(apiDir, 'src/standing-model.ts'), import.meta.url);
   await standing(db, 'ws_northwind', { score: 86.4, limit: null, step: 'notice', since: ago(90), factors: [factor('complaints', 'Complaints', 30, 0.0003, 93.1), factor('content', 'Spam screen', 20, null, null), factor('bounces', 'Bounces', 15, 0.009, 91.1), factor('hygiene', 'List quality', 15, 0.012, 97.5), factor('auth', 'Authentication', 10, 0.85, 85), factor('engagement', 'Engagement', 10, 0.0031, 93.9)],
     reasons: noticeReasons({ accepted: 10_000, complaints: 2, bounces: 0 }, 'notice') });
+  // Senders come after the standing: a workspace the standing job has not graded yet has the evaluation's 500 a day for
+  // its children to carve from, and these limits together are 6,450.
+  await senders(fx, dana);
   await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES('user_dana','operator','CLS fixture')");
   // The waitlist (Operator · waitlist): refused sign-ins to email when Nightmail opens, one without a name.
   await db.query(`INSERT INTO nightmail_waitlist(email,name,attempts,first_at,last_at) VALUES

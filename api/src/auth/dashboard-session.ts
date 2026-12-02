@@ -69,6 +69,9 @@ export function registerDashboardAuth(app: App) {
     return c.json({id:userId??identity.keyId,workspaceId:identity.workspaceId,role:WorkspaceRole.nullable().parse(identity.role??null),multiTenant:hosted,simulated:isSimulatedSes(c.env),email:identity.email??null,name:identity.name??null,permissions:identity.permissions,domains:identity.domains,origin,host:new URL(origin).host,mcpScopes:requestedScopes(c.env.config),connection,hostedSetup,focus:session?.focus??null,workspaces:session?.workspaces.map(w=>Workspace.parse(w))??null,operator:identity.staff?session?.operator??null:null,staffSignIn:!!session?.operator&&!identity.staff,uiNotes,canCreateWorkspace:identity.credential==='dashboard'&&(!hosted||identity.staff===true),byo,presence:Boolean(c.env.campaignRooms),analytics:c.env.config.dashboardAnalytics===true,billing,newsletters,mailServers:c.env.config.mailServers??null,
       // The flows pages exist only where flows are on (NIGHTMAIL_FLOWS); off, the answer is as it was. Left out of the
       // published schema while flows are unreleased (flows/gate.ts).
-      ...c.env.config.flows ? {flows:true} : {}},200);
+      ...c.env.config.flows ? {flows:true} : {},
+      // The senders page exists only where senders are on (NIGHTMAIL_SENDERS); off, the answer is as it was. Left out of the
+      // published schema while senders are unreleased (senders/paths.ts, unreleasedOperations in flows/gate.ts).
+      ...c.env.config.senders ? {senders:true} : {}},200);
   });
 }
