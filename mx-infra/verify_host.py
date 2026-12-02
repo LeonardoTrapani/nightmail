@@ -564,12 +564,24 @@ with tempfile.TemporaryDirectory() as d:
         assert (marker.read_text().strip() if marker.exists() else "") == cid
 
 # Exercise the deployed delivery command with SMTP and route discovery replaced, including the final reply.
-with patch.object(sys,"argv",["delivery.py","mx.example.org","drill@example.org"]), \
-     patch("subprocess.check_output",return_value="1.1.1.1 via 10.0.0.1 src 10.0.0.42"), patch.object(smtplib,"SMTP") as client:
+with patch.object(sys,"argv",["delivery.py","mx.example.org","drill@example.org","prove"]), \
+     patch("subprocess.check_output",side_effect=lambda argv,**_: b"fixture-boot" if argv[0]=="docker" else "1.1.1.1 via 10.0.0.1 src 10.0.0.42"), patch.object(smtplib,"SMTP") as client, patch("http.client.HTTPConnection") as http:
+    reply=http.return_value.getresponse.return_value
+    reply.status=200
+    reply.read.return_value=b'{"ready":true,"config_fresh":true,"probe_state":"ok","probe_age_s":1}'
     smtp = client.return_value.__enter__.return_value
     smtp.connect.return_value, smtp.mail.return_value, smtp.rcpt.return_value = (220,b""),(250,b""),(250,b"")
     smtp.data.side_effect = [(250,b""),(451,b"")]
     runpy.run_path(str(host/"delivery.py"))
+    for field, bad in [("ready", False), ("config_fresh",False), ("probe_state","failed"), ("probe_age_s",30)]:
+        good=reply.read.return_value
+        reply.read.return_value=json.dumps({**json.loads(good),field:bad}).encode()
+        try:
+            runpy.run_path(str(host/"delivery.py"))
+            raise AssertionError("direct proof needs fresh config and recording")
+        except RuntimeError:
+            pass
+        reply.read.return_value=good
     smtp.connect.assert_called_once_with("10.0.0.42",25)
     assert smtp._host == "mx.example.org" and smtp.starttls.call_args.kwargs["context"].check_hostname
     assert b"\r\n\r\n" in smtp.data.call_args.args[0]
@@ -579,4 +591,80 @@ with patch.object(sys,"argv",["delivery.py","mx.example.org","drill@example.org"
         pass
     else:
         raise AssertionError("a delivery receipt requires final 250")
+# Exercise the actual outside sender, signed hook and inbox reconciliation against local doubles.
+import base64
+import hashlib
+import hmac
+probe=runpy.run_path(str(host.parent/"canary/probe.py"))
+synthetic_key=bytes(range(32))
+with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
+        "CANARY_DB":d+"/evidence", "CANARY_FROM":"drill@sender.example", "CANARY_TO":"probe@inbox.example",
+        "CANARY_ENTRY":"mx.example", "CANARY_SOURCE_IP":"192.0.2.10", "CANARY_API":"https://api.example",
+        "CANARY_INBOX":"fixture", "CANARY_WEBHOOK_SECRET":"whsec_"+base64.b64encode(synthetic_key).decode(),
+        "CANARY_READ_KEY":"fixture", "CANARY_EIPS":"192.0.2.1,192.0.2.2",
+        "CANARY_WARN_URL":"https://warn.example", "CANARY_PAGE_URL":"https://page.example", "CANARY_HEARTBEAT_URL":"https://heartbeat.example"}):
+    probe["initialize"]()
+    with patch.object(smtplib,"SMTP") as client:
+        smtp=client.return_value.__enter__.return_value
+        for cmd,code in [("connect",220),("ehlo",250),("mail",250),("rcpt",250),("docmd",354),("getreply",250)]:
+            getattr(smtp,cmd).return_value=(code,b"")
+        first_period=int(time.time()//300)
+        nonce=probe["deliver"](first_period-1,"192.0.2.1")
+        smtp.connect.assert_called_once_with("192.0.2.1",25)
+        assert smtp._host=="mx.example" and smtp.starttls.call_args.kwargs["context"].check_hostname
+        raw=smtp.send.call_args.args[0]
+        assert raw.endswith(b"\r\n.\r\n")
+        wire=raw[:-3].decode()
+    hop="Received: from sender.example ([192.0.2.10])\r\n\tby mx.example with ESMTPS id mx-01;\r\n\tMon, 09 Nov 2026 08:04:05 +0000\r\n"
+    subject="MX canary "+nonce
+    email={"id":"msg-fixture","subject":subject,"messageId":"<"+nonce+"@sender.example>",
+           "recipient":"probe@inbox.example","envelopeRecipients":["probe@inbox.example"],"parsedData":{"raw":hop+wire}}
+    def receive(event):
+        body=json.dumps({"event":"email.received","email":email}).encode()
+        ts=str(int(time.time()))
+        sig=hmac.digest(synthetic_key,(event+"."+ts+".").encode()+body,"sha256")
+        headers={"webhook-id":event,"webhook-timestamp":ts,"webhook-signature":"v1,"+base64.b64encode(sig).decode()}
+        assert probe["hook"](headers,body+b" ")==403
+        return probe["hook"](headers,body)
+    assert receive("event1")==receive("event1")==204
+    detail={"id":"msg-fixture","subject":subject,"text":nonce,"simulated":False,"junk":False,"held":None,
+            "processingMs":4,"toCount":1,"to":[{"address":email["recipient"]}]}
+    def api(url,headers):
+        assert headers=={"Authorization":"Bearer fixture"} and url.startswith("https://api.example/v1/inboxes/fixture/messages")
+        return json.dumps({"hasMore":False,"data":[detail]} if "?" in url else detail)
+    with patch.dict(probe["reconcile"].__globals__,{"https":api}):
+        assert probe["reconcile"](nonce)
+        detail["processingMs"]=None
+        try: probe["reconcile"](nonce)
+        except ValueError: pass
+        else: raise AssertionError("A visible message needs receipt evidence")
+    email["parsedData"]["raw"]+="wrong bytes"
+    assert receive("event2")==204
+    with probe["store"]() as db:
+        assert db.execute("SELECT valid FROM hooks ORDER BY event").fetchall()==[(1,),(0,)]
+    # One failed round warns; two consecutive failures page. The first recovery clears both routes.
+    urls=[]
+    def fail_send(period,address):
+        raise OSError("fixture")
+    with patch.dict(probe["round_once"].__globals__,{"https":urls.append,"deliver":fail_send}):
+        for offset,page in [(0,False),(1,True),(3,True)]:
+            with patch.object(time,"time",return_value=(first_period+offset)*300):
+                assert not probe["round_once"]()
+            assert sorted(urls)==sorted(["https://warn.example/fail","https://page.example"+("/fail" if page else ""),"https://heartbeat.example"])
+            urls.clear()
+    # A new, late duplicate causes one failed round; the next two-address success clears it.
+    def accept(period,address):
+        token=f"{period}:{address}"
+        with probe["store"]() as db:
+            db.execute("INSERT INTO probes(period,address,nonce,hash,started,accepted) VALUES(?,?,?,?,?,?)",
+                       (period,address,token,"fixture",time.time(),time.time()))
+        return token
+    with patch.dict(probe["round_once"].__globals__,{"https":urls.append,"deliver":accept,"reconcile":lambda token:True}):
+        for offset,ok in [(4,True),(5,False),(6,True)]:
+            with patch.object(time,"time",return_value=(first_period+offset)*300):
+                if offset==5:
+                    assert receive("late-duplicate")==204
+                assert probe["round_once"]() is ok
+            assert sorted(urls)==sorted(["https://warn.example"+("" if ok else "/fail"),"https://page.example","https://heartbeat.example"])
+            urls.clear()
 print("Host startup, slot delivery, heartbeat projection, cursor recovery and OS sensors passed")

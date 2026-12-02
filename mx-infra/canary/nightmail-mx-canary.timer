@@ -1,0 +1,10 @@
+[Unit]
+Description=Check both MX entry addresses every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+AccuracySec=1s
+Unit=nightmail-mx-canary@round.service
+
+[Install]
+WantedBy=timers.target

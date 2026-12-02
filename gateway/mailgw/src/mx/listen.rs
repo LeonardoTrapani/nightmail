@@ -192,8 +192,10 @@ impl Health {
     fn of(server: &Server, stopping: bool) -> Self {
         let healthy = !stopping && server.levers.now().refusal().is_none() && server.ready.ready();
         let probe = server.ready.recording();
+        let applied = server.levers.applied();
         let body = serde_json::json!({
             "ready": healthy,
+            "config_fresh": applied.version.is_some() && !applied.stale,
             "probe_state": probe.map(|p| p.state.as_str()),
             "probe_age_s": probe.map(|p| p.age_s()),
             "probe_ms": probe.map(|p| p.ms),

@@ -62,6 +62,8 @@ export function fingerprint(s: Expected) {
 export function changedSlot(state: ReturnType<typeof inspectSnapshot>, proposed: (string | undefined)[]) {
   const changes = state.hosts.map((host,i) => !host || !proposed[i] || proposed[i] !== host.outputs?.tags?.MxRelease);
   if (!state.hosts.some(Boolean)) return undefined; // first provisioning
+  if (!state.attachments.some(Boolean) && state.hosts.some(h=>!h) &&
+      state.hosts.every((h,i)=>!h || !changes[i])) return undefined; // resume interrupted closed provisioning
   if (changes.every(Boolean)) throw new Error("Refusing a change to both MX slots; roll one at a time");
   const i = changes.indexOf(true);
   if (i < 0) return undefined;
@@ -88,20 +90,24 @@ const canary = readFileSync(new URL("./host/delivery.py", import.meta.url), "utf
 export function drill(stage: string, recipient: string, entry: string) {
   if (!/^[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+$/.test(recipient)) throw new Error("Set the dedicated synthetic drill mailbox");
   const content = JSON.stringify({ schemaVersion: "2.2", description: "Verify one synthetic delivery on this MX instance",
+    parameters:{mode:{type:"String",allowedValues:["peer","prove","check"],default:"peer"}},
     mainSteps: [{ action: "aws:runShellScript", name: "deliver", inputs: { timeoutSeconds: "60",
-      runCommand: [`set -eu\n/usr/bin/python3 -I - '${entry}' '${recipient}' <<'PY'\n${canary}\nPY`] } }] });
+      runCommand: [`set -eu\n/usr/bin/python3 -I - '${entry}' '${recipient}' '{{mode}}' <<'PY'\n${canary}\nPY`] } }] });
   return { content, name: "nightmail-mx-"+stage+"-delivery-"+digest(content).slice(0,16) };
 }
 type Receipt = { Status?: string; ResponseCode?: number; InstanceId?: string; DocumentName?: string;
   ExecutionEndDateTime?: string; StandardOutputContent?: string };
 export function verifyPeer(id: string, doc: string, target: {Target?: {Id?: string}; TargetHealth?: {State?: string}} | undefined,
   receipt: Receipt, now: number, after = 0) {
+  if (target?.Target?.Id !== id || target.TargetHealth?.State !== "healthy") throw new Error("Surviving target is not healthy");
+  verifyDelivery(id,doc,receipt,now,after,15*60000);
+}
+export function verifyDelivery(id:string, doc:string, receipt:Receipt, now:number, after:number, maxAge:number, marker="slot delivery accepted") {
   const ended = Date.parse(receipt.ExecutionEndDateTime ?? "");
   const age = now - ended;
-  if (target?.Target?.Id !== id || target.TargetHealth?.State !== "healthy") throw new Error("Surviving target is not healthy");
   if (receipt.InstanceId !== id || receipt.DocumentName !== doc || receipt.Status !== "Success" || receipt.ResponseCode !== 0 ||
-      receipt.StandardOutputContent?.trim() !== "slot delivery accepted" || !(age >= 0 && age <= 15*60000 && ended >= after))
-    throw new Error("A successful, direct delivery on the current surviving instance within 15 minutes is required");
+      receipt.StandardOutputContent?.trim() !== marker || !(age >= 0 && age <= maxAge && ended >= after))
+    throw new Error("A recent successful, direct delivery on the current instance is required");
 }
 
 // Read the immutable manifest and config using the operator's pre-authenticated registry session.
@@ -115,7 +121,28 @@ export function verifyImage(reference: string, revision: string, inspect = (mode
     throw new Error("MX image must be linux/arm64 with the pinned revision label");
 }
 
+const aws = (...args: string[]) => JSON.parse(execFileSync("aws", [...args,"--region","us-east-2","--output","json","--no-cli-pager"],
+  { encoding:"utf8",timeout:15000 }));
 export const operator = {
+  registrationRelease(rev:string) {
+    if (!git("show",rev+":gateway/mailgw/src/mx/listen.rs").includes('"config_fresh":'))
+      throw new Error("The pinned gateway must report fresh config before target registration");
+  },
+  registration(account:string, id:string, document:string, command:string|undefined) {
+    if (!command || !/^[0-9a-f-]{36}$/i.test(command) || !/^i-[0-9a-f]{17}$/.test(id))
+      throw new Error("A new attachment requires this slot’s readiness command");
+    if (aws("sts","get-caller-identity").Account !== account) throw new Error("Expected credentials for the MX stage account");
+    const receipt = aws("ssm","get-command-invocation","--command-id",command,"--instance-id",id);
+    const boot=/^slot delivery accepted ([0-9a-f]{64})$/.exec(receipt.StandardOutputContent?.trim() ?? "")?.[1];
+    if (!boot) throw new Error("Registration requires a direct proof from this gateway process");
+    const prove=()=>verifyDelivery(id,document,receipt,Date.now(),0,90000,"slot delivery accepted "+boot);
+    prove();
+    const check=aws("ssm","send-command","--document-name",document,"--instance-ids",id,"--parameters","mode=check").Command.CommandId;
+    execFileSync("aws",["ssm","wait","command-executed","--command-id",check,"--instance-id",id,"--region","us-east-2"],{timeout:75000});
+    const current=aws("ssm","get-command-invocation","--command-id",check,"--instance-id",id);
+    verifyDelivery(id,document,current,Date.now(),Date.parse(receipt.ExecutionEndDateTime),15000,"slot ready "+boot);
+    prove();
+  },
   image: verifyImage,
   checkpoint(stack: string, read = (args: string[]) => execFileSync("pulumi", args,
     { encoding: "utf8", maxBuffer: 32*1024*1024 })): Snapshot {
@@ -129,8 +156,6 @@ export const operator = {
   },
   bootstrap(rev: string) { return git("show",rev+":mx-infra/host/cloud-init.sh"); },
   peer(account: string, id: string, group: string, document: string, after?: number) {
-    const aws = (...args: string[]) => JSON.parse(execFileSync("aws", [...args,"--region","us-east-2","--output","json","--no-cli-pager"],
-      { encoding: "utf8" }));
     if (aws("sts","get-caller-identity").Account !== account) throw new Error("Expected credentials for the MX stage account");
     const command = process.env.MX_DELIVERY_COMMAND;
     if (!command || !/^[0-9a-f-]{36}$/i.test(command)) throw new Error("Supply the surviving slot's MX_DELIVERY_COMMAND receipt");

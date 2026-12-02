@@ -4,7 +4,7 @@ import { Validator } from "jsonschema";
 import { render as velocity } from "velocityjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyImage, verifyPeer, type MergePins, type Slot, type Snapshot } from "./rollout";
+import { changedSlot, drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyImage, verifyPeer, verifyDelivery, type MergePins, type Slot, type Snapshot } from "./rollout";
 import { lifecycleRules, copiedMailExpiryRules } from "../api/src/mail-controls";
 import { verifyRetention } from "./staging";
 import * as p from "@pulumi/pulumi";
@@ -78,7 +78,14 @@ const live: Snapshot = {version:3, deployment:{resources:[
   ...["a","b"].flatMap(z => ["aws:ec2/instance:Instance","aws:lb/targetGroupAttachment:TargetGroupAttachment"].map(type =>
     ({type, urn:"::mx-"+z, id:"id-"+z, protect:true, outputs:{tags:{MxRelease:"old",MxLogApi:"abcdefghij"}}}))) ]}};
 const template = readFileSync(new URL("./host/cloud-init.sh", import.meta.url),"utf8").trimEnd();
+const checkedRegistrations:string[]=[];
 const io = {
+  registrationRelease:(rev:string)=>assert.match(rev,/^[0-9a-f]{40}$/),
+  registration:(accountId:string,id:string,doc:string,cmd:string|undefined)=>{
+    assert.equal(accountId,account); assert.equal(doc,receiptDoc);
+    assert.equal(cmd,"receipt-"+id);
+    checkedRegistrations.push(id);
+  },
   checkpoint: (name: string) => operator.checkpoint(name, args => {
     assert.deepEqual(args,["stack","export","--stack",stage,"--non-interactive"],"self-managed checkpoint selection");
     return JSON.stringify(empty);
@@ -98,6 +105,11 @@ const io = {
 };
 const protectedNames: string[] = [];
 const registrations: string[] = [];
+delete process.env.MX_DETACH_SLOT;
+process.env.MX_REGISTER_A="receipt-mx-a";
+process.env.MX_REGISTER_B="receipt-mx-b";
+const closed = enabled && !incident && stage==="production";
+if (closed) { delete process.env.MX_REGISTER_A; delete process.env.MX_REGISTER_B; }
 const auditTime = "2026-01-02T03:04:05.000Z";
 const receiptDoc = drill(stage,cfg.drillRecipient,cfg.entryName).name;
 await p.runtime.runInPulumiStack(async () => {
@@ -110,6 +122,15 @@ await p.runtime.runInPulumiStack(async () => {
         "checkpoint recovery audit before host or attachment changes");
     }
     if (args.type.startsWith("aws:")) registrations.push(args.name);
+    if (args.type==="aws:lb/targetGroupAttachment:TargetGroupAttachment") {
+      const hooks=args.opts.hooks;
+      assert.ok(hooks?.beforeCreate?.length===1 && hooks.beforeUpdate?.[0]===hooks.beforeCreate[0]);
+      const hook=hooks.beforeCreate[0]; assert.equal(typeof hook,"function");
+      (hook as p.ResourceHookFunction)({newInputs:{targetId:args.name},name:args.name,type:args.type,id:"",urn:""});
+      if (args.opts.protect) protectedNames.push(args.type+"::"+args.name);
+      // In-process mocks do not implement the engine's callback API; execute the actual bound hook above.
+      return {props:args.props,opts:{...args.opts,hooks:undefined}};
+    }
     if (args.opts.protect) protectedNames.push(args.type+"::"+args.name);
     return undefined;
   });
@@ -144,6 +165,9 @@ await p.runtime.runInPulumiStack(async () => {
       addRecord();
       await assert.rejects(() => build(fixedIO,"a"),/pending recovery record already exists/);
       previous.deployment.resources!.pop();
+      // The selected slot was already detached. Audit changes only its recovery record,
+      // even if the shell retains an earlier registration command.
+      previous.deployment.resources=previous.deployment.resources!.filter(r=>r!==saved.attachments[0]);
       return outputs(await build(fixedIO,"a"));
     }
     if (incident === "a" || incident === "b") {
@@ -300,7 +324,7 @@ if (enabled) {
 if (incident) {
   for (const z of ["a","b"])
     for (const type of ["aws:ec2/instance:Instance","aws:lb/targetGroupAttachment:TargetGroupAttachment"])
-      assert.equal(protectedNames.includes(type+"::mx-"+z),z !== incident, type+" protection for "+z);
+      assert.equal(protectedNames.includes(type+"::mx-"+z),z !== incident && !(incident==="audit" && z==="a" && type.includes("targetGroupAttachment")), type+" protection for "+z);
   const [document] = all("aws:ssm/document:Document");
   const tags = document.tags;
   if (incident === "a" || incident === "b") {
@@ -309,7 +333,10 @@ if (incident) {
     assert.equal(tags.MxRecoveryPending,"true");
   } else assert.deepEqual(tags,{MxRecoverySlot:"a",MxRecoveryTime:auditTime,MxRecoveryPending:String(incident !== "proven"),
     MxRecoveryRelease:fingerprint({...slots[0],ami:incident === "audit" ? "ami-"+"3".repeat(17) : slots[0].ami,userData:slots[0].revision})});
-  if (incident === "audit") assert.ok(amiReads.includes("ami-"+"3".repeat(17)));
+  if (incident === "audit") {
+    assert.ok(amiReads.includes("ami-"+"3".repeat(17)));
+    assert.deepEqual(checkedRegistrations,["mx-b"],"audit preserves the absent target");
+  }
 } else if (!enabled) {
   assert.deepEqual(amiReads,[]);
   assert.equal(resources.filter(r => r.type.startsWith("aws:")).length, 0);
@@ -338,7 +365,8 @@ if (incident) {
     assert.equal(h.metadataOptions.httpProtocolIpv6, "disabled");
   }
   const ids = all("aws:lb/targetGroupAttachment:TargetGroupAttachment").map(a => a.targetId);
-  assert.equal(new Set(ids).size, 2);
+  assert.equal(new Set(ids).size, closed ? 0 : 2);
+  assert.deepEqual(checkedRegistrations.sort(),closed ? [] : ["mx-a","mx-b"]);
   for (const [i,z] of ["a","b"].entries()) {
     const host = hosts.find(h => h.tags.Name.endsWith("-"+z));
     assert.equal(host.ami, slots[i].ami);
@@ -350,7 +378,7 @@ if (incident) {
     assert.ok(host.userData.includes("private-logs-id.execute-api.us-east-2.amazonaws.com/live/"+z));
     assert.equal(host.tags.MxRelease, fingerprint({ami:host.ami, instanceType:host.instanceType, userData:host.userData}));
     for (const type of ["aws:ec2/instance:Instance","aws:lb/targetGroupAttachment:TargetGroupAttachment"])
-      assert.ok(protectedNames.includes(type+"::mx-"+z));
+      assert.equal(protectedNames.includes(type+"::mx-"+z),!closed || type==="aws:ec2/instance:Instance");
     const statements = all("aws:iam/rolePolicy:RolePolicy").filter(r => r.role === "gateway-"+z)
       .flatMap(r => JSON.parse(r.policy).Statement);
     const pull = statements.filter(s => String(s.Action).includes("ecr:"));
@@ -517,6 +545,10 @@ for (const deployment of [null, [], "bad", {resources:null}, {resources:{}}, {re
   {pending_operations:{}},{pending_operations:[{}]},{resources:[{type:"aws:example",urn:5}]}]) {
   assert.throws(() => inspectSnapshot({version:3,deployment} as Snapshot),/checkpoint/);
 }
+const interrupted=inspectSnapshot(empty);
+interrupted.hosts[0]={type:"aws:ec2/instance:Instance",urn:"::mx-a",id:"a",protect:true,outputs:{tags:{MxRelease:"same"}}};
+assert.equal(changedSlot(interrupted,["same","next"]),undefined);
+assert.throws(()=>changedSlot(interrupted,["different","next"]),/both MX slots/);
 const state = inspectSnapshot(live);
 assert.throws(() => inspectSnapshot({...live,deployment:{...live.deployment,pending_operations:[{}]}}));
 assert.throws(() => maintenance(state, undefined, 1), /Arm/);
@@ -532,6 +564,10 @@ const receipt = {ResponseCode:0, Status:"Success", InstanceId:"id-a", DocumentNa
   ExecutionEndDateTime:new Date(now-15*60000).toISOString(), StandardOutputContent:"slot delivery accepted\n"};
 const target = {Target:{Id:"id-a"},TargetHealth:{State:"healthy"}};
 verifyPeer("id-a",doc,target,receipt,now);
+for (const age of [0,90000,90001]) {
+  const check=()=>verifyDelivery("id-a",doc,{...receipt,ExecutionEndDateTime:new Date(now-age).toISOString()},now,0,90000);
+  if (age<=90000) check(); else assert.throws(check,/direct delivery/);
+}
 assert.throws(() => verifyPeer("id-a",doc,target,receipt,now,now-1000), /direct delivery/);
 for (const change of [{InstanceId:"id-b"},{DocumentName:"another"},{Status:"Failed"},{ResponseCode:1},
   {StandardOutputContent:""},{ExecutionEndDateTime:new Date(now+1).toISOString()},{ExecutionEndDateTime:new Date(now-15*60000-1).toISOString()}])

@@ -54,7 +54,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       throw new Error("Both slots must use the same image digest for a revision");
   }
   // A first apply may have checkpointed the network before creating either gateway.
-  const firstHosts = !state.hosts.some(Boolean);
+  const firstHosts = !state.attachments.some(Boolean) && state.hosts.some(h=>!h);
   if (stage === "production" && firstHosts && slots[0].revision !== slots[1].revision)
     throw new Error("Start both production slots on the same release");
   sameArtifact(slots[0],slots[1]);
@@ -81,6 +81,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   const releases = slots.map(release);
   const fingerprints = releases.map(r => r.logId ? fingerprint(r.render(r.logId)) : undefined);
   const changed = changedSlot(state, fingerprints);
+  for (const [i,slot] of slots.entries()) if (!state.hosts[i] || changed===i) io.registrationRelease(slot.revision);
   // Inspect only a new or changing pin: a temporarily unavailable peer artifact must not prevent its recovery.
   const checkImages = firstHosts ? [...slots] : changed === undefined ? [] : [slots[changed]];
   const selected = cfg.get("maintenanceSlot");
@@ -88,7 +89,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
     throw new Error("Name only one slot for MX recovery");
   const auditOnly = process.env.MX_RECOVERY_AUDIT === "1";
   if (auditOnly && (!recovery || selected !== undefined || changed !== undefined ||
-      !state.hosts.every(h => h?.id && h.protect) || !state.attachments.every(a => a?.id && a.protect)))
+      !state.hosts.every(h => h?.id && h.protect) || !state.attachments.every((a,i) => a ? a.id && a.protect : recovery === (i ? "b" : "a"))))
     throw new Error("Audit-only recovery requires two unchanged, protected slots and no maintenance selection");
   const slotIndex = maintenance(state, recovery ?? selected, changed);
   const armed = auditOnly ? undefined : slotIndex;
@@ -114,7 +115,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       if (!audit?.pending || audit.release !== bound)
         throw new Error("Recovery requires a previous pending record for this slot and intended release");
       // Pulumi can replace an unprotected resource even when its inputs have not changed.
-      const fullyProtected = state.hosts[slotIndex!]?.protect && state.attachments[slotIndex!]?.protect;
+      const fullyProtected = state.hosts[slotIndex!]?.protect && (!state.attachments[slotIndex!] || state.attachments[slotIndex!]!.protect);
       if (!fullyProtected && fingerprints[slotIndex!] !== audit.release)
         throw new Error(`Recovery slot ${recovery} is unlocked; propose the release in its previous pending record`);
       audit = {...audit,time:new Date().toISOString()};
@@ -146,7 +147,18 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   for (const id of amis) await verifyAmi(id);
   if (stage === "production") await productionRetention(slots.map(s => s.bucket));
   if (recovery !== undefined && !auditOnly) await p.log.warn(`MX recovery: slot ${recovery} unlocked without a delivery receipt`);
-  return p.all(create(slots, proof, subscriber, email, sources, releases, armed, audit));
+  // First apply and replacement provision hosts without putting them into rotation.
+  const detach = process.env.MX_DETACH_SLOT;
+  if (detach !== undefined && (selected !== detach || recovery || changed !== undefined ||
+      state.attachments[armed!]?.protect || !state.attachments[armed!]?.id))
+    throw new Error("A detach requires an unchanged slot unlocked in a preceding update");
+  const attach = state.attachments.map((a,i) => {
+    if (auditOnly) return !!a?.id;
+    const register = process.env[i ? "MX_REGISTER_B" : "MX_REGISTER_A"];
+    if (detach && armed === i && register) throw new Error("Cannot attach and detach the same slot");
+    return !(detach && armed === i) && (!!(a?.id && changed !== i) || !!register);
+  });
+  return p.all(create(slots, proof, subscriber, email, sources, releases, attach, io.registration, armed, audit));
 }
 
 async function verifyAmi(id: string) {
@@ -166,7 +178,7 @@ async function verifyAmi(id: string) {
 }
 
 function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL, email: string, sources: string[],
-  releases: {logId?: string; render: (api: string) => {ami: string; instanceType: string; userData: string}}[], armed?: number,
+  releases: {logId?: string; render: (api: string) => {ami: string; instanceType: string; userData: string}}[], attach:boolean[], registration:typeof operator.registration, armed?: number,
   audit?: ReturnType<typeof inspectSnapshot>["lastRecovery"]) {
   const delivery = new aws.ssm.Document("slot-delivery", { name: proof.name, documentType: "Command", content: proof.content,
     tags: audit ? {MxRecoverySlot:audit.slot,MxRecoveryRelease:audit.release,MxRecoveryTime:audit.time,MxRecoveryPending:String(audit.pending)} : undefined });
@@ -247,7 +259,10 @@ function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL,
       tags: { Name: `nightmail-mx-${stage}-${z.zone}`, MxRelease: desired.apply(fingerprint), MxLogApi: logId },
     }, { deleteBeforeReplace: true, replaceOnChanges: ["tags.MxRelease"],
       protect: armed !== i, dependsOn: [delivery, z.privateRoute, ...egress, keyAccess, ...storage, logs.ready] });
-    new aws.lb.TargetGroupAttachment("mx-"+z.zone, { targetGroupArn: tg.arn, targetId: host.id, port: 25 }, { dependsOn: [delivery, listener], protect: armed !== i });
+    // Check at the actual provider operation, including an engine-requested replacement, never just at preview.
+    const ready: p.ResourceHookFunction = ({newInputs}) => registration(accounts[stage],newInputs?.targetId,proof.name,
+      process.env[i ? "MX_REGISTER_B" : "MX_REGISTER_A"]);
+    if (attach[i]) new aws.lb.TargetGroupAttachment("mx-"+z.zone, { targetGroupArn: tg.arn, targetId: host.id, port: 25 }, { dependsOn: [delivery, listener], protect: armed !== i, hooks:{beforeCreate:[ready],beforeUpdate:[ready]} });
     return host;
   });
   const { sampler, topic } = sampleTargets(stage, subscriber, hosts, tg);

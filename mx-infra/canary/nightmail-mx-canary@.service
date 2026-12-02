@@ -1,0 +1,21 @@
+[Unit]
+Description=Nightmail outside MX canary (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -IB /opt/nightmail/mx-infra/canary/probe.py %i
+User=nightmail-canary
+Group=nightmail-canary
+StateDirectory=nightmail-mx-canary
+StateDirectoryMode=0700
+Environment=CANARY_DB=/var/lib/nightmail-mx-canary/evidence.sqlite
+EnvironmentFile=/etc/nightmail-mx-canary.env
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
