@@ -86,8 +86,9 @@ macro_rules! visible_email {
 }
 
 /// The key, its charge and, for a working key no approval stands behind, the email: credentialCtes and apiKeyRow of
-/// api/src/auth/keys.ts. Parameters: the minute budget, the key's hash, this process's clock, the email's ID. The final
-/// query must not name `touched`.
+/// api/src/auth/keys.ts. A key made for a sender is TypeScript's to answer: this statement reads no email for it, and
+/// unlike an approval's key it is not charged either, because TypeScript charges the request itself. Parameters: the
+/// minute budget, the key's hash, this process's clock, the email's ID. The final query must not name `touched`.
 pub static KEY_GET_EMAIL: Statement = Statement {
     name: "key_get_email",
     params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT],
@@ -95,12 +96,12 @@ pub static KEY_GET_EMAIL: Statement = Statement {
         r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
 credential AS MATERIALIZED (
   SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
-    k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+    k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
   AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
       (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
   FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
   WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
-      SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended
+      SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended AND credential.sender_id IS NULL
     ), budget_charge AS (
       INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
       SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
@@ -123,13 +124,13 @@ credential AS MATERIALIZED (
         AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
     )
 "#,
-        r#"SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.agent_setup,
+        r#"SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.sender_id, credential.agent_setup,
   credential.expires_at, credential.revoked_at, credential.revoked_via, credential.ended, credential.max_requests, budget.used, mail.*
 FROM credential LEFT JOIN budget ON true
 LEFT JOIN LATERAL (
 "#,
         visible_email!(
-            "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL\n    AND ",
+            "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL AND credential.sender_id IS NULL\n    AND ",
             "credential.workspace_id",
             "$4",
             "credential.permissions",
@@ -209,12 +210,14 @@ fn fixture_sql(file: &'static str) -> &'static str {
 /// has them, so the row says why a key did not work), then principal as TypeScript's one-statement path names it.
 ///
 /// No admission without a working key no approval stands behind: chargeable holds a row only for a key that has not
-/// ended and has no grant (the CASE decides that before the idempotency gate is asked). budget_charge and budget read
-/// chargeable alone, and touched joins budget, so for an ended or grant-backed key nothing is charged or touched, and
-/// principal's used is NULL. The fixture's state CTE answers a NULL used with {busy} before it would call
-/// send_admission, raw_submitted keeps only a decision that says allowed, and every write after it (the email row, links,
-/// tokens) reads raw_submitted: so nothing is claimed, decided or written. The 5 s lock deadline is the first CTE, which
-/// the key lookup selects from, transaction-local to the statement's own implicit transaction.
+/// ended, has no grant and was not made for a sender (the CASE decides that before the idempotency gate is asked).
+/// budget_charge and budget read chargeable alone, and touched joins budget, so for an ended, grant-backed or sender's
+/// key nothing is charged or touched, and principal's used is NULL. The fixture's state CTE answers a NULL used with
+/// {busy} before it would call send_admission, raw_submitted keeps only a decision that says allowed, and every write
+/// after it (the email row, links, tokens) reads raw_submitted: so nothing is claimed, decided or written. A key made
+/// for a sender is TypeScript's to answer: S1 writes nothing for it, as for an approval's key, and routes.rs passes the
+/// request through. The 5 s lock deadline is the first CTE, which the key lookup selects from, transaction-local to the
+/// statement's own implicit transaction.
 macro_rules! send_head {
     ($gate:literal, $clock:literal) => {
         concat!(
@@ -222,7 +225,7 @@ macro_rules! send_head {
   WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
   credential AS MATERIALIZED (
   SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
-    k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+    k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
   AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
       (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
   FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
@@ -259,7 +262,7 @@ macro_rules! send_head {
 }
 
 /// S1's final SELECT: the key's facts, its charge, the decision and the recipients refused. It never names touched.
-const SEND_FINAL: &str = "  SELECT k.workspace_id, k.permissions, k.domains, k.grant_id, k.agent_setup, k.expires_at, k.revoked_at, k.revoked_via, k.ended,
+const SEND_FINAL: &str = "  SELECT k.workspace_id, k.permissions, k.domains, k.grant_id, k.sender_id, k.agent_setup, k.expires_at, k.revoked_at, k.revoked_via, k.ended,
     k.max_requests, k.used, k.s, (SELECT jsonb_agg(to_jsonb(i)) FROM ineligible i) AS ineligible
   FROM state k";
 
@@ -283,7 +286,7 @@ fn send_statement(
 /// policy, $13 the claim, $14 simulated, $15 the status, $16 scheduled_at (NULL).
 pub static SEND_KEY: LazyLock<Statement> = LazyLock::new(|| {
     let head = send_head!(
-        "CASE WHEN credential.ended OR credential.grant_id IS NOT NULL THEN false
+        "CASE WHEN credential.ended OR credential.grant_id IS NOT NULL OR credential.sender_id IS NOT NULL THEN false
         WHEN NOT (credential.permissions ?| ARRAY['manage','send']) THEN true
         ELSE idempotency_admits(credential.workspace_id, credential.id, $3, $4) END",
         "$5"
@@ -312,7 +315,10 @@ const SEND_KEY_PARAMS: &[Type] = &[
 /// S1 without one: $1 the minute budget, $2 the key's hash, $3 the clock, $4 rows, $5 the policy, $6 simulated, $7 the
 /// status, $8 scheduled_at (NULL).
 pub static SEND_NOKEY: LazyLock<Statement> = LazyLock::new(|| {
-    let head = send_head!("NOT credential.ended AND credential.grant_id IS NULL", "$3");
+    let head = send_head!(
+        "NOT credential.ended AND credential.grant_id IS NULL AND credential.sender_id IS NULL",
+        "$3"
+    );
     send_statement("send_nokey", head, SEND_NOKEY_FIXTURE, SEND_NOKEY_PARAMS)
 });
 const SEND_NOKEY_PARAMS: &[Type] = &[
@@ -708,6 +714,7 @@ fn key_columns(row: &Row, mail: Found) -> Result<KeyRow, Failure> {
         permissions: list(row, "permissions")?,
         domains: list(row, "domains")?,
         grant_id: column(row, "grant_id")?,
+        sender_id: column(row, "sender_id")?,
         agent_setup: column(row, "agent_setup")?,
         expires_at: column(row, "expires_at")?,
         revoked_at: column(row, "revoked_at")?,
@@ -1199,8 +1206,9 @@ pub(crate) mod tests {
     /// real-database proof is the acceptance test).
     #[test]
     fn s1_is_the_generated_admission_behind_a_head_that_admits_only_working_keys() {
-        let key_gate = "CASE WHEN credential.ended OR credential.grant_id IS NOT NULL THEN false\n        WHEN NOT (credential.permissions ?| ARRAY['manage','send']) THEN true\n        ELSE idempotency_admits(credential.workspace_id, credential.id, $3, $4) END";
-        let nokey_gate = "NOT credential.ended AND credential.grant_id IS NULL";
+        let key_gate = "CASE WHEN credential.ended OR credential.grant_id IS NOT NULL OR credential.sender_id IS NOT NULL THEN false\n        WHEN NOT (credential.permissions ?| ARRAY['manage','send']) THEN true\n        ELSE idempotency_admits(credential.workspace_id, credential.id, $3, $4) END";
+        let nokey_gate =
+            "NOT credential.ended AND credential.grant_id IS NULL AND credential.sender_id IS NULL";
         for (statement, file, gate, clock, admission) in [
             (&*SEND_KEY, SEND_KEY_FIXTURE, key_gate, "$5", "$12::jsonb"),
             (
@@ -1291,6 +1299,31 @@ pub(crate) mod tests {
                 statement.sql.matches("UPDATE ").count(),
                 2,
                 "the budget's upsert and touched"
+            );
+        }
+        // A sender's key is TypeScript's: getEmail's charge and email gates exclude it as S1's do, and every key
+        // statement returns whether the key was made for one.
+        assert_eq!(
+            between(
+                KEY_GET_EMAIL.sql,
+                "SELECT workspace_id, key_id, max_requests FROM credential WHERE ",
+                "\n    ), budget_charge"
+            ),
+            "NOT credential.ended AND credential.sender_id IS NULL"
+        );
+        assert!(KEY_GET_EMAIL.sql.contains(
+            "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL AND credential.sender_id IS NULL\n    AND "
+        ));
+        assert!(
+            KEY_GET_EMAIL
+                .sql
+                .contains("credential.grant_id, credential.sender_id, credential.agent_setup")
+        );
+        for statement in [&*SEND_KEY, &*SEND_NOKEY] {
+            assert!(
+                statement
+                    .sql
+                    .contains("k.grant_id, k.sender_id, k.agent_setup")
             );
         }
     }

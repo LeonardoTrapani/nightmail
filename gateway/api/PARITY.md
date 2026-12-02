@@ -38,9 +38,10 @@ A batch body over 65,536 bytes passes through.
 
 sendEmail, where this server owns it, differs from TypeScript's general path in four stated ways, accepted for the
 self-hosted simulated mode only:
-- The one pass-through after a database call: a key an approval (an MCP grant) made. The one statement charges, claims
-  and writes nothing for it, and the request then passes through with the body already read. Never on an error, a
-  timeout or a lost connection, which are answered here.
+- The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
+  the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
+  through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
+  request passes through. Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
   process answers before it has loaded the large hygiene lists.

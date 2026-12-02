@@ -62,6 +62,7 @@ fn s1(
         ),
         ("s", Type::JSONB, decision.and_then(jsonb)),
         ("ineligible", Type::JSONB, ineligible.and_then(jsonb)),
+        ("sender_id", Type::TEXT, None),
     ]
 }
 
@@ -512,6 +513,33 @@ async fn each_refusal_of_this_mode_is_typescripts_and_nothing_wakes() {
             Some("send_email=on"),
         ),
         (
+            r#"{"allowed":false,"billing":null,"code":"SENDER_DOMAIN_NOT_ASSIGNED","item":0,"owner":"snd_a1","sender":null}"#,
+            403,
+            "SENDER_DOMAIN_NOT_ASSIGNED",
+            "This domain is assigned to sender snd_a1: send as that sender (senderId, or a key made for it).",
+            false,
+            r#","field":"from""#,
+            None,
+        ),
+        (
+            r#"{"allowed":false,"billing":null,"code":"SENDER_DOMAIN_NOT_ASSIGNED","item":0,"owner":null,"sender":"snd_b2"}"#,
+            403,
+            "SENDER_DOMAIN_NOT_ASSIGNED",
+            "This domain isn't assigned to sender snd_b2: it sends only from its own domains (updateSender domains).",
+            false,
+            r#","field":"from""#,
+            None,
+        ),
+        (
+            r#"{"allowed":false,"billing":null,"code":"SENDER_DOMAIN_NOT_ASSIGNED","item":0,"owner":null,"sender":null}"#,
+            403,
+            "SENDER_DOMAIN_NOT_ASSIGNED",
+            "This domain isn’t assigned to a sender.",
+            false,
+            r#","field":"from""#,
+            None,
+        ),
+        (
             r#"{"allowed":false,"code":"ENCODED_MESSAGE_TOO_LARGE","item":0}"#,
             413,
             "ENCODED_MESSAGE_TOO_LARGE",
@@ -541,6 +569,15 @@ async fn each_refusal_of_this_mode_is_typescripts_and_nothing_wakes() {
         // Known to TypeScript, unreachable in this mode: not reproduced, answered as an unexpected failure.
         (
             r#"{"allowed":false,"code":"SES_SETUP_REQUIRED","item":0}"#,
+            500,
+            "INTERNAL_ERROR",
+            internal,
+            false,
+            "",
+            None,
+        ),
+        (
+            r#"{"allowed":false,"code":"SENDER_PAUSED","item":0,"sender":"snd_c3"}"#,
             500,
             "INTERNAL_ERROR",
             internal,
@@ -670,6 +707,61 @@ async fn a_key_an_approval_made_passes_through_with_its_body_after_one_statement
         1,
         "its 401 counted as any relayed one"
     );
+}
+
+#[tokio::test]
+async fn a_key_made_for_a_sender_passes_through_with_its_body_after_one_statement() {
+    let mut cells = s1(r#"["manage"]"#, None, None, None);
+    cells[13].2 = text("snd_1");
+    let mut server = server(vec![row(vec![cells])]).await;
+    let request = post(BODY, Some("k1"));
+    let answer = exchange(server.address, &request).await;
+    assert!(
+        answer.starts_with("HTTP/1.1 401 ") && answer.ends_with("upstream"),
+        "TypeScript's answer"
+    );
+    sent_as(&SEND_KEY, &server.statements.recv().await.unwrap());
+    let seen = server.upstream.recv().await.unwrap();
+    assert!(seen.ends_with(BODY));
+    assert_eq!(
+        seen,
+        as_passed_through(&request).await,
+        "the bytes TypeScript gets without this server"
+    );
+    quiet(&mut server).await;
+    assert!(
+        server.owned.health.counted().is_empty(),
+        "TypeScript's answer, not this server's"
+    );
+    assert_eq!(
+        server.owned.failures.count(&digest("127.0.0.1")),
+        1,
+        "its 401 counted as any relayed one"
+    );
+}
+
+#[tokio::test]
+async fn a_senders_key_that_has_ended_is_refused_here() {
+    let mut cells = s1(r#"["manage"]"#, None, None, None);
+    cells[6].2 = text("2026-11-29 14:30:12.9996+00");
+    cells[7].2 = text("dashboard");
+    cells[8].2 = Some(vec![1]);
+    cells[13].2 = text("snd_1");
+    let mut server = server(vec![row(vec![cells])]).await;
+    let answer = exchange(server.address, &post(BODY, Some("k1"))).await;
+    let (status, head, body) = read(&answer);
+    let message = "This key was revoked on 2026-11-29 at 14:30:12 UTC from the dashboard; use another key, or create one in the dashboard under API keys → Create key.";
+    let extra = r#","details":[{"revokedAt":"2026-11-29T14:30:12.999Z"}]"#;
+    assert_eq!(
+        (status, body),
+        (
+            401,
+            envelope(head, "KEY_REVOKED", message, false, extra).as_str()
+        )
+    );
+    assert!(!admit_timed(head));
+    sent_as(&SEND_KEY, &server.statements.recv().await.unwrap());
+    quiet(&mut server).await;
 }
 
 #[tokio::test]

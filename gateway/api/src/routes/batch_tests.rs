@@ -78,6 +78,7 @@ fn s1(used: Option<i32>, decision: Option<&str>, ineligible: Option<&str>) -> Ce
         ),
         ("s", Type::JSONB, decision.and_then(jsonb)),
         ("ineligible", Type::JSONB, ineligible.and_then(jsonb)),
+        ("sender_id", Type::TEXT, None),
     ]
 }
 
@@ -284,6 +285,15 @@ async fn a_refusal_names_its_item_and_a_batch_wide_one_names_none() {
             Some("send_email=on"),
         ),
         (
+            r#"{"allowed":false,"billing":null,"code":"SENDER_DOMAIN_NOT_ASSIGNED","item":2,"owner":"snd_a1","sender":null}"#,
+            403,
+            "SENDER_DOMAIN_NOT_ASSIGNED",
+            "This domain is assigned to sender snd_a1: send as that sender (senderId, or a key made for it).",
+            false,
+            r#","field":"emails.2.from""#.to_owned(),
+            None,
+        ),
+        (
             r#"{"allowed":false,"code":"REGION_NOT_CONFIGURED","item":1}"#,
             422,
             "REGION_NOT_CONFIGURED",
@@ -486,6 +496,18 @@ async fn what_this_server_does_not_answer_reaches_the_upstream_as_it_came() {
     );
     assert!(seen.ends_with(&batch(3)));
     quiet(&mut off).await;
+    // A key made for a child sender: the same one statement, and the same bytes TypeScript gets without this server.
+    let mut cells = s1(None, None, None);
+    cells[13].2 = text("snd_1");
+    let mut sender = server(vec![row(vec![cells])]).await;
+    assert!(
+        exchange(sender.address, &request)
+            .await
+            .ends_with("upstream")
+    );
+    sent_as(&SEND_KEY, &sender.statements.recv().await.unwrap());
+    assert_eq!(sender.upstream.recv().await.unwrap(), seen);
+    quiet(&mut sender).await;
     // Bodies and heads this server does not own.
     let mut relay = server(vec![]).await;
     let items_101 = batch(101);

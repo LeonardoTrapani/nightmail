@@ -94,8 +94,8 @@ fn truthiness_is_javascripts() {
     }
 }
 
-/// The row reading order of the contract: an ended key before a grant, a grant before the charge, the charge before the
-/// permission, the permission before the decision.
+/// The row reading order of the contract: an ended key before a sender, a sender before a grant, a grant before the
+/// charge, the charge before the permission, the permission before the decision.
 #[test]
 fn the_row_is_read_in_the_contracts_order() {
     let send = owned(BODY, Some("k1"));
@@ -126,6 +126,30 @@ fn the_row_is_read_in_the_contracts_order() {
     assert_eq!(
         refused(read(row(ended, Some(allowed.clone())), &send, "e", 0)),
         (401, "AUTH_INVALID")
+    );
+    let mut ended_sender = key(&["manage"]);
+    (ended_sender.ended, ended_sender.sender_id) = (true, Some("snd_1".into()));
+    ended_sender.expires_at = Some("2026-01-01 00:00:00+00".into());
+    assert_eq!(
+        refused(read(
+            row(ended_sender, Some(allowed.clone())),
+            &send,
+            "e",
+            0
+        )),
+        (401, "AUTH_INVALID")
+    );
+    let mut sender = key(&["manage"]);
+    sender.sender_id = Some("snd_1".into());
+    assert_eq!(
+        read(row(sender, Some(allowed.clone())), &send, "e", 0),
+        Read::Sender
+    );
+    let mut sender_grant = key(&["manage"]);
+    (sender_grant.sender_id, sender_grant.grant_id) = (Some("snd_1".into()), Some("g".into()));
+    assert_eq!(
+        read(row(sender_grant, Some(allowed.clone())), &send, "e", 0),
+        Read::Sender
     );
     let mut grant = key(&["manage"]);
     (grant.grant_id, grant.used) = (Some("g".into()), None);
@@ -226,7 +250,57 @@ fn a_database_code_reaches_a_log_line_only_as_a_refusal_code() {
             Some("REGION_NOT_CONFIGURED".to_owned())
         ))
     );
+    // SENDER_DOMAIN_NOT_ASSIGNED: the three answers admission.ts gives, in its words.
+    let not_assigned = |decision: Value| {
+        let (failure, note) = refusal(decision.as_object().unwrap(), true, 3);
+        assert_eq!(
+            (failure.status.as_u16(), failure.code, failure.retryable),
+            (403, "SENDER_DOMAIN_NOT_ASSIGNED", false)
+        );
+        assert_eq!((failure.field, failure.item), (Some("from"), Some(1)));
+        assert!(failure.required.is_none());
+        assert_eq!(note, None);
+        failure.message
+    };
+    let decision = json!({"allowed": false, "code": "SENDER_DOMAIN_NOT_ASSIGNED", "item": 1, "owner": "snd_owner", "sender": null});
+    assert_eq!(
+        not_assigned(decision),
+        "This domain is assigned to sender snd_owner: send as that sender (senderId, or a key made for it)."
+    );
+    let decision = json!({"allowed": false, "code": "SENDER_DOMAIN_NOT_ASSIGNED", "item": 1, "owner": "", "sender": "snd_child"});
+    assert_eq!(
+        not_assigned(decision),
+        "This domain isn't assigned to sender snd_child: it sends only from its own domains (updateSender domains)."
+    );
+    let decision = json!({"allowed": false, "code": "SENDER_DOMAIN_NOT_ASSIGNED", "item": 1, "owner": null, "sender": null});
+    assert_eq!(
+        not_assigned(decision),
+        "This domain isn’t assigned to a sender."
+    );
+    // A sender paused is TypeScript's to answer: this mode does not reach it, and answers 500 naming the code.
+    let decision = json!({"allowed": false, "code": "SENDER_PAUSED", "sender": "snd_1"});
+    let (failure, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(failure, Failure::internal());
+    assert_eq!(
+        note,
+        Some((
+            "ADMISSION_REFUSAL_UNREPRODUCED",
+            Some("SENDER_PAUSED".to_owned())
+        ))
+    );
     let decision = json!({"allowed": false, "code": nasty});
     let (_, note) = refusal(decision.as_object().unwrap(), true, 3);
     assert_eq!(note, Some(("ADMISSION_REFUSAL_UNKNOWN", None)));
+}
+
+#[test]
+fn the_sender_codes_are_ones_typescript_answers() {
+    for code in [
+        "SENDER_NOT_FOUND",
+        "SENDER_PAUSED",
+        "SENDER_DOMAIN_NOT_ASSIGNED",
+        "SENDER_LIMIT_REACHED",
+    ] {
+        assert!(TYPESCRIPT_REFUSALS.contains(&code), "{code}");
+    }
 }

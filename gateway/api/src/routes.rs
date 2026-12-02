@@ -252,37 +252,42 @@ async fn guarded(
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
     };
-    let Guard { peer_hash, .. } = guard;
     let request_id = RequestId::new();
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
     let answer = {
-        let owned = owned.clone();
+        let (owned, peer_hash) = (owned.clone(), guard.peer_hash.clone());
         async move {
             let Target { id, key_hash } = target;
-            let outcome = emails::get_email(&owned.db, &owned.settings, &key_hash, &id).await;
-            let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
-            if unauthorized && verdict == Verdict::Counted {
-                owned.failures.failed((owned.clock)(), &peer_hash);
+            match emails::get_email(&owned.db, &owned.settings, &key_hash, &id).await {
+                // Nothing was charged, touched or read for it: TypeScript answers the request.
+                emails::Read::Sender => None,
+                emails::Read::Answered(outcome) => {
+                    let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
+                    if unauthorized && verdict == Verdict::Counted {
+                        owned.failures.failed((owned.clock)(), &peer_hash);
+                    }
+                    Some(finish(
+                        &GET_EMAIL_ANSWERS,
+                        &request_id,
+                        started,
+                        Some(outcome),
+                        &owned.health,
+                    ))
+                }
             }
-            finish(
-                &GET_EMAIL_ANSWERS,
-                &request_id,
-                started,
-                Some(outcome),
-                &owned.health,
-            )
         }
     };
-    let answered = tokio::spawn(answer).await;
-    answered.unwrap_or_else(|_| {
-        finish(
+    match tokio::spawn(answer).await {
+        Ok(Some(response)) => response,
+        Ok(None) => pass_through(proxy, owned, peer, &guard, request).await,
+        Err(_) => finish(
             &GET_EMAIL_ANSWERS,
             &request_id,
             started,
             None,
             &owned.health,
-        )
-    })
+        ),
+    }
 }
 
 /// The per-address guards of a request: whether admission let it in (counted at its start), and the hash of the address
@@ -335,7 +340,7 @@ async fn pass_through(
 
 /// POST /v1/emails/send or /v1/emails/batch with an owned head: the body is read whole, then either this server admits
 /// it with one statement or the request passes through with the bytes already read, unchanged. Once S1 is sent nothing
-/// passes through, except a key an approval made, for which S1 wrote nothing.
+/// passes through, except a key an approval made or one made for a child sender, for which S1 wrote nothing.
 async fn send_email(
     proxy: &Proxy,
     owned: &Arc<Owned>,
@@ -389,7 +394,8 @@ fn buffered(parts: Parts, bytes: Bytes) -> Request {
     Request::from_parts(parts, Body::from(bytes))
 }
 
-/// S1 and its answer; nothing for a key an approval made (TypeScript answers it). After a new admission, S2.
+/// S1 and its answer; nothing for a key an approval made or one made for a child sender (TypeScript answers them).
+/// After a new admission, S2.
 async fn admitted(
     owned: &Arc<Owned>,
     mails: &Mails,
@@ -756,9 +762,10 @@ A batch body over 65,536 bytes passes through.
 
 sendEmail, where this server owns it, differs from TypeScript's general path in four stated ways, accepted for the
 self-hosted simulated mode only:
-- The one pass-through after a database call: a key an approval (an MCP grant) made. The one statement charges, claims
-  and writes nothing for it, and the request then passes through with the body already read. Never on an error, a
-  timeout or a lost connection, which are answered here.
+- The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
+  the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
+  through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
+  request passes through. Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
   process answers before it has loaded the large hygiene lists.
@@ -1253,6 +1260,7 @@ pub(crate) mod tests {
                 Some(1200_i32.to_be_bytes().into()),
             ),
             ("used", Type::INT4, Some(3_i32.to_be_bytes().into())),
+            ("sender_id", Type::TEXT, None),
         ]
     }
 
@@ -1475,6 +1483,56 @@ pub(crate) mod tests {
             sent_as(&GRANT_GET_EMAIL, &server.statements.recv().await.unwrap());
         }
         assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 1);
+    }
+
+    #[tokio::test]
+    async fn a_key_made_for_a_child_sender_passes_through_after_one_statement() {
+        let mut cells = key_cells("[\"manage\"]", None);
+        // A key made for a child sender: TypeScript answers it, and nothing here is charged, touched or read.
+        cells[11].2 = None;
+        cells[12].2 = text("snd_1");
+        let mut server = server(vec![row(vec![cells, no_mail_cells()])]).await;
+        let request = get_email();
+        let answer = exchange(server.address, &request).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 401 ") && answer.ends_with("upstream"),
+            "TypeScript's answer"
+        );
+        sent_as(&KEY_GET_EMAIL, &server.statements.recv().await.unwrap());
+        assert!(server.statements.try_recv().is_err(), "one statement only");
+        let seen = server.upstream.recv().await.unwrap();
+        assert_eq!(seen.lines().next(), request.lines().next());
+        for name in ["authorization", "host"] {
+            assert_eq!(values(&seen, name), values(&request, name), "{name}");
+        }
+        assert!(
+            server.owned.health.counted().is_empty(),
+            "TypeScript's answer, not this server's"
+        );
+        assert_eq!(
+            server.owned.failures.count(&digest("127.0.0.1")),
+            1,
+            "its 401 counted as any relayed one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_senders_key_that_has_ended_is_answered_here() {
+        let mut cells = key_cells("[\"manage\"]", None);
+        cells[7].2 = text("2026-11-29 14:30:12.9996+00");
+        cells[8].2 = text("dashboard");
+        cells[9].2 = Some(vec![1]);
+        cells[11].2 = None;
+        cells[12].2 = text("snd_1");
+        let mut server = server(vec![row(vec![cells, no_mail_cells()])]).await;
+        let answer = exchange(server.address, &get_email()).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, 401, "{body}");
+        assert!(body.starts_with("{\"error\":{\"code\":\"KEY_REVOKED\","));
+        assert!(!timed(head));
+        sent_as(&KEY_GET_EMAIL, &server.statements.recv().await.unwrap());
+        assert!(server.statements.try_recv().is_err(), "one statement only");
+        assert!(server.upstream.try_recv().is_err(), "answered here");
     }
 
     #[tokio::test]

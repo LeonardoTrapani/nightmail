@@ -74,6 +74,8 @@ pub static POLICY: LazyLock<Option<Map<String, Value>>> = LazyLock::new(|| {
 pub enum Sent {
     /// A key an approval made: S1 charged, claimed and wrote nothing, and TypeScript answers the request.
     Grant,
+    /// A key made for a child sender: S1 charged, claimed and wrote nothing, and TypeScript answers the request.
+    Sender,
     /// This server's answer, and for a new admission the dispatcher's wakes (S2's parameter): one per region.
     Answered {
         outcome: Box<Outcome>,
@@ -122,6 +124,7 @@ pub async fn send(
     };
     let (workspace, result, wake) = match read {
         Read::Grant => return Sent::Grant,
+        Read::Sender => return Sent::Sender,
         Read::Refused(failure) => (None, Err(failure), Vec::new()),
         Read::Decided {
             workspace,
@@ -184,6 +187,7 @@ fn parameters_for(mails: &dyn Submission, ids: &[String]) -> Option<Parameters> 
 #[derive(Debug, PartialEq)]
 enum Read {
     Grant,
+    Sender,
     /// Before the key was accepted: no workspace, no Server-Timing.
     Refused(Failure),
     Decided {
@@ -215,7 +219,11 @@ fn read_for(row: Option<SendRow>, mails: &dyn Submission, ids: &[String], now_ms
     if let Err(failure) = auth::ended(&key) {
         return Read::Refused(failure);
     }
-    // The only pass-through after a database call: S1 wrote nothing for it (db.rs send_head).
+    // The two pass-throughs after a database call: S1 charged, claimed and wrote nothing for either key
+    // (db.rs send_head).
+    if key.sender_id.is_some() {
+        return Read::Sender;
+    }
     if key.grant_id.is_some() {
         return Read::Grant;
     }
@@ -379,8 +387,9 @@ fn replay(
 }
 
 /// The codes api/src/sending/admission.ts refusal answers. Those this mode reaches are reproduced below; the others
-/// cannot be reached here, and would be answered 500 if they were.
-const TYPESCRIPT_REFUSALS: [&str; 40] = [
+/// cannot be reached here, and would be answered 500 if they were. The three other sender codes cannot be reached
+/// either: this server's actor never carries a sender.
+const TYPESCRIPT_REFUSALS: [&str; 44] = [
     "BALANCE_EXHAUSTED",
     "HOSTED_SENDING_PAUSED",
     "MARKETING_HELD",
@@ -421,6 +430,10 @@ const TYPESCRIPT_REFUSALS: [&str; 40] = [
     "OWN_DOMAIN_VERIFIED",
     "INVALID_CONTENT",
     "CONTENT_TOO_LARGE_TO_SCREEN",
+    "SENDER_NOT_FOUND",
+    "SENDER_PAUSED",
+    "SENDER_DOMAIN_NOT_ASSIGNED",
+    "SENDER_LIMIT_REACHED",
 ];
 
 /// admission.ts refusal for a decision that refused, as the self-hosted simulated mode reaches them (spec 5.10). Nothing
@@ -486,6 +499,38 @@ fn refusal(
             failure.field = Some("from");
             failure.item = item;
             failure.required = Some(&SEND_EMAIL_ON);
+            failure
+        }
+        Some("SENDER_DOMAIN_NOT_ASSIGNED") => {
+            // d.owner and d.sender as admission.ts reads them: Some(None) for one that is absent or null, None for one
+            // that is neither a string nor null (not guessed at).
+            let member = |name: &str| match decision.get(name) {
+                Some(Value::String(text)) => Some(Some(text.as_str())),
+                None | Some(Value::Null) => Some(None),
+                Some(_) => None,
+            };
+            let (Some(owner), Some(sender)) = (member("owner"), member("sender")) else {
+                return unreproduced("SENDER_DOMAIN_NOT_ASSIGNED");
+            };
+            let message = match (
+                owner.filter(|owner| !owner.is_empty()),
+                sender.filter(|sender| !sender.is_empty()),
+            ) {
+                (Some(owner), _) => format!(
+                    "This domain is assigned to sender {owner}: send as that sender (senderId, or a key made for it)."
+                ),
+                (None, Some(sender)) => format!(
+                    "This domain isn't assigned to sender {sender}: it sends only from its own domains (updateSender domains)."
+                ),
+                (None, None) => "This domain isn\u{2019}t assigned to a sender.".to_owned(),
+            };
+            let mut failure = known(
+                StatusCode::FORBIDDEN,
+                "SENDER_DOMAIN_NOT_ASSIGNED",
+                &message,
+            );
+            failure.field = Some("from");
+            failure.item = item;
             failure
         }
         Some("ENCODED_MESSAGE_TOO_LARGE") => {

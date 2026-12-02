@@ -49,7 +49,15 @@ pub struct Outcome {
     pub result: Result<String, Failure>,
 }
 
-pub async fn get_email(db: &Database, settings: &Owned, key_hash: &str, id: &str) -> Outcome {
+/// What a getEmail came to.
+pub enum Read {
+    /// A key made for a child sender: nothing was charged, touched or read for it, and TypeScript answers the request.
+    Sender,
+    /// This server's answer.
+    Answered(Outcome),
+}
+
+pub async fn get_email(db: &Database, settings: &Owned, key_hash: &str, id: &str) -> Read {
     let started = Instant::now();
     let row = db.key_get_email(settings.rate_limit, key_hash, id).await;
     let timing = started.elapsed();
@@ -60,18 +68,23 @@ pub async fn get_email(db: &Database, settings: &Owned, key_hash: &str, id: &str
     };
     let key = match row.and_then(auth::working_key) {
         Ok(key) => key,
-        Err(failure) => return outcome(None, Err(failure)),
+        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
     };
+    // A key made for a child sender: the statement charged, touched and read nothing for it (db.rs KEY_GET_EMAIL), and
+    // TypeScript answers the request.
+    if key.sender_id.is_some() {
+        return Read::Sender;
+    }
     let found = match &key.grant_id {
         None => key.mail.clone(),
         Some(grant) => match db.grant_get_email(settings, &key, grant, id).await {
             Ok(Some(found)) => found,
-            Ok(None) => return outcome(None, Err(auth::approval_ended())),
-            Err(failure) => return outcome(None, Err(failure)),
+            Ok(None) => return Read::Answered(outcome(None, Err(auth::approval_ended()))),
+            Err(failure) => return Read::Answered(outcome(None, Err(failure))),
         },
     };
     let result = answer(&key, found);
-    outcome(Some(key.workspace_id), result)
+    Read::Answered(outcome(Some(key.workspace_id), result))
 }
 
 /// The answer to an accepted key.

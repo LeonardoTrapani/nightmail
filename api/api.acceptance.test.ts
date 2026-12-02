@@ -22032,6 +22032,33 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     for (const status of statuses) assert.ok(SENDING.includes(status.split(':')[1]!), status);
   });
 
+  test('an API key made for a child sender, over HTTP: getEmail, a send and a batch each get TypeScript\'s answer, the key is charged once per request and nothing is claimed or written', async t => {
+    const { db, read, store, unknown, charged } = await emailReads(t);
+    const { post, postBatch, idem, accepted, acceptedBatch, refused, rows, claims, batchClaims, keyed } = await emailBatches(t);
+    // createApiKey refuses senderId while senders are off, so the key is made ordinary here and bound to a child of the
+    // fixture's workspace afterwards. The child is deleted with the test, so later sends of the workspace see none.
+    const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [EMAIL_WORKSPACE])).rows[0]?.id as string;
+    assert.ok(root, 'The workspace got its root sender when it was made (migration 620).');
+    const child = unique('snd');
+    await db.query("INSERT INTO senders(id,workspace_id,parent_id,name,daily_limit) VALUES($1,$2,$3,'Acceptance child',1000)", [child, EMAIL_WORKSPACE, root]);
+    cleanup(t, async () => { await db.query('DELETE FROM senders WHERE id=$1', [child]); });
+    const sender = await keyed({ permissions: ['read', 'send'] });
+    await db.query('UPDATE api_keys SET sender_id=$1 WHERE id=$2', [child, sender.id]);
+    const id = await store(), body = mail(), request = unique('sender-key'), batch = { emails: [mail()] };
+    const invalid = (reply: RawReply & { rust?: boolean }) => refused(reply, 401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.', {}, null);
+    // Each route answers as TypeScript does for such a key, after one charge: a front that charged and then passed the
+    // request on would show two here.
+    assert.equal(await charged(sender, async () => unknown(await read(sender.secret, id))), 1);
+    assert.equal(await charged(sender, async () => invalid(await post(sender.secret, body, idem(request)))), 1);
+    assert.equal(await charged(sender, async () => invalid(await postBatch(sender.secret, batch))), 1);
+    assert.deepEqual([await rows(sender), await claims(sender), await batchClaims(sender)], [[], [], []]);
+    // The control: an ordinary key of the same workspace reads the same email and admits the same bodies.
+    const control = await keyed(), shown = await read(control.secret, id);
+    assert.deepEqual([shown.status, shown.body.id], [200, id]);
+    accepted(await post(control.secret, body, idem(request)));
+    acceptedBatch(await postBatch(control.secret, batch), 1);
+  });
+
   test('SES wire limits are enforced at admission including generated headers and stored attachment metadata', async t => {
     await simulatedSesFixture(t, async ({runtime,local,db}) => {
       const headers = (n:number) => Array.from({length:n},(_,i)=>({name:`X-Fixture-${i}`,value:'v'}));

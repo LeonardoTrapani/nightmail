@@ -44,6 +44,8 @@ pub struct KeyRow {
     pub permissions: Vec<String>,
     pub domains: Vec<String>,
     pub grant_id: Option<String>,
+    /// The child sender the key was made for: TypeScript's to answer, never charged, admitted or read for here.
+    pub sender_id: Option<String>,
     pub agent_setup: bool,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -52,7 +54,7 @@ pub struct KeyRow {
     pub max_requests: i32,
     /// Nothing for a key that has ended: it is not charged.
     pub used: Option<i32>,
-    /// What the same statement read for a key no approval stands behind.
+    /// What the same statement read for a key no approval stands behind and that was not made for a sender.
     pub mail: Found,
 }
 
@@ -196,6 +198,7 @@ pub(crate) mod tests {
             permissions: owned(permissions),
             domains: owned(domains),
             grant_id: None,
+            sender_id: None,
             agent_setup: false,
             expires_at: None,
             revoked_at: None,
