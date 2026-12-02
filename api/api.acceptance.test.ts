@@ -41975,7 +41975,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([usd(after.money.creditToday) - usd(before.money.creditToday), usd(after.money.creditMonth) - usd(before.money.creditMonth), usd(after.money.owed) - usd(before.money.owed), after.money.owing - before.money.owing],
         [2500000000n, 2500000000n, 1240000000n, 1]);
       assert.equal(after.system.alerts.critical - before.system.alerts.critical, 1);
-      assert.deepEqual(after.system.alerts.top.find(a => a.key === 'jobs-behind:glass.fixture'), { key: 'jobs-behind:glass.fixture', label: 'Jobs behind', severity: 'critical', words: 'glass.fixture: 3 due, oldest 10 min.', since: after.system.alerts.top.find(a => a.key === 'jobs-behind:glass.fixture')!.since });
+      assert.deepEqual(after.system.alerts.top.find(a => a.key === 'jobs-behind:glass.fixture'), { key: 'jobs-behind:glass.fixture', label: 'Jobs behind', about: 'Background jobs of one type are due and not running in time.', severity: 'critical', words: 'glass.fixture: 3 due, oldest 10 min.', since: after.system.alerts.top.find(a => a.key === 'jobs-behind:glass.fixture')!.since, summary: null, workspace: null });
       assert.ok(after.system.status === 'critical' || after.system.status === 'stale');
       // Every pool region by name, each with its own quota or none; the total adds up the regions that send and have one.
       const sesRegion = (g: typeof after, name: string) => g.system.ses.regions.find(r => r.region === name);
@@ -58240,7 +58240,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await tick(false)).ran, false, 'One tick a minute, whoever asks: a second one within 45 seconds does nothing.');
       const page = ok(await local('GET', path)), listed = page.alerts.find((a: Json) => a.key === key);
       assert.deepEqual([page.delivery, page.stale, typeof page.generatedAt, { ...listed, since: recent(listed.since) }, page.jobs.find((job: Json) => job.type === type), page.database.connections >= 1, 'memory' in page],
-        ['off', false, 'string', { key, kind: 'jobs-failed', label: 'Jobs failed', severity: 'warning', value: 30, unit: 'jobs', words: `${type}: 30 failed in the last hour, mostly FIXTURE_FAILED.`, since: true, sentAt: null, runbook: 'docs/operations.md#jobs-failed' },
+        ['off', false, 'string', { key, kind: 'jobs-failed', label: 'Jobs failed', severity: 'warning', value: 30, unit: 'jobs', words: `${type}: 30 failed in the last hour, mostly FIXTURE_FAILED.`, since: true, sentAt: null, runbook: 'docs/operations.md#jobs-failed',
+            about: 'Many background jobs of one type failed in the last hour.', summary: null, workspace: null },
           { type, pending: 0, oldestSeconds: 0, failed: 30, failedLastHour: 30, error: 'FIXTURE_FAILED', behind: true }, true, false]);
       const apiKey = ok(await local('POST', '/v1/api-keys', { name: 'Not a dashboard', permissions: ['manage'] }), 201); secrets.add(apiKey.secret);
       error(await request('GET', path, apiKey.secret), 403, 'OPERATOR_REQUIRED');

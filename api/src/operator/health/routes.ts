@@ -13,6 +13,7 @@ import { sesHealth, type SesMemory } from '../../ses/quota-health.js';
 import { postSlack } from '../../standing/reputation-alerts.js';
 import { mentionFor, sendMentioned } from '../mention.js';
 import { evaluateMx, foldMxMinutes, measureMx, mxBlind, MxHealth, type MxMemory, type MxSample } from './mx.js';
+import { alertWords, span } from './explain.js';
 
 // Health: the system says when something falls behind (docs/operations.md is the runbook).
 //
@@ -36,71 +37,72 @@ type Severity = 'critical' | 'warning';
 /** Which probe an alert's condition is read from: an alert neither opens nor clears on a tick whose probe failed. */
 type Section = 'queues' | 'jobs' | 'mail' | 'campaigns' | 'requests' | 'database' | 'ses' | 'mx';
 // critical: customers' mail or requests are affected now. warning: it will be, or it needs a look today.
-// The kind is the first part of every key and its section in docs/operations.md; unit says what the alert's value counts.
+// The kind is the first part of every key and its section in docs/operations.md; unit says what the alert's value counts;
+// about is what it means in one line of at most 15 words, shortened from that section's first sentence (Health and Glass show it).
 const KINDS = {
-  'ses-tenants': { emoji: ':warning:', label: 'SES tenants', severity: 'warning', unit: 'share', section: 'ses' },
-  'ses-identities': { emoji: ':warning:', label: 'SES identities', severity: 'warning', unit: 'share', section: 'ses' },
-  'ses-configuration-sets': { emoji: ':warning:', label: 'SES configuration sets', severity: 'warning', unit: 'share', section: 'ses' },
-  'ses-daily': { emoji: ':warning:', label: 'SES daily allowance', severity: 'warning', unit: 'share', section: 'ses' },
-  'ses-rate': { emoji: ':warning:', label: 'SES sending rate', severity: 'warning', unit: 'share', section: 'ses' },
-  'ses-setup': { emoji: ':warning:', label: 'SES setup wait', severity: 'warning', unit: 'seconds', section: 'ses' },
-  'ses-signup-places': { emoji: ':warning:', label: 'Sign-up places exceed tenant capacity', severity: 'warning', unit: 'places', section: 'ses' },
-  'ses-pricing-plan': { emoji: ':money_with_wings:', label: 'SES pricing plan', severity: 'warning', unit: 'regions', section: 'ses' },
-  'ses-unread': { emoji: ':warning:', label: 'SES reading unavailable', severity: 'warning', unit: 'readings', section: 'ses' },
-  'queue-behind': { emoji: ':hourglass_flowing_sand:', label: 'Queue behind', severity: 'critical', unit: 'seconds', section: 'queues' },
-  'dead-letters': { emoji: ':warning:', label: 'Dead letters', severity: 'critical', unit: 'messages', section: 'queues' },
-  'jobs-behind': { emoji: ':hourglass_flowing_sand:', label: 'Jobs behind', severity: 'critical', unit: 'seconds', section: 'jobs' },
-  'jobs-failed': { emoji: ':x:', label: 'Jobs failed', severity: 'warning', unit: 'jobs', section: 'jobs' },
-  'mail-behind': { emoji: ':hourglass_flowing_sand:', label: 'Mail behind', severity: 'critical', unit: 'seconds', section: 'mail' },
-  'campaign-slow': { emoji: ':snail:', label: 'Campaign slow', severity: 'warning', unit: 'per_second', section: 'campaigns' },
-  'campaign-long': { emoji: ':clock3:', label: 'Campaign long', severity: 'warning', unit: 'seconds', section: 'campaigns' },
-  'campaign-preparing': { emoji: ':hourglass:', label: 'Campaign preparing', severity: 'warning', unit: 'seconds', section: 'campaigns' },
-  'campaign-waiting': { emoji: ':double_vertical_bar:', label: 'Campaign waiting', severity: 'warning', unit: 'seconds', section: 'campaigns' },
-  'campaign-paused': { emoji: ':no_entry:', label: 'Campaign paused', severity: 'warning', unit: 'recipients_left', section: 'campaigns' },
-  'campaign-bounces': { emoji: ':warning:', label: 'Campaign bounces', severity: 'critical', unit: 'bounce_rate', section: 'campaigns' },
-  'request-storm': { emoji: ':ocean:', label: 'Request storm', severity: 'warning', unit: 'per_minute', section: 'requests' },
-  'slow-requests': { emoji: ':turtle:', label: 'Slow requests', severity: 'warning', unit: 'milliseconds', section: 'requests' },
-  'server-errors': { emoji: ':x:', label: 'Server errors', severity: 'critical', unit: 'responses', section: 'requests' },
-  'errors': { emoji: ':x:', label: 'Errors', severity: 'warning', unit: 'lines', section: 'requests' },
-  'dispatcher-failing': { emoji: ':rotating_light:', label: 'Dispatcher failing', severity: 'warning', unit: 'failures', section: 'requests' },
-  'link-domain-held': { emoji: ':no_entry:', label: 'Marketing link domain held', severity: 'critical', unit: 'domains', section: 'database' },
-  'database-errors': { emoji: ':card_file_box:', label: 'Database errors', severity: 'critical', unit: 'errors', section: 'requests' },
-  'database-connections': { emoji: ':card_file_box:', label: 'Database connections', severity: 'warning', unit: 'connections', section: 'database' },
-  'database-transaction': { emoji: ':card_file_box:', label: 'Long transaction', severity: 'warning', unit: 'seconds', section: 'database' },
-  'database-slow-queries': { emoji: ':card_file_box:', label: 'Slow queries', severity: 'warning', unit: 'queries', section: 'database' },
-  'database-lock-waits': { emoji: ':card_file_box:', label: 'Lock waits', severity: 'warning', unit: 'sessions', section: 'database' },
-  'database-disk': { emoji: ':minidisc:', label: 'Database disk', severity: 'critical', unit: 'share', section: 'database' },
-  'database-refusing': { emoji: ':rotating_light:', label: 'Database refusing', severity: 'critical', unit: 'seconds', section: 'database' },
+  'ses-tenants': { emoji: ':warning:', label: 'SES tenants', about: 'An SES region is running out of tenants for new senders.', severity: 'warning', unit: 'share', section: 'ses' },
+  'ses-identities': { emoji: ':warning:', label: 'SES identities', about: 'An SES region is running out of identities for verified domains.', severity: 'warning', unit: 'share', section: 'ses' },
+  'ses-configuration-sets': { emoji: ':warning:', label: 'SES configuration sets', about: 'An SES region is running out of configuration sets.', severity: 'warning', unit: 'share', section: 'ses' },
+  'ses-daily': { emoji: ':warning:', label: 'SES daily allowance', about: 'Mail sent in 24 hours is nearing an SES region’s daily limit.', severity: 'warning', unit: 'share', section: 'ses' },
+  'ses-rate': { emoji: ':warning:', label: 'SES sending rate', about: 'Sending is close to an SES region’s maximum rate.', severity: 'warning', unit: 'share', section: 'ses' },
+  'ses-setup': { emoji: ':warning:', label: 'SES setup wait', about: 'Setting up new senders in SES is waiting too long.', severity: 'warning', unit: 'seconds', section: 'ses' },
+  'ses-signup-places': { emoji: ':warning:', label: 'Sign-up places exceed tenant capacity', about: 'Ohio has fewer SES tenants left than open sign-up places.', severity: 'warning', unit: 'places', section: 'ses' },
+  'ses-pricing-plan': { emoji: ':money_with_wings:', label: 'SES pricing plan', about: 'An SES account is on a pricing plan instead of à la carte.', severity: 'warning', unit: 'regions', section: 'ses' },
+  'ses-unread': { emoji: ':warning:', label: 'SES reading unavailable', about: 'An SES region’s quotas could not be read.', severity: 'warning', unit: 'readings', section: 'ses' },
+  'queue-behind': { emoji: ':hourglass_flowing_sand:', label: 'Queue behind', about: 'A queue’s oldest message has waited too long.', severity: 'critical', unit: 'seconds', section: 'queues' },
+  'dead-letters': { emoji: ':warning:', label: 'Dead letters', about: 'A queue message ran out of retries and was set aside.', severity: 'critical', unit: 'messages', section: 'queues' },
+  'jobs-behind': { emoji: ':hourglass_flowing_sand:', label: 'Jobs behind', about: 'Background jobs of one type are due and not running in time.', severity: 'critical', unit: 'seconds', section: 'jobs' },
+  'jobs-failed': { emoji: ':x:', label: 'Jobs failed', about: 'Many background jobs of one type failed in the last hour.', severity: 'warning', unit: 'jobs', section: 'jobs' },
+  'mail-behind': { emoji: ':hourglass_flowing_sand:', label: 'Mail behind', about: 'Mail sent through the API is queued and waiting too long.', severity: 'critical', unit: 'seconds', section: 'mail' },
+  'campaign-slow': { emoji: ':snail:', label: 'Campaign slow', about: 'A campaign is sending slower than its share allows.', severity: 'warning', unit: 'per_second', section: 'campaigns' },
+  'campaign-long': { emoji: ':clock3:', label: 'Campaign long', about: 'At its current rate a campaign will take over six hours.', severity: 'warning', unit: 'seconds', section: 'campaigns' },
+  'campaign-preparing': { emoji: ':hourglass:', label: 'Campaign preparing', about: 'A launched campaign has been preparing for over five minutes.', severity: 'warning', unit: 'seconds', section: 'campaigns' },
+  'campaign-waiting': { emoji: ':double_vertical_bar:', label: 'Campaign waiting', about: 'A campaign has been held by a limit for fifteen minutes.', severity: 'warning', unit: 'seconds', section: 'campaigns' },
+  'campaign-paused': { emoji: ':no_entry:', label: 'Campaign paused', about: 'Nightmail paused a campaign: a quarantine, an auto-pause or a failure.', severity: 'warning', unit: 'recipients_left', section: 'campaigns' },
+  'campaign-bounces': { emoji: ':warning:', label: 'Campaign bounces', about: 'A campaign’s bounces or complaints reached the lines Amazon reviews at.', severity: 'critical', unit: 'bounce_rate', section: 'campaigns' },
+  'request-storm': { emoji: ':ocean:', label: 'Request storm', about: 'One route or workspace is reading over 20 times a second.', severity: 'warning', unit: 'per_minute', section: 'requests' },
+  'slow-requests': { emoji: ':turtle:', label: 'Slow requests', about: 'A route took over 30 seconds, or its p95 is over 5 seconds.', severity: 'warning', unit: 'milliseconds', section: 'requests' },
+  'server-errors': { emoji: ':x:', label: 'Server errors', about: 'Many requests failed with server errors in five minutes.', severity: 'critical', unit: 'responses', section: 'requests' },
+  'errors': { emoji: ':x:', label: 'Errors', about: 'One error code was logged repeatedly in five minutes.', severity: 'warning', unit: 'lines', section: 'requests' },
+  'dispatcher-failing': { emoji: ':rotating_light:', label: 'Dispatcher failing', about: 'A mail dispatcher’s runs failed three times in fifteen minutes.', severity: 'warning', unit: 'failures', section: 'requests' },
+  'link-domain-held': { emoji: ':no_entry:', label: 'Marketing link domain held', about: 'Marketing mail using a link domain is held after a blocklist hit.', severity: 'critical', unit: 'domains', section: 'database' },
+  'database-errors': { emoji: ':card_file_box:', label: 'Database errors', about: 'The database returned errors to requests and jobs.', severity: 'critical', unit: 'errors', section: 'requests' },
+  'database-connections': { emoji: ':card_file_box:', label: 'Database connections', about: 'The database is using most of its allowed connections.', severity: 'warning', unit: 'connections', section: 'database' },
+  'database-transaction': { emoji: ':card_file_box:', label: 'Long transaction', about: 'A database transaction has been open for ten minutes.', severity: 'warning', unit: 'seconds', section: 'database' },
+  'database-slow-queries': { emoji: ':card_file_box:', label: 'Slow queries', about: 'Several database queries have been running over 30 seconds.', severity: 'warning', unit: 'queries', section: 'database' },
+  'database-lock-waits': { emoji: ':card_file_box:', label: 'Lock waits', about: 'Many database sessions are waiting on a lock.', severity: 'warning', unit: 'sessions', section: 'database' },
+  'database-disk': { emoji: ':minidisc:', label: 'Database disk', about: 'The database disk is filling up.', severity: 'critical', unit: 'share', section: 'database' },
+  'database-refusing': { emoji: ':rotating_light:', label: 'Database refusing', about: 'The database refused writes or could not be reached.', severity: 'critical', unit: 'seconds', section: 'database' },
   // Read in the database probe. A warning, so the tick posts no card of its own: operator-alerts.ts posts one a UTC day.
-  'support-ai-cost': { emoji: ':money_with_wings:', label: 'Support AI cost', severity: 'warning', unit: 'usd', section: 'database' },
+  'support-ai-cost': { emoji: ':money_with_wings:', label: 'Support AI cost', about: 'The support AI has cost more than its daily line today.', severity: 'warning', unit: 'usd', section: 'database' },
   // Read in the database probe: abuse alerts that should have gone out and have not, and the oldest outstanding work in each abuse stage.
   // abuse-alerts-undelivered is critical while a high alert is unposted (evaluate).
-  'abuse-alerts-undelivered': { emoji: ':mag:', label: 'Abuse alerts not delivered', severity: 'warning', unit: 'alerts', section: 'database' },
-  'abuse-item-failing': { emoji: ':mag:', label: 'Abuse monitoring item failing', severity: 'warning', unit: 'items', section: 'database' },
-  'abuse-monitor-behind': { emoji: ':mag:', label: 'Abuse monitoring behind', severity: 'warning', unit: 'seconds', section: 'database' },
-  'abuse-sample-held': { emoji: ':mag:', label: 'Abuse sample marks held', severity: 'warning', unit: 'runs', section: 'database' },
+  'abuse-alerts-undelivered': { emoji: ':mag:', label: 'Abuse alerts not delivered', about: 'An abuse alert that should have reached Slack has not.', severity: 'warning', unit: 'alerts', section: 'database' },
+  'abuse-item-failing': { emoji: ':mag:', label: 'Abuse monitoring item failing', about: 'Abuse monitoring could not score an item because of its data.', severity: 'warning', unit: 'items', section: 'database' },
+  'abuse-monitor-behind': { emoji: ':mag:', label: 'Abuse monitoring behind', about: 'Abuse monitoring has had work waiting over two hours.', severity: 'warning', unit: 'seconds', section: 'database' },
+  'abuse-sample-held': { emoji: ':mag:', label: 'Abuse sample marks held', about: 'Abuse sampling set no new marks three runs in a row.', severity: 'warning', unit: 'runs', section: 'database' },
   // Our own inbound mail server (src/operator/health/mx.ts): one alert per host (slot) and condition, read from its records' minute counts.
-  'mx-host-unknown': { emoji: ':satellite:', label: 'Own MX host unknown', severity: 'warning', unit: 'seconds', section: 'mx' },
-  'mx-not-ready': { emoji: ':satellite:', label: 'Own MX host not ready', severity: 'warning', unit: 'hosts', section: 'mx' },
-  'mx-illegal-5xx': { emoji: ':rotating_light:', label: 'Own MX refused with a reply it must not give', severity: 'critical', unit: 'replies', section: 'mx' },
-  'mx-service-refusals': { emoji: ':satellite:', label: 'Own MX deferring mail', severity: 'warning', unit: 'share', section: 'mx' },
-  'mx-reason-surge': { emoji: ':satellite:', label: 'Own MX reason surge', severity: 'warning', unit: 'replies', section: 'mx' },
-  'mx-not-scanned': { emoji: ':satellite:', label: 'Own MX checks undecided', severity: 'warning', unit: 'share', section: 'mx' },
-  'mx-staged-unconfirmed': { emoji: ':satellite:', label: 'Own MX stored without a record', severity: 'warning', unit: 'messages', section: 'mx' },
-  'mx-clock': { emoji: ':satellite:', label: 'Own MX clock off', severity: 'warning', unit: 'milliseconds', section: 'mx' },
-  'mx-certificate': { emoji: ':lock:', label: 'Own MX certificate', severity: 'warning', unit: 'days', section: 'mx' },
-} as const satisfies Record<string, { emoji: string; label: string; severity: Severity; unit: string; section: Section }>;
+  'mx-host-unknown': { emoji: ':satellite:', label: 'Own MX host unknown', about: 'An inbound mail server has sent no status for 90 seconds.', severity: 'warning', unit: 'seconds', section: 'mx' },
+  'mx-not-ready': { emoji: ':satellite:', label: 'Own MX host not ready', about: 'An inbound mail server says it is not ready.', severity: 'warning', unit: 'hosts', section: 'mx' },
+  'mx-illegal-5xx': { emoji: ':rotating_light:', label: 'Own MX refused with a reply it must not give', about: 'An inbound mail server refused mail with a reply it must never give.', severity: 'critical', unit: 'replies', section: 'mx' },
+  'mx-service-refusals': { emoji: ':satellite:', label: 'Own MX deferring mail', about: 'An inbound mail server is deferring mail for its own reasons.', severity: 'warning', unit: 'share', section: 'mx' },
+  'mx-reason-surge': { emoji: ':satellite:', label: 'Own MX reason surge', about: 'One refusal reason is far above its usual share.', severity: 'warning', unit: 'replies', section: 'mx' },
+  'mx-not-scanned': { emoji: ':satellite:', label: 'Own MX checks undecided', about: 'Inbound mail checks are failing to reach a verdict.', severity: 'warning', unit: 'share', section: 'mx' },
+  'mx-staged-unconfirmed': { emoji: ':satellite:', label: 'Own MX stored without a record', about: 'Inbound mail was stored but its record was never confirmed.', severity: 'warning', unit: 'messages', section: 'mx' },
+  'mx-clock': { emoji: ':satellite:', label: 'Own MX clock off', about: 'An inbound mail server’s clock is off by over 200 ms.', severity: 'warning', unit: 'milliseconds', section: 'mx' },
+  'mx-certificate': { emoji: ':lock:', label: 'Own MX certificate', about: 'An inbound mail server’s TLS certificate expires soon.', severity: 'warning', unit: 'days', section: 'mx' },
+} as const satisfies Record<string, { emoji: string; label: string; about: string; severity: Severity; unit: string; section: Section }>;
 type Kind = keyof typeof KINDS;
 const isKind = (kind: string): kind is Kind => Object.hasOwn(KINDS, kind);
 /** An open alert's label, as Health shows it; null for a kind this version does not know (Health leaves those out too). */
 export const alertLabel = (kind: string) => isKind(kind) ? KINDS[kind].label : null;
+/** What an alert's kind means, in one line (from its runbook section's first sentence). */
+export const alertAbout = (kind: string) => isKind(kind) ? KINDS[kind].about : '';
 const sectionOf = (key: string): Section => { const kind = key.split(':')[0]!; return isKind(kind) ? KINDS[kind].section : 'requests'; };
 /** One condition that holds this tick. value is the one number that matters, in its kind's unit. */
 export type Finding = { key: string; kind: Kind; severity: Severity; value: number; words: string; remindMinutes: number };
 
 const count = (n: number) => Math.round(n).toLocaleString('en-US');
-/** "45 s", "13 min", "15.5 h". */
-export const span = (seconds: number) => seconds < 90 ? `${Math.round(seconds)} s` : seconds < 5_400 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds / 360) / 10} h`;
 const took = (ms: number) => ms < 1_000 ? `${Math.round(ms)} ms` : span(ms / 1000);
 const percent = (share: number) => `${Math.round(share * 1000) / 10}%`;
 const dollars = (usd: number) => `$${usd.toFixed(2)}`;
@@ -149,9 +151,15 @@ const Campaign = z.object({ id: z.string(), workspaceId: z.string(), state: z.st
   etaSeconds: z.number().int().nullable(), waiting: z.string().nullable().describe('Why releasing waits (waiting_reason), or the pause code of a paused campaign.'),
   settled: z.number().int().nullable(), bounceRate: z.number().nullable().describe('Bounced ÷ (delivered + bounced), from the campaign’s stored counts.'), behind: z.boolean() });
 const Route = z.object({ route: z.string().describe('Method and route template.'), count: z.number().int(), errors: z.number().int(), p50Ms: z.number().int(), p95Ms: z.number().int(), slowestMs: z.number().int(), behind: z.boolean() });
+/** What Health and Glass add to an open alert, read when asked (src/operator/health/explain.ts). */
+export const AlertWords = {
+  about: z.string().describe('What its kind means, in one line.'),
+  summary: z.string().nullable().describe('This alert in words where its key names something Nightmail can name: a campaign, a job type, a queue, a log code. Null: only its words.'),
+  workspace: z.object({ id: z.string(), name: z.string() }).nullable().describe('The workspace it is about, where its key names one (a campaign\u2019s, or a workspace\u2019s requests).'),
+};
 const Alert = z.object({ key: z.string().describe('Stable identifier: the kind, then what the condition is about.'), kind: z.string(), label: z.string(), severity: z.enum(['critical', 'warning']),
   value: z.number().describe('The one number that matters, in unit.'), unit: z.string(), words: z.string(), since: z.string(), sentAt: z.string().nullable().describe('When its last Slack card went out. Null: none did.'),
-  runbook: z.string().describe('Its section of the runbook, in the repository.') });
+  runbook: z.string().describe('Its section of the runbook, in the repository.'), ...AlertWords });
 const Health = z.object({
   generatedAt: z.string().nullable().describe('When the last tick finished. Null: none has run yet.'), stale: z.boolean().describe('True when no tick finished in the last three minutes: the figures are old and the tick itself needs looking at.'),
   delivery: z.enum(['slack', 'off']).describe('off: no Slack webhook is configured, so alerts are only listed here.'),
@@ -682,6 +690,7 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
     coalesce(generated_at<now()-make_interval(secs=>${TICK.staleSeconds}),true) AS stale FROM health_state WHERE singleton`)).rows;
   const alerts = (await runtime.db.execute<{ key: string; kind: string; severity: Severity; value: number; unit: string; words: string; since: string; sentAt: string | null }>(sql`SELECT key,kind,severity,value,unit,words,${utc(sql`since`)} AS since,${utc(sql`sent_at`)} AS "sentAt"
     FROM health_alerts WHERE ${!!runtime.config.mxHealthTopic} OR kind NOT LIKE 'mx-%' ORDER BY since,key LIMIT 200`)).rows;
+  const known = alerts.filter(alert => isKind(alert.kind)), words = await alertWords(runtime.db, known);
   const empty: Measured = { queues: [], jobs: null, campaigns: null, feedbackLagSeconds: null, routes: null, errors: null, requests: null, database: null, mx: null };
   const { memory: _, ...measured } = state?.rollup ?? { ...empty, memory: null };
   // Hosted only: a read that fails leaves the rest of the page as it is.
@@ -695,7 +704,8 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
       return { slot, version, ready, drained, stopping, ageSeconds, reason, stale };
     }) }), () => null) : undefined;
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
-    alerts: alerts.filter(alert => isKind(alert.kind)).map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind) })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
+    alerts: known.map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, about: KINDS[alert.kind as Kind].about, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind),
+      summary: words.get(alert.key)?.summary ?? null, workspace: words.get(alert.key)?.workspace ?? null })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
     settings: disabledSettings(), ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }) };
 }
 

@@ -134,6 +134,8 @@ a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--co
 @container (max-width: 559px) { .glass-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .glass-tile__head { letter-spacing: 0; } .glass-tile__figure { font-size: var(--text-figure); } }
 .glass-tile { display: flex; flex-direction: column; min-width: 0; min-height: 120px; padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }
 .glass-tile--link { color: inherit; text-decoration: none; }
+/* Health with open alerts: a button that opens them, laid out as the other tiles. */
+button.glass-tile { width: 100%; border: 0; font: inherit; text-align: left; }
 @media (hover: hover) and (pointer: fine) { .glass-tile--link:hover { background: var(--color-hover); } }
 .glass-tile--link:focus-visible { background: var(--color-hover); }
 .glass-tile__arrow { flex: none; margin-left: auto; color: var(--color-faint); }
@@ -145,7 +147,7 @@ a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--co
 .glass-delta { position: relative; flex: 1 0 40px; align-self: stretch; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
 .glass-delta > span { position: absolute; top: 0; left: 100%; transform: translateX(-100%); color: var(--color-faint); }
 .glass-delta > span[class*='ui-tone--']:not(.ui-tone--neutral) { color: var(--tone-ink); }
-.glass-tile__figure { height: 32px; margin-top: var(--space-8); overflow: hidden; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-display); line-height: 32px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.glass-tile__figure { display: block; height: 32px; margin-top: var(--space-8); overflow: hidden; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-display); line-height: 32px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .glass-tile__figure[class*='ui-tone--'] { color: var(--tone-ink); }
 .glass-tile__hint { display: flex; align-items: center; height: 16px; min-width: 0; overflow: hidden; color: var(--color-faint); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 .glass-tile__foot { display: flex; align-items: flex-end; height: 22px; margin-top: auto; }
@@ -268,8 +270,9 @@ a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--co
 .glass-feed__empty { margin: 0; padding: var(--space-12); color: var(--color-muted); font-size: var(--text-sm); }
 .glass-event { position: absolute; inset: 0 0 auto; height: 52px; transition: transform 360ms var(--ease-swap, ease); }
 .glass-event__link { display: grid; grid-template-columns: 28px minmax(0, 1fr) 40px; align-items: center; gap: var(--space-12); height: 100%; padding: 0 var(--space-12); color: inherit; text-decoration: none; }
-a.glass-event__link:focus-visible { background: var(--color-well-hover); text-decoration: none; }
-@media (hover: hover) and (pointer: fine) { a.glass-event__link:hover { background: var(--color-well-hover); } }
+button.glass-event__link { width: 100%; border: 0; background: none; font: inherit; text-align: left; }
+:is(a, button).glass-event__link:focus-visible { background: var(--color-well-hover); text-decoration: none; }
+@media (hover: hover) and (pointer: fine) { :is(a, button).glass-event__link:hover { background: var(--color-well-hover); } }
 .glass-event__icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--color-surface); color: var(--color-muted); }
 .glass-event__icon[class*='ui-tone--']:not(.ui-tone--neutral) { color: var(--tone-ink); }
 .glass-event__text { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
@@ -292,6 +295,20 @@ a.glass-event__link:focus-visible { background: var(--color-well-hover); text-de
 .glass-link:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
 .glass-ws { color: inherit; font-family: var(--font-mono); font-size: var(--text-xs); text-decoration: none; }
 .glass-ws:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
+/* An open alert in System: the whole row opens it, through its label's button. */
+.glass-alert-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
+.glass-alert-open::after { content: ''; position: absolute; z-index: 1; inset: 0; }
+.glass-alert-open:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
+/* An alert's details (glass.tsx AlertsDialog): what it means and says in words, its raw words small, then its links and how long it has been open. */
+.glass-alerts { display: flex; flex-direction: column; gap: var(--space-20); margin: 0; padding: 0; list-style: none; }
+.glass-alert { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
+.glass-alert__head { display: flex; align-items: center; gap: var(--space-8); font-weight: var(--font-weight-medium); }
+.glass-alert__text { margin: 0; overflow-wrap: break-word; }
+/* The raw words: codes and IDs wrap at their underscores (glass.tsx breakable), and break inside one only when it can't fit a line. */
+.glass-alert__words { margin: 0; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: 16px; overflow-wrap: break-word; }
+.glass-alert__foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-16); color: var(--color-muted); font-size: var(--text-sm); }
+.glass-alert__foot a { display: inline-flex; align-items: center; gap: var(--space-4); }
+.glass-alert__since { margin-left: auto; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-variant-numeric: tabular-nums; }
 
 /* Deliverability (deliverability.tsx): the control strip, eight tiles (four to a row, all eight from 1500 px of column,
    two on a phone), the providers' table, groups of rows and Amazon VDM's table. Full width; every block a fixed size.

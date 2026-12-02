@@ -42,7 +42,9 @@ export interface WaitlistEntry { email: string; name: string | null; attempts: n
  * Health (GET /v1/operator/health, api/src/operator/health/routes.ts): the alerts that are open and what the minute tick last measured.
  * IDs and counts only. A section is null when its probe failed on the last tick: unknown, not fine.
  */
-export interface HealthAlert { key: string; kind: string; label: string; severity: 'critical' | 'warning'; value: number; unit: string; words: string; since: string; sentAt: string | null; runbook: string }
+/** What Health and Glass add to an open alert (api/src/operator/health/explain.ts): its kind's meaning, the alert in words where its key names something, and its workspace. */
+export interface AlertWords { about: string; summary: string | null; workspace: { id: string; name: string } | null }
+export interface HealthAlert extends AlertWords { key: string; kind: string; label: string; severity: 'critical' | 'warning'; value: number; unit: string; words: string; since: string; sentAt: string | null; runbook: string }
 export interface HealthCampaign { id: string; workspaceId: string; state: string; total: number; released: number; rate: number | null; acceptedRate: number | null; entitled: number | null; account: number | null; planned: number | null; etaSeconds: number | null; waiting: string | null; settled: number | null; bounceRate: number | null; behind: boolean }
 export interface HealthMxHost {
   slot: 'A' | 'B'; state: 'ready' | 'not_ready' | 'unknown'; ageSeconds: number | null; reasons: string[]
@@ -101,7 +103,7 @@ export interface Glass {
   api: { hourly: GlassRequests[]; previous: GlassRequests; p50Ms: number | null; p95Ms: number | null }
   money: { creditToday: string; creditMonth: string; creditDaily: number[]; owed: string; owing: number; usageMonth: string }
   system: { status: 'ok' | 'warning' | 'critical' | 'stale'; measuredAt: string | null
-    alerts: { critical: number; warning: number; top: { key: string; label: string; severity: 'critical' | 'warning'; words: string; since: string }[] }
+    alerts: { critical: number; warning: number; top: ({ key: string; label: string; severity: 'critical' | 'warning'; words: string; since: string } & AlertWords)[] }
     ses: { regions: GlassRegion[]; total: { maxSendRate: number; max24HourSend: number; sentLast24Hours: number } }
     deploy: { sha: string | null; at: string | null } }
   visitors: { views: number; day: GlassDay; visitors: GlassCount; hourly: number[]; referrers: { host: string; views: number }[]; through: string | null }

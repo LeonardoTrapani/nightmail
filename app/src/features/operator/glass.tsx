@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
-import { BadgeCheck, Bot, CirclePause, Globe, Link2, Megaphone, Send, ShieldAlert, ShieldCheck, TriangleAlert, UserPlus, ZapOff, type LucideIcon } from 'lucide-react'
-import { ErrorState, PageHeader, Tooltip, type Tone } from '../../components/ui'
+import { ArrowUpRight, BadgeCheck, Bot, CirclePause, Globe, Link2, Megaphone, Send, ShieldAlert, ShieldCheck, TriangleAlert, UserPlus, ZapOff, type LucideIcon } from 'lucide-react'
+import { ButtonLink, Dialog, Dot, ErrorState, PageHeader, Tooltip, type Tone } from '../../components/ui'
 import { useTween } from '../../components/motion'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
-import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion } from '../../data/operator'
+import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
 import { ago, date, number, percent, time } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
@@ -62,7 +62,7 @@ export function points(last: number, previous: number, good: 'up' | 'down', what
     tone: flat ? 'neutral' : (change > 0) === (good === 'up') ? 'success' : 'danger' }
 }
 
-function tiles(g: Glass): (key: string) => GlassTileFill {
+function tiles(g: Glass, open: OpenAlerts): (key: string) => GlassTileFill {
   const { signups, sending: s, support, api, system } = g, week = support.week
   const day = s.hourly.reduce((t, h) => ({ accepted: t.accepted + h.accepted, delivered: t.delivered + h.delivered, bounced: t.bounced + h.bounced, complained: t.complained + h.complained }), { accepted: 0, delivered: 0, bounced: 0, complained: 0 })
   const before = s.previous, rate = (part: number, whole: number) => share(part, whole)
@@ -73,7 +73,7 @@ function tiles(g: Glass): (key: string) => GlassTileFill {
   const pct = (digits: number) => (n: number) => percent(n, digits)
   const topAlert = system.alerts.top[0]
   const rows: Record<string, GlassTileFill> = {
-    health: { value: health[system.status][0], tone: health[system.status][1],
+    health: { value: health[system.status][0], tone: health[system.status][1], open: alerts ? opener => open({ opener }) : undefined,
       hint: alerts ? plural(alerts, 'open alert') : system.measuredAt ? `measured ${since(system.measuredAt)}` : 'never measured',
       note: topAlert ? <span className={topAlert.severity === 'critical' ? 'ui-tone--danger' : 'ui-tone--warning'} title={topAlert.words}>{topAlert.label}</span>
         : system.measuredAt ? 'All checks OK' : 'Waiting for check' },
@@ -114,7 +114,7 @@ const regionFill = (r: GlassRegion): GlassRegionFill => {
     checked: r.checkedAt ? since(r.checkedAt) : 'never' }
 }
 
-function board(g: Glass): GlassBoardFill {
+function board(g: Glass, open: OpenAlerts): GlassBoardFill {
   const { signups, sending: s, delivery, receiving, builtin, money, screening, system, visitors, supportAi: ai } = g
   const today = visitorsToday(g), ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
   const tripped = builtin.parent?.trippedAt && (!builtin.parent.resetAt || builtin.parent.resetAt < builtin.parent.trippedAt)
@@ -150,7 +150,7 @@ function board(g: Glass): GlassBoardFill {
       revoked: { value: number(builtin.revoked) },
     },
     system: {
-      ...Object.fromEntries([0, 1, 2].map(i => { const a = system.alerts.top[i]; return [`alert:${i}`, a ? { label: a.label, hint: a.words, value: ago(a.since), tone: a.severity === 'critical' ? 'danger' : 'warning' } : empty(i === 0, 'No open alerts')] })),
+      ...Object.fromEntries([0, 1, 2].map(i => { const a = system.alerts.top[i]; return [`alert:${i}`, a ? { label: <button type="button" className="glass-alert-open" aria-haspopup="dialog" onClick={event => open({ key: a.key, opener: event.currentTarget })}>{a.label}</button>, hint: a.words, value: ago(a.since), tone: a.severity === 'critical' ? 'danger' : 'warning' } : empty(i === 0, 'No open alerts')] })),
       screening: { hint: [`${number(screening.rejected)} rejected`, screening.agree !== null ? `${percent(screening.agree, 1)} agree` : null, screening.jevFailed + screening.jevfFailed ? `${number(screening.jevFailed + screening.jevfFailed)} err` : null].filter(Boolean).join(' · '),
         value: number(screening.screened), tone: (screening.agree !== null && screening.agree < 0.95) || screening.jevFailed + screening.jevfFailed ? 'warning' : undefined },
       deploy: { hint: system.deploy.at ? since(system.deploy.at) : undefined, value: system.deploy.sha?.slice(0, 7) ?? '—' },
@@ -168,7 +168,7 @@ function board(g: Glass): GlassBoardFill {
     },
   }
   return {
-    tile: tiles(g),
+    tile: tiles(g, open),
     funnel: (key, period) => {
       const step = funnelStep(signups.funnel[period], key)
       if (!step) return { value: '—', meter: { value: 0, max: 1 } }
@@ -230,7 +230,7 @@ function useActivity(enabled: boolean) {
   }, [query.data])
   return { events: state?.events, fresh: state?.fresh ?? new Set<string>(), error: query.error }
 }
-function Feed({ events, fresh }: { events: GlassEvent[]; fresh: Set<string> }) {
+function Feed({ events, fresh, open }: { events: GlassEvent[]; fresh: Set<string>; open: OpenAlerts }) {
   if (!events.length) return <p className="glass-feed__empty">Nothing has happened yet.</p>
   return <ol className="glass-feed__rows" style={{ height: events.length * GLASS_EVENT_HEIGHT }}>{events.map((e, i) => {
     const Icon = e.kind === 'standing' && e.tone === 'success' ? ShieldCheck : icons[e.kind], [title, detail] = eventText(e), when = ago(e.at)
@@ -238,8 +238,57 @@ function Feed({ events, fresh }: { events: GlassEvent[]; fresh: Set<string> }) {
       <span className="glass-event__text"><span className="glass-event__title">{title}</span><span className="glass-event__detail">{detail}</span></span>
       <time className="glass-event__time" dateTime={e.at} title={`${time(e.at)} UTC`}>{when === '0m' ? 'now' : when}</time></>
     return <li key={e.id} className="glass-event" data-fresh={fresh.has(e.id) || undefined} style={{ transform: `translateY(${i * GLASS_EVENT_HEIGHT}px)` }}>
-      {e.workspace ? <Link className="glass-event__link" to={`/operator/workspaces/${e.workspace.id}`}>{body}</Link> : <span className="glass-event__link">{body}</span>}</li>
+      {/* An alert opens its details; anything else about a workspace opens the workspace. */}
+      {e.kind === 'alert' ? <button type="button" className="glass-event__link" aria-haspopup="dialog" onClick={event => open({ event: e, opener: event.currentTarget })}>{body}</button>
+        : e.workspace ? <Link className="glass-event__link" to={`/operator/workspaces/${e.workspace.id}`}>{body}</Link> : <span className="glass-event__link">{body}</span>}</li>
   })}</ol>
+}
+
+// An alert's details, opened from the Health tile (every open alert), a System row or an Activity row (that one): what its
+// kind means, the alert in words where the API can say it (a campaign by name, a job, a log code), its raw words small
+// beneath, its runbook section (docs/operations.md), its workspace and how long it has been open. The alerts are Health's
+// (GET /v1/operator/health: all of them); until it answers Glass's first three show, and an Activity alert that has closed
+// since shows what the feed held. A phone gets the dialog as a sheet.
+type AlertsOpened = { key?: string; event?: GlassEvent; opener: HTMLElement }
+type OpenAlerts = (opened: AlertsOpened) => void
+type ShownAlert = { key: string; label: string; severity: 'critical' | 'warning'; words: string; since: string; runbook?: string } & Partial<AlertWords>
+const REPOSITORY = 'https://github.com/anomalyco/nightmail/blob/dev/'
+// As runbookOf in api/src/operator/health/routes.ts: the SES alerts share the "SES capacity" section; every other kind has its own.
+const runbookOf = (key: string) => { const kind = key.split(':')[0] ?? ''; return `docs/operations.md#${kind.startsWith('ses-') ? 'ses-capacity' : kind}` }
+/** An Activity alert's ID is alert:<key>:<when it opened> (api/src/operator/glass.ts). */
+const alertKey = (e: GlassEvent) => e.id.slice('alert:'.length, e.id.lastIndexOf(':'))
+/** Codes and IDs may wrap after their underscores, dots, colons and slashes, never inside a word. */
+const breakable = (text: string) => text.split(/(?<=[_.:/])/).flatMap((part, i) => i ? [<wbr key={i} />, part] : [part])
+const severityOrder = { critical: 0, warning: 1 }
+const toneOf = (a: ShownAlert): Tone => a.severity === 'critical' ? 'danger' : 'warning'
+function AlertsDialog({ opened, glass, onClose }: { opened: AlertsOpened | null; glass?: Glass; onClose: () => void }) {
+  // The last one opened stays in place while the dialog closes.
+  const last = useRef(opened), opener = useRef<HTMLElement | null>(null)
+  if (opened) { last.current = opened; opener.current = opened.opener }
+  const query = useQuery({ queryKey: ['operator', 'health'], queryFn: ({ signal }) => operatorApi.health(signal), staleTime: 10_000, enabled: opened !== null })
+  const health = query.data, shown = last.current
+  const open: ShownAlert[] = [...(health?.alerts ?? glass?.system.alerts.top ?? [])].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity])
+  const event = shown?.event, key = shown?.key ?? (event && alertKey(event))
+  const found = key ? open.find(a => a.key === key) : undefined
+  const alerts: ShownAlert[] = !key ? open : found ? [found] : event ? [{ key: key, label: event.subject ?? 'Alert', severity: event.tone === 'danger' ? 'critical' : 'warning', words: event.detail ?? '', since: event.at }] : []
+  const closed = Boolean(key && !found && health)
+  // Glass lists the first three; until Health answers, the count is still all of them.
+  const count = health ? open.length : glass ? glass.system.alerts.critical + glass.system.alerts.warning : open.length
+  return <Dialog open={opened !== null} onOpenChange={next => { if (!next) onClose() }} returnFocus={opener} analytics="glass/alerts"
+    title={key ? alerts[0]?.label ?? 'Alert' : plural(count, 'open alert')} status={key && alerts[0] ? <span className={`ui-dialog__dot ui-tone--${toneOf(alerts[0])}`} aria-hidden="true" /> : undefined}
+    footer={<ButtonLink variant="ghost" to="/operator?view=health">Health <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>}>
+    <ul className="glass-alerts">{alerts.map(a => <li key={a.key} className="glass-alert">
+      {!key && <span className="glass-alert__head"><Dot tone={toneOf(a)} />{a.label}</span>}
+      {a.about && <p className="glass-alert__text">{a.about}</p>}
+      {a.summary && <p className="glass-alert__text">{a.summary}</p>}
+      {a.words !== a.summary && <p className="glass-alert__words">{breakable(a.words)}</p>}
+      <span className="glass-alert__foot">
+        <a href={REPOSITORY + (a.runbook ?? runbookOf(a.key))} target="_blank" rel="noreferrer">Runbook<ArrowUpRight size={14} aria-hidden="true" /></a>
+        {a.workspace && <Link to={`/operator/workspaces/${a.workspace.id}`}>{a.workspace.name}</Link>}
+        <span className="glass-alert__since">{closed ? 'Closed' : `Opened ${since(a.since) ?? ''}`}</span>
+      </span>
+    </li>)}</ul>
+  </Dialog>
 }
 
 const refused = (error: unknown) => error instanceof ApiError && (error.status === 401 || error.status === 403)
@@ -254,6 +303,7 @@ function GlassView() {
   const query = useQuery({ queryKey: ['operator', 'glass'], queryFn: ({ signal }) => operatorApi.glass(signal), staleTime: POLL_MS - 1_000, enabled: view === 'live',
     refetchInterval: current => refused(current.state.error) ? false : POLL_MS, refetchIntervalInBackground: false })
   const activity = useActivity(view === 'live'), glass = query.data
+  const [alerts, setAlerts] = useState<AlertsOpened | null>(null)
   const deliverability = useDeliverability(view === 'deliverability'), dlv = deliverability.data
   const stalled = query.isError || Boolean(activity.error)
   const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} UTC</span>} state={stalled ? 'stalled' : 'live'} />
@@ -263,7 +313,8 @@ function GlassView() {
     <GlassTabs value={view} onValueChange={next => navigate(next === 'live' ? '/glass' : '/glass?view=deliverability')} />
     {view === 'deliverability' ? <DeliverabilityView />
       : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
-      : <GlassBoard fill={glass && board(glass)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} />} period={glassPeriod(search)}
+      : <GlassBoard fill={glass && board(glass, setAlerts)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} open={setAlerts} />} period={glassPeriod(search)}
           onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
+    <AlertsDialog opened={view === 'live' ? alerts : null} glass={glass} onClose={() => setAlerts(null)} />
   </>
 }

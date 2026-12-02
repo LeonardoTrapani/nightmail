@@ -6,7 +6,8 @@ import type { App, Runtime } from '../core/types.js';
 import { operatorActor } from './routes.js';
 import { cachedDashboardRead } from '../auth/dashboard-cache.js';
 import { placesRow, withOpen, type Places } from '../auth/signups.js';
-import { alertLabel, quantile } from './health/routes.js';
+import { alertAbout, alertLabel, AlertWords, quantile } from './health/routes.js';
+import { alertWords } from './health/explain.js';
 import { LATENCY_BUCKETS } from './health/counters.js';
 import { TICK } from './health/thresholds.js';
 import { GRADES, type Grade } from '../standing-model.js';
@@ -124,7 +125,7 @@ const Glass = z.object({
     owed: MicroCentsJson, owing: int.describe('Workspaces with a negative balance.'), usageMonth: MicroCentsJson.describe('This month’s settled usage cost.') }),
   system: z.object({
     status: z.enum(['ok', 'warning', 'critical', 'stale']), measuredAt: z.string().nullable(),
-    alerts: z.object({ critical: int, warning: int, top: z.array(z.object({ key: z.string(), label: z.string(), severity: z.enum(['critical', 'warning']), words: z.string(), since: z.string() })) }),
+    alerts: z.object({ critical: int, warning: int, top: z.array(z.object({ key: z.string(), label: z.string(), severity: z.enum(['critical', 'warning']), words: z.string(), since: z.string(), ...AlertWords })) }),
     ses: z.object({
       regions: z.array(z.object({ region: z.string(), place: z.string(), sending: z.boolean(), receiving: z.boolean(),
         maxSendRate: z.number().nullable(), max24HourSend: z.number().nullable(), sentLast24Hours: z.number().nullable(),
@@ -152,7 +153,7 @@ type Raw = {
   received: { today: number; spam: number; capped: boolean }; received_hourly: number[];
   credit: { today: string; month: string }; credit_daily: number[]; owed: { uc: string; workspaces: number }; usage: string;
   health: { generatedAt: string | null; stale: boolean; campaigns: { id: string; rate: number | null }[] | null } | null;
-  alerts: { key: string; kind: string; severity: 'critical' | 'warning'; words: string; since: string }[];
+  alerts: { key: string; kind: string; severity: 'critical' | 'warning'; value: number; words: string; since: string }[];
   ses: { region: string; sending: boolean; receiving: boolean; maxSendRate: number | null; max24HourSend: number | null; sentLast24Hours: number | null; checkedAt: string | null }[];
   views: number; visitors: { n: number; capped: boolean }; views_hourly: number[]; referrers: { host: string; views: number }[]; views_through: string | null;
 };
@@ -252,7 +253,7 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
       (SELECT json_build_object('uc',coalesce(sum(-a.balance_uc),0)::text,'workspaces',count(*)) FROM billing_accounts a WHERE a.unpaid_since IS NOT NULL AND a.balance_uc<0) AS owed,
       (SELECT coalesce(sum(billing_month_cost(b.month,b.sent,b.received,b.other_uc)),0)::text FROM billing_accounts a JOIN billing_months b ON b.workspace_id=a.workspace_id AND b.month=t.month_date) AS usage,
       (SELECT json_build_object('generatedAt',${utc(sql`h.generated_at`)},'stale',coalesce(h.generated_at<now()-make_interval(secs=>${TICK.staleSeconds}),true),'campaigns',h.rollup->'campaigns') FROM health_state h WHERE h.singleton) AS health,
-      (SELECT coalesce(json_agg(a),'[]') FROM (SELECT key,kind,severity,words,${utc(sql`since`)} AS since FROM health_alerts ORDER BY severity='critical' DESC,since,key LIMIT 200) a) AS alerts,
+      (SELECT coalesce(json_agg(a),'[]') FROM (SELECT key,kind,severity,value,words,${utc(sql`since`)} AS since FROM health_alerts ORDER BY severity='critical' DESC,since,key LIMIT 200) a) AS alerts,
       (SELECT coalesce(json_agg(json_build_object('region',p.region,'sending',${poolSends()},'receiving',${poolReceives()},'maxSendRate',l.max_send_rate,'max24HourSend',l.max_24_hour_send,
           'sentLast24Hours',l.sent_last_24_hours,'checkedAt',${utc(sql`l.checked_at`)}) ORDER BY p.region),'[]')
         FROM provider_pool_regions p LEFT JOIN provider_account_limits l ON l.aws_account_id=p.aws_account_id AND l.region=p.region AND l.checked_at IS NOT NULL) AS ses,
@@ -268,7 +269,9 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
       ${utc(sql`t.today`)} AS visitors_day,(SELECT ${utc(sql`min(hour)`)} FROM analytics_hours) AS visitors_from,
       (SELECT md5(coalesce(string_agg(hour::text||snapshot,',' ORDER BY hour),'')) FROM analytics_hours WHERE hour>=t.today-make_interval(hours=>${24 * FUNNEL_DAYS.month})) AS visitors_key
     FROM t`);
-  return shape(r!, await visitorDays(runtime, r!), runtime.config);
+  // The first three open alerts (as shape lists them) in words: their campaigns, jobs and codes named.
+  const [days, words] = await Promise.all([visitorDays(runtime, r!), alertWords(runtime.db, r!.alerts.filter(a => alertLabel(a.kind)).slice(0, 3))]);
+  return shape(r!, days, runtime.config, words);
 }
 
 type VisitorDay = { visited: number; clicked: number };
@@ -312,14 +315,14 @@ function funnelPeriod(r: Raw, days: VisitorDay[], name: keyof typeof FUNNEL_DAYS
     signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend };
 }
 
-function shape(r: Raw, days: VisitorDay[], config: Pick<Runtime['config'], 'deploy' | 'support'>): Glass {
+function shape(r: Raw, days: VisitorDay[], config: Pick<Runtime['config'], 'deploy' | 'support'>, words: Awaited<ReturnType<typeof alertWords>>): Glass {
   const num = (value: unknown) => Number(value ?? 0);
   // The send routes' latency: their minutes' histograms added up, read as the Health page reads a route's.
   const rows = r.send_api.filter(row => row.n > 0), requests = rows.reduce((sum, row) => sum + row.n, 0);
   const hist = Array.from({ length: LATENCY_BUCKETS.length + 1 }, (_, i) => rows.reduce((sum, row) => sum + (row.hist?.[i] ?? 0), 0));
   const slowest = Math.max(0, ...rows.map(row => row.slowest));
   const rates = new Map((r.health?.campaigns ?? []).map(c => [c.id, c.rate]));
-  const alerts = r.alerts.flatMap(a => { const label = alertLabel(a.kind); return label ? [{ key: a.key, label, severity: a.severity, words: a.words.replaceAll('`', ''), since: a.since }] : []; });
+  const alerts = r.alerts.flatMap(a => { const label = alertLabel(a.kind); return label ? [{ key: a.key, label, about: alertAbout(a.kind), severity: a.severity, words: a.words.replaceAll('`', ''), since: a.since }] : []; });
   const critical = alerts.filter(a => a.severity === 'critical').length, warning = alerts.length - critical;
   const status = !r.health?.generatedAt || r.health.stale ? 'stale' : critical ? 'critical' : warning ? 'warning' : 'ok';
   const nul = (value: unknown) => value === null || value === undefined ? null : Number(value);
@@ -353,7 +356,7 @@ function shape(r: Raw, days: VisitorDay[], config: Pick<Runtime['config'], 'depl
       screened: num(r.screened.screened), rejected: num(r.screened.rejected), hourly: r.screened_hourly.map(num) },
     api: apiFigures(r),
     money: { creditToday: r.credit.today, creditMonth: r.credit.month, creditDaily: r.credit_daily.map(num), owed: r.owed.uc, owing: num(r.owed.workspaces), usageMonth: r.usage },
-    system: { status, measuredAt: r.health?.generatedAt ?? null, alerts: { critical, warning, top: alerts.slice(0, 3) }, ses, deploy: { sha: config.deploy?.sha ?? null, at: config.deploy?.at ?? null } },
+    system: { status, measuredAt: r.health?.generatedAt ?? null, alerts: { critical, warning, top: alerts.slice(0, 3).map(a => ({ ...a, summary: words.get(a.key)?.summary ?? null, workspace: words.get(a.key)?.workspace ?? null })) }, ses, deploy: { sha: config.deploy?.sha ?? null, at: config.deploy?.at ?? null } },
     visitors: { views: num(r.views), day: { last: num(r.views_day.last), previous: num(r.views_day.previous) }, visitors: { n: num(r.visitors.n), atLeast: r.visitors.capped }, hourly: r.views_hourly.map(num), referrers: r.referrers, through: r.views_through },
   };
 }

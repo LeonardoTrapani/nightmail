@@ -327,8 +327,10 @@ export type GlassRowDef = { key: string; label?: string; spark?: true; meter?: t
 export type GlassFill = { label?: ReactNode; hint?: ReactNode; spark?: readonly number[]; value: ReactNode; unit?: ReactNode; tone?: Tone; empty?: boolean
   meter?: { value: number; max: number; mark?: number; tone?: Tone; label?: string }; cells?: ReactNode[] }
 /** A tile: its figure, a hint under it, and in its foot a trend (`spark`, oldest first), parts of a whole (`parts`), a share (`meter`) or a line of text (`note`). */
+/** `open`: the tile is a button that opens its details (Health's open alerts). */
 export type GlassTileFill = { value: ReactNode; hint?: ReactNode; tone?: Tone; delta?: { text: string; tone?: Tone; title: string }
-  spark?: readonly number[]; note?: ReactNode; parts?: { value: number; tone: Tone; label: string }[]; meter?: { value: number; max: number; tone?: Tone; label: string } }
+  spark?: readonly number[]; note?: ReactNode; parts?: { value: number; tone: Tone; label: string }[]; meter?: { value: number; max: number; tone?: Tone; label: string }
+  open?: (opener: HTMLElement) => void }
 export type GlassRegionFill = { region: ReactNode; place: ReactNode; sending: ReactNode; receiving: ReactNode; rate: ReactNode; quota: ReactNode; share: ReactNode
   meter?: { value: number; max: number; tone?: Tone; label: string }; checked: ReactNode; empty?: boolean }
 export type GlassBoardFill = { tile: (key: string) => GlassTileFill; funnel: (key: string, period: GlassPeriod) => { value: ReactNode; note?: ReactNode; share?: ReactNode; meter: { value: number; max: number } }
@@ -368,19 +370,21 @@ export const glassGroups: GlassGroupDef[] = [
 
 function GlassTile({ label, to, span, fill }: { label: string; to?: string; span?: string; fill?: GlassTileFill }) {
   const body = <>
-    <div className="glass-tile__head"><span className="glass-tile__label">{label}{span && <span className="glass-tile__span"> · {span}</span>}</span>
+    <span className="glass-tile__head"><span className="glass-tile__label">{label}{span && <span className="glass-tile__span"> · {span}</span>}</span>
       {/* Laid out from the head's right edge and pulled back by its own width: a change that grows never moves a box. */}
       {to ? <ArrowUpRight size={14} className="glass-tile__arrow" aria-hidden="true" />
-        : <span className="glass-delta">{fill?.delta && <span className={`ui-tone--${fill.delta.tone ?? 'neutral'}`} title={fill.delta.title}>{fill.delta.text}</span>}</span>}</div>
-    <div className={fill?.tone && fill.tone !== 'neutral' ? `glass-tile__figure ui-tone--${fill.tone}` : 'glass-tile__figure'}>{fill ? fill.value : <Skeleton width={96} height={22} />}</div>
-    <div className="glass-tile__hint">{fill ? fill.hint : <Skeleton width={128} height={10} />}</div>
-    <div className="glass-tile__foot">{fill?.parts ? <span className="glass-parts" role="img" aria-label={fill.parts.map(p => `${p.label} ${p.value}`).join(', ')}>{fill.parts.map(p => <i key={p.label} className={`ui-tone--${p.tone}`} style={{ flexGrow: p.value }} />)}</span>
+        : <span className="glass-delta">{fill?.delta && <span className={`ui-tone--${fill.delta.tone ?? 'neutral'}`} title={fill.delta.title}>{fill.delta.text}</span>}</span>}</span>
+    <span className={fill?.tone && fill.tone !== 'neutral' ? `glass-tile__figure ui-tone--${fill.tone}` : 'glass-tile__figure'}>{fill ? fill.value : <Skeleton width={96} height={22} />}</span>
+    <span className="glass-tile__hint">{fill ? fill.hint : <Skeleton width={128} height={10} />}</span>
+    <span className="glass-tile__foot">{fill?.parts ? <span className="glass-parts" role="img" aria-label={fill.parts.map(p => `${p.label} ${p.value}`).join(', ')}>{fill.parts.map(p => <i key={p.label} className={`ui-tone--${p.tone}`} style={{ flexGrow: p.value }} />)}</span>
       : fill?.meter ? <Meter value={fill.meter.value} max={fill.meter.max} tone={fill.meter.tone} label={fill.meter.label} />
       : fill?.note ? <span className="glass-tile__note">{fill.note}</span>
-      : <Sparkline values={fill?.spark ?? []} />}</div>
+      : <Sparkline values={fill?.spark ?? []} />}</span>
   </>
+  const open = fill?.open
   return to
     ? <Link to={to} className="glass-tile glass-tile--link" aria-label={label}>{body}</Link>
+    : open ? <button type="button" className="glass-tile glass-tile--link" aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{body}</button>
     : <div className="glass-tile" role="group" aria-label={span ? `${label} · ${span}` : label}>{body}</div>
 }
 const regionSkeleton: GlassRegionFill = { region: <Skeleton width={72} height={12} />, place: '', sending: <Skeleton width={56} height={12} />, receiving: <Skeleton width={56} height={12} />, rate: <Skeleton width={40} height={12} />,
