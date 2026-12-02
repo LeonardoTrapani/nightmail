@@ -31,6 +31,9 @@ const gate = async (db: DbExecutor, w: string, h: ClaimedWebhook, claim?: Claim)
 const NOT_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
   'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID']);
 const notSent = (e: unknown) => e instanceof Error && NOT_SENT.has(String((e as { code?: unknown }).code));
+/** The HTTP status the endpoint answered, carried on its refusal or retry so the delivery records it (lastStatusCode). */
+const answered = <E extends ApiError>(e: E, status: number) => Object.assign(e, { endpointStatus: status });
+export const answeredStatus = (e: unknown) => e instanceof ApiError ? (e as { endpointStatus?: number }).endpointStatus ?? null : null;
 /** A transport deferral (the timeout breaker) happens before anything leaves: it keeps the attempts already spent. */
 const keepAttempts = (e: unknown) => e instanceof JobDeferred ? new JobDeferred(e.availableAt, e.payload, true) : e;
 /**
@@ -97,6 +100,6 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
   if (result.status >= 200 && result.status < 300) { await mark('delivered'); return result; }
   await mark('retry');
   if (result.status === 429 || result.status === 408 || result.status >= 500)
-    throw new ActionRetry(result.status === 429 ? 'DESTINATION_THROTTLED' : 'DESTINATION_UNAVAILABLE', retryAfterMs(result.retryAfter));
-  throw new ApiError(422, 'DESTINATION_REFUSED', `Endpoint returned HTTP ${result.status}.`);
+    throw answered(new ActionRetry(result.status === 429 ? 'DESTINATION_THROTTLED' : 'DESTINATION_UNAVAILABLE', retryAfterMs(result.retryAfter)), result.status);
+  throw answered(new ApiError(422, 'DESTINATION_REFUSED', `Endpoint returned HTTP ${result.status}.`), result.status);
 }

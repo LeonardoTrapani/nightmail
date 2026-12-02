@@ -54435,6 +54435,25 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.deepEqual(await queued(),{'once-a':2,'once-b':1});
         }finally{await call('PUT','/v1/rules',{});for(const id of Object.values(ids))await call('DELETE',`/v1/inbound/webhooks/${id}?detach=true`);}
       });
+      await t.test("delivery: a routed endpoint's failing answer is recorded with its HTTP status",async()=>{
+        // A 5xx is retried (DESTINATION_UNAVAILABLE) and a 4xx is final (DESTINATION_REFUSED); either way the delivery keeps
+        // the status the endpoint answered, as a plain subscription's WEBHOOK_HTTP_ERROR does.
+        const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{ActionRetry}=await import('./src/webhooks/endpoint-delivery.js');
+        await call('POST','/v1/endpoints',{type:'webhook',name:'status-kept',url:'https://hooks.example.org/status-kept'},201);
+        await route('status@receive.example',['webhook:status-kept'],'status-kept');
+        const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='status-kept'",[wid])).rows[0].id;
+        const prev=runtime.webhookFetch;let reply=503;runtime.webhookFetch=async()=>({status:reply});
+        try{
+          const m=await ingest('status-kept',['status@receive.example']);
+          const d=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,m.id])).rows[0].id as string;
+          const listed=async()=>{const page=await call('GET',`/v1/inbound/webhooks/${hookId}/deliveries`) as {data:{id:string;status:string;lastStatusCode:number|null;lastError:string|null}[]};const x=page.data.find(x=>x.id===d)!;return {status:x.status,lastStatusCode:x.lastStatusCode,lastError:x.lastError};};
+          await assert.rejects(mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:d},{id:'job_status_kept',workspaceId:wid,attempts:1}),(e:unknown)=>e instanceof ActionRetry&&e.code==='DESTINATION_UNAVAILABLE');
+          assert.deepEqual(await listed(),{status:'pending',lastStatusCode:503,lastError:'DESTINATION_UNAVAILABLE'});
+          reply=404;
+          await assert.rejects(mailboxEventJobs['mailbox.webhook']!(runtime,{deliveryId:d},{id:'job_status_kept',workspaceId:wid,attempts:2}),{code:'DESTINATION_REFUSED'});
+          assert.deepEqual(await listed(),{status:'failed',lastStatusCode:404,lastError:'DESTINATION_REFUSED'});
+        }finally{runtime.webhookFetch=prev;await call('DELETE',`/v1/inbound/webhooks/${hookId}?detach=true`);}
+      });
       await t.test('delivery: a runner whose claim went stale sends nothing once the delivery settled or resumed',async()=>{
         // tear/delivery witnesses: ingest m1 a, claim K m1:W, expire m1:W, run L m1:W, reply L 400, go K;
         // ingest m1 z, claim K m1:V, pause V, expire m1:V, run L m1:V, unpause V, go K.
