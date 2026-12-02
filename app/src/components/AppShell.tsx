@@ -1,6 +1,6 @@
 import { Component, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate, useNavigationType, type NavLinkProps } from 'react-router'
-import { BookOpen, Bot, Ellipsis, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Newspaper, ScrollText, Search, Send, Server, Settings, ShieldCheck, Users, Workflow, type LucideIcon } from 'lucide-react'
+import { BookOpen, Bot, Ellipsis, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Newspaper, ScrollText, Search, Send, Server, Settings, ShieldCheck, Users, Workflow, type LucideIcon } from 'lucide-react'
 import { useRegion, useSession, useWorkspaceAccess } from '../data/context'
 import { preloadRouteChunk, sidebarPaths, usePrefetchQueries, usePrefetchRoute, useRouteIntent } from '../data/prefetch'
 import { useRegionCatalog, useRegionDiscovery } from '../data/regions'
@@ -44,18 +44,16 @@ const UiNotesLayer = chunk(() => import('../features/ui-notes')).page(module => 
 const adminOnly = new Set(['/api-keys', '/smtp-imap', '/domains'])
 type NavItem = readonly [path: string, title: string]
 const navigation: readonly NavItem[] = [['/overview', 'Overview'], ['/logs', 'Logs'], ['/receiving', 'Mail routing'], ['/campaigns', 'Campaigns'], ['/audience', 'Audience'], ['/flows', 'Flows'], ['/domains', 'Domains'], ['/api-keys', 'API keys'], ['/smtp-imap', 'SMTP & IMAP'], ['/docs', 'Docs'], ['/settings', 'Settings']]
-// Nightmail staff (a platform operator role in GET /v1/me) also get the support inbox and the operator console, last.
-const staffLinks: readonly NavItem[] = [['/support', 'Support'], ['/operator', 'Operator']]
+// Nightmail staff (a platform operator role in GET /v1/me) also get the support inbox, the operator console and Glass,
+// the live board (features/operator/glass.tsx), last.
+const staffLinks: readonly NavItem[] = [['/support', 'Support'], ['/operator', 'Operator'], ['/glass', 'Glass']]
 // A self-hosted installation has no operator area; the same address is its Health page (features/operator/health.tsx).
 const selfHostedLinks: readonly NavItem[] = [['/operator', 'Health']]
-// Operator pages with no sidebar entry, reached by their address: named in the breadcrumb and the window title for an
-// operator only, so anyone else sees what an unknown address shows.
-const operatorPages: readonly NavItem[] = [['/glass', 'Glass']]
 // Below 900 px the sidebar becomes a top bar (workspace, theme) and a bottom tab bar: the four areas used most, one
 // thumb-tap away and always in view, and More, a sheet with the rest. A drawer would hide every destination behind a
 // button; the tab bar keeps the main ones visible and says where you are.
 const tabs = ['/overview', '/logs', '/receiving', '/campaigns']
-const icons: Record<string, LucideIcon> = { '/overview': LayoutGrid, '/logs': ScrollText, '/receiving': Inbox, '/campaigns': Send, '/audience': Users, '/flows': Workflow, '/domains': Globe, '/api-keys': KeyRound, '/smtp-imap': Server, '/docs': BookOpen, '/settings': Settings, '/support': LifeBuoy, '/operator': ShieldCheck, '/glass': LayoutGrid }
+const icons: Record<string, LucideIcon> = { '/overview': LayoutGrid, '/logs': ScrollText, '/receiving': Inbox, '/campaigns': Send, '/audience': Users, '/flows': Workflow, '/domains': Globe, '/api-keys': KeyRound, '/smtp-imap': Server, '/docs': BookOpen, '/settings': Settings, '/support': LifeBuoy, '/operator': ShieldCheck, '/glass': Gauge }
 const glyphOf = (path: string) => icons[path] ?? (path.startsWith('/newsletters') ? Newspaper : null)
 const iconOf = (path: string, size: IconSize = 'md') => { const glyph = glyphOf(path); return glyph ? <Icon icon={glyph} size={size} /> : null }
 const current = (path: string, pathname: string) => pathname === path || pathname.startsWith(`${path}/`)
@@ -204,8 +202,9 @@ export function AppShell() {
     if (!access.multiTenant && regions.data && !current && enabled.length) setRegionId(enabled.find(region => region.region === preferred)?.region ?? enabled[0].region)
   }, [access.multiTenant, regions.data, current, enabled, setRegionId])
   // Docs pages name themselves (features/docs).
-  const unlisted = session?.identity?.operator ? operatorPages : []
-  useEffect(() => { if (location.pathname === '/docs' || location.pathname.startsWith('/docs/')) return; document.title = `${[...unlisted, ...newsletters, ...pages, ...(access.multiTenant ? staffLinks : selfHostedLinks)].find(([path]) => location.pathname.startsWith(path))?.[1] ?? productName.toLowerCase()} · ${productName.toLowerCase()}` }, [location.pathname, newsletters.map(([, title]) => title).join('\n'), unlisted.length, mailGateway, flowsOn]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Glass is named in the window title for staff only, so anyone else sees what an unknown address shows.
+  const titled = access.multiTenant ? staffLinks.filter(([path]) => path !== '/glass' || session?.identity?.operator || session?.identity?.staffSignIn) : selfHostedLinks
+  useEffect(() => { if (location.pathname === '/docs' || location.pathname.startsWith('/docs/')) return; document.title = `${[...newsletters, ...pages, ...titled].find(([path]) => location.pathname.startsWith(path))?.[1] ?? productName.toLowerCase()} · ${productName.toLowerCase()}` }, [location.pathname, newsletters.map(([, title]) => title).join('\n'), titled.length, mailGateway, flowsOn]) // eslint-disable-line react-hooks/exhaustive-deps
   // "/" jumps to the page's search box, as in most list-heavy tools, unless you are already typing somewhere.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -296,12 +295,12 @@ export function AppShell() {
     </> : discovery.isFetching ? <><div className="quota-label"><span>Checking SES…</span><Skeleton width={28} /></div><Skeleton height={3} /><SkeletonText lineHeight={18} /></> : needsProvisioning ? null : <><span>SES · {discovery.isError ? 'Check failed' : label(current?.discoveryStatus ?? 'not_discovered')}</span><Link to="/settings">Set up SES</Link></>}</div>
     {access.multiTenant && <div className="sidebar-score-slot"><SidebarScore /></div>}
   </>
-  // ⌘K lists every page of the navigation in the sidebar's order (plus Glass for operators), each with its G shortcut.
-  const commandLinks: readonly NavItem[] = [...links, ...unlisted]
+  // ⌘K lists every page of the navigation in the sidebar's order, each with its G shortcut.
+  const commandLinks: readonly NavItem[] = links
   const commands = useMemo<Command[]>(() => commandLinks.map(([path, title]) => ({ id: commandId(path), path, title, section: 'Pages', icon: glyphOf(path), words: pageWords[path], locked: locked(path),
     shortcut: goKeys[path] ? { keys: ['G', goKeys[path]], label: `G then ${goKeys[path]}` } : undefined, run: () => navigate(path) })), [commandLinks.map(([path, title]) => `${path}:${title}`).join('\n'), access.canAdminister, navigate]) // eslint-disable-line react-hooks/exhaustive-deps
   const grouped = groups.map(([name]) => ({ name, links: links.filter(([path]) => groupOf(path) === name) })).filter(group => group.links.length)
-  const section = [...links, ...unlisted].find(([path]) => on(path) ?? (location.pathname === path || location.pathname.startsWith(`${path}/`)))?.[1] ?? 'Overview'
+  const section = links.find(([path]) => on(path) ?? (location.pathname === path || location.pathname.startsWith(`${path}/`)))?.[1] ?? 'Overview'
   const workspaceName = access.multiTenant ? session?.identity?.workspaces?.find(item => item.id === session?.identity?.workspaceId)?.name ?? 'Workspace' : regionId || productName
   const overlays = <><AgentWaiting />{connectHost}{support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
   const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}
