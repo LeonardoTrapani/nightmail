@@ -8554,7 +8554,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await listed(key.id)).lastChange, { at, action, actor });
     // Activity (hosted dashboards) reads the same trail.
     const [{ customerTrail }, { drizzle }] = await Promise.all([import('./src/auth/audit.js'), import('drizzle-orm/node-postgres')]);
-    const activity = (await customerTrail(drizzle(db), ['default'], { action: 'api_key.', limit: 100 })).data.filter(e => e.target?.id === key.id);
+    const activity = (await customerTrail(drizzle(db), ['default'], { action: 'api_key.', limit: 100 }, false)).data.filter(e => e.target?.id === key.id);
     assert.deepEqual(activity.map(e => e.id), changes.map(e => e.id));
     error(await http('GET', '/v1/api-keys/key_missing/changes', MANAGER), 404, 'NOT_FOUND');
 
@@ -15755,6 +15755,58 @@ describe('Hosted MCP OAuth and tools', () => {
         if (path === '/mcp?codemode=false') { assert.ok(tools.some(tool => tool.name === 'getFlowStats')); assert.ok(tools.length <= 320, line); }
       }
       t.diagnostic(`flows on, Hosted owner sign-in: ${measured.join('; ')}`);
+    });
+  });
+
+  test('senders off, no staff-side audit reader answers a summary senderId: the operator trails, the support trace, context and audit list, and the support inbox; on, each does', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      Object.assign(runtime.config, { senders: true, multiTenant: true, allowedSubjects: [], staffGoogleDomains: [],
+        support: { url: 'https://support.example.com/start', signingKey: supportSigningKey() } });
+      const app = (await import('./src/app.js')).createApp();
+      const send = async (method: string, path: string, headers: Record<string, string> = {}, body?: Json): Promise<Reply> => {
+        const res = await app.fetch(new Request(PUBLIC_ORIGIN + path, { method, headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined }), runtime);
+        const text = await res.text(); let parsed: unknown = text; try { parsed = JSON.parse(text); } catch { /* not JSON */ }
+        return { status: res.status, body: parsed, headers: res.headers };
+      };
+      const session = (f: SessionFixture) => ({ cookie: f.cookie, origin: PUBLIC_ORIGIN });
+      // This test's own customer and workspace: a handoff is limited per user per day.
+      const owner = await sessionFixture(t), operator = await sessionFixture(t, { staff: true });
+      const wid = unique('senders-audit-ws');
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [wid]);
+      await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES ($1,$2,$3,'owner')", [unique('mem'), wid, owner.userId]);
+      await db.query("DELETE FROM workspace_members WHERE workspace_id='default' AND user_id=$1", [owner.userId]);
+      await db.query(`INSERT INTO platform_operators(user_id, role, reason) VALUES ($1, 'operator:read', 'senders audit acceptance fixture')`, [operator.userId]);
+      // A child sender and a key made for it, with senders on, so the create's summary records after.senderId.
+      const domain = `${unique('senders-audit')}.example`;
+      await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [domain, wid]);
+      const child = ok(await send('POST', '/v1/senders', session(owner), { name: 'Customer', dailyLimit: 100, domains: [domain] }), 201);
+      const created = await send('POST', '/v1/api-keys', session(owner), { name: unique('senders-audit-child'), senderId: child.id }), made = ok(created, 201), requestId = created.headers.get('x-request-id')!;
+      // A support conversation for that person and workspace, which is how the support routes read its trail.
+      const { supportPlatform, platformRuntime } = await import('./src/support/platform.js');
+      const platform = supportPlatform(async (req, conversation) => app.fetch(req, { ...runtime, ...platformRuntime(conversation) }), () => runtime.config);
+      const base32 = 'abcdefghijklmnopqrstuvwxyz234567', id = `conv_${Array.from(crypto.getRandomValues(new Uint8Array(26)), b => base32[b & 31]).join('')}`;
+      const handoff = ok(await send('POST', '/v1/contact-support', session(owner), {}), 201);
+      assert.equal((await platform.registerConversation({ conversationId: id, evidence: { kind: 'handoff', token: handoff.token } })).status, 201);
+      const stamped = async (path: string): Promise<Reply> => { const r = await platform.request(id, 'GET', path); return { status: r.status, body: r.body, headers: new Headers(r.requestId ? { 'x-request-id': r.requestId } : {}) }; };
+      // Every reader of a stored audit summary, each through the route staff actually use.
+      const readers = async (): Promise<[string, Json[]][]> => {
+        const [workspace, user, trace, context, audit, inbox] = await Promise.all([
+          send('GET', `/v1/operator/workspaces/${wid}/audit?action=api_key.&limit=100`, session(operator)).then(page),
+          send('GET', `/v1/operator/users/${owner.userId}/audit?action=api_key.&limit=100`, session(operator)).then(page),
+          stamped(`/v1/support/requests/${requestId}`).then(ok).then(body => body.auditEvents as Json[]),
+          stamped('/v1/support/context').then(ok).then(body => body.recentActivity as Json[]),
+          stamped('/v1/support/audit?action=api_key.&limit=100').then(page),
+          send('GET', `/v1/operator/support-inbox/${id}`, session(operator)).then(ok).then(body => body.customer.activity as Json[]),
+        ]);
+        return [['workspace audit', workspace], ['user audit', user], ['request trace', trace], ['support context', context], ['support audit', audit], ['support inbox', inbox]];
+      };
+      // The create's entry, found by the unique name it recorded, carries the child while senders are on.
+      const recorded = (entries: Json[]) => entries.find((entry: Json) => entry.summary?.after?.name === made.name);
+      for (const [label, entries] of await readers()) assert.equal(recorded(entries)?.summary.after.senderId, child.id, label);
+      // Off, none of them answers it in any entry's before or after; the stored row keeps it.
+      runtime.config.senders = false;
+      for (const [label, entries] of await readers()) for (const entry of entries) assert.ok(!('senderId' in (entry.summary?.before ?? {})) && !('senderId' in (entry.summary?.after ?? {})), `${label}: ${JSON.stringify(entry)}`);
+      assert.equal((await db.query("SELECT summary->'after'->>'senderId' AS sender FROM audit_events WHERE workspace_id=$1 AND target_id=$2 AND action='api_key.create'", [wid, made.id])).rows[0].sender, child.id, 'The stored row keeps it.');
     });
   });
 });
@@ -67084,6 +67136,99 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       await run('email.dispatch');
       assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [fromA2])).rows, [{ status: 'accepted', sender_id: childA.id }]);
     });
+  });
+
+  test('switched off, senderId is in nothing a caller reads: keys and their history, webhook payloads as listed and as posted, and MCP tools; switched on, it is in each', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, domain = domainName('senders-field');
+      await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [domain, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-field-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const child = ok(await request('POST', '/v1/senders', key, { name: 'Customer', dailyLimit: 100, domains: [domain] }), 201);
+      const made = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-field-child'), senderId: child.id }), 201);
+      const renamed = ok(await request('PATCH', `/v1/api-keys/${made.id}`, key, { name: unique('senders-field-child') }));
+      const listed = async () => page(await request('GET', '/v1/api-keys', key)).find((row: Json) => row.id === made.id);
+      const history = async () => page(await request('GET', `/v1/api-keys/${made.id}/changes`, key));
+      // The Activity page answers only on Hosted (auth/audit.ts registerAudit); the send below runs as this simulated fixture always does.
+      const activity = async () => {
+        const hosted = runtime.config.multiTenant;
+        runtime.config.multiTenant = true;
+        try { return page(await local('GET', '/v1/activity?limit=100')); } finally { runtime.config.multiTenant = hosted; }
+      };
+      // On: the key made for the child says so in each answer, and so does the entry its creation recorded.
+      assert.deepEqual([made.senderId, renamed.senderId, (await listed())?.senderId], [child.id, child.id, child.id]);
+      assert.ok((await history()).some((entry: Json) => entry.summary?.after?.senderId === child.id));
+      assert.ok((await activity()).some((entry: Json) => entry.summary?.after?.senderId === child.id));
+      // A webhook for the event a simulated dispatch publishes, one send as the child, and the delivery it makes.
+      const hook = ok(await local('POST', '/v1/webhooks', { url: `https://example.com/hooks/${unique('senders-field')}`, eventTypes: ['email.sent'] }), 201);
+      const posted: Json[] = [], transport = runtime.webhookFetch;
+      runtime.webhookFetch = async (_url, init) => { posted.push(JSON.parse(init.body)); return { status: 204 }; };
+      t.after(() => { runtime.webhookFetch = transport; });
+      const email = ok(await request('POST', '/v1/emails/send', key, mail({ from: `hello@${domain}`, senderId: child.id })), 202).id;
+      await run('email.dispatch');
+      const delivery = page(await request('GET', `/v1/webhooks/${hook.id}/deliveries`, key)).find((row: Json) => row.payload.data.emailId === email);
+      assert.ok(delivery, 'The dispatch published the email.sent event the webhook was given.');
+      const deliveryRead = async (id: string) => ok(await request('GET', `/v1/webhooks/${hook.id}/deliveries/${id}`, key));
+      // On: the delivery log, its detail and the posted body all carry the child's ID.
+      assert.deepEqual([delivery.payload.data.senderId, (await deliveryRead(delivery.id)).payload.data.senderId], [child.id, child.id]);
+      await run('operation.webhook');
+      assert.equal(posted[0]?.data.senderId, child.id);
+      const tools = async (path = '/mcp?codemode=false') => ok(await request('POST', path, key, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders)).result.tools as Json[];
+      const senderTool = (await tools()).find((tool: Json) => tool.name === 'sendEmail');
+      assert.ok(senderTool, 'sendEmail is listed while senders are on.');
+      assert.match(JSON.stringify(senderTool), /"senderId"/, 'sendEmail takes the field while senders are on.');
+      // The senders' tools are in the admin toolset, so a sending-only listing has the same tool names either way: cached, it must not cross the switch.
+      const narrowed = '/mcp?codemode=false&toolsets=sending';
+      assert.match(JSON.stringify((await tools(narrowed)).find((tool: Json) => tool.name === 'sendEmail')), /"senderId"/, 'A sending-only listing takes the field too while senders are on.');
+      // Off: the same key, history, Activity, delivery and posted body are read without the field, though the stored payloads keep it.
+      runtime.config.senders = false;
+      const readBack = await listed();
+      assert.ok(readBack && !('senderId' in readBack), 'The key made for the child is still listed, without its senderId.');
+      assert.ok(!('senderId' in ok(await request('PATCH', `/v1/api-keys/${made.id}`, key, { name: unique('senders-field-child') }))));
+      for (const entries of [await history(), await activity()]) for (const entry of entries) assert.ok(!('senderId' in (entry.summary?.before ?? {})) && !('senderId' in (entry.summary?.after ?? {})), JSON.stringify(entry));
+      assert.ok(!('senderId' in (await deliveryRead(delivery.id)).payload.data));
+      assert.ok(!('senderId' in page(await request('GET', `/v1/webhooks/${hook.id}/deliveries`, key)).find((row: Json) => row.id === delivery.id)!.payload.data));
+      assert.equal((await db.query("SELECT payload->'data'->>'senderId' AS sender FROM operation_deliveries WHERE id=$1", [delivery.id])).rows[0].sender, child.id, 'The stored payload keeps it.');
+      // Posted again by hand, the same delivery's body has no such field either, and no listed tool names it.
+      ok(await request('POST', `/v1/webhooks/${hook.id}/deliveries/${delivery.id}/retry`, key), 202);
+      await run('operation.webhook');
+      assert.equal(posted.length, 2);
+      assert.ok(!('senderId' in posted[1]!.data));
+      assert.ok(!JSON.stringify(await tools()).includes('senderId'), 'No listed tool names the field.');
+      assert.ok(!JSON.stringify(await tools(narrowed)).includes('senderId'), 'The sending-only listing cached while senders were on is not answered for them off.');
+      // On again: what was stored is read back, so switching them off destroyed nothing.
+      runtime.config.senders = true;
+      assert.equal((await listed())?.senderId, child.id);
+      assert.equal((await deliveryRead(delivery.id)).payload.data.senderId, child.id);
+    });
+  });
+
+  test('until senders are released, the published reference and the SDK’s input leave senderId out, and the registered document keeps it', async () => {
+    const [{ createOpenApiApp }, { createRegisteredDocument, publicDocument, sdkDocument }] = await Promise.all([import('./src/app.js'), import('./src/docs/openapi-docs.js')]);
+    const registered = createRegisteredDocument(await createOpenApiApp()) as Json;
+    // Every object anywhere in a document that carries a senderId of its own: as a property, or as one something must give.
+    const carries = (document: Json) => {
+      let found = 0;
+      const walk = (value: unknown): void => {
+        if (!value || typeof value !== 'object') return;
+        if (Array.isArray(value)) { value.forEach(walk); return; }
+        const object = value as Json;
+        if (object.properties && Object.hasOwn(object.properties, 'senderId')) found++;
+        if (Array.isArray(object.required) && object.required.includes('senderId')) found++;
+        Object.values(object).forEach(walk);
+      };
+      walk(document);
+      return found;
+    };
+    for (const name of ['ApiKey', 'CreateApiKey', 'SendEmailInput', 'SendEmailBatchInput', 'Email']) assert.ok(registered.components.schemas[name].properties.senderId, name);
+    const [published, sdk] = [publicDocument(registered), sdkDocument(registered)];
+    assert.equal(carries(published), 0, 'The published reference never has the field.');
+    assert.equal(carries(sdk), 0, 'The SDK generates without it until senders are released.');
+    assert.ok(sdk.paths['/v1/senders'], 'The SDK still generates the senders’ operations.');
+    assert.equal(published.paths['/v1/senders'], undefined, 'The published reference leaves them out (flows/gate.ts unreleasedOperations).');
+    assert.equal(carries(JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8'))), 0, 'api/openapi.json is the published reference, regenerated.');
+    assert.doesNotMatch(await readFile(new URL('../sdk/src/types.gen.ts', import.meta.url), 'utf8'), /^\s*senderId\??:/m, 'The SDK declares no senderId field.');
   });
 });
 

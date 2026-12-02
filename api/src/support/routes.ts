@@ -215,7 +215,7 @@ export async function requestTrace(c: Ctx, list: string[], requestId: string) {
     } catch (error) { if (!(error instanceof LogsUnavailable)) throw error; return { logs: [], logsAvailable: false }; }
   };
   const [{ logs, logsAvailable }, { data: auditEvents }, { rows: campaigns }, { rows: routing }] = await Promise.all([
-    logLines(), customerTrail(db, list, AuditFilters.parse({ requestId, limit: 20 })),
+    logLines(), customerTrail(db, list, AuditFilters.parse({ requestId, limit: 20 }), c.env.config.senders === true),
     list.length ? db.execute<{ workspaceId: string; id: string; name: string; state: string; error: unknown }>(sql`SELECT workspace_id AS "workspaceId", id, coalesce(draft ->> 'name', id) AS name, state, error
       FROM sending_campaigns WHERE request_id = ${requestId} AND workspace_id = ANY(${ids(list)}) LIMIT 20`) : { rows: [] },
     list.length ? db.execute<{ workspaceId: string; version: number; resourceId: string; at: string }>(sql`SELECT workspace_id AS "workspaceId", version, resource_id AS "resourceId", created_at::text AS at
@@ -419,7 +419,7 @@ export function registerSupport(app: App) {
     const [{ rows: [user] }, { rows: [handoff] }, summaries, domains, recent, activity, stand, { rows: enforcement }] = await Promise.all([
       db.execute<{ id: string; name: string | null; email: string | null; created_at: string | null }>(sql`SELECT id, name, email, created_at::text FROM nightmail_users WHERE id = ${scope.userId}`),
       db.execute<{ id: string; page: string | null; request_ids: string[]; message: string | null; created_at: string }>(sql`SELECT h.id, h.page, h.request_ids, h.message, h.created_at::text FROM support_handoffs h WHERE h.conversation_id = ${scope.conversation.id} ORDER BY h.created_at LIMIT 1`),
-      workspaceSummaries(db, workspaces, email), domainSummaries(db, domainIds, 50), failures(db, list, hookIds), admin.length ? customerTrail(db, admin, AuditFilters.parse({ limit: 20 })) : Promise.resolve({ data: [] as z.infer<typeof AuditEntry>[] }), standings(db, list),
+      workspaceSummaries(db, workspaces, email), domainSummaries(db, domainIds, 50), failures(db, list, hookIds), admin.length ? customerTrail(db, admin, AuditFilters.parse({ limit: 20 }), c.env.config.senders === true) : Promise.resolve({ data: [] as z.infer<typeof AuditEntry>[] }), standings(db, list),
       db.execute<{ workspaceId: string; kind: string; since: string | null; reason: string | null }>(sql`SELECT workspace_id AS "workspaceId", 'sending_paused' AS kind, paused_at::text AS since,
           left(to_jsonb(pc) ->> 'pause_reason', 300) AS reason FROM provider_connections pc WHERE workspace_id = ANY(${ids(list)}) AND paused_at IS NOT NULL
         UNION ALL SELECT workspace_id, 'campaign_paused:' || id, paused_at::text, left(pause_reason::text, 300) FROM sending_campaigns WHERE workspace_id = ANY(${ids(list)}) AND state = 'paused' LIMIT 20`),
@@ -570,7 +570,7 @@ export function registerSupport(app: App) {
   });
   app.openapi(createRoute({ ...meta('listSupportAudit', 'The audit trail the customer sees in Settings → Activity (who changed what, when, from where), for the workspaces they own or administer. Filter by time, action or actor; newest first.'), path: '/v1/support/audit', request: { query: WorkspaceFilter.extend(AuditFilters.shape) }, responses: { 200: response(z.object({ data: z.array(AuditEntry), nextCursor: z.string().nullable() })), ...errors } }), async c => {
     const { workspaceId: _w, ...filters } = c.req.valid('query');
-    return c.json(await customerTrail(c.env.db, scoped(c, ['owner', 'admin']).ids, filters), 200);
+    return c.json(await customerTrail(c.env.db, scoped(c, ['owner', 'admin']).ids, filters, c.env.config.senders === true), 200);
   });
   // The customer's own requests, from this Worker's request lines in Workers Logs (src/support/logs.ts).
   const Retention = z.literal(`${LOG_RETENTION_DAYS} days`).describe('How long Workers Logs keep request lines.');

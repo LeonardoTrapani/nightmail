@@ -1,12 +1,13 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createOpenApiApp } from './app.js';
-import { createRegisteredDocument, publicDocument } from './docs/openapi-docs.js';
+import { createRegisteredDocument, publicDocument, sdkDocument } from './docs/openapi-docs.js';
 const document = createRegisteredDocument(await createOpenApiApp());
 const published = publicDocument(document);
 if (process.argv.includes('--sdk')) {
-  // Build input only: never copy this full contract into a public directory.
+  // Build input only: never copy this full contract into a public directory. Every operation, without the fields that are
+  // not released yet (sdkDocument).
   await mkdir(new URL('../dist/', import.meta.url), { recursive: true });
-  await writeFile(new URL('../dist/openapi-sdk.json', import.meta.url), JSON.stringify(document));
+  await writeFile(new URL('../dist/openapi-sdk.json', import.meta.url), JSON.stringify(sdkDocument(document)));
 }
 await writeFile(new URL('../openapi.json', import.meta.url), JSON.stringify(published, null, 2) + '\n');
 console.log(`Generated OpenAPI for ${Object.keys(published.paths ?? {}).length} paths.`);

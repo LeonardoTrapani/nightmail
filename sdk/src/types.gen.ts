@@ -366,10 +366,6 @@ export type ApiKey = {
          */
         client: string | null;
     } | null;
-    /**
-     * Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains.
-     */
-    senderId?: string;
 };
 
 export type CreateApiKey = {
@@ -390,10 +386,6 @@ export type CreateApiKey = {
      * When the key stops working. Omit or null for a key that never expires; an inbox key also ends with its inbox, and its expiry is at most that end.
      */
     expiresAt?: string | null;
-    /**
-     * A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled.
-     */
-    senderId?: string;
 };
 
 /**
@@ -2177,10 +2169,6 @@ export type SendEmailInput = {
      */
     screen?: boolean;
     /**
-     * Send as this sender (listSenders): its daily limit and status apply, and every From must be at a domain assigned to it. Omit, or give the root sender’s ID, to send as the workspace itself; a key made for a sender always sends as it. Only where senders are enabled.
-     */
-    senderId?: string;
-    /**
      * Track a conversation through this receivable address. Use explicit subject and text/html. Requires unrestricted manage permission; From and Reply-To must belong to the address.
      */
     replyAddressId?: string;
@@ -2216,10 +2204,6 @@ export type SendEmailBatchInput = {
      * Up to 100 messages. Their html and text together may hold 10 MiB (413 BATCH_CONTENT_TOO_LARGE).
      */
     emails: Array<BatchSendEmailItem>;
-    /**
-     * Send every message as this sender (listSenders), as sendEmail senderId does.
-     */
-    senderId?: string;
 };
 
 export type BatchSendEmailItem = {
@@ -2370,10 +2354,6 @@ export type Email = {
      */
     createdAt: string;
     updatedAt: string;
-    /**
-     * The child sender it was sent as (listSenders); null for the workspace itself. Only where senders are enabled.
-     */
-    senderId?: string | null;
 };
 
 export type EmailDetail = {

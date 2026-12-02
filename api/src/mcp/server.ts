@@ -283,7 +283,8 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
     // Every listing, plain and Code Mode, leaves out the hints that equal the spec's defaults (listedTool).
     return [...tools, ...support ? supportTools : []].map(listedTool);
   }
-  const catalogListing = listing(listings, `${connection ? 'connection' : 'key'}|${codeMode}|${[...visible.keys()].join(',')}${support ? '|support' : ''}`, listTools);
+  // The senders switch is part of the key: the same tools list senderId only while it is on.
+  const catalogListing = listing(listings, `${connection ? 'connection' : 'key'}|${codeMode}|${[...visible.keys()].join(',')}${support ? '|support' : ''}${runtime.config.senders === true ? '|senders' : ''}`, listTools);
   if (session !== null) {
     const reason = staleLegacySession(session, listingAccess(principal), catalogListing.snapshot());
     if (reason) {
@@ -642,8 +643,9 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
 
 export function registerMcp(app: App): void {
   // This app-local cache contains only immutable schemas/validators, never actors,
-  // bearer credentials, runtimes, database pools or active protocol servers.
-  let catalog: ReadonlyMap<string, McpOperation> | undefined;
+  // bearer credentials, runtimes, database pools or active protocol servers. One catalog for each value of the senders
+  // switch: while it is off no tool's schema lists senderId (catalog.ts buildMcpCatalog).
+  const catalogs = new Map<boolean, ReadonlyMap<string, McpOperation>>();
   const listings: Listings = { snapshots: new Map(), json: new Map(), chars: 0, reported: new Set() };
   app.all('/mcp', async c => {
     const origin = c.req.header('origin');
@@ -656,7 +658,9 @@ export function registerMcp(app: App): void {
       authenticated = true;
       c.set('principal', 'connection' in principal ? { type: 'mcp', workspace: principal.connection.defaultWorkspace?.id }
         : 'key' in principal ? { type: principal.key.credential!, workspace: principal.key.workspaceId } : { type: 'inboxKey', workspace: principal.inbox.workspaceId });
-      catalog ??= buildMcpCatalog(app);
+      const senders = c.env.config.senders === true;
+      let catalog = catalogs.get(senders);
+      if (!catalog) catalogs.set(senders, catalog = buildMcpCatalog(app, senders));
       return serve(app, c, principal, catalog, listings);
     };
     // Three kinds of bearer: a key limited to addresses or an inbox, a workspace API key or agent token (authenticated

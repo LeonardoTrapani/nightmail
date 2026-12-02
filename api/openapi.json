@@ -936,10 +936,6 @@
               "client"
             ],
             "description": "A key an agent got through agent setup (exchangeAgentSetupToken or the device flow): the agent it was made for. Null for every other key."
-          },
-          "senderId": {
-            "type": "string",
-            "description": "Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains."
           }
         },
         "required": [
@@ -1000,12 +996,6 @@
             ],
             "format": "date-time",
             "description": "When the key stops working. Omit or null for a key that never expires; an inbox key also ends with its inbox, and its expiry is at most that end."
-          },
-          "senderId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 120,
-            "description": "A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled."
           }
         },
         "required": [
@@ -4892,12 +4882,6 @@
             "type": "boolean",
             "description": "Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary outage of both classifiers, the message is accepted (202) and held unscreened until a classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After."
           },
-          "senderId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 120,
-            "description": "Send as this sender (listSenders): its daily limit and status apply, and every From must be at a domain assigned to it. Omit, or give the root sender’s ID, to send as the workspace itself; a key made for a sender always sends as it. Only where senders are enabled."
-          },
           "replyAddressId": {
             "type": "string",
             "minLength": 1,
@@ -4980,12 +4964,6 @@
             "minItems": 1,
             "maxItems": 100,
             "description": "Up to 100 messages. Their html and text together may hold 10 MiB (413 BATCH_CONTENT_TOO_LARGE)."
-          },
-          "senderId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 120,
-            "description": "Send every message as this sender (listSenders), as sendEmail senderId does."
           }
         },
         "required": [
@@ -5463,13 +5441,6 @@
           },
           "updatedAt": {
             "type": "string"
-          },
-          "senderId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The child sender it was sent as (listSenders); null for the workspace itself. Only where senders are enabled."
           }
         },
         "required": [

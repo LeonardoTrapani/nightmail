@@ -6,7 +6,7 @@ import { isoTime, json, nextCursor, readCursor, response } from '../core/http.js
 import { log } from '../log.js';
 import type { App, Config, Ctx, DbExecutor } from '../core/types.js';
 import { verifiedUserEmail } from '../auth/account-policy.js';
-import { auditInsert, operatorContext, operatorRequired } from '../auth/audit.js';
+import { auditInsert, auditSummary, operatorContext, operatorRequired } from '../auth/audit.js';
 import { signedUrl } from '../mailbox/inbound/threads.js';
 import { replyText } from '../mailbox/store.js';
 import { displayText, safeMailText } from '../mailbox/inboxes/content.js';
@@ -705,7 +705,8 @@ export function registerSupportInbox(app: App) {
         workspaces: r.workspaces.map(w => ({ ...w, joinedAt: at(w.joinedAt)!, createdAt: at(w.createdAt)! })) as z.infer<typeof Detail>['customer']['workspaces'],
         conversations: r.conversations.map(o => ({ id: o.id as string, channel: o.channel as string, mode: o.mode as string, verification: o.verification as string, status: o.status as string,
           subject: o.subject as string | null, ticket: ticketOf(o), createdAt: at(o.createdAt)!, lastMessageAt: at(o.lastMessageAt) })),
-        activity: r.activity.map(({ n: _n, ...e }) => ({ ...e, at: at(e.at)! })) as z.infer<typeof Detail>['customer']['activity'],
+        // Each entry's summary as the audit routes answer it (auth/audit.ts auditSummary): without senderId while senders are off.
+        activity: r.activity.map(({ n: _n, ...e }) => ({ ...e, summary: auditSummary(e.summary as Record<string, unknown> | null, c.env.config.senders === true), at: at(e.at)! })) as z.infer<typeof Detail>['customer']['activity'],
         notes: r.notes.map(n => ({ ...n, createdAt: at(n.createdAt)! })) as z.infer<typeof Detail>['customer']['notes'],
       },
       replyAvailable: r.available && r.item.channel !== 'agent_feedback',

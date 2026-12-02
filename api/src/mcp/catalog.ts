@@ -6,7 +6,7 @@ import { resourceInventory } from './resources.js';
 import { productName } from '../brand.js';
 import { permissionOf } from '../core/operation-permissions.js';
 import { flowsRoute } from '../flows/gate.js';
-import { sendersRoute } from '../senders/paths.js';
+import { sendersRoute, withoutSenderField } from '../senders/paths.js';
 
 type ObjectValue = Record<string, any>;
 /** Toolsets group tools for advertising only; authority comes from the grant and the API. */
@@ -343,8 +343,11 @@ function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boo
 // workspace and support tools), make an ID of 55 + 4 × 326 = 1,359 characters, inside the 10% headroom the acceptance
 // suite keeps (1,800). Raised from 256 for flows' operations, about 265 with them.
 const MAX_OPERATION_TOOLS = 320;
-export function buildMcpCatalog(app: App): ReadonlyMap<string, McpOperation> {
-  const spec = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } });
+export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, McpOperation> {
+  const document = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } });
+  // While senders are off no tool lists their senderId field, as the published reference never does: every schema below (a
+  // tool's input, its output and their $defs) and its validator come from the document without it.
+  const spec = senders ? document : withoutSenderField(document);
   if (bytes(spec) > 2 * 1024 * 1024 || !object(spec.paths)) invalid('OpenAPI document exceeds its byte limit or has no paths.');
   inspectSpec(spec);
   const operations = new Map<string, McpOperation>();

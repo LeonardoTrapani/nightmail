@@ -6,6 +6,7 @@ import { memberAdminRefusal, webhookUrlHint } from '../core/access.js';
 import { requestOrigin, type App, type Ctx, type DbExecutor, type Runtime } from '../core/types.js';
 import { response } from '../core/http.js';
 import { productName } from '../brand.js';
+import { withoutSenderId } from '../senders/paths.js';
 
 // The per-account audit trail (migration 260): one append-only table, written by recordAudit() inside the
 // caller's own transaction or statement, read by owners and admins (GET /v1/activity, customer-visible rows only),
@@ -256,30 +257,37 @@ const entrySelect = sql`'aud_' || e.id AS uid, e.at::text AS at_text, e.action, 
 type Row = { uid: string; at_text: string; action: string; actor_type: Entry['actor']['type']; actor_id: string | null; actor_label: string | null; via: string; target_type: string | null;
   target_id: string | null; summary: Record<string, unknown> | null; reason: string | null; request_id: string | null; ip_network: string | null; user_agent: string | null; actor_email: string | null;
   subject_id: string | null; subject_email: string | null };
-function entries(rows: Row[], limit: number): { data: Entry[]; nextCursor: string | null } {
+/** A stored summary as answered: with senders off, a before and an after that are plain objects carry no senderId (the stored summary keeps it). */
+export function auditSummary(stored: Record<string, unknown> | null, senders: boolean): Record<string, unknown> {
+  const summary = stored ?? {};
+  if (senders) return summary;
+  const plain = (part: unknown): part is Record<string, unknown> => !!part && typeof part === 'object' && !Array.isArray(part);
+  return { ...summary, ...(plain(summary.before) ? { before: withoutSenderId(summary.before) } : {}), ...(plain(summary.after) ? { after: withoutSenderId(summary.after) } : {}) };
+}
+function entries(rows: Row[], limit: number, senders: boolean): { data: Entry[]; nextCursor: string | null } {
   const data = rows.slice(0, limit).map((r): Entry => ({ id: r.uid, at: new Date(r.at_text).toISOString(), action: r.action, actor: { type: r.actor_type, id: r.actor_id, label: r.actor_label, email: r.actor_email },
-    via: r.via, target: r.target_type ? { type: r.target_type, id: r.target_id } : null, subject: r.subject_id ? { userId: r.subject_id, email: r.subject_email } : null, summary: r.summary ?? {}, reason: r.reason, requestId: r.request_id, network: r.ip_network, client: r.user_agent }));
+    via: r.via, target: r.target_type ? { type: r.target_type, id: r.target_id } : null, subject: r.subject_id ? { userId: r.subject_id, email: r.subject_email } : null, summary: auditSummary(r.summary, senders), reason: r.reason, requestId: r.request_id, network: r.ip_network, client: r.user_agent }));
   return { data, nextCursor: rows.length > limit ? cursorOf(rows[limit - 1]!) : null };
 }
 const columns = { at: sql`e.at`, uid: sql`('aud_' || e.id)`, action: sql`e.action`, actorType: sql`e.actor_type`, actorId: sql`e.actor_id`, requestId: sql`e.request_id` };
 
 /** Customer-visible entries of some workspaces: what owners, admins and a support grant read. */
-export async function customerTrail(db: DbExecutor, workspaceIds: string[], f: Filters): Promise<{ data: Entry[]; nextCursor: string | null }> {
+export async function customerTrail(db: DbExecutor, workspaceIds: string[], f: Filters, senders: boolean): Promise<{ data: Entry[]; nextCursor: string | null }> {
   if (!workspaceIds.length) return { data: [], nextCursor: null };
   const { rows } = await db.execute<Row>(sql`SELECT ${entrySelect} FROM audit_events e
     WHERE e.workspace_id = ANY(${sql.param(workspaceIds)}::text[]) AND NOT e.internal AND ${filterSql(f, columns)}
     ORDER BY e.at DESC, uid DESC LIMIT ${f.limit + 1}`);
-  return entries(rows, f.limit);
+  return entries(rows, f.limit, senders);
 }
 
 // An API key's own history: the customer-visible rows about it (created, each change, revoked). Keys limited to
 // addresses or an inbox were once audited as inbox_key, so both target types count.
 const keyRows = (workspaceId: string, keys: SQL) => sql`e.workspace_id = ${workspaceId} AND e.target_type IN ('api_key','inbox_key') AND e.target_id = ${keys} AND NOT e.internal`;
 /** One key's history, newest first (listApiKeyChanges). */
-export async function keyTrail(db: DbExecutor, workspaceId: string, keyId: string, f: Pick<Filters, 'cursor' | 'limit'>) {
+export async function keyTrail(db: DbExecutor, workspaceId: string, keyId: string, f: Pick<Filters, 'cursor' | 'limit'>, senders: boolean) {
   const { rows } = await db.execute<Row>(sql`SELECT ${entrySelect} FROM audit_events e
     WHERE ${keyRows(workspaceId, sql`${keyId}`)} AND ${filterSql(f, columns)} ORDER BY e.at DESC, uid DESC LIMIT ${f.limit + 1}`);
-  return entries(rows, f.limit);
+  return entries(rows, f.limit, senders);
 }
 export const LastChange = z.object({ at: AuditEntry.shape.at, action: AuditEntry.shape.action, actor: AuditEntry.shape.actor }).openapi('ApiKeyLastChange');
 /** The newest entry of each key's history, by key ID; keys with none kept are missing. */
@@ -287,7 +295,8 @@ export async function lastChanges(db: DbExecutor, workspaceId: string, ids: stri
   if (!ids.length) return new Map();
   const { rows } = await db.execute<Row>(sql`SELECT DISTINCT ON (e.target_id) ${entrySelect} FROM audit_events e
     WHERE ${keyRows(workspaceId, sql`ANY(${sql.param(ids)}::text[])`)} ORDER BY e.target_id, e.at DESC, e.id DESC`);
-  return new Map(entries(rows, rows.length).data.map((entry, i) => [rows[i]!.target_id!, { at: entry.at, action: entry.action, actor: entry.actor }]));
+  // Only at, action and actor are answered, never the summary: nothing here carries senderId.
+  return new Map(entries(rows, rows.length, true).data.map((entry, i) => [rows[i]!.target_id!, { at: entry.at, action: entry.action, actor: entry.actor }]));
 }
 
 // Enforcement (#111/#115) and the billing ledger join the operator view when their tables exist on this database.
@@ -299,7 +308,7 @@ const optionalSources = (db: DbExecutor) => sources ??= db.execute<{ standing: b
   .catch(error => { sources = undefined; throw error; });
 
 /** Everything about a workspace or a user, for operators; the read itself is written to the trail in the same statement. */
-async function operatorTrail(c: Ctx, operator: OperatorIdentity, scope: { workspaceId: string } | { userId: string }, f: Filters, include: string[]) {
+async function operatorTrail(c: Ctx, operator: OperatorIdentity, scope: { workspaceId: string } | { userId: string }, f: Filters, include: string[], senders: boolean) {
   const db = c.env.db, available = await optionalSources(db);
   const wid = 'workspaceId' in scope ? scope.workspaceId : null;
   // Keep the public aud_<id> for display, but sort tied audit rows by their bigint identity
@@ -328,7 +337,7 @@ async function operatorTrail(c: Ctx, operator: OperatorIdentity, scope: { worksp
   const { rows } = await db.execute<Row & { internal: boolean }>(sql`WITH logged AS (${log} RETURNING id)
     SELECT t.* FROM ${all} t WHERE ${filterSql({ ...f, cursor: undefined }, outer)} AND ${after}
     ORDER BY t.at DESC, t.other_uid DESC, t.audit_id DESC LIMIT ${f.limit + 1}`);
-  const page = entries(rows, f.limit);
+  const page = entries(rows, f.limit, senders);
   return { ...page, data: page.data.map((entry, i) => ({ ...entry, internal: rows[i]!.internal })) };
 }
 
@@ -344,18 +353,18 @@ export function registerAudit(app: App) {
     if (!c.env.config.multiTenant) notFound('Endpoint');
     const a = c.get('actor'), refusal = memberAdminRefusal(a, true);
     if (refusal) throw refusal;
-    return c.json(await customerTrail(c.env.db, [a.workspaceId], c.req.valid('query')), 200);
+    return c.json(await customerTrail(c.env.db, [a.workspaceId], c.req.valid('query'), c.env.config.senders === true), 200);
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/workspaces/{id}/audit', operationId: 'operatorWorkspaceAudit',
     request: { params: z.object({ id: z.string().min(1).max(100) }), query: OperatorQuery }, responses: { 200: response(z.object({ data: z.array(OperatorEntry), nextCursor: z.string().nullable() })), ...errors } }), async c => {
     const operator = await requireOperator(c, 'operator:read'), id = c.req.valid('param').id, q = c.req.valid('query');
     if (!(await c.env.db.execute(sql`SELECT FROM workspaces WHERE id = ${id}`)).rowCount) notFound('Workspace');
-    return c.json(await operatorTrail(c, operator, { workspaceId: id }, q, q.include?.split(',') ?? []), 200);
+    return c.json(await operatorTrail(c, operator, { workspaceId: id }, q, q.include?.split(',') ?? [], c.env.config.senders === true), 200);
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/users/{id}/audit', operationId: 'operatorUserAudit',
     request: { params: z.object({ id: z.string().min(1).max(200) }), query: AuditFilters }, responses: { 200: response(z.object({ data: z.array(OperatorEntry), nextCursor: z.string().nullable() })), ...errors } }), async c => {
     const operator = await requireOperator(c, 'operator:read'), id = c.req.valid('param').id;
     if (!(await c.env.db.execute(sql`SELECT FROM nightmail_users WHERE id = ${id}`)).rowCount) notFound('User');
-    return c.json(await operatorTrail(c, operator, { userId: id }, c.req.valid('query'), []), 200);
+    return c.json(await operatorTrail(c, operator, { userId: id }, c.req.valid('query'), [], c.env.config.senders === true), 200);
   });
 }

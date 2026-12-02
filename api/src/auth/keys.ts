@@ -421,7 +421,7 @@ const workspaceAccess = { type: 'workspace' as const, addressIds: null, inboxId:
  *  by authentication (mailbox.ts authorizeInboxKey), the key list and updateApiKey, so all three report one access. */
 export const createdInboxes = (workspaceId: SQL, keyId: SQL) => sql`to_jsonb(ARRAY(SELECT b.id FROM mailboxes b WHERE b.workspace_id=${workspaceId} AND b.created_by=${keyId}
   AND b.kind='inbox' AND b.delete_after>now() ORDER BY b.id LIMIT 1000))`;
-const keyView = (key: typeof apiKeys.$inferSelect) => ({ ...(key.senderId ? { senderId: key.senderId } : {}), id: key.id, name: key.name, permissions: key.permissions, domains: key.domains, prefix: key.prefix,
+const keyView = (key: typeof apiKeys.$inferSelect, senders: boolean) => ({ ...(senders && key.senderId ? { senderId: key.senderId } : {}), id: key.id, name: key.name, permissions: key.permissions, domains: key.domains, prefix: key.prefix,
   createdAt: isoTime(key.createdAt)!, lastUsedAt: isoTime(key.lastUsedAt), revokedAt: isoTime(key.revokedAt), access: workspaceAccess, expiresAt: isoTime(key.expiresAt),
   agent: key.agentSetupId ? { client: key.agentClient } : null });
 /** expiresAt as asked: unchanged (undefined), never (null), or a time to come. Ending a key now is revoking it. */
@@ -608,7 +608,7 @@ export function registerAuth(app: App) {
         after: { name: input.name, permissions, domains, expiresAt: expiresAt ?? undefined, prefix: rows[0]!.prefix.slice(0, 9), mcpGrant: auth.grantId ?? undefined, senderId: input.senderId } });
       return rows;
     });
-    return c.json({ ...keyView(key!), ...await tied(key!.id), lastChange: await lastChange(c, auth.workspaceId, key!.id), secret }, 201);
+    return c.json({ ...keyView(key!, c.env.config.senders === true), ...await tied(key!.id), lastChange: await lastChange(c, auth.workspaceId, key!.id), secret }, 201);
   }, keyInputHook('createApiKey') as never);
   app.openapi(createRoute({ method: 'get', path: '/v1/api-keys', operationId: 'listApiKeys', tags: ['ApiKeys'], security, description: 'Every API key in the workspace, ordered by ID: workspace keys and keys limited to addresses or an inbox, each with its latest change (lastChange). includeRevoked=false also leaves out expired keys, and keys whose inbox was deleted or whose lease ended.',
     request: { query: PageQuery.extend({ includeRevoked: z.enum(['true', 'false']).default('true') }) }, responses: { 200: response(page(KeySchema)), ...errors } }), async c => {
@@ -624,7 +624,7 @@ export function registerAuth(app: App) {
           FROM mailbox_keys WHERE workspace_id = ${w} ${active ? sql`AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())` : sql``} ${after}) k
       ORDER BY id LIMIT ${q.limit + 1}`);
     const shown = rows.slice(0, q.limit), ids = shown.map(r => r.id), [ties, changes] = await Promise.all([approvalTies(c.env, w, ['api_key', 'key'], ids), lastChanges(c.env.db, w, ids)]);
-    const data = shown.map(r => ({ ...(r.sender_id ? { senderId: r.sender_id } : {}), id: r.id, name: r.name, permissions: r.permissions, domains: r.domains, prefix: r.prefix,
+    const data = shown.map(r => ({ ...(c.env.config.senders === true && r.sender_id ? { senderId: r.sender_id } : {}), id: r.id, name: r.name, permissions: r.permissions, domains: r.domains, prefix: r.prefix,
       createdAt: isoTime(r.created_at)!, lastUsedAt: isoTime(r.last_used_at), revokedAt: isoTime(r.revoked_at), expiresAt: isoTime(r.expires_at),
       access: r.limited ? { type: r.inbox_id ? 'inbox' as const : 'addresses' as const, addressIds: r.address_ids, inboxId: r.inbox_id, mail: r.mail, createdInboxIds: r.created_inbox_ids } : workspaceAccess,
       approval: ties.get(r.id) ?? null, lastChange: changes.get(r.id) ?? null, agent: r.agent }));
@@ -637,7 +637,7 @@ export function registerAuth(app: App) {
     const auth = manageKeys(c), keyId = c.req.valid('param').id, q = c.req.valid('query');
     const { rows: [key] } = await c.env.db.execute(keyId.startsWith('mbk_') ? sql`SELECT FROM mailbox_keys WHERE workspace_id = ${auth.workspaceId} AND id = ${keyId}` : sql`SELECT FROM api_keys WHERE workspace_id = ${auth.workspaceId} AND id = ${keyId}`);
     if (!key) throw new ApiError(404, 'NOT_FOUND', 'API key was not found.');
-    return c.json(await keyTrail(c.env.db, auth.workspaceId, keyId, q), 200);
+    return c.json(await keyTrail(c.env.db, auth.workspaceId, keyId, q, c.env.config.senders === true), 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/api-keys/{id}/revoke', operationId: 'revokeApiKey', tags: ['ApiKeys'], security, description: 'Revokes any API key, including one limited to addresses or an inbox. Requests with it fail at once, and mail it queued is not sent.',
     request: { params: IdParams }, responses: { 200: response(z.object({ id: z.string(), revoked: z.literal(true) })), ...errors } }), async c => {
@@ -665,7 +665,7 @@ export function registerAuth(app: App) {
     if (auth.keyId === keyId) throw denied('PERMISSION_DENIED', 'A key can\'t change itself. Change it in the dashboard or with another key that has manage permission.', { permission: 'configuration', level: 'write', person: 'admin' });
     const limited = keyId.startsWith('mbk_') ? await addressKeys() : null;
     const view = await idempotent(c.env.db, { ...idempotentRequest(c), workspaceId: auth.workspaceId, actorKeyId: auth.keyId }, input,
-      async tx => limited ? limited.updateLimitedKey(tx, c, auth, keyId, input) : keyView(await updateWorkspaceKey(tx, c, auth, keyId, input)));
+      async tx => limited ? limited.updateLimitedKey(tx, c, auth, keyId, input) : keyView(await updateWorkspaceKey(tx, c, auth, keyId, input), c.env.config.senders === true));
     return c.json({ ...view, approval: await approvalTie(c.env, auth.workspaceId, ['api_key', 'key'], keyId), lastChange: await lastChange(c, auth.workspaceId, keyId) }, 200);
   }, keyInputHook('updateApiKey') as never);
 }

@@ -1,5 +1,6 @@
 import { dashboardReference } from './dashboard-reference.js';
 import { unreleasedOperations } from '../flows/gate.js';
+import { withoutSenderField } from '../senders/paths.js';
 import { webhookSignatureGuide } from '../webhook-signature-guide.js';
 import { builtinDomainGuide } from '../domains/builtin-limits.js';
 import { agentSetupGuide } from '../agent/setup-guide.js';
@@ -204,7 +205,8 @@ function schemaRefs(roots: unknown[], schemas: Json): Set<string> {
 // Project from the enriched contract so a retained operation (including its examples) is identical
 // in both documents. Leave the original path items intact for SDK generation and route coverage.
 // Dashboard-session operations leave the reference alone. Unreleased ones (flows/gate.ts) leave it whole, with the
-// schemas and tags nothing published uses, so it reads as it did before they were registered.
+// schemas and tags nothing published uses, so it reads as it did before they were registered. The senders' senderId field
+// leaves it too, until senders are released (senders/paths.ts).
 export function publicDocument(registered: Json): Json {
   const paths: Json = {};
   const omitted = new Set<string>(), unreleased: Json[] = [], dashboardOnly: Json[] = [];
@@ -228,7 +230,7 @@ export function publicDocument(registered: Json): Json {
   }
   for (const id of dashboardReference.keys()) if (!omitted.has(id)) throw new Error(`Unknown dashboard operation: ${id}`);
   for (const id of unreleasedOperations) if (!unreleased.some(operation => operation.operationId === id)) throw new Error(`Unknown unreleased operation: ${id}`);
-  if (!unreleased.length) return { ...registered, paths };
+  if (!unreleased.length) return withoutSenderField({ ...registered, paths });
   // What an unreleased operation takes with it is only what nothing else names: published paths, webhooks, the other
   // schemas, and the dashboard-only operations, which leave the reference but whose schemas stay in it as they do today.
   const schemas: Json = registered.components?.schemas ?? {}, theirs = schemaRefs(unreleased, schemas);
@@ -237,8 +239,14 @@ export function publicDocument(registered: Json): Json {
   const tagsOf = (operation: Json | undefined): string[] => !operation ? [] : operation.tags?.length ? operation.tags : ['API'];
   const tagged = new Set(Object.values<Json>(paths).flatMap(item => METHODS.flatMap(method => tagsOf(item[method]))).concat(Object.values<Json>(registered.webhooks ?? {}).flatMap(item => Object.values<Json>(item).flatMap(operation => operation?.tags ?? []))));
   const theirTags = new Set(unreleased.flatMap(tagsOf));
-  return { ...registered, paths, components: { ...registered.components, schemas: Object.fromEntries(Object.entries(schemas).filter(([name]) => !theirs.has(name) || kept.has(name))) },
-    tags: (registered.tags ?? []).filter((tag: Json) => !theirTags.has(tag.name) || tagged.has(tag.name)) };
+  return withoutSenderField({ ...registered, paths, components: { ...registered.components, schemas: Object.fromEntries(Object.entries(schemas).filter(([name]) => !theirs.has(name) || kept.has(name))) },
+    tags: (registered.tags ?? []).filter((tag: Json) => !theirTags.has(tag.name) || tagged.has(tag.name)) });
+}
+
+// What the SDK is generated from: every registered operation, released or not, without the senders' senderId field until
+// senders are released (senders/paths.ts).
+export function sdkDocument(registered: Json): Json {
+  return withoutSenderField(registered);
 }
 
 export function createOpenApiDocument(app: App) {

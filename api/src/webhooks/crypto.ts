@@ -15,6 +15,7 @@ import { jobs } from '../db/core.js';
 import { endpoints } from '../db/mailbox.js';
 import { webhooks, type PublishedEvent, eventTypes, events, deliveries } from '../db/operations.js';
 import { productName } from '../brand.js';
+import { withoutSenderId } from '../senders/paths.js';
 
 export const now = () => new Date().toISOString();
 export const scoped = (table: { workspaceId: AnyPgColumn }, a: Pick<Actor, 'workspaceId'>) => eq(table.workspaceId, a.workspaceId);
@@ -172,7 +173,9 @@ export async function reencryptWebhookSecrets(db: Database, config: Config): Pro
 
 // A webhook payload stored before the published event was built without the content screen's verdict (states.ts
 // terminalEvents) may hold it: what a caller reads of the delivery log, and what is posted or posted again, never does.
-export const outwardEvent = <T extends { data: Record<string, unknown> }>(event: T): T => ({ ...event, data: withoutVerdict(event.data) });
+// Nor, while senders are off (`senders` false), the senderId its email's sender added (migration 624
+// operation_events_sender): the stored payload keeps it, so it is back when they are switched on again.
+export const outwardEvent = <T extends { data: Record<string, unknown> }>(event: T, senders: boolean): T => ({ ...event, data: senders ? withoutVerdict(event.data) : withoutSenderId(withoutVerdict(event.data)) });
 
 export async function publishEvent(runtime: Runtime, event: PublishedEvent, wake = true): Promise<void> {
   if (!eventTypes.includes(event.type)) throw new ApiError(422, 'INVALID_EVENT_TYPE', 'Unknown webhook event type.');
