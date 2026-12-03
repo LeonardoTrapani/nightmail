@@ -1,5 +1,5 @@
 {
-  "configuration": "the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)",
+  "configuration": "the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), JevF as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)",
   "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
   "notRecorded": [
     "the jobs the SEND_LIMIT_REACHED side effects queue (account.notify, operator.alert) when they run; the side effects themselves are in recordedSideEffects",
@@ -36,7 +36,7 @@
  {"name":"claim","params":["<workspace>","key_hostedfixture","/v1/emails/send","hosted-grant-key","f413348f0f7dddd635534aca1bfc9246c4274dfea2c7165be7f18f76cb3e714e"]},
  {"name":"precheck","params":["<workspace>","{\"id\":\"key_hostedfixture\",\"domains\":[]}","<the policy, as precheck of any run>","<workspace>"]},
  {"name":"eligibility","params":["[{\"ord\":0,\"marketing\":false,\"destinations\":[\"reader@example.net\"],\"reply_authors\":[],\"topic\":null}]","<workspace>"]},
- {"name":"admission-counted","params":["key_hostedfixture","<workspace>","[\"send\"]","[]","[{\"ord\":0,\"id\":\"email_<ID>\",\"snapshot\":{\"testCampaignId\":null,\"untrustedContent\":false,\"from\":\"sender@hosted.example\",\"to\":[\"reader@example.net\"],\"cc\":[],\"bcc\":[],\"replyTo\":[],\"region\":\"\",\"kind\":\"transactional\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\",\"attachments\":[],\"tracking\":false,\"headers\":[],\"screenVerdict\":{\"status\":\"passed\",\"spam\":0.01,\"model\":\"jev-latest\",\"digest\":\"<digest>\",\"rules\":\"standard\"}},\"screened\":true,\"count_screened\":true,\"marketing\":false,\"destinations\":[\"reader@example.net\"],\"reply_authors\":[]}]","<the policy, as admission-counted of any run>",false,"queued",null]},
+ {"name":"admission-counted","params":["key_hostedfixture","<workspace>","[\"send\"]","[]","[{\"ord\":0,\"id\":\"email_<ID>\",\"snapshot\":{\"testCampaignId\":null,\"untrustedContent\":false,\"from\":\"sender@hosted.example\",\"to\":[\"reader@example.net\"],\"cc\":[],\"bcc\":[],\"replyTo\":[],\"region\":\"\",\"kind\":\"transactional\",\"subject\":\"Your receipt\",\"text\":\"Thanks for your order.\",\"attachments\":[],\"tracking\":false,\"headers\":[],\"screenVerdict\":{\"status\":\"passed\",\"spam\":0.01,\"model\":\"jevf\",\"digest\":\"<digest>\",\"rules\":\"standard\"}},\"screened\":true,\"count_screened\":true,\"marketing\":false,\"destinations\":[\"reader@example.net\"],\"reply_authors\":[]}]","<the policy, as admission-counted of any run>",false,"queued",null]},
  {"name":"claim-complete","params":["{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":false,\"screen\":{\"status\":\"passed\"}}","<workspace>","key_hostedfixture","/v1/emails/send","hosted-grant-key"]},
  {"name":"wake","params":["009882681002:us-east-2"]}
 ]

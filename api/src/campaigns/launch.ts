@@ -22,7 +22,7 @@ import { queueCampaignStats } from './stats.js';
 import { editable, renderCampaignContent, sendReadiness } from './views.js';
 import { campaignCopy, placeholderKeys } from './materialize.js';
 import { distinctAttachmentIds } from '../sending/mime.js';
-import { workspacePostalAddress, requiredNoticesAllowed, campaignTopic, actorAssets } from '../sending/front-door.js';
+import { workspacePostalAddress, requiredNoticesAllowed, campaignTopic, actorAssets, screenedAtDispatch, unavailableScreenError } from '../sending/front-door.js';
 
 export const campaignRef = (a: Pick<Actor, 'workspaceId'>, campaignId: string) => ({ workspaceId: a.workspaceId, id: campaignId });
 export const hostedAutoPauseRequired = () => new ApiError(422, 'HOSTED_AUTO_PAUSE_REQUIRED', 'Automatic bounce and complaint pauses cannot be disabled on Hosted shared sending.', 'autoPause');
@@ -121,7 +121,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const rendered = await renderCampaignContent(runtime, draft), cfg = runtime.config;
   // What the campaign's screen would refuse in the background, measured now; admission refuses it for screened mail.
   let oversize: ApiError | undefined;
-  if (cfg.screen && !isSimulatedSes(runtime) && cfg.hostedScreen) {
+  if (!isSimulatedSes(runtime) && cfg.hostedScreen) {
     const screen = await loadScreen();
     try { screen.assertScreenable(await screen.measureScreen(await campaignCopy(runtime, draft, rendered)), cfg.screenLimits.campaignBytes, 'campaign'); }
     catch (error) { if (!(error instanceof ApiError) || error.code !== 'CONTENT_TOO_LARGE_TO_SCREEN') throw error; oversize = error; }
@@ -131,7 +131,9 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const decide = async (locks: SendScope | 'none') => {
     const decision = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'launch', locks, billable: 1, autoPause: input.pacing?.autoPause !== false,
       mails: [{ host: draft.from.split('@')[1]!.toLowerCase(), region: campaignSendRegion(runtime, row.draft), kind: 'marketing', attachments: ids, bodyBytes: 0, oversize: !!oversize }] }, undefined, actorAssets(a, ids));
-    return (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${decision} AS s`)).rows[0]!.s;
+    const result = (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${decision} AS s`)).rows[0]!.s;
+    if (result.allowed && !cfg.screen && screenedAtDispatch(runtime, result.mails[0]?.connection?.kind === 'shared')) throw unavailableScreenError();
+    return result;
   };
   // Decided once before the capture, so a refused launch captures nothing, and again under the send locks after it. This
   // check locks the sender claim and the attachments it reads; rolling back its savepoint releases them, so none is held

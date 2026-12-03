@@ -204,7 +204,7 @@ const PROOFS: Proof[] = [
   ['trustedPool', 'NIGHTMAIL_REGIONAL_SENDING', 'true', { ...MT, NIGHTMAIL_TRUSTED_POOL: 'true' }],
   ['trustedPool', 'MULTI_TENANT', 'true', { NIGHTMAIL_REGIONAL_SENDING: 'true', NIGHTMAIL_TRUSTED_POOL: 'true', NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT }],
   ['requireDmarc', 'NIGHTMAIL_REQUIRE_DMARC_FOR_BULK', 'true', MT],
-  ['requireDmarc', 'ENABLE_LIVE_SES', 'true', { ...MT, ...CREDS, TYPESAFE_API_KEY: 'fixture-typesafe' }],
+  ['requireDmarc', 'ENABLE_LIVE_SES', 'true', { ...MT, ...CREDS, JEVF_API_KEY: 'fixture-jevf' }],
   ['requireDmarc', 'MULTI_TENANT', 'true', { NIGHTMAIL_REQUIRE_DMARC_FOR_BULK: 'true' }],
   ['platform', 'MULTI_TENANT', 'true', {}],
   ['platform', 'PUBLIC_URL', 'https://mail.example.org', MT],
@@ -225,7 +225,7 @@ const PROOFS: Proof[] = [
   ['readiness', 'AWS_RUNTIME_CREDENTIALS', RUNTIME_CREDS, LIVE],
   ['readiness', 'PUBLIC_URL', 'https://mail.example.org', LIVE],
   ['readiness', 'SES_FEEDBACK_URL', 'https://events.example.org/v1/events/ses', LIVE],
-  ['readiness', 'MULTI_TENANT', 'true', { ...LIVE, NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT, TYPESAFE_API_KEY: 'fixture-typesafe' }],
+  ['readiness', 'MULTI_TENANT', 'true', { ...LIVE, NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT, JEVF_API_KEY: 'fixture-jevf' }],
 ];
 // The two settings that decide the sending mode Rust owns (config.ts reads each as 'true' | 'false', default 'false').
 const MODE = ['MULTI_TENANT', 'ENABLE_LIVE_SES'];
@@ -237,7 +237,7 @@ const PROBE_VALUES = ['', 'true', 'false', 'on', 'off', '0', '1', '25', '100', '
   'https://mail.example.org', 'https://events.example.org/x', 'http://localhost:9', 'mail.example.org', BUILTIN, WS, 'lst_' + 'a'.repeat(32), '999988887777',
   'us-west-2', 'AKIDPROBE', 'x'.repeat(40), '{"accessKeyId":"P","secretAccessKey":"Q"}', '2026-01-01T00:00:00Z', 'urn:anomaly:acr:google'];
 const PROBE_BASES: Env[] = [{}, LIVE, MT, { ...MT, NIGHTMAIL_REGIONAL_SENDING: 'true', NIGHTMAIL_TRUSTED_POOL: 'true', NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE: WS, NIGHTMAIL_BUILTIN_DOMAIN: BUILTIN },
-  { ...MT, ...LIVE, NIGHTMAIL_REGIONAL_SENDING: 'true', TYPESAFE_API_KEY: 'fixture-typesafe' }];
+  { ...MT, ...LIVE, NIGHTMAIL_REGIONAL_SENDING: 'true', JEVF_API_KEY: 'fixture-jevf' }];
 const changedKeys = (a: Record<string, Json>, b: Record<string, Json>) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
 async function tryPolicy(env: Env) { try { return await policyFor(env); } catch { return null; } }
 /** policy.json's settings. It loads thousands of configurations: run it in a process of its own (settingsInChild). */
@@ -283,7 +283,7 @@ const setTo = (env: Env, name: string, value: string): Env => value === ABSENT ?
 // What a mode value is judged over: the owned base, and the owned base with each setting that changes the policy only together with a mode.
 const MODE_COMPANIONS: Env[] = [{}, CREDS, { AWS_RUNTIME_CREDENTIALS: RUNTIME_CREDS }, { NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT },
   { NIGHTMAIL_REGIONAL_SENDING: 'true', NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT }, { NIGHTMAIL_REQUIRE_DMARC_FOR_BULK: 'true' },
-  { NIGHTMAIL_BUILTIN_DOMAIN: BUILTIN }, { NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE: WS }, { TYPESAFE_API_KEY: 'fixture-typesafe' }];
+  { NIGHTMAIL_BUILTIN_DOMAIN: BUILTIN }, { NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE: WS }, { JEVF_API_KEY: 'fixture-jevf' }];
 const MODE_VALUES = [ABSENT, '', 'false', 'true', 'FALSE', 'True', '0', '1', 'off', 'no', ' false'];
 export async function startupPolicy(settings: Record<string, Json>) {
   const problems: string[] = [];

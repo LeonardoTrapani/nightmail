@@ -358,8 +358,8 @@ export type ContentRules = 'probation' | 'standard' | null;
  * How one message is screened and delivered, decided the same at accept (screenOutgoingAtAccept), for held mail
  * (screenHeldMail), for a campaign's copies (campaignRules) and at dispatch (sending/claim.ts prepareMail). `hosted`: shared
  * sending with the Hosted screen on. `trusted`: the trusted pool tier, never for a built-in domain's mail, which gets a
- * new sender's rules whatever the connection's tier. `screened`: the classifier reads it; `required`: a verdict must
- * exist before it is sent.
+ * new sender's rules whatever the connection's tier. `screened`: a verdict must exist before sending; `required`: reject above threshold
+ * even when the installation has selected advisory mode.
  */
 export function resolveHostedContentPolicy(config: Pick<Runtime['config'], 'hostedScreen' | 'trustedPool' | 'builtinDomain'>,
   m: { shared: boolean; poolTier?: string | null; legacyNames?: boolean | null; from: string; probation: boolean; simulated: boolean; kind: EmailSnapshot['kind']; screen?: boolean }) {

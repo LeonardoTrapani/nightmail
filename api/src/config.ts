@@ -241,25 +241,20 @@ const values = z.object({
   API_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(60).max(100000).default(1200),
   // Slack incoming webhook for hourly SES reputation threshold alerts. Treat as a secret.
   REPUTATION_ALERT_SLACK_URL: optional(z.string().url().max(2048).refine(value => value.startsWith('https://hooks.slack.com/'), 'Use a Slack incoming webhook URL.')),
-  // Jev's key for outbound fallback and inbound Ritual questions: a TypeSafe AI key, or an
-  // OpenCode Console key when JEV_ENDPOINT is OpenCode's inference gateway. Treat as a secret.
-  TYPESAFE_API_KEY: optional(z.string().min(1)),
-  JEV_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, z.string().url().refine(v => v.startsWith('https://'), 'Use an https URL.').default('https://api.typesafe.ai/v1/systemone')),
-  JEV_MODEL: z.preprocess(v => v === '' ? undefined : v, z.string().min(1).max(100).default('jev-latest')),
   JEV_SCREEN_MODE: z.preprocess(v => v === '' ? undefined : v, z.enum(['reject', 'flag']).default('reject')),
-  // Outbound policy: switch the order without moving either model's calibrated cutoff.
-  JEV_SCREEN_PRIMARY: z.preprocess(v => v === '' ? undefined : v, z.enum(['jevf', 'jev']).default('jevf')),
   JEVF_SCREEN_THRESHOLD: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().min(0).max(1).default(0.50)),
-  JEV_SCREEN_THRESHOLD: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().min(0).max(1).default(0.70)),
   // Screened-text limits in UTF-8 bytes (src/screening/classifier.ts): a message is screened on its own, a campaign once for all its
   // recipients, so a campaign may be longer. Each 8,000-byte classifier request reads at least 4.7 KB of new text
   // (about 7 KB for a message with few link hosts): src/screening/classifier.ts chunksFor.
   JEV_MESSAGE_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.messageBytes)),
   JEV_CAMPAIGN_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.campaignBytes)),
-  // JevF gates outbound mail by default when its key is installed.
-  JEVF_API_KEY: optional(z.string().min(1)),
-  JEVF_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, z.string().url().refine(v => v.startsWith('https://'), 'Use an https URL.').default('https://jevf-inference.opencode.ai/v1/systemone')),
-  JEVF_MODEL: z.preprocess(v => v === '' ? undefined : v, z.string().min(1).max(100).default('jevf')),
+  // JevF is the only classifier for outbound mail and inbound decisions.
+  JEVF_API_KEY: optional(z.string().regex(/^[!-~]+$/)),
+  JEVF_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, z.string().url().refine(value => {
+    const url = URL.parse(value), host = url?.hostname.replace(/\.$/, '');
+    return url?.protocol === 'https:' && !url.username && !url.password && host !== 'opencode.ai' && !/(^|\.)typesafe\.ai$/.test(host ?? '');
+  }, 'Use an https JevF endpoint.').default('https://jevf-inference.opencode.ai/v1/systemone')),
+  JEVF_MODEL: z.preprocess(v => v === '' ? undefined : v, z.string().trim().min(1).max(100).default('jevf')),
   JEVF_DEADLINE_MS: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(100).max(30000).default(5000)),
   JEVF_MAX_CONCURRENCY: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(1).max(64).default(8)),
 });
@@ -336,7 +331,6 @@ const featureSettings = {
   stripe: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_AUTOMATIC_TAX', 'STRIPE_API_BASE'],
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
-  secondaryClassifier: ['JEVF_API_KEY', 'JEVF_ENDPOINT', 'JEVF_MODEL', 'JEVF_DEADLINE_MS', 'JEVF_MAX_CONCURRENCY', 'JEVF_SCREEN_THRESHOLD'],
   dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
   placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
@@ -370,6 +364,9 @@ function disabled(feature: Feature, reason?: string) {
   }
   return undefined;
 }
+const classifierSettings = new Set<string>(['JEVF_API_KEY', 'JEVF_ENDPOINT', 'JEVF_MODEL', 'JEVF_DEADLINE_MS', 'JEVF_MAX_CONCURRENCY',
+  'JEVF_SCREEN_THRESHOLD', 'JEV_SCREEN_MODE', 'JEV_MESSAGE_LIMIT_BYTES', 'JEV_CAMPAIGN_LIMIT_BYTES', 'NIGHTMAIL_HOSTED_SCREEN'] satisfies (keyof typeof values.shape)[]);
+const reportedClassifierSettings = new Set<string>();
 export function loadConfig(input: Record<string, unknown>, devWorker = isDevWorker): Config {
   const raw: Record<string, unknown> = {...input, ...Object.fromEntries(settingKeys.map(key => [key, namesOf(key).map(name => input[name]).find(value => value !== undefined && value !== null)]))};
   // Read before an invalid hostname's cleanup below can erase it.
@@ -378,10 +375,15 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     ignored.add('receivingMx');
     log('error', { code: 'RECEIVING_MX_IGNORED', reason: 'unsupported', settings: featureSettings.receivingMx });
   }
+  const screenSettingIssues: string[] = [];
   let protectIgnoredKeys = false;
   let parsed = values.safeParse(raw);
   if (!parsed.success) {
     const invalid = new Set(parsed.error.issues.map(issue => issue.path[0]));
+    for (const name of classifierSettings) if (invalid.has(name)) {
+      screenSettingIssues.push(name);
+      delete raw[name]; // Use safe defaults for policy and limits; keep the provider unavailable.
+    }
     for (const feature of Object.keys(featureSettings) as Feature[]) {
       if (featureSettings[feature].some(key => invalid.has(key))) {
         disabled(feature);
@@ -422,8 +424,6 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     try { aws = z.object({accessKeyId:z.string().min(1), secretAccessKey:z.string().min(1)}).strict().parse(JSON.parse(v.AWS_RUNTIME_CREDENTIALS)); }
     catch { throw new ApiError(503,'CONFIG_INVALID','AWS_RUNTIME_CREDENTIALS must contain a complete runtime key pair.'); }
   }
-  if (v.MULTI_TENANT==='true' && v.ENABLE_LIVE_SES==='true' && v.NIGHTMAIL_HOSTED_SCREEN==='true' && !v.TYPESAFE_API_KEY)
-    throw new ApiError(503,'CONFIG_INVALID','Hosted live screening requires TYPESAFE_API_KEY.');
   if (v.MULTI_TENANT==='true' && (v.NIGHTMAIL_PLATFORM_AWS_ACCOUNT || [v.NIGHTMAIL_REGIONAL_SENDING,v.NIGHTMAIL_TRUSTED_POOL,v.NIGHTMAIL_BYO_V2].includes('true'))) requirePlatformAccount(v.NIGHTMAIL_PLATFORM_AWS_ACCOUNT);
   if (Boolean(v.DOMAIN_CONNECT_PRIVATE_KEY) !== Boolean(v.DOMAIN_CONNECT_KEY_ID)) disabled('domainConnect');
   let domainConnect: Config['domainConnect'];
@@ -476,11 +476,15 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   let supportAddressIds = list(v.NIGHTMAIL_SUPPORT_ADDRESS_IDS ?? '');
   if (supportAddressIds.some(id => !/^mbx_[0-9a-f]{32}$/.test(id))) { disabled('supportEmail'); supportAddressIds = []; }
   const url = new URL(v.PUBLIC_URL);
-  const jevf = v.JEVF_API_KEY ? { apiKey: v.JEVF_API_KEY, endpoint: v.JEVF_ENDPOINT, model: v.JEVF_MODEL, threshold: v.JEVF_SCREEN_THRESHOLD, deadlineMs: v.JEVF_DEADLINE_MS, maxConcurrency: v.JEVF_MAX_CONCURRENCY } : undefined;
-  const screen: Config['screen'] = v.TYPESAFE_API_KEY ? {
-    primary: jevf ? v.JEV_SCREEN_PRIMARY : 'jev', mode: v.JEV_SCREEN_MODE,
-    jev: { apiKey: v.TYPESAFE_API_KEY, endpoint: v.JEV_ENDPOINT, model: v.JEV_MODEL, threshold: v.JEV_SCREEN_THRESHOLD }, jevf,
-  } : undefined;
+  if (!v.JEVF_API_KEY && !screenSettingIssues.includes('JEVF_API_KEY') &&
+      ((v.MULTI_TENANT === 'true' && v.ENABLE_LIVE_SES === 'true' && v.NIGHTMAIL_HOSTED_SCREEN === 'true') ||
+        Object.entries(input).some(([name, value]) => name.startsWith('JEVF_') && classifierSettings.has(name) && value != null && value !== ''))) screenSettingIssues.push('JEVF_API_KEY');
+  for (const name of screenSettingIssues) if (!reportedClassifierSettings.has(name)) {
+    reportedClassifierSettings.add(name);
+    log('error', { code: 'OPTIONAL_FEATURE_DISABLED', feature: 'contentScreen', settings: [name] });
+  }
+  const screen: Config['screen'] = !screenSettingIssues.length && v.JEVF_API_KEY ? { mode: v.JEV_SCREEN_MODE,
+    jevf: { apiKey: v.JEVF_API_KEY, endpoint: v.JEVF_ENDPOINT, model: v.JEVF_MODEL, threshold: v.JEVF_SCREEN_THRESHOLD, deadlineMs: v.JEVF_DEADLINE_MS, maxConcurrency: v.JEVF_MAX_CONCURRENCY } } : undefined;
   const previousOrigins = list(v.PREVIOUS_PUBLIC_URLS).map(value => { try { const u = new URL(value); if (u.protocol === 'https:' && u.origin !== url.origin) return u.origin; } catch { /* refused below */ } throw new ApiError(503, 'CONFIG_INVALID', 'PREVIOUS_PUBLIC_URLS lists https origins other than PUBLIC_URL, separated by commas.'); });
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new ApiError(503, 'CONFIG_INVALID', 'PUBLIC_URL must use HTTPS, except for localhost development.');
   if (url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new ApiError(503, 'CONFIG_INVALID', 'PUBLIC_URL must be a canonical origin without credentials, a path, query or fragment.');
@@ -551,7 +555,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     snsTopicArns: [], inboundTopicArns: [],
     reputationAlertUrl: v.REPUTATION_ALERT_SLACK_URL,
     screen,
-    shadow: screen?.primary === 'jev' ? jevf : undefined,
+    ...(screenSettingIssues.length ? { screenSettingIssues } : {}),
     screenLimits: { messageBytes: v.JEV_MESSAGE_LIMIT_BYTES, campaignBytes: v.JEV_CAMPAIGN_LIMIT_BYTES },
     apiRateLimitPerMinute: v.API_RATE_LIMIT_PER_MINUTE,
     configurationSets: { transactional: '', marketing: '' },

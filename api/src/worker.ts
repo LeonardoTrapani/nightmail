@@ -522,7 +522,8 @@ export default {
     if (env.JEVF_QUEUE_NAME && batch.queue === env.JEVF_QUEUE_NAME) {
       const { consumeShadow, writeComparisons, writtenComparisons } = await loadRuntimeDeps();
       await withRuntime(env, async runtime => {
-        const settings = runtime.config.shadow;
+        // Drain requests already queued before new comparisons stopped.
+        const settings = runtime.config.screen?.jevf;
         if (!settings) { batch.ackAll(); return; } // Turned off since they were queued: the messages are dropped.
         const done = await consumeShadow(settings, { write: rows => writeComparisons(runtime.db, rows), written: ids => writtenComparisons(runtime.db, ids) },
           batch.messages.map(message => ({ body: message.body, attempts: message.attempts })));

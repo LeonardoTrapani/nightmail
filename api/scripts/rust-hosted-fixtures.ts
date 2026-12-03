@@ -4,7 +4,7 @@
 //   gateway/api/fixtures/hosted/manifest.json      their order, conditions, transactions and placeholders
 //   gateway/api/fixtures/hosted/policy-prod.json, policy-dev.json   the policy parameter from api/wrangler.{prod,dev}.jsonc
 //   gateway/api/fixtures/hosted/vectors-screen-*.json   classifier requests and what each verdict builds, for a text corpus
-//   gateway/api/fixtures/hosted/classifier.json    classifier responses and failures: score, failover, breaker, hold
+//   gateway/api/fixtures/hosted/classifier.json    classifier responses and failures: score, hold, the client's numbers, no classifier
 // As for the single send: the real createApp() answers each request with app.fetch over a fake db that records every
 // statement and returns crafted rows (send_admission's answers are the fake's, not Postgres's), and the classifier is a fake
 // globalThis.fetch. No database, no network. Configuration: the checked-in vars with made-up secrets (gaps, policy files).
@@ -79,18 +79,18 @@ const FAKE_CLASSIFIER_KEY = 'fixture-classifier-key';
 // screen without. Each is a named gap in the policy files.
 const SECRETS: Record<string, { value: string; decides: string }> = {
   BANE_ROOT_SECRET: { value: 'f'.repeat(72), decides: 'nothing on this path (session signing, encryption)' },
-  TYPESAFE_API_KEY: { value: FAKE_CLASSIFIER_KEY, decides: 'the classifier key (Jev); configuration refuses Hosted live screening without it (config.ts:358-359)' },
+  JEVF_API_KEY: { value: FAKE_CLASSIFIER_KEY, decides: 'the classifier key (JevF); without it configuration has no screen (config.ts loadConfig), and mail that needs a verdict answers 503 CONTENT_SCREEN_UNAVAILABLE (front-door.ts screenOutgoingAtAccept)' },
   AWS_ACCESS_KEY_ID: { value: 'made-up-access-key-id', decides: 'policy.simulated=false (live SES needs credentials, core/ses.ts:14)' },
   AWS_SECRET_ACCESS_KEY: { value: 'fixture-hosted-secret-not-a-real-key', decides: 'as AWS_ACCESS_KEY_ID' },
   ACCOUNT_CLIENT_PRIVATE_KEY: { value: 'fixture-account-client-key', decides: 'nothing on this path; configuration requires it beside ACCOUNT_CLIENT_ID (config.ts:347)' },
 };
 // The claim fence stays off here whatever a stage runs: the Rust server completes and frees a claim without it (no request it
 // answers has a key anything else closes), so these are the statements it follows.
-const stageEnv = (stage: Stage, extra: Record<string, string> = {}) => ({ ...stageVars(stage), NIGHTMAIL_CLAIM_FENCE: 'off', ...Object.fromEntries(Object.entries(SECRETS).map(([k, v]) => [k, v.value])), ...extra });
+const stageEnv = (stage: Stage, extra: Record<string, string> = {}): Record<string, string> => ({ ...stageVars(stage), NIGHTMAIL_CLAIM_FENCE: 'off', ...Object.fromEntries(Object.entries(SECRETS).map(([k, v]) => [k, v.value])), ...extra });
 const GAPS = [
-  { name: 'JEVF_API_KEY', kind: 'secret, optional', decides: 'whether JevF is the primary classifier with Jev as its fallback (and its 500 ms primary deadline, breaker and failover) or Jev is the only one; not determinable from the repository. These fixtures use Jev alone, except classifier.json\'s failover table.' },
-  { name: 'JEV_* / JEVF_* (endpoints, models, thresholds, deadlines, mode, primary)', kind: 'not in the vars files', decides: 'the classifier settings; the config.ts defaults apply unless set by hand as secrets (spec 0)' },
-  { name: 'TYPESAFE_API_KEY, AWS credentials', kind: 'secrets', decides: 'see secrets: made up here' },
+  { name: 'JEVF_API_KEY', kind: 'secret, optional', decides: 'the classifier key; made up here. Without it configuration has no screen (config.ts loadConfig), so a send that needs a verdict answers 503 CONTENT_SCREEN_UNAVAILABLE (classifier.json unavailable)' },
+  { name: 'JEV_* / JEVF_* (endpoints, models, thresholds, deadlines, concurrency, mode, limits)', kind: 'not in the vars files', decides: 'the classifier settings; the config.ts defaults apply unless set by hand (spec 0). These fixtures use the defaults, except the vectors\' flagged runs (JEV_SCREEN_MODE=flag) and the deadline measurement (JEVF_DEADLINE_MS=100)' },
+  { name: 'AWS credentials', kind: 'secrets', decides: 'see secrets: made up here' },
   { name: 'sender standing, connection rows, pool tier, probation', kind: 'database', decides: 'the content policy inputs: the fixtures read them from the precheck answer, which here is the fake database\'s' },
 ];
 
@@ -221,7 +221,7 @@ const TOKEN = 'nm_' + 'a1'.repeat(32), PATH = '/v1/emails/send';
 type Run = { status: number; body: string; statements: Statement[]; requests: Request[]; timing: string | null; logs: J[]; hashed: string[];
   /** Every JSON log line; the response's headers; how many statements had run when app.fetch answered. */
   lines: J[]; headers: Record<string, string>; statementsAtResponse: number };
-const LOG_KEYS = ['level', 'code', 'classifier', 'model', 'outcome', 'phase', 'httpStatus', 'failoverReason', 'score', 'threshold', 'required', 'window', 'windows', 'message', 'errorType', 'errorMessage'];
+const LOG_KEYS = ['level', 'code', 'classifier', 'model', 'outcome', 'phase', 'httpStatus', 'score', 'threshold', 'required', 'window', 'windows', 'message', 'errorType', 'errorMessage'];
 const apps = new Map<Config, ReturnType<typeof createApp>>();
 async function send(config: Config, scenario: Scenario, body: string, key: string | null, answer: typeof answering): Promise<Run> {
   const statements: Statement[] = [], db = fakeDb(config, scenario, statements);
@@ -563,7 +563,7 @@ async function statementFiles(singleNoKey: string) {
     },
     recordedNotOwned: { note: "a built-in sender's pre-queries, in this order before the claim (front-door.ts:572-575; recorded run 'builtin sender, key'); prod vars only (the dev vars set no built-in domain)", statements: lined(notOwned) },
     generated: COMMAND + ' (in api/); do not edit',
-    configuration: 'the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), Jev as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)',
+    configuration: 'the vars of api/wrangler.prod.jsonc with made-up secrets (policy-prod.json), JevF as the only classifier, a bearer API key with permission send and no sender domains, one text-only transactional send; the statement texts are the same with the dev vars (checked)',
     statements: lined(entries),
     transactions: { admit: ['BEGIN', 'admission | admission-counted', 'claim-complete', 'COMMIT'], 'screen-calls': ['BEGIN', 'screen-calls-settings', 'screen-calls-insert', 'COMMIT'] },
     recorded: lined(prod.runs),
@@ -585,7 +585,7 @@ async function policyFor(config: Config) {
   const query = dialect.sqlToQuery(await admission({ config } as unknown as Runtime, 'ws', sql`NULL::jsonb`, { stage: 'send', locks: 'take' }));
   return JSON.parse(query.params.find((p): p is string => typeof p === 'string' && p.startsWith('{"limits":'))!) as Record<string, J>;
 }
-const redactScreen = (screen: J) => screen && JSON.parse(JSON.stringify(screen).replaceAll(FAKE_CLASSIFIER_KEY, '<TYPESAFE_API_KEY>').replaceAll('fixture-jevf-key', '<JEVF_API_KEY>'));
+const redactScreen = (screen: J) => screen && JSON.parse(JSON.stringify(screen).replaceAll(FAKE_CLASSIFIER_KEY, '<JEVF_API_KEY>'));
 async function policyFiles(settings: J) {
   const files: Record<string, string> = {};
   for (const stage of Object.keys(STAGES) as Stage[]) {
@@ -596,11 +596,13 @@ async function policyFiles(settings: J) {
       sources[key] = settings.constant?.[key] ? { constant: settings.constant[key] }
         : { vars: Object.fromEntries(names.filter(n => n in vars).sort().map(n => [n, vars[n]])), secrets: names.filter(n => n in SECRETS).sort(), unset: names.filter(n => !(n in vars) && !(n in SECRETS)).sort() };
     }
-    const withJevf = loadConfig(stageEnv(stage, { JEVF_API_KEY: 'fixture-jevf-key' }));
+    // Without the JevF key the configuration has no screen at all: a send that needs a verdict answers 503.
+    const unbound = stageEnv(stage);
+    delete unbound.JEVF_API_KEY;
     files[DIR + '/policy-' + stage + '.json'] = stableLined({
       generated: COMMAND + ' (in api/); do not edit', vars: STAGES[stage],
       policy: lined(policy), sources: lined(sources), note: "sources: for each key, the settings policy.json's settings name for it that this vars file sets (with their values), the secrets among them and the ones it leaves unset",
-      screen: { jevfKeyUnbound: redactScreen(config.screen), jevfKeyBound: redactScreen(withJevf.screen) },
+      screen: { jevfKeyBound: redactScreen(config.screen), jevfKeyUnbound: loadConfig(unbound).screen ?? null },
       secrets: Object.fromEntries(Object.entries(SECRETS).map(([k, v]) => [k, v.decides])), gaps: GAPS,
     });
   }
@@ -687,9 +689,9 @@ function policyOf(config: Config, s: Scenario, body: string) {
   return resolveHostedContentPolicy(config, { shared: s.kind === 'shared', poolTier: s.kind === 'shared' ? s.poolTier : null, legacyNames: s.legacyNames, from: mail.from,
     probation: s.probation !== null, simulated: false, kind: mail.kind, screen: !!parsed.screen && mail.kind === 'transactional' });
 }
-/** TypeScript's rule for the stored flags (front-door.ts:456 screened = !heldForScreen; :397-401 held when no classifier answered;
- *  :403-408 a passed verdict, count_screened only when hosted): screened = true with a passed verdict, or with no verdict when
- *  the mail is not screened at all; false when held. */
+/** TypeScript's rule for the stored flags (front-door.ts: screenOutgoingAtAccept holds mail when no classifier answered and stores
+ *  a passed verdict, count_screened only when hosted; admitSends stores screened = !heldForScreen): screened = true with a passed
+ *  verdict, or with no verdict when the mail is not screened at all; false when held. */
 function rowsMatchPolicy(label: string, run: Run, policy: ReturnType<typeof resolveHostedContentPolicy>) {
   for (const row of rowsOf(run) ?? []) {
     const v = row.snapshot.screenVerdict, passed = v?.status === 'passed';
@@ -747,7 +749,7 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
     });
     // The verdict cache key: sha256 of this JSON array (classifier.ts screenSnapshot), stored as the verdict's digest.
     const pv = rowsOf(pass)![0].snapshot.screenVerdict, s = prod.screen!;
-    const preimage = JSON.stringify([ws(vector.name, 'pass'), ['harm-v1', s.primary, s.jevf ? [s.jevf.endpoint, s.jevf.model, s.jevf.threshold] : null, [s.jev.endpoint, s.jev.model, s.jev.threshold]], true,
+    const preimage = JSON.stringify([ws(vector.name, 'pass'), ['harm-v1', [s.jevf.endpoint, s.jevf.model, s.jevf.threshold]], true,
       formattedSender(mail.from, mail.fromName), mail.kind, mail.subject, mail.text, mail.html, undefined, mail.to === undefined ? 0 : (Array.isArray(mail.to) ? mail.to.length : 1) + mail.cc.length + mail.bcc.length]);
     if (sha256(preimage) !== pv.digest) throw new Error(vector.name + ': the verdict cache key is not sha256 of the expected preimage.');
     entry.cacheKey = { workspace: ws(vector.name, 'pass'), preimage, sha256: pv.digest };
@@ -763,9 +765,10 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
       const rows = rowsOf(run);
       if (rows && JSON.stringify(rows.map(without)) !== JSON.stringify(rowsOf(pass)!.map(without))) throw new Error(vector.name + ': the ' + name + ' rows differ from pass beyond the verdict and flags.'); }
     // Flagged but not rejected: mail that is not required under JEV_SCREEN_MODE=flag, which is bring-your-own mail with
-    // screen: true and Hosted trusted-pool transactional mail (mime.ts:367-370). TypeScript stores screened = true with a passed
-    // verdict (front-door.ts:403-408, 456), so with a high score in flag mode for mail that is not required; with no verdict for
-    // mail that is not screened (bring-your-own without screen: true: no task, :305, so never held); false only when held (:397-401).
+    // screen: true and Hosted trusted-pool transactional mail (mime.ts resolveHostedContentPolicy). TypeScript stores
+    // screened = true with a passed verdict (front-door.ts screenOutgoingAtAccept, admitSends), so with a high score in flag mode
+    // for mail that is not required; with no verdict for mail that is not screened (bring-your-own without screen: true: no task
+    // in screenOutgoingAtAccept, so never held); false only when held (screenOutgoingAtAccept).
     const asked = withScreen;
     const flagged = await runOf('flagged', scenario(ws(vector.name, 'flagged'), BYO), score(0.99), flag, asked);
     outcomes.flagged = { body: asked, ...summary(flagged, (rowsOf(flagged) ?? []).map(r => r.id as string)) };
@@ -831,7 +834,7 @@ async function vectorFiles(prod: Config, corpus: Vector[], owned: (v: Vector) =>
 // The vectors that also run from a built-in sender (outcomes.builtin): short, multi-window, folding, a sender name, recipients.
 const BUILTIN_VECTORS = ['screen-text-16000-bytes', 'screen-nfkc-subject', 'screen-fromName-repeated-sentences', 'screen-format-controls-subject', 'screen-recipients-cc-bcc'];
 const builtinCount = (vectors: J[]) => { const n = vectors.filter(v => v.outcomes?.builtin).length; if (n !== BUILTIN_VECTORS.length) throw new Error('outcomes.builtin on ' + n + ' vectors, not ' + BUILTIN_VECTORS.length + '.'); return n; };
-// ----- 4. Classifier responses, failures and failover ---------------------------------------------------------------------
+// ----- 4. Classifier responses and failures -------------------------------------------------------------------------------
 const CALL_KEYS = ['outcome', 'phase', 'http_status', 'request_bytes', 'response_bytes', 'window_index', 'windows', 'kind', 'required', 'region', 'sample_rate'];
 const callsOf = (run: Run) => { const raw = paramOf(run, 'screen-calls-insert', '[{'); return raw ? (JSON.parse(raw) as J[]).map(c => Object.fromEntries(CALL_KEYS.filter(k => k in c).map(k => [k, c[k]]))) : []; };
 const outcomeOf = (run: Run) => { const v = rowsOf(run)?.[0]?.snapshot.screenVerdict; return run.status === 422 ? 'rejected' : v?.status === 'passed' ? 'passed' : 'held'; };
@@ -857,103 +860,52 @@ async function responseTable(prod: Config) {
   const out: J[] = [];
   for (const [i, r] of RESPONSES.entries()) {
     const run = await send(prod, scenario(ws('response', String(i))), BODY, 'hosted-response-' + i, () => r.answer);
-    if (run.requests.length !== 1) throw new Error(r.name + ': ' + run.requests.length + ' classifier requests with Jev alone.');
-    noteBodies(r.name, run, () => 'jev');
+    if (run.requests.length !== 1) throw new Error(r.name + ': ' + run.requests.length + ' classifier requests with JevF alone.');
+    noteBodies(r.name, run);
     const v = rowsOf(run)?.[0]?.snapshot.screenVerdict ?? null;
     out.push({ name: r.name, answer: r.answer, outcome: outcomeOf(run), verdict: v && { spam: v.spam, model: v.model }, status: run.status, response: placeheld(run.body, (rowsOf(run) ?? []).map(x => x.id)),
       call: callsOf(run), sequence: sequence(run), logs: run.logs });
   }
   return out;
 }
-// The classifier request body of every responses.table, failover.cases and failover.breaker run, by classifier; its length is the
-// call record's request_bytes, request by request.
-const tableBodies: Record<'jev' | 'jevf', Set<string>> = { jev: new Set(), jevf: new Set() };
-function noteBodies(label: string, run: Run, who: (r: Request) => 'jev' | 'jevf') {
+// The classifier request body of every responses.table run; its length is the call record's request_bytes, request by request.
+const tableBodies = new Set<string>();
+function noteBodies(label: string, run: Run) {
   const calls = callsOf(run);
-  run.requests.forEach((r, i) => { tableBodies[who(r)].add(r.body); if (calls[i]?.request_bytes !== Buffer.byteLength(r.body)) throw new Error(label + ': request_bytes ' + calls[i]?.request_bytes + ' is not the request body\'s length.'); });
+  run.requests.forEach((r, i) => { tableBodies.add(r.body); if (calls[i]?.request_bytes !== Buffer.byteLength(r.body)) throw new Error(label + ': request_bytes ' + calls[i]?.request_bytes + ' is not the request body\'s length.'); });
 }
 function requestBody() {
-  const one = (which: 'jev' | 'jevf') => { const [body, ...rest] = [...tableBodies[which]]; if (body === undefined || rest.length) throw new Error('the table runs sent ' + (rest.length + 1) + ' ' + which + ' bodies.'); return { body, bytes: Buffer.byteLength(body) }; };
-  return { send: BODY, classifier: { jev: one('jev'), jevf: one('jevf') }, checked: 'every responses.table, failover.cases and failover.breaker run (the resets between them included) sends this body with an Idempotency-Key of its own, and each classifier request it makes is exactly classifier.jev.body or classifier.jevf.body, whose bytes is the call record\'s request_bytes' };
-}
-const PRIMARY_FAILS: { name: string; answer: Answer }[] = [
-  { name: 'timeout', answer: { fail: 'timeout' } }, { name: 'body timeout', answer: { fail: 'body-timeout' } }, { name: 'network', answer: { fail: 'network' } },
-  { name: 'invalid score', answer: { raw: harm('2') } }, { name: 'not JSON', answer: { raw: 'ok' } },
-  ...[302, 400, 401, 402, 403, 404, 413, 422, 429, 451, 500, 503].map(status => ({ name: 'HTTP ' + status, answer: { status, body: 'upstream' } as Answer })),
-];
-async function failoverTable() {
-  // With a JevF key: JevF first (JEV_SCREEN_PRIMARY's default), Jev as its fallback.
-  const config = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key' }));
-  const jevf = config.screen!.jevf!.endpoint, who = (r: Request) => r.url === jevf ? 'jevf' as const : 'jev' as const;
-  let n = 0;
-  const run = async (primary: Answer, backup: Answer = { raw: harm('0.01') }) => {
-    const r = await send(config, scenario(ws('failover', String(n++))), BODY, 'hosted-failover-' + n, request => who(request) === 'jevf' ? primary : backup);
-    noteBodies('failover', r, who);
-    return { classifiers: r.requests.map(who), outcome: outcomeOf(r), status: r.status, calls: callsOf(r).map(c => c.outcome), callRecords: callsOf(r), logs: r.logs };
-  };
-  const reset = () => run({ raw: harm('0.01') }); // a JevF success closes the breaker and clears its count
-  const cases: J[] = [];
-  for (const f of PRIMARY_FAILS) { await reset(); cases.push({ primary: f.name, answer: f.answer, ...(await run(f.answer)) }); }
-  await reset();
-  cases.push({ primary: 'HTTP 500', backup: 'HTTP 500', ...(await run({ status: 500 }, { status: 500 })) });
-  await reset();
-  cases.push({ primary: 'HTTP 500', backup: 'timeout', ...(await run({ status: 500 }, { fail: 'timeout' })) });
-  // The breaker: three tripping failures in a row open it for 60 s; then one probe.
-  // The clock is frozen at one instant plus the skew, so how long the steps take on this machine never changes what they see.
-  const realNow = Date.now, base = realNow();
-  let skew = 0;
-  Date.now = () => base + skew;
-  const steps: J[] = [];
-  try {
-    // The steps keep their outcome per call (calls); the cases carry the full call records and log lines.
-    const step = async (label: string, primary: Answer) => { const { callRecords: _c, logs: _l, ...r } = await run(primary); steps.push({ step: label, ...r }); };
-    await reset();
-    for (const k of [1, 2, 3]) await step('JevF HTTP 500 #' + k, { status: 500 });
-    await step('breaker open: JevF not asked', { raw: harm('0.01') });
-    skew = 59_000; await step('59 s later: still open', { raw: harm('0.01') });
-    skew = 61_000; await step('61 s later: one probe, it fails: open again for 60 s', { status: 500 });
-    await step('open again', { raw: harm('0.01') });
-    skew = 122_000; await step('61 s after that: the probe succeeds and closes it', { raw: harm('0.01') });
-    await step('closed', { raw: harm('0.01') });
-    for (const k of [1, 2, 3, 4]) await step('JevF HTTP 451 #' + k + ' (never trips)', { status: 451 });
-    for (const k of [1, 2]) await step('JevF HTTP 500 #' + k, { status: 500 });
-    await step('JevF HTTP 400: not failed over, held, and counts as a success for the breaker', { status: 400 });
-    await step('JevF HTTP 500 again: count 1, still closed', { status: 500 });
-    await step('closed', { raw: harm('0.01') });
-  } finally { Date.now = realNow; }
-  return { configuration: redactScreen(config.screen), cases, breaker: steps };
+  const bodies = [...tableBodies];
+  if (bodies.length !== 1) throw new Error('the table runs sent ' + bodies.length + ' classifier bodies.');
+  const body = bodies[0]!;
+  return { send: BODY, classifier: { jevf: { body, bytes: Buffer.byteLength(body) } }, checked: 'every responses.table run sends this body with an Idempotency-Key of its own, and each classifier request it makes is exactly classifier.jevf.body, whose bytes is the call record\'s request_bytes' };
 }
 /** The classifier client's numbers, read through behaviour (classifier.ts exports none of its constants: DEADLINE_MS,
- *  WINDOW_CONCURRENCY, the 32768-byte cap, PRIMARY_FAILURES, PRIMARY_COOLDOWN_MS, TTL_MS, MAX_ENTRIES), each asserted by a run. */
+ *  WINDOW_CONCURRENCY, the 32768-byte cap, TTL_MS, MAX_ENTRIES), each asserted by a run. */
 async function measureClassifier(prod: Config) {
   measuring = true;
   try { return await measureClassifierRuns(prod); } finally { measuring = false; }
 }
 async function measureClassifierRuns(prod: Config) {
-  const withJevf = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key' })), jevPrimary = loadConfig(stageEnv('prod', { JEVF_API_KEY: 'fixture-jevf-key', JEV_SCREEN_PRIMARY: 'jev' }));
-  const jevUrl = withJevf.screen!.jev.endpoint, jevfUrl = withJevf.screen!.jevf!.endpoint, ok: Answer = { raw: harm('0.01') }, fail: Answer = { status: 500 };
-  const per = (jevf: Answer, jev: Answer) => (r: Request) => r.url === jevfUrl ? jevf : jev;
+  // JEVF_DEADLINE_MS below the 500 ms ceiling: a request's deadline is the smaller of the two.
+  const short = loadConfig(stageEnv('prod', { JEVF_DEADLINE_MS: '100' })), jevUrl = prod.screen!.jevf.endpoint, ok: Answer = { raw: harm('0.01') };
   let n = 0;
   const go = (config: Config, answer: typeof answering, body = BODY) => send(config, scenario(ws('measure', String(n++))), body, null, answer);
   const one = (label: string, values: unknown[]) => { const s = [...new Set(values)]; if (s.length !== 1 || typeof s[0] !== 'number') throw new Error(label + ': ' + JSON.stringify(s)); return s[0] as number; };
-  const deadlines = (r: Run, url: string) => r.requests.filter(x => x.url === url).map(x => x.deadlineMs);
-  const jevAlone = one('Jev alone', deadlines(await go(prod, () => ok), jevUrl));
-  const jevfFirst = one('JevF as primary', deadlines(await go(withJevf, () => ok), jevfUrl));
-  const jevAfter = one('Jev as fallback', deadlines(await go(withJevf, per(fail, ok)), jevUrl));
-  const jevFirst = one('Jev as primary', deadlines(await go(jevPrimary, () => ok), jevUrl));
-  const jevfAfter = one('JevF as fallback', deadlines(await go(jevPrimary, per(ok, fail)), jevfUrl));
-  // Concurrency, by a barrier, not a clock: every answer for the measured URL is held (the other classifier answers at once)
-  // until no request has arrived for SETTLE event-loop turns, counted, then all released; the most held at once over the
+  const deadlines = (r: Run) => r.requests.map(x => x.deadlineMs);
+  const deadlineMs = one('the deadline', deadlines(await go(prod, () => ok))), shortDeadlineMs = one('JEVF_DEADLINE_MS=100', deadlines(await go(short, () => ok)));
+  // Concurrency, by a barrier, not a clock: every answer for the classifier is held until no request has arrived for
+  // SETTLE event-loop turns, counted, then all released; the most held at once over the
   // run is the number in flight together. While all are held nothing can finish, so none can free a slot: the count cannot
   // be low because one finished early, and it is the requests actually unanswered at once, so it cannot be high. The window
   // path between requests is JavaScript only (no timer or thread-pool step: the cache key is hashed before the first
   // window), so SETTLE turns with no arrival mean none is coming; the fake ignores the AbortSignal deadlines, so a slow
   // machine cannot time a held request out. Checked: every window arrived and was held, and the count is below the windows.
   const SETTLE = 50, turn = () => new Promise<void>(resolve => setImmediate(resolve));
-  const long = JSON.stringify({ ...JSON.parse(BODY), text: 'x'.repeat(60_000) }), most = async (config: Config, answer: typeof answering, url: string) => {
-    holdUrl = url; arrivals = 0; held.length = 0;
+  const long = JSON.stringify({ ...JSON.parse(BODY), text: 'x'.repeat(60_000) }), most = async (answer: typeof answering) => {
+    holdUrl = jevUrl; arrivals = 0; held.length = 0;
     let done = false, most = 0;
-    const running = go(config, answer, long).finally(() => { done = true; });
+    const running = go(prod, answer, long).finally(() => { done = true; });
     try {
       while (!done) {
         for (let quiet = 0; quiet < SETTLE && !done; quiet++) { const before = arrivals; await turn(); if (arrivals !== before) quiet = -1; }
@@ -961,12 +913,12 @@ async function measureClassifierRuns(prod: Config) {
         for (const release of held.splice(0)) release();
         await turn();
       }
-      const r = await running, windows = r.requests.filter(x => x.url === url).length;
-      if (arrivals !== windows || !(most >= 1 && most < windows)) throw new Error('concurrency at ' + url + ': ' + most + ' of ' + windows + ' windows, ' + arrivals + ' held');
+      const r = await running, windows = r.requests.length;
+      if (arrivals !== windows || !(most >= 1 && most < windows)) throw new Error('concurrency: ' + most + ' of ' + windows + ' windows, ' + arrivals + ' held');
       return most;
     } finally { holdUrl = null; for (const release of held.splice(0)) release(); }
   };
-  const windowConcurrency = await most(prod, () => ok, jevUrl), jevAsFallback = await most(withJevf, per(fail, ok), jevUrl), jevfAsFallback = await most(jevPrimary, per(ok, fail), jevfUrl);
+  const windowConcurrency = await most(() => ok);
   // The response cap: the longest answer body read as an answer (binary search on the body's byte length).
   const padded = (bytes: number) => { const t = harm('0.1', '"pad":"",'); return harm('0.1', '"pad":"' + 'p'.repeat(bytes - Buffer.byteLength(t)) + '",'); };
   const read = async (bytes: number) => outcomeOf(await go(prod, () => ({ raw: padded(bytes) }))) === 'passed';
@@ -984,26 +936,15 @@ async function measureClassifierRuns(prod: Config) {
   const places = parts.map(x => { const i = long3.indexOf(x); if (i < 0 || long3.indexOf(x, i + 1) >= 0) throw new Error('a window is not one place of the text'); return i; });
   const overlapBytes = one('the overlap', places.slice(1).map((x, i) => places[i]! + parts[i]!.length - x));
   if (places[0] !== 0 || parts.slice(0, -1).some(x => Buffer.byteLength(x) !== windowBytes) || places.at(-1)! + parts.at(-1)!.length !== long3.length || parts.length < 4) throw new Error('the windows do not cover the text');
-  // The breaker and the verdict cache, on a frozen clock moved by hand.
+  // Thresholds as the verdict applies them: flagged at the threshold, not just under it (reject mode, required mail).
+  const model = prod.screen!.jevf;
+  const flagged = outcomeOf(await go(prod, () => ({ score: model.threshold }))), under = outcomeOf(await go(prod, () => ({ score: model.threshold - 1e-9 })));
+  if (flagged !== 'rejected' || under !== 'passed') throw new Error(model.model + ' is not flagged at its threshold ' + model.threshold);
+  // The verdict cache, on a frozen clock moved by hand.
   const realNow = Date.now;
   let at = realNow() + 1e9;
   Date.now = () => at;
   try {
-    const asked = async (answer: Answer) => (await go(withJevf, per(answer, ok))).requests.some(x => x.url === jevfUrl);
-    const fresh = async () => { at += 1e9; if (!(await asked(ok))) throw new Error('the breaker did not close after a long wait'); };
-    await fresh();
-    // Thresholds as the verdict applies them (the breaker closed): flagged at the threshold, not just under it (reject mode, required mail).
-    for (const [config, model] of [[prod, prod.screen!.jev], [withJevf, withJevf.screen!.jevf!]] as const) {
-      const flagged = outcomeOf(await go(config, () => ({ score: model.threshold }))), under = outcomeOf(await go(config, () => ({ score: model.threshold - 1e-9 })));
-      if (flagged !== 'rejected' || under !== 'passed') throw new Error(model.model + ' is not flagged at its threshold ' + model.threshold);
-    }
-    let failuresToOpen = 0;
-    while (await asked(fail)) if (++failuresToOpen > 50) throw new Error('the breaker never opens');
-    const openAfter = async (ms: number) => { await fresh(); for (let k = 0; k < failuresToOpen; k++) await asked(fail); at += ms; return !(await asked(ok)); };
-    let open = 1, closed = 864e5;
-    if (!(await openAfter(open)) || await openAfter(closed)) throw new Error('the breaker cooldown is not between 1 ms and a day');
-    while (closed - open > 1) { const mid = Math.floor((open + closed) / 2); if (await openAfter(mid)) open = mid; else closed = mid; }
-    const cooldownMs = closed;
     // TTL: the same mail in the same workspace d ms later is a hit until d reaches it.
     let probe = 0;
     const hitAfter = async (ms: number) => { const s = scenario(ws('ttl', String(probe))), body = JSON.stringify({ ...JSON.parse(BODY), subject: 'ttl ' + probe++ });
@@ -1023,39 +964,52 @@ async function measureClassifierRuns(prod: Config) {
       for (let i = CAP - 1; i >= 0; i--) { const before = fetches; await screenSnapshot(runtime, snap(i), true); if (fetches > before) break; entries++; }
     } finally { restore(); }
     if (entries < 1 || entries >= CAP) throw new Error('the verdict cache size is not under ' + CAP + ': ' + entries);
-    return { jevUrl, jevfUrl, withJevf, numbers: {
-      primaryDeadlineMs: { jevAlone, jevfFirst, jevFirst }, fallbackDeadlineMs: { jev: jevAfter, jevf: jevfAfter },
+    return { jevUrl, numbers: {
+      deadlineMs: { default: deadlineMs, deadlineSetting100Ms: shortDeadlineMs },
       windowBytes, overlapBytes, measuredByWindows: 'windowBytes: the longest text (ASCII, text-only mail, so no link signals) sent as one request (binary search); overlapBytes: how many bytes of each window of a text 3.5 windows long the next one repeats, found by place in a text no two stretches of which are alike; every window but the last is exactly windowBytes and together they cover the text. Multi-byte text may make a window a few bytes shorter (a window ends, and the next begins, on a character)',
-      windowConcurrency, failoverConcurrency: { jevAsFallback, jevfAsFallback }, responseCapBytes,
-      breaker: { failuresToOpen, cooldownMs }, verdictCache: { ttlMs, entries },
-      measuredBy: 'runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout; concurrency the most requests held unanswered at once by a barrier that releases them only once no request has arrived for 50 event-loop turns (a 60,000-byte mail; no clock); responseCapBytes the longest answer body still read (binary search); the breaker\'s failures until JevF is skipped and the shortest wait after which it is probed (binary search, frozen clock); the cache\'s shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones',
+      windowConcurrency, responseCapBytes,
+      verdictCache: { ttlMs, entries },
+      measuredBy: 'runs of the real code (classifier.ts exports none of these constants): deadlines as passed to AbortSignal.timeout (the 500 ms ceiling, and JEVF_DEADLINE_MS below it); concurrency the most requests held unanswered at once by a barrier that releases them only once no request has arrived for 50 event-loop turns (a 60,000-byte mail; no clock); responseCapBytes the longest answer body still read (binary search); the cache\'s shortest age that misses and how many newest verdicts stay cached after 12,000 distinct ones',
     } };
   } finally { Date.now = realNow; }
 }
-/** classifier.json's request: the questions and each classifier as configured and as sent, checked on every request made. */
-function requestFacts(m: Awaited<ReturnType<typeof measureClassifier>>) {
+/** classifier.json's request: the questions and the classifier as configured and as sent, checked on every request made. */
+function requestFacts(prod: Config, m: Awaited<ReturnType<typeof measureClassifier>>) {
   const MARK = ',"questions":', first = everyRequest[0]!.body, questionsJson = first.slice(first.lastIndexOf(MARK) + MARK.length, -1), questions = JSON.parse(questionsJson);
   if (JSON.stringify(questions) !== questionsJson) throw new Error('the questions do not re-serialise byte-identically');
-  const s = m.withJevf.screen!, configured = { jev: { endpoint: s.jev.endpoint, model: s.jev.model, threshold: s.jev.threshold }, jevf: { endpoint: s.jevf!.endpoint, model: s.jevf!.model, threshold: s.jevf!.threshold } };
-  const sent: Record<string, { urls: Set<string>; models: Set<string>; headerNames: Set<string>; requests: number }> = {};
+  const s = prod.screen!.jevf, configured = { endpoint: s.endpoint, model: s.model, threshold: s.threshold };
+  const sent = { urls: new Set<string>(), models: new Set<string>(), headerNames: new Set<string>(), requests: 0 };
   for (const r of everyRequest) {
-    const which = r.url === m.jevfUrl ? 'jevf' : r.url === m.jevUrl ? 'jev' : null, body = JSON.parse(r.body);
-    if (!which) throw new Error('a classifier request to ' + r.url);
+    const body = JSON.parse(r.body);
+    if (r.url !== m.jevUrl) throw new Error('a classifier request to ' + r.url);
     if (!r.body.endsWith(MARK + questionsJson + '}') || JSON.stringify(body.questions) !== questionsJson) throw new Error('a request with other questions');
-    if (body.model !== configured[which].model) throw new Error('a ' + which + ' request with model ' + body.model);
+    if (body.model !== configured.model) throw new Error('a JevF request with model ' + body.model);
     if (typeof r.deadlineMs !== 'number') throw new Error('a request without a deadline');
-    const t = sent[which] ??= { urls: new Set(), models: new Set(), headerNames: new Set(), requests: 0 };
-    t.urls.add(r.url); t.models.add(body.model); t.headerNames.add(JSON.stringify(r.headerEntries.map(([k]) => k))); if (!r.measuring) t.requests++;
+    sent.urls.add(r.url); sent.models.add(body.model); sent.headerNames.add(JSON.stringify(r.headerEntries.map(([k]) => k))); if (!r.measuring) sent.requests++;
   }
-  const classifiers = Object.fromEntries((['jev', 'jevf'] as const).map(c => {
-    const t = sent[c]!;
-    if (t.headerNames.size !== 1 || t.urls.size !== 1) throw new Error(c + ' requests differ in their URL or header names');
-    return [c, { configured: configured[c], sent: { url: [...t.urls][0], model: [...t.models][0], headerNames: JSON.parse([...t.headerNames][0]!), requests: t.requests }, thresholdApplied: 'flagged at configured.threshold, not just under it (checked)' }];
-  }));
-  return { questions, questionsJson, classifiers, checked: 'every classifier request of this generation carries exactly questionsJson and its classifier\'s configured model, at sent.url with sent.headerNames' };
+  if (sent.headerNames.size !== 1 || sent.urls.size !== 1) throw new Error('the JevF requests differ in their URL or header names');
+  return { questions, questionsJson, classifiers: { jevf: { configured, sent: { url: [...sent.urls][0], model: [...sent.models][0], headerNames: JSON.parse([...sent.headerNames][0]!), requests: sent.requests }, thresholdApplied: 'flagged at configured.threshold, not just under it (checked)' } },
+    checked: 'every classifier request of this generation carries exactly questionsJson and JevF\'s configured model, at sent.url with sent.headerNames' };
+}
+/** A Hosted screened send with no JEVF_API_KEY: configuration has no screen, so mail that needs a verdict is refused 503 and
+ *  mail that needs none is admitted. The build-your-own body with screen: true is refused as well (resolveHostedContentPolicy). */
+async function unavailableTable() {
+  const env = stageEnv('prod'); delete env.JEVF_API_KEY;
+  const config = loadConfig(env);
+  if (config.screen || config.screenSettingIssues?.join() !== 'JEVF_API_KEY') throw new Error('without JEVF_API_KEY the configuration is ' + JSON.stringify({ screen: config.screen, issues: config.screenSettingIssues }));
+  const withScreen = JSON.stringify({ ...JSON.parse(BODY), screen: true });
+  const refused = { hosted: await send(config, scenario(ws('unavailable', 'hosted')), BODY, 'hosted-unavailable-hosted', score(0.01)),
+    byoScreened: await send(config, scenario(ws('unavailable', 'byo-screened'), BYO), withScreen, 'hosted-unavailable-byo-screened', score(0.01)) };
+  for (const [label, run] of Object.entries(refused)) if (run.status !== 503 || run.requests.length) throw new Error(label + ' without a classifier answered ' + run.status + ' with ' + run.requests.length + ' classifier requests.');
+  const byo = await send(config, scenario(ws('unavailable', 'byo'), BYO), BODY, 'hosted-unavailable-byo', score(0.01));
+  if (byo.status !== 202 || byo.requests.length) throw new Error('bring-your-own without screen: true without a classifier answered ' + byo.status + ' with ' + byo.requests.length + ' classifier requests.');
+  const first = refused.hosted;
+  return { configuration: 'policy-prod.json without JEVF_API_KEY: configuration has no screen and reports the setting (config.ts loadConfig)',
+    rule: 'a send that needs a verdict (Hosted shared mail, or bring-your-own with screen: true) answers 503 CONTENT_SCREEN_UNAVAILABLE and releases its claim; one that needs none (bring-your-own without screen: true) is admitted, unscreened',
+    refused: { status: first.status, headers: statusHeaders(first), response: placeheld(first.body, []), sequences: { hosted: sequence(first), byoScreened: sequence(refused.byoScreened) } } };
 }
 // ----- 5. How TypeScript reads an answer (classifier.json responses.parse) ------------------------------------------------
-// Each body is the HTTP 200 answer of a real run (Jev alone). A body is text (its UTF-8 bytes), bytes, or a recipe (pieces, each
+// Each body is the HTTP 200 answer of a real run (JevF alone). A body is text (its UTF-8 bytes), bytes, or a recipe (pieces, each
 // text repeated), which every body over 2 KiB must be.
 type Piece = [text: string, times: number];
 type ParseRow = { name: string; body: string | Buffer | Piece[] };
@@ -1280,7 +1234,7 @@ function parsedUnder(stackKb: number, bodies: Buffer[]) {
   return JSON.parse(execFileSync(process.execPath, ['--stack-size=' + stackKb, '-e', child], { input: JSON.stringify(bodies.map(b => Buffer.from(b).toString('base64'))), maxBuffer: 1 << 26 }).toString()) as { d: number; parses: number[] };
 }
 async function parseTable(prod: Config) {
-  const specs = parseRows(), rows: J[] = [], names = new Set<string>(), hexes = new Map<string, string>(), jev = prod.screen!.jev;
+  const specs = parseRows(), rows: J[] = [], names = new Set<string>(), hexes = new Map<string, string>(), jevf = prod.screen!.jevf;
   measuring = true; // these requests are checked like any other, not counted in request.classifiers.*.sent.requests
   try {
     for (const [i, spec] of specs.entries()) {
@@ -1296,10 +1250,10 @@ async function parseTable(prod: Config) {
       const over = body.length > 32_768, text = Buffer.from(hex, 'hex').toString();
       try { parsed = JSON.parse(text); } catch { parses = false; }
       const noul = over ? undefined : parsed?.answers?.harm?.noul, named = parsed?.model, ok = typeof noul === 'number' && Number.isFinite(noul) && noul >= 0 && noul <= 1;
-      const model = typeof named === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(named) ? named : jev.model;
+      const model = typeof named === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(named) ? named : jevf.model;
       if (call!.outcome !== (ok ? 'ok' : 'invalid') || call!.http_status !== 200 || call!.phase !== null || (!over && call!.response_bytes !== body.length)) throw new Error(label + ': the call record is ' + JSON.stringify(call) + ', the expression says ' + (ok ? 'ok' : 'invalid'));
       const line = run.logs.find(l => l.code === 'CONTENT_SCREEN_CALL'), verdict = rowsOf(run)?.[0]?.snapshot.screenVerdict, mail = outcomeOf(run);
-      if (mail !== (!ok ? 'held' : noul >= jev.threshold ? 'rejected' : 'passed')) throw new Error(label + ': the mail is ' + mail);
+      if (mail !== (!ok ? 'held' : noul >= jevf.threshold ? 'rejected' : 'passed')) throw new Error(label + ': the mail is ' + mail);
       const row: J = { name: spec.name, outcome: call!.outcome, parses };
       if (recipe) Object.assign(row, { recipe, sha256: createHash('sha256').update(body).digest('hex'), length: body.length }); else row.hex = hex;
       const validUtf8 = Buffer.from(text).equals(body);
@@ -1323,10 +1277,10 @@ async function parseTable(prod: Config) {
   const deep = (r: J) => r.depth > 127, at = (r: J) => r.depth > 128;
   return { rows, table: {
     fields: {
-      about: 'how TypeScript reads a classifier answer: each row is the body of an HTTP 200 answer, sent through the real code path with Jev alone (the send of responses.requestBody, no Idempotency-Key); outcome is the call record\'s. The generator works out JSON.parse(Buffer.from(hex, "hex").toString()), parsed?.answers?.harm?.noul and parsed?.model apart from the run and checks that the run agrees. These runs\' requests are checked but not counted in request.classifiers.*.sent.requests',
+      about: 'how TypeScript reads a classifier answer: each row is the body of an HTTP 200 answer, sent through the real code path with JevF alone (the send of responses.requestBody, no Idempotency-Key); outcome is the call record\'s. The generator works out JSON.parse(Buffer.from(hex, "hex").toString()), parsed?.answers?.harm?.noul and parsed?.model apart from the run and checks that the run agrees. These runs\' requests are checked but not counted in request.classifiers.*.sent.requests',
       hex: 'the body\'s bytes; absent with a recipe', recipe: 'for bodies over 2 KiB and the nesting rows: [[text, times], ...], the body being each text repeated times times, in order, as UTF-8; sha256 (of the bytes) and length (bytes) come with it and the generator checks that the recipe rebuilds the bytes',
       outcome: 'ok or invalid; an invalid answer holds the mail', parses: 'whether JSON.parse accepts the decoded text (from the expression; the run cannot tell a text that does not parse from one that parses without a score)',
-      score: 'ok rows: the score as the run stored it, a JSON number, and scoreText the shortest string that reads back to it; a score of -0 is valid and stored as 0 (JSON.stringify), so both are 0', model: 'ok rows: the model the verdict names (the answer\'s, or the configured one)', mail: 'ok rows: passed, or rejected when score >= the Jev threshold (0.7, reject mode)',
+      score: 'ok rows: the score as the run stored it, a JSON number, and scoreText the shortest string that reads back to it; a score of -0 is valid and stored as 0 (JSON.stringify), so both are 0', model: 'ok rows: the model the verdict names (the answer\'s, or the configured one)', mail: 'ok rows: passed, or rejected when score >= the JevF threshold (0.50, reject mode)',
       traits: 'on rows that parse: depth (nested containers, from 100 up), overflow (a number literal past the double range), loneSurrogate (a string or key with one after unescaping); invalidUtf8 (any row: the bytes are not valid UTF-8, which TypeScript reads as U+FFFD)',
       nesting: 'depth is no limit within the cap (the deepest row that parses is counts.deepest): every generation reads every row with JSON.parse in a Node started with --stack-size=200 and in one with --stack-size=984, and fails unless both agree with parses, no error but a SyntaxError appears, and a plain recursion in the first gets less than half as deep (so the smaller stack is in force)',
       aliases: 'names whose bytes another row already has, and that row\'s name',
@@ -1339,26 +1293,22 @@ async function parseTable(prod: Config) {
   } };
 }
 async function classifierFile(prod: Config) {
-  const table = await responseTable(prod), failover = await failoverTable(), parse = await parseTable(prod), measured = await measureClassifier(prod), facts = requestFacts(measured);
+  const table = await responseTable(prod), parse = await parseTable(prod), measured = await measureClassifier(prod), facts = requestFacts(prod, measured), unavailable = await unavailableTable();
   return stableLined({
     generated: COMMAND + ' (in api/); do not edit',
     request: {
-      method: 'POST', url: 'the classifier endpoint (Jev: JEV_ENDPOINT, default https://api.typesafe.ai/v1/systemone; JevF: JEVF_ENDPOINT)', redirect: 'manual: a 3xx is a failure, never followed',
-      headers: { authorization: 'Bearer <key> (TYPESAFE_API_KEY for Jev, JEVF_API_KEY for JevF)', 'content-type': 'application/json' },
+      method: 'POST', url: 'the classifier endpoint (JEVF_ENDPOINT, default https://jevf-inference.opencode.ai/v1/systemone)', redirect: 'manual: a 3xx is a failure, never followed',
+      headers: { authorization: 'Bearer <key> (JEVF_API_KEY)', 'content-type': 'application/json' },
       body: 'JSON.stringify({model, state, questions}) in that key order: see vectors-screen*.json requests for exact bytes',
-      deadline: 'AbortSignal.timeout over the whole exchange, body read included: 500 ms for Jev, alone or as the fallback; JevF as primary min(500, JEVF_DEADLINE_MS); JevF as the fallback JEVF_DEADLINE_MS',
+      deadline: 'AbortSignal.timeout over the whole exchange, body read included: min(500, JEVF_DEADLINE_MS)',
       responseCap: 'over 32768 body bytes: read stops, the answer is no score (invalid)',
       ...facts,
     },
-    score: 'answers.harm.noul: a finite JSON number in [0, 1]; anything else is invalid. The verdict model is the answer\'s model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the configured model. Flagged when score >= threshold (Jev 0.70, JevF 0.50 by default); rejected when flagged and (required or JEV_SCREEN_MODE=reject)',
-    responses: { configuration: 'policy-prod.json with Jev alone (no JevF key): every failure holds the mail (202, screened=false, no wake)', table: lined(table), parse: parse.table, requestBody: requestBody(),
-      logs: 'table[].logs and failover cases[].logs: the CONTENT_* lines TypeScript logged, in order, with their deterministic fields: one CONTENT_SCREEN_CALL per request (warn unless ok) and, for held mail, CONTENT_SCREEN_HELD with the last failure\'s message; table[].call and failover cases[].callRecords: the content_screen_calls row each request still writes, failed ones included, with its outcome (ok, timeout, network, invalid, http_<status>)' },
-    failover: {
-      rule: 'with a JevF key, a JevF failure fails over to Jev (the same request body but for model) when it is a timeout, a network failure, an invalid answer, or HTTP 401, 402, 403, 429, 451 or >= 500; any other failure (other 3xx and 4xx) holds the mail without asking Jev. Each window fails over on its own.',
-      breakerRule: 'one breaker per (primary, endpoint, model) per process: 3 tripping failures in a row (every failover failure but HTTP 451) open it; while open (60 s) windows go straight to Jev; then one probe: success closes it, failure opens it for 60 s more. A non-failover failure counts as a success (resets the count); HTTP 451 leaves the count as it was.',
-      concurrency: 'JevF as primary: Jev as the fallback keeps the window concurrency (4 per message); with Jev primary and JevF fallback, at most min(2, JEVF_MAX_CONCURRENCY) failover requests at once per runtime',
-      ...failover, cases: lined(failover.cases), breaker: lined(failover.breaker), configuration: { ...failover.configuration, ...measured.numbers },
-    },
+    score: 'answers.harm.noul: a finite JSON number in [0, 1]; anything else is invalid. The verdict model is the answer\'s model when it matches ^[a-zA-Z0-9._:/-]{1,100}$, else the configured model. Flagged when score >= threshold (JevF 0.50 by default); rejected when flagged and (required or JEV_SCREEN_MODE=reject)',
+    responses: { configuration: 'policy-prod.json with the JevF key bound: every failure holds the mail (202, screened=false, no wake)', table: lined(table), parse: parse.table, requestBody: requestBody(),
+      logs: 'table[].logs: the CONTENT_* lines TypeScript logged, in order, with their deterministic fields: one CONTENT_SCREEN_CALL per request (warn unless ok) and, for held mail, CONTENT_SCREEN_HELD with the last failure\'s message; table[].call: the content_screen_calls row each request still writes, failed ones included, with its outcome (ok, timeout, network, invalid, http_<status>)' },
+    unavailable,
+    measured: { configuration: redactScreen(prod.screen), ...measured.numbers },
     outOfScope: 'batch sends: after 4 unavailable answers in a row (BATCH_SCREEN_CONCURRENCY) the rest of the batch is held without asking (front-door.ts); a single send makes one task, so it never applies',
   }).replace(PARSE_ROWS_MARK, () => '[\n' + parse.rows.map(r => '        ' + JSON.stringify(sortKeys(r))).join(',\n') + '\n      ]');
 }
@@ -1582,7 +1532,7 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
   const vectors = await vectorFiles(prod, input.corpus, input.owned);
   const head = {
     generated: COMMAND + ' (in api/); do not edit',
-    configuration: 'policy-prod.json (Jev alone), a bearer key with permission send; each run its own workspace (the verdict cache is per workspace); the fake database answers the precheck and admission as allowed, refusing only an oversize mail on a shared connection',
+    configuration: 'policy-prod.json (JevF), a bearer key with permission send; each run its own workspace (the verdict cache is per workspace); the fake database answers the precheck and admission as allowed, refusing only an oversize mail on a shared connection',
     fields: {
       body: 'the exact request body', idempotencyKey: 'the Idempotency-Key every outcome sends (null: none), each outcome in a workspace of its own', owned: 'inside the single-send grammar (vectors.json): excluded null',
       measure: 'screenedBytes: the UTF-8 bytes measureScreen counts (NFKC-folded text, whitespace collapsed); oversize: over limitBytes; linkSignals: always [] for text mail; windows: the classifier requests',
@@ -1592,7 +1542,7 @@ export async function hostedFixtureFiles(input: { singleNoKey: string; corpus: V
       cacheKey: 'preimage and its sha256: the verdict digest; the workspace is the sender\'s (front-door.ts scopes the configuration to it)',
       outcomes: 'pass 0.01, reject 0.99, held (network failure), flagged (BYO, screen: true, JEV_SCREEN_MODE=flag, 0.99), rejectLastWindowOnly, probation (evaluation): status, response, sequence (manifest names), rowFlags, screenVerdict, receipt, wake',
       outcomesAdded: 'trustedReject (Hosted trusted pool: shared, pool tier trusted, legacy_names false, us-east-1; 0.99, reject mode), trustedFlagged (the same in JEV_SCREEN_MODE=flag: passed, screened and counted), byoUnscreened (bring-your-own without screen: true, body when it differs: never asked, screened=true, count_screened=false, no screen field)',
-      screenedRule: 'TypeScript stores screened = true with a passed verdict, or with no verdict for mail that is not screened (bring-your-own without screen: true); false only when held (front-door.ts:397-408, 456). A high score passes only in flag mode for mail that is not required (bring-your-own with screen: true, Hosted trusted-pool transactional). count_screened = passed and contentPolicy counted.',
+      screenedRule: 'TypeScript stores screened = true with a passed verdict, or with no verdict for mail that is not screened (bring-your-own without screen: true); false only when held (front-door.ts screenOutgoingAtAccept, admitSends). A high score passes only in flag mode for mail that is not required (bring-your-own with screen: true, Hosted trusted-pool transactional). count_screened = passed and contentPolicy counted.',
       outcomeCacheKey: 'outcomes.<name>.cacheKey on every outcome whose run asked a classifier: workspace, required, sha256 and preimageDiffers. The preimage is the vector\'s cacheKey.preimage parsed as a JSON array with position 0 set to workspace, position 2 to required and each position named in preimageDiffers (a decimal index; {} when none) to its value, then JSON.stringify: exactly the text screenSnapshot hashed (captured from the running code; the generator rebuilds every one and checks it, and sha256 against the stored verdict digest where the run stored one). Position 0 is the workspace and 2 required (false for flagged, trustedReject, trustedFlagged and bring-your-own); the probation run hashes its probation copy and the built-in run its own sender',
       builtinSender: 'a sender at a subdomain of the built-in domain (isBuiltinHost: the host ends in .<NIGHTMAIL_BUILTIN_DOMAIN>, here acme.nightmail.email); the apex itself is not built-in. Its mail is never trusted, always under the probation rules, and its send first runs three pre-queries (manifest recordedNotOwned)',
       outcomesBuiltin: 'outcomes.builtin on ' + BUILTIN_VECTORS.length + ' vectors: the body from sender@acme.<built-in domain> (body), its classifier request bodies (requestBodies) and the outcome at 0.01; the fake database answers its pre-queries as a set-up built-in domain whose recipients are members',

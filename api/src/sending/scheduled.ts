@@ -123,7 +123,7 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
         }
       }
       const route = d.mails[0]!;
-      const needsVerdict = !s.screenVerdict && resolveHostedContentPolicy(runtime.config, {
+      const needsVerdict = s.screenVerdict?.status !== 'passed' && s.screenVerdict?.status !== 'platform' && resolveHostedContentPolicy(runtime.config, {
         shared: route.connection?.kind === 'shared', from: row.from, probation: false, simulated: isSimulatedSes(runtime), kind: s.kind, screen: s.screen,
       }).screened;
       const { rows: [lim] } = await tx.execute<{ rate: number | null }>(route.connection?.aws_account_id

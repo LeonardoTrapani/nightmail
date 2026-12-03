@@ -84,9 +84,9 @@ export async function materializeCampaignEmail(runtime: Runtime, a: Actor, mail:
   // links prevent attachment deletion. No transaction is needed to render them.
   // The winning claim persists its snapshot and token atomically; losing workers
   // discard their render without writing a different snapshot over the winner.
-  const rows = prefetched ? checkedDispatchAttachments(mail.snapshot.attachments, prefetched) : await attachmentRows(runtime.db, a, mail.snapshot.attachments);
   if (!review?.rendered || !review.contentHash) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_INVALID', 'The reviewed recipient is unavailable.');
   if (!isSupportedContentHash(review.contentHash)) throw unsupportedHashFormat();
+  const rows = prefetched ? checkedDispatchAttachments(review.draft.attachments, prefetched) : await attachmentRows(runtime.db, a, review.draft.attachments);
   const customer = await campaignMessage(runtime, review.draft, review.recipient, false, rows, review.rendered, true, !review.rendered.html?.includes('{{'), review.version);
   if (!(await verifyCampaignContentHash(customer, review.contentHash))) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_CHANGED', 'The renderer no longer reproduces the reviewed message. No provider attempt was made.');
   // `keyed`: the same customer copy with the footer generated for the placeholder link, as campaign screening keys it.
@@ -182,7 +182,7 @@ const PLACEHOLDER = /{{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*}}/g;
 /** The placeholders a campaign's subject and rendered parts use: the contact properties its audience snapshot keeps. */
 export const placeholderKeys = (draft: Pick<CampaignDraft, 'subject'>, rendered: { html?: string; text?: string }) =>
   [...new Set([draft.subject, rendered.html ?? '', rendered.text ?? ''].flatMap(value => [...value.matchAll(PLACEHOLDER)].map(match => match[1]!)))];
-/** Whether the dispatcher screens a campaign's mail (sending/claim.ts prepareMail): Hosted shared sending, live, with a classifier. */
+/** Whether the dispatcher screens a campaign's mail (sending/claim.ts prepareMail): live Hosted shared sending. */
 export const campaignScreened = screenedAtDispatch;
 /** The link host of a campaign's copies as its launch froze it; this installation's own origin for a review frozen before
  *  link hosts, which its screen keys were made with. Only keys and checks use that origin: delivery never does. */
@@ -208,6 +208,7 @@ export type CopyVerdict = (ScreenResult & { key: string }) | { refused: ApiError
  * the deadline came first.
  */
 export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef, copies: EmailSnapshot[], deadline: number): Promise<CopyVerdict[]> {
+  if (!runtime.config.screen) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'Hosted content screening is unavailable.', undefined, true);
   const screen = await loadScreen(), keys = await Promise.all(copies.map(copy => screen.copyKey(runtime, copy)));
   // A plain loop: no closure here may hold the copies, which are as large as a message, past this call.
   const distinct = new Map<string, EmailSnapshot>();
@@ -326,7 +327,8 @@ export async function screenCampaignStep(runtime: Runtime, a: Actor, row: RunRow
 export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state: CampaignScreen, through: number): Promise<CampaignScreen> {
   const { draft, rendered, version } = row.review, started = Date.now(), ref = screenRef(a, row), screen = await loadScreen();
   const assets = await attachmentRows(runtime.db, a, draft.attachments);
-  const probationCopy = campaignRules(runtime, row) === 'probation' ? (await import('../screening/screened-html.js')).probationCopy : undefined;
+  const probation = campaignRules(runtime, row) === 'probation';
+  const probationCopy = probation ? (await import('../screening/screened-html.js')).probationCopy : undefined;
   // Copies that are the same up to their recipient share one screen: by a digest of the copy, never the copy itself.
   const forms = new Map<string, Promise<CopyVerdict>>();
   const verdictOf = async (recipient: ReviewedRecipient) => {
@@ -338,7 +340,8 @@ export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state
     if (!verdict) { verdict = campaignVerdicts(runtime, ref, [copy], Number.POSITIVE_INFINITY).then(([one]) => one ?? null); forms.set(form, verdict); }
     return { verdict: await verdict, size };
   };
-  let progress = state, judged: { email: string; rejected: number }[] = [], rejectedOrdinals: number[] = [], saved = Date.now(), largest = 0;
+  const verified = state.verified?.probation === probation ? state.verified : { after: state.screenedThrough, probation };
+  let progress: CampaignScreen = { ...state, verified }, judged: { email: string; rejected: number }[] = [], rejectedOrdinals: number[] = [], saved = Date.now(), largest = 0;
   // Reputation counts each recipient's verdict when the screen judged it, whether or not it is released; the dispatcher
   // doesn't count these copies again. Failing copies are marked screen_rejected so releaseStep never queues them.
   const checkpoint = async () => {

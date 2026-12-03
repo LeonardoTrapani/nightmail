@@ -80,12 +80,9 @@ function structuredSnapshot(input:SendRequest & {region:string}):EmailSnapshot {
   const unsubHeaders = input.unsubscribe && input.kind === 'transactional' ? [{ Name: 'List-Unsubscribe', Value: `<${input.unsubscribe.url}>` }, { Name: 'List-Unsubscribe-Post', Value: 'List-Unsubscribe=One-Click' }] : [];
   return { testCampaignId: null, untrustedContent: !!input.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'), from: input.from, ...(input.fromName !== undefined ? { fromName: input.fromName } : {}), to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo, region: input.region, kind: input.kind, subject: input.subject ?? '', html: input.html, text: input.text, attachments: input.attachments, tracking: input.tracking ?? input.kind === 'marketing', headers: [...(input.headers ?? []).map(header => ({ Name: header.name, Value: header.value })), ...unsubHeaders], ...(input.screen && input.kind === 'transactional' ? { screen: true } : {}), ...(input.topicId && input.kind === 'marketing' ? { topicId: input.topicId } : {}) };
 }
-// The dispatcher screens Hosted shared mail on a live installation with a classifier (sending/claim.ts prepareMail).
-// Admission measures what that screen would read and refuses, with the numbers, what it would refuse, instead of
-// accepting mail that is rejected later; the dispatcher's own check stays as a backstop. Bring-your-own AWS mail with
-// screen: true is screened at dispatch, as before.
+// A live Hosted campaign needs screening coverage before dispatch, even when the classifier is unavailable.
 export function screenedAtDispatch(runtime: Runtime, shared: boolean) {
-  return !!runtime.config.screen && !isSimulatedSes(runtime) && shared && runtime.config.hostedScreen;
+  return !isSimulatedSes(runtime) && shared && runtime.config.hostedScreen;
 }
 /** The screen's refusal of one message, or undefined when it fits the per-message limit. */
 async function screenRefusal(runtime: Runtime, snapshot: EmailSnapshot, index?: number) {
@@ -204,8 +201,7 @@ export type SendReceipt = { id: string; status: 'queued'; simulated: boolean; sc
 const SCREEN_RETRY_AFTER_S = 30;
 const BATCH_SCREEN_CONCURRENCY = 4;
 const isSystemNoticeKey = (keyId: string) => keyId.startsWith('standing:') || keyId.startsWith('billing:') || keyId.startsWith('notice:');
-let acceptScreenSkipLoggedAt = 0;
-function unavailableScreenError(message = 'Content screening is temporarily unavailable; retry shortly.') {
+export function unavailableScreenError(message = 'Content screening is temporarily unavailable; retry shortly.') {
   const err = new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', message, undefined, true);
   err.retryAfterSeconds = SCREEN_RETRY_AFTER_S;
   return err;
@@ -265,7 +261,7 @@ async function checkRecipientsEligible(db: DbExecutor, workspaceId: string, out:
     ORDER BY x.ord, d.n`);
   if (rows.length) throw recipientIneligibleError(rows, batch);
 }
-/** Runs Hosted content rules (probation/standard HTML + attachment picture checks) and synchronous Jev/JevF screening
+/** Runs Hosted content rules (probation/standard HTML + attachment picture checks) and synchronous JevF screening
  *  at accept time before anything enters sending_emails. Parallelizes batch screening with bounded concurrency. */
 async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[], decided: Admitted, probation: boolean, batch: boolean, db: DbExecutor = runtime.db) {
   if (isSimulatedSes(runtime)) return;
@@ -317,15 +313,9 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
   if (unsendable.length) throw attachmentRefusal(unsendable, batch);
   if (!tasks.length) return;
   if (!settings) {
-    if (tasks.some(t => t.required)) throw unavailableScreenError('Hosted content screening is unavailable; retry shortly.');
-    if (Date.now() - acceptScreenSkipLoggedAt >= 60000) {
-      acceptScreenSkipLoggedAt = Date.now();
-      log('warn', { code: 'CONTENT_SCREEN_SKIPPED', workspaceId: a.workspaceId, message: 'screen requested but TYPESAFE_API_KEY is not configured' });
-    }
-    for (const t of tasks) {
-      t.message.snapshot.screenVerdict = { status: 'skipped', rules: t.rules };
-      t.message.screenSummary = { status: 'skipped' };
-    }
+    if (!a.keyId.startsWith('forward:')) throw unavailableScreenError();
+    // An inbound forward already has a delivery job with a finite retry budget. Keep it as held mail until recovery.
+    for (const task of tasks) task.message.heldForScreen = true;
     return;
   }
   const screen = await loadScreen();
@@ -396,8 +386,8 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
   }
   for (const v of verdicts) {
     if (v.kind === 'unavailable') {
-      // Neither classifier answered: accept the email and hold it (screened = false) so screenHeldMail screens it
-      // once a classifier recovers. The mail room never sends unverdicted rows.
+      // JevF did not answer: accept the email and hold it (screened = false) so screenHeldMail screens it
+      // once JevF recovers. The mail room never sends unverdicted rows.
       v.task.message.heldForScreen = true;
       log('warn', { code: 'CONTENT_SCREEN_HELD', workspaceId: a.workspaceId, emailId: v.task.message.emailId, region: v.task.region, kind: v.task.copy.kind, required: v.task.required, message: v.message });
       continue;
@@ -663,7 +653,7 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   const parsed=batch?BatchInput.safeParse(body):SingleSendInput.safeParse(body);
   if(!parsed.success)return;
   const input=parsed.data,mails='emails' in input?input.emails:[input];
-  // Fall through to the authenticated handler whenever front-door content screening may run (keeps Jev/JevF outside DB locks).
+  // Fall through to the authenticated handler whenever front-door content screening may run (keeps JevF outside DB locks).
   if (mayScreenAtAccept(c.env, mails)) return;
   // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
   if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;

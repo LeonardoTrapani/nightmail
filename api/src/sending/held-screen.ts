@@ -49,7 +49,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     connection: (ReadyConnection & { pool_tier?: string; legacy_names?: boolean }) | null;
     on_probation: boolean; max_send_rate: number | null;
     review_version: number | null; review_draft: CampaignDraft | null; review_rendered: { html?: string; text?: string } | null;
-    review_screen: CampaignScreen | null; review_hash: string | null; review_content_hash: string | null; review_recipient: ReviewedRecipient | null;
+    review_budget: number | null; review_screen: CampaignScreen | null; review_hash: string | null; review_content_hash: string | null; review_recipient: ReviewedRecipient | null;
   };
   let leased = 0, passed = 0, rejected = 0, deferred = 0, consecutiveOutages = 0;
   const toWake = new Map<string, { region: string; accountId?: string; kind?: ReadyConnection['kind']; count: number; priority: boolean; maxSendRate?: number }>();
@@ -61,14 +61,14 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     const snapshot = r.snapshot;
     // The connection is read only on a multi-tenant installation, so a single-tenant one never has shared mail.
     const conn = r.connection, policy = resolveHostedContentPolicy(runtime.config, { shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
-      from: snapshot.from, probation: r.on_probation, simulated: isSimulatedSes(runtime) || r.simulated, kind: snapshot.kind, screen: snapshot.screen });
+      from: r.from_address, probation: r.on_probation, simulated: isSimulatedSes(runtime) || r.simulated, kind: snapshot.kind, screen: snapshot.screen });
     const { hosted, required, rules } = policy;
 
     // A row that could not be judged now (an outage, a failure of its own) waits 45 s out of oldest-first order so
     // failing rows never starve rows behind them while still coming due on the very next minute cron tick.
-    const releaseHeld = async () => {
+    const releaseHeld = async (reason: 'screen' | 'connection' = 'screen') => {
       deferred++;
-      consecutiveOutages++;
+      if (reason === 'screen') consecutiveOutages++;
       await runtime.db.execute(sql`UPDATE sending_emails SET lease_until = clock_timestamp() + interval '45 seconds'
         WHERE workspace_id = ${wid} AND id = ${id} AND dispatch_version = ${ver} AND status IN ('queued', 'scheduled') AND NOT screened`);
     };
@@ -113,7 +113,9 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     };
 
     try {
+      if (mx && !conn && !r.simulated && !isSimulatedSes(runtime)) { await releaseHeld('connection'); return; }
       if (!policy.screened) { await passHeld(snapshot, false); return; }
+      if (!settings) { await releaseHeld(); return; }
       const refusal = sharedFormatRefusal(snapshot, policy);
       if (refusal) { await rejectHeld(refusal.code); return; }
       const scopedRt: Runtime = { ...runtime, config: { ...runtime.config, workspaceId: wid } };
@@ -121,7 +123,6 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
       if (snapshot.deferredCampaign && r.review_id && r.campaign_id) {
         if (!r.review_draft || !r.review_rendered || !r.review_recipient || !r.review_content_hash) { await rejectHeld('CAMPAIGN_SNAPSHOT_INVALID'); return; }
-        if (!settings) { await releaseHeld(); return; }
         const mailRow: typeof emails.$inferSelect = {
           id, workspaceId: wid, region: r.region, actorKeyId: r.actor_key_id, reviewId: r.review_id, reviewOrdinal: r.review_ordinal,
           campaignId: r.campaign_id, from: r.from_address, to: r.to_addresses, cc: r.cc_addresses, bcc: r.bcc_addresses,
@@ -144,15 +145,22 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         const delivery = rules ? await import('../screening/screened-html.js') : undefined;
         let copy = { ...materialized.keyed, to: [] as string[] };
         if (delivery) copy = delivery.hostedCopy(copy, rules === 'probation');
+        // A campaign released before screening was required may not have received its review budget.
+        if (r.review_budget === null) {
+          screen ??= await loadScreen();
+          await runtime.db.execute(sql`UPDATE sending_campaign_reviews v SET screen_budget=(greatest(c.total,1)+10)*${screen.chunksFor(runtime.config.screenLimits.campaignBytes)}
+            FROM sending_campaigns c WHERE c.workspace_id=${wid} AND c.id=${r.campaign_id} AND v.workspace_id=c.workspace_id
+              AND v.campaign_id=c.id AND v.id=${r.review_id} AND v.screen_budget IS NULL`);
+        }
         const [verdict] = await campaignVerdicts(scopedRt, { workspaceId: wid, campaignId: r.campaign_id, reviewId: r.review_id }, [copy], Date.now() + 8000);
         if (!verdict) { await releaseHeld(); return; }
         if ('refused' in verdict) { await rejectHeld(verdict.refused.code); return; }
-        const alreadyCounted = Boolean(r.review_screen?.template && r.review_screen.contentHash === r.review_hash);
+        const alreadyCounted = !!r.review_screen?.template && r.review_screen.contentHash === r.review_hash && (r.review_ordinal ?? Infinity) <= r.review_screen.screenedThrough;
         if (verdict.spam >= verdict.threshold) {
           await rejectHeld('CONTENT_REJECTED_SPAM', { spam: verdict.spam, model: verdict.model, threshold: verdict.threshold }, !alreadyCounted && hosted);
           return;
         }
-        await passHeld({ ...snapshot, screenVerdict: { status: 'passed', spam: verdict.spam, model: verdict.model, digest: verdict.key, rules } }, !alreadyCounted && hosted);
+        await passHeld({ ...snapshot, screenVerdict: { status: 'passed', spam: verdict.spam, model: verdict.model, digest: verdict.key, campaignCopy: true, rules } }, !alreadyCounted && hosted);
         return;
       }
 
@@ -168,11 +176,6 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
             else delivery.screenedAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
           }
         }
-      }
-      if (!settings) {
-        if (required) { await releaseHeld(); return; }
-        await passHeld({ ...snapshot, screenVerdict: { status: 'skipped', rules } }, false);
-        return;
       }
       screen ??= await loadScreen();
       const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required });
@@ -220,9 +223,9 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         ${mx ? sql`to_jsonb(pc)` : sql`NULL`} AS connection,
         ${mx ? sql`${probationReason(sql`leased.workspace_id`)} IS NOT NULL` : sql`false`} AS on_probation,
         ${mx ? sql`(SELECT l.max_send_rate FROM provider_account_limits l WHERE l.aws_account_id = pc.aws_account_id AND l.region = leased.region AND l.max_send_rate > 0)` : sql`(SELECT l.max_send_rate FROM sending_region_limits l WHERE l.workspace_id = leased.workspace_id AND l.region = leased.region AND l.max_send_rate > 0)`} AS max_send_rate,
-        r.renderer_version AS review_version, r.draft AS review_draft, r.rendered AS review_rendered, r.screen AS review_screen, r.content_hash AS review_hash,
+        r.renderer_version AS review_version, r.draft AS review_draft, r.rendered AS review_rendered, r.screen_budget AS review_budget, r.screen AS review_screen, r.content_hash AS review_hash,
         CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.content_hash FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal) END AS review_content_hash,
-        CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.recipient FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal) END AS review_recipient
+        CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.recipient FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal AND NOT x.screen_rejected) END AS review_recipient
       FROM leased
       ${mx ? sql`LEFT JOIN ${sendingConnections(runtime)} pc ON pc.workspace_id = leased.workspace_id AND pc.region = leased.region` : sql``}
       LEFT JOIN sending_campaign_reviews r ON r.workspace_id = leased.workspace_id AND r.campaign_id = leased.campaign_id AND r.id = leased.review_id
@@ -231,7 +234,6 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
     let next = 0;
     const active = new Set<Promise<void>>();
-    const beforeJudged = passed + rejected;
     try {
       while (next < rows.length || active.size) {
         // Each outstanding screen can still report an outage. Reserve its place in the abort window
@@ -255,7 +257,8 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       }
       leased += rows.length - unattempted.length;
     }
-    if (rows.length < chunkLimit || next < rows.length || passed + rejected === beforeJudged) break;
+    // A full chunk can all be waiting on their own connections. Their leases now back off; keep looking for other workspaces.
+    if (rows.length < chunkLimit || next < rows.length) break;
   }
 
   if (leased > 0) await flushScreenObservability(runtime).catch(() => {});

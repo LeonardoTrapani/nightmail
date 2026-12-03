@@ -1832,8 +1832,11 @@ test('optional Worker secrets disable only their feature on a partial rollout; c
   const listed=`ws_${'1'.repeat(32)}`, saasVars={NIGHTMAIL_LINK_SAAS_ZONE_ID:zone,NIGHTMAIL_LINK_SAAS_TOKEN:token};
   assert.deepEqual([loadConfig({...base,...saasVars}).linkHosts?.workspaces,loadConfig({...base,...saasVars,NIGHTMAIL_LINK_HOST_WORKSPACES:` ${listed} , ${listed}`}).linkHosts?.workspaces,
     loadConfig({...base,...saasVars,NIGHTMAIL_LINK_HOST_WORKSPACES:'everyone'}).linkHosts],[[],[listed],undefined]);
-  for(const bad of [{BANE_ROOT_SECRET:'short'},{ACCOUNT_CLIENT_PRIVATE_KEY:''},{ACCOUNT_REQUIRED_ACR:''},{AWS_RUNTIME_CREDENTIALS:'{}'},{ENABLE_LIVE_SES:'true'}])
+  for(const bad of [{BANE_ROOT_SECRET:'short'},{ACCOUNT_CLIENT_PRIVATE_KEY:''},{ACCOUNT_REQUIRED_ACR:''},{AWS_RUNTIME_CREDENTIALS:'{}'}])
     assert.throws(()=>loadConfig({...base,...bad,NIGHTMAIL_POSTMASTER_CREDENTIALS:'bad'}),{code:'CONFIG_INVALID'});
+  // A missing classifier is the screen's own optional feature: it turns screening off by name and leaves startup alone.
+  const noClassifier=loadConfig({...base,ENABLE_LIVE_SES:'true',NIGHTMAIL_POSTMASTER_CREDENTIALS:'bad'});
+  assert.deepEqual([noClassifier.screen,noClassifier.screenSettingIssues],[undefined,['JEVF_API_KEY']]);
 });
 
 test('dev lab claims reserve the SMTP and API service trees and leave recipient fixtures claimable', async () => {
@@ -14543,6 +14546,15 @@ describe('Hosted MCP OAuth and tools', () => {
       // The one other thing an agent key reads: the installation's health (src/operator/health/routes.ts), the open alerts and the rollup.
       const health = ok(await send('GET', '/v1/operator/health', agent));
       assert.deepEqual([Array.isArray(health.alerts), Array.isArray(health.queues), 'memory' in health], [true, true, false]);
+      // A classifier setting this configuration could not use is listed by its exact name, never a value.
+      const priorScreenIssues = runtime.config.screenSettingIssues, { loadConfig } = await import('./src/config.js');
+      runtime.config.screenSettingIssues = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, JEVF_API_KEY: 'synthetic', JEVF_SCREEN_THRESHOLD: '2' }).screenSettingIssues;
+      try {
+        const listed = ok(await send('GET', '/v1/operator/health', agent)).settings as Json[];
+        assert.deepEqual(listed.find(item => item.feature === 'contentScreen'), { feature: 'contentScreen', settings: ['JEVF_SCREEN_THRESHOLD'], reason: 'invalid' });
+      } finally {
+        if (priorScreenIssues === undefined) delete runtime.config.screenSettingIssues; else runtime.config.screenSettingIssues = priorScreenIssues;
+      }
       error(await send('POST', '/v1/operator/health', agent, {}), 403, 'OPERATOR_REQUIRED');
       for (const path of ['/v1/me', '/v1/emails', '/v1/api-keys']) error(await send('GET', path, agent), 401, 'AUTH_INVALID');
       // The agent's script, end to end through the same key: list with screenshots, read one, set its status and PR.
@@ -25907,6 +25919,22 @@ describe('Dashboard API capabilities', () => {
     });
   });
 
+  test('sender standing: recorded screen rejections stay in the content factor with no classifier configured', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const { refreshStanding } = await import('./src/standing/engine.js');
+      const wid = runtime.config.workspaceId;
+      runtime.config.multiTenant = true; runtime.config.hostedScreen = true;
+      await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state) VALUES ($1,$1,'shared',$2,'ready')", [wid, REGION]);
+      await db.query(`INSERT INTO hosted_screen_hourly(workspace_id,epoch,hour,screened,rejected) VALUES($1,'-infinity',date_trunc('hour',now(),'UTC'),1000,3)`, [wid]);
+      // The evidence was recorded before the classifier was removed: it still says what this sender's mail was.
+      runtime.config.screen = undefined;
+      await refreshStanding(runtime, { only: wid });
+      const content = (await db.query('SELECT factors FROM sender_standing WHERE workspace_id=$1', [wid])).rows[0].factors.find((factor: Json) => factor.key === 'content');
+      assert.deepEqual([content.source, content.value], ['measured', 0.003]);
+      const { loadStanding, scoreView } = await import('./src/standing/sender-score.js');
+      assert.equal(scoreView(await loadStanding(runtime, wid)).factors.find((factor: Json) => factor.key === 'content')?.source, 'measured');
+    });
+  });
   test('sender score: list quality counts campaign mail only: a transactional sender\'s suppressed sends leave the factor out and its weight out of the score; a campaign sender\'s list quality is unchanged; migration 362 recounts stored evidence', async t => {
     const m = await import('./src/standing-model.js');
     const day = (o: Partial<import('./src/standing-model.js').DayEvidence> = {}) => ({ day: '2026-11-12', emails: 1000, accepted: 1000, delivered: 1000, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0, ...o });
@@ -32232,7 +32260,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
       const wid = runtime.config.workspaceId, acct = '112223330005', origin = 'https://screen.synthetic.invalid', topic = `arn:aws:sns:${REGION}:${acct}:fixture`;
       const key = ok(await local('POST', '/v1/api-keys', { name: 'frontdoor', permissions: ['send', 'read'] }), 201);
-      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, topic]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('bench.invalid',$1,$1,'verified')`, [wid]);
@@ -32285,7 +32313,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const wid = runtime.config.workspaceId, acct = '112223330006', origin = 'https://screen.synthetic.invalid', topic = `arn:aws:sns:${REGION}:${acct}:fixture`;
       const key = ok(await local('POST', '/v1/api-keys', { name: 'held-sweep', permissions: ['send', 'read'] }), 201);
       const hook = ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/hooks/held-reject', eventTypes: ['email.rejected'] }), 201);
-      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, topic]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('held-sweep.invalid',$1,$1,'verified')`, [wid]);
@@ -33575,7 +33603,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // With the hosted screen on, probation mail (Ohio) is delivered as the copy the screen read; trusted mail (Virginia) as
       // submitted. A subtest holds the classifier mock so it is restored before the fixture's own fetch mock.
       const marked='<html><head><style>.x{display:none}</style></head><body><p>Regional fixture</p><!--[if mso]><p>Outlook only</p><![endif]--><p class="x" style="display:none;color:#fff">Hidden line</p></body></html>';
-      Object.assign(runtime.config,{hostedScreen:true,screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: 'https://screen.regional.invalid', apiKey: 'fixture', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{hostedScreen:true,screen:{ mode: 'reject', jevf: { endpoint: 'https://screen.regional.invalid', apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await t.test('screened tiers',async t=>{
         t.mock.method(globalThis,'fetch',async(url:RequestInfo|URL)=>{assert.equal(String(url),'https://screen.regional.invalid');return Response.json({answers:{harm:{noul:0.01}}});});
         ok(await batch({...parent,html:marked},{...child,html:marked}),202);
@@ -33733,7 +33761,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
       // 4. Sending: anyone, 10 a minute, transactional only, screened as a new sender, from its own tenant.
       const { screen } = (await import('./src/config.js')).loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN,
-        TYPESAFE_API_KEY: 'fixture', JEVF_API_KEY: 'fast-fixture', JEVF_ENDPOINT: screenOrigin, JEV_SCREEN_MODE: 'flag' });
+        JEVF_API_KEY: 'fast-fixture', JEVF_ENDPOINT: screenOrigin, JEV_SCREEN_MODE: 'flag' });
       Object.assign(runtime.config, { hostedScreen: true, screen });
       await t.test('screened sends',async t=>{
         t.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,init?:RequestInit)=>{assert.equal(String(url),screenOrigin);return Response.json({answers:{harm:{noul:/synthetic harm marker/i.test(String(init?.body??''))?0.51:0.49}}});});
@@ -36801,7 +36829,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const f = await hostedHoldFixture(runtime, db);
       await db.query('UPDATE workspaces SET send_cap_override=200000 WHERE id=$1', [f.wid]); // No limit or burst cap in the way (an exempt workspace is never paused).
       const origin = 'https://screen.synthetic.invalid'; let spam = 0.01;
-      Object.assign(runtime.config, { hostedScreen: true, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+      Object.assign(runtime.config, { hostedScreen: true, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
       t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.equal(String(url), origin); return Response.json({ answers: { harm: { noul: spam } } }); });
       t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => cmd instanceof GetAccountCommand ? { SendingEnabled: true, SendQuota: { MaxSendRate: 1000, Max24HourSend: 100000, SentLast24Hours: 0 } } : { MessageId: randomUUID() });
       const batch = (to: (n: number) => string, n: number, subject: string) => local('POST', '/v1/emails/batch', { emails: Array.from({ length: n }, (_, i) => ({ from: f.from, to: to(i), subject, text: `Fixture ${subject}` })) });
@@ -38127,7 +38155,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         SET LOCAL search_path TO public, bench_clock, pg_catalog`);
       runtime.config.hostedSendCaps.firstWeek=10000;
       const key=ok(await local('POST','/v1/api-keys',{name:'bench',permissions:['send','read']}),201);
-      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,topic]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('bench.invalid',$1,$1,'verified')`,[wid]);
@@ -38204,7 +38232,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2');
       const wid=runtime.config.workspaceId,acct='112223330002',origin='https://screen.synthetic.invalid',topic=`arn:aws:sns:${REGION}:${acct}:fixture`;
       const key=ok(await local('POST','/v1/api-keys',{name:'records',permissions:['send','read']}),201);
-      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'classifier-fixture-key', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'classifier-fixture-key', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,topic]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('bench.invalid',$1,$1,'verified')`,[wid]);
@@ -38246,7 +38274,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2');
       const wid=runtime.config.workspaceId,acct='112223330004',origin='https://screen.synthetic.invalid',topic=`arn:aws:sns:${REGION}:${acct}:fixture`;
       const key=ok(await local('POST','/v1/api-keys',{name:'calls',permissions:['send','read']}),201);
-      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'classifier-fixture-key', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'classifier-fixture-key', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,topic]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('bench.invalid',$1,$1,'verified')`,[wid]);
@@ -38322,7 +38350,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     // A subtest, so its classifier mock is lifted before the fixture's own network guard is.
     await simulatedSesFixture(t,async({runtime})=>t.test('classifier input',async t=>{
       const {screenSnapshot}=await import('./src/screening/classifier.js');
-      runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'fixture', endpoint: 'https://screen.fixture.invalid', model: 'test', threshold: .7 } };
+      runtime.config.screen={ mode: 'reject', jevf: { apiKey: 'fixture', endpoint: 'https://screen.fixture.invalid', model: 'test', threshold: .7, deadlineMs: 500, maxConcurrency: 8 } };
       t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>Response.json({answers:{harm:{noul:JSON.parse(String(init.body)).state.email.body.toLowerCase().includes('samplemarker')?0.99:0.1}}}));
       const s={from:'a@example.invalid',subject:'fixture',to:['b@example.invalid'],cc:[],bcc:[],kind:'transactional' as const,attachments:[],region:REGION,headers:[],replyTo:[],tracking:false,text:'Hello',raw:'Hello'};
       // Its text, with or without markup, and where its links go.
@@ -38494,7 +38522,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('hosted screen covers independent parts, hidden copy and link targets with a bounded request and a full-content cache key',async t=>{
     await simulatedSesFixture(t,async({runtime})=>t.test('classifier input',async t=>{
       const {screenSnapshot}=await import('./src/screening/classifier.js');
-      runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'fixture', endpoint: 'https://screen.fixture.invalid', model: 'test', threshold: .7 } };
+      runtime.config.screen={ mode: 'reject', jevf: { apiKey: 'fixture', endpoint: 'https://screen.fixture.invalid', model: 'test', threshold: .7, deadlineMs: 500, maxConcurrency: 8 } };
       const bodies:string[]=[];
       t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>{const body=JSON.parse(String(init.body)).state.email.body;bodies.push(body);return Response.json({answers:{harm:{noul:body.toLowerCase().includes('samplemarker') ? 0.99 : 0.01}}});});
       const s={from:'a@example.invalid',subject:'fixture',to:['b@example.invalid'],cc:[],bcc:[],kind:'transactional' as const,attachments:[],region:REGION,headers:[],replyTo:[],tracking:false,
@@ -38767,7 +38795,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const wid=runtime.config.workspaceId,acct='112223330003',origin='https://screen.synthetic.invalid';
       runtime.config.hostedSendCaps.firstWeek=10000;
       const key=ok(await local('POST','/v1/api-keys',{name:'screened copy',permissions:['send','read']}),201);
-      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,`arn:aws:sns:${REGION}:${acct}:fixture`]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('screened.invalid',$1,$1,'verified')`,[wid]);
@@ -38858,7 +38886,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const wid=runtime.config.workspaceId,acct='112223330041',origin='https://screen.synthetic.invalid',gatewayToken=randomUUID()+randomUUID();
       runtime.config.hostedSendCaps.firstWeek=10000;
       const key=ok(await local('POST','/v1/api-keys',{name:'mail app',permissions:['send'],domains:['app.invalid']}),201);secrets.add(key.secret);
-      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,mailGatewayToken:gatewayToken,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,mailGatewayToken:gatewayToken,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,`arn:aws:sns:${REGION}:${acct}:fixture`]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('app.invalid',$1,$1,'verified')`,[wid]);
@@ -38940,7 +38968,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const {runDispatcher} = await import('./src/sending/dispatcher.js'), {initialGate} = await import('./src/sending/quota.js'),{SESv2Client,GetAccountCommand}=await import('@aws-sdk/client-sesv2'),{screenedHtml}=await import('./src/screening/screened-html.js');
       const wid=runtime.config.workspaceId,acct='112223330021',origin='https://screen.synthetic.invalid';
       const key=ok(await local('POST','/v1/api-keys',{name:'standing copy',permissions:['send','read']}),201), auth={authorization:`Bearer ${key.secret}`};
-      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } }});
+      Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,`arn:aws:sns:${REGION}:${acct}:fixture`]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('standing.invalid',$1,$1,'verified')`,[wid]);
@@ -39057,7 +39085,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   async function hostedScreenFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, acct: string, domain: string, flag = /samplemarker/) {
     const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
     const wid = runtime.config.workspaceId, origin = 'https://screen.synthetic.invalid';
-    Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+    Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, `arn:aws:sns:${REGION}:${acct}:fixture`]);
     await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
     await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES($1,$2,$2,'verified')`, [domain, wid]);
@@ -39155,7 +39183,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const { measureScreen } = await import('./src/screening/classifier.js');
       const acct = '112223330013', { wid, screened, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'held.invalid');
       const { campaign, view, settle, send, dispatch, outcome } = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@held.invalid');
-      const verdicts = async (c: Json) => (await db.query('SELECT copy_hash,requests,windows,spam,judged_at IS NOT NULL AS judged FROM sending_campaign_screens WHERE campaign_id=$1', [c.id])).rows;
+      const verdicts = async (c: Json) => (await db.query('SELECT copy_hash,requests,windows,spam,model,threshold,judged_at IS NOT NULL AS judged FROM sending_campaign_screens WHERE campaign_id=$1', [c.id])).rows;
       const charged = async (c: Json) => (await db.query('SELECT v.screen_charged AS charged,v.screen_budget AS budget,v.screen FROM sending_campaign_reviews v JOIN sending_campaigns c ON c.review_id=v.id WHERE c.id=$1', [c.id])).rows[0];
       const body = '<h1>Hello {{first_name}}</h1><p>Our spring update: the new release ships next week with faster sync and better search.</p><p><a href="https://held.invalid/notes">Read the notes</a></p>';
       const names = (n: number) => Array.from({ length: n }, (_, i) => ({ first_name: ['Ana', 'Ben', 'Chloé'][i % 3] }));
@@ -39215,6 +39243,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await settle(flaky)).delivery.expanded, 3);
       const rows = await verdicts(flaky), requests = rows.reduce((n, r) => n + r.requests, 0);
       assert.ok(rows.every(r => r.judged && r.windows === r.requests) && requests > 4, `${requests} requests over ${rows.length} copies`);
+      assert.ok(rows.every(r => r.model === 'fixture' && r.threshold === 0.7), 'Every window of a copy keeps the one deciding model and cutoff.');
       assert.equal((await charged(flaky)).charged, calls, 'Every request was charged, failed ones included.');
       assert.equal(calls, requests + Math.floor(calls / 3), 'Each window was asked until it succeeded, and never again.');
       (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
@@ -39230,10 +39259,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await dispatch()).sent, 3);
       // Rows already screened before entering sending_emails are never re-screened at dispatch even if the model setting changes.
       const remodelled = await campaign('Remodelled', body, names(3));
-      await send(remodelled); const model = runtime.config.screen!.jev.model;
-      runtime.config.screen!.jev = { ...runtime.config.screen!.jev, model: 'fixture-next' };
+      await send(remodelled); const model = runtime.config.screen!.jevf.model;
+      runtime.config.screen!.jevf = { ...runtime.config.screen!.jevf, model: 'fixture-next' };
       start = screened.length; assert.equal((await dispatch()).sent, 3); assert.equal(screened.length - start, 0, 'Mail room never re-screens already-screened rows.');
-      runtime.config.screen!.jev = { ...runtime.config.screen!.jev, model };
+      runtime.config.screen!.jevf = { ...runtime.config.screen!.jevf, model };
       // An edit after screening is screened again: the campaign's own copy and every copy, since their bytes changed.
       const changed = await campaign('Changed', body, names(3));
       ok(await local('POST', `/v1/campaigns/${changed.id}/schedule`, { revision: changed.revision, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 202);
@@ -39281,22 +39310,74 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([respun.state, respun.delivery.error.code, screened.length - start], ['failed', 'CONTENT_REJECTED_SPAM', 2]);
     }));
   });
-  // The second classifier (src/screening/shadow.ts). Both classifiers as stubs on hostedScreenFixture's fetch mock: the screen's
-  // flags SampleMarker, as there; the second's answers what `jevf` says. Each keeps the request bodies it was sent.
-  const JEVF_URL = 'https://jevf.synthetic.invalid/v1/systemone';
-  function twoClassifiers(jevf: (init: RequestInit, body: string) => Response | Promise<Response>, jevDown: () => boolean | number = () => false) {
-    const sent = { jev: [] as string[], jevf: [] as { body: string; authorization: string | null }[] };
+  test('hosted campaigns: an older copy stub is held for its own screen, never sent on the template\'s score, and the sweep\'s verdict releases it', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run, jobs }) => t.test('classifier', async t => {
+      const acct = '112223330044', { wid, screened, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'stubs.invalid');
+      const { campaign, send, dispatch } = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@stubs.invalid');
+      const { screenHeldMail } = await import('./src/sending/held-screen.js');
+      const names = [{ first_name: 'Ada' }, { first_name: 'Grace' }];
+      const c = await campaign('Legacy stubs', '<h1>Hello {{first_name}}</h1><p>Your receipt is inside.</p>', names);
+      assert.equal((await send(c)).delivery.expanded, 2);
+      // What an older release left: no screening checkpoint on the review, and the campaign's own score on each stub.
+      await db.query(`UPDATE sending_campaign_reviews SET screen = screen - 'verified', screen_budget = NULL WHERE campaign_id=$1`, [c.id]);
+      await db.query(`UPDATE sending_emails SET snapshot = jsonb_set(snapshot, '{screenVerdict}', '{"status":"passed","spam":0.01,"model":"fixture","digest":"d"}'::jsonb) WHERE campaign_id=$1`, [c.id]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: 'legacy stub', permissions: ['send', 'read'] }), 201);
+      const statuses = async () => (await db.query('SELECT id,screened,status FROM sending_emails WHERE campaign_id=$1 ORDER BY to_addresses->>0', [c.id])).rows;
+      assert.equal((await dispatch()).sent, 0, 'A template score is not a copy\'s verdict.');
+      assert.deepEqual((await statuses()).map(({ id, ...row }) => row), Array(2).fill({ screened: false, status: 'queued' }), 'The stubs leave the mail room for the screen sweep.');
+      // This older campaign never asked for either copy. Recovery must judge them on its own budget.
+      await db.query('DELETE FROM sending_campaign_screens WHERE campaign_id=$1', [c.id]);
+      const beforeSweep = screened.length;
+      await db.query('UPDATE sending_emails SET lease_until = NULL WHERE campaign_id=$1', [c.id]);
+      assert.equal((await screenHeldMail(runtime)).passed, 2);
+      assert.equal(screened.length - beforeSweep, 2, 'JevF judged both personalized copies.');
+      // The workspace leaves probation before these copies are delivered: the probation verdicts no longer match the
+      // delivery rules, and one stub keeps no durable verdict at all. Both are re-screened before anything is sent.
+      await db.query('UPDATE sender_standing SET daily_limit=NULL,band_limit=NULL,step=\'ok\' WHERE workspace_id=$1', [wid]);
+      const [unjudged] = await statuses();
+      await db.query("UPDATE sending_emails SET snapshot = snapshot - 'screenVerdict', lease_until = NULL WHERE id=$1", [unjudged.id]);
+      await db.query('UPDATE sending_emails SET lease_until = NULL WHERE campaign_id=$1', [c.id]);
+      assert.equal((await dispatch()).sent, 0, 'A probation verdict does not deliver under the standard rules.');
+      assert.deepEqual((await statuses()).map(row => row.screened), [false, false]);
+      assert.equal((await screenHeldMail(runtime)).passed, 2);
+      assert.equal((await dispatch()).sent, 2);
+      assert.equal(delivered.size, 2);
+      assert.deepEqual((await statuses()).map(row => row.screened), [true, true]);
+      // A legacy direct row whose durable verdict says it was skipped is unjudged too, not sendable.
+      const skippedId = 'em_skipped_direct';
+      const snap = JSON.stringify({ kind: 'transactional', from: 'news@stubs.invalid', to: ['legacy@example.net'], cc: [], bcc: [], replyTo: [], region: REGION, subject: 'Skipped', text: 'Legacy copy', attachments: [], tracking: false, headers: [], screenVerdict: { status: 'skipped' } });
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status)
+        VALUES($1,$2,$3,$4,'news@stubs.invalid','["legacy@example.net"]','[]','[]','Skipped',$5::jsonb,false,true,'queued')`, [skippedId, wid, key.id, REGION, snap]);
+      assert.equal((await dispatch()).sent, 0, 'A skipped verdict is no verdict.');
+      assert.equal((await db.query('SELECT screened FROM sending_emails WHERE id=$1', [skippedId])).rows[0].screened, false);
+      assert.equal((await screenHeldMail(runtime)).passed, 1);
+      assert.equal((await dispatch()).sent, 1);
+      assert.equal(delivered.size, 3);
+
+      const scheduled = ok(await local('POST', '/v1/emails/send', { from: 'news@stubs.invalid', to: 'later@example.net', subject: 'Later', text: 'Scheduled copy', scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }, 'live', { authorization: `Bearer ${key.secret}` }), 202);
+      await db.query(`UPDATE sending_emails SET snapshot=jsonb_set(snapshot,'{screenVerdict}','{"status":"skipped"}') WHERE id=$1`, [scheduled.id]);
+      await elapse(db, [scheduled.id], 3_601_000);
+      await run('sending.release');
+      assert.deepEqual((await db.query('SELECT status,screened FROM sending_emails WHERE id=$1', [scheduled.id])).rows[0], { status: 'queued', screened: false }, 'A scheduled release holds a skipped verdict.');
+      assert.equal((await dispatch()).sent, 0);
+    }));
+  });
+  // JevF is the only content classifier (src/screening/classifier.ts): one request per window, under its 500 ms deadline at
+  // most. The stub keeps every request it was sent; any other host is the fixture's own network guard.
+  const SCREEN_URL = 'https://screen.synthetic.invalid', JEVF_URL = 'https://jevf.synthetic.invalid/v1/systemone';
+  const jevfAnswers = (noul: number) => Response.json({ model: 'jevf', answers: { harm: { type: 'noul', noul } }, usage: { input_tokens: 239, output_tokens: 1 } }, { headers: { 'x-request-id': `req_jevf_${randomUUID()}`, 'x-jevf-preview': 'team-4096' } });
+  /** The screen's one endpoint, as a stub that keeps what each request said. */
+  function jevfScreen(answer: (init: RequestInit, body: string) => Response | Promise<Response>) {
+    // Every attempt is kept before any assertion: a thrown assertion is a network outage to the screen, and an unintended
+    // second endpoint must stay visible rather than turning into a held mail.
+    const sent: { url: string; body: string; authorization: string | null }[] = [];
     (globalThis.fetch as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (url: RequestInfo | URL, init: RequestInit = {}) => {
-      const body = String(init.body);
-      if (String(url) === JEVF_URL) { sent.jevf.push({ body, authorization: new Headers(init.headers).get('authorization') }); return jevf(init, body); }
-      assert.equal(String(url), 'https://screen.synthetic.invalid'); sent.jev.push(body);
-      const down = jevDown(); if (down) return new Response(null, { status: down === true ? 503 : down });
-      const { subject, body: text } = JSON.parse(body).state.email as { subject: string; body: string };
-      return Response.json({ model: 'jev-fixture', answers: { harm: { noul: /samplemarker/.test(`${subject}\n${text}`.toLowerCase()) ? 0.99 : 0.01 } }, usage: { input_tokens: Math.ceil(body.length / 4), output_tokens: 1 } });
+      sent.push({ url: String(url), body: String(init.body), authorization: new Headers(init.headers).get('authorization') });
+      assert.equal(String(url), SCREEN_URL);
+      return answer(init, String(init.body));
     });
     return sent;
   }
-  const jevfAnswers = (noul: number) => Response.json({ model: 'jevf', answers: { harm: { type: 'noul', noul } }, usage: { input_tokens: 239, output_tokens: 1 } }, { headers: { 'x-request-id': `req_jevf_${randomUUID()}`, 'x-jevf-preview': 'team-4096' } });
   const shadowSettings = (deadlineMs = 5000, model = 'jevf') => ({ apiKey: 'jevf-fixture-key', endpoint: JEVF_URL, model, threshold: 0.50, deadlineMs, maxConcurrency: 8 });
   // The second classifier's queue as Cloudflare runs it under the wrangler config: messages wait, a consumer invocation
   // takes at most four, two invocations run at once, and a batch that is not acknowledged is delivered again, twice at most.
@@ -39318,15 +39399,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       queue: { sendBatch: async (messages: { body: string; contentType: 'text' }[]) => { sends.push(messages); for (const message of messages) waiting.push({ body: message.body, attempts: 1 }); pump(); } } };
   }
 
-  test('outbound harm gate: JevF at 0.50, bounded fallback to Jev at 0.70, exact wire question and mixed-model campaign windows', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, local, run, jobs }) => t.test('decisions at send time', async t => {
+  test('outbound harm gate: JevF alone at 0.50 with the exact wire question, and no second classifier even with TypeSafe configured', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('decisions at send time', async t => {
       const { loadConfig } = await import('./src/config.js');
       const acct = '112223330030', { wid } = await hostedScreenFixture(t, runtime, db, acct, 'harm.invalid');
-      const env = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'jev-fixture-key', JEVF_API_KEY: 'jevf-fixture-key', JEV_ENDPOINT: runtime.config.screen!.jev.endpoint };
-      const configure = (overrides: Record<string, string> = {}) => {
-        const { screen, shadow } = loadConfig({ ...env, ...overrides }); Object.assign(runtime.config, { screen, shadow });
-      };
-      configure();
+      // TypeSafe's old key, endpoint and cutoff stay installed in the environment. None of them configures a classifier,
+      // and a JevF outage has nothing to fall back to.
+      const env = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'jev-fixture-key', JEV_ENDPOINT: 'https://api.typesafe.ai/v1/systemone',
+        JEV_MODEL: 'jev-latest', JEV_SCREEN_THRESHOLD: '0.70', JEV_SCREEN_PRIMARY: 'jev', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: SCREEN_URL,
+        JEVF_MODEL: 'jevf', JEVF_SCREEN_THRESHOLD: '0.50', JEVF_DEADLINE_MS: '5000', JEVF_MAX_CONCURRENCY: '3' };
+      const { screen, shadow, screenSettingIssues } = loadConfig(env);
+      assert.deepEqual([shadow, screenSettingIssues], [undefined, undefined], 'No new comparisons, and no setting left the provider unconfigured.');
+      assert.deepEqual(screen, { mode: 'reject', jevf: { apiKey: 'jevf-fixture-key', endpoint: SCREEN_URL, model: 'jevf', threshold: 0.50, deadlineMs: 5000, maxConcurrency: 3 } }, 'One classifier, one policy.');
+      Object.assign(runtime.config, { screen, shadow });
+      assert.equal(runtime.config.shadow, undefined);
+      const shadows: unknown[] = [];
+      runtime.shadow = items => shadows.push(...items);
       const expectedQuestions = { harm: {
         type: 'noul',
         instructions: "You screen outgoing email for a sending platform. Flag only mail that would deceive or harm the person receiving it. Cold sales emails and promotions are allowed. Sign-in links, verification codes and account notices from the service the recipient uses are allowed. A notification that merely quotes someone else's message is allowed.",
@@ -39335,87 +39423,50 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           false: 'The sender is honest about who it is and what it wants, including unsolicited sales pitches, marketing, receipts, codes and notifications',
         },
       } };
-      const calls: { classifier: string; state: Json }[] = [], logs: Json[] = [], shadows: unknown[] = [];
-      runtime.shadow = items => shadows.push(...items);
-      for (const level of ['info', 'warn'] as const) t.mock.method(console, level, (line: string) => { logs.push(JSON.parse(line)); });
-      let outage = '', mixed = false, jevf = 0.49, jev = 0.69;
-      (globalThis.fetch as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (url: RequestInfo | URL, init: RequestInit) => {
-        const primary = String(url) === 'https://jevf-inference.opencode.ai/v1/systemone', classifier = primary ? 'jevf' : 'jev';
-        if (!primary) assert.equal(String(url), env.JEV_ENDPOINT);
-        const { model, state, questions } = JSON.parse(String(init.body));
-        assert.deepEqual([init.method, model, questions, new Headers(init.headers).get('authorization')],
-          ['POST', primary ? 'jevf' : 'jev-latest', expectedQuestions, `Bearer ${classifier}-fixture-key`]);
-        calls.push({ classifier, state });
-        if (primary) {
-          const failure = mixed && state.email.body.includes('FallbackWindow') ? 'http_429' : outage;
-          if (failure === 'timeout') return new Promise<never>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true }));
-          if (failure === 'network') throw new TypeError('Network connection lost.');
-          if (failure) return new Response(null, { status: Number(failure.slice(5)) });
-        }
-        const score = primary ? state.email.body.includes('FlagThisCopy') ? 0.51 : jevf : jev;
-        // The reported revision is not the routing key. The obsolete answer would produce the opposite decision.
-        const revision = state.email.subject === 'Bad model label' ? state.email.body : primary ? 'fast-r8' : 'stable-r11';
-        return Response.json({ model: revision, answers: { harm: { noul: score }, spam: { noul: 1 - score } } });
+      const logs: Json[] = [];
+      for (const level of ['info', 'warn'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      let score = 0.49, outage = '';
+      const sent = jevfScreen((init, body) => {
+        const { model, state, questions } = JSON.parse(body);
+        assert.deepEqual([init.method, model, questions], ['POST', 'jevf', expectedQuestions]);
+        if (outage === 'timeout') return new Promise<never>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true }));
+        if (outage === 'network') throw new TypeError('Network connection lost.');
+        if (outage) return new Response(null, { status: Number(outage.slice(5)) });
+        // The reported revision is a label, not the routing key.
+        return Response.json({ model: state.email.subject === 'Bad model label' ? 'fast-r8' : 'jevf', answers: { harm: { type: 'noul', noul: score } } });
       });
       const key = ok(await local('POST', '/v1/api-keys', { name: 'harm gate', permissions: ['send', 'read'] }), 201);
       const send = (subject: string, text = 'Private fixture body') => local('POST', '/v1/emails/send',
         { from: 'news@harm.invalid', to: 'r@example.invalid', subject, text }, 'live', { authorization: `Bearer ${key.secret}` });
-      for (const score of [0.49, 0.50, 0.51]) {
-        jevf = score;
-        const reply = await send(`Private fixture ${score}`);
-        if (score < 0.50) assert.equal(ok(reply, 202).screen.status, 'passed'); else error(reply, 422, 'CONTENT_REJECTED_SPAM');
-        assert.deepEqual(calls.splice(0).map(c => c.classifier), ['jevf']);
+      for (const value of [0.49, 0.50, 0.51]) {
+        score = value;
+        const reply = await send(`Private fixture ${value}`);
+        if (value < 0.50) assert.equal(ok(reply, 202).screen.status, 'passed'); else error(reply, 422, 'CONTENT_REJECTED_SPAM');
+        assert.equal(sent.length, [0.49, 0.50, 0.51].indexOf(value) + 1, 'One request, and only to JevF.');
+        assert.equal(sent.at(-1)!.authorization, 'Bearer jevf-fixture-key');
       }
-      assert.equal(shadows.length, 0, 'A JevF decision is not repeated on either endpoint.');
       error(await send('Bad model label'), 422, 'CONTENT_REJECTED_SPAM');
-      const primaryLine = logs.filter(l => l.code === 'CONTENT_SCREEN_CALL').at(-1)!;
-      assert.deepEqual([primaryLine.classifier, primaryLine.model, primaryLine.score, primaryLine.threshold, primaryLine.failoverReason], ['jevf', 'jevf', 0.51, 0.50, undefined]);
-      const directMs: number[] = [], timeoutMs: number[] = [];
-      for (const reason of ['http_429', 'http_503', 'timeout', 'network']) {
-        // A successful primary between pairs resets the consecutive-failure breaker.
-        outage = ''; jevf = 0.49;
-        const at = performance.now(); ok(await send(`Healthy ${reason}`), 202); directMs.push(Math.round(performance.now() - at)); calls.length = 0;
-        outage = reason;
-        for (const score of [0.69, 0.70]) {
-          jev = score; const began = performance.now(), reply = await send(`Private fixture ${reason} ${score}`);
-          if (reason === 'timeout') timeoutMs.push(Math.round(performance.now() - began));
-          if (score < 0.70) assert.equal(ok(reply, 202).screen.status, 'passed'); else error(reply, 422, 'CONTENT_REJECTED_SPAM');
-          const [first, fallback] = calls.splice(0);
-          assert.deepEqual([first?.classifier, fallback?.classifier, first?.state], ['jevf', 'jev', fallback?.state]);
-          const line = logs.filter(l => l.code === 'CONTENT_SCREEN_CALL').at(-1)!;
-          assert.deepEqual([line.classifier, line.model, line.score, line.threshold, line.failoverReason], ['jev', 'stable-r11', score, 0.70, reason]);
-          if (reason === 'timeout') assert.ok(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL').at(-2)!.ms < 1500, 'Overload cannot consume the 5-second shadow deadline.');
-        }
+      const line = logs.filter(l => l.code === 'CONTENT_SCREEN_CALL').at(-1)!;
+      assert.deepEqual([line.classifier, line.model, line.score, line.threshold, line.failoverReason], ['jevf', 'fast-r8', 0.51, 0.50, undefined]);
+      const { screenHeldMail } = await import('./src/sending/held-screen.js'), { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
+      assert.equal((await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 })).sent, 1, 'The passing send is already screened.');
+      // JevF's own failures accept and hold, whichever they are: there is no second classifier to judge the window.
+      for (const failure of ['http_429', 'http_451', 'http_503', 'timeout', 'network'] as const) {
+        outage = failure; score = 0.49;
+        const before = sent.length, held = ok(await send(`Held ${failure}`), 202);
+        assert.equal(held.screen, undefined, failure);
+        assert.equal(sent.length - before, 1, failure);
+        assert.equal((await db.query('SELECT screened FROM sending_emails WHERE id=$1', [held.id])).rows[0].screened, false, failure);
       }
-      t.diagnostic(`Synthetic accept path on this runner (ms): healthy JevF ${directMs}; JevF timeout then Jev ${timeoutMs}.`);
-      assert.ok(!/Private fixture|news@harm|r@example|fixture-key/.test(JSON.stringify(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL'))));
-
-      // A clean 0.69 from Jev must not displace a flagged 0.51 from JevF in a later or earlier window.
-      outage = ''; ok(await send('Recovered primary'), 202);
-      mixed = true; jevf = 0.51; jev = 0.69;
-      const filler = 'Synthetic receipt line. '.repeat(400);
-      error(await send('Flagged first', filler + 'FallbackWindow'), 422, 'CONTENT_REJECTED_SPAM');
-      error(await send('Flagged last', 'FallbackWindow ' + filler), 422, 'CONTENT_REJECTED_SPAM');
-      const campaigns = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@harm.invalid');
-      const c = await campaigns.campaign('Mixed windows', '<p>' + filler + 'FallbackWindow</p>', [{ first_name: 'Ada' }]);
-      const stopped = await campaigns.send(c);
-      assert.deepEqual([stopped.state, stopped.delivery.error.code], ['failed', 'CONTENT_REJECTED_SPAM']);
-      assert.deepEqual((await db.query('SELECT model,spam,threshold FROM sending_campaign_screens WHERE campaign_id=$1 AND windows=requests AND windows>1', [c.id])).rows,
-        [{ model: 'fast-r8', spam: 0.51, threshold: 0.50 }]);
-      jevf = 0.49;
-      const personalized = await campaigns.campaign('Personalized', '<p>Hello {{first_name}}</p>', [{ first_name: 'FlagThisCopy' }, { first_name: 'FallbackWindow' }]);
-      assert.equal((await campaigns.send(personalized)).delivery.expanded, 2);
-      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE campaign_id=$1', [personalized.id])).rows[0].n, 1);
-      assert.deepEqual((await db.query('SELECT spam,threshold FROM sending_campaign_screens WHERE campaign_id=$1 ORDER BY spam', [personalized.id])).rows,
-        [{ spam: 0.49, threshold: 0.50 }, { spam: 0.51, threshold: 0.50 }, { spam: 0.69, threshold: 0.70 }]);
-
-      // Identical bytes under rollback use Jev, not a cached JevF refusal. Either cutoff can be changed independently.
-      configure({ JEV_SCREEN_PRIMARY: 'jev' }); calls.length = 0;
-      assert.equal(ok(await send('Private fixture 0.51'), 202).screen.status, 'passed');
-      assert.deepEqual(calls.splice(0).map(c => c.classifier), ['jev']);
-      configure({ JEV_SCREEN_THRESHOLD: '0.68', JEVF_SCREEN_THRESHOLD: '0.52' }); jevf = 0.51;
-      assert.equal(ok(await send('Private fixture 0.51'), 202).screen.status, 'passed');
-      outage = 'http_503'; error(await send('Overridden fallback cutoff'), 422, 'CONTENT_REJECTED_SPAM');
+      outage = '';
+      assert.equal((await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 })).sent, 0, 'The mail room never sends held mail.');
+      assert.equal((await screenHeldMail(runtime)).passed, 5);
+      assert.equal((await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 })).sent, 5);
+      // No comparison rows and no handoff: the screen makes its request once and nothing repeats it.
+      assert.ok(sent.every(item => item.url === SCREEN_URL), 'Only the JevF endpoint was attempted.');
+      assert.deepEqual([shadows.length, runtime.config.shadow], [0, undefined], 'A new decision produces no comparison.');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
+      assert.ok(!JSON.stringify(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL')).includes('Private fixture'));
     }));
   });
 
@@ -39468,166 +39519,90 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     }));
   });
 
-  test('hosted screen rollback to Jev: JevF gates on billing and auth errors, leaves SES capacity, and returns to the primary after cool-off', async t => {
+  test('hosted screen outage: a held email is never sent unscreened, personalized campaign copies wait, and the sweep judges everything once JevF answers', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, run, jobs }) => t.test('classifiers', async t => {
-      const { loadConfig } = await import('./src/config.js'), { screenWindow } = await import('./src/screening/classifier.js');
-      const acct = '112223330023', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'failover.invalid');
-      const config = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'fixture',
-        JEV_ENDPOINT: runtime.config.screen!.jev.endpoint, JEV_MODEL: 'billing-fixture', JEV_SCREEN_PRIMARY: 'jev', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: JEVF_URL });
-      runtime.config.screen = config.screen; runtime.config.shadow = config.shadow;
-      const comparisons: unknown[] = []; runtime.shadow = items => comparisons.push(...items);
-      const key = ok(await local('POST', '/v1/api-keys', { name: 'failover', permissions: ['send', 'read'] }), 201);
-      const post = async (subject: string, to = 'person@example.invalid') => ok(await local('POST', '/v1/emails/send',
-        { from: 'a@failover.invalid', to, subject, text: 'Synthetic receipt' }, 'live', { authorization: `Bearer ${key.secret}` }), 202).id as string;
-      const { dispatch, campaign, send } = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@failover.invalid');
-      let status = 402, active = 0, peak = 0, siblingSent = false, fail = false;
-      const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { logs.push(JSON.parse(line)); });
-      const sent = twoClassifiers(async (init, body) => {
-        peak = Math.max(peak, ++active);
-        try {
-          if (fail) return new Response(new ReadableStream({ start: c => c.error(new TypeError('Network connection lost.')) }));
-          const subject = JSON.parse(body).state.email.subject;
-          const delay = subject === 'Receipt' ? 2450 : subject.startsWith('Slow') ? 500 : 0;
-          if (delay) await Promise.race([new Promise(resolve => setTimeout(resolve, delay)), new Promise<never>((_, reject) =>
-            init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true }))]);
-          if (subject.startsWith('Slow')) siblingSent ||= delivered.has('cached@example.invalid');
-          return jevfAnswers(subject === 'Flagged' ? 0.7 : 0.11);
-        } finally { active--; }
-      }, () => status);
-      const first = await post('Receipt'); assert.equal((await dispatch()).sent, 1);
-      assert.equal(sent.jevf[0]!.body, sent.jev[0]!.replace('"model":"billing-fixture"', '"model":"jevf"'));
-      assert.equal(sent.jevf[0]!.authorization, 'Bearer jevf-fixture-key');
-      const line = logs.find(l => l.code === 'CONTENT_SCREEN_CALL' && l.emailId === first && l.classifier === 'jevf')!;
-      assert.deepEqual([line.outcome, line.failoverReason, line.ms >= 2300], ['ok', 'http_402', true]);
-      status = 403;
-      error(await local('POST', '/v1/emails/send', { from: 'a@failover.invalid', to: 'person@example.invalid', subject: 'Flagged', text: 'Synthetic receipt' }, 'live', { authorization: `Bearer ${key.secret}` }), 422, 'CONTENT_REJECTED_SPAM');
-      status = 401; fail = true;
-      const heldOutage = ok(await local('POST', '/v1/emails/send', { from: 'a@failover.invalid', to: 'person@example.invalid', subject: 'Needs retry', text: 'Synthetic receipt' }, 'live', { authorization: `Bearer ${key.secret}` }), 202);
-      assert.equal(heldOutage.screen, undefined, 'Outage-held receipt omits screen verdict');
-      assert.equal((await dispatch()).sent, 0, 'Mail room never dispatches held unscreened row');
-      assert.equal((await db.query('SELECT screened FROM sending_emails WHERE id=$1', [heldOutage.id])).rows[0].screened, false);
-      fail = false;
-      const { screenHeldMail } = await import('./src/sending/held-screen.js');
-      assert.deepEqual(await screenHeldMail(runtime), { leased: 1, passed: 1, rejected: 0, deferred: 0, remaining: 0 });
-      await Promise.all([post('Slow A'), post('Slow B'), post('Slow C'), post('Receipt', 'cached@example.invalid')]);
-      assert.equal((await dispatch()).sent, 5);
-      assert.deepEqual([sent.jev.length, sent.jevf.length, peak, comparisons.length], [3, 7, 2, 0]);
-
-      // The open breaker survives a new run. Campaign copies persist the deciding model, charge one gate call each
-      // while the primary is skipped, and reach SES under those verdicts without asking either classifier again.
-      const c = await campaign('Failover digest', '<p>Hello {{first_name}}</p>', [{ first_name: 'Ada' }]);
-      assert.equal((await send(c)).delivery.expanded, 1);
-      assert.deepEqual((await db.query('SELECT DISTINCT model,spam FROM sending_campaign_screens WHERE campaign_id=$1', [c.id])).rows, [{ model: 'jevf', spam: 0.11 }]);
-      const charges = (await db.query('SELECT screen_charged FROM sending_campaign_reviews WHERE campaign_id=$1', [c.id])).rows[0].screen_charged;
-      assert.equal(sent.jevf.length - 7, charges); assert.equal((await dispatch()).sent, 1);
-      assert.deepEqual([sent.jev.length, sent.jevf.length, comparisons.length], [3, 7 + charges, 0]);
-
-      // One probe after a minute, even with simultaneous callers. The next request uses the recovered primary.
-      const now = Date.now(), clock = t.mock.method(Date, 'now', () => now + 60_001); status = 0;
-      try {
-        const ask = (charge?: () => Promise<void>) => screenWindow(runtime, { requests: [{ email: { subject: 'Probe', body: 'Receipt' } }] }, 0, undefined, undefined, charge);
-        assert.deepEqual((await Promise.all([ask(), ask(), ask()])).map(r => r.model), ['jev-fixture', 'jevf', 'jevf']);
-        assert.equal((await ask()).model, 'jev-fixture'); assert.equal(sent.jev.length, 5);
-        status = 402; let charged = 0;
-        assert.equal((await ask(async () => { charged++; })).model, 'jevf'); assert.equal(charged, 2);
-      } finally { clock.mock.restore(); }
-    }));
-  });
-
-  test('hosted screen 451/5xx/timeout failover, accept-and-hold on dual outage, bounded sweep scaling and backlog log', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifiers', async t => {
       const { loadConfig } = await import('./src/config.js'), { screenHeldMail } = await import('./src/sending/held-screen.js');
       const { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
       const acct = '112223330029', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'outage-hold.invalid');
-      const config = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'fixture',
-        JEV_ENDPOINT: runtime.config.screen!.jev.endpoint, JEV_MODEL: 'outage-hold-fixture', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: JEVF_URL });
+      const config = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'fixture', JEV_ENDPOINT: 'https://api.typesafe.ai/v1/systemone',
+        JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: SCREEN_URL, JEVF_MODEL: 'jevf' });
       runtime.config.screen = config.screen; runtime.config.shadow = config.shadow;
+      assert.equal(runtime.config.shadow, undefined);
       const key = ok(await local('POST', '/v1/api-keys', { name: 'outage-hold', permissions: ['send', 'read'] }), 201);
       const hook = ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/hooks/outage-reject', eventTypes: ['email.rejected'] }), 201);
-      const auth = { authorization: `Bearer ${key.secret}` };
-      const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
-      let primaryMode: 'ok' | '451' | '503' | 'timeout' = '451', backupMode: 'ok' | '503' = 'ok';
-      let jevCalls = 0, jevfCalls = 0;
+      const auth = { authorization: `Bearer ${key.secret}` }, logs: Json[] = [];
+      for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
+      let mode: 'ok' | '451' | '503' | 'timeout' | 'network' = '451';
       (globalThis.fetch as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
-        const body = String(init?.body ?? '');
-        const isSpam = /buy cheap crypto/i.test(body), poison = /poison row/i.test(body);
-        if (String(url) === JEVF_URL) {
-          jevfCalls++;
-          if (primaryMode === '451') return new Response(null, { status: 451 });
-          if (primaryMode === '503' || poison) return new Response(null, { status: 503 });
-          if (primaryMode === 'timeout') return new Promise<never>((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
-          return jevfAnswers(isSpam ? 0.99 : 0.05);
-        }
-        jevCalls++;
-        if (backupMode === '503' || poison) return new Response(null, { status: 503 });
-        return Response.json({ model: 'jev-fixture', answers: { harm: { noul: isSpam ? 0.99 : 0.05 } } });
+        assert.equal(String(url), SCREEN_URL, 'JevF is the only endpoint asked.');
+        const body = String(init?.body ?? ''), spam = /buy cheap crypto/i.test(body), poison = /poison row/i.test(body);
+        if (mode === '451') return new Response(null, { status: 451 });
+        if (mode === '503' || poison) return new Response(null, { status: 503 });
+        if (mode === 'network') throw new TypeError('Network connection lost.');
+        if (mode === 'timeout') return new Promise<never>((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
+        return jevfAnswers(spam ? 0.99 : 0.05);
       });
       const dispatch = () => runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 });
       const send = (subject: string, text = 'Hello there', to = 'user@example.invalid') =>
         local('POST', '/v1/emails/send', { from: 'a@outage-hold.invalid', to, subject, text }, 'live', auth);
 
-      // 1. JevF 451 fails over to Jev without tripping the primary breaker: 4 consecutive 451s still try JevF every time.
-      for (let i = 0; i < 4; i++) {
-        const r = ok(await send(`Edge451-${i}`), 202);
-        assert.equal(r.screen?.status, 'passed');
+      // An outage of any kind: accepted and held, one request each, nothing delivered.
+      const held = [] as string[];
+      for (const failure of ['451', '503', 'timeout', 'network'] as const) {
+        mode = failure;
+        const clean = ok(await send(`Held clean ${failure}`, 'Your login link is ready', `clean-${failure}@example.invalid`), 202);
+        held.push(clean.id);
+        assert.equal(clean.screen, undefined, failure);
       }
-      assert.deepEqual([jevCalls, jevfCalls], [4, 4], 'Every 451 fails over to Jev without tripping the global primary breaker');
-      assert.equal((await dispatch()).sent, 4);
-
-      // 2. Spam during JevF 451 failover (Jev answers spam) still rejects synchronously with 422 CONTENT_REJECTED_SPAM.
-      error(await send('Spam over 451', 'Buy cheap crypto now!'), 422, 'CONTENT_REJECTED_SPAM');
-      assert.deepEqual([jevCalls, jevfCalls], [5, 5]);
-
-      // 3. Dual outage: JevF 451 + Jev 503 accepts (202, same shape, screen omitted) and holds unscreened.
-      backupMode = '503';
-      const heldClean = ok(await send('Held clean 451+503', 'Your login link is ready', 'clean451@example.invalid'), 202);
-      const heldSpam = ok(await send('Held spam 451+503', 'Buy cheap crypto right now!', 'spam451@example.invalid'), 202);
-      assert.equal(heldClean.screen, undefined);
-      assert.equal(heldSpam.screen, undefined);
-      assert.equal((await dispatch()).sent, 0, 'Mail room sends nothing while held unscreened');
-      assert.equal(delivered.has('clean451@example.invalid'), false);
-      assert.equal(delivered.has('spam451@example.invalid'), false);
-
-      // 4. JevF 503 + Jev 503 and JevF timeout + Jev 503: accept & hold AND 3 consecutive 5xx/timeouts trip the primary breaker.
-      const before5xx = jevfCalls;
-      primaryMode = '503';
-      const held503a = ok(await send('Held 503-a', 'Body A', 'h503a@example.invalid'), 202);
-      const held503b = ok(await send('Held 503-b', 'Body B', 'h503b@example.invalid'), 202);
-      primaryMode = 'timeout';
-      const heldTimeout = ok(await send('Held timeout', 'Body C', 'htimeout@example.invalid'), 202);
-      // 4th request while breaker is open skips JevF completely (goes straight to Jev, which is 503 -> held).
-      const heldBreakerOpen = ok(await send('Held breaker open', 'Body D', 'hbreaker@example.invalid'), 202);
-      assert.equal(jevfCalls - before5xx, 3, 'Three consecutive 5xx/timeouts trip the primary breaker; 4th skips JevF');
-      assert.equal((await dispatch()).sent, 0);
-
-      // 5. Ongoing dual outage during screenHeldMail: aborts early after 4 consecutive failures, releases unattempted rows,
-      //    and logs ONE HELD_SCREEN_SWEEP line with exact held backlog count (6).
+      const spam = ok(await send('Held spam', 'Buy cheap crypto right now!', 'spam@example.invalid'), 202); held.push(spam.id);
+      assert.equal((await dispatch()).sent, 0, 'The mail room sends nothing held.');
+      assert.deepEqual([delivered.has('clean-451@example.invalid'), delivered.has('spam@example.invalid')], [false, false]);
       logs.length = 0;
       const outageSweep = await screenHeldMail(runtime);
-      assert.deepEqual(outageSweep, { leased: 4, passed: 0, rejected: 0, deferred: 4, remaining: 6 });
-      const sweepLogs1 = logs.filter(l => l.code === 'HELD_SCREEN_SWEEP');
-      assert.equal(sweepLogs1.length, 1);
-      assert.deepEqual([sweepLogs1[0]!.level, sweepLogs1[0]!.remaining, sweepLogs1[0]!.deferred], ['warn', 6, 4]);
-      const unattempted = (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE id=ANY($1) AND lease_until IS NULL', [[heldClean.id, heldSpam.id, held503a.id, held503b.id, heldTimeout.id, heldBreakerOpen.id]])).rows[0].n;
-      assert.equal(unattempted, 2, 'Unattempted rows from an outage-aborted chunk have their lease cleared immediately');
+      assert.deepEqual([outageSweep.passed, outageSweep.rejected], [0, 0]);
+      assert.ok(outageSweep.remaining >= held.length);
+      assert.deepEqual(logs.filter(l => l.code === 'HELD_SCREEN_SWEEP').map(l => [l.level, l.deferred]), [['warn', 4]]);
 
-      // 6. Jev recovers (while JevF breaker is still open): screenHeldMail screens all 6 held rows, passes 5 clean rows,
-      //    rejects the 1 spam row with email.rejected webhook, logs remaining=0, and mail room delivers all 5 clean rows.
+      // Personalized campaign copies: the campaign waits without queueing a copy, and releases only once JevF answers.
+      const { campaign, settle, dispatch: campaignDispatch } = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@outage-hold.invalid');
+      const personalized = await campaign('Outage personal', '<h1>Hello {{first_name}}</h1>', [{ first_name: 'Ada' }, { first_name: 'Grace' }]);
+      ok(await local('POST', `/v1/campaigns/${personalized.id}/send`, { revision: personalized.revision }), 202);
+      await run('campaign.run');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE campaign_id=$1', [personalized.id])).rows[0].n, 0, 'No copy is queued while its screen cannot be judged.');
+      mode = 'ok';
+      assert.equal((await settle(personalized)).delivery.expanded, 2);
+      assert.equal((await campaignDispatch()).sent, 2);
+
+      // Every held row is judged once JevF answers: four pass, the spam is rejected with its webhook, and all four send.
       await db.query('UPDATE sending_emails SET lease_until = NULL WHERE workspace_id = $1 AND NOT screened', [wid]);
-      backupMode = 'ok';
       logs.length = 0;
       const recovered = await screenHeldMail(runtime);
-      assert.deepEqual(recovered, { leased: 6, passed: 5, rejected: 1, deferred: 0, remaining: 0 });
-      const sweepLogs2 = logs.filter(l => l.code === 'HELD_SCREEN_SWEEP');
-      assert.equal(sweepLogs2.length, 1);
-      assert.deepEqual([sweepLogs2[0]!.level, sweepLogs2[0]!.remaining, sweepLogs2[0]!.passed, sweepLogs2[0]!.rejected], ['info', 0, 5, 1]);
-      assert.equal((await dispatch()).sent, 5);
-      assert.equal(delivered.has('clean451@example.invalid'), true);
-      assert.equal(delivered.has('spam451@example.invalid'), false);
-      const rejectHook = (await db.query("SELECT payload->>'type' AS type, payload->'data'->>'emailId' AS eid, payload->'data'->>'code' AS code FROM operation_deliveries WHERE webhook_id=$1", [hook.id])).rows;
-      assert.deepEqual(rejectHook, [{ type: 'email.rejected', eid: heldSpam.id, code: 'CONTENT_REJECTED_SPAM' }]);
+      assert.deepEqual([recovered.passed, recovered.rejected, recovered.remaining], [4, 1, 0]);
+      assert.deepEqual(logs.filter(l => l.code === 'HELD_SCREEN_SWEEP').map(l => [l.level, l.passed, l.rejected]), [['info', 4, 1]]);
+      assert.equal((await dispatch()).sent, 4);
+      assert.equal(delivered.has('clean-451@example.invalid'), true);
+      assert.equal(delivered.has('spam@example.invalid'), false);
+      assert.deepEqual((await db.query("SELECT payload->>'type' AS type, payload->'data'->>'emailId' AS eid, payload->'data'->>'code' AS code FROM operation_deliveries WHERE webhook_id=$1", [hook.id])).rows,
+        [{ type: 'email.rejected', eid: spam.id, code: 'CONTENT_REJECTED_SPAM' }]);
 
-      // 7. Bounded multi-chunk sweep (>50 rows): insert 65 held rows, verify screenHeldMail drains all 65 across two chunks.
+      // No classifier configured is not an outage: required Hosted mail is a retryable 503 with Retry-After, nothing queued,
+      // and an explicitly requested screen is refused the same way. (An inbound forward waits held instead: its delivery job
+      // has a finite retry budget.)
+      runtime.config.screen = undefined;
+      const unconfigured = await campaign('Missing classifier', '<p>Hello {{first_name}}</p>', [{ first_name: 'Eva' }]);
+      for (const action of ['send', 'schedule', 'test']) {
+        const input = action === 'test' ? { to: 'test@outage-hold.invalid', data: {} } : { revision: unconfigured.revision, ...(action === 'schedule' ? { scheduledAt: new Date(Date.now() + 3_600_000).toISOString() } : {}) };
+        const denied = await local('POST', `/v1/campaigns/${unconfigured.id}/${action}`, input);
+        error(denied, 503, 'CONTENT_SCREEN_UNAVAILABLE');
+        assert.equal(denied.headers.get('retry-after'), '30', action);
+      }
+      const noClassifier = await send('No classifier', 'Your receipt');
+      error(noClassifier, 503, 'CONTENT_SCREEN_UNAVAILABLE');
+      assert.deepEqual([noClassifier.body.error.retryable, noClassifier.headers.get('retry-after')], [true, '30']);
+      error(await local('POST', '/v1/emails/send', { from: 'a@outage-hold.invalid', to: 'forward@example.invalid', subject: 'Forwarded', text: 'Your receipt', screen: true }, 'live', auth), 503, 'CONTENT_SCREEN_UNAVAILABLE');
+      runtime.config.screen = config.screen;
+
+      // A backlog drains in chunks; a row that keeps failing on its own cannot starve the clean one behind it.
       for (let i = 0; i < 65; i++) {
         const snap = JSON.stringify({ kind: 'transactional', from: 'a@outage-hold.invalid', to: [`bulk${i}@example.invalid`], cc: [], bcc: [], replyTo: [], region: REGION, subject: `Chunk ${i}`, text: `Hello ${i}`, attachments: [], tracking: false, headers: [] });
         await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status)
@@ -39635,302 +39610,65 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           [`em_chunk_${i}`, wid, key.id, REGION, JSON.stringify([`bulk${i}@example.invalid`]), `Chunk ${i}`, snap]);
       }
       logs.length = 0;
-      const chunkSweep = await screenHeldMail(runtime);
-      assert.deepEqual(chunkSweep, { leased: 65, passed: 65, rejected: 0, deferred: 0, remaining: 0 });
-      assert.equal(logs.filter(l => l.code === 'HELD_SCREEN_SWEEP').length, 1, 'Single backlog summary log per sweep even across multiple chunks');
-
-      // 8. Rows that keep failing on their own cannot starve the rest: four held rows neither classifier answers for are
-      //    older than a clean held row. The first sweep stops after them; once their backoff has passed, the next sweep
-      //    takes the never-tried clean row before them and it is screened and sent.
-      const held = async (id: string, text: string, ageMinutes: number) => {
+      assert.deepEqual(await screenHeldMail(runtime), { leased: 65, passed: 65, rejected: 0, deferred: 0, remaining: 0 });
+      assert.equal(logs.filter(l => l.code === 'HELD_SCREEN_SWEEP').length, 1, 'One backlog summary line per sweep.');
+      const heldRow = async (id: string, text: string, ageMinutes: number, workspace = wid) => {
         const snap = JSON.stringify({ kind: 'transactional', from: 'a@outage-hold.invalid', to: [`${id}@example.invalid`], cc: [], bcc: [], replyTo: [], region: REGION, subject: id, text, attachments: [], tracking: false, headers: [] });
         await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status,created_at)
           VALUES($1,$2,$3,$4,'a@outage-hold.invalid',$5::jsonb,'[]','[]',$1,$6::jsonb,false,false,'queued',clock_timestamp() - make_interval(mins => $7))`,
-          [id, wid, key.id, REGION, JSON.stringify([`${id}@example.invalid`]), snap, ageMinutes]);
+          [id, workspace, key.id, REGION, JSON.stringify([`${id}@example.invalid`]), snap, ageMinutes]);
       };
-      const poisonIds = ['em_poison_0', 'em_poison_1', 'em_poison_2', 'em_poison_3'];
-      for (const id of poisonIds) await held(id, 'This poison row is never answered', 10);
-      await held('em_behind_poison', 'Your receipt is attached', 1);
+      const disconnected = unique('no-connection');
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [disconnected]);
+      for (let i = 0; i < 50; i++) await heldRow(`no_connection_${i}`, 'Waiting on our connection', 10, disconnected);
+      await heldRow('ready_workspace', 'Your receipt is attached', 1);
+      const mixedSweep = await screenHeldMail(runtime);
+      assert.deepEqual([mixedSweep.deferred, mixedSweep.passed], [50, 1], 'A disconnected workspace cannot stop recovery of the next workspace.');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1 AND NOT screened AND lease_until > now()', [disconnected])).rows[0].n, 50);
+      assert.equal((await db.query("SELECT screened FROM sending_emails WHERE id='ready_workspace'")).rows[0].screened, true);
+      const poison = ['em_poison_0', 'em_poison_1', 'em_poison_2', 'em_poison_3'];
+      for (const id of poison) await heldRow(id, 'This poison row is never answered', 10);
+      await heldRow('em_behind_poison', 'Your receipt is attached', 1);
       const firstSweep = await screenHeldMail(runtime);
-      assert.deepEqual([firstSweep.passed, firstSweep.deferred, firstSweep.remaining], [0, 4, 5], 'Four failures in a row stop the sweep');
-      await db.query('UPDATE sending_emails SET lease_until = clock_timestamp() - interval \'1 second\' WHERE id = ANY($1)', [poisonIds]);
+      assert.deepEqual([firstSweep.passed, firstSweep.deferred, firstSweep.remaining], [0, 4, mixedSweep.remaining + 5], 'Four failures in a row stop the sweep');
+      await db.query(`UPDATE sending_emails SET lease_until = clock_timestamp() - interval '1 second' WHERE id = ANY($1)`, [poison]);
       const nextSweep = await screenHeldMail(runtime);
-      assert.deepEqual([nextSweep.passed, nextSweep.rejected, nextSweep.remaining], [1, 0, 4], 'The clean row behind the failing ones is screened');
+      assert.deepEqual([nextSweep.passed, nextSweep.rejected, nextSweep.remaining], [1, 0, mixedSweep.remaining + 4], 'The clean row behind the failing ones is screened');
       assert.equal((await db.query("SELECT screened FROM sending_emails WHERE id='em_behind_poison'")).rows[0].screened, true);
       await dispatch();
       assert.equal(delivered.has('em_behind_poison@example.invalid'), true);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
+      assert.ok(!/Private fixture|news@outage-hold|user@example|jevf-fixture-key/.test(JSON.stringify(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL' || l.code === 'HELD_SCREEN_SWEEP'))));
     }));
   });
-
-  test('second classifier: every request the screen makes is repeated after the run and both answers are kept, for an email, a campaign test and campaign copies of several requests; a cached verdict, a retried dispatch and a batch written twice add nothing; nothing runs without its key', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, local, jobs }) => t.test('classifiers', async t => {
-      const [{ shadowSettled, writeComparisons }, { processJobs }, { jobHandlers }, { operationJobs }, { newsletterJobs }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/screening/shadow.js'), import('./src/core/jobs.js'),
-        import('./src/sending/jobs.js'), import('./src/webhooks/operations.js'), import('./src/campaigns/newsletters.js'), import('@aws-sdk/client-sesv2')]);
-      const acct = '112223330021', started = new Date(Date.now() - 1000).toISOString(), { wid } = await hostedScreenFixture(t, runtime, db, acct, 'shadow.invalid');
-      // The second classifier flags a copy that greets Ben, which the screen passes, and passes SampleMarker, which the screen flags.
-      let jevDown = false;
-      const sent = twoClassifiers((_init, body) => jevfAnswers(/hello ben/i.test(body) ? 0.61 : 0.1037), () => jevDown);
-      let throttle = 0;
-      (SESv2Client.prototype.send as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (cmd: unknown) => {
-        if (cmd instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 10000, Max24HourSend: 1000000, SentLast24Hours: 0 } };
-        if (throttle-- > 0) throw Object.assign(new Error('Maximum sending rate exceeded.'), { name: 'TooManyRequestsException', $metadata: { httpStatusCode: 429 } });
-        return { MessageId: randomUUID() };
-      });
-      const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-      const key = ok(await local('POST', '/v1/api-keys', { name: 'shadow', permissions: ['send', 'read'] }), 201);
-      // The campaign job through processJobs, whose end is where a drain's requests are handed over; rows are written on the
-      // fixture's one connection, so each step waits for them before it goes on.
-      const handlers = { ...jobHandlers, ...operationJobs, ...newsletterJobs };
-      const run = async (type: string) => {
-        await db.query("UPDATE jobs SET available_at=now() WHERE workspace_id=$1 AND type=$2 AND status='pending'", [wid, type]);
-        await processJobs(runtime, handlers, 5, 1, 20000, 'work'); await shadowSettled(runtime.db);
-      };
-      const harness = await campaignHarness(runtime, db, local, run, jobs, wid, acct, 'news@shadow.invalid');
-      const dispatch = async () => { const report = await harness.dispatch(); await shadowSettled(runtime.db); return report; };
-      const post = async (subject: string, text: string) => ok(await local('POST', '/v1/emails/send', { from: 'a@shadow.invalid', to: 'private.person@example.invalid', subject, text }, 'live', { authorization: `Bearer ${key.secret}` }), 202).id as string;
-      const rows = async () => (await db.query('SELECT * FROM screen_comparisons WHERE workspace_id=$1 ORDER BY created_at,id', [wid])).rows as Json[];
-      const line = (id: string) => logs.find(l => l.code === 'DISPATCH_EMAIL' && l.emailId === id)!;
-      const counts = async () => [sent.jev.length, sent.jevf.length, (await rows()).length];
-
-      // Without its key: the screen is asked, the second classifier is not, nothing is kept and the email's line is as before.
-      const off = await post('Receipt 1001', 'Private body 1001'); assert.equal((await dispatch()).sent, 1);
-      assert.deepEqual([...await counts(), 'screenDigest' in line(off)], [1, 0, 0, false]);
-
-      // With it: the same request again, byte for byte but for the model, under its own key, after the run.
-      runtime.config.shadow = shadowSettings();
-      const first = await post('Receipt 1002', 'Private body 1002'); assert.equal((await dispatch()).sent, 1);
-      assert.deepEqual(await counts(), [2, 1, 1]);
-      assert.equal(sent.jevf[0]!.body, sent.jev[1]!.replace('{"model":"fixture"', '{"model":"jevf"')); assert.notEqual(sent.jevf[0]!.body, sent.jev[1]);
-      assert.equal(sent.jevf[0]!.authorization, 'Bearer jevf-fixture-key');
-      const [r] = await rows();
-      assert.deepEqual([r.kind, r.email_id, r.campaign_id, r.window_index, r.windows, r.threshold, r.jev_outcome, r.jev_http_status, r.jev_score, r.jev_model, r.jev_flagged, r.jevf_outcome, r.jevf_http_status, r.jevf_score, r.jevf_model, r.jevf_input_tokens, r.jevf_flagged],
-        ['email', first, null, 0, 1, 0.7, 'ok', 200, 0.01, 'jev-fixture', false, 'ok', 200, 0.1037, 'jevf', 239, false]);
-      assert.ok(r.jev_input_tokens > 0 && r.jev_ms >= 0 && r.jevf_ms >= 0 && /^req_jevf_/.test(r.jevf_request_id) && /^[0-9a-f]{64}$/.test(r.digest) && Math.abs(Date.now() - new Date(r.created_at).getTime()) < 60_000, JSON.stringify(r));
-      assert.equal(line(first).screenDigest, r.digest.slice(0, 32));
-
-      // The same message again has its verdict from the cache: neither is asked and no row is added; its line carries the
-      // start of the digest of the request that judged it.
-      const cached = await post('Receipt 1002', 'Private body 1002'); assert.equal((await dispatch()).sent, 1);
-      assert.deepEqual([...await counts(), line(cached).screenDigest], [2, 1, 1, r.digest.slice(0, 32)]);
-
-      // SES throttles an email's first attempt: its retry is a second dispatch of the same email, and asks neither again.
-      throttle = 1;
-      const retried = await post('Receipt 1003', 'Private body 1003'); assert.equal((await dispatch()).sent, 0);
-      assert.deepEqual([(await db.query('SELECT status,error_code FROM sending_emails WHERE id=$1', [retried])).rows[0].error_code, ...await counts()], ['SES_THROTTLED', 3, 2, 2]);
-      await db.query('UPDATE sending_emails SET scheduled_at=now() WHERE id=$1', [retried]);
-      assert.equal((await dispatch()).sent, 1); assert.deepEqual(await counts(), [3, 2, 2]);
-
-      // What the screen refuses (422) rejects synchronously without queueing; a classifier outage accepts 202 held unscreened, and both record shadow pairs.
-      error(await local('POST', '/v1/emails/send', { from: 'a@shadow.invalid', to: 'private.person@example.invalid', subject: 'Deals', text: 'See SampleMarker deals today' }, 'live', { authorization: `Bearer ${key.secret}` }), 422, 'CONTENT_REJECTED_SPAM');
-      jevDown = true;
-      const heldOutage = ok(await local('POST', '/v1/emails/send', { from: 'a@shadow.invalid', to: 'private.person@example.invalid', subject: 'Receipt 1004', text: 'Private body 1004' }, 'live', { authorization: `Bearer ${key.secret}` }), 202);
-      assert.equal((await db.query('SELECT screened FROM sending_emails WHERE id=$1', [heldOutage.id])).rows[0].screened, false);
-      jevDown = false;
-      await shadowSettled(runtime.db);
-      const latestPairs = (await rows()).slice(-2);
-      const spam = latestPairs[0]!.email_id as string;
-      assert.deepEqual(latestPairs.map(x => [x.jev_outcome, x.jev_http_status, x.jev_score, x.jev_flagged, x.jevf_outcome, x.jevf_score, x.jevf_flagged]),
-        [['ok', 200, 0.99, true, 'ok', 0.1037, false], ['http_503', 503, null, null, 'ok', 0.1037, false]]);
-
-      // A campaign test of several requests: a row per request, all under the test email and its campaign.
-      const paragraphs = (n: number) => Array.from({ length: n }, (_, i) => `<p>Section ${i}: what changed this month in sync, search and sharing, and how to try it from your dashboard.</p>`).join('');
-      const long = await harness.campaign('Long digest', `<h1>Hello {{first_name}}</h1>${paragraphs(150)}<p><a href="https://shadow.invalid/notes">Read the notes</a></p>`, ['Ana', 'Ben', 'Ana', 'Ben', 'Ana'].map(first_name => ({ first_name })));
-      let before = await counts();
-      const tested = ok(await local('POST', `/v1/campaigns/${long.id}/test`, { to: 'me@shadow.invalid', data: {} }), 202); assert.equal((await dispatch()).sent, 1);
-      const windows = sent.jev.length - before[0]!, testRows = (await rows()).filter(x => x.kind === 'campaign_test');
-      assert.ok(windows >= 2, `${windows} requests`); assert.deepEqual([sent.jevf.length - before[1]!, testRows.length], [windows, windows]);
-      assert.ok(testRows.every(x => x.email_id === tested.id && x.campaign_id === long.id && x.windows === windows && x.digest === testRows[0]!.digest));
-      assert.deepEqual(testRows.map(x => x.window_index).sort((a, b) => a - b), Array.from({ length: windows }, (_, i) => i));
-
-      // The campaign itself: its own copy and one per distinct name, each of several requests. A row per request of each copy,
-      // under the campaign and the copy's key, however many recipients share it; dispatch then asks nothing.
-      before = await counts();
-      assert.equal((await harness.send(long)).delivery.expanded, 5);
-      const copies = (await db.query('SELECT copy_hash,requests FROM sending_campaign_screens WHERE campaign_id=$1', [long.id])).rows, copyRows = (await rows()).filter(x => x.kind === 'campaign_copy');
-      assert.equal(copies.length, 3); assert.ok(copies.every(c => c.requests >= 2));
-      assert.deepEqual([sent.jev.length - before[0]!, sent.jevf.length - before[1]!, copyRows.length], Array(3).fill(copies.reduce((n, c) => n + c.requests, 0)));
-      assert.ok(copyRows.every(x => x.campaign_id === long.id && x.email_id === null && x.workspace_id === wid));
-      for (const copy of copies) assert.deepEqual(copyRows.filter(x => x.digest === copy.copy_hash).map(x => [x.window_index, x.windows]).sort((a, b) => a[0] - b[0]), Array.from({ length: copy.requests }, (_, i) => [i, copy.requests]));
-      before = await counts(); assert.equal((await dispatch()).sent, 5); assert.deepEqual(await counts(), before);
-      // The second classifier's requests are the screen's, one for one, in every case above.
-      assert.deepEqual(sent.jevf.map(x => x.body).sort(), sent.jev.slice(1).map(x => x.replace('{"model":"fixture"', '{"model":"jevf"')).sort());
-
-      // A pair is written once: its batch written again, or again beside another, leaves it as it was.
-      const all = await rows(), again = (id: string) => ({ pair_id: id, at: Date.now(), workspace_id: wid, kind: 'email', digest: 'again', window_index: 0, windows: 1, jev_outcome: 'ok', jevf_outcome: 'timeout' });
-      assert.equal(new Set(all.map(x => x.pair_id)).size, all.length);
-      await writeComparisons(runtime.db, [again(r.pair_id), again(all.at(-1)!.pair_id)]); await writeComparisons(runtime.db, [again(r.pair_id)]);
-      assert.deepEqual((await rows()).map(x => [x.pair_id, x.digest, x.jevf_outcome]), all.map(x => [x.pair_id, x.digest, x.jevf_outcome]));
-
-      // The operator's comparison, from the table alone: only for operators, and absent from the public API document.
-      error(await local('GET', '/v1/operator/screen-comparison'), 403, 'OPERATOR_REQUIRED');
-      await (await import('./scripts/set-operator.js')).setOperator(db, [AUTH_SUBJECT, 'operator:read', '--reason', 'Synthetic comparison reader']);
-      const report = ok(await local('GET', `/v1/operator/screen-comparison?since=${encodeURIComponent(started)}`));
-      const n = (test: (x: Json) => boolean) => all.filter(test).length, both = (x: Json) => x.jev_flagged !== null && x.jevf_flagged !== null;
-      assert.deepEqual(report.counts, { pairs: all.length, digests: new Set(all.map(x => x.digest)).size, email: 4, campaignTest: windows, campaignCopy: copyRows.length, jevAnswered: all.length - 1, jevfAnswered: all.length, bothAnswered: all.length - 1 });
-      assert.deepEqual(report.coverage, { called: all.length, answered: all.length, refusedTooLarge: 0, skippedBreaker: 0, skippedRateLimited: 0, skippedBacklog: 0, lost: 0, answeredShare: 1 });
-      assert.deepEqual(report.outcomes, { jev: { ok: all.length - 1, http_503: 1 }, jevf: { ok: all.length } });
-      // They decide differently both ways: the screen alone refuses SampleMarker, the second classifier alone the copy that greets Ben.
-      const onlyJevf = n(x => x.jev_flagged === false && x.jevf_flagged === true); assert.ok(onlyJevf >= 1);
-      assert.deepEqual(report.agreement.requests, { compared: all.length - 1, bothFlag: 0, bothPass: all.length - 2 - onlyJevf, jevFlagJevfPass: 1, jevPassJevfFlag: onlyJevf });
-      assert.deepEqual(report.agreement.messages, { compared: 3 + 1 + 3, bothFlag: 0, bothPass: 5, jevFlagJevfPass: 1, jevPassJevfFlag: 1 });
-      assert.deepEqual(report.agreement.threshold, { min: 0.7, max: 0.7 });
-      assert.deepEqual(report.disagreements.map((d: Json) => [d.pairId, d.kind, d.emailId, d.campaignId, d.digest, d.window, d.jevScore, d.jevfScore, d.threshold]).sort(),
-        all.filter(x => both(x) && x.jev_flagged !== x.jevf_flagged).map(x => [x.pair_id, x.kind, x.email_id, x.campaign_id, x.digest, x.window_index, x.jev_score, x.jevf_score, 0.7]).sort());
-      assert.deepEqual(report.disagreements.map((d: Json) => [d.kind, d.emailId ?? d.campaignId, d.jevScore, d.jevfScore]).filter((d: unknown[], i: number, list: unknown[][]) => list.findIndex(o => String(o) === String(d)) === i).sort(), [['campaign_copy', long.id, 0.01, 0.61], ['email', spam, 0.99, 0.1037]]);
-      assert.equal(report.scoreDifference.histogram.reduce((sum: number, step: Json) => sum + step.count, 0), all.length - 1);
-      assert.ok(report.scoreDifference.meanAbsolute > 0 && report.scoreDifference.p99Absolute >= report.scoreDifference.p50Absolute);
-      assert.deepEqual([report.latencyMs.jev.requests, report.latencyMs.jevf.requests], [all.length, all.length]);
-      assert.ok([report.latencyMs.jev, report.latencyMs.jevf].every(q => q.p50 >= 0 && q.p95 >= q.p50 && q.p99 >= q.p95));
-      assert.deepEqual(report.tokens.jevf, { reported: all.length, total: 239 * all.length, mean: 239, max: 239 });
-      assert.deepEqual([report.tokens.jev.reported, report.tokens.jev.max, report.tokens.jevOver4096], [all.length - 1, Math.max(...all.map(x => x.jev_input_tokens ?? 0)), n(x => x.jev_input_tokens > 4096)]);
-      assert.equal(report.hourly.reduce((sum: number, hour: Json) => sum + hour.pairs, 0), all.length);
-      assert.deepEqual(report.hourly.reduce((sum: number[], hour: Json) => [sum[0]! + hour.jev.errors, sum[1]! + hour.jevf.calls, sum[2]! + hour.jevf.errors + hour.jevf.timeouts + hour.jevf.rateLimited + hour.jevf.skipped], [0, 0, 0]), [1, all.length, 0]);
-      assert.equal(report.configured, true); assert.equal(n(both), all.length - 1);
-      assert.equal(ok(await local('GET', `/v1/operator/screen-comparison?since=${encodeURIComponent(new Date(Date.now() + 60_000).toISOString())}`)).counts.pairs, 0);
-      assert.ok([400, 422].includes((await local('GET', '/v1/operator/screen-comparison?since=yesterday')).status));
-      assert.ok(!JSON.stringify(ok(await local('GET', '/openapi.json'))).includes('screen-comparison'));
-
-      // Kept 90 days by the hourly retention.
-      await db.query(`INSERT INTO screen_comparisons(created_at,pair_id,kind,digest,window_index,windows,jev_outcome,jevf_outcome,workspace_id)
-        VALUES (now()-interval '91 days','old-'||$1,'email','d',0,1,'ok','ok',$1),(now()-interval '89 days','recent-'||$1,'email','d',0,1,'ok','ok',$1)`, [wid]);
-      await (await import('./src/core/maintenance.js')).cleanup(runtime);
-      assert.deepEqual((await rows()).map(x => x.pair_id).filter(id => id.endsWith(wid)), [`recent-${wid}`]); assert.equal((await rows()).length, all.length + 1);
-
-      // Rows, lines and the report hold IDs, digests, scores and codes: never the text, an address or a key.
-      const written = JSON.stringify([await rows(), report, logs.filter(l => /^(SCREEN_|DISPATCH_EMAIL|CONTENT_SCREEN)/.test(String(l.code)))]);
-      for (const secret of ['Private body', 'Receipt 100', 'private.person', 'a@shadow', 'Section 3', 'SampleMarker', 'jevf-fixture-key', 'Hello Ben']) assert.ok(!written.includes(secret), secret);
+  test('hosted screen: an inbound forward with no classifier is queued held, not refused, and the sweep sends it once JevF answers', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => t.test('classifier', async t => {
+      const acct = '112223330046', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'forward.invalid');
+      const { lockSendScope } = await import('./src/sending/scope.js'), { queueMailboxEmail } = await import('./src/sending/front-door.js');
+      const { screenHeldMail } = await import('./src/sending/held-screen.js'), { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
+      const screen = runtime.config.screen; runtime.config.screen = undefined;
+      // The real mailbox send a forward's rule makes: its own key, the forwarded body and loop header, screen: true.
+      const queued = await queueMailboxEmail(runtime, runtime.db, await lockSendScope(runtime.db, wid), { workspaceId: wid, keyId: 'forward:fixture', permissions: ['send'], domains: [] }, {
+        from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
+        subject: 'Fwd: Receipt', text: 'Forwarded body', attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }], screen: true,
+      }, null);
+      // Dispatch rechecks the forward's confirmed endpoint and the original inbound message at claim time.
+      await db.query("INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified) VALUES('fixture',$1,'forward','fixture','synthetic-target','[]',true)", [wid]);
+      await db.query("INSERT INTO mail_threads(id,workspace_id) VALUES('forward-thread',$1)", [wid]);
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,thread_id,direction,verdicts) VALUES('forward-original',$1,'forward-thread','inbound','{"dmarc":"PASS"}')`, [wid]);
+      await db.query("INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,email_id) VALUES($1,'forward-original','fixture',$2)", [wid, queued.emailId]);
+      const row = async () => (await db.query('SELECT screened,status FROM sending_emails WHERE id=$1', [queued.emailId])).rows[0];
+      assert.deepEqual(await row(), { screened: false, status: 'queued' }, 'A forward waits held rather than spending its delivery retries.');
+      const dispatch = () => runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 });
+      assert.equal((await dispatch()).sent, 0);
+      assert.equal(delivered.has('reader@example.net'), false);
+      runtime.config.screen = screen;
+      assert.equal((await screenHeldMail(runtime)).passed, 1);
+      assert.equal((await dispatch()).sent, 1);
+      assert.equal(delivered.has('reader@example.net'), true);
+      assert.equal((await row()).screened, true);
     }));
   });
-
-  test('second classifier slow, down, rate limited, answering garbage or hanging past its deadline: the same mail goes out under the same verdicts and no later, nothing is retried, and what became of each repeat is kept', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifiers', async t => {
-      const [{ enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }, { drizzle }, { runDispatcher }, { initialGate }, { SESv2Client, GetAccountCommand }] = await Promise.all([import('./src/screening/shadow.js'), import('drizzle-orm/node-postgres'), import('./src/sending/dispatcher.js'), import('./src/sending/quota.js'), import('@aws-sdk/client-sesv2')]);
-      const acct = '112223330022', { wid } = await hostedScreenFixture(t, runtime, db, acct, 'unmoved.invalid');
-      // As on Cloudflare: the run puts its requests on the second classifier's queue and the queue's consumer asks, on
-      // connections of its own (the fixture's one connection is a transaction in use). Its rows are committed, and
-      // removed when the test ends.
-      const writer = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 3 }), store = { write: (rows: Json[]) => writeComparisons(drizzle(writer), rows), written: (ids: string[]) => writtenComparisons(drizzle(writer), ids) };
-      cleanup(t, async () => { await writer.query('DELETE FROM screen_comparisons WHERE workspace_id=$1', [wid]).catch(() => undefined); await writer.end(); });
-      type Mode = 'off' | 'ok' | 'slow' | 'down' | '429' | 'garbage' | 'hang' | 'held';
-      let mode: Mode = 'off', letGo: (() => void)[] = [];
-      const sent = twoClassifiers(async init => {
-        const aborted = new Promise<never>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
-        aborted.catch(() => undefined);
-        if (mode === 'hang') return aborted;
-        if (mode === 'held') await Promise.race([new Promise<void>(resolve => { letGo.push(resolve); }), aborted]); // Answers when the test lets it.
-        if (mode === 'down') throw new TypeError('fetch failed');
-        if (mode === '429') return new Response('{"error":"rate limited"}', { status: 429, headers: { 'retry-after': '2', 'x-request-id': 'req_jevf_429' } });
-        if (mode === 'garbage') return new Response('<html>502 Bad Gateway</html>');
-        if (mode === 'slow') await Promise.race([new Promise(resolve => setTimeout(resolve, 700)), aborted]);
-        return jevfAnswers(0.1037);
-      });
-      const ses: string[] = [];
-      (SESv2Client.prototype.send as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (cmd: { input: unknown }) => {
-        if (cmd instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 10000, Max24HourSend: 1000000, SentLast24Hours: 0 } };
-        ses.push(JSON.stringify(cmd.input)); return { MessageId: randomUUID() };
-      });
-      const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-      const key = ok(await local('POST', '/v1/api-keys', { name: 'unmoved', permissions: ['send', 'read'] }), 201);
-      const long = Array.from({ length: 160 }, (_, i) => `Line ${i}: your order, its items and where each one is on its way to you.`).join('\n');
-      // Each use has a queue and a model of its own: the pause and the breaker are kept per endpoint and model.
-      let queued: ReturnType<typeof jevfQueue> | undefined, sending: Promise<void> = Promise.resolve(), tags = 0, uses = 0;
-      const use = (next: Mode) => {
-        mode = next; queued = undefined; runtime.config.shadow = undefined; runtime.shadow = undefined;
-        if (next === 'off') return;
-        const settings = runtime.config.shadow = shadowSettings(next === 'held' ? 30_000 : 1000, `jevf-${++uses}`), made = queued = jevfQueue(messages => consumeShadow(settings, store, messages));
-        runtime.shadow = items => { sending = enqueueShadow(made.queue, items); };
-      };
-      const consumed = async () => { await sending; await queued!.settled(); };
-      // One round: twelve emails (one the screen refuses, one of several requests) and one dispatch run. What it returns is
-      // everything a sender or SES could see, with the round's tag and email IDs taken out.
-      const round = async () => {
-        const tag = `T${String(++tags).padStart(4, '0')}`, ids: string[] = [], acceptCodes: (string | null)[] = [], from = { jev: sent.jev.length, jevf: sent.jevf.length, ses: ses.length };
-        await db.query('UPDATE hosted_burst_windows SET used=0 WHERE workspace_id=$1', [wid]); // Every round has the workspace's whole minute allowance.
-        const beforeRows = (await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n as number;
-        for (let i = 0; i < 12; i++) {
-          const reply = await local('POST', '/v1/emails/send', { from: 'a@unmoved.invalid', to: 'private.person@example.invalid', subject: `Receipt ${tag}-${i}`,
-            text: i === 3 ? `See SampleMarker deals ${tag}` : i === 7 ? `Order ${tag}\n${long}` : `Private body ${tag}-${i}` }, 'live', { authorization: `Bearer ${key.secret}` });
-          if (i === 3) { error(reply, 422, 'CONTENT_REJECTED_SPAM'); acceptCodes.push('CONTENT_REJECTED_SPAM'); }
-          else { ids.push(ok(reply, 202).id); acceptCodes.push(null); }
-        }
-        const began = Date.now(), report = await runDispatcher(runtime, { region: REGION, accountId: acct, batchSize: 24, lanes: 1, gate: initialGate() }), ms = Date.now() - began;
-        const plain = (text: string) => ids.reduce((out, id, i) => out.replaceAll(id, `email-${i}`), text).replaceAll(tag, 'TAG');
-        const outcome = (await db.query('SELECT status,error_code FROM sending_emails WHERE id=ANY($1) ORDER BY array_position($1,id)', [ids])).rows.map(x => [x.status, x.error_code]);
-        const events = (await db.query(`SELECT array_position($1,email_id) AS email,type,data->'screen' AS screen,data->>'code' AS code FROM sending_email_events WHERE email_id=ANY($1) ORDER BY 1,2,3,4`, [ids])).rows;
-        return { ids, beforeRows, ms, from: from.jevf, jevf: sent.jevf.length - from.jevf, seen: { sent: report.sent, acceptCodes, outcome, events, jev: sent.jev.slice(from.jev).map(plain).sort(), ses: ses.slice(from.ses).map(plain).sort() } };
-      };
-      const kept = async (_ids: string[], offset = 0) => (await db.query('SELECT pair_id,email_id,window_index,windows,jev_outcome,jev_score,jevf_outcome,jevf_ms,jevf_http_status,jevf_request_id FROM screen_comparisons WHERE workspace_id=$1 ORDER BY created_at,id OFFSET $2', [wid, offset])).rows as Json[];
-      const tally = (rows: Json[]) => rows.reduce((counts: Record<string, number>, row) => ({ ...counts, [row.jevf_outcome]: (counts[row.jevf_outcome] ?? 0) + 1 }), {});
-
-      // Without the second classifier: the baseline. Eleven emails of one request and one of several; eleven go out, one rejected at accept.
-      use('off');
-      const baseline = await round(), requests = baseline.seen.jev.length;
-      assert.deepEqual([baseline.seen.sent, baseline.seen.ses.length, baseline.jevf, requests > 12], [11, 11, 0, true]);
-      assert.equal(baseline.seen.acceptCodes[3], 'CONTENT_REJECTED_SPAM');
-      assert.deepEqual((await round()).seen, baseline.seen, 'Two rounds without it are the same but for their tag and IDs.');
-      assert.equal((await writer.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
-
-      // However the second classifier behaves, the round is the same, byte for byte: the screen's requests, what SES is sent,
-      // every email's outcome and events. Each of the screen's requests still gets its row, once.
-      const expected: Record<Exclude<Mode, 'off' | 'held'>, (counts: Record<string, number>, calls: number) => boolean> = {
-        ok: (c, calls) => c.ok === requests && calls === requests,
-        slow: (c, calls) => c.ok === requests && calls === requests,
-        // Five failures in a row open the breaker; the calls already out by then end too. The rest are skipped.
-        down: (c, calls) => c.network >= 5 && c.network <= 12 && c.network === calls && c.skipped_breaker === requests - calls,
-        garbage: (c, calls) => c.invalid >= 5 && c.invalid <= 12 && c.invalid === calls && c.skipped_breaker === requests - calls,
-        hang: (c, calls) => c.timeout >= 5 && c.timeout <= 12 && c.timeout === calls && c.skipped_breaker === requests - calls,
-        // The first 429 pauses everything for its Retry-After: only the calls already in flight (1..8) were asked.
-        '429': (c, calls) => c.rate_limited >= 1 && c.rate_limited <= 8 && c.rate_limited === calls && c.skipped_rate_limited === requests - calls,
-      };
-      for (const next of ['ok', 'slow', 'down', 'garbage', '429', 'hang'] as const) {
-        use(next);
-        const now = await round();
-        assert.deepEqual(now.seen, baseline.seen, `${next}: the round is unchanged`);
-        await consumed();
-        const rows = await kept(now.ids, now.beforeRows), calls = sent.jevf.length - now.from;
-        assert.equal(queued!.dropped, 0); assert.ok(queued!.sends.flat().length === requests && queued!.sends.flat().every(message => message.contentType === 'text'), 'a message per request');
-        assert.equal(rows.length, requests, `${next}: a row per request of the screen`); assert.equal(new Set(rows.map(row => row.pair_id)).size, requests);
-        assert.ok(rows.every(row => row.jev_outcome === 'ok' && typeof row.jev_score === 'number'));
-        assert.ok(expected[next](tally(rows), calls), `${next}: ${JSON.stringify(tally(rows))} after ${calls} calls`);
-        if (next === 'slow') assert.ok(rows.every(row => row.jevf_ms >= 650), 'It may take longer than the screen\'s own 500 ms deadline.');
-        if (next === 'hang') assert.ok(rows.filter(row => row.jevf_outcome === 'timeout').every(row => row.jevf_ms >= 950 && row.jevf_ms < 4000));
-        if (next === '429') assert.ok(rows.filter(row => row.jevf_outcome === 'rate_limited').every(row => row.jevf_http_status === 429 && row.jevf_request_id === 'req_jevf_429'));
-        // Nothing is retried: the calls made by now are all there will be.
-        const asked = sent.jevf.length; await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(sent.jevf.length, asked); assert.equal((await kept(now.ids, now.beforeRows)).length, requests);
-      }
-      const breaker = logs.filter(l => l.code === 'SCREEN_SHADOW_BREAKER').map(l => l.state);
-      assert.deepEqual(breaker, ['opened', 'opened', 'opened'], 'down, garbage and hang each opened the breaker');
-      assert.equal(logs.filter(l => l.code === 'SCREEN_SHADOW_RATE_LIMITED').length, 1); assert.equal(logs.filter(l => l.code === 'SCREEN_SHADOW_TIMEOUT').length, 1);
-
-      // No later: a dispatch run while the second classifier's calls from the run before are still out takes what a run
-      // without it takes. (A call starts only when its own run has ended, so the run after is the one it could delay.)
-      // The calls are held until the run has been timed, then answered.
-      const timed = { off: [] as number[], hanging: [] as number[] };
-      // The hanging-call deadline was exercised above. For this ordering check only, drive the held
-      // requests by the release below: descheduling the test must not expire a primed request mid-round.
-      const deadline = AbortSignal.timeout.bind(AbortSignal);
-      t.mock.method(AbortSignal, 'timeout', (ms: number) => mode === 'held' && ms === 30_000 ? new AbortController().signal : deadline(ms));
-      // Each is the second of two rounds, and the two take turns going first.
-      for (let i = 0; i < 4; i++) for (const arm of i % 2 ? ['hanging', 'off'] as const : ['off', 'hanging'] as const) {
-        if (arm === 'off') { use('off'); await round(); const without = await round(); timed.off.push(without.ms); assert.deepEqual(without.seen, baseline.seen); continue; }
-        use('held'); const primed = await round();
-        assert.ok(primed.jevf >= 2 && primed.jevf <= 8, `shadow calls are out (${primed.jevf})`);
-        const heldOut = primed.jevf;
-        const during = await round(); timed.hanging.push(during.ms);
-        assert.deepEqual(during.seen, baseline.seen); assert.deepEqual([(await kept(primed.ids, primed.beforeRows)).length, letGo.length], [0, heldOut], 'They were still out when the run ended.');
-        // Let go, they and the requests behind them are answered as they come.
-        const free = setInterval(() => { for (const answer of letGo.splice(0)) answer(); }, 5);
-        try { await consumed(); } finally { clearInterval(free); }
-        assert.equal((await kept([...primed.ids, ...during.ids], primed.beforeRows)).length, 2 * requests);
-      }
-      const median = (values: number[]) => { const sorted = [...values].sort((a, b) => a - b); return (sorted[1]! + sorted[2]!) / 2; };
-      t.diagnostic(`dispatch run of 12 emails, straight after another: without the second classifier ${timed.off.join(', ')} ms; with eight of its calls from the run before still out ${timed.hanging.join(', ')} ms`);
-      assert.ok(median(timed.hanging) < median(timed.off) + 500, `without ${timed.off} ms, with ${timed.hanging} ms`);
-      const written = JSON.stringify([(await writer.query('SELECT to_jsonb(c) AS c FROM screen_comparisons c WHERE workspace_id=$1', [wid])).rows, logs.filter(l => String(l.code).startsWith('SCREEN_'))]);
-      for (const secret of ['Private body', 'Receipt T', 'private.person', 'a@unmoved', 'SampleMarker', 'jevf-fixture-key', 'your order']) assert.ok(!written.includes(secret), secret);
-    }));
-  });
-
   test('second classifier breaker: failures in a row open it, nothing is asked while it is open, one probe closes it or opens it for twice as long; a 429 pauses for its Retry-After; a refusal of an over-long request is an answer; one line per failure class', async t => {
     const { ShadowRunner } = await import('./src/screening/shadow.js');
     const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
@@ -40058,7 +39796,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     let calls = 0; const asked: string[] = [];
     t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init: RequestInit) => { calls++; assert.equal(String(url), JEVF_URL); asked.push(String(init.body)); return jevfAnswers(0.2); });
     const env = (key?: string) => ({ PUBLIC_URL: 'https://dev.bane.mx', BANE_ROOT_SECRET: 's'.repeat(32), MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'false',
-      WORK_QUEUE_NAME: 'bane-dev-work', FEEDBACK_QUEUE_NAME: 'bane-dev-feedback', JEVF_QUEUE_NAME: 'fixture-jevf', JEV_SCREEN_PRIMARY: 'jev', TYPESAFE_API_KEY: 'jev-fixture-key', ...(key ? { JEVF_API_KEY: key, JEVF_ENDPOINT: JEVF_URL } : {}),
+      WORK_QUEUE_NAME: 'bane-dev-work', FEEDBACK_QUEUE_NAME: 'bane-dev-feedback', JEVF_QUEUE_NAME: 'fixture-jevf', JEVF_ENDPOINT: JEVF_URL, ...(key ? { JEVF_API_KEY: key } : {}),
       HYPERDRIVE: { connectionString: FIXTURE_DATABASE_URL }, ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} }, WAKE_QUEUE: { async send() {} },
       FEEDBACK_QUEUE: { async send() {}, async sendBatch() {} }, JEVF_QUEUE: { async sendBatch() {} }, ADMISSION: { async limit() { return { success: true }; } } });
     let made = 0;
@@ -40085,58 +39823,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual([calls, again.state, (await stored()).map(row => row.jevf_outcome)], [3, { acked: 1, retried: 0 }, ['ok', 'ok', 'ok', 'lost']]);
   });
 
-  test('second classifier on Cloudflare: a job drain that screened acknowledges its work-queue batch while the send to the second classifier\'s queue is still pending, kept alive by waitUntil', async t => {
-    // Node has no Workers host; provide only the base classes worker.ts extends.
-    const { registerHooks } = await import('node:module');
-    const hook = registerHooks({ resolve(specifier, context, next) {
-      return specifier === 'cloudflare:workers' ? { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' } : next(specifier, context);
-    } });
-    const worker = (await import('./src/worker.js').finally(() => hook.deregister())).default as unknown as { queue(batch: unknown, env: unknown, ctx?: unknown): Promise<void> };
-    const [{ jobHandlers }, { screenWindow }] = await Promise.all([import('./src/sending/jobs.js'), import('./src/screening/classifier.js')]);
-    // The Worker's own jobs table, so its drain claims this test's job and nothing else; every other table is the fixture database's.
-    const db = new pg.Client({ connectionString: FIXTURE_DATABASE_URL }); await db.connect();
-    const wid = unique('jevf-drain-workspace'), schema = `jevf_drain_${randomUUID().replaceAll('-', '').slice(0, 12)}`, type = 'campaign.shadowFixture';
-    cleanup(t, async () => { release(); delete jobHandlers[type]; await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined); await db.query('DELETE FROM content_screen_calls WHERE workspace_id=$1', [wid]).catch(() => undefined);
-      await db.query('DELETE FROM ses_installation_settings WHERE workspace_id=$1', [wid]).catch(() => undefined); await db.end(); });
-    await (await import('./src/ses/region-state.js')).ensureRegionSettings((await import('drizzle-orm/node-postgres')).drizzle(db), { workspaceId: wid, regions: ['us-east-2'] });
-    await db.query(`CREATE SCHEMA ${schema}; CREATE TABLE ${schema}.jobs (LIKE public.jobs INCLUDING ALL); CREATE TABLE ${schema}.job_schedule (LIKE public.job_schedule INCLUDING ALL)`);
-    const scoped = new URL(FIXTURE_DATABASE_URL!); scoped.searchParams.set('options', `-c search_path=${schema},public`);
-    const logs: Json[] = []; for (const level of ['warn', 'info', 'error'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-    // A campaign job that makes one request of the content screen, as a campaign's screen does for each copy.
-    const state = { email: { from: 'news@example.invalid', kind: 'marketing', subject: 'Private subject', body: 'Private body' }, signals: { recipients: 1 } };
-    let screened = 0;
-    jobHandlers[type] = async runtime => { await screenWindow(runtime, { requests: [state] }, 0, { workspaceId: wid, campaignId: 'cmp_fixture', kind: 'marketing', required: true }, 'c'.repeat(64)); screened++; };
-    t.mock.method(globalThis, 'fetch', async () => Response.json({ model: 'jev-fixture', answers: { harm: { noul: 0.01 } } }));
-    // The second classifier's queue takes the send and does not answer until released.
-    const sends: { body: string }[][] = [], waited: Promise<unknown>[] = [];
-    let release!: () => void, settled = false;
-    const pending = new Promise<void>(resolve => { release = resolve; });
-    const env = { PUBLIC_URL: 'https://dev.bane.mx', BANE_ROOT_SECRET: 's'.repeat(32), MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'false',
-      WORK_QUEUE_NAME: 'bane-dev-work', FEEDBACK_QUEUE_NAME: 'bane-dev-feedback', JEVF_QUEUE_NAME: 'fixture-jevf', JEV_SCREEN_PRIMARY: 'jev', TYPESAFE_API_KEY: 'jev-fixture-key', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: JEVF_URL,
-      HYPERDRIVE: { connectionString: scoped.href }, ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} }, WAKE_QUEUE: { async send() {} },
-      FEEDBACK_QUEUE: { async send() {}, async sendBatch() {} }, ADMISSION: { async limit() { return { success: true }; } },
-      JEVF_QUEUE: { sendBatch: (messages: { body: string }[]) => { sends.push(messages); return pending; } } };
-    const ctx = { waitUntil(promise: Promise<unknown>) { waited.push(promise); void promise.then(() => { settled = true; }); } };
-    const drain = async (context?: unknown) => {
-      await db.query(`INSERT INTO ${schema}.jobs(id,workspace_id,type,payload,available_at) VALUES($1,$2,$3,'{}'::jsonb,now())`, [`job_${randomUUID()}`, wid, type]);
-      const state = { acked: 0, retried: 0 }, began = Date.now();
-      const done = worker.queue({ queue: 'bane-dev-work', messages: [], ackAll() { state.acked++; }, retryAll() { state.retried++; } }, env, context).then(() => 'returned' as const);
-      return { state, outcome: await Promise.race([done, new Promise<'waiting'>(resolve => setTimeout(() => resolve('waiting'), 5000))]), ms: Date.now() - began, done };
-    };
-    // The handler also flushes this process's health counters under waitUntil when they are due (src/operator/health/counters.ts):
-    // started over here, they are not, so the only thing it gives waitUntil is the send, and nothing is written for health.
-    (await import('./src/operator/health/counters.js')).resetCounters();
-    // The drain ran the job, the job's request was put on the queue, and the batch is acknowledged with that send still out.
-    const first = await drain(ctx);
-    assert.deepEqual([first.outcome, first.state, screened, sends.length, sends[0]?.length, settled], ['returned', { acked: 1, retried: 0 }, 1, 1, 1, false], `after ${first.ms} ms: ${JSON.stringify(logs.filter(l => l.level !== 'info' || l.code === 'JOB_DRAIN'))}`);
-    assert.equal(waited.length, 1, 'The send was given to waitUntil, once.');
-    assert.equal((await db.query(`SELECT status FROM ${schema}.jobs`)).rows.map(row => row.status).join(), 'completed');
-    assert.deepEqual(JSON.parse(sends[0]![0]!.body).request, { state, questions: JSON.parse(sends[0]![0]!.body).request.questions });
-    // Released, the promise waitUntil holds settles: nothing else was waiting on it.
-    release(); await Promise.all(waited); assert.equal(settled, true);
-    assert.ok(!logs.some(l => l.code === 'SCREEN_SHADOW_HANDOFF_FAILED'));
+  test('screen comparisons: the historical table still reads as written, and retention keeps its rows for 90 days', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const wid = runtime.config.workspaceId, digest = 'd'.repeat(64);
+      runtime.config.multiTenant = true;
+      // The reader is an operator's, not a dashboard session's.
+      error(await local('GET', '/v1/operator/screen-comparison'), 403, 'OPERATOR_REQUIRED');
+      await (await import('./scripts/set-operator.js')).setOperator(db, [AUTH_SUBJECT, 'operator:read', '--reason', 'Synthetic comparison reader']);
+      await db.query(`INSERT INTO screen_comparisons(created_at,pair_id,kind,digest,window_index,windows,threshold,jev_outcome,jev_score,jev_model,jev_flagged,jevf_outcome,jevf_score,jevf_model,jevf_flagged,jevf_input_tokens,jevf_ms,workspace_id,email_id)
+        VALUES (now()-interval '1 second','legacy-pair','email',$1,0,1,0.7,'ok',0.01,'jev-fixture',false,'ok',0.9,'jevf',true,239,5,$2,'email_legacy')`, [digest, wid]);
+      const report = ok(await local('GET', `/v1/operator/screen-comparison?since=${encodeURIComponent(new Date(Date.now() - 86_400_000).toISOString())}`));
+      assert.deepEqual([report.configured, report.counts.pairs, report.counts.bothAnswered, report.agreement.requests, report.agreement.threshold],
+        [false, 1, 1, { compared: 1, bothFlag: 0, bothPass: 0, jevFlagJevfPass: 0, jevPassJevfFlag: 1 }, { min: 0.7, max: 0.7 }]);
+      assert.deepEqual(report.disagreements.map((d: Json) => [d.pairId, d.jevScore, d.jevfScore, d.threshold]), [['legacy-pair', 0.01, 0.9, 0.7]]);
+      assert.deepEqual(report.tokens.jevf, { reported: 1, total: 239, mean: 239, max: 239 });
+      assert.deepEqual([report.coverage.answeredShare, report.latencyMs.jevf.requests], [1, 1]);
+      assert.ok(!JSON.stringify(report).includes('Private'));
+      await db.query(`INSERT INTO screen_comparisons(created_at,pair_id,kind,digest,window_index,windows,jev_outcome,jevf_outcome,workspace_id)
+        VALUES (now()-interval '91 days','old-'||$1,'email','d',0,1,'ok','ok',$1),(now()-interval '89 days','recent-'||$1,'email','d',0,1,'ok','ok',$1)`, [wid]);
+      await (await import('./src/core/maintenance.js')).cleanup(runtime);
+      assert.deepEqual((await db.query('SELECT pair_id FROM screen_comparisons WHERE workspace_id=$1 ORDER BY pair_id', [wid])).rows.map((r: Json) => r.pair_id).filter((id: string) => id === 'old-' + wid || id === 'recent-' + wid), ['recent-' + wid]);
+      assert.equal(ok(await local('GET', `/v1/operator/screen-comparison?since=${encodeURIComponent(new Date(Date.now() + 60_000).toISOString())}`)).counts.pairs, 0);
+      assert.ok([400, 422].includes((await local('GET', '/v1/operator/screen-comparison?since=yesterday')).status));
+      assert.ok(!JSON.stringify(ok(await local('GET', '/openapi.json'))).includes('screen-comparison'));
+    });
   });
-
   test('hosted campaign copy keys: the customer copy byte for byte, with only the unsubscribe slots Nightmail generates set for a placeholder', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => t.test('classifier', async t => {
       await hostedScreenFixture(t, runtime, db, '112223330015', 'keyed.invalid');
@@ -40170,7 +39881,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const bad of [`https://evil.invalid/unsubscribe/u_${token}`, `${origin}.evil.invalid/unsubscribe/u_${token}`, `${origin}/unsubscribe/u_${token.slice(1)}`, `${origin}/unsubscribe/u_${token.toUpperCase()}`,
         `${origin}/unsubscribe/u_${token.slice(1)}g`, `${origin}/unsubscribe/u_${token}/x`, `${origin}/unsubscribe/u_${token}?next=x`, `${origin}/x/unsubscribe/u_${token}`, 'not-a-generated-url', ''])
         assert.throws(() => withUnsubscribe(runtime, customer(), bad), (e: { code?: string }) => e.code === 'UNSUBSCRIBE_LINK_INVALID', bad);
-      runtime.config.screen!.jev = { ...runtime.config.screen!.jev, model: 'fixture-next' };
+      runtime.config.screen!.jevf = { ...runtime.config.screen!.jevf, model: 'fixture-next' };
       assert.notEqual(await key(), base, 'Another model: another key.');
     }));
   });
@@ -53958,9 +53669,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const source = (fn: string) => `export default function route(email,ctx){\n  const r = ${fn}(email, { refund: "Is the sender asking for a refund?", urgent: { prompt: "Does this need a reply today?", type: "boolean", threshold: 0.8 } })\n  if (r.refund >= 0.7) label("refund")\n  if (r.urgent) endpoints["support-hook"]({ subject: "urgent" })\n}`;
         const { compileRitual } = await import('./src/rituals/engine.js');
         assert.deepEqual(compileRitual(source('omens')), compileRitual(source('decisions')), 'one compiled plan');
-        runtime.config.screen = { primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7 } };
+        runtime.config.screen = { mode: 'reject', jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };
         // The AI answers e0 and e1 in the order of the sorted questions: the reply-today one, then the refund one.
-        const stub = it.mock.method(globalThis, 'fetch', async () => Response.json({ answers: { e0: { noul: 0.95 }, e1: { noul: 0.9 } } }));
+        const stub = it.mock.method(globalThis, 'fetch', async () => Response.json({ answers: { e0: { type: 'noul', noul: 0.95 }, e1: { type: 'noul', noul: 0.9 } } }));
         try {
           const outcome = async (fn: string) => {
             await call('PUT', path, { rules: [{ key: 'asks', source: source(fn) }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
@@ -54043,7 +53754,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // The tests below write the config with the keys from before the rename (rituals, ritual, omens(…)), which the rule
       // operations still accept.
       await t.test('rituals: opt-in unions Jev questions, replays recorded scores and lets scripts choose the action',async it=>{
-        const path='/v1/rules',prior=runtime.config.screen;runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7 } };let calls=0;
+        const path='/v1/rules',prior=runtime.config.screen;runtime.config.screen={ mode: 'reject', jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };let calls=0;
         const questions=(start:number,count:number)=>Array.from({length:count},(_,i)=>`q${start+i}:"question ${start+i}?"`).join(',');
         const opt={attachments:[{ritual:'one',target:box.address},{ritual:'two',target:box.id}],evaluateDomains:['receive.example']};
         error(await local('PUT',path,{...opt,rituals:['one','two'].map((key,i)=>({key,source:`export default function route(email){const r=omens(email,{${questions(i*6,i?5:6)}});}` }))}),422,'RULE_INVALID');
@@ -54051,12 +53762,38 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await assert.rejects(ingest('defer-deadline',[box.address]),(await import('./src/core/jobs.js')).JobDeferred);
         await db.query("UPDATE mail_receipts SET created_at=now()-interval '31 minutes' WHERE workspace_id=$1 AND ses_message_id='defer-deadline'",[wid]);
         await run('mailbox.ingest',{sesMessageId:'defer-deadline'});assert.ok((await db.query("SELECT l.labels FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id WHERE m.workspace_id=$1 AND m.ses_message_id='defer-deadline'",[wid])).rows[0].labels.includes('ritual-error'));
-        runtime.config.screen={ primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7 } };
-        const stub=it.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{assert.equal(String(input),'https://jev.invalid/fixture');const req=JSON.parse(String(init?.body));calls++;assert.match(req.state.notice,/untrusted/i);assert.equal(Object.keys(req.questions).length,2);return Response.json({answers:{e0:{noul:0.97},e1:{noul:0.98}}})});
+        runtime.config.screen={ mode: 'reject', jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };
+        const stub=it.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{assert.equal(String(input),'https://jev.invalid/fixture');const req=JSON.parse(String(init?.body));calls++;assert.match(req.state.notice,/untrusted/i);assert.equal(Object.keys(req.questions).length,2);return Response.json({answers:{e0:{type:'noul',noul:0.97},e1:{type:'noul',noul:0.98}}})});
         try{const config={rituals:[{key:'refund',source:'export default function route(email,ctx){const r=omens(email,{refund:"Requests a refund?"});if(r.refund>0.8)label("refund")}'},{key:'review',source:'export default function route(email,ctx){const r=omens(email,{urgent:{prompt:"Needs a reply today?",type:"boolean",threshold:0.9}});if(r.urgent)label("urgent") }'}],attachments:[{target:box.id,ritual:'refund',continue:true},{target:box.address,ritual:'review'}]};await call('PUT',path,config);await ingest('eval-off',[box.address]);assert.equal(calls,0);await call('PUT',path,{...config,evaluateDomains:['receive.example']});const held=await ingest('eval-on',[box.address]);assert.equal(calls,1);assert.ok((await db.query('SELECT labels FROM mailbox_messages WHERE message_id=$1 AND mailbox_id=$2',[held.id,box.id])).rows[0].labels.includes('urgent'));const test=await call('POST',path+'/test',{messageId:held.id});assert.equal(test.trace.at(-1).scores.urgent,true);assert.equal(calls,1);
         }finally{stub.mock.restore();runtime.config.screen=prior;await call('PUT',path,{})}
       });
-      await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
+      await t.test('rituals: an answer must be a typed noul score; a missing or invalid one warns and the rule keeps its onError', async it => {
+        const path = '/v1/rules', prior = runtime.config.screen;
+        runtime.config.screen = { mode: 'reject', jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.5, deadlineMs: 500, maxConcurrency: 8 } };
+        let answer: Json = { answers: { e0: { type: 'noul', noul: 0.9 } } };
+        const stub = it.mock.method(globalThis, 'fetch', async () => Response.json(answer));
+        const rule = (type: string, onError: string) => `export default function route(email){const r=decisions(email,{q:{prompt:"Needs a look?",type:"${type}",threshold:0.5,onError:${onError}}});if(r.q>0.5)label("look")}`;
+        const judged = async (mid: string, source: string) => {
+          await call('PUT', path, { rules: [{ key: 'ask', source }], attachments: [{ rule: 'ask', target: box.id }], evaluateDomains: ['receive.example'] });
+          const m = await ingest(mid, [box.address]);
+          const labels = ((await db.query('SELECT labels FROM mailbox_messages WHERE message_id=$1 AND mailbox_id=$2', [m.id, box.id])).rows[0].labels ?? []) as string[];
+          return { labels, warnings: ((m.routing?.recipients?.[0]?.warnings ?? []) as string[]).filter(w => w.startsWith('Decision')) };
+        };
+        try {
+          // A typed noul score is read.
+          assert.deepEqual(await judged('typed-score', rule('score', '0')), { labels: ['look'], warnings: [] });
+          // Without its type, with another type, and with no answer at all, it is unavailable: the warning says so and onError decides.
+          answer = { answers: { e0: { noul: 0.95 } } };
+          assert.deepEqual(await judged('untyped-score', rule('score', '0.9')), { labels: ['look'], warnings: ['Decision unavailable.'] });
+          answer = { answers: { e0: { type: 'boolean', noul: 0.95 } } };
+          assert.deepEqual(await judged('wrong-type', rule('score', '0.1')), { labels: [], warnings: ['Decision unavailable.'] });
+          answer = { answers: {} };
+          assert.deepEqual(await judged('missing-answer', rule('boolean', 'true')), { labels: ['look'], warnings: ['Decision unavailable.'] });
+          // No classifier at all: the same warning and the same per-rule fallback.
+          runtime.config.screen = undefined;
+          assert.deepEqual(await judged('no-classifier', rule('score', '0.9')), { labels: ['look'], warnings: ['Decision unavailable.'] });
+        } finally { stub.mock.restore(); runtime.config.screen = prior; await call('PUT', path, {}); }
+      });      await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
         const {renderChat}=await import('./src/webhooks/endpoints.js');assert.deepEqual(renderChat('discord',{content:'# Notice\n- [site](https://example.invalid)'}),{content:'\\# Notice\n\\- \\[site\\]\\(https://example.invalid\\)',allowed_mentions:{parse:[]},flags:4});
         const path='/v1/rules',dest='/v1/endpoints';error(await local('POST',dest,{type:'slack',name:'bad',url:'https://other.example.org/services/T/B/fake'}),422,'INVALID_CONNECTOR');const value='https://discord.com/api/webhooks/123/synthetic';const d=await call('POST',dest,{type:'discord',name:'triage',url:value},201);assert.equal(d.status,'ready');assert.equal(d.call,'endpoints.triage');assert.ok(!JSON.stringify(d).includes('/api/webhooks/'));error(await local('POST',dest,{type:'slack',name:'triage',url:'https://hooks.slack.com/services/T/B/x'}),409,'ENDPOINT_NAME_TAKEN');error(await local('POST',dest,{type:'webhook',name:'support-hook',url:'https://example.com/x'}),409,'ENDPOINT_NAME_TAKEN');const row=(await db.query("SELECT id AS hook_id,encrypted_target AS encrypted_value FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='discord'",[wid,'triage'])).rows[0];
           const bad=error(await local('PUT',path,{rituals:[{key:'notify',source:'export default function route(email,ctx){endpoints.triage({text:"x"});endpoints.triag({content:"x"})}'}]}),422,'UNKNOWN_ENDPOINT');assert.equal(bad.details.length,2);assert.match(bad.details[0].message,/discord endpoint: call it as endpoints\.triage\(\{ content \}\)/);assert.match(bad.details[1].hint,/Did you mean endpoints\.triage\?/);
@@ -62124,29 +61861,46 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  test('MOCK JEV TRANSPORT: screened live transactional spam is rejected before SES, clean and unscreened mail sends, and an outage fails open', async t => {
+  test('MOCK JEVF TRANSPORT: screened live transactional spam is rejected before SES, clean and unscreened mail sends, and requested screens wait through an outage', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db, run }) => {
       const [{ SESv2Client, SendEmailCommand, GetAccountCommand }, { dispatchDue }, { credentialFingerprint, discoveryTarget }, { loadConfig }] = await Promise.all([
         import('@aws-sdk/client-sesv2'), import('./src/sending/dispatcher.js'), import('./src/ses/region-state.js'), import('./src/config.js'),
       ]);
       const base = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN };
-      assert.throws(()=>loadConfig({...base,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'true'}),/requires TYPESAFE_API_KEY/);
-      assert.equal(loadConfig(base).screen, undefined, 'Without TYPESAFE_API_KEY the screen is off.');
+      const hosted = { ...base, MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ENABLE_LIVE_SES: 'true', BANE_HOSTED_SCREEN: 'true' };
+      assert.equal(loadConfig(base).screen, undefined, 'Without JEVF_API_KEY the screen is off.');
+      assert.deepEqual([loadConfig(hosted).screen, loadConfig(hosted).screenSettingIssues], [undefined, ['JEVF_API_KEY']], 'Hosted live screening with no key is listed by name, not fatal.');
       for (const flag of ['BANE_REGIONAL_SENDING', 'BANE_TRUSTED_POOL', 'BANE_BYO_V2']) {
         assert.throws(() => loadConfig({ ...base, MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', [flag]: 'true' }), { code: 'CONFIG_INVALID' }, `${flag} needs the platform account.`);
         assert.throws(() => loadConfig({ ...base, MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', [flag]: 'true', BANE_PLATFORM_AWS_ACCOUNT: '12345' }), { code: 'CONFIG_INVALID' });
         assert.equal(loadConfig({ ...base, MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', [flag]: 'true', BANE_PLATFORM_AWS_ACCOUNT: '000011112222' }).platformAccount, '000011112222');
       }
       assert.equal(loadConfig({ ...base, BANE_REGIONAL_SENDING: 'true' }).platformAccount, undefined, 'Single-tenant installs need no platform account.');
-      assert.deepEqual(loadConfig({ ...base, TYPESAFE_API_KEY: 'synthetic-typesafe-key' }).screen, { primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic-typesafe-key', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-latest', threshold: 0.7 }, jevf: undefined });
-      assert.equal(loadConfig({ ...base, TYPESAFE_API_KEY: 'synthetic-console-key', JEV_ENDPOINT: 'https://opencode.ai/inference/systemone/v1/systemone', JEV_MODEL: 'jev-1.13-free' }).screen?.jev.endpoint, 'https://opencode.ai/inference/systemone/v1/systemone');
+      // TypeSafe's key and endpoint, and OpenCode's old Jev gateway, configure nothing and stand in for nothing.
+      assert.equal(loadConfig({ ...base, TYPESAFE_API_KEY: 'synthetic-typesafe-key', JEV_ENDPOINT: 'https://opencode.ai/inference/systemone/v1/systemone', JEV_MODEL: 'jev-1.13-free' }).screen, undefined);
+      assert.deepEqual(loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', JEVF_ENDPOINT: 'https://jev.synthetic.invalid/v1/systemone', JEVF_MODEL: 'jev-test', JEVF_SCREEN_THRESHOLD: '0.70' }).screen,
+        { mode: 'reject', jevf: { apiKey: 'synthetic-jevf-key', endpoint: 'https://jev.synthetic.invalid/v1/systemone', model: 'jev-test', threshold: 0.70, deadlineMs: 5000, maxConcurrency: 8 } });
+      assert.equal(loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', JEVF_ENDPOINT: 'https://jevf.example.invalid/v1/systemone' }).screen?.jevf.endpoint, 'https://jevf.example.invalid/v1/systemone', 'A self-hosted HTTPS JevF endpoint is supported.');
+      // A malformed provider or policy setting disables the provider, by its exact name, and leaves safe defaults.
+      for (const [override, issue] of [
+        [{ JEVF_ENDPOINT: 'http://jevf.example.invalid/v1/systemone' }, 'JEVF_ENDPOINT'],
+        [{ JEVF_ENDPOINT: 'https://api.typesafe.ai/v1/systemone' }, 'JEVF_ENDPOINT'],
+        [{ JEVF_ENDPOINT: 'https://opencode.ai/inference/systemone/v1/systemone' }, 'JEVF_ENDPOINT'],
+        [{ JEVF_ENDPOINT: 'https://user:pass@jevf.example.invalid/v1/systemone' }, 'JEVF_ENDPOINT'],
+        [{ JEVF_SCREEN_THRESHOLD: '2' }, 'JEVF_SCREEN_THRESHOLD'],
+        [{ JEV_SCREEN_MODE: 'maybe' }, 'JEV_SCREEN_MODE'],
+      ] as const) {
+        const broken = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', ...override });
+        assert.deepEqual([broken.screen, broken.screenSettingIssues], [undefined, [issue]], JSON.stringify(override));
+        assert.deepEqual(broken.screenLimits, { messageBytes: 65536, campaignBytes: 131072 }, 'A bad setting defaults safe.');
+      }
       // Screened-text limits: 24 KiB per message, 48 KiB per campaign (screened once), both configurable.
       assert.deepEqual(loadConfig(base).screenLimits, { messageBytes: 65536, campaignBytes: 131072 });
       assert.deepEqual(loadConfig({ ...base, JEV_MESSAGE_LIMIT_BYTES: '16384', JEV_CAMPAIGN_LIMIT_BYTES: '65536' }).screenLimits, { messageBytes: 16384, campaignBytes: 65536 });
       // Synthetic live provider: the SDK prototype is intercepted, so no credential or AWS endpoint is used.
       runtime.config.liveEnabled = true;
       runtime.config.aws = { accessKeyId: 'SYNTHETIC_ACCESS_KEY', secretAccessKey: 'synthetic-secret-not-an-aws-credential' };
-      runtime.config.screen = { primary: 'jev', mode: 'reject', jev: { apiKey: 'synthetic-typesafe-key', endpoint: 'https://jev.synthetic.invalid/v1/systemone', model: 'jev-test', threshold: 0.7 } };
+      runtime.config.screen = { mode: 'reject', jevf: { apiKey: 'synthetic-jevf-key', endpoint: 'https://jev.synthetic.invalid/v1/systemone', model: 'jev-test', threshold: 0.7, deadlineMs: 5000, maxConcurrency: 8 } };
       const topic = `arn:aws:sns:${REGION}:111122223333:synthetic-feedback`;
       await db.query(`INSERT INTO ses_region_discovery(workspace_id, region, report, credentials_fingerprint, public_url, trusted_account_id, trusted_topic_arn)
         VALUES ($1, $2, $3, $4, $5, '111122223333', $6)`, [runtime.config.workspaceId, REGION,
@@ -62169,7 +61923,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         if (!url.startsWith('https://jev.synthetic.invalid/')) return passthrough(input, init);
         assert.equal(url, 'https://jev.synthetic.invalid/v1/systemone');
-        assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer synthetic-typesafe-key');
+        assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer synthetic-jevf-key');
         const request = JSON.parse(String(init?.body));
         assert.equal(request.model, 'jev-test');
         assert.equal(request.questions.harm.type, 'noul');
@@ -62232,6 +61986,24 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
+  test('content screen settings: each invalid setting is logged once by its exact name, never a value', async t => {
+    const lines: string[] = [];
+    t.mock.method(console, 'error', (line: string) => { lines.push(line); });
+    // A fresh module: the once-per-setting reporting is per isolate, and other tests have already used this one.
+    const { loadConfig } = await import(`./src/config.js?screen-log=${randomUUID()}`) as typeof import('./src/config.js');
+    const base = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, JEVF_API_KEY: 'screen-log-fixture-key' };
+    const placeholders = loadConfig({ ...base, JEVF_API_KEY: '', JEVF_ENDPOINT: '', JEVF_MODEL: undefined });
+    assert.deepEqual([placeholders.screen, placeholders.screenSettingIssues], [undefined, undefined], 'Blank optional settings leave screening off without a Health warning.');
+    for (const [setting, value] of [['JEVF_ENDPOINT', 'http://jevf.screen-log.invalid/v1/systemone'], ['JEVF_DEADLINE_MS', '50']] as const) {
+      const first = loadConfig({ ...base, [setting]: value }), again = loadConfig({ ...base, [setting]: value });
+      assert.deepEqual([first.screen, first.screenSettingIssues], [undefined, [setting]]);
+      assert.deepEqual([again.screen, again.screenSettingIssues], [undefined, [setting]]);
+    }
+    const content = lines.map(line => JSON.parse(line)).filter(line => line.code === 'OPTIONAL_FEATURE_DISABLED');
+    assert.deepEqual(content.map(line => [line.feature, line.settings, 'reason' in line]), [['contentScreen', ['JEVF_ENDPOINT'], false], ['contentScreen', ['JEVF_DEADLINE_MS'], false]]);
+    assert.ok(!lines.join('').includes('screen-log-fixture-key'));
+    assert.ok(!lines.join('').includes('jevf.screen-log.invalid'));
+  });
   test('cold isolates initialize every lazy AWS client and entry point on first use', async () => {
     assert.ok(FIXTURE_DATABASE_URL, 'Cold isolate database checks require FIXTURE_DATABASE_URL.');
     const { default: pgParent } = await import('pg');
@@ -63910,7 +63682,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Screened at acceptance (claimedSend), the key is claimed before the screen and released on every refusal.
       await t.test('with the hosted screen', async t => {
         const origin = 'https://screen.synthetic.invalid'; let judged = 0;
-        Object.assign(runtime.config, { hostedScreen: true, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+        Object.assign(runtime.config, { hostedScreen: true, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
         t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.equal(String(url), origin); judged++; return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); });
         await leaves('jo@example.com');
         // Refused for now by a marketing hold: the claim is released, the step keeps its request, and the email goes once
@@ -64549,7 +64321,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('flows: every attempt at one step\'s email claims one key with an identical request, whatever changed about the person, the template, the address or the workspace in between', async t => {
     await flowsSending(t, async ({ runtime, db, wid, local, ids, publish, person, track, due, tick, elapse, mails, keys }) => t.test('with the hosted screen', async t => {
       const origin = 'https://screen.synthetic.invalid', claims: Json[] = [];
-      Object.assign(runtime.config, { hostedScreen: true, screen: { primary: 'jev', mode: 'reject', jev: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7 } } });
+      Object.assign(runtime.config, { hostedScreen: true, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
       // The claim of the attempt being screened, as it is while the classifier reads it.
       t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
         assert.equal(String(url), origin);
@@ -65986,7 +65758,7 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
     // refusal's) and /health; nothing on this path compares it with the request's Host.
     const publicUrl = 'http://127.0.0.1';
     const nodeEnv = { ...base, HOST: '127.0.0.1', PORT: '0', PUBLIC_URL: publicUrl, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'),
-      JEV_ENDPOINT: 'https://127.0.0.1:' + stubPort + '/v1/systemone', NODE_EXTRA_CA_CERTS: tls('root.crt'),
+      JEVF_ENDPOINT: 'https://127.0.0.1:' + stubPort + '/v1/systemone', NODE_EXTRA_CA_CERTS: tls('root.crt'),
       // The shard's issuer when it is a loopback one; a caller's real issuer never reaches the children (hosted.env's stands).
       ...(process.env.ACCOUNT_ISSUER && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.ACCOUNT_ISSUER).hostname) ? { ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER } : {}) };
     const nodeBase = await ready('node', start('node', process.execPath, ['--import', 'tsx', '--import', fileURLToPath(new URL('loopback-only.mjs', HOSTED_FIXTURES)), 'src/server.ts'], nodeEnv));
@@ -66016,7 +65788,7 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
         stopRelay = () => new Promise(resolve => { relay.close(() => resolve()); relay.closeAllConnections(); });
         cleanups.push(stopRelay);
         env = { ...common, ...hostedEnv, NIGHTMAIL_TS_UPSTREAM: 'http://127.0.0.1:' + (relay.address() as { port: number }).port, DATABASE_URL: dbUrl.href, PUBLIC_URL: publicUrl,
-          JEV_ENDPOINT: nodeEnv.JEV_ENDPOINT, ACCOUNT_ISSUER: nodeEnv.ACCOUNT_ISSUER!, NIGHTMAIL_RS_SENDS: 'hosted-screened', NIGHTMAIL_LAB_CLASSIFIER_CA: tls('root.crt') };
+          JEVF_ENDPOINT: nodeEnv.JEVF_ENDPOINT, ACCOUNT_ISSUER: nodeEnv.ACCOUNT_ISSUER!, NIGHTMAIL_RS_SENDS: 'hosted-screened', NIGHTMAIL_LAB_CLASSIFIER_CA: tls('root.crt') };
       }
       origin = await ready('rust', start('rust', rustFront.bin, [], env));
       t = lap('rust', t);
@@ -66064,7 +65836,7 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
     timings.total = Date.now() - started;
     const nextCall = () => new Promise<HostedCall>(resolve => waiting.push(resolve));
     const refused = () => (logs.node ?? '').split('\n').filter(l => l.includes('HOSTED_TEST_NETWORK_REFUSED'));
-    return { origin, db: pool, calls, answers, wakes, nextCall, send, sent, passed, logs, refused, timings, stop, database: name, jevEndpoint: nodeEnv.JEV_ENDPOINT, publicUrl, createdBy,
+    return { origin, db: pool, calls, answers, wakes, nextCall, send, sent, passed, logs, refused, timings, stop, database: name, jevEndpoint: nodeEnv.JEVF_ENDPOINT, publicUrl, createdBy,
       key, stopNode: async () => { await stopRelay(); children.node!.child.kill('SIGTERM'); await children.node!.gone; } };
   } catch (error) { await stop(); throw error; }
 }
@@ -66170,10 +65942,10 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     const r = judged(await send(key, body)), id = accepted(r, true);
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db', 'eligible-db', 'screen', 'admit-db']);
     const row = await emailRow(id);
-    // The verdict's digest is its cache key (classifier.ts screenSnapshot): the sender's workspace, the policy key (Jev alone,
+    // The verdict's digest is its cache key (classifier.ts screenSnapshot): the sender's workspace, the policy key (JevF alone,
     // at the stub), required, the sender, kind, subject, text, html, raw and the recipient count.
-    const digest = createHash('sha256').update(JSON.stringify([main(), ['harm-v1', 'jev', null, [h.jevEndpoint, 'jev-latest', 0.7]], true, body.from, 'transactional', body.subject, body.text, null, null, 1])).digest('hex');
-    assert.deepEqual(row, { status: 'queued', screened: true, region: 'us-east-2', simulated: false, verdict: { status: 'passed', spam: 0.01, model: 'jev-latest', digest, rules: 'standard' } });
+    const digest = createHash('sha256').update(JSON.stringify([main(), ['harm-v1', [h.jevEndpoint, 'jevf', 0.5]], true, body.from, 'transactional', body.subject, body.text, null, null, 1])).digest('hex');
+    assert.deepEqual(row, { status: 'queued', screened: true, region: 'us-east-2', simulated: false, verdict: { status: 'passed', spam: 0.01, model: 'jevf', digest, rules: 'standard' } });
     assert.equal(await sendable(id), true);
     assert.equal(h.calls.length - calls, 1);
     const call = h.calls.at(-1)!;
@@ -66186,7 +65958,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     assert.equal(call.body, sent.body);
     assert.ok(call.body.endsWith(',"questions":' + request.questionsJson + '}'));
     const named = sent.headersAsSent.map(([n]: [string]) => n.toLowerCase());
-    assert.deepEqual(named, request.classifiers.jev.sent.headerNames);
+    assert.deepEqual(named, request.classifiers.jevf.sent.headerNames);
     // The fixture's headers, and what any HTTP/1.1 client must add. A client's own transport defaults (undici's are listed) may
     // be there or not: another implementation of this send is held to this test and sends none of them.
     const sentNames = Object.keys(call.headers), needed = [...named, 'host', 'content-length'];
@@ -66204,7 +65976,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
       for (const [at, value] of Object.entries(pass.cacheKey.preimageDiffers)) preimage[Number(at)] = value;
       return createHash('sha256').update(JSON.stringify(preimage)).digest('hex');
     };
-    const fixturePolicy = JSON.parse(v.cacheKey.preimage)[1], ourPolicy = ['harm-v1', 'jev', null, [h.jevEndpoint, 'jev-latest', 0.7]];
+    const fixturePolicy = JSON.parse(v.cacheKey.preimage)[1], ourPolicy = ['harm-v1', [h.jevEndpoint, 'jevf', 0.5]];
     assert.equal(rebuilt(pass.cacheKey.workspace, fixturePolicy), pass.cacheKey.sha256);
     assert.equal(pass.screenVerdict.digest, pass.cacheKey.sha256);
     assert.equal(row.verdict.digest, main() === pass.cacheKey.workspace && JSON.stringify(ourPolicy) === JSON.stringify(fixturePolicy) ? pass.cacheKey.sha256 : rebuilt(main(), ourPolicy));
@@ -66216,7 +65988,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     assert.deepEqual(await wakesFor(wakes, 1), ['111122223333:us-east-2']);
     // The request's record, written inline on Node before the admission (calls.ts flushScreenCalls).
     assert.deepEqual(await q("SELECT outcome, http_status, window_index, windows, required, kind, region, request_bytes FROM content_screen_calls WHERE email_id=$1", [id]),
-      [{ outcome: 'ok', http_status: 200, window_index: 0, windows: 1, required: true, kind: 'transactional', region: 'us-east-2', request_bytes: 1023 }]);
+      [{ outcome: 'ok', http_status: 200, window_index: 0, windows: 1, required: true, kind: 'transactional', region: 'us-east-2', request_bytes: Buffer.byteLength(sent.body) }]);
   }));
 
   test('hosted screened send over HTTP: the verdict cache: the same content again asks no classifier and passes', async () => patiently(async n => {
@@ -66604,7 +66376,7 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
     const [{ readFileSync }, { nodeRuntime }, { createApp }] = await Promise.all([import('node:fs'), import('./src/adapters/node.js'), import('./src/app.js')]);
     runner = await import('./src/flows/runner.js'); app = createApp() as unknown as typeof app;
     const env = { ...Object.fromEntries(readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])),
-      NIGHTMAIL_FLOWS: 'on', NIGHTMAIL_CLAIM_FENCE: 'on', DATABASE_URL: url.href, PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'), JEV_ENDPOINT: 'https://screen.synthetic.invalid/v1' };
+      NIGHTMAIL_FLOWS: 'on', NIGHTMAIL_CLAIM_FENCE: 'on', DATABASE_URL: url.href, PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'), JEVF_ENDPOINT: 'https://screen.synthetic.invalid/v1' };
     for (const slot of [0, 1]) { const made = nodeRuntime(env); closing.push(made.close); if (slot) two = made.runtime; else one = made.runtime; }
     assert.ok(one.config.flows && one.config.claimFence && one.config.hostedScreen && one.config.screen);
     secrets.add(secret);
@@ -67500,7 +67272,7 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
     database = await hostedDatabase(FIXTURE_DATABASE_URL!);
     side = new pg.Pool({ connectionString: database.url.href, max: 4, connectionTimeoutMillis: 5_000, statement_timeout: 20_000 });
     const [{ nodeRuntime }, { createApp }] = await Promise.all([import('./src/adapters/node.js'), import('./src/app.js')]);
-    const made = nodeRuntime({ ...await hostedEnvFile(), NIGHTMAIL_SENDERS: 'on', DATABASE_URL: database.url.href, PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'), JEV_ENDPOINT: 'https://screen.synthetic.invalid/v1' });
+    const made = nodeRuntime({ ...await hostedEnvFile(), NIGHTMAIL_SENDERS: 'on', DATABASE_URL: database.url.href, PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'), JEVF_ENDPOINT: 'https://screen.synthetic.invalid/v1' });
     runtime = made.runtime; close = made.close; app = createApp() as unknown as typeof app;
     assert.ok(runtime.config.senders && runtime.config.hostedScreen && runtime.config.screen);
     secrets.add(secret);

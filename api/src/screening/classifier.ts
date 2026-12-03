@@ -1,15 +1,14 @@
 import { ApiError } from '../core/errors.js';
 import { digest } from '../core/http.js';
-import type { Config, Runtime, ScreenClassifier, ScreenModel } from '../core/types.js';
+import type { Config, Runtime } from '../core/types.js';
 import type { EmailSnapshot } from '../db/sending.js';
 import { errorTypeOf, log } from '../log.js';
 import { keepScreenCall, outbound } from './calls.js';
-import { CircuitBreaker, keepShadow, type ShadowItem } from './shadow.js';
 import { cssRules, selectorList, selectorSubjects, stringEnd, unescapeCss, VISIBLE_WORDS } from './screened-html.js';
 import { formattedSender } from '../sending/mime.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 
-// The outbound gate asks whether the mail would deceive or harm its recipient. Each model has its own cutoff.
+// The outbound gate asks whether the mail would deceive or harm its recipient. JevF judges every window.
 
 const MAX_BODY = 8000;
 // Link signals (every host a message links or loads, and link labels that name another host) repeat in each request.
@@ -22,16 +21,7 @@ export const chunksFor = (limitBytes: number) => { const width = MAX_BODY - MAX_
 const TTL_MS = 60 * 60 * 1000;
 const MAX_ENTRIES = 5000;
 const DEADLINE_MS = 500;
-const PRIMARY_FAILURES = 3, PRIMARY_COOLDOWN_MS = 60_000;
 const WINDOW_CONCURRENCY = 4;
-const primaryBreakers = new Map<string, CircuitBreaker>();
-const failoverEligible = (timing: CallTiming) =>
-  timing.outcome === 'timeout' || timing.outcome === 'network' || timing.outcome === 'invalid' ||
-  (timing.httpStatus !== undefined && (timing.httpStatus === 401 || timing.httpStatus === 402 || timing.httpStatus === 403 || timing.httpStatus === 429 || timing.httpStatus === 451 || timing.httpStatus >= 500));
-// 451 is visitor-country-specific at the primary edge: fail over for that request without tripping the global breaker.
-const tripsPrimaryBreaker = (timing: CallTiming) => failoverEligible(timing) && timing.httpStatus !== 451;
-// Bound concurrent failover requests per runtime so they don't exhaust the Worker's 6 outbound connections.
-const failoverSlots = new WeakMap<object, { active: number; waiting: (() => void)[] }>();
 const QUESTIONS = {
   harm: {
     type: 'noul',
@@ -51,10 +41,10 @@ export function decisiveVerdict(a: ScreenResult, b: ScreenResult): ScreenResult 
   if (flaggedA !== flaggedB) return flaggedA ? a : b;
   return a.spam >= b.spam ? a : b;
 }
-// Verdicts for the old question, a different primary, or different cutoffs cannot be reused.
+// Verdicts for a different question, endpoint, model or cutoff cannot be reused.
 function policyKey(settings: Config['screen']) {
-  const provider = (m?: ScreenModel) => m ? [m.endpoint, m.model, m.threshold] : null;
-  return ['harm-v1', settings?.primary, provider(settings?.jevf), provider(settings?.jev)];
+  const model = settings?.jevf;
+  return ['harm-v1', model ? [model.endpoint, model.model, model.threshold] : null];
 }
 // Bulk invitations repeat identical content, so one verdict serves every copy for an hour.
 // Insertion order is age order: the first key is always the oldest entry.
@@ -363,18 +353,14 @@ async function body(snapshot: EmailSnapshot, limitBytes: number, scope: 'message
 // of the body (ms), how it ended (outcome: ok, timeout, network, http_<status> or invalid; phase says whether a timeout or
 // network error came before or after the headers), the request and response sizes, how many requests this isolate had in
 // flight when it started, where it came from (ScreenCall) and the classifier's own request ID and timing headers. Never
-// the message, its subject or addresses, the request body or the key. Failures and failovers are always logged; a campaign copy's
-// successful primary requests 1 in 10 (CAMPAIGN_SAMPLE, the line says sampleRate), since a campaign can make 50 a second. Each
+// the message, its subject or addresses, the request body or the key. Failures are always logged; a campaign copy's
+// successful requests 1 in 10 (CAMPAIGN_SAMPLE, the line says sampleRate), since a campaign can make 50 a second. Each
 // line kept is also kept as a content_screen_calls row (src/screening/calls.ts), written after the send, never before it.
 /** Where a classifier request came from, for its line: IDs and routing only. The screen writes back how the last request
  *  ended (outcome) and how long it took (ms), for the email's own record (src/sending/dispatcher.ts DISPATCH_EMAIL). */
-export type ScreenCall = { emailId?: string; workspaceId?: string; campaignId?: string; region?: string; shard?: number; kind?: string; required?: boolean; outcome?: string; ms?: number;
-  /** With the second classifier on (src/screening/shadow.ts): the first 32 characters of the message's verdict cache key, for
-   *  its DISPATCH_EMAIL line (a longer run is redacted there as credential-like), so an email served from the cache links
-   *  to the screen_comparisons rows of the requests that judged it, at most an hour earlier. */
-  digest?: string };
+export type ScreenCall = { emailId?: string; workspaceId?: string; campaignId?: string; region?: string; shard?: number; kind?: string; required?: boolean; outcome?: string; ms?: number };
 /** How one request went, filled in by jevQuestions as it goes. Only assignments: recording never throws or waits. */
-type CallTiming = { classifier?: ScreenClassifier; model?: string; score?: number; threshold?: number; failoverReason?: string; inFlight?: number; sesInFlight?: number; requestBytes?: number; headersMs?: number; ms?: number; outcome?: string; phase?: 'headers' | 'body'; httpStatus?: number; responseBytes?: number;
+type CallTiming = { classifier?: 'jevf'; model?: string; score?: number; threshold?: number; inFlight?: number; sesInFlight?: number; requestBytes?: number; headersMs?: number; ms?: number; outcome?: string; phase?: 'headers' | 'body'; httpStatus?: number; responseBytes?: number;
   requestId?: string; cfRay?: string; serverTiming?: string; retryAfter?: string; errorType?: string; errorCode?: string; errorMessage?: string };
 const CAMPAIGN_SAMPLE = 0.1;
 let inFlight = 0;
@@ -398,7 +384,7 @@ function responded(timing: CallTiming, started: number, response: Response) {
 }
 function logCall(timing: CallTiming, call: ScreenCall | undefined, window: number, windows: number, sample: number, at: number, db: object | undefined) {
   try {
-    const ok = timing.outcome === 'ok', sampleRate = ok && !timing.failoverReason ? sample : 1;
+    const ok = timing.outcome === 'ok', sampleRate = ok ? sample : 1;
     if (call) { call.outcome = timing.outcome; call.ms = timing.ms; }
     if (sampleRate < 1 && Math.random() >= sampleRate) return;
     log(ok ? 'info' : 'warn', { code: 'CONTENT_SCREEN_CALL', emailId: call?.emailId, workspaceId: call?.workspaceId, campaignId: call?.campaignId, region: call?.region, shard: call?.shard,
@@ -441,74 +427,26 @@ export async function jevQuestions(endpoint:string,apiKey:string,model:string,st
   } finally { inFlight--; }
 }
 /** One window, one verdict. Each actual request has its own deadline, campaign charge and record. */
-async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, shadow?: ShadowRef, charge?: () => Promise<void>): Promise<ScreenResult> {
-  const policy = runtime.config.screen!, first = policy.primary, second = first === 'jevf' ? 'jev' : 'jevf';
-  const primary = policy[first]!, backup = policy[second];
-  const primaryDeadline = first === 'jevf' ? Math.min(DEADLINE_MS, policy.jevf!.deadlineMs) : DEADLINE_MS;
-  const ask = async (settings: ScreenModel, deadline: number, timing: CallTiming) => {
-    if (charge) await charge();
-    const at = Date.now(), { endpoint, apiKey, model } = settings;
-    let parsed: { model?: unknown; answers?: { harm?: { noul?: unknown } }; usage?: { input_tokens?: unknown } } | null | undefined;
-    try {
-      parsed = await jevQuestions(endpoint,apiKey,model,state,QUESTIONS,deadline,timing) as typeof parsed;
-      const score = parsed?.answers?.harm?.noul;
-      if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 1) { timing.outcome='invalid'; throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier returned no valid harm score.', undefined, true); }
-      timing.outcome = 'ok'; timing.score = score; timing.threshold = settings.threshold;
-      // Only a model identifier may enter verdicts or logs; an upstream can return arbitrary strings.
-      timing.model = typeof parsed?.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(parsed.model) ? parsed.model : model;
-      return { spam: score, model: timing.model, threshold: settings.threshold };
-    } catch (error) {
-      // A body read can throw a raw stream error/AbortError. Wrap it as retryable outage for both primary and failover.
-      if (!(error instanceof ApiError)) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier could not be reached.', undefined, true);
-      throw error;
-    } finally {
-      logCall(timing,call,window,windows,sample,at,runtime.db);
-      if (shadow && first === 'jev' && !timing.failoverReason && !(backup && failoverEligible(timing))) shadowed(shadow,runtime.db,at,state,window,windows,timing,parsed?.usage?.input_tokens);
-    }
-  };
-  const timing: CallTiming = { classifier: first };
-  if (!backup) return ask(primary, primaryDeadline, timing);
-  const key = first + '\n' + primary.endpoint + '\n' + primary.model;
-  let breaker = primaryBreakers.get(key);
-  if (!breaker) primaryBreakers.set(key, breaker = new CircuitBreaker());
-  const now = Date.now(), claim = breaker.tryAcquire(now, PRIMARY_COOLDOWN_MS);
-  if (claim) {
-    try {
-      const result = await ask(primary, primaryDeadline, timing);
-      breaker.recordSuccess(claim);
-      return result;
-    } catch (error) {
-      const eligible = failoverEligible(timing), trips = tripsPrimaryBreaker(timing);
-      if (trips) breaker.recordFailure(claim, Date.now(), PRIMARY_FAILURES, PRIMARY_COOLDOWN_MS);
-      else if (!eligible && timing.outcome) breaker.recordSuccess(claim);
-      else breaker.releaseProbe(claim, now); // No global primary outage: leave the probe available.
-      if (!eligible) throw error;
-    }
-  }
-  // Jev as the fallback keeps the concurrency it had as the primary (its callers bound it, 4 each): a JevF outage or open
-  // breaker sends every screen here, and two slots would halve screening for as long as it lasts.
-  if (second === 'jev') return ask(backup, DEADLINE_MS, { classifier: second, failoverReason: timing.outcome ?? 'primary_breaker' });
-  let slots = failoverSlots.get(runtime.db);
-  if (!slots) failoverSlots.set(runtime.db, slots = { active: 0, waiting: [] });
-  if (slots.active < Math.min(2, policy.jevf!.maxConcurrency)) slots.active++;
-  else await new Promise<void>(resolve => slots.waiting.push(resolve));
+async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>): Promise<ScreenResult> {
+  const settings = runtime.config.screen!.jevf, timing: CallTiming = { classifier: 'jevf' };
+  const deadline = Math.min(DEADLINE_MS, settings.deadlineMs);
+  if (charge) await charge();
+  const at = Date.now(), { endpoint, apiKey, model } = settings;
   try {
-    return await ask(backup, policy.jevf!.deadlineMs, { classifier: second, failoverReason: timing.outcome ?? 'primary_breaker' });
+    const parsed = await jevQuestions(endpoint,apiKey,model,state,QUESTIONS,deadline,timing) as { model?: unknown; answers?: { harm?: { noul?: unknown } } } | null;
+    const score = parsed?.answers?.harm?.noul;
+    if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 1) { timing.outcome='invalid'; throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier returned no valid harm score.', undefined, true); }
+    timing.outcome = 'ok'; timing.score = score; timing.threshold = settings.threshold;
+    // Only a model identifier may enter verdicts or logs; an upstream can return arbitrary strings.
+    timing.model = typeof parsed?.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(parsed.model) ? parsed.model : model;
+    return { spam: score, model: timing.model, threshold: settings.threshold };
+  } catch (error) {
+    // A body read can throw a raw stream error/AbortError. Treat it as a retryable outage as well.
+    if (!(error instanceof ApiError)) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier could not be reached.', undefined, true);
+    throw error;
   } finally {
-    const next = slots.waiting.shift(); if (next) next(); else slots.active--;
+    logCall(timing,call,window,windows,sample,at,runtime.db);
   }
-}
-/** What a request is kept with for the second classifier (src/screening/shadow.ts): only made when it is configured. */
-type ShadowRef = Pick<ShadowItem, 'kind' | 'digest' | 'threshold' | 'jevfThreshold' | 'workspaceId' | 'emailId' | 'campaignId'>;
-// The request just made, kept to be repeated later with the same state and questions: how it ended and, answered, its
-// score, model and input tokens. Only assignments, after the request and its record: it never throws, waits or changes
-// what evaluate returns.
-function shadowed(ref: ShadowRef, db: object | undefined, at: number, state: unknown, window: number, windows: number, timing: CallTiming, tokens: unknown) {
-  try {
-    keepShadow(db, { ...ref, id: crypto.randomUUID(), at, window, windows, request: { state, questions: QUESTIONS },
-      jev: { outcome: timing.outcome ?? 'unknown', httpStatus: timing.httpStatus, ms: timing.ms, score: timing.score,
-        model: timing.model, inputTokens: typeof tokens === 'number' ? tokens : undefined } }, timing.requestBytes);
-  } catch { /* A record never changes the request's outcome. */ }
 }
 
 // The classifier's input for a snapshot: what screenSnapshot sends it, request by request.
@@ -525,9 +463,6 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
   const recipients=snapshot.to.length+snapshot.cc.length+snapshot.bcc.length;
   const key = await digest(JSON.stringify([runtime.config.workspaceId,policyKey(settings),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients]));
   const now = Date.now();
-  const shadow: ShadowRef | undefined = runtime.config.shadow && { kind: snapshot.testCampaignId || snapshot.testFlowId ? 'campaign_test' : 'email', digest: key, threshold: settings.jev.threshold, jevfThreshold: runtime.config.shadow.threshold,
-    workspaceId: call?.workspaceId ?? runtime.config.workspaceId, emailId: call?.emailId, campaignId: snapshot.testCampaignId ?? call?.campaignId };
-  if (shadow && call) call.digest = key.slice(0, 32);
   const hit = cache.get(key);
   if (hit && hit.expires > now) return hit.result;
   if (hit) cache.delete(key);
@@ -543,7 +478,7 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
     await Promise.all(Array.from({ length: Math.min(bodies.length, WINDOW_CONCURRENCY) }, async () => {
       while (next < bodies.length) {
         const w = next++;
-        results[w] = await evaluate(runtime, state(bodies[w]!), call, w, bodies.length, 1, shadow);
+        results[w] = await evaluate(runtime, state(bodies[w]!), call, w, bodies.length, 1);
       }
     }));
     return { ...results.reduce(decisiveVerdict), digest: key };
@@ -563,6 +498,8 @@ export type CampaignScreen = {
   contentHash: string; probation: boolean;
   /** The campaign's own copy, placeholders unresolved. Preparing reviews without a cutoff predate harm and are screened again. */
   template: { key: string; spam: number; model: string; threshold?: number } | null;
+  /** The suffix JevF judged under these delivery rules. Earlier checkpoints have no proof of the rendered copy. */
+  verified?: { after: number; probation: boolean };
   /** Recipients whose copies have verdicts, in send order, and how many of them were refused as spam. */
   screenedThrough: number; recipients: number; rejected: number;
   /** Classifier outages in a row, for the wait before the next attempt; whether the refused share paused it once. */
@@ -588,10 +525,9 @@ export async function screenInput(runtime: Runtime, snapshot: EmailSnapshot): Pr
   const state = classifierState({ ...snapshot, to: ['recipient'], cc: [], bcc: [] }, true, textHtmlOverlap);
   return { requests: bodies.map(state) };
 }
-/** One request of a campaign copy's screen; `call` names the campaign on its line, `key` the copy (copyKey) for the second classifier's record. */
-export async function screenWindow(runtime: Runtime, input: ScreenInput, window: number, call?: ScreenCall, key?: string, charge?: () => Promise<void>): Promise<ScreenResult> {
+/** One window of a campaign copy. Charge its review before making the JevF request. */
+export async function screenWindow(runtime: Runtime, input: ScreenInput, window: number, call?: ScreenCall, _key?: string, charge?: () => Promise<void>): Promise<ScreenResult> {
   const settings = runtime.config.screen;
   if (!settings) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'Hosted content screening is unavailable.', undefined, true);
-  const shadow: ShadowRef | undefined = runtime.config.shadow && key ? { kind: 'campaign_copy', digest: key, threshold: settings.jev.threshold, jevfThreshold: runtime.config.shadow.threshold, workspaceId: call?.workspaceId, campaignId: call?.campaignId } : undefined;
-  return evaluate(runtime, input.requests[window], call, window, input.requests.length, CAMPAIGN_SAMPLE, shadow, charge);
+  return evaluate(runtime, input.requests[window], call, window, input.requests.length, CAMPAIGN_SAMPLE, charge);
 }

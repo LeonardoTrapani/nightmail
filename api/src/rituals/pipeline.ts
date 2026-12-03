@@ -219,9 +219,9 @@ export function projectEmail(
 }
 type Email = ReturnType<typeof projectEmail>;
 const cache = new Map<string, { at: number; values: Record<string, number> }>();
-/** The workspace's decision answers, and how many Jev calls that took (0 on a cache hit or failure before the call). */
+/** The workspace's decision answers, and how many JevF calls that took (0 on a cache hit or failure before the call). */
 async function evaluate(runtime: Runtime, w: string, email: Email, prompts: string[], calls: { n: number }) {
-  const conf = runtime.config.screen?.jev;
+  const conf = runtime.config.screen?.jevf;
   if (!conf || !prompts.length) return {};
   const state = {
     notice:
@@ -250,14 +250,14 @@ async function evaluate(runtime: Runtime, w: string, email: Email, prompts: stri
           ]),
         ),
         1500,
-      )) as { answers?: Record<string, { noul: unknown }> };
+      )) as { answers?: Record<string, { type?: unknown; noul: unknown }> };
     const answers = raw?.answers;
     if (!answers || Object.keys(answers).length !== ids.length) return {};
     const values: Record<string, number> = Object.create(null);
     for (const [i, id] of ids.entries()) {
       const a = answers[id],
         n = a?.noul;
-      if (!a || Object.keys(a).length !== 1 || typeof n !== 'number' || !(n >= 0 && n <= 1)) return {};
+      if (!a || a.type !== 'noul' || typeof n !== 'number' || !(n >= 0 && n <= 1)) return {};
       values[prompts[i]] = n;
     }
     if (cache.size >= 256) cache.delete(cache.keys().next().value!);
@@ -341,6 +341,7 @@ export async function ritualPipeline(
           n = enabled && Object.hasOwn(answers, e.prompt) ? answers[e.prompt] : undefined;
         const fallback = enabled ? e.onError : e.type === 'boolean' ? false : 0;
         if (n === undefined) {
+          if (enabled && !d.warnings.includes('Decision unavailable.')) d.warnings.push('Decision unavailable.');
           if (fallback === 'defer') {
              if (!preview) {
                const deadline=Date.parse(receiptCreatedAt??'')+30*60000;
@@ -428,7 +429,7 @@ export async function ritualPipeline(
     trace,
     steps,
     answers,
-    /** Jev calls made for this message: the decision meter (omen; verdicts.omenCalls). */
+    /** JevF calls made for this message: the decision meter (omen; verdicts.omenCalls). */
     omenCalls: calls.n,
     /** Keys of the rules that took an action (verdicts.ritualsActed). */
     acted: [...acted],

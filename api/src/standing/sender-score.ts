@@ -123,7 +123,7 @@ export const displayEvidenceColumns = sql`count(*)::int AS emails,
 
 // Advisories still ask for exact live evidence. Public and staff score displays never select its mail CTE.
 export async function loadStanding(runtime: Runtime, wid: string, storedOnly = false): Promise<Row> {
-  const screened = Boolean(runtime.config.screen && runtime.config.hostedScreen);
+  const screened = Boolean(runtime.config.hostedScreen);
   const { rows: [row] } = await runtime.db.execute<Row>(sql`WITH s AS (SELECT * FROM sender_standing WHERE workspace_id=${wid}),
     pc AS (SELECT * FROM provider_connections WHERE workspace_id=${wid} AND kind='shared')${storedOnly ? sql`` : sql`,
     mail AS MATERIALIZED (SELECT (e.created_at AT TIME ZONE 'UTC')::date AS day,e.status,e.error_code,e.event_outcomes,e.provider_id,e.campaign_id,e.snapshot->>'kind' AS kind,

@@ -488,9 +488,14 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   }
   // Screened campaigns release only recipients whose copies have verdicts; a refused share past the screen's restrict
   // line (src/standing-model.ts) pauses the campaign once, for its owner to review.
-  let screened = Number.POSITIVE_INFINITY;
-  let state = campaignScreened(runtime, hosted) ? currentScreen(row) : null;
+  let screenedThrough = Number.POSITIVE_INFINITY;
+  let state = campaignScreened(runtime, hosted) ? currentScreen(row) : undefined;
+  if (state !== undefined && state?.template?.threshold === undefined) {
+    await screenCampaignStep(runtime, a, row);
+    return 'again';
+  }
   if (state?.template) {
+    if (state.template.spam >= state.template.threshold!) return campaignRejected(runtime, a, row, state);
     const through = Math.min(row.total, row.expanded + SCREEN_AHEAD);
     if (state.screenedThrough < through) state = await screenAhead(runtime, a, row, state, through);
     const line = (await wrapModuleLoad(() => import('../standing-model.js'))).LADDER.screen.restrict[0];
@@ -498,8 +503,8 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
       await saveScreen(runtime, a, row, { ...state, quarantined: true });
       return quarantine({ code: 'CONTENT_REJECTED_SPAM', message: `Paused: the content screen refused ${state.rejected} of ${state.recipients} recipients' copies as spam (the line is ${line.rate * 100}% and ${line.count}). Refused copies are never sent. Review the content and contact values before resuming.` });
     }
-    screened = state.screenedThrough - row.expanded;
-    if (screened <= 0) return 'again';
+    screenedThrough = state.screenedThrough;
+    if (screenedThrough <= row.expanded) return 'again';
   }
   const draft = row.review.draft, limits_ = limitsTable(runtime);
   // A plan opens its next batch only after a healthy day (src/sending/guards.ts, when the setting turns it on). Judged here,
@@ -548,7 +553,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     if (sesAllowance <= 0) return sesCapacity <= shareCapacity ? 'ses_daily_quota' as const : 'hosted_daily_quota' as const;
     const cBuf = campaignBuffer(buffer!.rate), wBuf = workspaceBuffer(buffer!.rate);
     const bufRoom = Math.min(cBuf - buffer!.campaign, wBuf - buffer!.total);
-    const demand = Math.min(CAMPAIGN_EXPAND_ROWS, campaign.total - campaign.expanded, paceLeft, sesAllowance, rateAllowance, probeLeft, screened, rampLeft);
+    const demand = Math.min(CAMPAIGN_EXPAND_ROWS, campaign.total - campaign.expanded, paceLeft, sesAllowance, rateAllowance, probeLeft, screenedThrough - campaign.expanded, rampLeft);
     const txMinRelease = Math.min(demand, Math.floor(cBuf / 4));
     const capacity = Math.min(demand, bufRoom);
     if (capacity <= 0 || (buffer!.campaign > 0 && bufRoom < txMinRelease)) {
@@ -614,8 +619,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     const prepared=recipients.map(r=>({id:rowId('email'),ordinal:r.ordinal,address:r.recipient.email,subject:r.subject??draft.subject}));
     // On the link domain: the release's recipients are recorded there (src/domains/link-domains.ts recordLinkUse).
     if (runtime.config.linkHost && releaseOrigin === `https://${runtime.config.linkHost}` && prepared.length) await recordLinkUse(db, a.workspaceId, runtime.config.linkHost, prepared.length);
-    const tpl = row.review.screen?.template;
-    const stub={kind:'marketing',deferredCampaign:true,...(!draft.linkOrigin && releaseOrigin ? {linkOrigin:releaseOrigin} : {}),...(tpl ? { screenVerdict: { status: 'passed', spam: tpl.spam, model: tpl.model, digest: tpl.key } } : {})};
+    const stub={kind:'marketing',deferredCampaign:true,...(!draft.linkOrigin && releaseOrigin ? {linkOrigin:releaseOrigin} : {})};
     // The campaign's mail carries its sender (sending_emails.sender_id), the column and value added only when it has one,
     // as a send's insert does (sending/front-door.ts).
     const sender = a.senderId;

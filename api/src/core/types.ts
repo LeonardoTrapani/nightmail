@@ -76,7 +76,6 @@ export interface Storage {
   /** Up to 1,000 objects in key order after `after`; `cursor` continues the listing and is absent at its end. */
   list?(prefix: string, after?: string): Promise<{ objects: { key: string; uploaded: Date }[]; cursor?: string }>;
 }
-export type ScreenClassifier = 'jevf' | 'jev';
 export type ScreenModel = { apiKey: string; endpoint: string; model: string; threshold: number };
 type JevFModel = ScreenModel & { deadlineMs: number; maxConcurrency: number };
 export interface Config {
@@ -218,9 +217,10 @@ export interface Config {
   // Subset of snsTopicArns that carries SES inbound receipt notifications for mailboxes.
   inboundTopicArns?: string[];
   reputationAlertUrl?: string;
-  // Outbound harm screening. Inbound Ritual questions always use the Jev entry.
-  screen?: { primary: ScreenClassifier; mode: 'reject' | 'flag'; jev: ScreenModel; jevf?: JevFModel };
-  // JevF comparisons run only with Jev primary; a successful JevF gate needs no second call.
+  // Outbound harm screening and opted-in inbound Ritual decisions.
+  screen?: { mode: 'reject' | 'flag'; jevf: JevFModel };
+  screenSettingIssues?: string[];
+  // Historical comparison consumer settings; new configurations do not produce comparisons.
   shadow?: JevFModel;
   // Screened-text limits (src/screening/classifier.ts): one message, and one campaign screened once for all its recipients.
   screenLimits: { messageBytes: number; campaignBytes: number };

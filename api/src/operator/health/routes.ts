@@ -706,7 +706,7 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
     alerts: known.map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, about: KINDS[alert.kind as Kind].about, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind),
       summary: words.get(alert.key)?.summary ?? null, workspace: words.get(alert.key)?.workspace ?? null })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
-    settings: disabledSettings(), ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }) };
+    settings: [...disabledSettings(), ...(runtime.config.screenSettingIssues ? [{ feature: 'contentScreen', settings: runtime.config.screenSettingIssues, reason: 'invalid' as const }] : [])], ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }) };
 }
 
 export function registerHealth(app: App) {

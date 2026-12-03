@@ -163,7 +163,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       -- A campaign copy's recipient, looked up only for campaign mail: a join here let the planner scan the whole
       -- table's index for every leased row when its statistics said it was empty.
       CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.content_hash FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal) END AS review_content_hash,
-      CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.recipient FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal) END AS review_recipient
+      CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.recipient FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal AND NOT x.screen_rejected) END AS review_recipient
     FROM selected leased
     CROSS JOIN LATERAL (SELECT octet_length(leased.snapshot::text) AS bytes OFFSET 0) measured
     JOIN settings s ON s.workspace_id = leased.workspace_id AND s.stream = leased.snapshot->>'kind'
@@ -244,13 +244,26 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   });
   // Mail queued before screen-at-accept (migration 459), or by an older isolate during the rollout, has no verdict. It never
   // goes out unscreened: it leaves the mail room's queue (screened = false) for the screen sweep.
-  if (policy.screened && !mail.snapshot.screenVerdict) throw new HeldForScreen();
+  if (policy.screened) {
+    const verdict = mail.snapshot.screenVerdict;
+    if (mail.snapshot.deferredCampaign) {
+      // Older stubs carry the template's score. Only the reviewed prefix or an individual sweep verdict covers this copy.
+      const review = leased.review, progress = review?.screen;
+      const probation = policy.rules === 'probation';
+      const verified = progress?.verified, template = progress?.template;
+      const judged = verified?.probation === probation && template?.threshold !== undefined && template.spam < template.threshold &&
+        progress && progress.contentHash === review?.reviewHash && mail.reviewOrdinal !== null &&
+        mail.reviewOrdinal > verified.after && mail.reviewOrdinal <= progress.screenedThrough;
+      if (!judged && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
+    } else if (verdict?.status !== 'passed' && verdict?.status !== 'platform') throw new HeldForScreen();
+  }
   let rows: AttachmentRow[] | undefined;
   let unsubscribe: Prepared['unsubscribe'];
   let stored: Prepared['stored'];
   if (mail.snapshot.deferredCampaign) {
     const materialized = await materializeCampaignEmail(runtime, a, mail, leased.review, await loadAttachments(mail));
-    mail = materialized.mail; rows = materialized.rows; unsubscribe = materialized.unsubscribe; stored = materialized.stored;
+    stored = mail.snapshot.screenVerdict?.campaignCopy ? { ...materialized.stored, screenVerdict: mail.snapshot.screenVerdict } : materialized.stored;
+    mail = materialized.mail; rows = materialized.rows; unsubscribe = materialized.unsubscribe;
   }
   let s = mail.snapshot;
   const refusal = sharedFormatRefusal(s, policy);
