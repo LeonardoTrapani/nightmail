@@ -7,7 +7,7 @@ const tag=(purpose:string)=>({'nightmail:installation-id':'nightmail:pool','nigh
 
 export function prepareDevMail(ohio:aws.Provider,va:aws.Provider,account:string,boundary:string,policies:Record<string,unknown>,active:boolean) {
   if (pulumi.getStack()!=='dev'||account!=='905840579680'||boundary!==`arn:aws:iam::${account}:policy/bane-runtime-boundary`) throw Error('Expected the bounded dev stage');
-  mailPath(ohio,va,account,active);
+  mailPath(ohio,va,account,active,3);
   return prepareRuntime(va,account,boundary,policies,active);
 }
 
@@ -33,10 +33,10 @@ export function prepareRuntime(va:aws.Provider,account:string,boundary:string,po
 // Independent of dev activation: no runtime key, subscription, event destination or route switch.
 export function prepareProductionMail(ohio:aws.Provider,va:aws.Provider,account:string) {
   if (pulumi.getStack()!=='production'||account!=='009882681002') throw Error('Expected the dedicated production account');
-  mailPath(ohio,va,account,new pulumi.Config('bane').getBoolean('nightmailMailActive')===true);
+  mailPath(ohio,va,account,new pulumi.Config('bane').getBoolean('nightmailMailActive')===true,6);
 }
 
-function mailPath(ohio:aws.Provider,va:aws.Provider,account:string,active:boolean) {
+function mailPath(ohio:aws.Provider,va:aws.Provider,account:string,active:boolean,stagingDays:3|6) {
   const keep={provider:ohio,protect:true};
   const bucketName=`nightmail-${account}-mail-us-east-2`;
   const bucket=new aws.s3.Bucket('nightmail-mail',{bucket:bucketName,tags:tag('mailbox-inbound')},keep);
@@ -44,7 +44,7 @@ function mailPath(ohio:aws.Provider,va:aws.Provider,account:string,active:boolea
   const policy=new aws.s3.BucketPolicy('nightmail-mail-policy',{bucket:bucket.id,policy:JSON.stringify(bucketPolicy(bucketName,'us-east-2',account,'nightmail-inbound-'))},{...keep,dependsOn:[block]});
   // Source tags remain effective on copied objects. Add the corresponding expiry rules
   // for newly tagged objects; never change object keys or reset a retention hold.
-  const retention=lifecycleRules(true).map(r=>({id:r.ID.replace(/^bane-/,'nightmail-'),status:r.Status,
+  const retention=lifecycleRules(true,stagingDays).map(r=>({id:r.ID.replace(/^bane-/,'nightmail-'),status:r.Status,
     filter:'Tag' in r.Filter?{tag:{key:r.Filter.Tag.Key,value:r.Filter.Tag.Value}}:{prefix:r.Filter.Prefix},
     expiration:'Expiration' in r?{days:r.Expiration.Days}:undefined,
     abortIncompleteMultipartUpload:'AbortIncompleteMultipartUpload' in r?{daysAfterInitiation:r.AbortIncompleteMultipartUpload.DaysAfterInitiation}:undefined}));
