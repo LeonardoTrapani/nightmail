@@ -18,6 +18,8 @@ export interface OperatorWorkspace {
   domainLimit: OperatorDomainLimit
   /** Reply forwarding: whether this workspace may turn it on for its forwards. */
   relayRepliesEnabled: boolean
+  /** Own inbound MX: whether domains this workspace adds now point at our own mail server. */
+  ownMxEnabled: boolean
 }
 export interface OperatorDomainLimit { used: number; limit: number; custom: boolean }
 /** Billing as an operator sees it: whether the workspace is free (not billed), why, and each member's free account. */
@@ -221,6 +223,7 @@ export const operatorApi = {
   limit: (workspaceId: string, input: OperatorWhy & { daily: number | null; expiresAt: string | null }, guard: OperatorGuard) => write(`/workspaces/${id(workspaceId)}/limit`, 'PUT', { daily: input.daily, expiresAt: input.daily === null ? null : input.expiresAt, ...why(input) }, guard),
   domainLimit: (workspaceId: string, input: OperatorWhy & { limit: number | null }, guard: OperatorGuard) => request<{ ok: true; domainLimit: OperatorDomainLimit }>(`${base}/workspaces/${id(workspaceId)}/domain-limit`, { method: 'PUT', body: { limit: input.limit, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
   relayReplies: (workspaceId: string, input: OperatorWhy & { enabled: boolean }, guard: OperatorGuard) => request<{ ok: true; relayRepliesEnabled: boolean }>(`${base}/workspaces/${id(workspaceId)}/relay-replies`, { method: 'PUT', body: { enabled: input.enabled, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
+  ownMx: (workspaceId: string, input: OperatorWhy & { enabled: boolean }, guard: OperatorGuard) => request<{ ok: true; ownMxEnabled: boolean }>(`${base}/workspaces/${id(workspaceId)}/own-mx`, { method: 'PUT', body: { enabled: input.enabled, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
   releaseCampaign: (campaignId: string, input: OperatorWhy, guard: OperatorGuard) => write(`/campaigns/${id(campaignId)}/release`, 'POST', why(input), guard),
   abuseClusters: async (input: { band?: AbuseBand; cursor?: string; limit?: number }, signal?: AbortSignal): Promise<AbuseClusterPage> => {
     const page = await request<{ data: AbuseCluster[] } & Omit<AbuseClusterPage, 'items'>>(`${base}/abuse/clusters${query({ band: input.band, cursor: input.cursor, limit: input.limit ?? 50 })}`, { signal })

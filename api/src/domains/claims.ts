@@ -85,9 +85,12 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   assertSesConfigured(runtime);
   // The statement's snapshot predates the function's own insert, so a brand-new claim joins to nothing: that is
   // exactly its start state. A retried or reconnected claim existed before and joins to its current states.
-  // A claim made now on the shared pool records our own MX hostname while NIGHTMAIL_RECEIVING_MX is on (migration 606).
-  const mx = runtime.config.receivingMx ?? null;
-  const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim_with_mx':'reserve_regional_claim_with_mx')}(${workspace},${name},${region ?? null},${id('dom')},claim_mx_host => ${mx}::text)` : sql`reserve_domain_claim_with_mx(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')},claim_mx_host => ${mx}::text)`;
+  // A claim made now on the shared pool records our own MX hostname while NIGHTMAIL_RECEIVING_MX is on (migration 606),
+  // or, while it is off, when an operator opted the workspace in and our own inbound mail server is configured (631).
+  // The reservation applies it to a new claim only: a domain the workspace already holds keeps its target.
+  const global = runtime.config.receivingMx, optIn = !global && runtime.config.ownMxHost;
+  const mx = global ? sql`${global}::text` : optIn ? sql`(SELECT ${optIn}::text FROM workspaces WHERE id=${workspace} AND own_mx_enabled)` : sql`NULL::text`;
+  const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim_with_mx':'reserve_regional_claim_with_mx')}(${workspace},${name},${region ?? null},${id('dom')},claim_mx_host => ${mx})` : sql`reserve_domain_claim_with_mx(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')},claim_mx_host => ${mx})`;
   // One reservation, one statement. The profiler never gates or runs inside the create route.
   const shadow = runtime.config.multiTenant && runtime.config.placementShadow, materialized = shadow || !!audit;
   const reserveIn = async (db:DbExecutor) => (await db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string; created: boolean; claim_target: string | null}>(
@@ -119,7 +122,7 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   const shared = row.connection.kind === 'shared';
   const mxHost = row.claim_target ?? null;
   // Counted per domain added (no domain name logged): where its receiving MX record points, and why.
-  if (row.created && runtime.config.multiTenant) log('info', { code: 'RECEIVING_MX_CHOSEN', reason: mxHost ? 'own_mx' : !shared ? 'own_connection' : 'enrollment_paused' });
+  if (row.created && runtime.config.multiTenant) log('info', { code: 'RECEIVING_MX_CHOSEN', reason: mxHost ? global ? 'own_mx' : 'own_mx_opt_in' : !shared ? 'own_connection' : 'enrollment_paused' });
   return { ...row, connection: row.connection, token: row.token, claim: row.claim ?? { sending_state: 'pending', receiving_state: 'off', receiving_host: null, lost_since: null, receiving_lost_since: null, identity: null, proof_label: PROOF_LABELS[0], created_at: row.reserved_at, ever_proven: false, mx_host: mxHost } }; // A new claim's created_at is this transaction's now(), its proof_label the column default.
 }
 

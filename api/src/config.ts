@@ -506,6 +506,8 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     mxStagingRetention: v.MULTI_TENANT !== 'true' ? undefined : protectIgnoredKeys ? 'protect' :
       v.NIGHTMAIL_MX_STAGING_RETENTION === 'on' ? 'on' : undefined,
     mxInbound, receivingMx: RECEIVING_MX_SUPPORTED && receivingMxOn && mxInbound ? v.NIGHTMAIL_RECEIVING_MX_HOST : undefined,
+    // For workspaces an operator opted in (workspaces.own_mx_enabled), also while NIGHTMAIL_RECEIVING_MX is off.
+    ownMxHost: mxInbound ? v.NIGHTMAIL_RECEIVING_MX_HOST : undefined,
     mxHealthTopic: v.MULTI_TENANT === 'true' ? v.NIGHTMAIL_MX_HEALTH_TOPIC : undefined,
     mailServers: v.MAILGW_API_TOKEN ? mailServerHosts(v.MAILGW_PUBLIC_DOMAIN ?? url.hostname) : undefined,
     platformAccount: v.NIGHTMAIL_PLATFORM_AWS_ACCOUNT, platformDomainWorkspace: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE : undefined, notifyFrom: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_NOTIFY_FROM : undefined,

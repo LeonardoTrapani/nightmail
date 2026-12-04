@@ -5807,6 +5807,18 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).relayRepliesEnabled,true);
             assert.deepEqual((await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-relay-replies'`,[wid])).rows,[{operator_id:operatorId,reason:'Owner asked to try replies',ticket_ref:'T-10',before:{enabled:false},after:{enabled:true}}]);
             assert.deepEqual(ok(await setRelay(a.cookie,{enabled:false,reason:'Back off after the trial'})),{ok:true,relayRepliesEnabled:false});assert.equal(await relayOn(),false);
+            // Own inbound MX for new domains: off for every workspace until an operator turns it on, with a reason and an audit row; a customer can't.
+            const setOwnMx=(cookie:string,body:Json)=>local('PUT',`/v1/operator/workspaces/${wid}/own-mx`,body,cookie),ownMxOn=async()=>(await pool.query('SELECT own_mx_enabled AS on FROM workspaces WHERE id=$1',[wid])).rows[0].on;
+            const ownMxAudit=async()=>(await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-own-mx' ORDER BY at`,[wid])).rows;
+            assert.equal(await ownMxOn(),false);assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).ownMxEnabled,false);
+            error(await setOwnMx(b.cookie,{enabled:true,reason:'Turning on my own MX'}),403,'OPERATOR_REQUIRED');
+            error(await setOwnMx(a.cookie,{enabled:true,reason:'short'}),422,'VALIDATION_FAILED');assert.equal(await ownMxOn(),false);assert.deepEqual(await ownMxAudit(),[]);
+            assert.deepEqual(ok(await setOwnMx(a.cookie,{enabled:true,reason:'Stress-test our own MX',ticketRef:'T-11'})),{ok:true,ownMxEnabled:true});assert.equal(await ownMxOn(),true);
+            assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).ownMxEnabled,true);
+            assert.deepEqual(ok(await setOwnMx(a.cookie,{enabled:false,reason:'Stress test finished'})),{ok:true,ownMxEnabled:false});assert.equal(await ownMxOn(),false);
+            assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).ownMxEnabled,false);
+            assert.deepEqual(await ownMxAudit(),[{operator_id:operatorId,reason:'Stress-test our own MX',ticket_ref:'T-11',before:{enabled:false},after:{enabled:true}},
+              {operator_id:operatorId,reason:'Stress test finished',ticket_ref:null,before:{enabled:true},after:{enabled:false}}]);
             // Lowering below the count deletes nothing; it only refuses new domains. Existing ones still re-add idempotently.
             assert.deepEqual(ok(await setLimit(a.cookie,{limit:50,reason:'Agency plan ended, back down'})).domainLimit,{used:101,limit:50,custom:true});
             assert.equal(await count(),101);
@@ -5821,7 +5833,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           } finally {
             for (const id of made) await local('DELETE',`/v1/domains/${id}`,undefined,b.cookie);
             await pool.query('DELETE FROM platform_operators WHERE user_id=$1',[operatorId]);
-            await pool.query('UPDATE workspaces SET domain_limit=NULL,relay_replies_enabled=false WHERE id=$1',[wid]);
+            await pool.query('UPDATE workspaces SET domain_limit=NULL,relay_replies_enabled=false,own_mx_enabled=false WHERE id=$1',[wid]);
             await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']);
           }
         });
@@ -50849,6 +50861,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // Off, with its hostname set, as every stage has it: nothing to report.
     const off = loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'off' });
     assert.equal(off.receivingMx, undefined);
+    // The hostname a workspace an operator opted in uses (workspaces.own_mx_enabled): only while our own inbound mail server is configured.
+    assert.equal(off.ownMxHost, 'inbound.mx.example');
+    assert.deepEqual([loadConfig({ ...base, NIGHTMAIL_MX_INBOUND_REGION: undefined }).ownMxHost, loadConfig({ ...base, MULTI_TENANT: 'false' }).ownMxHost,
+      loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX_HOST: undefined }).ownMxHost], [undefined, undefined, undefined]);
     assert.deepEqual([disabledSettings(), lines], [[], []]);
     // On, under any of its names, with or without the rest: exactly as off, one line for the process, and Health says why.
     for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }, { NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }])
@@ -50857,7 +50873,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.doesNotMatch(JSON.stringify(lines), /example/i);
     assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'unsupported' }]);
     // On with a hostname that isn't one: Health says both.
-    assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_RECEIVING_MX_HOST: 'inbound mx' }).receivingMx, undefined);
+    assert.deepEqual((({ receivingMx, ownMxHost }) => [receivingMx, ownMxHost])(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_RECEIVING_MX_HOST: 'inbound mx' })), [undefined, undefined]);
     assert.deepEqual(disabledSettings().map(s => [s.feature, s.reason]), [['receivingMx', 'invalid'], ['receivingMx', 'unsupported']]);
     // Values that aren't on or off are not valid, and off.
     for (const value of ['true', '']) assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: value }).receivingMx, undefined, JSON.stringify(value));
@@ -50947,6 +50963,47 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Each domain added is counted with why its record points where it does, and never named.
       const chosen = lines.filter(l => l.code === 'RECEIVING_MX_CHOSEN');
       assert.deepEqual(chosen.map(l => l.reason), ['enrollment_paused', 'own_mx', 'enrollment_paused']);
+      assert.doesNotMatch(JSON.stringify(chosen), /example/);
+    });
+  });
+  test('own MX: with the switch off, a domain added by a workspace an operator opted in points at our hostname, only while our own inbound mail server is configured; every other workspace, and every domain held before, keeps Amazon SES', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { wid } = await noticeFixture(runtime, db), own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
+      const { SESv2Client } = await import('@aws-sdk/client-sesv2');
+      Object.assign(runtime.config, { liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, receivingMx: undefined });
+      t.mock.method(SESv2Client.prototype, 'send', async () => ({ DkimAttributes: { Tokens: ['tokena', 'tokenb', 'tokenc'], SigningHostedZone: 'dkim.amazonses.com', Status: 'PENDING' } }));
+      const networkGuard = globalThis.fetch;
+      t.after(() => { globalThis.fetch = networkGuard; });
+      globalThis.fetch = async () => Response.json({ Status: 3 });
+      t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const receiving = (d: Json) => d.dns.find((r: Json) => r.purpose === 'receiving').value;
+      const add = async (label: string) => ok(await local('POST', '/v1/domains', { name: `${unique(label)}.example` }), 201);
+      const target = async (name: string) => (await db.query('SELECT mx_host FROM domain_claims WHERE workspace_id=$1 AND name=$2', [wid, name])).rows[0].mx_host;
+      const optIn = (on: boolean) => db.query('UPDATE workspaces SET own_mx_enabled=$2 WHERE id=$1', [wid, on]);
+      cleanup(t, async () => { await optIn(false); });
+
+      // Our own inbound mail server configured, the switch off: a workspace not opted in keeps Amazon SES.
+      Object.assign(runtime.config, { mxInbound: { token: randomUUID(), region: REGION }, ownMxHost: own });
+      const before = await add('optin-before');
+      assert.deepEqual([receiving(before), await target(before.name)], [ses, null]);
+      // Opted in: a domain added now records and shows our hostname; the one added before keeps Amazon SES.
+      await optIn(true);
+      const added = await add('optin-on');
+      assert.deepEqual([receiving(added), await target(added.name)], [own, own]);
+      assert.equal(receiving(ok(await local('GET', `/v1/domains/${added.id}`))), own);
+      assert.deepEqual([receiving(ok(await local('GET', `/v1/domains/${before.id}`))), await target(before.name)], [ses, null]);
+      // Before our own inbound mail server is configured, an opted-in workspace never points a domain at it.
+      runtime.config.ownMxHost = undefined;
+      const unconfigured = await add('optin-unconfigured');
+      assert.deepEqual([receiving(unconfigured), await target(unconfigured.name)], [ses, null]);
+      // Opted out again: new domains go back to Amazon SES, and the one on our hostname keeps it.
+      runtime.config.ownMxHost = own;
+      await optIn(false);
+      const after = await add('optin-off');
+      assert.deepEqual([receiving(after), await target(after.name)], [ses, null]);
+      assert.deepEqual([receiving(ok(await local('GET', `/v1/domains/${added.id}`))), await target(added.name)], [own, own]);
+      const chosen = lines.filter(l => l.code === 'RECEIVING_MX_CHOSEN');
+      assert.deepEqual(chosen.map(l => l.reason), ['enrollment_paused', 'own_mx_opt_in', 'enrollment_paused', 'enrollment_paused']);
       assert.doesNotMatch(JSON.stringify(chosen), /example/);
     });
   });

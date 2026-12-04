@@ -90,6 +90,9 @@ export interface Config {
   mxInbound?: import('../protocol/mx-keys.js').MxAuth & {region:string};
   /** While NIGHTMAIL_RECEIVING_MX is on (and mxInbound is set): the one hostname a domain added now points its MX record at. */
   receivingMx?: string;
+  /** While our own inbound mail server is on (mxInbound) and NIGHTMAIL_RECEIVING_MX_HOST is set, whatever NIGHTMAIL_RECEIVING_MX says:
+   * the hostname a domain added now by a workspace an operator opted in (workspaces.own_mx_enabled) points its MX record at. */
+  ownMxHost?: string;
   /** The SNS topic our own inbound mail server's hosts report their minutes and targets through (src/operator/health/mx.ts); absent while it is off. */
   mxHealthTopic?: string;
   /** The mail gateway's IMAP and SMTP hosts for mail clients (MAILGW_PUBLIC_DOMAIN); set only while the gateway is. */

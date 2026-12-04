@@ -244,7 +244,7 @@ function Waitlist() {
 
 // ---------------------------------------------------------------- one workspace
 
-type ActionKind = 'pause' | 'resume' | 'hold' | 'release' | 'limit' | 'growth' | 'domains' | 'repliesOn' | 'repliesOff' | 'campaign'
+type ActionKind = 'pause' | 'resume' | 'hold' | 'release' | 'limit' | 'growth' | 'domains' | 'repliesOn' | 'repliesOff' | 'ownMxOn' | 'ownMxOff' | 'campaign'
 type PendingAction = { kind: ActionKind; key: string; campaign?: OperatorCampaign }
 const open = (kind: ActionKind, campaign?: OperatorCampaign): PendingAction => ({ kind, key: crypto.randomUUID(), campaign })
 
@@ -265,6 +265,7 @@ export function OperatorWorkspacePage() {
     ...(data?.score?.limit?.growth ? [{ label: 'Lift growth pace…', onSelect: () => setAction(open('growth')) }] : []),
     { label: 'Set domain limit…', onSelect: () => setAction(open('domains')) },
     data?.relayRepliesEnabled ? { label: 'Turn off reply forwarding…', onSelect: () => setAction(open('repliesOff')) } : { label: 'Turn on reply forwarding…', onSelect: () => setAction(open('repliesOn')) },
+    data?.ownMxEnabled ? { label: 'Turn off own inbound MX…', onSelect: () => setAction(open('ownMxOff')) } : { label: 'Turn on own inbound MX…', onSelect: () => setAction(open('ownMxOn')) },
   ]
   return <>
     <PageHeader title={data?.workspace.name ?? 'Workspace'} backTo="/operator" actions={role === 'operator' ? data ? <DropdownMenu label="Workspace actions" title={data.workspace.name} trigger={<ActionsTrigger />} items={items} /> : <ActionsTrigger disabled /> : undefined} />
@@ -337,6 +338,7 @@ function WorkspaceBody({ data, canAct, onReleaseCampaign }: { data: OperatorWork
           ['Pause', connection?.paused ? `${standing?.pauseKind === 'bounce' ? 'Bounce-only' : 'Full'}${connection.pauseReason ? ` · ${connection.pauseReason}` : ''}` : 'Not paused'],
           ['SES tenants', !connection ? '—' : connection.resuming ? 'Enabling before sending resumes' : connection.tenants.length ? connection.tenants.map(t => `${t.region} ${t.applied === 'DISABLED' ? 'disabled' : t.applied === 'DISABLING' ? 'possibly disabled' : 'enabled'}`).join(' · ') : 'Enabled'],
           ['Reply forwarding', data.relayRepliesEnabled ? 'On' : 'Off'],
+          ['Inbound MX', data.ownMxEnabled ? 'On' : 'Off'],
           ['Marketing', standing?.marketingRelease ? `Released at ${standing.marketingRelease.percent}% until ${when(standing.marketingRelease.until)}` : standing?.marketingHeld ? 'Held' : 'Flowing'],
           ['Self-service', !offer ? '—' : offer.available ? `${label(offer.action ?? 'none')} available` : offer.reason ? `${offer.reason}${offer.availableAt ? ` From ${when(offer.availableAt)}.` : ''}` : 'Nothing to release'],
           ['Version', standing ? `${standing.version} · sequence ${standing.sequence}` : '—'],
@@ -432,6 +434,8 @@ const actionCopy: Record<ActionKind, { title: string; description?: string; conf
   domains: { title: 'Set the domain limit', confirm: 'Save limit', done: 'Domain limit saved' },
   repliesOn: { title: 'Turn on reply forwarding?', confirm: 'Turn on', done: 'Reply forwarding on' },
   repliesOff: { title: 'Turn off reply forwarding?', confirm: 'Turn off', done: 'Reply forwarding off' },
+  ownMxOn: { title: 'Turn on own inbound MX?', description: 'New domains point their MX at our own mail server. Existing domains don’t change.', confirm: 'Turn on', done: 'Own inbound MX on' },
+  ownMxOff: { title: 'Turn off own inbound MX?', description: 'New domains use Amazon SES. Existing domains don’t change.', confirm: 'Turn off', done: 'Own inbound MX off' },
   campaign: { title: 'Release this campaign?', confirm: 'Release campaign', done: 'Campaign released' },
 }
 const reasonLabel = 'Reason for the audit log'
@@ -509,6 +513,8 @@ function ActionForm({ action, workspace, onClose }: { action: PendingAction; wor
         case 'domains': return operatorApi.domainLimit(id, { ...why, limit: defaultDomains ? null : domainValue }, guard).then(() => undefined)
         case 'repliesOn': return operatorApi.relayReplies(id, { ...why, enabled: true }, guard).then(() => undefined)
         case 'repliesOff': return operatorApi.relayReplies(id, { ...why, enabled: false }, guard).then(() => undefined)
+        case 'ownMxOn': return operatorApi.ownMx(id, { ...why, enabled: true }, guard).then(() => undefined)
+        case 'ownMxOff': return operatorApi.ownMx(id, { ...why, enabled: false }, guard).then(() => undefined)
         case 'campaign': return operatorApi.releaseCampaign(action.campaign!.id, why, guard)
       }
     },
