@@ -146,6 +146,7 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   getRoutingAudit: rulesRead, listRoutingVersions: rulesRead, getRoutingVersion: rulesRead, restoreRoutingVersion: rulesChange, testRouting: rulesRead,
   listRuleVersions: rulesRead, restoreRuleVersion: rulesChange, setDecisionOptIns: rulesChange,
   listEndpoints: rulesRead, createEndpoint: rulesChange, getEndpoint: rulesRead, updateEndpoint: rulesChange, deleteEndpoint: rulesChange, sendEndpointVerification: rulesChange, testEndpoint: rulesChange,
+  getEndpointReplyForwarding: rulesRead, setEndpointReplyForwarding: rulesChange,
   createInboxConnection: rulesChange, getRuleVersion: rulesRead, checkRule: rulesRead, getRuleTypings: rulesRead,
   listRuleTemplates: rulesRead, listRuleRecipes: rulesRead, createRuleFromRecipe: rulesChange,
   updateRuleFromRecipe: rulesChange, updateRule: rulesChange, getRule: rulesRead, saveRule: rulesChange, deleteRule: rulesChange,

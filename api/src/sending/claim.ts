@@ -451,6 +451,14 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
       SELECT x.id, x.id IN (SELECT email_id FROM busy) AS busy,
         CASE WHEN starts_with(x.actor_key_id, 'mcp_') THEN x.mcp_allowed
           WHEN starts_with(x.actor_key_id,'forward:') THEN ${forwardStillAllowed(runtime, sql`x`)}
+          -- Reply through forwards (mailbox/relay/). A relayed reply goes out only while the workspace's switch and the
+          -- forward's own are still on and the forward is one its recipient allows and nobody paused: turning either off
+          -- stops what is queued too. A setup test or a notice to the forward's recipient needs only the forward itself.
+          WHEN starts_with(x.actor_key_id,'relay:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
+            WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,7) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND NOT h.paused
+              AND ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' FOR SHARE OF h)
+          WHEN starts_with(x.actor_key_id,'relay-note:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h
+            WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,12) AND h.type='forward' AND h.verified AND h.declined_at IS NULL FOR SHARE OF h)
           -- An owner notice (sendSystemEmail): only from the configured platform workspace, about a committed standing event.
           WHEN starts_with(x.actor_key_id, 'standing:') THEN x.campaign_id IS NULL AND x.workspace_id=${runtime.config.platformDomainWorkspace ?? null}::text
             AND EXISTS (SELECT FROM standing_events s WHERE s.id=substr(x.actor_key_id,10))
@@ -562,6 +570,11 @@ export async function recordOutcomes(runtime: Runtime, outcomes: Outcome[]) {
       INSERT INTO sending_email_events(id, workspace_id, email_id, type, provider_id, external_id, data, simulated, created_at)
       SELECT x.event_id, m.workspace_id, m.id, x.type, x.provider_id, x.external_id, x.data, ${simulated}::boolean, clock_timestamp()
       FROM input x JOIN mail m ON m.id = x.email_id ORDER BY m.workspace_id,m.id ON CONFLICT DO NOTHING RETURNING *
+    ), copies AS (
+      -- A forwarded copy's Amazon Message-ID, in the statement that records the acceptance: a reply to the copy can
+      -- arrive before the mailbox sync runs, and is matched by this ID (mailbox/relay/replies.ts matchCopy).
+      UPDATE mail_forward_copies c SET ses_message_id = x.provider_id FROM input x
+      WHERE x.type = 'accepted' AND x.provider_id IS NOT NULL AND c.workspace_id = x.workspace_id AND c.email_id = x.email_id AND c.ses_message_id IS NULL
     ), updated AS (
       UPDATE sending_emails e SET
         status = x.next_status, provider_id = coalesce(x.provider_id, e.provider_id),

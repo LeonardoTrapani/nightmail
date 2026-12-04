@@ -108,7 +108,7 @@ function decodeEndpoint(cursor: string | undefined) {
     return { unnamed, key, id };
   } catch { throw new ApiError(422, 'INVALID_CURSOR', 'cursor is not a cursor this endpoint returned.', 'cursor'); }
 }
-type WorkspaceResult = { config: Partial<Config> | null; programs: Programs | null; acted: Record<string, string>; names: Record<string, string>; endpoints: (EndpointRow & { routes: number; listed: boolean })[]; endpoints_more: boolean; hooks: Hook[]; hooks_more: boolean; keyed: (Slim & { key: string })[]; domains: { id: string; name: string; domain: string; hosts: string[]; status: string; catchAll: string }[] };
+type WorkspaceResult = { config: Partial<Config> | null; programs: Programs | null; acted: Record<string, string>; names: Record<string, string>; endpoints: (EndpointRow & { routes: number; listed: boolean })[]; endpoints_more: boolean; relay?: boolean; hooks: Hook[]; hooks_more: boolean; keyed: (Slim & { key: string })[]; domains: { id: string; name: string; domain: string; hosts: string[]; status: string; catchAll: string }[] };
 
 /** One rule as the overview lists it. `asks` names its AI decisions: decisions, or omens in the deprecated rituals list. */
 const overviewRule = (recipe: typeof RecipeRef, asks: 'decisions' | 'omens') => z.object({ key: z.string(), calls: z.array(z.string()).describe('Endpoint names it can call.'), delivers: z.array(z.string()).describe('Inbox keys it can deliver to.'), [asks]: z.array(z.string()).describe('The names of the AI decisions it asks for.'), questions: z.array(z.string()).describe('The question each of those decisions asks the AI, in the same order: testRules takes scores keyed by these.'), attachedTo: z.array(z.string()).describe('Address IDs or addresses it runs on.'),
@@ -150,6 +150,7 @@ export function registerInboundOverview(app: App, deps: Deps) {
     endpointsTruncated: z.boolean().describe(`True when the workspace has more endpoints or inbound webhooks than listed. Read them all with listEndpoints and listInboundWebhooks, following nextCursor until it is null.`),
     domains: z.array(OverviewDomain).describe('Every domain with its receiving status, including domains that only send.'),
     manage: z.boolean().describe('False for members and scoped keys: they see their addresses, without routes, rules, endpoints or domains.'),
+    replyForwarding: z.boolean().describe('True when this workspace may turn on reply forwarding for its forwards (getEndpointReplyForwarding). False for members and scoped keys.'),
     version: z.number().int().describe('The routing and rules version this overview was read at: send it as If-Match to setInboundAddressFlow.'),
   }).openapi('InboundOverview');
 
@@ -274,6 +275,7 @@ export function registerInboundOverview(app: App, deps: Deps) {
           (SELECT coalesce(jsonb_agg(to_jsonb(eps) || jsonb_build_object('listed', eps.id IN (SELECT id FROM first),
             'routes', coalesce((SELECT n FROM usage WHERE usage.id=eps.id),0))),'[]'::jsonb) FROM eps) AS endpoints,
           (SELECT count(*) > ${OVERVIEW_ENDPOINTS} FROM first) AS endpoints_more,
+          (SELECT relay_replies_enabled FROM workspaces WHERE id=${w}) AS relay,
           (SELECT coalesce(jsonb_agg(to_jsonb(hk) || jsonb_build_object('routes', coalesce((SELECT n FROM usage WHERE usage.id=hk.id),0)) ORDER BY hk.paused, hk.id DESC),'[]'::jsonb) FROM hk) AS hooks,
           (SELECT count(*) > ${OVERVIEW_ENDPOINTS} FROM hk) AS hooks_more,
           (SELECT coalesce(jsonb_agg(jsonb_build_object('id',m.id,'key',m.key,'address',m.address,'displayName',m.display_name)),'[]'::jsonb)
@@ -360,7 +362,7 @@ export function registerInboundOverview(app: App, deps: Deps) {
     ];
     // rituals (deprecated) is the same list under the names from before the rename.
     const rituals = rules.map(({ decisions, ...r }) => ({ ...r, omens: decisions }));
-    return c.json({ counts, routes: { data, nextCursor: last ? encode(last) : null }, rules, rituals, endpoints, endpointsTruncated: ws.endpoints_more || ws.hooks_more, domains: ws.domains, manage, version: routes.version } as never, 200);
+    return c.json({ counts, routes: { data, nextCursor: last ? encode(last) : null }, rules, rituals, endpoints, endpointsTruncated: ws.endpoints_more || ws.hooks_more, domains: ws.domains, manage, replyForwarding: ws.relay === true, version: routes.version } as never, 200);
   });
 
   // Every endpoint, a page at a time: what the Receiving screen's Endpoints list reads (the overview lists the first 100 of each kind).

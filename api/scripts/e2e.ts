@@ -110,6 +110,8 @@ Object.assign(SKIP, {
   deleteEndpoint: receivingMvp,
   sendEndpointVerification: receivingMvp,
   testEndpoint: receivingMvp,
+  getEndpointReplyForwarding: 'Reply forwarding is off for every workspace until an operator turns it on; the dev fixture is not opted in. Covered by isolated acceptance.',
+  setEndpointReplyForwarding: 'Reply forwarding is off for every workspace until an operator turns it on; the dev fixture is not opted in. Covered by isolated acceptance.',
   createInboxConnection: receivingMvp,
   checkRule: receivingMvp,
   getRuleTypings: receivingMvp,

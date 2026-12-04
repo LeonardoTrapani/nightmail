@@ -13119,6 +13119,75 @@
         "additionalProperties": false,
         "description": "Set while the source is what this recipe writes. Saving a different source makes the rule a script and drops it."
       },
+      "EndpointReplyForwarding": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "off",
+              "testing",
+              "on"
+            ],
+            "description": "off: replies go straight from the recipient’s own address, as forwards always worked. testing: a test email was sent and the switch turns on when the recipient’s reply to it arrives. on: forwarded mail comes from the address it was sent to, and the recipient’s Reply or Reply all goes out from that address."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address the test email was sent from. null when off."
+          },
+          "recipient": {
+            "type": "string",
+            "description": "The forward’s recipient: the test email goes to it, and the reply must come from it."
+          },
+          "testSentAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the last test email was sent."
+          },
+          "failure": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Stable code: OTHER_ADDRESS, DKIM_MISSING, DKIM_FAILED, DKIM_COVERAGE, DKIM_UNATTRIBUTED, SPF_FALLBACK_REFUSED, FROM_MISMATCH, DUPLICATE_HEADERS, MALFORMED_HEADERS, CONFLICT or FORWARD_OFF."
+              },
+              "message": {
+                "type": "string",
+                "description": "What went wrong and what to fix, for people."
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "at"
+            ],
+            "description": "Why the last reply to a test did not turn the switch on. null when none failed."
+          },
+          "nextStep": {
+            "type": "string",
+            "description": "What to do next, for people and agents."
+          }
+        },
+        "required": [
+          "status",
+          "address",
+          "recipient",
+          "testSentAt",
+          "failure",
+          "nextStep"
+        ]
+      },
       "EndpointPage": {
         "type": "object",
         "properties": {
@@ -17874,6 +17943,10 @@
             "type": "boolean",
             "description": "False for members and scoped keys: they see their addresses, without routes, rules, endpoints or domains."
           },
+          "replyForwarding": {
+            "type": "boolean",
+            "description": "True when this workspace may turn on reply forwarding for its forwards (getEndpointReplyForwarding). False for members and scoped keys."
+          },
           "version": {
             "type": "integer",
             "description": "The routing and rules version this overview was read at: send it as If-Match to setInboundAddressFlow."
@@ -17888,6 +17961,7 @@
           "endpointsTruncated",
           "domains",
           "manage",
+          "replyForwarding",
           "version"
         ]
       },
@@ -50071,6 +50145,374 @@
             "lang": "Shell",
             "label": "cURL",
             "source": "curl --request PUT \\\n  --url 'https://nightmail.dev/v1/rules/decisions' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"evaluateDomains\": [],\n  \"evaluateRoutes\": []\n}'"
+          }
+        ]
+      }
+    },
+    "/v1/endpoints/{name}/reply-forwarding": {
+      "get": {
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dashboardSession": []
+          },
+          {
+            "secureDashboardSession": []
+          }
+        ],
+        "tags": [
+          "Endpoints"
+        ],
+        "operationId": "getEndpointReplyForwarding",
+        "summary": "Read a forward’s reply forwarding",
+        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "The forward endpoint’s name."
+            },
+            "required": true,
+            "description": "The forward endpoint’s name.",
+            "name": "name",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointReplyForwarding"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-nightmail-permission": {
+          "permission": "receivingRules",
+          "level": "read",
+          "scope": "workspace",
+          "person": "admin",
+          "text": "Needs Receiving rules: read on the whole workspace. A person needs to be an owner or admin."
+        },
+        "x-codeSamples": [
+          {
+            "lang": "TypeScript",
+            "label": "TypeScript SDK",
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getEndpointReplyForwarding } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getEndpointReplyForwarding({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+          },
+          {
+            "lang": "Shell",
+            "label": "cURL",
+            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/endpoints/Example/reply-forwarding' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+          }
+        ]
+      },
+      "put": {
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dashboardSession": []
+          },
+          {
+            "secureDashboardSession": []
+          }
+        ],
+        "tags": [
+          "Endpoints"
+        ],
+        "operationId": "setEndpointReplyForwarding",
+        "summary": "Turn reply forwarding on or off",
+        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "The forward endpoint’s name."
+            },
+            "required": true,
+            "description": "The forward endpoint’s name.",
+            "name": "name",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "enabled"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointReplyForwarding"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-nightmail-permission": {
+          "permission": "receivingRules",
+          "level": "write",
+          "scope": "workspace",
+          "person": "admin",
+          "credential": "lasting",
+          "text": "Needs Receiving rules: write on the whole workspace. A person needs to be an owner or admin. Not a temporary agent token."
+        },
+        "x-codeSamples": [
+          {
+            "lang": "TypeScript",
+            "label": "TypeScript SDK",
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { setEndpointReplyForwarding } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await setEndpointReplyForwarding({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  body: {\n    \"enabled\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+          },
+          {
+            "lang": "Shell",
+            "label": "cURL",
+            "source": "curl --request PUT \\\n  --url 'https://nightmail.dev/v1/endpoints/Example/reply-forwarding' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"enabled\": false\n}'"
           }
         ]
       }

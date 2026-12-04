@@ -27,6 +27,8 @@ export type Overview = {
   counts: { address: number; auto: number; route: number; pattern: number; catch_all: number; inbox: number }
   routes: { data: RouteEntry[]; nextCursor: string | null }
   rules: OverviewRule[]; endpoints: OverviewEndpoint[]; endpointsTruncated: boolean; domains: OverviewDomain[]; manage: boolean
+  /** True when this workspace may turn on reply forwarding for its forwards (getEndpointReplyForwarding). */
+  replyForwarding?: boolean
   /** The routing and rules version this was read at: setInboundAddressFlow's If-Match. */
   version?: number
 }

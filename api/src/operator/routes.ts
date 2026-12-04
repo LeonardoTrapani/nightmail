@@ -88,6 +88,7 @@ const WorkspaceView = z.object({ workspace: z.object({ id: z.string(), name: z.s
   members: z.array(z.object({ userId: z.string(), email: z.string(), role: z.string() })), siblings: z.array(z.object({ id: z.string(), name: z.string() })),
   override: z.object({ daily: z.number().int(), expiresAt: z.string().nullable() }).nullable(), exempt: z.boolean(),
   domainLimit: DomainLimit,
+  relayRepliesEnabled: z.boolean().describe('Reply forwarding: this workspace may turn on "replies go out from this address" on its forwards (src/mailbox/relay/).'),
   campaigns: z.array(z.object({ id: z.string(), name: z.string(), state: z.string(), pauseReason: z.unknown().nullable(), quarantines: z.number().int() })) }).openapi('OperatorWorkspace');
 
 // Timestamps leave as ISO 8601 with microseconds; a page cursor is the last row's "at|key", opaque to clients.
@@ -199,6 +200,13 @@ export const operatorChanges = {
     const { rows: [view] } = await tx.execute<{ domainLimit: z.infer<typeof DomainLimit> }>(sql`SELECT (${domainLimitOf(wid)}) AS "domainLimit"`);
     return { result: { ok: true as const, domainLimit: view!.domainLimit }, audit: { action: 'operator-set-domain-limit', before: { limit: before!.limit }, after: { limit: body.limit }, reason: body.reason, ticketRef: body.ticketRef } };
   },
+  /** Reply forwarding for the workspace's forwards (src/mailbox/relay/). Off stops relaying at once: each forward keeps its own switch for when it is on again. */
+  relayReplies: async (tx: DbExecutor, wid: string, body: Reasons & { enabled: boolean }): OperatorChange<{ ok: true; relayRepliesEnabled: boolean }> => {
+    const { rows: [before] } = await tx.execute<{ enabled: boolean }>(sql`SELECT relay_replies_enabled AS enabled FROM workspaces WHERE id=${wid} FOR NO KEY UPDATE`);
+    if (!before) notFound('Workspace');
+    await tx.execute(sql`UPDATE workspaces SET relay_replies_enabled=${body.enabled} WHERE id=${wid}`);
+    return { result: { ok: true as const, relayRepliesEnabled: body.enabled }, audit: { action: 'operator-set-relay-replies', before: { enabled: before!.enabled }, after: { enabled: body.enabled }, reason: body.reason, ticketRef: body.ticketRef } };
+  },
   /** Releases a paused Hosted campaign (a quarantine's review): it sends again, or waits for its schedule. */
   releaseCampaign: async (tx: DbExecutor, operator: OperatorIdentity, campaignId: string, body: Reasons, workspaceId?: string): OperatorChange<ReturnType<typeof done>> => {
     const { rows: [campaign] } = await tx.execute<{ workspace_id: string; state: string; prepared: number; total: number; request_id: string | null; scheduled_at: string | null; pause_reason: { code: string } | null; quarantines: number; name: string }>(sql`SELECT c.workspace_id,c.state,c.prepared,c.total,c.request_id,c.scheduled_at,c.pause_reason,c.quarantines,coalesce(c.draft->>'name',c.id) AS name
@@ -256,6 +264,7 @@ export function registerOperator(app: App) {
       (SELECT CASE WHEN send_cap_override IS NOT NULL THEN json_build_object('daily',send_cap_override,'expiresAt',send_cap_override_expires_at) END FROM workspaces WHERE id=${wid}) AS override,
       (SELECT exempt_hosted_quotas FROM workspaces WHERE id=${wid}) AS exempt,
       (${domainLimitOf(wid)}) AS "domainLimit",
+      (SELECT relay_replies_enabled FROM workspaces WHERE id=${wid}) AS "relayRepliesEnabled",
       coalesce((SELECT json_agg(x) FROM (SELECT id,coalesce(draft->>'name',id) AS name,state,pause_reason AS "pauseReason",quarantines FROM sending_campaigns
         WHERE workspace_id=${wid} AND (quarantines>0 OR state IN ('sending','paused','scheduled')) ORDER BY updated_at DESC LIMIT 20) x),'[]') AS campaigns`);
     return c.json({ ...row!, score, standing: score.standing }, 200);
@@ -344,6 +353,13 @@ export function registerOperator(app: App) {
     const body = c.req.valid('json'), wid = c.req.valid('param').id;
     const operator = await operatorActor(c, 'operator');
     return c.json(await mutate(c, operator, wid, body, tx => operatorChanges.domainLimit(tx, wid, body)), 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'put', path: '/v1/operator/workspaces/{id}/relay-replies', operationId: 'operatorSetRelayReplies',
+    request: { params: WorkspaceParam, headers: z.object(Mutation), body: json(z.object({ enabled: z.boolean(), reason: Reason, ticketRef: TicketRef }).strict()) },
+    responses: { 200: response(z.object({ ok: z.literal(true), relayRepliesEnabled: z.boolean() })), ...errors } }), async c => {
+    const body = c.req.valid('json'), wid = c.req.valid('param').id;
+    const operator = await operatorActor(c, 'operator');
+    return c.json(await mutate(c, operator, wid, body, tx => operatorChanges.relayReplies(tx, wid, body)), 200);
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/campaigns/{id}/release', operationId: 'operatorReleaseCampaign',
     request: { params: WorkspaceParam, headers: z.object(Mutation), body: json(MutationBody) }, responses: { 200: response(Done), ...errors } }), async c => {

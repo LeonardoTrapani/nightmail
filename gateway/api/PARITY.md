@@ -135,6 +135,8 @@ self-hosted simulated mode only:
 | deleteEndpoint | DELETE | /v1/endpoints/{name} | typescript |
 | getEndpoint | GET | /v1/endpoints/{name} | typescript |
 | updateEndpoint | PATCH | /v1/endpoints/{name} | typescript |
+| getEndpointReplyForwarding | GET | /v1/endpoints/{name}/reply-forwarding | typescript |
+| setEndpointReplyForwarding | PUT | /v1/endpoints/{name}/reply-forwarding | typescript |
 | testEndpoint | POST | /v1/endpoints/{name}/test | typescript |
 | sendEndpointVerification | POST | /v1/endpoints/{name}/verification | typescript |
 | receiveCloudFormationSnsEvent | POST | /v1/events/cloudformation | typescript |

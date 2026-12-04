@@ -4987,6 +4987,43 @@ export type RuleRecipeRef = {
     };
 };
 
+export type EndpointReplyForwarding = {
+    /**
+     * off: replies go straight from the recipient’s own address, as forwards always worked. testing: a test email was sent and the switch turns on when the recipient’s reply to it arrives. on: forwarded mail comes from the address it was sent to, and the recipient’s Reply or Reply all goes out from that address.
+     */
+    status: 'off' | 'testing' | 'on';
+    /**
+     * The address the test email was sent from. null when off.
+     */
+    address: string | null;
+    /**
+     * The forward’s recipient: the test email goes to it, and the reply must come from it.
+     */
+    recipient: string;
+    /**
+     * When the last test email was sent.
+     */
+    testSentAt: string | null;
+    /**
+     * Why the last reply to a test did not turn the switch on. null when none failed.
+     */
+    failure: {
+        /**
+         * Stable code: OTHER_ADDRESS, DKIM_MISSING, DKIM_FAILED, DKIM_COVERAGE, DKIM_UNATTRIBUTED, SPF_FALLBACK_REFUSED, FROM_MISMATCH, DUPLICATE_HEADERS, MALFORMED_HEADERS, CONFLICT or FORWARD_OFF.
+         */
+        code: string;
+        /**
+         * What went wrong and what to fix, for people.
+         */
+        message: string;
+        at: string;
+    } | null;
+    /**
+     * What to do next, for people and agents.
+     */
+    nextStep: string;
+};
+
 export type EndpointPage = {
     data: Array<Endpoint>;
     nextCursor: string | null;
@@ -6731,6 +6768,10 @@ export type InboundOverview = {
      * False for members and scoped keys: they see their addresses, without routes, rules, endpoints or domains.
      */
     manage: boolean;
+    /**
+     * True when this workspace may turn on reply forwarding for its forwards (getEndpointReplyForwarding). False for members and scoped keys.
+     */
+    replyForwarding: boolean;
     /**
      * The routing and rules version this overview was read at: send it as If-Match to setInboundAddressFlow.
      */
@@ -21000,6 +21041,148 @@ export type SetDecisionOptInsResponses = {
 };
 
 export type SetDecisionOptInsResponse = SetDecisionOptInsResponses[keyof SetDecisionOptInsResponses];
+
+export type GetEndpointReplyForwardingData = {
+    body?: never;
+    path: {
+        /**
+         * The forward endpoint’s name.
+         */
+        name: string;
+    };
+    query?: never;
+    url: '/v1/endpoints/{name}/reply-forwarding';
+};
+
+export type GetEndpointReplyForwardingErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type GetEndpointReplyForwardingError = GetEndpointReplyForwardingErrors[keyof GetEndpointReplyForwardingErrors];
+
+export type GetEndpointReplyForwardingResponses = {
+    /**
+     * Success
+     */
+    200: EndpointReplyForwarding;
+};
+
+export type GetEndpointReplyForwardingResponse = GetEndpointReplyForwardingResponses[keyof GetEndpointReplyForwardingResponses];
+
+export type SetEndpointReplyForwardingData = {
+    body: {
+        enabled: boolean;
+    };
+    path: {
+        /**
+         * The forward endpoint’s name.
+         */
+        name: string;
+    };
+    query?: never;
+    url: '/v1/endpoints/{name}/reply-forwarding';
+};
+
+export type SetEndpointReplyForwardingErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type SetEndpointReplyForwardingError = SetEndpointReplyForwardingErrors[keyof SetEndpointReplyForwardingErrors];
+
+export type SetEndpointReplyForwardingResponses = {
+    /**
+     * Success
+     */
+    200: EndpointReplyForwarding;
+};
+
+export type SetEndpointReplyForwardingResponse = SetEndpointReplyForwardingResponses[keyof SetEndpointReplyForwardingResponses];
 
 export type ListEndpointsData = {
     body?: never;

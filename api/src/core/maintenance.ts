@@ -306,6 +306,10 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     // Unrouted mail for unknown recipients is kept 30 days: oldest first in 1,000-row batches (at most 5,000 per
     // hourly run, with pauses between batches), also retiring unreferenced mail_messages and queueing storage deletes.
     { name: 'mail_unrouted', ...inbound, size: 1000, batches: 5, oldest: sql`SELECT min(created_at) FROM mail_unrouted WHERE created_at<${cutoff}`, statement: () => sql`SELECT mail_unrouted_prune_batch(1000) AS n` },
+    // Reply through forwards (src/mailbox/relay/): a forwarded copy's record is kept two years, and 30 days more so a reply
+    // to one just past them is still told it is too old; what was decided about a received reply is kept 90 days.
+    expired('mail_forward_copies', 'mail_forward_copies', at('expires_at'), sql`expires_at<now()-interval '30 days'`),
+    expired('mail_relay_replies', 'mail_relay_replies', at('created_at'), sql`created_at<now()-interval '90 days'`),
     // Received-mail events and webhook deliveries are kept 30 days. A delivery still held for a paused endpoint after that is
     // dead-lettered with ENDPOINT_PAUSED_EXPIRED (unpause no longer resumes it) and kept 7 more days so the reason is seen.
     expired('mailbox_events', 'mailbox_events', at('created_at'), sql`created_at<${cutoff}`, inbound),

@@ -35,7 +35,7 @@ const resources: Record<string, { label: string; actions: Record<string, string>
     get: 'getRule', save: 'saveRule', delete: 'deleteRule', check: 'checkRule', typings: 'getRuleTypings', templates: 'listRuleTemplates', recipes: 'listRuleRecipes', createFromRecipe: 'createRuleFromRecipe', updateFromRecipe: 'updateRuleFromRecipe', update: 'updateRule', attach: 'attachRules', config: 'getRules', apply: 'applyRules', test: 'testRules', versions: 'listRuleVersions', restore: 'restoreRuleVersion', decisions: 'setDecisionOptIns',
   } },
   endpoints: { label: 'Endpoints: Slack, Discord, webhooks and forwards', actions: {
-    list: 'listEndpoints', listAll: 'listInboundEndpoints', get: 'getEndpoint', create: 'createEndpoint', update: 'updateEndpoint', delete: 'deleteEndpoint', verify: 'sendEndpointVerification', test: 'testEndpoint',
+    list: 'listEndpoints', listAll: 'listInboundEndpoints', get: 'getEndpoint', create: 'createEndpoint', update: 'updateEndpoint', delete: 'deleteEndpoint', verify: 'sendEndpointVerification', test: 'testEndpoint', replyForwarding: 'getEndpointReplyForwarding', setReplyForwarding: 'setEndpointReplyForwarding',
   } },
   inboundWebhooks: { label: 'Inbound webhooks', actions: {
     list: 'listInboundWebhooks', get: 'getInboundWebhook', create: 'createInboundWebhook', update: 'updateInboundWebhook', delete: 'deleteInboundWebhook', test: 'testInboundWebhook', redeliver: 'redeliverInboundMessage', rotateSecret: 'rotateInboundWebhookSecret', retry: 'retryInboundWebhookDelivery', deliveries: 'listInboundWebhookDeliveries',

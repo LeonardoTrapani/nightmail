@@ -32,13 +32,14 @@ import { endpointCall, endpointPayloads, type EndpointType } from '../ritual-sch
 import { legacyWebhookFormat, loopHeader, productName, webhookFormat } from '../brand.js';
 import { linkOrigin, servesWorkspace } from '../domains/link-domains.js';
 import { log } from '../log.js';
+import { registerReplyForwarding } from '../mailbox/relay/routes.js';
 
 // ── The model ─────────────────────────────────────────────────────────────────────────────
 type HeaderList = z.infer<typeof WebhookHeaders>;
 type StoredFormat = EndpointRecord['format'];
 /** Caps, per workspace. Paused webhooks don't count; chat and forward endpoints count whatever their state. */
 export const ENDPOINT_CAPS = { subscribed: 32, routeOnly: 500, other: 500 } as const;
-const targetBinding = (w: string, endpointId: string) => w + ':endpoint:' + endpointId;
+export const targetBinding = (w: string, endpointId: string) => w + ':endpoint:' + endpointId;
 /** Slack, Discord and forward endpoints keep the con_ ID prefix they always had, webhooks mwh_. */
 const newEndpointId = (type: EndpointType) => id(type === 'webhook' ? 'mwh' : 'con');
 
@@ -532,6 +533,7 @@ export async function resendForwardConfirmation(c: Ctx, tx: DbExecutor, w: strin
 
 export function registerEndpoints(app: App) {
   const manage = 'create, change, test or delete endpoints';
+  registerReplyForwarding(app);
   const findEndpoint = async (db: DbExecutor, w: string, name: string) => { const row = (await endpointRows(db, w, { name, limit: 1 }))[0]; if (!row) throw missingEndpoint(name); return row; };
   app.openapi(createRoute({ ...meta, method: 'get', path: base, operationId: 'listEndpoints', summary: 'List endpoints rules can call', request: { query: z.object({ type: z.enum(types).optional(), cursor: z.string().max(64).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }) }, responses: { 200: response(z.object({ data: z.array(Endpoint), nextCursor: z.string().nullable() }).openapi('EndpointPage')), ...errors } }), async c => {
     const w = receivingAdmin(c).workspaceId, q = c.req.valid('query'), rows = await endpointRows(c.env.db, w, q);
@@ -843,7 +845,7 @@ export async function forwardStopUrl(runtime: Runtime, endpointId: string, origi
 type Pending = { workspace_id: string; id: string; encrypted_target: string; request_from: string | null };
 const pendingWhere = async (token: string) => sql`proof_hash=${await digest(token)} AND type='forward' AND NOT verified AND declined_at IS NULL AND expires_at>now()`;
 async function decline(tx: DbExecutor, runtime: Runtime, row: Pending) {
-  await tx.execute(sql`UPDATE mailbox_webhooks SET verified=false,proof_hash=NULL,declined_at=now() WHERE workspace_id=${row.workspace_id} AND id=${row.id}`);
+  await tx.execute(sql`UPDATE mailbox_webhooks SET verified=false,proof_hash=NULL,declined_at=now(),relay_replies_enabled=false,relay_replies_status='off',relay_replies_test_copy=NULL WHERE workspace_id=${row.workspace_id} AND id=${row.id}`);
   const hash = await digest(await decrypt(runtime, row.encrypted_target, targetBinding(row.workspace_id, row.id)));
   await tx.execute(sql`INSERT INTO mail_forward_declines(workspace_id,address_hash) VALUES(${row.workspace_id},${hash}) ON CONFLICT(workspace_id,address_hash) DO UPDATE SET declined_at=now()`);
 }
@@ -968,7 +970,7 @@ const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'Automated, ju
  * the copies are made before the send's transaction (resolveAttachments); an upload a failed attempt leaves unused
  * expires with ordinary attachment retention.
  */
-async function forwardAttachments(runtime: Runtime, w: string, m: Received) {
+export async function forwardAttachments(runtime: Runtime, w: string, m: Received) {
   const rows = m.attachmentCount ? await runtime.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId, w), eq(mailAttachments.messageId, m.id))).orderBy(mailAttachments.id) : [];
   const { storeAttachmentBytes } = rows.length ? await wrapModuleLoad(() => import('../sending/mime.js')) : { storeAttachmentBytes: undefined };
   const screened = rows.length && runtime.config.hostedScreen ? (await wrapModuleLoad(() => import('../screening/screened-html.js'))).screenedAttachment : undefined;
@@ -1002,7 +1004,7 @@ async function forwardAttachments(runtime: Runtime, w: string, m: Received) {
  * asked the recipient to confirm, else the workspace's oldest permanent receiving address. A route can forward mail
  * for a pattern, a catch-all or an address without an inbox of its own, which has no address to send from.
  */
-async function forwardSender(tx: DbExecutor, w: string, recipient: string, requestFrom: string | null) {
+export async function forwardSender(tx: DbExecutor, w: string, recipient: string, requestFrom: string | null) {
   const candidates = sql.param([recipient, plusBase(recipient), ...(requestFrom ? [requestFrom] : [])]);
   const [box] = await tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), sql`${mailboxes.id}=(SELECT a.mailbox_id FROM mailbox_addresses a JOIN mailboxes b ON b.id=a.mailbox_id AND b.workspace_id=a.workspace_id
     WHERE a.workspace_id=${w} AND a.address=ANY(${candidates}::text[]) AND b.kind<>'inbox' AND b.expires_at IS NULL ORDER BY array_position(${candidates}::text[],a.address) LIMIT 1)`));
@@ -1022,6 +1024,14 @@ async function forwardSender(tx: DbExecutor, w: string, recipient: string, reque
  * leave the original From in place, which fails DMARC (and a p=reject domain is refused) once SES signs for another
  * domain. Each forward carries Auto-Submitted and a loop token, and any message carrying either is never forwarded
  * (forwardEligibility), so a forward that comes back, through another forwarder or another installation, stops there.
+ *
+ * Reply through forwards (src/mailbox/relay/, only for a workspace an operator turned it on for and a forward whose
+ * own switch is on): the copy is From the exact address the mail was sent to, also for a pattern or catch-all, with the
+ * same display name rule, the original subject and no Reply-To, so Reply and Reply all both come back to that address.
+ * The mailbox whose sending limits it uses is still forwardSender's. Its References start with an ID made for this
+ * copy, followed by the original's chain and the IDs this recipient's inbox holds for the conversation's earlier
+ * messages, and each copy is recorded in mail_forward_copies for the reply to be matched against. It names who a reply
+ * reaches. The recipient's own mail, and a reply the reply path took, is never forwarded back to them.
  */
 async function sendForward(runtime: Runtime, w: string, endpointId: string, address: string, requestFrom: string | null, messageId: string, recipient: string, grants: string[]) {
   // Ingest stores eligibility from the full message. Check the retained original and apply today's DMARC rule before
@@ -1045,6 +1055,16 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   await runtime.db.transaction(async tx => {
     await checkExternal(tx, w, address);
     const m = await received(tx), box = await forwardSender(tx, w, recipient, requestFrom);
+    const relay = (await tx.execute<{ on: boolean; own: boolean; taken: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on,
+        ws.relay_replies_enabled AND EXISTS(SELECT FROM mail_relay_replies r WHERE r.workspace_id=h.workspace_id AND r.message_id=${m.id} AND r.recipient=${address}) AS taken,
+        EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=h.workspace_id AND lower(coalesce(d.receiving_host,d.name))=split_part(${recipient},'@',2)) AS own
+      FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${endpointId}`)).rows[0];
+    const relayModule = relay?.on ? await import('../mailbox/relay/replies.js') : null;
+    const replies = relayModule && !await relayModule.relayYields(tx, w, endpointId, plusBase(recipient.toLowerCase())) ? relayModule : null;
+    // What the reply path took from this recipient (a reply, also the one to a setup test), and with replies on any mail of their own, is never forwarded back to them.
+    if (relay?.taken || (replies && (m.fromAddress ?? '').toLowerCase() === address)) return;
+    // The address the mail was sent to, when it is one of this workspace's: a pattern's or a catch-all's has no mailbox of its own.
+    const business = replies && relay!.own && ReplyAddress.safeParse(recipient).success ? recipient.toLowerCase() : box.address;
     const stopUrl = await forwardStopUrl(runtime, endpointId, await linkOrigin(runtime, tx, w, box.address, 'forward'));
     // One forward per message and endpoint, decided in the same transaction as the send.
     if (!(await tx.execute(sql`INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,grants) VALUES(${w},${m.id},${endpointId},${JSON.stringify(grants)}::jsonb) ON CONFLICT DO NOTHING RETURNING 1`)).rowCount) return;
@@ -1064,6 +1084,29 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     const text = (m.text || (m.html ? htmlToPlain(m.html) : '')).slice(0, FORWARD_BODY);
     const rich = m.html ? safeForwardHtml(m.html) : null;
     const footer = `<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;color:#666;font-size:12px">Forwarded by ${escapeHtml(box.address)}.${notes ? ' ' + escapeHtml(notes) : ''} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>`;
+    if (replies) {
+      const list = (values: { address: string }[]) => values.map(v => v.address.toLowerCase()), to = list(m.to), cc = list(m.cc), wire = (v: string | null) => !!v && /^[\x21-\x3b\x3d\x3f-\x7e]{1,900}$/.test(v);
+      const snapshot = { from: (m.fromAddress ?? '').toLowerCase(), replyTo: list(m.replyTo), to, cc, bccOnly: ![...to, ...cc].some(a => a === business || a === plusBase(business)), messageId: wire(m.messageId) ? m.messageId : null, references: m.references.filter(wire), subject: m.subject };
+      const hosts = new Set((await tx.execute<{ host: string }>(sql`SELECT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w}`)).rows.map(r => r.host));
+      const others = [...new Set([...snapshot.replyTo.length ? snapshot.replyTo : [snapshot.from], ...snapshot.bccOnly ? [] : [...to, ...cc]])].filter(a => a !== address && a !== business && ReplyAddress.safeParse(a).success && !hosts.has(a.split('@')[1]!));
+      const lines = replies.copyLines(others, notes, stopUrl, business), copyId = replies.newCopyId(business);
+      const ancestors = await replies.inboxAncestors(tx, w, address, [...snapshot.references, ...wire(m.inReplyTo) ? [m.inReplyTo!] : []]);
+      const quiet = 'color:#666;font-size:12px', label = box.address === business ? box.displayName || business.split('@')[0]! : business.split('@')[0]!;
+      const sent = await sendFromMailbox(runtime, tx, {
+        actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send'], domains: [] },
+        scope: { workspaceId: w }, mailbox: box, from: business,
+        fromName: `${sender} via ${label.replace(/[\x00-\x1f@<>\x7f]/g, ' ').slice(0, 80)}`,
+        to: [address], cc: [], bcc: [], replyTo: [],
+        subject: m.subject.slice(0, 998) || '(no subject)',
+        text: `${lines.top ? lines.top + '\n\n' : ''}${text || '(No plain text)'}\n\n--\n${lines.footer}\n${lines.stop}`,
+        ...(rich && rich.length <= FORWARD_BODY ? { html: `${lines.top ? `<div style="margin-bottom:16px;padding-bottom:8px;border-bottom:1px solid #ddd;${quiet}">${escapeHtml(lines.top)}</div>` : ''}${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>` } : {}),
+        screen: true, inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated',
+        headers: [{ name: loopHeader, value: 'v1.1.' + token }, { name: 'X-Auto-Response-Suppress', value: 'All' }],
+        attachments: files,
+      });
+      await tx.execute(sql`UPDATE mail_forward_once SET email_id=${sent.message.sendingEmailId} WHERE workspace_id=${w} AND message_id=${m.id} AND endpoint=${endpointId}`);
+      await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,thread_id) VALUES(${copyId},${w},${endpointId},${sent.message.sendingEmailId},${address},${business},${JSON.stringify(snapshot)}::jsonb,${m.threadId})`);
+    } else {
     const sent = await sendFromMailbox(runtime, tx, {
       actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send'], domains: [] },
       scope: { workspaceId: w }, mailbox: box, from: box.address,
@@ -1077,6 +1120,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       attachments: files,
     });
     await tx.execute(sql`UPDATE mail_forward_once SET email_id=${sent.message.sendingEmailId} WHERE workspace_id=${w} AND message_id=${m.id} AND endpoint=${endpointId}`);
+    }
     // Last, once the email is queued: still allowed, under a lock a Stop or Decline (decline) waits for. One that came at
     // any moment before (the attachments, the screening, the queueing) refuses this message, and the queued email goes
     // with this transaction; one that comes now waits only for the commit. The lock is held for that long only. The lock

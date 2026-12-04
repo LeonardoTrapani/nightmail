@@ -4,14 +4,14 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearchParams } from 'react-router'
 import { Check, X } from 'lucide-react'
-import { Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, PageHeader, Pagination, SearchField, Select, StatusBadge, Tabs, useToast } from '../../components/ui'
+import { Alert, Button, ButtonLink, ConfirmDialog, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, LoadingRegion, PageHeader, Pagination, SearchField, Select, SkeletonText, StatusBadge, Tabs, useToast, type Tone } from '../../components/ui'
 import { useApiDef, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { useResolvedAddresses } from '../../data/addresses'
 import { isAbortError, request } from '../../data/live'
 import { errorText, type InboundAddress, type WebhookSecrets } from '../../data/types'
 import { WebhookSecretsDialog } from './shared'
-import { number } from '../../lib/format'
+import { number, relativeTime } from '../../lib/format'
 import { useMediaQuery } from '../../lib/media'
 import { FlowPanel, mailOf } from './panel'
 import { splitOf } from './flow'
@@ -203,6 +203,7 @@ function DestinationsTab({ overview, refresh }: { overview: Overview; refresh: (
   const [editing, setEditing] = useState<EditableEndpoint | null>(null), [editOpen, setEditOpen] = useState(false)
   const [deleting, setDeleting] = useState<OverviewEndpoint | null>(null), [deleteOpen, setDeleteOpen] = useState(false)
   const [secrets, setSecrets] = useState<(WebhookSecrets & { name: string }) | null>(null)
+  const [replying, setReplying] = useState<OverviewEndpoint | null>(null), [replyOpen, setReplyOpen] = useState(false)
   const scope = useRequestScope()
   async function act(e: OverviewEndpoint, path: string, method: string, body: unknown, done: string) {
     try {
@@ -235,6 +236,7 @@ function DestinationsTab({ overview, refresh }: { overview: Overview; refresh: (
           { label: 'Edit', onSelect: () => { setEditing(e); setEditOpen(true) } },
           ...(e.type !== 'forward' ? [{ label: 'Send a test message', onSelect: () => void act(e, '/test', 'POST', undefined, `Test posted to ${e.call}.`) }] : []),
           ...(e.type === 'forward' && e.status !== 'ready' ? [{ label: 'Resend confirmation', onSelect: () => void act(e, '/verification', 'POST', {}, 'Confirmation email queued.') }] : []),
+          ...(overview.replyForwarding && e.type === 'forward' && e.status === 'ready' ? [{ label: 'Reply forwarding', onSelect: () => { setReplying(e); setReplyOpen(true) } }] : []),
           { label: e.status === 'paused' ? 'Resume' : 'Pause', onSelect: () => void act(e, '', 'PATCH', { paused: e.status !== 'paused' }, e.status === 'paused' ? 'Resumed.' : 'Paused. Calls wait until you resume.') },
           { label: 'Delete', destructive: true, onSelect: () => { setDeleting(e); setDeleteOpen(true) } },
         ]} /> },
@@ -248,9 +250,42 @@ function DestinationsTab({ overview, refresh }: { overview: Overview; refresh: (
     }} />
     <CreatedEndpointDialog created={created} onClose={() => setCreated(null)} />
     <WebhookSecretsDialog secrets={secrets} title={`${secrets?.name ?? ''} · ${secrets?.secret ? 'New signing secret' : 'Verification token'}`} onClose={() => setSecrets(null)} />
+    {overview.replyForwarding && <ReplyForwardingDialog name={replying?.name ?? null} open={replyOpen} onOpenChange={setReplyOpen} />}
     <ConfirmDialog open={deleteOpen} onOpenChange={setDeleteOpen} danger title={`Delete ${deleting?.name ?? 'this destination'}?`} description="Rules and addresses that send to it stop delivering. This can’t be undone." confirmLabel="Delete destination"
       onConfirm={() => deleting ? act(deleting, '', 'DELETE', undefined, `${deleting.name} deleted.`) : undefined} />
   </div>
+}
+
+/** getEndpointReplyForwarding: whether a forward's recipient replies from the address the mail was sent to. */
+type ReplyForwarding = { status: 'off' | 'testing' | 'on'; address: string | null; recipient: string; testSentAt: string | null; failure: { code: string; message: string; at: string } | null; nextStep: string }
+const replyStatus: Record<ReplyForwarding['status'], { label: string; tone: Tone }> = { off: { label: 'Off', tone: 'neutral' }, testing: { label: 'Waiting for a reply', tone: 'warning' }, on: { label: 'On', tone: 'success' } }
+/** A forward's reply forwarding: on after its recipient replies to one test email. Polls while it waits for that reply. */
+function ReplyForwardingDialog({ name, open, onOpenChange }: { name: string | null; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const toast = useToast(), client = useQueryClient(), scope = useRequestScope()
+  const key = ['reply-forwarding', name ?? ''] as const
+  const state = useApiQuery(key, (_api, signal) => request<ReplyForwarding>(`/v1/endpoints/${encodeURIComponent(name!)}/reply-forwarding`, { signal }),
+    { enabled: open && !!name, interval: data => data?.status === 'testing' ? 15_000 : false })
+  const [pending, setPending] = useState<'send' | 'off' | null>(null)
+  async function set(enabled: boolean) {
+    if (!name) return
+    setPending(enabled ? 'send' : 'off')
+    try { client.setQueryData(['nightmail', ...key], await request<ReplyForwarding>(`/v1/endpoints/${encodeURIComponent(name)}/reply-forwarding`, { method: 'PUT', body: { enabled }, scope })) }
+    catch (error) { if (!isAbortError(error)) toast(errorText(error), 'error') }
+    finally { setPending(null) }
+  }
+  const data = state.data, status = data?.status
+  const send = <Button variant={status === 'off' ? 'primary' : 'secondary'} loading={pending === 'send'} disabled={pending !== null} onClick={() => void set(true)}>{status === 'off' ? 'Send test email' : 'Send again'}</Button>
+  const off = <Button loading={pending === 'off'} disabled={pending !== null} onClick={() => void set(false)}>Turn off</Button>
+  return <Dialog open={open} onOpenChange={onOpenChange} title="Reply forwarding"
+    footer={!data ? state.error ? undefined : <ControlSkeleton width={136} /> : status === 'off' ? send : status === 'testing' ? <>{off}{send}</> : off}>
+    {state.error && !data ? <ErrorState error={state.error} onRetry={() => void state.refetch()} /> : !data ? <LoadingRegion label="Loading reply forwarding"><div className="stack"><SkeletonText width="100%" /><SkeletonText width="60%" /><SkeletonText width={96} /></div></LoadingRegion>
+      : <div className="stack">
+        <p>{`${data.status === 'on' ? 'Mail' : 'When on, mail'} forwarded to ${data.recipient} comes from the address it was sent to, and their Reply or Reply all goes out from that address.`}</p>
+        <div><StatusBadge status={replyStatus[data.status].label} tone={replyStatus[data.status].tone} /></div>
+        {data.status === 'testing' && !data.failure && <p className="muted">{`A test email was sent to ${data.recipient}. It turns on when they reply to it from that address.`}{data.testSentAt && ` Sent ${relativeTime(data.testSentAt)}.`}</p>}
+        {data.failure && <Alert tone="warning">{data.failure.message}</Alert>}
+      </div>}
+  </Dialog>
 }
 
 export function ReceivingPage() {

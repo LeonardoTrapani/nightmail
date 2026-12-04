@@ -551,7 +551,16 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const messageRowId = `msg_${(await digest(`${workspaceId}:${sesMessageId}`)).slice(0, 32)}`, notAfter = stagedBy(sourceKey, sesMessageId);
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
   const spam=verdicts.spam!=='PASS';
-  const quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
+  let quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
+  // Reply through forwards: a reply to one of this workspace's forwarded copies, from that copy's recipient, is not
+  // quarantined as spam, so it reaches the reply path, which relays it or tells its sender why not. A short reply reads
+  // as spam often enough, and a quarantine is silent. Decided from the header block alone; a virus is always quarantined.
+  if(quarantine==='MAILBOX_SPAM_QUARANTINED' && receipt.relay){
+    const {GetObjectCommand}=await loadIngestS3();
+    const object=await (await pool.get(receipt)).send(new GetObjectCommand({Bucket:receipt.bucket,Key:sourceKey,Range:`bytes=0-${HEADER_LIMIT-1}`,IfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {IfUnmodifiedSince:notAfter}})).catch(error=>{throw mapS3ReadError(rewritten(error,notAfter));});
+    const head=await headerBlock(await object.Body!.transformToByteArray());
+    if(await (await import('../relay/replies.js')).relayExempt(runtime,workspaceId,head)){quarantine=null;log('info',{code:'RELAY_REPLY_QUARANTINE_LIFTED',workspaceId});}
+  }
   if(quarantine){
     const {CopyObjectCommand}=await loadIngestS3();
     await (await pool.get(receipt)).send(new CopyObjectCommand({Bucket:receipt.bucket,Key:'quarantine/'+sesMessageId,CopySource:`${receipt.bucket}/${sourceKey}`,CopySourceIfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {CopySourceIfUnmodifiedSince:notAfter},TaggingDirective:'REPLACE'})).catch(error=>{throw mapS3ReadError(rewritten(error,notAfter));});
@@ -585,6 +594,12 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const stores=(input:IngestInput)=>receivedMailStore(runtime,workspaceId,input,client,{messageId:messageRowId,sesMessageId},possibleKept);
   return {workspaceId,receipt,notification,sesMessageId,sourceKey,notAfter,messageRowId,verdicts,spam,sesTimestamp,receivedAt,plan,initiallyKept,unverifiedKept,mightKeep:initiallyKept||possibleKept,s3:client,
     store:stores(initiallyKept?keptReceipt:needsDefault||receipt.delivery?.lifecycle==='kept'?{...receipt,delivery:undefined}:receipt),keptStore:stores(keptReceipt)};
+}
+/** A message's header fields alone, parsed: what is read of one before deciding whether to read the rest, or when the whole could not be parsed. */
+async function headerBlock(raw:Uint8Array){
+  let end=-1;
+  for(let i=0;i<Math.min(raw.length,HEADER_LIMIT);i++)if(raw[i]===10&&(raw[i+1]===10||(raw[i+1]===13&&raw[i+2]===10))){end=i+1;break;}
+  return end<0?null:parseInboundMime(raw.subarray(0,end));
 }
 type Prepared=Awaited<ReturnType<typeof prepareMessage>>;
 /**
@@ -653,6 +668,12 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   // rules saved meanwhile) and reads these verdicts from the stored message. Forward eligibility is recorded for
   // every message; the author check by any workspace that routes, not only one whose rules already run.
   verdicts.forwardEligible=forwardEligibility(message,email?.headers.map(h=>h.key)??[]);
+  // Reply through forwards: decided here, before the store, from the complete header fields (a message too large to parse
+  // is read by its header block, and is then answered with a notice instead of relayed). The job it queues acts once the message is stored.
+  if(receipt.relay){
+    const fields=email??await headerBlock(raw);
+    if(fields)await (await import('../relay/replies.js')).relayIntake(runtime,{workspaceId,messageRowId,sesMessageId,email:fields,from:flatten(fields.from)[0]?.address??from.address,envelopeFrom:notification.mail?.source?.toLowerCase()??null,sesFrom:common.from,verdicts,automated:!!message.automated,amazon:!mxIdPattern.test(sesMessageId)});
+  }
   let plan=p.plan;
   if(receipt.routing)Object.assign(verdicts,{ritualVerified:verifiedAuthor});
   if(receipt.routing?.programs){const {ritualPipeline,projectEmail}=await import('../../rituals/pipeline.js');const evaluated=await ritualPipeline(runtime,workspaceId,receipt.routing,projectEmail(message,attachments,verifiedAuthor),undefined,false,receipt.createdAt);plan=evaluated.plan;Object.assign(verdicts,{ritualScores:evaluated.answers},evaluated.omenCalls?{omenCalls:evaluated.omenCalls}:{},evaluated.acted.length?{ritualsActed:evaluated.acted}:{});}
@@ -880,4 +901,5 @@ const claimUnroutedJob: JobHandler = retryDatabaseFailures(async (runtime, paylo
   if (again?.rescan) throw new JobDeferred(new Date(Date.now() + 100).toISOString());
 });
 
-export const mailboxIngestJobs: Record<string, JobHandler> = { ...stagingJobs, 'mail.archiveSent': retryDatabaseFailures(async (r, p, j) => (await import('../send.js')).archiveSentMessage(r, j.workspaceId, String(p.messageId))), 'mail.deleteObjects': deleteMailObjects, [recoveryPage]: retryDatabaseFailures(async runtime => recoverMailReceipts(runtime, true)), 'mailbox.claimUnrouted': claimUnroutedJob, 'mailbox.ingest': mailboxIngestHandler };
+export const mailboxIngestJobs: Record<string, JobHandler> = { ...stagingJobs, 'mail.archiveSent': retryDatabaseFailures(async (r, p, j) => (await import('../send.js')).archiveSentMessage(r, j.workspaceId, String(p.messageId))), 'mail.deleteObjects': deleteMailObjects, [recoveryPage]: retryDatabaseFailures(async runtime => recoverMailReceipts(runtime, true)), 'mailbox.claimUnrouted': claimUnroutedJob, 'mailbox.ingest': mailboxIngestHandler,
+  'mailbox.relayReply': retryDatabaseFailures(async (r, p, j) => (await import('../relay/replies.js')).relayReplyJob(r, p, j)) };

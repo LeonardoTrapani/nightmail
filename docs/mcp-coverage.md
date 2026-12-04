@@ -192,6 +192,8 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `listRuleVersions` | `rules` · `versions` · rules |
 | `restoreRuleVersion` | `rules` · `restore` · rules |
 | `setDecisionOptIns` | `rules` · `decisions` · rules |
+| `getEndpointReplyForwarding` | `endpoints` · `replyForwarding` · endpoints |
+| `setEndpointReplyForwarding` | `endpoints` · `setReplyForwarding` · endpoints |
 | `listEndpoints` | `endpoints` · `list` · endpoints |
 | `createEndpoint` | `endpoints` · `create` · endpoints |
 | `getEndpoint` | `endpoints` · `get` · endpoints |

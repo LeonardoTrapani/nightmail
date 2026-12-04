@@ -5798,6 +5798,15 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.deepEqual(await quota(),{used:101,limit:102});
             const [audit]=(await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-domain-limit'`,[wid])).rows;
             assert.deepEqual(audit,{operator_id:operatorId,reason:'Agency needs more domains',ticket_ref:'T-9',before:{limit:null},after:{limit:102}});
+            // Reply forwarding (src/mailbox/relay/): off for every workspace until an operator turns it on, with a reason and an audit row; a customer can't.
+            const setRelay=(cookie:string,body:Json)=>local('PUT',`/v1/operator/workspaces/${wid}/relay-replies`,body,cookie),relayOn=async()=>(await pool.query('SELECT relay_replies_enabled AS on FROM workspaces WHERE id=$1',[wid])).rows[0].on;
+            assert.equal(await relayOn(),false);
+            error(await setRelay(b.cookie,{enabled:true,reason:'Turning on my own replies'}),403,'OPERATOR_REQUIRED');
+            error(await setRelay(a.cookie,{enabled:true,reason:'short'}),422,'VALIDATION_FAILED');assert.equal(await relayOn(),false);
+            assert.deepEqual(ok(await setRelay(a.cookie,{enabled:true,reason:'Owner asked to try replies',ticketRef:'T-10'})),{ok:true,relayRepliesEnabled:true});assert.equal(await relayOn(),true);
+            assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).relayRepliesEnabled,true);
+            assert.deepEqual((await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-relay-replies'`,[wid])).rows,[{operator_id:operatorId,reason:'Owner asked to try replies',ticket_ref:'T-10',before:{enabled:false},after:{enabled:true}}]);
+            assert.deepEqual(ok(await setRelay(a.cookie,{enabled:false,reason:'Back off after the trial'})),{ok:true,relayRepliesEnabled:false});assert.equal(await relayOn(),false);
             // Lowering below the count deletes nothing; it only refuses new domains. Existing ones still re-add idempotently.
             assert.deepEqual(ok(await setLimit(a.cookie,{limit:50,reason:'Agency plan ended, back down'})).domainLimit,{used:101,limit:50,custom:true});
             assert.equal(await count(),101);
@@ -5812,7 +5821,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           } finally {
             for (const id of made) await local('DELETE',`/v1/domains/${id}`,undefined,b.cookie);
             await pool.query('DELETE FROM platform_operators WHERE user_id=$1',[operatorId]);
-            await pool.query('UPDATE workspaces SET domain_limit=NULL WHERE id=$1',[wid]);
+            await pool.query('UPDATE workspaces SET domain_limit=NULL,relay_replies_enabled=false WHERE id=$1',[wid]);
             await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']);
           }
         });
@@ -52626,7 +52635,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         switch(cmd.constructor.name){
           case 'ListObjectsV2Command': assert.equal(i.Prefix,'staging/');assert.ok(i.MaxKeys<=1000);page++;return i.StartAfter?{Contents:[listed('spoof')]}:{Contents:[listed('orphan')],IsTruncated:true};
           case 'HeadObjectCommand': if(mid==='denied')throw Object.assign(Error(),{name:'AccessDenied'});if(mid==='unavailable')throw Error('synthetic temporary outage');return {ContentLength:raw.get(mid)!.length,ETag:'"fixture"'};
-          case 'GetObjectCommand': if(i.Range)assert.equal(i.Range,'bytes=0-16383');assert.equal(i.IfMatch,'"fixture"');await onGet?.(mid);return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
+          // The reply path's header probe of mail that would be quarantined as spam reads the first 64 KiB (pipeline.ts planIngest).
+          case 'GetObjectCommand': if(i.Range==='bytes=0-65535')return {Body:{transformToByteArray:async()=>raw.get(mid)!}};if(i.Range)assert.equal(i.Range,'bytes=0-16383');assert.equal(i.IfMatch,'"fixture"');await onGet?.(mid);return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
           case 'CopyObjectCommand': if(i.Key.startsWith('quarantine/')){if(quarantineDenied)throw Object.assign(Error(),{name:'AccessDenied'});if(i.Key.endsWith('spoof'))assert.equal(i.CopySourceIfMatch,'"fixture"');quarantined.push(i.Key);}if(i.CopySource.endsWith('/large')){assert.equal(i.CopySourceIfMatch,'"large"');assert.equal(i.TaggingDirective,'REPLACE');assert.equal(i.Tagging,'bane-kind=raw');largeReads.push('copy');}return {};
           case 'PutObjectTaggingCommand':await onTag?.();parts.push({tagged:i.Key,tags:i.Tagging});return {};
           case 'CreateMultipartUploadCommand':assert.equal(i.Tagging,'bane-kind=raw');return {UploadId:'upload'};
@@ -54231,6 +54241,271 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const sent=(await db.query("SELECT id,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Screened files'",[wid])).rows[0];
         assert.deepEqual((await db.query('SELECT filename,content_type FROM mail_attachments WHERE message_id=$1',[sent.id])).rows,[{filename:'photo.png',content_type:'image/png'}]);
         assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['fake.pdf','page.html']);
+      });
+      // Reply through forwards (src/mailbox/relay/). Off for every workspace until an operator turns it on; then a forward's
+      // own switch turns on when its recipient's reply to a test copy passes the sender check. Every received message below
+      // carries its own SES verdicts, envelope sender and SES's reading of From.
+      await t.test('forwards: reply through forwards is off until the workspace is opted in; then a copy comes from the address written to, and only its recipient’s authenticated reply to that copy goes out from it',async()=>{
+        const {dispatchDue}=await import('./src/sending/dispatcher.js');
+        const owner='rae@inbox.example',biz='marketing@receive.example',wire=(id:string)=>`${id}@${REGION==='us-east-1'?'email':REGION}.amazonses.com`;
+        const flag=(on:boolean)=>db.query('UPDATE workspaces SET relay_replies_enabled=$2 WHERE id=$1',[wid,on]);
+        const pass={spfVerdict:{status:'PASS'},dkimVerdict:{status:'PASS'},dmarcVerdict:{status:'PASS'}};
+        const take=async(mid:string,to:string[],mime:string,o:{scans?:Json;source?:string;from?:string}={})=>{
+          raw.set(mid,Buffer.from(mime));
+          await acceptInboundNotification(runtime,{region:REGION,topicArn:topic,message:{notificationType:'Received',mail:{messageId:mid,source:o.source??owner,commonHeaders:{subject:'Mail',from:[o.from??owner]}},
+            receipt:{...cleanScans,...pass,...o.scans,timestamp:new Date().toISOString(),recipients:to,action:{type:'S3',bucketName:bucket,topicArn:topic,objectKey:'staging/'+mid}}}});
+          await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
+          return (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+        };
+        const sig=(d:string,h='from:to:date:subject:message-id:in-reply-to:references')=>`DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=${d}; s=k1; h=${h}; bh=abc=; b=def=`;
+        // The recipient's reply as a mail app writes it: one aligned signature that covers the reply headers, unless told otherwise.
+        const reply=(mid:string,o:{to?:string;cc?:string;irt?:string;refs?:string[];from?:string;sigs?:string[];extra?:string[];body?:string;date?:Date}={})=>[
+          `From: Rae Owner <${o.from??owner}>`,`To: ${o.to??biz}`,...o.cc?[`Cc: ${o.cc}`]:[],`Date: ${(o.date??new Date()).toUTCString()}`,'Subject: Re: Quote',`Message-ID: <${mid}@inbox.example>`,
+          ...o.irt?[`In-Reply-To: <${o.irt}>`]:[],...o.refs?.length?[`References: ${o.refs.map(r=>`<${r}>`).join(' ')}`]:[],...o.sigs??[sig((o.from??owner).split('@')[1]!)],...o.extra??[],
+          'MIME-Version: 1.0','Content-Type: text/plain; charset=utf-8','',o.body??'Thanks, will do.'].join('\r\n');
+        const customer=(mid:string,o:{from?:string;to?:string;cc?:string;extra?:string[]}={})=>[`From: Ana Buyer <${o.from??'ana@example.org'}>`,`To: ${o.to??biz}`,...o.cc?[`Cc: ${o.cc}`]:[],'Subject: Quote',`Message-ID: <${mid}@example.org>`,...o.extra??[],'','Please send a quote.'].join('\r\n');
+        const from=(address:string)=>({source:address,from:address});
+        const decided=async(mid:string)=>(await db.query('SELECT message_id,decision,reason,auth_mode,outcome,email_id FROM mail_relay_replies WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+        const pick=(d:Json)=>[d.decision,d.reason,d.outcome];
+        const act=async(mid:string)=>{await run('mailbox.relayReply',{messageId:(await decided(mid)).message_id});return decided(mid);};
+        const sentRow=async(emailId:string)=>(await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND sending_email_id=$2',[wid,emailId])).rows[0];
+        const header=(m:Json,name:string)=>m.headers.filter((h:Json)=>h.name===name).map((h:Json)=>h.value as string);
+        const addresses=(list:Json[])=>list.map(a=>a.address);
+        const copyOf=async(messageId:string,hook:string)=>(await db.query('SELECT c.* FROM mail_forward_copies c JOIN mail_forward_once o ON o.email_id=c.email_id WHERE o.message_id=$1 AND o.endpoint=$2',[messageId,hook])).rows[0];
+        const forwardOf=async(mid:string,hook:string,o:Parameters<typeof customer>[1]&{to?:string}={},to=biz)=>{
+          const m=await take(mid,[to],customer(mid,o),from(o.from??'ana@example.org'));
+          assert.deepEqual(await forwardDelivery(hook,m.id),{status:'delivered',last_error:null,routed:true});
+          return {m,copy:await copyOf(m.id,hook)};
+        };
+        const noticesTo=async(address:string)=>(await db.query(`SELECT subject,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject LIKE 'Not sent:%' AND "to" @> $2::jsonb ORDER BY created_at`,[wid,JSON.stringify([{address}])])).rows;
+        const freshNotices=()=>db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id LIKE 'relay-notice%'",[wid]);
+        const receiptOf=async(mid:string)=>(await db.query('SELECT status,error FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+        const setting=(name:string)=>`/v1/endpoints/${name}/reply-forwarding`;
+        const hook=await confirmedForward('replies',owner);
+        await route(biz,['forward:replies'],'replies');
+        try{
+          // 1. Not opted in: the API answers as if the feature did not exist, and a forward is unchanged even with its own columns set.
+          error(await local('GET',setting('replies')),404,'NOT_FOUND');error(await local('PUT',setting('replies'),{enabled:true}),404,'NOT_FOUND');
+          assert.equal((await call('GET','/v1/inbound/overview')).replyForwarding,false);
+          await db.query("UPDATE mailbox_webhooks SET relay_replies_enabled=true,relay_replies_status='on' WHERE id=$1",[hook]);
+          const before=await take('rtf-off',[biz],customer('rtf-off'),from('ana@example.org'));
+          assert.deepEqual(await forwardDelivery(hook,before.id),{status:'delivered',last_error:null,routed:true});
+          const plain=await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[before.id])).rows[0].email_id);
+          assert.deepEqual([plain.from_address,plain.subject,addresses(plain.reply_to),header(plain,'X-Auto-Response-Suppress')],['support@receive.example','Fwd: Quote',['ana@example.org'],[]]);
+          await take('rtf-off-reply',[biz],reply('rtf-off-reply',{irt:'rtf-off@example.org'}));
+          assert.deepEqual([(await db.query('SELECT count(*)::int AS n FROM mail_forward_copies WHERE workspace_id=$1',[wid])).rows[0].n,await decided('rtf-off-reply')],[0,undefined]);
+          await db.query("UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='off' WHERE id=$1",[hook]);
+
+          // 2. Opted in: turning the forward's switch on sends its recipient one test copy, from the address a route forwards.
+          await flag(true);
+          assert.equal((await call('GET','/v1/inbound/overview')).replyForwarding,true);
+          assert.equal((await call('GET',setting('replies'))).status,'off');
+          const testing=await call('PUT',setting('replies'),{enabled:true});
+          assert.deepEqual([testing.status,testing.address,testing.recipient,testing.failure],['testing',biz,owner,null]);
+          const test=(await db.query('SELECT copy_id,ses_message_id FROM mail_forward_copies WHERE workspace_id=$1 AND is_setup_test',[wid])).rows[0];
+          assert.equal(test.ses_message_id,null);
+          // Amazon's Message-ID is on the copy's record in the statement that records the acceptance: the mailbox sync has not run.
+          await dispatchDue(runtime,REGION);
+          const accepted=(await db.query('SELECT c.ses_message_id,e.provider_id,m.message_id,e.status,e.error_code,e.scheduled_at,now() AS now FROM mail_forward_copies c JOIN sending_emails e ON e.id=c.email_id JOIN mail_messages m ON m.sending_email_id=e.id WHERE c.copy_id=$1',[test.copy_id])).rows[0];
+          assert.ok(accepted.provider_id,JSON.stringify(accepted));assert.deepEqual([accepted.ses_message_id,accepted.message_id],[accepted.provider_id,null]);
+          const testId=wire(accepted.provider_id);
+          // A reply from another address, then one whose DKIM failed while SES reports GRAY for DMARC: the switch stays off and says what to fix.
+          await take('rtf-test-other',[biz],reply('rtf-test-other',{from:'rae@elsewhere.example',irt:testId}),from('rae@elsewhere.example'));
+          assert.deepEqual(pick(await act('rtf-test-other')),['test','OTHER_ADDRESS','test_failed']);
+          let view=await call('GET',setting('replies'));
+          assert.deepEqual([view.status,view.failure.code],['testing','OTHER_ADDRESS']);assert.match(view.failure.message,/Reply from rae@inbox\.example\./);
+          await take('rtf-test-gray',[biz],reply('rtf-test-gray',{irt:testId}),{scans:{dkimVerdict:{status:'FAIL'},dmarcVerdict:{status:'GRAY'}}});
+          assert.deepEqual(pick(await act('rtf-test-gray')),['test','DKIM_FAILED','test_failed']);
+          assert.equal((await call('GET',setting('replies'))).status,'testing');
+          await take('rtf-test-good',[biz],reply('rtf-test-good',{irt:testId,refs:[test.copy_id,testId]}));
+          assert.deepEqual(pick(await act('rtf-test-good')),['test',null,'test_passed']);
+          view=await call('GET',setting('replies'));assert.deepEqual([view.status,view.failure],['on',null]);
+          assert.deepEqual((await db.query('SELECT relay_replies_enabled AS on,relay_replies_auth_mode AS mode FROM mailbox_webhooks WHERE id=$1',[hook])).rows[0],{on:true,mode:'dkim'});
+          // One forward per address: another forward on the same route cannot turn it on.
+          const second=await confirmedForward('second','sam@inbox.example');
+          await db.query("UPDATE mail_routes SET destinations=destinations||to_jsonb($2::text) WHERE workspace_id=$1 AND key='replies'",[wid,second]);
+          error(await local('PUT',setting('second'),{enabled:true}),409,'REPLY_FORWARDING_CONFLICT');
+          await db.query("UPDATE mail_routes SET destinations=destinations-$2 WHERE workspace_id=$1 AND key='replies'",[wid,second]);
+
+          // 3. The copy: From the exact address written to (it has no mailbox: the workspace address's limits apply), the
+          // original subject, no Reply-To, the copy's own ID first in References, and who a reply reaches.
+          const {m:first,copy}=await forwardOf('rtf-one',hook,{cc:'Ben <ben@example.org>',extra:['Disposition-Notification-To: ana@example.org','Return-Receipt-To: ana@example.org']});
+          const sent=await sentRow(copy.email_id);
+          assert.deepEqual([sent.from_address,sent.from_name,sent.subject,sent.reply_to,addresses(sent.to),sent.sender_mailbox_id],[biz,'Ana Buyer via marketing','Quote',[],[owner],box.id]);
+          assert.match(copy.copy_id,/^copy-[0-9a-f]{32}@receive\.example$/);assert.ok(header(sent,'References')[0]!.startsWith(`<${copy.copy_id}>`));
+          assert.deepEqual([header(sent,'Auto-Submitted'),header(sent,'X-Auto-Response-Suppress'),header(sent,'Disposition-Notification-To'),header(sent,'Return-Receipt-To')],[['auto-generated'],['All'],[],[]]);
+          assert.match(header(sent,'X-Nightmail-Loop')[0]!,/^v1\.1\./);
+          assert.match(sent.text,/^Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\n\nPlease send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
+          assert.deepEqual([copy.recipient,copy.business_address,copy.snapshot.from,copy.snapshot.cc,copy.snapshot.bccOnly,copy.snapshot.messageId,copy.is_setup_test,copy.thread_id],[owner,biz,'ana@example.org',['ben@example.org'],false,'rtf-one@example.org',false,first.thread_id]);
+          await dispatchDue(runtime,REGION);
+          const copyId=wire((await db.query('SELECT ses_message_id FROM mail_forward_copies WHERE copy_id=$1',[copy.copy_id])).rows[0].ses_message_id);
+
+          // 4. Reply all: out from the business address to everyone on the email answered, in the customer's conversation, with
+          // only IDs the other side has seen. The footer and stop link are gone from the quote, the recipient's address is the
+          // business one inside the quote only, and their own text is as written.
+          const stop=/Stop these forwards: (\S+)/.exec(sent.text)![1]!;
+          const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer via marketing <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
+            '> Forwarded by marketing@receive.example. Reply or Reply all goes to everyone on this email: ana@example.org, ben@example.org.',`> Stop these forwards: ${stop}`].join('\r\n');
+          const answer=await take('rtf-answer',[biz],reply('rtf-answer',{irt:copyId,refs:[copy.copy_id,copyId],body}));
+          assert.deepEqual(pick(await decided('rtf-answer')),['relay',null,null]);
+          const done=await act('rtf-answer');assert.deepEqual([done.outcome,done.auth_mode],['relayed','dkim']);
+          const out=await sentRow(done.email_id);
+          assert.deepEqual([out.from_address,addresses(out.to),addresses(out.cc),out.subject,out.in_reply_to,out.references,out.reply_to,out.thread_id],[biz,['ana@example.org'],['ben@example.org'],'Re: Quote','rtf-one@example.org',['rtf-one@example.org'],[],first.thread_id]);
+          assert.ok(out.text.startsWith('Sure, 40 each. Write to me at rae@inbox.example if urgent.'),out.text);
+          assert.match(out.text,/> Please send a quote\. Copy marketing@receive\.example\./);
+          assert.doesNotMatch(JSON.stringify([out.text,out.html,out.headers]),/Forwarded by|Stop these forwards|goes to everyone|forwarding\/stop|copy-[0-9a-f]{32}|amazonses/);
+          // Their own reply is never forwarded back to them.
+          assert.deepEqual(await forwardDelivery(hook,answer.id),{status:'delivered',last_error:null,routed:true});
+          const good=(await decided('rtf-test-good')).message_id;assert.deepEqual(await forwardDelivery(hook,good),{status:'delivered',last_error:null,routed:true});
+          assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE message_id=ANY($1)',[[answer.id,good]])).rows[0].n,0);
+          // The next copy of the conversation refers to what the recipient's inbox holds: the first copy and their own reply.
+          await dispatchDue(runtime,REGION);
+          const relayed=wire((await db.query('SELECT provider_id FROM sending_emails WHERE id=$1',[done.email_id])).rows[0].provider_id);
+          const followUp=await take('rtf-two',[biz],customer('rtf-two',{extra:[`In-Reply-To: <${relayed}>`,`References: <rtf-one@example.org> <${relayed}>`]}),from('ana@example.org'));
+          assert.deepEqual(await forwardDelivery(hook,followUp.id),{status:'delivered',last_error:null,routed:true});
+          const next=await copyOf(followUp.id,hook),chain=header(await sentRow(next.email_id),'References')[0]!;
+          assert.ok(chain.startsWith(`<${next.copy_id}>`));for(const id of [copy.copy_id,copyId,'rtf-answer@inbox.example'])assert.ok(chain.includes(`<${id}>`),id);
+
+          // 5. Matching: by References alone; never against mail that reached the recipient directly. From them, proven, to the
+          // business address alone and answering no copy: a notice. With someone else on it: ordinary mail. Unproven and
+          // answering no copy: nothing at all, so a forged From draws no notice.
+          await take('rtf-refs',[biz],reply('rtf-refs',{refs:[copy.copy_id]}));assert.deepEqual(pick(await decided('rtf-refs')),['relay',null,null]);
+          await take('rtf-direct',[biz],reply('rtf-direct',{irt:'rtf-one@example.org',refs:['rtf-one@example.org']}));assert.deepEqual(pick(await decided('rtf-direct')),['notice','UNMATCHED',null]);
+          await take('rtf-kept',[biz],reply('rtf-kept',{to:'ana@example.org',cc:biz,irt:'rtf-one@example.org'}));assert.equal(await decided('rtf-kept'),undefined);
+          await take('rtf-forged',[biz],reply('rtf-forged',{irt:'rtf-one@example.org'}),{scans:{dkimVerdict:{status:'FAIL'},dmarcVerdict:{status:'FAIL'},spfVerdict:{status:'FAIL'}},source:'bounce@spoofer.example'});assert.equal(await decided('rtf-forged'),undefined);
+          await freshNotices();assert.equal((await act('rtf-direct')).outcome,'noticed:UNMATCHED');
+          const [notice]=await noticesTo(owner);assert.equal(notice.subject,'Not sent: Re: Quote');assert.match(notice.text,/^Your reply was not sent\. Nightmail couldn't tell which email you were answering\./);
+          // At most one notice an hour per forward: the next refusal is recorded and nothing is sent.
+          await take('rtf-direct-2',[biz],reply('rtf-direct-2',{irt:'rtf-one@example.org'}));
+          assert.equal((await act('rtf-direct-2')).outcome,'notice_limited:UNMATCHED');assert.equal((await noticesTo(owner)).length,1);
+
+          // 6. The sender check, on replies that answer the copy. Each refusal is a notice (the copy's ID is known only to its inbox).
+          for(const [mid,o,scans,reason] of [
+            ['rtf-dup',{extra:['From: Mallory <mallory@evil.example>']},{},'DUPLICATE_HEADERS'],
+            ['rtf-cover',{sigs:[sig('inbox.example','from:to:date:subject:message-id')]},{},'DKIM_COVERAGE'],
+            // A second Message-ID above the signed one, or a Cc added to a signed message, leaves the signature valid.
+            ['rtf-two-ids',{extra:['Message-ID: <another@evil.example>']},{},'DUPLICATE_HEADERS'],
+            // Relaxed DMARC can pass through another domain's signature while the exact-domain one is forged.
+            ['rtf-relaxed',{sigs:[sig('inbox.example'),sig('mailer.example')]},{spfVerdict:{status:'FAIL'}},'DKIM_UNATTRIBUTED'],
+            ['rtf-length',{sigs:[sig('inbox.example')+'; l=100']},{},'DKIM_COVERAGE'],
+            ['rtf-gray',{},{dkimVerdict:{status:'FAIL'},dmarcVerdict:{status:'GRAY'}},'DKIM_FAILED'],
+            ['rtf-unsigned',{sigs:[]},{dkimVerdict:{status:'GRAY'},dmarcVerdict:{status:'GRAY'}},'DKIM_MISSING'],
+            ['rtf-several',{sigs:[sig('inbox.example'),sig('mailer.example')]},{},'DKIM_UNATTRIBUTED'],
+            ['rtf-unaligned',{sigs:[sig('mailer.example')]},{},'SPF_FALLBACK_REFUSED'],
+            // Signed, but written to someone else, or long ago: a signed reply sent again by whoever holds a copy of it.
+            ['rtf-elsewhere',{to:'ana@example.org',cc:biz},{},'UNMATCHED'],
+            ['rtf-stale',{date:new Date(Date.now()-30*86400_000)},{},'STALE'],
+          ] as [string,Parameters<typeof reply>[1],Json,string][]){
+            await take(mid,[biz],reply(mid,{irt:copyId,...o}),{scans});
+            assert.deepEqual(pick(await decided(mid)),['notice',reason,null],mid);
+          }
+          await freshNotices();assert.equal((await act('rtf-gray')).outcome,'noticed:DKIM_FAILED');
+          // Accepted: GRAY with a sole aligned signature SES passed (alignment read from the signature, not the verdict), and
+          // several signatures when Amazon's own header, above the message, says the aligned one passed.
+          await take('rtf-gray-signed',[biz],reply('rtf-gray-signed',{irt:copyId}),{scans:{dmarcVerdict:{status:'GRAY'}}});assert.deepEqual(pick(await decided('rtf-gray-signed')),['relay',null,null]);
+          await take('rtf-attributed',[biz],'Authentication-Results: amazonses.com; spf=pass; dkim=pass header.i=@inbox.example; dkim=pass header.i=@mailer.example; dmarc=pass header.from=inbox.example;\r\n'+reply('rtf-attributed',{irt:copyId,sigs:[sig('inbox.example'),sig('mailer.example')]}));
+          assert.deepEqual(pick(await decided('rtf-attributed')),['relay',null,null]);
+          // A parent domain's signature can carry the recipient domain as its identity: Amazon's header then proves nothing either.
+          await take('rtf-parent',[biz],'Authentication-Results: amazonses.com; spf=pass; dkim=pass header.i=@inbox.example; dmarc=pass header.from=inbox.example;\r\n'+reply('rtf-parent',{irt:copyId,sigs:[sig('inbox.example'),sig('example')]}));
+          assert.deepEqual(pick(await decided('rtf-parent')),['notice','DKIM_UNATTRIBUTED',null]);
+          // The same header written by the sender, below their own From, proves nothing.
+          await take('rtf-claimed',[biz],reply('rtf-claimed',{irt:copyId,sigs:[sig('inbox.example'),sig('mailer.example')],extra:['Authentication-Results: amazonses.com; dkim=pass header.i=@inbox.example']}));
+          assert.deepEqual(pick(await decided('rtf-claimed')),['notice','DKIM_UNATTRIBUTED',null]);
+
+          // 7. Automatic mail is never relayed and never answered: an Outlook rule, an auto-reply, a calendar answer.
+          for(const [mid,extra] of [['rtf-rule',['X-MS-Exchange-Inbox-Rules-Loop: rae@inbox.example']],['rtf-auto',['Auto-Submitted: auto-replied']]] as const){
+            await take(mid,[biz],reply(mid,{irt:copyId,extra:[...extra]}));assert.deepEqual(pick(await decided(mid)),['drop','AUTOMATIC','dropped'],mid);
+          }
+          await take('rtf-calendar',[biz],[`From: Rae Owner <${owner}>`,`To: ${biz}`,`Date: ${new Date().toUTCString()}`,'Subject: Accepted: Call','Message-ID: <rtf-calendar@inbox.example>',`In-Reply-To: <${copyId}>`,sig('inbox.example'),'MIME-Version: 1.0','Content-Type: multipart/alternative; boundary="c"','',
+            '--c','Content-Type: text/plain; charset=utf-8','','Accepted.','--c','Content-Type: text/calendar; method=REPLY; charset=utf-8','','BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR','--c--',''].join('\r\n'));
+          assert.deepEqual(pick(await decided('rtf-calendar')),['drop','AUTOMATIC','dropped']);
+
+          // 8. Bcc'd: the reply goes to the original sender alone. The same reply received for two addresses goes out once.
+          const {copy:blind}=await forwardOf('rtf-bcc',hook,{from:'cy@example.org',to:'dee@example.org',cc:'eve@example.org'});
+          assert.equal(blind.snapshot.bccOnly,true);assert.doesNotMatch((await sentRow(blind.email_id)).text,/^Reply or Reply all/);
+          await take('rtf-bcc-answer',[biz],reply('rtf-bcc-answer',{refs:[blind.copy_id]}));
+          const quiet=await sentRow((await act('rtf-bcc-answer')).email_id);assert.deepEqual([addresses(quiet.to),quiet.cc],[['cy@example.org'],[]]);
+          const twice=reply('rtf-twice',{to:`${biz}, support@receive.example`,refs:[blind.copy_id]});
+          await take('rtf-twice-a',[biz],twice);await take('rtf-twice-b',['support@receive.example'],twice);
+          assert.deepEqual([(await act('rtf-twice-a')).outcome,(await act('rtf-twice-b')).outcome],['relayed','duplicate']);
+
+          // An original with its own Reply-To is answered there. An HTML reply loses the footer and stop link inside its quote,
+          // the recipient's address is the business one there only, and what they wrote stays.
+          const {copy:asked}=await forwardOf('rtf-replyto',hook,{from:'ivy@example.org',extra:['Reply-To: desk@ivy.example']});
+          await take('rtf-html',[biz],reply('rtf-html',{refs:[asked.copy_id]}).replace('Content-Type: text/plain; charset=utf-8\r\n\r\nThanks, will do.',
+            `Content-Type: text/html; charset=utf-8\r\n\r\n<div>Fine by me, rae@inbox.example</div><div class="gmail_quote"><blockquote>Please send a quote.<br>rae@inbox.example<div>Forwarded by marketing@receive.example. <a href="${stop}">Stop these forwards</a></div></blockquote></div>`));
+          const rich=await sentRow((await act('rtf-html')).email_id);
+          assert.deepEqual(addresses(rich.to),['desk@ivy.example']);
+          assert.match(rich.html,/<div>Fine by me, rae@inbox\.example<\/div>/);assert.match(rich.html,/Please send a quote\.<br>marketing@receive\.example/);
+          assert.doesNotMatch(rich.html,/Stop these forwards|forwarding\/stop|Forwarded by/);
+          // Paused: nothing is relayed, and the recipient is still told.
+          await call('PATCH','/v1/endpoints/replies',{paused:true});
+          await take('rtf-paused',[biz],reply('rtf-paused',{refs:[asked.copy_id]}));await freshNotices();
+          assert.equal((await act('rtf-paused')).outcome,'noticed:FORWARD_OFF');
+          await call('PATCH','/v1/endpoints/replies',{paused:false});
+
+          // 9. More than 50 people on the email answered, and a copy older than two years: a notice each, nothing sent on.
+          const {copy:crowd}=await forwardOf('rtf-crowd',hook,{from:'fay@example.org',cc:Array.from({length:55},(_,i)=>`p${i}@crowd.example`).join(', ')});
+          await take('rtf-crowd-answer',[biz],reply('rtf-crowd-answer',{refs:[crowd.copy_id]}));await freshNotices();
+          assert.equal((await act('rtf-crowd-answer')).outcome,'noticed:TOO_MANY');
+          await db.query("UPDATE mail_forward_copies SET expires_at=now()-interval '1 day' WHERE copy_id=$1",[blind.copy_id]);
+          await take('rtf-old',[biz],reply('rtf-old',{refs:[blind.copy_id]}));assert.deepEqual(pick(await decided('rtf-old')),['notice','EXPIRED',null]);
+
+          // 10. Spam quarantine: a reply to a copy from its recipient is let through to the reply path; other spam, and any
+          // virus, is quarantined as before.
+          await db.query("INSERT INTO mail_receive_limits(workspace_id,spam_policy) VALUES($1,'quarantine') ON CONFLICT(workspace_id) DO UPDATE SET spam_policy='quarantine'",[wid]);
+          try{
+            const spam={spamVerdict:{status:'FAIL'}};
+            await take('rtf-spam',[biz],reply('rtf-spam',{irt:copyId}),{scans:spam});
+            assert.deepEqual([(await receiptOf('rtf-spam')).status,pick(await decided('rtf-spam'))],['processed',['relay',null,null]]);
+            await take('rtf-spam-other',[biz],reply('rtf-spam-other',{irt:'nothing@example.org'}),{scans:spam});
+            assert.deepEqual(await receiptOf('rtf-spam-other'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
+            await take('rtf-spam-stranger',[biz],reply('rtf-spam-stranger',{from:'mallory@evil.example',irt:copyId}),{scans:spam,...from('mallory@evil.example')});
+            assert.deepEqual(await receiptOf('rtf-spam-stranger'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
+            await take('rtf-virus',[biz],reply('rtf-virus',{irt:copyId}),{scans:{virusVerdict:{status:'FAIL'}}});
+            assert.deepEqual(await receiptOf('rtf-virus'),{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'});
+          }finally{await db.query("UPDATE mail_receive_limits SET spam_policy='store' WHERE workspace_id=$1",[wid]);}
+
+          // 11. A business domain whose provider signs only with its own default name: accepted on aligned SPF with that
+          // signature, only for a forward whose test showed the same, only with the same tenant's signature, and never again
+          // once a reply from the domain carried aligned DKIM.
+          const corp=await confirmedForward('corp','kim@corp.example'),desk='desk@receive.example',kim=from('kim@corp.example');
+          await route(desk,['forward:corp'],'corp');
+          await call('PUT',setting('corp'),{enabled:true});
+          const corpTest=(await db.query('SELECT copy_id FROM mail_forward_copies WHERE workspace_id=$1 AND is_setup_test AND recipient=$2',[wid,'kim@corp.example'])).rows[0].copy_id;
+          const fromKim=(mid:string,ref:string,sigs:string[])=>reply(mid,{from:'kim@corp.example',to:desk,refs:[ref],sigs});
+          await take('rtf-fb-test',[desk],fromKim('rtf-fb-test',corpTest,[sig('corp.onmicrosoft.com')]),kim);
+          assert.deepEqual(pick(await act('rtf-fb-test')),['test',null,'test_passed']);
+          const mode=async()=>(await db.query('SELECT relay_replies_auth_mode AS mode,relay_replies_signer AS signer FROM mailbox_webhooks WHERE id=$1',[corp])).rows[0];
+          assert.deepEqual(await mode(),{mode:'spf_fallback',signer:'corp.onmicrosoft.com'});
+          const {copy:corpCopy}=await forwardOf('rtf-fb-mail',corp,{from:'gus@example.org',to:desk},desk);
+          await take('rtf-fb-other',[desk],fromKim('rtf-fb-other',corpCopy.copy_id,[sig('attacker.onmicrosoft.com')]),kim);await freshNotices();
+          assert.equal((await act('rtf-fb-other')).outcome,'noticed:SPF_FALLBACK_REFUSED');
+          // The tenant's signature must cover what names the email answered, as an aligned one must.
+          await take('rtf-fb-narrow',[desk],fromKim('rtf-fb-narrow',corpCopy.copy_id,[sig('corp.onmicrosoft.com','from:date:message-id')]),kim);
+          assert.deepEqual(pick(await decided('rtf-fb-narrow')),['notice','SPF_FALLBACK_REFUSED',null]);
+          // The pinned name on a forged signature beside someone else's valid one is not the tenant's signature.
+          await take('rtf-fb-forged',[desk],fromKim('rtf-fb-forged',corpCopy.copy_id,[sig('corp.onmicrosoft.com'),sig('attacker.example')]),kim);
+          assert.deepEqual(pick(await decided('rtf-fb-forged')),['notice','SPF_FALLBACK_REFUSED',null]);
+          await take('rtf-fb-same',[desk],fromKim('rtf-fb-same',corpCopy.copy_id,[sig('corp.onmicrosoft.com')]),kim);
+          assert.deepEqual((({outcome,auth_mode})=>[outcome,auth_mode])(await act('rtf-fb-same')),['relayed','spf_fallback']);
+          await take('rtf-fb-signed',[desk],fromKim('rtf-fb-signed',corpCopy.copy_id,[sig('corp.example')]),kim);
+          assert.deepEqual((({outcome,auth_mode})=>[outcome,auth_mode])(await act('rtf-fb-signed')),['relayed','dkim']);
+          assert.deepEqual(await mode(),{mode:'dkim',signer:null});
+          await take('rtf-fb-again',[desk],fromKim('rtf-fb-again',corpCopy.copy_id,[sig('corp.onmicrosoft.com')]),kim);await freshNotices();
+          assert.equal((await act('rtf-fb-again')).outcome,'noticed:SPF_FALLBACK_REFUSED');
+
+          // 12. Switched off: a relayed reply still queued is not sent, a late reply gets the notice, and the next forward is as it always was.
+          await take('rtf-queued',[biz],reply('rtf-queued',{irt:copyId}));const queued=await act('rtf-queued');assert.equal(queued.outcome,'relayed');
+          assert.equal((await call('PUT',setting('replies'),{enabled:false})).status,'off');
+          await dispatchDue(runtime,REGION);
+          assert.deepEqual((await db.query('SELECT status,provider_id FROM sending_emails WHERE id=$1',[queued.email_id])).rows[0],{status:'canceled',provider_id:null});
+          await take('rtf-late',[biz],reply('rtf-late',{irt:copyId}));await freshNotices();
+          assert.equal((await act('rtf-late')).outcome,'noticed:FORWARD_OFF');
+          const after=await take('rtf-after',[biz],customer('rtf-after',{from:'hal@example.org'}),from('hal@example.org'));
+          assert.deepEqual(await forwardDelivery(hook,after.id),{status:'delivered',last_error:null,routed:true});
+          assert.equal((await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[after.id])).rows[0].email_id)).subject,'Fwd: Quote');
+        }finally{await flag(false);}
       });
       await t.test('delivery: an endpoint paused between the claim and the fence parks the delivery and posts nothing until resumed',async()=>{
         // tear/delivery witness: ingest m1 a, claim K m1:W, pause W, go K.
@@ -62368,6 +62643,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           CREATE TABLE \${schema}.mail_ingest_turns (LIKE public.mail_ingest_turns INCLUDING ALL);
           CREATE TABLE \${schema}.mail_receipts (LIKE public.mail_receipts INCLUDING ALL);
           CREATE TABLE \${schema}.mail_receive_limits (LIKE public.mail_receive_limits INCLUDING ALL);
+          CREATE TABLE \${schema}.workspaces (LIKE public.workspaces INCLUDING ALL);
           CREATE FUNCTION \${schema}.mail_route_input(text,jsonb,boolean,jsonb) RETURNS jsonb LANGUAGE sql STABLE AS 'SELECT NULL::jsonb';
           CREATE TABLE \${schema}.mailbox_regions (LIKE public.mailbox_regions INCLUDING ALL);
           CREATE TABLE \${schema}.mail_kept_policy_v1 (LIKE public.mail_kept_policy_v1 INCLUDING ALL);
