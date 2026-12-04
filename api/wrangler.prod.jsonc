@@ -48,8 +48,8 @@
     // Mail apps connect to imap.nightmail.dev and smtp.nightmail.dev (the gateway certificate names both). Shown only
     // while the deploy binds MAILGW_API_TOKEN (bane:mailGatewayEnabled in infra/pulumi/Pulumi.production.yaml).
     "MAILGW_PUBLIC_DOMAIN": "nightmail.dev",
-    "NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS": "{\"audience\":\"https://nightmail.dev\",\"keys\":[],\"retired\":[],\"legacySlots\":[]}",
-    // NIGHTMAIL_MX_INBOUND_REGION is unset: own inbound mail remains off.
+    "NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS": "{\"audience\":\"https://nightmail.dev\",\"keys\":[{\"slot\":\"A\",\"publicKey\":\"c2d88a0c1240872572603c4a087bbe290f8672933dc143d129725baa4da0def7\"}],\"retired\":[],\"legacySlots\":[]}",
+    "NIGHTMAIL_MX_INBOUND_REGION": "us-east-2",
     // Our own MX hostname. While NIGHTMAIL_RECEIVING_MX is on (and our own inbound mail server is), a domain added then points
     // its receiving MX record here, for good (src/mailbox/dns.ts); domains added before never change. Off: domains added
     // from then on receive through Amazon SES as before (enrollment paused), and those already on this name keep receiving
