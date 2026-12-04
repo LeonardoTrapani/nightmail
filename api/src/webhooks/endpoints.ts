@@ -21,7 +21,7 @@ import { InboundAddressId } from '../mailbox/inbound/threads.js';
 import { createMailbox, htmlToPlain, lockMailboxLane } from '../mailbox/store.js';
 import { mailAttachmentBytes, mailCopyReservation, safeForwardHtml, sendFromMailbox } from '../mailbox/send.js';
 import { withMemory } from '../core/isolate-memory.js';
-import { AttachmentContentId, AttachmentContentType, blockedExtension, mailAddress } from '../sending/outbound-content.js';
+import { AttachmentContentId, AttachmentContentType, blockedExtension, displayNameAllowed, mailAddress } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { plusBase } from '../mailbox/routing-match.js';
 import { dmarcForwardable } from '../mailbox/ingest/receipts.js';
@@ -30,6 +30,7 @@ import { detachDestination, enableRouting, RoutingKey } from '../mailbox/routing
 import { endpointPolicy, DEFAULT_POLICY, type EndpointPolicy } from '../rituals/retry.js';
 import { endpointCall, endpointPayloads, type EndpointType } from '../ritual-schema.js';
 import { legacyWebhookFormat, loopHeader, productName, webhookFormat } from '../brand.js';
+import { WORDMARK } from '../brand-marks.js';
 import { linkOrigin, servesWorkspace } from '../domains/link-domains.js';
 import { log } from '../log.js';
 import { registerReplyForwarding } from '../mailbox/relay/routes.js';
@@ -478,8 +479,10 @@ async function senderBox(runtime: Runtime, tx: DbExecutor, w: string, to: string
 // Forwarding's links are on the receiving address's link host (src/domains/link-domains.ts), as an unsubscribe link is.
 const forwardBase = (origin: string) => origin.replace(/\/$/, '') + '/v1/forwarding';
 /**
- * Emails the recipient a single-use, 24-hour confirmation link. The message is sealed: the
- * workspace's sent-mail views show it with the link withheld, because the link alone confirms.
+ * Emails the recipient a single-use, 24-hour confirmation link, as text and as HTML in the account emails' layout
+ * (auth/customer-notices.ts renderNotice). The message is sealed: the workspace's sent-mail views show it with the link
+ * withheld, because the link alone confirms. It is from a name, never a bare address, which reads as spam: the
+ * address's own name, else the workspace's as the product shows it (shownName), else the address's domain.
  */
 async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId: string, address: string, from?: string, createSender = false) {
   let made: { id: string; address: string } | null = null;
@@ -494,10 +497,19 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   await debit(tx, 'global', 'forward-verification:' + addressHash, 5, 'day', 'FORWARD_LIMIT', 'This address has received too many confirmation requests today.');
   const token = randomSecret('fwd_');
   await tx.execute(sql`UPDATE mailbox_webhooks SET proof_hash=${await digest(token)},expires_at=now()+interval '24 hours',requested_at=now(),request_from=${box.address},declined_at=NULL WHERE workspace_id=${w} AND id=${endpointId}`);
+  const { renderNotice, shownName } = await wrapModuleLoad(() => import('../auth/customer-notices.js'));
+  const workspace = (await tx.execute<{ name: string | null }>(sql`SELECT name FROM workspaces WHERE id=${w}`)).rows[0]?.name ?? '';
+  // The first of them a mail header takes as it is (displayNameAllowed, as every send checks it), so an odd name falls back, never fails.
+  const fromName = [box.displayName?.trim().slice(0, 80) ?? '', shownName(workspace), box.address.split('@')[1]!].find(name => name && !name.includes('"') && displayNameAllowed(name))!;
+  const url = `${forwardBase(origin)}/confirm/${token}`, subject = `Confirm email forwarding from ${box.address}`;
+  const asked = `${box.address} would like to forward the email it receives to ${address}.`, held = 'Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.';
+  const unknown = `If you don’t recognize this request, ignore this email or choose Decline. Declining stops ${box.address} from asking again for 30 days.`;
+  // The HTML's second link is the address itself, for a reader whose client won't follow the button.
+  const { html } = renderNotice({ subject, lines: [asked, held], action: { label: 'Review the request', url }, secondary: { label: url, url }, why: `The link works for 24 hours. ${unknown}` }, c.env.config.publicUrl);
   await sendFromMailbox(c.env, tx, {
-    actor: c.get('actor'), scope: { workspaceId: w }, mailbox: box, from: box.address, to: [address], cc: [], bcc: [], replyTo: [],
-    subject: `Confirm forwarding from ${box.address}`,
-    text: `${box.address} wants to forward the email it receives to ${address}.\n\nTo allow it, open this link within 24 hours and choose Allow:\n${forwardBase(origin)}/confirm/${token}\n\nIf you don't recognize this request, ignore this email or choose Decline. Nothing is forwarded until you allow it, and declining stops this sender from asking again for 30 days. Every forwarded message includes a link to stop.`,
+    actor: c.get('actor'), scope: { workspaceId: w }, mailbox: box, from: box.address, fromName, to: [address], cc: [], bcc: [], replyTo: [],
+    subject, html,
+    text: `${asked}\n\n${held}\n\nTo allow or decline, open this link within 24 hours:\n${url}\n\n${unknown}\n`,
     inReplyTo: null, references: [], headers: [], attachments: [], autoSubmitted: 'auto-generated', sealed: true,
   });
   return made;
@@ -821,18 +833,57 @@ export function registerInboundWebhooks(app: App, deps: Access) {
 // Public, no login: the emailed link is the proof. GET only shows the request (mail scanners
 // follow links); a same-origin POST from the page records the choice.
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
+// One centred card under the wordmark, in the reader's light or dark: the dashboard's ink and primary button (#111 with
+// white words on light, #F2F2F2 with #111 on dark), system sans, flat. Below 480 px the buttons stack full width. No
+// script, font or picture to fetch (the wordmark is inline), so the policy below allows nothing but this style.
+const PAGE_STYLE = `*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:24px;color:#171717;background:#f4f4f3;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
+main{max-width:480px;margin:0 auto;padding:12vh 20px 48px}
+.mark{display:block;width:129px;height:12px;margin:0 auto 28px;fill:#171717}
+.card{background:#fff;border:1px solid #e4e4e2;border-radius:12px;padding:32px}
+h1{font-size:22px;line-height:28px;font-weight:600;letter-spacing:-0.01em;margin:0 0 12px;text-wrap:balance}
+p{margin:0 0 16px;color:#3d3d3d}p:last-child{margin-bottom:0}
+strong{font-weight:600;color:#171717;overflow-wrap:anywhere}
+.muted{font-size:14px;line-height:20px;color:#5d5d5d}
+dl{margin:20px 0;border:1px solid #e4e4e2;border-radius:8px}
+dl div{display:flex;gap:16px;padding:12px 16px}dl div+div{border-top:1px solid #e4e4e2}
+dt{flex:none;width:40px;font-size:14px;color:#5d5d5d}
+dd{margin:0;min-width:0;font-weight:600;overflow-wrap:anywhere}
+form{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0 0}
+button{font:inherit;font-size:15px;line-height:20px;font-weight:600;min-height:44px;padding:11px 20px;border-radius:8px;border:1px solid #111;background:#111;color:#fff;cursor:pointer}
+button.secondary{background:transparent;color:#171717;border-color:#d4d4d2}
+button:focus-visible{outline:2px solid #171717;outline-offset:2px}
+@media (max-width:480px){main{padding-top:40px}.card{padding:24px 20px}form{flex-direction:column}button{width:100%}}
+@media (prefers-color-scheme:dark){body{background:#0e0e0e;color:#ededed}.mark{fill:#ededed}.card{background:#181818;border-color:#2a2a2a}p{color:#c7c7c7}strong,h1,dd{color:#ededed}.muted,dt{color:#a3a3a3}dl{border-color:#2e2e2e}dl div+div{border-top-color:#2e2e2e}button{background:#f2f2f2;border-color:#f2f2f2;color:#111}button.secondary{background:transparent;color:#ededed;border-color:#3d3d3d}button:focus-visible{outline-color:#ededed}}`;
+const WORDMARK_SVG = `<svg class="mark" viewBox="0 0 ${WORDMARK.w} ${WORDMARK.h}" role="img" aria-label="${productName}"><path fill-rule="evenodd" d="${WORDMARK.d}"/></svg>`;
+/**
+ * A recipient page. `same-origin`, not `no-referrer`: WebKit (Safari on iOS and macOS, and the web views of Apple Mail and
+ * Gmail on an iPhone) sends `Origin: null` on a page's own form POST under no-referrer, which sameOrigin once refused, so
+ * every iPhone choice ended on a 403. The pages link nowhere and load nothing, so no other host ever sees the token's URL.
+ */
 function page(c: Ctx, title: string, body: string, status: 200 | 403 | 404 | 410 | 503 = 200) {
   c.header('Cache-Control', 'no-store');
-  c.header('Referrer-Policy', 'no-referrer');
+  c.header('Referrer-Policy', 'same-origin');
   c.header('X-Robots-Tag', 'noindex');
   c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
-  return c.html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font:16px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-width:34rem;margin:12vh auto;padding:0 1.25rem;color:#1a1a1a;background:#fbfbf9}h1{font-size:1.15rem;margin:0 0 1rem}p{margin:0 0 1rem;color:#444}form{display:flex;gap:.75rem;margin-top:1.5rem}button{font:inherit;padding:.55rem 1rem;border-radius:6px;border:1px solid #1a1a1a;background:#1a1a1a;color:#fff;cursor:pointer}button[value=decline]{background:transparent;color:#1a1a1a;border-color:#bbb}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}p{color:#aaa}button{background:#eee;color:#111;border-color:#eee}button[value=decline]{color:#eee;border-color:#555}}</style><h1>${escapeHtml(title)}</h1>${body}</html>`, status);
+  return c.html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body><main>${WORDMARK_SVG}<div class="card"><h1>${escapeHtml(title)}</h1>${body}</div></main></body></html>`, status);
 }
-// The page's own host: the link host the emailed link named, or this installation's own origin for an earlier link.
+/** Which address forwards to which, as the request and the stop pages show it. */
+const route = (from: string, to: string) => `<dl><div><dt>From</dt><dd>${escapeHtml(from)}</dd></div><div><dt>To</dt><dd>${escapeHtml(to)}</dd></div></dl>`;
+/**
+ * Whether a POST came from the page itself: the page's own host (the link host the emailed link named, or this
+ * installation's own origin for an earlier link), with Fetch Metadata, where the browser sends it, saying same-origin or
+ * a direct navigation. `Origin: null` names no site, so it passes only with Sec-Fetch-Site: same-origin, as analytics
+ * (analytics/routes.ts) takes it: a page's own form under no-referrer sends exactly that in WebKit and Chromium, while a
+ * sandboxed frame, a data: URL or a cross-origin redirect sends null with cross-site or none. The token is the proof
+ * either way; this only keeps another site's form from choosing.
+ */
 const sameOrigin = (c: Ctx) => {
   const origin = c.req.header('origin'), site = c.req.header('sec-fetch-site');
-  const host = (() => { try { return origin === undefined ? null : new URL(origin).host; } catch { return ''; } })();
-  return (host === null || host === new URL(c.req.url).host || origin === new URL(c.env.config.publicUrl).origin) && (site === undefined || site === 'same-origin' || site === 'none');
+  if (site !== undefined && site !== 'same-origin' && site !== 'none') return false;
+  if (origin === 'null') return site === 'same-origin';
+  if (origin === undefined) return true;
+  try { return new URL(origin).host === new URL(c.req.url).host || origin === new URL(c.env.config.publicUrl).origin; } catch { return false; }
 };
 async function stopSignature(runtime: Runtime, endpointId: string) {
   const key = await crypto.subtle.importKey('raw', Buffer.from(runtime.config.encryptionKey, 'hex'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -881,28 +932,29 @@ export async function answerForward(runtime: Runtime, token: string, choice: 'al
   if (done === BUSY) throw new ApiError(503, 'FORWARD_BUSY', 'The choice couldn’t be recorded just now, so nothing changed. Try again.', undefined, true);
   return done;
 }
+const EXPIRED = '<p>It was already used, or it’s more than 24 hours old. Nothing is forwarded unless a new request is allowed.</p><p class="muted">If you were expecting it, ask the sender for a new request.</p>';
 function registerForwardPages(app: App) {
   const confirm = '/v1/forwarding/confirm/:token', stop = '/v1/forwarding/stop/:token';
   app.get(confirm, async c => {
     const token = c.req.param('token'), row = /^fwd_[0-9a-f]{64}$/.test(token) ? (await c.env.db.execute<Pending>(sql`SELECT workspace_id,id,encrypted_target,request_from FROM mailbox_webhooks WHERE ${await pendingWhere(token)}`)).rows[0] : undefined;
-    if (!row || !await servesWorkspace(c.env, c.req.url, row.workspace_id)) return page(c, 'This link has expired', '<p>It was already used, or more than 24 hours have passed. Nothing will be forwarded unless a new request is allowed.</p>', 410);
-    const address = await decrypt(c.env, row.encrypted_target, targetBinding(row.workspace_id, row.id));
-    return page(c, 'Allow email forwarding?', `<p><strong>${escapeHtml(row.request_from ?? `A ${productName} workspace`)}</strong> wants to forward the email it receives to <strong>${escapeHtml(address)}</strong>.</p><p>Forwarded messages arrive from that address with their attachments, each with a link to stop. If you decline, this sender cannot ask again for 30 days.</p><form method="post"><button name="choice" value="allow">Allow forwarding</button><button name="choice" value="decline">Decline</button></form>`);
+    if (!row || !await servesWorkspace(c.env, c.req.url, row.workspace_id)) return page(c, 'This link has expired', EXPIRED, 410);
+    const address = await decrypt(c.env, row.encrypted_target, targetBinding(row.workspace_id, row.id)), from = row.request_from ?? `A ${productName} workspace`;
+    return page(c, 'Confirm email forwarding', `<p>Someone wants to forward email to you. Nothing is forwarded until you allow it.</p>${route(from, address)}<p class="muted">Forwarded emails arrive with their attachments and a link to stop anytime. If you decline, ${row.request_from ? escapeHtml(row.request_from) : 'this sender'} can’t ask again for 30 days.</p><form method="post"><button name="choice" value="allow">Allow forwarding</button><button name="choice" value="decline" class="secondary">Decline</button></form>`);
   });
   app.post(confirm, async c => {
     const token = c.req.param('token');
-    if (!sameOrigin(c)) return page(c, 'Open the link from your email', '<p>Confirm from the page the emailed link opens.</p>', 403);
+    if (!sameOrigin(c)) return page(c, 'Open the link from your email', '<p>This choice only counts on the page the link in your email opens. Open that link again, then choose there.</p>', 403);
     const form = await c.req.parseBody().catch(() => ({} as Record<string, unknown>)), choice = form.choice === 'allow' ? 'allow' : form.choice === 'decline' ? 'decline' : null;
-    if (!choice || !/^fwd_[0-9a-f]{64}$/.test(token)) return page(c, 'Choose Allow or Decline', '<p>Open the link from your email again and choose an option.</p>', 403);
+    if (!choice || !/^fwd_[0-9a-f]{64}$/.test(token)) return page(c, 'Choose Allow or Decline', '<p>Open the link in your email again and choose one.</p>', 403);
     const pending = (await c.env.db.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM mailbox_webhooks WHERE ${await pendingWhere(token)}`)).rows[0];
-    if (pending && !await servesWorkspace(c.env, c.req.url, pending.workspace_id)) return page(c, 'This link has expired', '<p>It was already used, or more than 24 hours have passed.</p>', 410);
+    if (pending && !await servesWorkspace(c.env, c.req.url, pending.workspace_id)) return page(c, 'This link has expired', EXPIRED, 410);
     try {
-      const done = await answerForward(c.env, token, choice);
+      const done = await answerForward(c.env, token, choice), from = escapeHtml(done.from ?? 'this sender'), to = escapeHtml(done.address);
       return choice === 'allow'
-        ? page(c, 'Forwarding allowed', `<p>Email received by ${escapeHtml(done.from ?? 'this sender')} will now be forwarded to ${escapeHtml(done.address)}. Each forwarded message has a link to stop.</p>`)
-        : page(c, 'Request declined', `<p>Nothing will be forwarded to ${escapeHtml(done.address)}. This sender cannot ask again for 30 days.</p>`);
+        ? page(c, 'Forwarding allowed', `<p>Email received at <strong>${from}</strong> will now be forwarded to <strong>${to}</strong>.</p><p class="muted">Every forwarded email has a link to stop forwarding anytime.</p>`)
+        : page(c, 'Request declined', `<p>Nothing will be forwarded to <strong>${to}</strong>.</p><p class="muted">${done.from ? `${from} can’t` : 'This sender can’t'} ask again for 30 days.</p>`);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 410) return page(c, 'This link has expired', '<p>It was already used, or more than 24 hours have passed.</p>', 410);
+      if (e instanceof ApiError && e.status === 410) return page(c, 'This link has expired', EXPIRED, 410);
       if (e instanceof ApiError && e.code === 'FORWARD_BUSY') {
         log('error', { code: 'FORWARD_CHOICE_BUSY', choice, workspaceId: pending?.workspace_id });
         return page(c, 'Not declined yet', '<p>Your choice couldn’t be recorded just now, so nothing has changed. Press Decline again in a moment.</p><form method="post"><button name="choice" value="decline">Decline</button></form>', 503);
@@ -916,21 +968,23 @@ function registerForwardPages(app: App) {
     const row = (await c.env.db.execute<Pending & { declined_at: string | null }>(sql`SELECT workspace_id,id,encrypted_target,request_from,declined_at FROM mailbox_webhooks WHERE id=${endpointId} AND type='forward'`)).rows[0];
     return row && await servesWorkspace(c.env, c.req.url, row.workspace_id) ? row : undefined;
   };
+  const invalid = (c: Ctx) => page(c, 'This link isn’t valid', '<p>It may be incomplete or out of date. Use the stop link in a more recent forwarded email.</p>', 404);
   app.get(stop, async c => {
     const row = await stopRow(c);
-    if (!row) return page(c, 'Link not recognized', '<p>This stop link is not valid.</p>', 404);
-    if (row.declined_at) return page(c, 'Forwarding is off', '<p>These forwards are already stopped.</p>');
-    return page(c, 'Stop these forwards?', `<p>Stop forwarding email from <strong>${escapeHtml(row.request_from ?? 'this sender')}</strong> to you. The sender cannot ask again for 30 days.</p><form method="post"><button name="choice" value="decline">Stop forwarding</button></form>`);
+    if (!row) return invalid(c);
+    const from = row.request_from ?? 'this sender';
+    if (row.declined_at) return page(c, 'Forwarding is already off', `<p>Nothing from <strong>${escapeHtml(from)}</strong> is forwarded to you.</p>`);
+    return page(c, 'Stop forwarding?', `<p>Email received at one address is being forwarded to yours.</p>${route(from, await decrypt(c.env, row.encrypted_target, targetBinding(row.workspace_id, row.id)))}<p class="muted">Once you stop, ${escapeHtml(from)} can’t ask to forward to you again for 30 days.</p><form method="post"><button name="choice" value="decline">Stop forwarding</button></form>`);
   });
   app.post(stop, async c => {
-    if (!sameOrigin(c)) return page(c, 'Open the link from a forwarded message', '<p>Stop from the page the link opens.</p>', 403);
+    if (!sameOrigin(c)) return page(c, 'Open the link from a forwarded email', '<p>Stopping only counts on the page the stop link opens. Open the link in a forwarded email again, then stop there.</p>', 403);
     const row = await stopRow(c);
-    if (!row) return page(c, 'Link not recognized', '<p>This stop link is not valid.</p>', 404);
+    if (!row) return invalid(c);
     if (await onTheRow(c.env, tx => decline(tx, c.env, row)) === BUSY) {
       log('error', { code: 'FORWARD_CHOICE_BUSY', choice: 'stop', workspaceId: row.workspace_id, endpointId: row.id });
-      return page(c, 'Not stopped yet', '<p>These forwards couldn’t be stopped just now, so nothing has changed yet. Press Stop forwarding again in a moment.</p><form method="post"><button name="choice" value="decline">Stop forwarding</button></form>', 503);
+      return page(c, 'Not stopped yet', '<p>Forwarding couldn’t be stopped just now, so nothing has changed yet. Press Stop forwarding again in a moment.</p><form method="post"><button name="choice" value="decline">Stop forwarding</button></form>', 503);
     }
-    return page(c, 'Forwarding stopped', '<p>No more messages will be forwarded to you from this sender.</p>');
+    return page(c, 'Forwarding stopped', `<p>No more email from <strong>${escapeHtml(row.request_from ?? 'this sender')}</strong> will be forwarded to you.</p>`);
   });
 }
 

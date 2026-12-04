@@ -159,7 +159,8 @@ export function renderNotice(p: Parts, origin: string): Notice {
     + `${p.card ? cardHtml(p.card, origin) : ''}${paragraphs}`
     // A table cell carries the fill, so Outlook on Windows (which pads no link) still draws the button.
     + `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 0"><tr><td class="nm-action-cell" bgcolor="#111111" style="border:1px solid #3a3a3a;border-radius:8px;background-color:#111111"><a class="nm-action" href="${escapeHtml(p.action.url)}" style="display:inline-block;padding:12px 20px;border-radius:8px;background-color:#111111;color:#ffffff;font-family:${FONT};font-size:15px;line-height:20px;font-weight:600;text-decoration:none">${escapeHtml(p.action.label)}</a></td></tr></table>`
-    + (p.secondary ? `<p class="nm-text" style="margin:16px 0 0;font-size:15px;line-height:20px;color:${INK}"><a class="nm-text" href="${escapeHtml(p.secondary.url)}" style="color:${INK};text-decoration:underline;text-underline-offset:3px">${escapeHtml(p.secondary.label)}</a></p>` : '')
+    // A word too long for the column (a link written out) breaks rather than widening the email on a phone.
+    + (p.secondary ? `<p class="nm-text" style="margin:16px 0 0;font-size:15px;line-height:20px;color:${INK};word-break:break-word;overflow-wrap:anywhere"><a class="nm-text" href="${escapeHtml(p.secondary.url)}" style="color:${INK};text-decoration:underline;text-underline-offset:3px">${escapeHtml(p.secondary.label)}</a></p>` : '')
     + `<p class="nm-why" style="margin:32px 0 0;font-size:13px;line-height:20px;color:${MUTED}">${escapeHtml(p.why)}</p>`
     + '</td></tr></table></td></tr></table></body></html>';
   return { subject: p.subject, text, html };

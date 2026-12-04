@@ -34027,7 +34027,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual(error(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-outsider',address:'stranger@example.net',from:forwarder.id}),422,'BUILTIN_DOMAIN_RECIPIENT').details,[{notMembers:['stranger@example.net'],sendsTo:'workspaceMembers',nextStep:{operationId:'createDomain',method:'POST',path:'/v1/domains'}}]);
       assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_webhooks WHERE workspace_id=$1 AND key='builtin-outsider'",[wid])).rows[0].n,0,'Nothing is kept.');
       ok(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-member',address:AUTH_EMAIL,from:forwarder.id}),201);
-      assert.match((await db.query("SELECT snapshot->>'text' AS text FROM sending_emails WHERE workspace_id=$1 AND subject=$2 ORDER BY created_at DESC LIMIT 1",[wid,`Confirm forwarding from forward@${host}`])).rows[0].text,/https:\/\/links\.builtin-fixture\.example\/v1\/forwarding\/confirm\/fwd_/);
+      assert.match((await db.query("SELECT snapshot->>'text' AS text FROM sending_emails WHERE workspace_id=$1 AND subject=$2 ORDER BY created_at DESC LIMIT 1",[wid,`Confirm email forwarding from forward@${host}`])).rows[0].text,/https:\/\/links\.builtin-fixture\.example\/v1\/forwarding\/confirm\/fwd_/);
       runtime.config.linkHost=undefined;runtime.config.builtinScope='anyone';
       // The parent's own role addresses (abuse@, postmaster@, dmarc@, tls-reports@) reach the platform workspace, here this one,
       // through its built-in domain once an operator adds them (scripts/builtin-domain.ts apex), routed like any address.
@@ -35315,7 +35315,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const conv = `conv_${Array.from(crypto.getRandomValues(new Uint8Array(26)), b => 'abcdefghijklmnopqrstuvwxyz234567'[b & 31]).join('')}`;
       await db.query(`INSERT INTO support_conversations(id, channel, user_id, verification, mode, workspace_id) VALUES ($1, 'chat', $2, 'handoff', 'member', $3)`, [conv, owner, wid]);
       const team = (await db.query(`SELECT id, proof_hash, encrypted_target, request_from FROM mailbox_webhooks WHERE workspace_id = $1 AND key = 'team'`, [wid])).rows[0];
-      const confirmations = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id = $1 AND subject = $2', [wid, `Confirm forwarding from ${box.address}`])).rows[0].n as number;
+      const confirmations = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id = $1 AND subject = $2', [wid, `Confirm email forwarding from ${box.address}`])).rows[0].n as number;
       const sent = await confirmations(), resend = (body?: Json) => platform.request(conv, 'POST', `/v1/support/receiving/forwards/${team.id}/resend?workspaceId=${wid}`, body);
       // The resend names the forward and nothing else: an address, a destination or a choice in its body is ignored.
       const resent = await resend({ to: 'someone@elsewhere.example', destination: 'someone@elsewhere.example', address: 'someone@elsewhere.example', from: `nobody@${name}`, choice: 'allow', verified: true });
@@ -35326,7 +35326,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // It went to the forward's registered recipient only, from its registered sender; the forward is still unconfirmed and
       // its destination unchanged: the resend can't confirm, decline, retarget or point the link anywhere else.
       const { decrypt } = await import('./src/webhooks/crypto.js');
-      const { rows: [newest] } = await db.query('SELECT to_addresses, from_address FROM sending_emails WHERE workspace_id = $1 AND subject = $2 ORDER BY created_at DESC, id DESC LIMIT 1', [wid, `Confirm forwarding from ${box.address}`]);
+      const { rows: [newest] } = await db.query('SELECT to_addresses, from_address FROM sending_emails WHERE workspace_id = $1 AND subject = $2 ORDER BY created_at DESC, id DESC LIMIT 1', [wid, `Confirm email forwarding from ${box.address}`]);
       assert.deepEqual([newest.to_addresses, newest.from_address], [['team@outside.example'], box.address]);
       const { rows: [after] } = await db.query('SELECT verified, declined_at, encrypted_target, request_from FROM mailbox_webhooks WHERE id = $1', [team.id]);
       assert.deepEqual([after.verified, after.declined_at, after.request_from, await decrypt(runtime, after.encrypted_target, `${wid}:endpoint:${team.id}`)], [false, null, team.request_from, 'team@outside.example']);
@@ -53945,15 +53945,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // A rule may call it while it waits: nothing reaches the recipient until they allow it (the forward tests below).
         await call('PUT',root,config);await call('PUT',root,{});
         // The link alone confirms, so the workspace never sees it: the sent copy and the email content API withhold it.
-        const sent=(await db.query("SELECT m.text AS stored,e.id,e.snapshot->>'text' AS sent FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id WHERE m.workspace_id=$1 AND m.subject=$2 AND m.direction='outbound'",[wid,'Confirm forwarding from '+box.address])).rows[0];
+        const sent=(await db.query("SELECT m.text AS stored,m.html AS stored_html,m.from_name,e.id,e.snapshot->>'text' AS sent,e.snapshot->>'html' AS sent_html,e.snapshot->>'fromName' AS sent_name FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id WHERE m.workspace_id=$1 AND m.subject=$2 AND m.direction='outbound'",[wid,'Confirm email forwarding from '+box.address])).rows[0];
         assert.doesNotMatch(sent.stored,/fwd_[0-9a-f]{64}/);assert.match(sent.stored,/link withheld/);assert.doesNotMatch(JSON.stringify(await call('GET',`/v1/emails/${sent.id}/content`)),/fwd_[0-9a-f]{64}/);
+        // From a name, never a bare address (which reads as spam), with an HTML part beside the text: the recipient's copy
+        // carries the link in both, the workspace's withholds it in both.
+        assert.ok(sent.sent_name?.trim()&&!/[@<>"]/.test(sent.sent_name),`The confirmation is from a name: ${sent.sent_name}`);assert.equal(sent.from_name,sent.sent_name);
+        assert.match(sent.sent,/forwarding\/confirm\/fwd_[0-9a-f]{64}/);assert.match(sent.sent_html,/<a [^>]*href="[^"]+\/v1\/forwarding\/confirm\/fwd_[0-9a-f]{64}"[^>]*>Review the request<\/a>/);
+        assert.doesNotMatch(sent.stored_html,/fwd_[0-9a-f]{64}/);assert.match(sent.stored_html,/link withheld/);
         const token=/forwarding\/confirm\/(fwd_[0-9a-f]{64})/.exec(sent.sent)![1];const page=(method:string,path:string,body?:string,headers:Record<string,string>={})=>rawFetch(new Request(`${PUBLIC_ORIGIN}${path}`,{method,headers:{...(body?{'content-type':'application/x-www-form-urlencoded'}:{}),...headers},...(body?{body}:{})}));
-        const view=await page('GET',`/v1/forwarding/confirm/${token}`);assert.equal(view.status,200);assert.match(await view.text(),new RegExp(`forward the email it receives to <strong>${address}`));assert.equal((await call('GET',`${dest}/team`)).status,'pending');
+        const view=await page('GET',`/v1/forwarding/confirm/${token}`),viewed=await view.text();assert.equal(view.status,200);assert.match(viewed,new RegExp(`<dt>To</dt><dd>${address}</dd>`));
+        assert.match(viewed,/<form method="post"><button name="choice" value="allow">Allow forwarding<\/button><button name="choice" value="decline" class="secondary">Decline<\/button><\/form>/);
+        // same-origin, never no-referrer: under no-referrer WebKit posts the page's own form with Origin: null.
+        assert.equal(view.headers.get('referrer-policy'),'same-origin');assert.match(view.headers.get('content-security-policy')!,/^default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'$/);assert.equal((await call('GET',`${dest}/team`)).status,'pending');
         const confirmHead=await page('HEAD',`/v1/forwarding/confirm/${token}`);
         assert.deepEqual([confirmHead.status,confirmHead.headers.get('content-type'),await confirmHead.text()], [200,view.headers.get('content-type'),'']);
         assert.equal((await call('GET',`${dest}/team`)).status,'pending','Probing the confirmation link did not answer it.');
-        assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',{origin:'https://attacker.example'})).status,403);
-        const allowed=await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',{origin:PUBLIC_ORIGIN});assert.equal(allowed.status,200);assert.match(await allowed.text(),/Forwarding allowed/);assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=decline')).status,410);assert.equal((await call('GET',`${dest}/team`)).status,'ready');
+        // Another site's form can't choose: a foreign Origin, or Fetch Metadata saying it came from another site; and Origin: null
+        // (a sandboxed frame, a data: URL, a cross-origin redirect) counts only with Sec-Fetch-Site: same-origin.
+        const foreign:Record<string,string>[]=[{origin:'https://attacker.example'},{origin:'https://attacker.example','sec-fetch-site':'same-origin'},{origin:'null','sec-fetch-site':'cross-site'},{origin:'null','sec-fetch-site':'same-site'},{origin:'null','sec-fetch-site':'none'},{origin:'null'},{'sec-fetch-site':'cross-site'},{origin:'not a url'}];
+        for(const headers of foreign)assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',headers)).status,403,JSON.stringify(headers));
+        // Safari on an iPhone, and the web views of Apple Mail and Gmail there: the page's own POST with Origin: null and
+        // Sec-Fetch-Site: same-origin is the recipient's choice.
+        const allowed=await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',{origin:'null','sec-fetch-site':'same-origin'});assert.equal(allowed.status,200);assert.match(await allowed.text(),/Forwarding allowed/);assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=decline')).status,410);assert.equal((await call('GET',`${dest}/team`)).status,'ready');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,'team'])).rows[0].hook_id;await call('PUT',root,config);
         const send=async(mid:string)=>{const row=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,mid])).rows[0];await mailboxEventJobs['mailbox.webhook'](runtime,{deliveryId:row.id},{id:row.id,workspaceId:wid,attempts:1});return row.id};
         const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT from_address,from_name,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.match(rows[0].from_name,/ via /);
@@ -53977,7 +53990,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.deepEqual([head.status,head.headers.get('content-type'),await head.text()], [status,get.headers.get('content-type'),'']);
         }
         assert.equal((await call('GET',`${dest}/team`)).status,'ready','Probing the stop link did not stop forwarding.');
-        assert.equal((await page('POST',stop,'choice=decline',{origin:PUBLIC_ORIGIN})).status,200);assert.equal((await call('GET',`${dest}/team`)).status,'declined');error(await local('POST',`${dest}/team/verification`,{}),409,'FORWARD_DECLINED');await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1',[wid]);await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND key='team' AND type='forward'",[wid]);
+        const stopView=await page('GET',stop);assert.equal(stopView.headers.get('referrer-policy'),'same-origin');assert.match(await stopView.text(),new RegExp(`<dt>To</dt><dd>${address}</dd>[\\s\\S]*<button name="choice" value="decline">Stop forwarding</button>`));
+        for(const headers of foreign)assert.equal((await page('POST',stop,'choice=decline',headers)).status,403,JSON.stringify(headers));
+        assert.equal((await call('GET',`${dest}/team`)).status,'ready','Another site could not stop it.');
+        assert.equal((await page('POST',stop,'choice=decline',{origin:'null','sec-fetch-site':'same-origin'})).status,200);assert.equal((await call('GET',`${dest}/team`)).status,'declined');error(await local('POST',`${dest}/team/verification`,{}),409,'FORWARD_DECLINED');await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1',[wid]);await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND key='team' AND type='forward'",[wid]);
         const mid='forward-loop';raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\nX-Bane-Loop: synthetic\r\nSubject: Loop\r\n\r\nHello`));await submit(mid,[box.address]);await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);const loop=(await db.query('SELECT id FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];await assert.rejects(send(loop.id));assert.equal((await db.query('SELECT FROM mail_forward_once WHERE message_id=$1',[loop.id])).rowCount,0);await call('PUT',root,{});
       });
       await t.test('rituals: a forward queued by a reopened receipt sends mail first stored before any ritual ran',async()=>{
@@ -54043,7 +54059,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const confirmedForward=async(name:string,address:string)=>{
         await call('POST','/v1/endpoints',{type:'forward',name,address,from:box.id},201);
         const request=(await db.query(`SELECT e.snapshot->>'text' AS text FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id
-          WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
+          WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm email forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
         const token=/forwarding\/confirm\/(fwd_[0-9a-f]{64})/.exec(request.text)![1];
         assert.equal((await rawFetch(new Request(`${PUBLIC_ORIGIN}/v1/forwarding/confirm/${token}`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice=allow'}))).status,200);
         return (await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,name])).rows[0].id as string;
@@ -54111,7 +54127,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{forwardStopUrl}=await import('./src/webhooks/endpoints.js');
         const tokenFor=async(address:string)=>{
           const request=(await db.query(`SELECT e.snapshot->>'text' AS text FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id
-            WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
+            WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm email forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
           return /forwarding\/confirm\/(fwd_[0-9a-f]{64})/.exec(request.text)![1]!;
         };
         const choose=(token:string,choice:'allow'|'decline')=>rawFetch(new Request(`${PUBLIC_ORIGIN}/v1/forwarding/confirm/${token}`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice='+choice}));
