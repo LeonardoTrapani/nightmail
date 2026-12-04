@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { legalMarkdown } from './legal-markdown.ts'
+import { guideMarkdown } from './guide-markdown.ts'
 import { homePage } from './home-tv.ts'
 import { pricePages } from './price-pages.ts'
 import { sitePages } from './site-pages.ts'
@@ -150,7 +151,7 @@ export default defineConfig({
       { name: 'icons-lazy', test: /node_modules[\\/]lucide-react[\\/]/, minShareCount: 2, priority: 1 },
     ] } },
   } },
-  plugins: [slimReactEmail, legalMarkdown(), react(), publicOrigin, homeOgCard(), brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
+  plugins: [slimReactEmail, legalMarkdown(), guideMarkdown(), react(), publicOrigin, homeOgCard(), brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,
     proxy: Object.fromEntries(['/v1', '/api/auth', '/mcp', '/.well-known', '/unsubscribe', '/health', '/openapi.json', '/internal'].map(path => [path, {target: 'http://127.0.0.1:8793', changeOrigin: false}])),

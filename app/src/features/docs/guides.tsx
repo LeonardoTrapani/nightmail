@@ -1,8 +1,8 @@
 // Guides: what Receiving, rules, endpoints, agent inboxes, MCP and keys are, in plain words, before the API
 // reference. The rule reference is generated from api/src/ritual-schema.ts, the same source as the editor's
 // completions, so it can't drift from what the compiler accepts.
-import type { ReactNode } from 'react'
-import { Link } from 'react-router'
+import type { MouseEvent, ReactNode } from 'react'
+import { Link, useNavigate } from 'react-router'
 import { CodeBlock } from '../../components/ui'
 import { builtins, ctxFields, emailFields, endpointPayloads, RITUALS_PER_ADDRESS, type Field } from '../../../../api/src/ritual-schema'
 import { webhookSignatureGuide } from '../../../../api/src/webhook-signature-guide'
@@ -14,6 +14,8 @@ import { credentials } from './credentials'
 import { imapPorts, smtpPorts, useMailServers } from './mail-settings'
 import { usePublicOrigin } from '../../data/context'
 import { apiKeyEnv, productName, publicOrigin } from '../../../../api/src/brand'
+import type { GuideBlock, GuideMarkdown } from '../../../guide-markdown'
+import migrateFromInbound from '../../../../docs/migrate-from-inbound.md?guide'
 
 export type Guide = { id: string; title: string; summary: string; body: () => ReactNode }
 
@@ -52,6 +54,31 @@ function MailServers() {
     ]} />
     <p>An SMTP login sends like an API key: the same limits, suppressions and events. It can’t read mail. <Link to="/api-keys?create=smtp">Create an SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
   </Section>
+}
+
+// A guide written as Markdown (app/guide-markdown.ts renders it at build time): its sections, tables and code drawn with
+// the same parts as the guides above. Its links to other pages stay in the app; a section link scrolls natively.
+const plainText = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+// Not "agent prompt" or "code example": the overview's prompt and example copy buttons have those (prerender.tsx copies).
+const codeLabels: Record<string, string> = { text: 'prompt for your agent', sh: 'command', ts: 'webhook handler' }
+function MarkdownGuide({ guide }: { guide: GuideMarkdown }) {
+  const navigate = useNavigate()
+  function follow(event: MouseEvent<HTMLElement>) {
+    const href = (event.target as HTMLElement).closest('a')?.getAttribute('href')
+    if (!href?.startsWith('/') || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    navigate(href)
+  }
+  const html = (value: string) => ({ onClick: follow, dangerouslySetInnerHTML: { __html: value } })
+  const block = (item: GuideBlock, key: number) => {
+    if (item.kind === 'p') return <p key={key} {...html(item.html)} />
+    if (item.kind === 'h3') return <h3 key={key} {...html(item.html)} />
+    if (item.kind === 'code') return <Code key={key} label={codeLabels[item.language] ?? 'snippet'}>{item.code}</Code>
+    if (item.kind === 'table') return <Table key={key} head={item.head.map(plainText)} rows={item.rows.map(row => row.map((cell, i) => <span key={i} {...html(cell)} />))} />
+    const items = item.items.map((value, i) => <li key={i} {...html(value)} />)
+    return item.ordered ? <ol key={key} className="docs-steps" start={item.start}>{items}</ol> : <ul key={key} className="docs-steps">{items}</ul>
+  }
+  return <>{guide.sections.map(section => <Section key={section.title} title={section.title}>{section.blocks.map(block)}</Section>)}</>
 }
 
 const ruleExample = `export default function route(email, ctx) {
@@ -259,5 +286,10 @@ export const guides: Guide[] = [
       <Code label="webhook signature check">{webhookSignatureGuide.code}</Code>
       <p>Find each webhook’s secret in <Link to="/settings#webhooks">Settings → Webhooks</Link>, and for received mail’s webhooks in <Link to="/receiving?tab=destinations">Mail routing → Destinations</Link>.</p>
     </Section>,
+  },
+  {
+    // The same words as /docs/migrate-from-inbound.md, the repository's docs/migrate-from-inbound.md.
+    ...named('migrate-from-inbound'),
+    body: () => <MarkdownGuide guide={migrateFromInbound} />,
   },
 ]

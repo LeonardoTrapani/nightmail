@@ -13,5 +13,5 @@
     "allowImportingTsExtensions": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "vite.config.ts", "legal-markdown.ts", "home-tv.ts", "price-pages.ts"]
+  "include": ["src", "vite.config.ts", "legal-markdown.ts", "guide-markdown.ts", "home-tv.ts", "price-pages.ts"]
 }

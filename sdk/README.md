@@ -189,6 +189,18 @@ const attachment = await uploadAttachmentBytes({
 
 The API verifies extension, MIME declaration and file signature/content, stores the object privately, and allows up to 100 attachments and 25 MiB of them per message (raw-byte uploads; base64 JSON uploads stay at 8 MiB per file). Batch scripts can upload personalized files, reference each returned attachment ID, and submit emails in groups of 100.
 
+## Migrate from inbound.new
+
+`migrate-inbound` copies an inbound.new account's domains, addresses, catch-alls, webhooks (in the `inbound` format), forwards, Slack and Discord endpoints and IMAP mailboxes into a Nightmail workspace, and prints an `imapsync` command for each mailbox. It is a dry run unless you pass `--apply`, skips whatever already exists, and never deletes anything or changes DNS:
+
+```sh
+export INBOUND_API_KEY=…  NIGHTMAIL_API_KEY=…   # a Nightmail key with full access; never on the command line
+npx --yes @nightmail/sdk migrate-inbound                                         # the plan
+npx --yes @nightmail/sdk migrate-inbound --apply --secrets-out ./nightmail-secrets.json
+```
+
+New webhook secrets and app passwords go to the `--secrets-out` file (mode 0600). `--help` lists every option; the full guide is at [nightmail.dev/docs/migrate-from-inbound](https://nightmail.dev/docs/migrate-from-inbound).
+
 The generated exports include contacts, lists, segments, campaigns, attachments, keys, webhooks, settings and message logs. Cursor responses use `nextCursor`. Error bodies include a stable `error.code` and `error.requestId`. Read-level responses redact app unsubscribe capabilities from content/events/delivery payloads and withhold raw MIME; management access is required for unredacted content. A key revoked before dispatch no longer authorizes its queued sends. Request/resource limits return explicit 429/413 errors; do not retry permanent configuration errors blindly.
 
 Stored-template data follows SES rendering semantics: nested JSON is supported, but SES does not escape HTML substitutions. Escape untrusted data for its HTML context before submission. Simulated deployments do not invoke the SES renderer.

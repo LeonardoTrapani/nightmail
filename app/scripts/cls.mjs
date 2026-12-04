@@ -356,6 +356,7 @@ const pages = ids => [
   // phone's form where the window is one (a picker in place of the client tabs); the overview answers its own sections, and
   // an old address (/docs#guide-rituals) is the app's from the start, which moves it.
   ['Docs · signed out MCP guide', '/docs/mcp', { user: null }],
+  ['Docs · signed out migration guide', '/docs/migrate-from-inbound', { user: null }],
   // A body in variants (each folded under its title) and one merged from a shared schema and its own fields
   // (api/src/docs/schema-fields.ts), each listed field by field.
   ['Docs · signed out operation with variants', '/docs/api/createEndpoint', { user: null }],

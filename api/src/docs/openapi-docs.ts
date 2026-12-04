@@ -136,7 +136,9 @@ export const quickstart: { title: string; text: string; code?: string }[] = [
   { title: 'Reply', text: 'POST /v1/inbound/threads/{threadId}/reply answers the newest message from its receiving address and sets In-Reply-To and References.' },
 ];
 // Guides beyond the first five minutes, for /docs.md and /llms.txt; the dashboard shows the same text as a Docs guide.
-export const guides: { id: string; title: string; text: string; code?: string; language?: string }[] = [agentSetupGuide, builtinDomainGuide, webhookSignatureGuide];
+// The inbound.new migration is a page of its own (the repository's docs/migrate-from-inbound.md, served as its Markdown twin): these point to it.
+const migrateFromInboundGuide = { id: 'migrate-from-inbound', title: 'Migrate from inbound.new', text: `Move domains, addresses, webhooks, forwards and IMAP mailboxes, with their mail, from inbound.new: the full guide is /docs/migrate-from-inbound.md. npx ${sdkPackage}@latest migrate-inbound (with INBOUND_API_KEY and ${apiKeyEnv} set) prints the plan and creates nothing; --apply creates it in ${productName}.` };
+export const guides: { id: string; title: string; text: string; code?: string; language?: string }[] = [agentSetupGuide, builtinDomainGuide, webhookSignatureGuide, migrateFromInboundGuide];
 // Core sending and receiving first; campaigns and rules next; dashboard, self-hosted, webhooks and deprecated last.
 const CORE_TAGS = ['Emails', 'Domains', 'Agent inboxes', 'Inbound domains', 'Inbound threads', 'Inbound events', 'Inbound webhooks', 'Webhooks', 'Attachments', 'Metrics', 'ApiKeys', 'Settings'] as const;
 const ADVANCED_TAGS = ['Campaigns', 'Templates', 'Audience', 'Consent', 'Newsletters', 'Routing', 'Rules', 'Endpoints', 'Billing', 'Feedback'] as const;

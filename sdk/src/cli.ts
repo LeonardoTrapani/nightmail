@@ -8,7 +8,14 @@ function fail(message: string): never { console.error(message); process.exit(1) 
 function value(args: string[], flag: string) { const index = args.indexOf(flag); return index < 0 ? undefined : args[index + 1] }
 const env = (name: string) => envNames(name).map(key => process.env[key]).find(Boolean)
 const args = process.argv.slice(2)
-if (args[0] !== 'upload' || !args[1] || args.includes('--help')) fail(`Usage: NIGHTMAIL_TOKEN=<temporary-token> npx ${sdkPackage} upload <file> --api <https-origin> [--inline --content-id <id>] [--content-type <mime>]`)
+const usage = `Usage:
+  NIGHTMAIL_TOKEN=<temporary-token> npx ${sdkPackage} upload <file> --api <https-origin> [--inline --content-id <id>] [--content-type <mime>]
+  INBOUND_API_KEY=… NIGHTMAIL_API_KEY=… npx ${sdkPackage} migrate-inbound [--apply] [--secrets-out <file>] (--help for every option)`
+if (args[0] === 'migrate-inbound') {
+  const { migrateInbound } = await import('./migrate-inbound.js')
+  process.exit(await migrateInbound(args.slice(1)))
+}
+if (args[0] !== 'upload' || !args[1] || args.includes('--help')) fail(usage)
 // A token on the command line shows up in `ps` and shell history; read it from the environment only.
 if (args.includes('--token')) fail('Pass the token in the NIGHTMAIL_TOKEN environment variable, not with --token.')
 const path = args[1]

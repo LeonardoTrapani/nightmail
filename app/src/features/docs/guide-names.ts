@@ -6,7 +6,7 @@ import { webhookSignatureGuide } from '../../../../api/src/webhook-signature-gui
 
 /** Each guide's address (/docs/<id>), title and summary, in the docs' order: guides.tsx gives each its body, and the
  *  build writes each its page (app/site-pages.ts) from these without loading the dashboard. */
-export const GUIDE_NAMES: { id: string; title: string; summary: string }[] = [
+export const GUIDE_NAMES: { id: string; title: string; summary: string; markdown?: string }[] = [
   { id: 'receiving', title: 'Receiving', summary: 'How mail reaches your domain and where it goes: addresses, routes, rules and endpoints.' },
   { id: 'rules', title: 'Rules and AI decisions', summary: `Ready-made or scripted rules that post, forward, junk and label mail, and the questions they can ask ${productName}’s AI.` },
   { id: 'topics', title: 'Topics and unsubscribes', summary: 'Let people stop one kind of marketing email, such as events or product news, and keep the rest.' },
@@ -17,4 +17,6 @@ export const GUIDE_NAMES: { id: string; title: string; summary: string }[] = [
   { id: agentSetupGuide.id, title: agentSetupGuide.title, summary: agentSetupGuide.summary },
   { id: builtinDomainGuide.id, title: builtinDomainGuide.title, summary: builtinDomainGuide.summary },
   { id: webhookSignatureGuide.id, title: webhookSignatureGuide.title, summary: webhookSignatureGuide.summary },
+  // Written as Markdown (markdown: its file, from the repository's root), which is also the page's Markdown twin.
+  { id: 'migrate-from-inbound', title: 'Migrate from inbound.new', summary: 'Move domains, addresses, webhooks, forwards and IMAP mailboxes from inbound.new, with their mail, while inbound.new keeps receiving until you switch.', markdown: 'docs/migrate-from-inbound.md' },
 ]
