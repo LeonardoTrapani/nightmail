@@ -30,7 +30,7 @@
     "@react-email/render": "2.1.0",
     "@tanstack/react-query": "5.102.8",
     "codemirror": "^6.0.2",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "lucide-react": "1.43.0",
     "modern-screenshot": "4.7.0",
     "react": "19.2.8",
