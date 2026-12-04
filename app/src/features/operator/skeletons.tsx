@@ -283,6 +283,12 @@ export function QueueToolbar({ search = '', step = '', onSearch, onStep, disable
     <Select aria-label="Filter by step" value={step} onValueChange={value => onStep?.(value)} disabled={disabled || search.trim() !== ''} options={stepOptions} />
   </div></div>
 }
+// Search spans every workspace: its name, ID or slug, an owner's address or a domain it claimed.
+export function WorkspacesToolbar({ search = '', onSearch, disabled = false }: { search?: string; onSearch?: (value: string) => void; disabled?: boolean }) {
+  return <div className="data-toolbar"><div className="cluster">
+    <SearchField className="search-box--list" aria-label="Search workspaces" placeholder="Search workspace, owner, or domain" value={search} disabled={disabled} onChange={event => onSearch?.(event.target.value)} />
+  </div></div>
+}
 // Search spans addresses and names; the export downloads everyone the search lists, addresses in full.
 export function WaitlistToolbar({ search = '', onSearch, onExport, exporting = false, exportable = false, disabled = false }: { search?: string; onSearch?: (value: string) => void; onExport?: () => void; exporting?: boolean; exportable?: boolean; disabled?: boolean }) {
   return <div className="data-toolbar op-waitlist-tools"><div className="cluster">
@@ -296,7 +302,7 @@ export function OperatorQueueSkeleton({ view = 'queue', search = '', canAct = fa
     <LoadingRegion label={view === 'waitlist' ? 'Loading the waitlist' : view === 'abuse' ? 'Loading related accounts' : view === 'lists' ? 'Loading lists' : view === 'signups' ? 'Loading sign-ups' : view === 'health' ? 'Loading health' : 'Loading the review queue'}><div className="op-page">
       <Tabs value={tab} onValueChange={() => {}} disabled items={useOperatorTabs()} label="Operator views" />
       {view === 'queue' && <QueueToolbar disabled />}
-      {tab === 'signups' && <><SignupFacts /><SignupSubTabs value={view === 'waitlist' ? 'waitlist' : 'signups'} actions={canAct ? <SetLimitTrigger disabled /> : undefined} />{view === 'waitlist' && <WaitlistToolbar disabled />}</>}
+      {tab === 'signups' && <><SignupFacts /><SignupSubTabs value={view === 'waitlist' ? 'waitlist' : 'signups'} actions={canAct ? <SetLimitTrigger disabled /> : undefined} />{view === 'waitlist' ? <WaitlistToolbar disabled /> : <WorkspacesToolbar disabled />}</>}
       {tab === 'abuse' ? <AbuseSkeleton search={search} /> : view === 'health' ? <HealthSkeleton /> : <TableSkeleton columns={view === 'queue' ? queueColumnDefs : view === 'waitlist' ? waitlistColumnDefs : view === 'signups' ? signupColumnDefs : actionColumnDefs} rows={6} />}
     </div></LoadingRegion>
   </>

@@ -42125,6 +42125,55 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
+  test('operator sign-ups: the workspace list finds a workspace by name, ID, slug, owner address or claimed domain, as literal text, page by page', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      Object.assign(runtime.config, { multiTenant: true });
+      await (await import('./scripts/set-operator.js')).setOperator(db, [AUTH_SUBJECT, 'operator:read', '--reason', 'Synthetic sign-ups search']);
+      // Three workspaces, newest first. B's name differs from A's only where A has % and _, so an unescaped pattern finds both.
+      const tag = randomUUID().slice(0, 8), [a, b, c] = ['a', 'b', 'c'].map(k => `ws_srch${tag}${k}`) as [string, string, string];
+      for (const [wid, name, slug, age] of [[a, `Acme ${tag} 100% Real_Co`, `acme-${tag}`, 1], [b, `Acme ${tag} 1000 RealXCo`, `bolt-${tag}`, 2], [c, 'Corner shop', `corner-${tag}`, 3]] as const)
+        await db.query("INSERT INTO workspaces(id,name,slug,created_at) VALUES($1,$2,$3,now()-make_interval(mins=>$4))", [wid, name, slug, age]);
+      const person = async (email: string, wid: string, role: string) => {
+        const id = unique('search-user');
+        await db.query('INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,$2,$3,true)', [id, 'Synthetic person', email]);
+        await db.query('INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES($1,$2,$3,$4)', [randomUUID(), id, wid, role]);
+      };
+      await person(`Owner.${tag}@Example.net`, c, 'owner');
+      await person(`member.${tag}@example.net`, a, 'member');
+      // A claim is verified only on a connection (domain_claims_detach_state).
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id) VALUES($1,$1,$2,'ready','shared','111122223333')", [c, REGION]);
+      await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES($1,$3,$3,'verified'),($2,$3,NULL,'pending')", [`send-${tag}.example`, `mail-${tag}.example`, c]);
+      const list = async (query: string) => ok(await local('GET', `/v1/operator/signups/workspaces?${query}`)) as { data: { id: string; owner: string | null; domain: string | null }[]; nextCursor: string | null };
+      const found = async (q: string) => (await list(`q=${encodeURIComponent(q)}&limit=200`)).data.map(w => w.id).filter(id => [a, b, c].includes(id));
+      // Name (any case), ID, slug, any owner's address, any domain the workspace claimed (verified or not).
+      assert.deepEqual(await found(tag), [a, b, c]);
+      assert.deepEqual(await found(`ACME ${tag}`), [a, b]);
+      assert.deepEqual(await found(b), [b]);
+      assert.deepEqual(await found(`SRCH${tag}C`), [c]);
+      assert.deepEqual(await found(`bolt-${tag}`), [b]);
+      assert.deepEqual(await found(`owner.${tag}@example`), [c]);
+      assert.deepEqual(await found(`member.${tag}`), [], 'A member who is not an owner is not searched.');
+      assert.deepEqual(await found(`send-${tag}.example`), [c]);
+      assert.deepEqual(await found(`  mail-${tag}  `), [c], 'Trimmed; an unverified claim is found too.');
+      const shown = (await list(`q=${encodeURIComponent(`owner.${tag}`)}`)).data[0]!;
+      assert.deepEqual([shown.owner, shown.domain], [`Owner.${tag}@Example.net`, `send-${tag}.example`]);
+      // % and _ are literal: "100%" is not "1000", "Real_Co" is not "RealXCo"; a backslash matches nothing here.
+      assert.deepEqual(await found(`${tag} 100%`), [a]);
+      assert.deepEqual(await found('Real_Co'), [a]);
+      assert.deepEqual(await found(`${tag}\\`), []);
+      // Nothing matches: an empty page with no cursor.
+      assert.deepEqual(await list(`q=nothing-${tag}`), { data: [], nextCursor: null });
+      // Paged within the search, newest first: every match once, then no cursor.
+      const pages: string[][] = [];
+      for (let cursor: string | null = '', n = 0; cursor !== null && n < 5; n++) {
+        const page = await list(`q=${tag}&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        pages.push(page.data.map(w => w.id)); cursor = page.nextCursor;
+      }
+      assert.deepEqual(pages, [[a, b], [c]]);
+      error(await local('GET', `/v1/operator/signups/workspaces?q=${'x'.repeat(201)}`), 422, 'VALIDATION_FAILED');
+    });
+  });
+
   test('operator API: only platform operators read and act; every action needs a reason and is audited in its transaction', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
       const wid = runtime.config.workspaceId, pool = '111122223333', base = `/v1/operator/workspaces/${wid}`;

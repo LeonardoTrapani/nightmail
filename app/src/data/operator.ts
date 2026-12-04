@@ -212,8 +212,8 @@ export const operatorApi = {
   /** after: the newest event's time the page has; the answer is the events at or after it. */
   glassActivity: (after?: string, signal?: AbortSignal) => request<GlassActivity>(`${base}/glass/activity${after ? `?after=${encodeURIComponent(after)}` : ''}`, { signal }),
   setSignupLimit: (limit: number, raise: SignupRaise, guard: OperatorGuard) => request<SignupPlaces & { letIn: number; emailed: number; notEmailed: number | null }>(`${base}/signups`, { method: 'PUT', body: { limit, raise }, idempotencyKey: guard.idempotencyKey }),
-  allWorkspaces: async (input: { cursor?: string }, signal?: AbortSignal) => {
-    const page = await request<{ data: WorkspaceSummary[]; nextCursor: string | null }>(`${base}/signups/workspaces${query({ cursor: input.cursor, limit: 100 })}`, { signal })
+  allWorkspaces: async (input: { q?: string; cursor?: string }, signal?: AbortSignal) => {
+    const page = await request<{ data: WorkspaceSummary[]; nextCursor: string | null }>(`${base}/signups/workspaces${query({ q: input.q?.trim(), cursor: input.cursor, limit: 100 })}`, { signal })
     return { items: page.data, nextCursor: page.nextCursor }
   },
   pause: (workspaceId: string, input: OperatorWhy, guard: OperatorGuard) => write(`/workspaces/${id(workspaceId)}/pause`, 'POST', why(input), guard),

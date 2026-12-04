@@ -11,7 +11,7 @@ import { label, number } from '../../lib/format'
 import { downloadCsvChunks, formatCsvRow } from '../../lib/download'
 import { errorText } from '../../data/types'
 import { factorFormats } from '../score'
-import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, domainColumnDefs, factorColumnDefs, facts, GlassLink, memberColumnDefs, operatorTab, operatorTabPath, operatorView, useOperatorTabs, OperatorWorkspaceSkeleton, StaffOnly, QueueToolbar, queueColumnDefs, SetLimitTrigger, SignupFacts, SignupSubTabs, signupColumnDefs, timelineColumnDefs, waitlistColumnDefs, WaitlistToolbar } from './skeletons'
+import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, domainColumnDefs, factorColumnDefs, facts, GlassLink, memberColumnDefs, operatorTab, operatorTabPath, operatorView, useOperatorTabs, OperatorWorkspaceSkeleton, StaffOnly, QueueToolbar, queueColumnDefs, SetLimitTrigger, SignupFacts, SignupSubTabs, signupColumnDefs, timelineColumnDefs, waitlistColumnDefs, WaitlistToolbar, WorkspacesToolbar } from './skeletons'
 import { useDebounced } from '../../lib/pagination'
 import { AbuseView } from './abuse'
 import { HealthView } from './health'
@@ -63,19 +63,26 @@ const signupColumns: Column<WorkspaceSummary>[] = [
 ]
 function Signups({ sub, onSub, canAct }: { sub: 'signups' | 'waitlist'; onSub: (next: 'signups' | 'waitlist') => void; canAct: boolean }) {
   const query = useSignupPlaces(), places = query.data, unknown = query.isError && !places
+  const [search, setSearch] = useState('')
+  const q = useDebounced(search.trim())
+  // Each search is its own query from the first page; the last answer stays on screen while the next one loads.
   const list = useInfiniteQuery({
-    queryKey: ['operator', 'signups', 'workspaces'], initialPageParam: undefined as string | undefined, enabled: sub === 'signups',
-    queryFn: ({ pageParam, signal }) => operatorApi.allWorkspaces({ cursor: pageParam }, signal), getNextPageParam: page => page.nextCursor ?? undefined,
+    queryKey: ['operator', 'signups', 'workspaces', q], initialPageParam: undefined as string | undefined, enabled: sub === 'signups', placeholderData: keepPreviousData,
+    queryFn: ({ pageParam, signal }) => operatorApi.allWorkspaces({ q: q || undefined, cursor: pageParam }, signal), getNextPageParam: page => page.nextCursor ?? undefined,
   })
   const rows = (list.data?.pages ?? []).flatMap(page => page.items)
   return <>
     <SignupFacts values={places ? { 'Signed up': `${number(places.signedUp)} of ${number(places.limit)}`, 'Held for the waitlist': number(places.held), Open: number(places.open), Waiting: number(places.waiting) }
       : unknown ? { 'Signed up': '—', 'Held for the waitlist': '—', Open: '—', Waiting: '—' } : undefined} />
     <SignupSubTabs value={sub} onChange={onSub} actions={canAct ? <SetLimit /> : undefined} />
-    {sub === 'waitlist' ? <Waitlist /> : list.isError && !list.data ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : <>
-      <DataTable loading={list.isPending} skeletonRows={6} rows={rows} rowKey={row => row.id} columns={signupColumns}
-        rowHref={row => row.standing ? `/operator/workspaces/${encodeURIComponent(row.id)}` : undefined} empty={<EmptyState title="No workspaces yet" />} />
-      <InfiniteMore query={list} />
+    {sub === 'waitlist' ? <Waitlist /> : <>
+      <WorkspacesToolbar search={search} onSearch={setSearch} />
+      {list.isError && !list.data ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : <>
+        <DataTable loading={list.isPending} skeletonRows={6} rows={rows} rowKey={row => row.id} columns={signupColumns}
+          rowHref={row => row.standing ? `/operator/workspaces/${encodeURIComponent(row.id)}` : undefined}
+          empty={<EmptyState title={q ? 'No matching workspaces' : 'No workspaces yet'} action={q ? <Button onClick={() => setSearch('')}>Clear search</Button> : undefined} />} />
+        <InfiniteMore query={list} />
+      </>}
     </>}
   </>
 }

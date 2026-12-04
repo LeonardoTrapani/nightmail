@@ -3,7 +3,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError, errors, notFound } from '../core/errors.js';
 import { dashboardSession } from '../core/access.js';
-import { json, response, security } from '../core/http.js';
+import { budgetedRead, json, literalSearch, readLimit, readLimitNote, response, security } from '../core/http.js';
 import type { App, Ctx, DbExecutor, Runtime } from '../core/types.js';
 import { operatorRole, type OperatorRole } from './identity.js';
 import { applyChange, type Change } from '../standing/engine.js';
@@ -96,6 +96,8 @@ const WorkspaceView = z.object({ workspace: z.object({ id: z.string(), name: z.s
 const isoAt = (column: SQL) => sql`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 // hosted_operator_audit has no id column: its rows are keyed by their content (identical rows in one microsecond are one entry).
 const auditKey = sql`'a:'||md5(at::text||action||details::text||coalesce(operator_id,'')||coalesce(request_id,''))`;
+/** A sign-ups workspace search's read budget: it scans every workspace, with an owner and domain lookup each. */
+const WORKSPACE_SEARCH_SECONDS = 5;
 const Cursor = z.string().max(600).regex(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\|.+$/).optional().describe('nextCursor from the previous page.');
 function readCursor(cursor?: string) {
   if (!cursor) return null;
@@ -240,7 +242,7 @@ export function registerOperator(app: App) {
     request: { query: z.object({ step: z.enum(['notice', 'warn', 'restrict', 'pause']).optional(), q: z.string().trim().max(200).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }) },
     responses: { 200: response(z.object({ data: z.array(QueueItem) })), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
-    const q = c.req.valid('query'), search = q.q ? `%${q.q.replace(/[\\%_]/g, m => '\\' + m)}%` : null;
+    const q = c.req.valid('query'), search = q.q ? literalSearch(q.q) : null;
     // The queue: anything above ok, watched workspaces and quarantined campaigns, most severe first. A search spans all.
     const { rows } = await c.env.db.execute<z.infer<typeof QueueItem>>(sql`SELECT w.id AS "workspaceId",w.name,s.step,s.since::text AS since,s.score::float AS score,s.daily_limit AS "dailyLimit",
         coalesce((SELECT json_agg(json_build_object('code',r->>'code','message',r->>'message')) FROM jsonb_array_elements(s.reasons) r),'[]') AS reasons,pc.paused_at IS NOT NULL AS paused,
@@ -405,7 +407,7 @@ export function registerOperator(app: App) {
     request: { query: z.object({ q: z.string().trim().max(200).optional(), cursor: Cursor, limit: z.coerce.number().int().min(1).max(1000).default(100) }) },
     responses: { 200: response(z.object({ data: z.array(WaitlistEntry), nextCursor: z.string().nullable(), total: z.number().int().describe('Entries matching q, every page.') })), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
-    const q = c.req.valid('query'), after = readCursor(q.cursor), search = q.q ? `%${q.q.replace(/[\\%_]/g, m => '\\' + m)}%` : null;
+    const q = c.req.valid('query'), after = readCursor(q.cursor), search = q.q ? literalSearch(q.q) : null;
     const match = search ? sql`(email ILIKE ${search} OR name ILIKE ${search})` : sql`true`;
     const { rows } = await c.env.db.execute<z.infer<typeof WaitlistEntry>>(sql`SELECT email,name,attempts,${isoAt(sql`first_at`)} AS "firstAt",${isoAt(sql`last_at`)} AS "lastAt",
         ${isoAt(sql`let_in_at`)} AS "letInAt",CASE ${waitlistNoticeStatus(sql`email`)} WHEN 'sent' THEN 'sent' WHEN 'pending' THEN 'queued' WHEN 'sending' THEN 'queued' WHEN 'failed' THEN 'failed' END AS emailed
@@ -462,21 +464,31 @@ export function registerOperator(app: App) {
     return c.json(diskAlertSetup(c.env.config), 200);
   });
   // Every workspace, newest first, with what judging sign-ups needs: when it joined, its owner, a verified domain, what
-  // it sent and its standing. Paged by the API's cursor.
+  // it sent and its standing. Paged by the API's cursor. q finds a workspace by its name, ID or slug, an owner's address
+  // or any domain it has claimed, as literal text; a search scans every workspace, so it runs under a read budget. With
+  // no q the statement is the unfiltered one, unchanged.
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/signups/workspaces', operationId: 'operatorListAllWorkspaces',
-    request: { query: z.object({ cursor: Cursor, limit: z.coerce.number().int().min(1).max(200).default(100) }) },
+    description: readLimitNote(WORKSPACE_SEARCH_SECONDS),
+    request: { query: z.object({ q: z.string().trim().max(200).optional().describe('Part of a workspace name, ID or slug, an owner address or a domain; case-insensitive, literal.'),
+      cursor: Cursor, limit: z.coerce.number().int().min(1).max(200).default(100) }) },
     responses: { 200: response(z.object({ data: z.array(WorkspaceSummary), nextCursor: z.string().nullable() })), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
-    const q = c.req.valid('query'), after = readCursor(q.cursor);
+    const q = c.req.valid('query'), after = readCursor(q.cursor), search = q.q ? literalSearch(q.q) : null;
     const verified = (w: SQL) => sql`FROM domain_claims dc WHERE dc.workspace_id=${w} AND dc.sending_state IN ('verified','lost')`;
-    const { rows } = await c.env.db.execute<z.infer<typeof WorkspaceSummary>>(sql`SELECT w.id,w.name,${isoAt(sql`w.created_at`)} AS "createdAt",
+    const page = after ? sql`(w.created_at,w.id)<(${after.at}::timestamptz,${after.key})` : null;
+    const match = search ? sql`(w.name ILIKE ${search} OR w.id ILIKE ${search} OR w.slug ILIKE ${search}
+        OR EXISTS (SELECT FROM workspace_members m JOIN nightmail_users u ON u.id=m.user_id WHERE m.workspace_id=w.id AND m.role='owner' AND u.email ILIKE ${search})
+        OR EXISTS (SELECT FROM domain_claims dc WHERE dc.workspace_id=w.id AND dc.name ILIKE ${search}))` : null;
+    const where = match && page ? sql`WHERE ${match} AND ${page}` : match ? sql`WHERE ${match}` : page ? sql`WHERE ${page}` : sql``;
+    const read = (db: DbExecutor) => db.execute<z.infer<typeof WorkspaceSummary>>(sql`SELECT w.id,w.name,${isoAt(sql`w.created_at`)} AS "createdAt",
         (SELECT u.email FROM workspace_members m JOIN nightmail_users u ON u.id=m.user_id WHERE m.workspace_id=w.id AND m.role='owner' ORDER BY m.created_at,m.id LIMIT 1) AS owner,
         (SELECT min(dc.name) ${verified(sql`w.id`)}) AS domain,(SELECT count(*)::int ${verified(sql`w.id`)}) AS domains,
         (SELECT coalesce(sum(b.quantity),0)::float8 FROM billing_usage_hourly b WHERE b.workspace_id=w.id AND b.meter IN ('send','byo_send')) AS sent,
         CASE WHEN pc.workspace_id IS NULL THEN NULL WHEN pc.paused_at IS NOT NULL THEN 'pause' ELSE coalesce(s.step,'ok') END AS standing
       FROM workspaces w LEFT JOIN provider_connections pc ON pc.workspace_id=w.id AND pc.kind='shared' LEFT JOIN sender_standing s ON s.workspace_id=w.id
-      ${after ? sql`WHERE (w.created_at,w.id)<(${after.at}::timestamptz,${after.key})` : sql``} ORDER BY w.created_at DESC,w.id DESC LIMIT ${q.limit + 1}`);
-    const page = rows.slice(0, q.limit), last = page.at(-1);
-    return c.json({ data: page, nextCursor: rows.length > q.limit && last ? `${last.createdAt}|${last.id}` : null }, 200);
+      ${where} ORDER BY w.created_at DESC,w.id DESC LIMIT ${q.limit + 1}`);
+    const { rows } = match ? await budgetedRead(c.env.db, read, readLimit(WORKSPACE_SEARCH_SECONDS)) : await read(c.env.db);
+    const shown = rows.slice(0, q.limit), last = shown.at(-1);
+    return c.json({ data: shown, nextCursor: rows.length > q.limit && last ? `${last.createdAt}|${last.id}` : null }, 200);
   });
 }
