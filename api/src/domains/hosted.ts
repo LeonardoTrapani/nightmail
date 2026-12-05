@@ -354,7 +354,8 @@ async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,config:
     const writes:HostWrite[]=input.map((h,i)=>{
       const at=i===0 ? ownRow : others[i-1];
       // The domain's own row keeps the report the claim keeps, as every Worker writes it.
-      return {...next.hosts[i]!,id:at?.id ?? null,host:h.host,...(i===0 ? {mx,issue:h.status==='disabled' ? null : issue} : {mx:observation?.hosts.get(h.host)?.mx ?? null,issue:hostIssues.has(h.host) ? hostIssues.get(h.host)! : at?.issue ?? null})};
+      // A removed own row keeps no report (removeHost cleared it): the claim's would read as current on a host nobody checks.
+      return {...next.hosts[i]!,id:at?.id ?? null,host:h.host,...(i===0 ? {mx:h.status==='disabled' ? null : mx,issue:h.status==='disabled' ? null : issue} : {mx:observation?.hosts.get(h.host)?.mx ?? null,issue:hostIssues.has(h.host) ? hostIssues.get(h.host)! : at?.issue ?? null})};
     });
     await applyClaim(db,ref,next.claim,{ses,dmarc,proven:evidence.proven,mx,note,issue,receivingChoice:row.identity?.receivingChoice ?? null,imported:row.identity?.imported,adopted:row.identity?.adopted},writes);
   };

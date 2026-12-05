@@ -395,7 +395,9 @@ export function registerSupportActions(app: App) {
     const { rows: [forward] } = await c.env.db.execute<{ workspace_id: string; key: string | null }>(sql`SELECT workspace_id, key FROM mailbox_webhooks WHERE id = ${endpointId} AND type = 'forward'
       AND workspace_id = ANY(${sql.param(conversation.workspaces.map(w => w.id))}::text[])`);
     if (!forward) notFound('Forward');
-    const wid = forward!.workspace_id, a = personActor(conversation.id, wid, conversation.workspaces.find(w => w.id === wid)!.role, 'support');
+    // The confirmation email goes out under the person's own origin (user_…), as the dashboard's Send again does: dispatch
+    // re-checks that they still own or administer the workspace, and the audit names support (supportContext).
+    const wid = forward!.workspace_id, a = personActor(`user_${conversation.userId}`, wid, conversation.workspaces.find(w => w.id === wid)!.role, 'support');
     const refused = receivingAdminRefusal(a, 'resend a forward confirmation');
     if (refused) throw refused;
     c.set('actor', a);

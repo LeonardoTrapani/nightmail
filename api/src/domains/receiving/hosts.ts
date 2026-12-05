@@ -182,12 +182,24 @@ async function writeHost(db: DbExecutor, c: Ctx, wid: string, row: HostedDomain,
  * claim in the transaction that queues the check, so every read shows provisioning from the response on, until that check
  * observes the domain (it then routes, or waits for its MX) or fails. The domain's own host is created as that check would
  * create it, so the hosts list shows it from the start. A domain that already receives (or waits for a BYO receipt rule),
- * whose own host the owner removed, or whose setup is already running is left as it is.
+ * or whose setup is already running, is left as it is, as is one whose own host the owner removed while another host
+ * remains. When the owner removed every host, enabling is asked for again: its own host comes back as adding it again
+ * brings it back (addHosted: the same DNS checks, `force` as its confirm), with its addresses.
  */
-export async function enableHosted(c: Ctx, domain: Domain) {
+export async function enableHosted(c: Ctx, domain: Domain, force = false) {
   const wid = domain.workspaceId, row = await hostedDomain(c.env.db, wid, domain.id);
   if (!row) return;
   receivable(row);
+  const own = row.hosts.find(h => h.own);
+  if (own && removed(own.status) && row.hosts.every(h => removed(h.status))) {
+    try { await addHosted(c, wid, row, { name: own.host, confirm: force }); }
+    catch (error) {
+      // Enabling names its confirmation force, not addReceivingHost's confirm.
+      if (!(error instanceof ApiError && error.code === 'RECEIVING_HOST_IN_USE')) throw error;
+      throw new ApiError(409, 'RECEIVING_HOST_IN_USE', error.message.replace(/ Send confirm: true to choose it anyway\.$/, ' Send force: true to choose it anyway.'), 'force');
+    }
+    return;
+  }
   const queued = await c.env.db.transaction(async db => {
     // The claim first, then its hosts: the order every receiving write takes.
     const current = await hostedDomain(db, wid, domain.id, true);
@@ -308,7 +320,9 @@ export async function removeHost(c: Ctx, domain: Domain, hostId: string) {
     if (removed(row.status)) return row;
     const own = row.parentId === null, now = new Date().toISOString();
     const status = !c.env.config.multiTenant && own && row.status !== 'failed' ? 'disabling' as const : 'disabled' as const;
-    const [saved] = await db.update(mailboxDomains).set({ status, lostSince: null, issue: null, enabledAt: null, updatedAt: now }).where(eq(mailboxDomains.id, row.id)).returning() as [Row];
+    // Its last MX check goes with it: a removed host isn't checked again, so a kept report (active, as of when it was
+    // removed) would contradict its state on every read. Adding it back checks it afresh.
+    const [saved] = await db.update(mailboxDomains).set({ status, mx: null, checkedAt: null, lostSince: null, issue: null, enabledAt: null, updatedAt: now }).where(eq(mailboxDomains.id, row.id)).returning() as [Row];
     await rememberHostRemoval(db, wid, row, !c.env.config.multiTenant && own && hostEnabled(row.status));
     if (claim) {
       await saveProjection(db, claim, wid, rows.map(r => r.id === saved.id ? saved : r));

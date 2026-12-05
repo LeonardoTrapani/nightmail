@@ -13,7 +13,7 @@
     "test": "node --env-file-if-exists=.env --import tsx --test api.acceptance.test.ts",
     "tear:ci": "bash tear/run.sh",
     "openapi": "tsx src/export-openapi.ts",
-    "sdk": "bun run openapi --sdk && openapi-ts && cp src/brand.ts ../sdk/src/brand.ts && tsc -p ../sdk/tsconfig.json",
+    "sdk": "bun run openapi --sdk && openapi-ts && node scripts/sdk-headers.mjs && cp src/brand.ts ../sdk/src/brand.ts && tsc -p ../sdk/tsconfig.json",
     "docs:check": "bun run sdk && node scripts/check-doc-examples.mjs && tsx scripts/check-agent-docs.ts",
     "cf:dev": "wrangler dev --config wrangler.dev.jsonc",
     "cf:check": "wrangler deploy --config wrangler.prod.jsonc --dry-run",

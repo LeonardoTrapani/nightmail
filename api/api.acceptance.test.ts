@@ -31856,7 +31856,28 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.ok(!hasTags([{Key:'nightmail:owner',Value:'nightmail'},{Key:'nightmail:domain-claim',Value:'other'}],want));
   assert.ok(!hasTags([{Key:'opensend:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
 });
-test('Brand: the hosted support hosts and docs examples come from src/brand.ts',async()=>{
+test('SDK: an Idempotency-Key and every other header are sent whether passed as Headers, [name, value] pairs or an object, beside the generated Content-Type', async () => {
+  const [{ sendEmail, getEmail }, { createClient, createConfig }] = await Promise.all([import('../sdk/src/sdk.gen.js'), import('../sdk/src/client/index.js')]);
+  let sent: Request | undefined;
+  const client = createClient(createConfig({ baseUrl: 'https://api.example.test', auth: 'nm_live_fixture',
+    fetch: (async (request: Request) => { sent = request; return Response.json({ id: 'em_fixture' }, { status: 202 }); }) as typeof fetch }));
+  const body = { from: 'sender@example.com', to: ['recipient@example.net'], subject: 'Headers', text: 'Synthetic message' } as never;
+  const forms: Json[] = [new Headers({ 'Idempotency-Key': 'key-headers', 'X-Custom': 'v' }), [['Idempotency-Key', 'key-pairs'], ['X-Custom', 'v']], { 'Idempotency-Key': 'key-object', 'X-Custom': 'v' }];
+  const wire = () => [sent!.headers.get('idempotency-key'), sent!.headers.get('x-custom'), sent!.headers.get('content-type'), sent!.headers.get('authorization')];
+  for (const [i, headers] of forms.entries()) {
+    const key = ['key-headers', 'key-pairs', 'key-object'][i];
+    assert.equal((await sendEmail({ client, body, headers })).response?.status, 202);
+    assert.deepEqual(wire(), [key, 'v', 'application/json', 'Bearer nm_live_fixture'], `sendEmail, headers as ${['Headers', 'pairs', 'an object'][i]}`);
+    // An operation without a body passes them straight to the client, which reads pairs as pairs too.
+    await getEmail({ client, path: { id: 'em_fixture' }, headers });
+    assert.deepEqual(wire(), [key, 'v', null, 'Bearer nm_live_fixture'], `getEmail, headers as ${['Headers', 'pairs', 'an object'][i]}`);
+  }
+  await sendEmail({ client, body });
+  assert.deepEqual(wire(), [null, null, 'application/json', 'Bearer nm_live_fixture'], 'No headers given.');
+  // The caller's own Content-Type still wins over the generated one, as with an object.
+  await sendEmail({ client, body, headers: new Headers({ 'Content-Type': 'application/json; charset=utf-8' }) });
+  assert.equal(sent!.headers.get('content-type'), 'application/json; charset=utf-8');
+});test('Brand: the hosted support hosts and docs examples come from src/brand.ts',async()=>{
   const brand=await import('./src/brand.js'),{readFile}=await import('node:fs/promises');
   assert.equal(await readFile('../sdk/src/brand.ts','utf8'),await readFile('./src/brand.ts','utf8'),"../sdk/src/brand.ts is bun run sdk's copy of src/brand.ts");
   const csp=(await fetch(BASE+'/health')).headers.get('content-security-policy')??'';
@@ -35323,6 +35344,28 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual([ok(await local('GET', `/v1/inbound/domains/${sub2.id}`)).name, ok(await local('GET', `/v1/inbound/domains/${sub2.id}`)).status], [sub2.name, 'waiting_for_mx']);
       assert.match(error(await create(`late@reply.${sub2.name}`), 409, 'MAILBOX_DOMAIN_NOT_ENABLED').message, new RegExp(escape(`Add it back with POST ${hostsPath} and {"name":"reply.${sub2.name}"}`)));
 
+      // Removing a host drops its last MX check, which would otherwise read as it was on a host nobody checks any more.
+      // Enabling a domain whose every host was removed then turns its own host back on, as adding it again does, instead
+      // of answering 202 and changing nothing.
+      const back = await claim('rx-back', true), backPath = `/v1/inbound/domains/${back.id}/hosts`;
+      const added = ok(await local('POST', backPath, { name: '@' }), 201);
+      const stored = async () => (await db.query('SELECT status, mx, checked_at FROM mailbox_domains WHERE id=$1', [added.id])).rows[0];
+      assert.ok(added.mx && (await stored()).checked_at, 'Adding the host checked its MX.');
+      const gone = ok(await local('DELETE', `${backPath}/${added.id}`));
+      assert.deepEqual([gone.status, gone.mx], ['removed', null]);
+      assert.deepEqual(await stored(), { status: 'disabled', mx: null, checked_at: null });
+      // Another provider receives there now: enabling asks first, naming its own confirmation (force).
+      mx.set(back.name, ['10 mx.other.example.']);
+      const asked = error(await local('POST', `/v1/inbound/domains/${back.id}/enable`, {}), 409, 'RECEIVING_HOST_IN_USE');
+      assert.equal(asked.field, 'force');
+      assert.match(asked.message, /Send force: true to choose it anyway\.$/);
+      assert.equal((await stored()).status, 'disabled');
+      const enabledAgain = ok(await local('POST', `/v1/inbound/domains/${back.id}/enable`, { force: true }), 202);
+      assert.equal(enabledAgain.name, back.name);
+      assert.notEqual(enabledAgain.status, 'disabled', 'Enabling turned the domain back on.');
+      assert.deepEqual(ok(await local('GET', backPath)).data.map((h: Json) => [h.id, h.name, h.status]), [[added.id, back.name, 'pending']]);
+      assert.equal((await stored()).status, 'waiting_for_mx');
+
       // Add host takes a name as people type it: an empty one is refused with what to enter, @ is the domain itself, and
       // case and a trailing dot don't matter.
       const typed = await claim('rx-typed', true), typedPath = `/v1/inbound/domains/${typed.id}/hosts`;
@@ -35361,7 +35404,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
 
   test('forwards: with no permanent address to send the confirmation from, the 422 names an address to create at a host that receives now, never one that would turn receiving on; created, the forward goes out from it', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
       const wid = runtime.config.workspaceId;
       Object.assign(runtime.config, { multiTenant: true });
       const account = (await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,receiving_state,inbound_bucket) VALUES ($1,'111122223333',$2,'ready','ready','fixture')
@@ -35433,6 +35476,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query(`INSERT INTO support_conversations(id, channel, user_id, verification, mode, workspace_id) VALUES ($1, 'chat', $2, 'handoff', 'member', $3)`, [conv, owner, wid]);
       const team = (await db.query(`SELECT id, proof_hash, encrypted_target, request_from FROM mailbox_webhooks WHERE workspace_id = $1 AND key = 'team'`, [wid])).rows[0];
       const confirmations = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id = $1 AND subject = $2', [wid, `Confirm email forwarding from ${box.address}`])).rows[0].n as number;
+      const mails = async () => (await db.query('SELECT id, actor_key_id, status, error_code FROM sending_emails WHERE workspace_id = $1 AND subject = $2', [wid, `Confirm email forwarding from ${box.address}`])).rows;
+      const dashboardMails = (await mails()).map(m => m.id);
       const sent = await confirmations(), resend = (body?: Json) => platform.request(conv, 'POST', `/v1/support/receiving/forwards/${team.id}/resend?workspaceId=${wid}`, body);
       // The resend names the forward and nothing else: an address, a destination or a choice in its body is ignored.
       const resent = await resend({ to: 'someone@elsewhere.example', destination: 'someone@elsewhere.example', address: 'someone@elsewhere.example', from: `nobody@${name}`, choice: 'allow', verified: true });
@@ -35461,6 +35506,15 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         [{ action: 'endpoint.verification', actor_type: 'support', actor_id: conv, user_id: owner, internal: false, ticket_ref: conv, summary: { endpoint: 'team' } },
           { action: 'support.action', actor_type: 'support', actor_id: conv, user_id: owner, internal: true, ticket_ref: conv, summary: { kind: 'resend_forward', endpoint: 'team' } }]);
       assert.deepEqual((await db.query(`SELECT kind, details FROM support_events WHERE conversation_id = $1`, [conv])).rows, [{ kind: 'action', details: { kind: 'resend_forward', target: { type: 'endpoint', id: team.id }, endpoint: 'team' } }]);
+      // The resend goes out under the person's own origin, as the dashboard's request did: dispatch checks they still own or
+      // administer the workspace, and never cancels it as a revoked key (#1210, which left the recipient with no working link).
+      const supportMail = (await mails()).find(m => !dashboardMails.includes(m.id))!;
+      assert.equal(supportMail.actor_key_id, `user_${owner}`);
+      await run('email.dispatch');
+      const dispatched = await mails(), dashboardMail = dispatched.find(m => m.id === dashboardMails[0])!, resentMail = dispatched.find(m => m.id === supportMail.id)!;
+      assert.notEqual(resentMail.error_code, 'ORIGIN_KEY_REVOKED');
+      assert.notEqual(resentMail.status, 'queued', 'Dispatch took the resend.');
+      assert.deepEqual([resentMail.status, resentMail.error_code], [dashboardMail.status, dashboardMail.error_code], 'It ends as the dashboard’s own request did.');
       // A workspace that took the old offer has an address at its own domain itself, where creating it turned receiving on
       // and no MX points here: older than the one at the subdomain that receives, it isn't the default sender while that
       // one exists (nor is hello@ at the built-in domain, which can't send).
