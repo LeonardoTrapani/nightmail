@@ -27,8 +27,8 @@
     "ACCOUNT_ID_TOKEN_ALG": "RS256",
     "ACCOUNT_REQUIRED_ACR": "",
     "DEFAULT_SES_REGION": "eu-north-1",
-    // Simulated sending until SES is set up and its AWS keys are Worker secrets.
-    "ENABLE_LIVE_SES": "false",
+    // Live AWS SES (eu-north-1) via dedicated least-privilege IAM user welk-nightmail-ses.
+    "ENABLE_LIVE_SES": "true",
     "NIGHTMAIL_MAIL_STORE": "r2",
     "NIGHTMAIL_MAIL_BUCKET": "welkmail-nightmailmail-prod-db3wc3p33cb4h2ph",
     "WORK_QUEUE_NAME": "welkmail-nightmailjobs-prod-vfsffemw7uazcxuc",
