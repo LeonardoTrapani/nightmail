@@ -25,7 +25,7 @@ export function missingPermission(a: Pick<Actor, 'permissions' | 'domains' | 'cr
 /**
  * The one rule for changes that outlive the credential making them: API keys, sending and receiving webhooks, endpoints,
  * routes, rules, inbound keys, mail client passwords and inbox connections. A temporary agent token lasts at most a
- * day, so it reads and tests these but never creates, changes or removes them. Every such write calls this; the MCP
+ * day, so it reads these (and tests most) but never creates, changes or removes them. Every such write calls this; the MCP
  * listing asks lastingRefusal of the same routes (keyAdminRoute, receivingAdminRoute, lastingRoute).
  */
 export function lasting(c: Ctx, what: string) {
@@ -117,12 +117,13 @@ export const receivingAdminRoute = (path: string) => /^\/v1\/(?:routing|rules|en
 export const keyAdminRoute = (method: string, path: string) => /^\/v1\/(?:api-keys|agent-tokens)(?:\/|$)/.test(path) && !agentTokenMintRoute(method, path);
 /** agentTokenMintRefusal's route: createAgentToken. */
 export const agentTokenMintRoute = (method: string, path: string) => method.toUpperCase() === 'POST' && path === '/v1/agent-tokens';
-/** lasting's other routes: setting up sending and receiving webhooks and reading their secrets, mail client passwords, saving
- *  a flow, and receiving hosts (adding, changing or removing one, choosing one, turning a domain's receiving on or off, its catch-all).
- *  Testing a webhook, retrying a delivery and checking a domain's MX stay a temporary token's. */
+/** lasting's other routes: setting up sending and receiving webhooks and reading their secrets, testing a receiving webhook
+ *  (a post signed with its secret), mail client passwords, saving a flow, and receiving hosts (adding, changing or removing
+ *  one, choosing one, turning a domain's receiving on or off, its catch-all). Testing a sending webhook, retrying a delivery
+ *  and checking a domain's MX stay a temporary token's. */
 export function lastingRoute(method: string, path: string) {
   const verb = method.toUpperCase();
-  return (verb === 'POST' && /^\/v1\/(?:inbound\/)?webhooks$/.test(path)) || ((verb === 'PATCH' || verb === 'DELETE') && /^\/v1\/(?:inbound\/)?webhooks\/[^/]+$/.test(path))
+  return (verb === 'POST' && /^\/v1\/(?:inbound\/)?webhooks$|^\/v1\/inbound\/webhooks\/[^/]+\/test$/.test(path)) || ((verb === 'PATCH' || verb === 'DELETE') && /^\/v1\/(?:inbound\/)?webhooks\/[^/]+$/.test(path))
     || /^\/v1\/(?:inbound\/)?webhooks\/[^/]+\/(?:rotate-secret|secret)$/.test(path) || (verb !== 'GET' && /^\/v1\/inboxes\/[^/]+\/app-passwords(?:\/[^/]+)?$/.test(path))
     || (verb !== 'GET' && /^\/v1\/inbound\/domains\/[^/]+(?:\/(?:enable|disable|hosts(?:\/[^/]+)?|subdomains(?:\/[^/]+)?))?$/.test(path)) || (verb === 'POST' && /^\/v1\/domains\/[^/]+\/receiving-host$/.test(path))
     // Flows: saving one or asking for its activation (createFlow, updateFlowDraft, requestFlowActivation; flows/routes.ts, activation.ts).

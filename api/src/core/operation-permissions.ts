@@ -174,7 +174,7 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   // Inbound webhooks.
   createInboundWebhook: needs('configuration', 'write', 'workspace', adminLasting), listInboundWebhooks: needs('configuration', 'read', 'workspace', { person: 'admin', delegatedLevel: 'write' }),
   getInboundWebhook: needs('configuration', 'read', 'workspace', { person: 'admin', delegatedLevel: 'write' }), updateInboundWebhook: needs('configuration', 'write', 'workspace', adminLasting),
-  deleteInboundWebhook: needs('configuration', 'write', 'workspace', adminLasting), testInboundWebhook: needs('configuration', 'write', 'workspace', admin),
+  deleteInboundWebhook: needs('configuration', 'write', 'workspace', adminLasting), testInboundWebhook: needs('configuration', 'write', 'workspace', adminLasting),
   redeliverInboundMessage: needs('configuration', 'write', 'workspace', admin), rotateInboundWebhookSecret: needs('configuration', 'write', 'workspace', adminLasting),
   retryInboundWebhookDelivery: needs('configuration', 'write', 'workspace', admin), listInboundWebhookDeliveries: needs('configuration', 'write', 'workspace', admin),
   // Workspaces, members, invitations and bring-your-own AWS: a person's.

@@ -4111,7 +4111,7 @@ export const sendEndpointVerification = <ThrowOnError extends boolean = false>(o
 /**
  * Test an endpoint
  *
- * Post a fixed test message to a Slack, Discord or webhook endpoint now. Bypasses rules and queues: one synchronous post, counted against the endpoint rate. Forwards send real mail, so they are not tested this way; use testRules for a dry run.
+ * Post a fixed test message to a Slack, Discord or webhook endpoint now. Bypasses rules and queues: one synchronous post, counted against the endpoint rate. Forwards send real mail, so they are not tested this way; use testRules for a dry run. An MCP approval tests only an endpoint it created, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const testEndpoint = <ThrowOnError extends boolean = false>(options: Options<TestEndpointData, ThrowOnError>): RequestResult<TestEndpointResponses, TestEndpointErrors, ThrowOnError> => (options.client ?? client).post<TestEndpointResponses, TestEndpointErrors, ThrowOnError>({
     security: [
@@ -6025,7 +6025,7 @@ export const createInboundWebhook = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * An MCP approval deletes a webhook that is a named endpoint only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
+ * An MCP approval deletes a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const deleteInboundWebhook = <ThrowOnError extends boolean = false>(options: Options<DeleteInboundWebhookData, ThrowOnError>): RequestResult<DeleteInboundWebhookResponses, DeleteInboundWebhookErrors, ThrowOnError> => (options.client ?? client).delete<DeleteInboundWebhookResponses, DeleteInboundWebhookErrors, ThrowOnError>({
     security: [
@@ -6064,7 +6064,7 @@ export const getInboundWebhook = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An MCP approval changes a webhook that is a named endpoint only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
+ * Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An MCP approval changes a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const updateInboundWebhook = <ThrowOnError extends boolean = false>(options: Options<UpdateInboundWebhookData, ThrowOnError>): RequestResult<UpdateInboundWebhookResponses, UpdateInboundWebhookErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboundWebhookResponses, UpdateInboundWebhookErrors, ThrowOnError>({
     security: [
@@ -6091,7 +6091,7 @@ export const updateInboundWebhook = <ThrowOnError extends boolean = false>(optio
 /**
  * Send a test delivery
  *
- * Posts a synthetic message.received for an example message, in the webhook's format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook's custom headers.
+ * Posts a synthetic message.received for an example message, in the webhook's format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook's custom headers. An MCP approval tests a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED); a temporary agent token cannot test one.
  */
 export const testInboundWebhook = <ThrowOnError extends boolean = false>(options: Options<TestInboundWebhookData, ThrowOnError>): RequestResult<TestInboundWebhookResponses, TestInboundWebhookErrors, ThrowOnError> => (options.client ?? client).post<TestInboundWebhookResponses, TestInboundWebhookErrors, ThrowOnError>({
     security: [
@@ -6143,7 +6143,7 @@ export const redeliverInboundMessage = <ThrowOnError extends boolean = false>(op
 });
 
 /**
- * Replaces the signing secret and returns the new one once. An MCP approval rotates the secret of a webhook that is a named endpoint only if it created it, and never of one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
+ * Replaces the signing secret and returns the new one once. An MCP approval rotates the secret of a webhook only if it created it, and never of one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const rotateInboundWebhookSecret = <ThrowOnError extends boolean = false>(options: Options<RotateInboundWebhookSecretData, ThrowOnError>): RequestResult<RotateInboundWebhookSecretResponses, RotateInboundWebhookSecretErrors, ThrowOnError> => (options.client ?? client).post<RotateInboundWebhookSecretResponses, RotateInboundWebhookSecretErrors, ThrowOnError>({
     security: [

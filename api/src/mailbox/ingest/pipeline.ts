@@ -552,14 +552,14 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
   const spam=verdicts.spam!=='PASS';
   let quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
-  // Reply through forwards: a reply to one of this workspace's forwarded copies, from that copy's recipient, is not
+  // Reply through forwards: a reply to one of this workspace's forwarded copies, proven from that copy's recipient, is not
   // quarantined as spam, so it reaches the reply path, which relays it or tells its sender why not. A short reply reads
   // as spam often enough, and a quarantine is silent. Decided from the header block alone; a virus is always quarantined.
   if(quarantine==='MAILBOX_SPAM_QUARANTINED' && receipt.relay){
     const {GetObjectCommand}=await loadIngestS3();
     const object=await (await pool.get(receipt)).send(new GetObjectCommand({Bucket:receipt.bucket,Key:sourceKey,Range:`bytes=0-${HEADER_LIMIT-1}`,IfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {IfUnmodifiedSince:notAfter}})).catch(error=>{throw mapS3ReadError(rewritten(error,notAfter));});
     const head=await headerBlock(await object.Body!.transformToByteArray());
-    if(await (await import('../relay/replies.js')).relayExempt(runtime,workspaceId,head)){quarantine=null;log('info',{code:'RELAY_REPLY_QUARANTINE_LIFTED',workspaceId});}
+    if(await (await import('../relay/replies.js')).relayExempt(runtime,workspaceId,head,{envelopeFrom:notification.mail?.source?.toLowerCase()??null,sesFrom:notification.mail?.commonHeaders?.from,verdicts,amazon:!mxIdPattern.test(sesMessageId)})){quarantine=null;log('info',{code:'RELAY_REPLY_QUARANTINE_LIFTED',workspaceId});}
   }
   if(quarantine){
     const {CopyObjectCommand}=await loadIngestS3();

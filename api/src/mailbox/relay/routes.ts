@@ -62,7 +62,7 @@ async function find(db: DbExecutor, w: string, name: string) {
 /** The address a forward's test is sent from: the first address a route forwards to it, else the one its confirmation came from. */
 async function testSender(tx: DbExecutor, w: string, row: Row) {
   const { rows: [route] } = await tx.execute<{ match: string }>(sql`SELECT r.match FROM mail_routes r WHERE r.workspace_id=${w} AND r.enabled AND position('*' IN r.match)=0 AND jsonb_typeof(r.destinations)='array' AND r.destinations ? ${row.id}
-    AND EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=r.workspace_id AND lower(coalesce(d.receiving_host,d.name))=split_part(r.match,'@',2)) ORDER BY r.created_at,r.id LIMIT 1`);
+    AND EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=r.workspace_id AND d.status='active' AND lower(coalesce(d.receiving_host,d.name))=split_part(r.match,'@',2)) ORDER BY r.created_at,r.id LIMIT 1`);
   const business = route && ADDRESS.test(route.match) ? route.match : null, box = await forwardSender(tx, w, business ?? '', row.request_from);
   return { box, from: business ?? box.address };
 }

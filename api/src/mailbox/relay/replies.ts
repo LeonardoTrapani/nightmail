@@ -61,9 +61,9 @@ export async function relayForward(db: DbExecutor, w: string, endpointId: string
   return !!(await db.execute<{ on: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
     WHERE h.workspace_id=${w} AND h.id=${endpointId}`)).rows[0]?.on;
 }
-/** The hosts this workspace receives mail at: its own addresses are never relay recipients. */
+/** The hosts this workspace receives mail at now (a released domain's row stays, disabled): its own addresses are never relay recipients. */
 async function ownHosts(db: DbExecutor, w: string) {
-  return new Set((await db.execute<{ host: string }>(sql`SELECT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w}`)).rows.map(r => r.host));
+  return new Set((await db.execute<{ host: string }>(sql`SELECT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w} AND status='active'`)).rows.map(r => r.host));
 }
 
 /**
@@ -146,16 +146,17 @@ export async function relayIntake(runtime: Runtime, i: IntakeInput) {
   return { decision, reason };
 }
 /**
- * Whether a message that would be quarantined as spam is instead let through to the reply path: its From is the
- * recipient of a copy it answers. Read from the header block alone, before the message is copied anywhere; the sender
- * check still decides whether it is relayed. A virus quarantine is never lifted.
+ * Whether a message that would be quarantined as spam is instead let through to the reply path: it answers a copy and
+ * passes the sender check for that copy's recipient. A From and a copy ID alone don't: a leaked ID would put
+ * unauthenticated spam in the mailbox. Read from the header block alone, before the message is copied anywhere. A virus
+ * quarantine is never lifted.
  */
-export async function relayExempt(runtime: Runtime, w: string, head: Email | null) {
+export async function relayExempt(runtime: Runtime, w: string, head: Email | null, auth: Pick<IntakeInput, 'envelopeFrom' | 'sesFrom' | 'verdicts' | 'amazon'>) {
   if (!head) return false;
   const from = head.headers.filter(h => h.key === 'from'), address = (head.from?.address ?? '').trim().toLowerCase();
   if (from.length !== 1 || !ADDRESS.test(address)) return false;
   const copy = await matchCopy(runtime.db, w, threadIds(head));
-  return !!copy && copy.recipient === address;
+  return !!copy && copy.recipient === address && senderCheck({ headers: head.headers.map(h => ({ key: h.key, value: h.value })), expected: address, ...auth }).ok;
 }
 
 const finish = (db: DbExecutor, w: string, messageId: string, outcome: string, emailId: string | null = null) => db.execute(sql`UPDATE mail_relay_replies SET outcome=${outcome},email_id=coalesce(${emailId},email_id),done_at=now() WHERE workspace_id=${w} AND message_id=${messageId}`);
