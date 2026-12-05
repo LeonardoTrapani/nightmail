@@ -64,12 +64,20 @@ function loginIssue(error: unknown, requiredAcr?: string[]) {
 // issuer's JWKS (5 minutes), which it caches per metadata object, so an ID token's signature check stops fetching it.
 type Provider = { metadata: oidc.AuthorizationServer; client: oidc.Client; authentication: oidc.ClientAuth; callback: string; options: { signal: () => AbortSignal } };
 const PROVIDER_TTL_MS = 600_000;
+/** How the dashboard's client proves itself at the issuer's endpoints: its client secret in the request body
+ * (client_secret_post), or an ES256 assertion signed with its P-256 private JWK (private_key_jwt). */
+export async function clientAuthentication(client: NonNullable<Runtime['config']['accountClient']>): Promise<oidc.ClientAuth> {
+  if (client.clientSecret !== undefined) return oidc.ClientSecretPost(client.clientSecret);
+  const jwk = JSON.parse(client.privateKey) as JsonWebKey & {kid:string};
+  const signing = await crypto.subtle.importKey('jwk', jwk, {name:'ECDSA', namedCurve:'P-256'}, false, ['sign']);
+  return oidc.PrivateKeyJwt({ key: signing, kid: jwk.kid });
+}
 let cachedProvider: { key: string; at: number; value: Promise<Provider> } | null = null;
 async function provider(runtime: Runtime, metrics?: AccountRequestMetrics): Promise<Provider> {
   const { accountIssuer, accountClient, publicUrl } = runtime.config;
   if (!accountIssuer || !accountClient) throw new ApiError(503, 'AUTH_NOT_CONFIGURED', 'Configure the OIDC client to enable dashboard sign-in.');
   // Kept per configuration: a changed client, key or required sign-in method (which decides whether pushed requests apply) reads it again.
-  const key = JSON.stringify([accountIssuer, accountClient.id, accountClient.algorithm, accountClient.privateKey, publicUrl, runtime.config.accountRequiredAcr ?? null]);
+  const key = JSON.stringify([accountIssuer, accountClient.id, accountClient.algorithm, accountClient.privateKey ?? null, accountClient.clientSecret ?? null, publicUrl, runtime.config.accountRequiredAcr ?? null]);
   const cached = cachedProvider?.key === key && Date.now() - cachedProvider.at < PROVIDER_TTL_MS ? cachedProvider.value : null;
   if (metrics) metrics.discoveryCacheHit = cached !== null; // Includes joining an in-flight discovery.
   if (cached) return cached;
@@ -78,9 +86,7 @@ async function provider(runtime: Runtime, metrics?: AccountRequestMetrics): Prom
     const options = { signal: () => AbortSignal.timeout(6000) };
     const metadata = await oidc.processDiscoveryResponse(issuer, await oidc.discoveryRequest(issuer, options));
     const client: oidc.Client = { client_id: accountClient.id, id_token_signed_response_alg: accountClient.algorithm };
-    const jwk = JSON.parse(accountClient.privateKey) as JsonWebKey & {kid:string};
-    const signing = await crypto.subtle.importKey('jwk', jwk, {name:'ECDSA', namedCurve:'P-256'}, false, ['sign']);
-    const authentication = oidc.PrivateKeyJwt({ key: signing, kid: jwk.kid });
+    const authentication = await clientAuthentication(accountClient);
     const callback = new URL('/api/auth/callback/account',publicUrl).href;
     return { metadata, client, authentication, callback, options };
   })();

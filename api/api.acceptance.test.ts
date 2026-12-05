@@ -1938,6 +1938,36 @@ test('the dev lab suffix is read only on the dev installation and only for the d
   assert.equal(devOnlySettingsIn('wrangler.prod.jsonc', '{ "vars": '), null, 'A config that does not parse fails the check.');
 });
 
+test('OIDC client: Google with a client secret (client_secret_post), or a private key (private_key_jwt), never both', async () => {
+  const {loadConfig} = await import('./src/config.js'), {clientAuthentication} = await import('./src/auth/account-login.js');
+  const google = 'https://accounts.google.com', rp = generateKeyPairSync('ec',{namedCurve:'P-256'});
+  const privateKey = JSON.stringify({...rp.privateKey.export({format:'jwk'}),kid:'rp'});
+  const base = {PUBLIC_URL:'https://mail.example.org', BANE_ROOT_SECRET:'local-fixture-'.repeat(4), ACCOUNT_ISSUER:google, ACCOUNT_CLIENT_ID:'dashboard', ACCOUNT_ID_TOKEN_ALG:'RS256', ACCOUNT_REQUIRED_ACR:''};
+  const withSecret = loadConfig({...base, ACCOUNT_CLIENT_SECRET:'fixture-secret'});
+  assert.deepEqual([withSecret.accountIssuer, withSecret.accountClient, withSecret.accountRequiredAcr], [google, {id:'dashboard', clientSecret:'fixture-secret', algorithm:'RS256'}, undefined]);
+  const withKey = loadConfig({...base, ACCOUNT_CLIENT_PRIVATE_KEY:privateKey});
+  assert.deepEqual(withKey.accountClient, {id:'dashboard', privateKey, algorithm:'RS256'});
+  assert.throws(() => loadConfig({...base, ACCOUNT_CLIENT_PRIVATE_KEY:privateKey, ACCOUNT_CLIENT_SECRET:'fixture-secret'}), {code:'CONFIG_INVALID', message:/not both/});
+  // A client ID needs one credential, and a credential needs the client ID. Neither leaves sign-in unconfigured.
+  assert.throws(() => loadConfig(base), {code:'CONFIG_INVALID'});
+  assert.throws(() => loadConfig({...base, ACCOUNT_CLIENT_ID:'', ACCOUNT_CLIENT_SECRET:'fixture-secret'}), {code:'CONFIG_INVALID'});
+  assert.equal(loadConfig({...base, ACCOUNT_CLIENT_ID:''}).accountClient, undefined);
+  // A client secret is for self-hosted dashboard sign-in only: hosted installations use private_key_jwt.
+  assert.throws(() => loadConfig({...base, MULTI_TENANT:'true', ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google', ACCOUNT_CLIENT_SECRET:'fixture-secret'}), {code:'CONFIG_INVALID', message:/MULTI_TENANT=true requires ACCOUNT_CLIENT_PRIVATE_KEY/});
+  // What each puts in a token or PAR request body.
+  const sent = async (client: NonNullable<import('./src/core/types.js').Config['accountClient']>) => {
+    const body = new URLSearchParams();
+    await (await clientAuthentication(client))({issuer:google, token_endpoint:'https://oauth2.googleapis.com/token'}, {client_id:'dashboard'}, body, new Headers());
+    return body;
+  };
+  assert.deepEqual(Object.fromEntries(await sent(withSecret.accountClient!)), {client_id:'dashboard', client_secret:'fixture-secret'});
+  const asserted = await sent(withKey.accountClient!);
+  assert.equal(asserted.get('client_assertion_type'), 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer');
+  assert.equal(asserted.has('client_secret'), false);
+  const header = JSON.parse(Buffer.from(asserted.get('client_assertion')!.split('.')[0]!, 'base64url').toString());
+  assert.deepEqual([header.alg, header.kid], ['ES256', 'rp']);
+});
+
 test('OIDC dashboard callback verifies the token, consumes bound state once and creates a revocable session', async t => {
   const {drizzle} = await import('drizzle-orm/node-postgres');
   const {loadConfig} = await import('./src/config.js');

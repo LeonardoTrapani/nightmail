@@ -1,0 +1,88 @@
+// Welk's self-hosted installation at https://mail.welk.app, a single-tenant deployment that signs in with Google Workspace.
+// Its Cloudflare resources (EU R2 buckets, EU queues, Hyperdrive) come from Welk's stacks/mail.ts: replace every
+// REPLACE_WITH_* value with that stack's outputs before deploying. The account comes from CLOUDFLARE_ACCOUNT_ID.
+// Worker secrets, never set here: NIGHTMAIL_ROOT_SECRET, ACCOUNT_CLIENT_ID, ACCOUNT_CLIENT_SECRET (the Google OAuth web
+// client's, which registers ${PUBLIC_URL}/api/auth/callback/account as its redirect URI), AUTH_ALLOWED_SUBJECTS, and the AWS keys
+// for SES. Set them with `wrangler secret put <NAME> --config wrangler.welk.jsonc`.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "welk-nightmail",
+  "define": { "NIGHTMAIL_AWS_NAMES": "true" },
+  "workers_dev": false,
+  "routes": [{ "pattern": "mail.welk.app", "custom_domain": true }],
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-09-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": { "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js" },
+  "assets": {
+    "directory": "../app/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": ["/", "/v1", "/v1/*", "/api", "/api/*", "/mcp", "/mcp/*", "/.well-known", "/.well-known/*", "/unsubscribe", "/unsubscribe/*", "/i/*", "/health", "/health/*", "/internal/*", "/openapi.json", "/docs.md", "/docs/operations/*", "/docs/tags/*", "/llms.txt"]
+  },
+  "vars": {
+    "PUBLIC_URL": "https://mail.welk.app",
+    // Google Workspace OIDC: RS256 ID tokens, no acr, and a client secret (ACCOUNT_CLIENT_SECRET, client_secret_post).
+    "ACCOUNT_ISSUER": "https://accounts.google.com",
+    "ACCOUNT_ID_TOKEN_ALG": "RS256",
+    "ACCOUNT_REQUIRED_ACR": "",
+    "DEFAULT_SES_REGION": "eu-north-1",
+    // Simulated sending until SES is set up and its AWS keys are Worker secrets.
+    "ENABLE_LIVE_SES": "false",
+    "NIGHTMAIL_MAIL_STORE": "r2",
+    "NIGHTMAIL_MAIL_BUCKET": "REPLACE_WITH_buckets.mail",
+    "WORK_QUEUE_NAME": "REPLACE_WITH_queues.jobs",
+    "WEBHOOK_QUEUE_NAME": "REPLACE_WITH_queues.webhooks",
+    "FEEDBACK_QUEUE_NAME": "REPLACE_WITH_queues.feedback",
+    "FEEDBACK_PRIORITY_QUEUE_NAME": "REPLACE_WITH_queues.feedbackPriority",
+    "FEEDBACK_DLQ_NAME": "REPLACE_WITH_queues.deadLetterPrimary",
+    "LEGACY_FEEDBACK_DLQ_NAME": "REPLACE_WITH_queues.deadLetterSecondary"
+  },
+  // CAMPAIGN_ROOMS: one per campaign, who has it open in the dashboard (src/campaigns/room.ts).
+  "durable_objects": { "bindings": [{ "name": "DISPATCHER", "class_name": "DispatcherShard" }, { "name": "CAMPAIGN_ROOMS", "class_name": "CampaignRoom" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DispatcherShard", "CampaignRoom"] }],
+  // stacks/mail.ts output hyperdriveId: the uncached connection to Welk's PostgreSQL.
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_hyperdriveId" }],
+  "browser": { "binding": "BROWSER" },
+  "r2_buckets": [
+    { "binding": "ATTACHMENTS", "bucket_name": "REPLACE_WITH_buckets.attachments", "jurisdiction": "eu" },
+    { "binding": "MAIL", "bucket_name": "REPLACE_WITH_buckets.mail", "jurisdiction": "eu" },
+    { "binding": "ANALYTICS", "bucket_name": "REPLACE_WITH_buckets.analytics", "jurisdiction": "eu" }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "WAKE_QUEUE", "queue": "REPLACE_WITH_queues.jobs" },
+      { "binding": "WEBHOOK_QUEUE", "queue": "REPLACE_WITH_queues.webhooks" },
+      { "binding": "FEEDBACK_QUEUE", "queue": "REPLACE_WITH_queues.feedback" },
+      { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "REPLACE_WITH_queues.feedbackPriority" },
+      { "binding": "FEEDBACK_DLQ", "queue": "REPLACE_WITH_queues.deadLetterPrimary" },
+      { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "REPLACE_WITH_queues.deadLetterSecondary" }
+    ],
+    "consumers": [
+      // Wake messages are hints, not jobs: drain Postgres once for hints already waiting together.
+      { "queue": "REPLACE_WITH_queues.jobs", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 8 },
+      // Each wake opens up to six delivery slots. Don't merge a burst of wake hints into one drain.
+      { "queue": "REPLACE_WITH_queues.webhooks", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 12 },
+      { "queue": "REPLACE_WITH_queues.feedback", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 5, "max_concurrency": 6, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterPrimary" },
+      { "queue": "REPLACE_WITH_queues.feedbackPriority", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 5, "max_concurrency": 4, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterPrimary" },
+      // Both DLQs archive to PostgreSQL/R2, never ingest. Cross-redrive keeps storage outages recoverable.
+      { "queue": "REPLACE_WITH_queues.deadLetterPrimary", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 300, "max_concurrency": 1, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterSecondary" },
+      { "queue": "REPLACE_WITH_queues.deadLetterSecondary", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 300, "max_concurrency": 1, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterPrimary" }
+    ]
+  },
+  "triggers": { "crons": ["* * * * *", "7 * * * *"] },
+  // Rate limiter namespaces are per account: any unused integers.
+  "ratelimits": [
+    { "name": "ADMISSION", "namespace_id": "1001", "simple": { "limit": 6000, "period": 60 } },
+    { "name": "SNS_CERT_MISSES", "namespace_id": "1002", "simple": { "limit": 60, "period": 60 } },
+    { "name": "ANALYTICS_INGEST", "namespace_id": "1003", "simple": { "limit": 60, "period": 60 } },
+    { "name": "DISK_ALERT", "namespace_id": "1004", "simple": { "limit": 1, "period": 60 } }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false }
+  }
+}
