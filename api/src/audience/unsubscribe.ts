@@ -6,6 +6,7 @@ import type { App, Ctx } from '../core/types.js';
 import { unsubscribeTokens } from '../db/operations.js';
 import { unsubscribePageLink } from '../sending/outbound-content.js';
 import { servesWorkspace } from '../domains/link-domains.js';
+import { recipientPage } from '../recipient-page.js';
 
 /** A new unsubscribe link on `origin`, the mail's link host (src/domains/link-domains.ts), and the token record that makes it work.
  *  `topicId`: the topic of the mail (src/audience/topics.ts), which the link then unsubscribes from alone. */
@@ -48,7 +49,7 @@ export function registerUnsubscribe(app: App) {
     const prefs = await audience.linkPreferences(c.env.db, token.workspaceId, token.email, token.topicId);
     const linked = prefs.linked, named = linked ? escapeText(linked.name) : '';
     if (method === 'get') {
-      if (!linked && !prefs.topics.length) return c.html(unsubscribePage('Unsubscribe from marketing emails?', `<p>You will no longer receive marketing emails from this workspace.${destination}</p><form method="post"><input type="hidden" name="confirm" value="footer">${button('Unsubscribe')}</form>`), 200);
+      if (!linked && !prefs.topics.length) return c.html(unsubscribePage('Unsubscribe from marketing emails?', `<p>You will no longer receive marketing emails from this sender.${destination}</p><form method="post"><input type="hidden" name="confirm" value="footer">${button('Unsubscribe')}</form>`), 200);
       return c.html(unsubscribePage('Email preferences', preferencesBody(prefs, destination)), 200);
     }
     const form = await c.req.parseBody({ all: true }).catch(() => ({} as Record<string, unknown>));
@@ -66,10 +67,11 @@ export function registerUnsubscribe(app: App) {
     // below never carry these fields.
     if (form.preferences === 'save') {
       const changed = await audience.recordPreferences(c.env, token.workspaceId, token.email, list(form.shown), new Set(list(form.topic)));
-      if (!changed) return c.html(unsubscribePage('Nothing changed', `<p>You’re unsubscribed from all marketing emails from this sender.</p>${again}`), 200);
+      // Unsubscribed from everything (or no longer a contact): there was nothing left to save.
+      if (!changed) return c.html(unsubscribePage('Already unsubscribed', `<p>You’re unsubscribed from all marketing emails from this sender, so there was nothing to change.</p>${again}`), 200);
       // The page only removes: a topic asked to be turned on is ignored (recordPreferences), so only what was left can show here.
       const names = changed.map(choice => escapeText(choice.name)).join(', ');
-      return c.html(unsubscribePage(names ? 'Preferences saved' : 'Nothing changed', `${names ? `<p>You’ll no longer receive: ${names}.</p>` : '<p>Nothing changed.</p>'}${again}`), 200);
+      return c.html(unsubscribePage(names ? 'Preferences saved' : 'Nothing changed', `${names ? `<p>You’ll no longer receive: ${names}.</p>` : '<p>Your topics are as they were.</p>'}${again}`), 200);
     }
     if (form.preferences === 'all') {
       await audience.recordUnsubscribe(c.env, token.workspaceId, token.email, 'preferences');
@@ -83,7 +85,7 @@ export function registerUnsubscribe(app: App) {
     // Only a person confirming in a browser continues to the campaign's own page; RFC 8058 forbids redirecting one-click.
     if (form.confirm === 'footer' && token.pageUrl) return c.redirect(unsubscribePageLink(token.pageUrl, raw), 303);
     if (token.topicId) return c.html(unsubscribePage('You’re unsubscribed', `<p>You will no longer receive ${linked ? `${named} emails` : 'these emails'} from this sender. Their other emails are unchanged.</p>${again}`), 200);
-    return c.html(unsubscribePage('You’re unsubscribed', '<p>You will no longer receive marketing emails from this workspace.</p>'), 200);
+    return c.html(unsubscribePage('You’re unsubscribed', '<p>You will no longer receive marketing emails from this sender.</p>'), 200);
   });
 }
 
@@ -118,16 +120,11 @@ function preferencesBody(prefs: { consent: string | null; topics: { id: string; 
     : `<form method="post"><input type="hidden" name="confirm" value="footer"><p class="muted">Or stop all marketing emails from this sender.${destination}</p>${button('Unsubscribe from all', !!choices)}</form>`;
   return `${linked ?? ''}${choices}${all}`;
 }
-// Light and dark, as the reader's system is: black ink and buttons on white, or the reverse. The forms sit apart by space.
-const PAGE_STYLE = `body,body *{letter-spacing:-0.01em}
-body{margin:48px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.5;color:#111;background:#fff}
-h1{font-size:24px;line-height:1.25;margin:0 0 16px}p{margin:0 0 16px}a{color:inherit}.muted{color:#595959}
-main>*+form,main>*+.topics{margin-top:32px}fieldset{border:0;padding:0;margin:0 0 16px}legend{padding:0;font-weight:600}.hint{margin:4px 0 0}
-.topic{display:flex;gap:12px;align-items:flex-start;min-height:44px;padding:10px 0;cursor:pointer}.topic.off{cursor:default}.topic .name{display:block;font-weight:500}.topic .muted{display:block}
+// The recipient page (recipient-page.ts) with the preference page's own parts: the sections apart by a rule, the topics as
+// rows of 44 px checkboxes. No wordmark: the page is on the sender's own link host and speaks for the sender alone.
+const PAGE_STYLE = `.card>*+form,.card>*+.topics{margin-top:24px}.card>form+form,.card>.topics+form,.card>form+.topics{padding-top:24px;border-top:1px solid #e4e4e2}
+fieldset{border:0;padding:0;margin:0 0 16px;min-width:0}legend{padding:0;font-weight:600;color:#171717}.hint{margin:4px 0 0}
+.topic{display:flex;gap:12px;align-items:flex-start;min-height:44px;padding:10px 0;cursor:pointer}.topic.off{cursor:default}.topic .name{display:block;font-weight:500;color:#171717;overflow-wrap:anywhere}.topic .muted{display:block}
 input[type=checkbox]{width:20px;height:20px;margin:2px 0 0;flex:none;accent-color:#111}
-button{font:inherit;font-weight:600;padding:10px 18px;min-height:44px;border:0;border-radius:8px;cursor:pointer;background:#111;color:#fff}button.secondary{background:#ececec;color:#111}
-@media (max-width:480px){body{margin:32px 24px}}
-@media (prefers-color-scheme:dark){body{color:#ededed;background:#111}.muted{color:#a3a3a3}input[type=checkbox]{accent-color:#ededed}button{background:#ededed;color:#111}button.secondary{background:#2b2b2b;color:#ededed}}`;
-function unsubscribePage(title: string, body: string) {
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title}</title><style>${PAGE_STYLE}</style><body><main><h1>${title}</h1>${body}</main></body></html>`;
-}
+@media (prefers-color-scheme:dark){.card>form+form,.card>.topics+form,.card>form+.topics{border-top-color:#2a2a2a}legend,.topic .name{color:#ededed}input[type=checkbox]{accent-color:#ededed}}`;
+const unsubscribePage = (title: string, body: string) => recipientPage(title, body, { wordmark: false, style: PAGE_STYLE });

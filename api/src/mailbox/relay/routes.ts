@@ -5,14 +5,14 @@
 // forwarding on for: everywhere else these answer 404, as if the feature did not exist.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
-import { ApiError, errors, notFound } from '../../core/errors.js';
+import { ApiError, errors, notFound, wrapModuleLoad } from '../../core/errors.js';
 import { receivingAdmin } from '../../core/access.js';
 import { isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor } from '../../core/types.js';
 import { productName } from '../../brand.js';
 import { decrypt } from '../../webhooks/crypto.js';
 import { forwardSender, targetBinding } from '../../webhooks/endpoints.js';
-import { sendFromMailbox } from '../send.js';
+import { automatedFromName, sendFromMailbox } from '../send.js';
 import { ADDRESS, lockMailboxLane } from '../store.js';
 import { loopMark, newCopyId, recipientHash, relayCharge, relayConflict, relayWorkspace, TESTS_PER_HOUR } from './replies.js';
 
@@ -66,17 +66,25 @@ async function testSender(tx: DbExecutor, w: string, row: Row) {
   const business = route && ADDRESS.test(route.match) ? route.match : null, box = await forwardSender(tx, w, business ?? '', row.request_from);
   return { box, from: business ?? box.address };
 }
-/** Sends the test email and marks the forward as testing. A new test replaces the one before: only a reply to the latest counts. */
+/**
+ * Sends the test email and marks the forward as testing. A new test replaces the one before: only a reply to the latest
+ * counts. It is from a name (automatedFromName), as text and as HTML in the account emails' layout (renderNotice), with
+ * nothing to follow: the reply is the step.
+ */
 async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row) {
   if (!row.verified || row.declined_at || row.paused) throw new ApiError(409, 'FORWARD_NOT_CONFIRMED', 'Reply forwarding needs a forward its recipient has allowed and that is not paused.');
   const other = await relayConflict(tx, w, row.id);
   if (other) throw new ApiError(409, 'REPLY_FORWARDING_CONFLICT', `${other.key ?? 'Another forward'} already has replies on for an address this forward is on. Only one forward per address can: turn it off there first.`);
   if (!await relayCharge(tx, w, 'relay-test-hourly:' + row.id, TESTS_PER_HOUR, 'hour')) throw new ApiError(429, 'REPLY_TEST_LIMIT', `At most ${TESTS_PER_HOUR} test emails per forward per hour.`, undefined, true);
   const recipient = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).toLowerCase(), { box, from } = await testSender(tx, w, row), copyId = newCopyId(from);
+  const { renderNotice } = await wrapModuleLoad(() => import('../../auth/customer-notices.js'));
+  const { subject, text, html } = renderNotice({ subject: `Reply to turn on replies from ${from}`, lines: [
+    { text: `Reply to this email with anything, from ${recipient}.`, tone: 'strong' },
+    `When your reply arrives, email forwarded to you comes from the address it was sent to, such as ${from}, and your Reply or Reply all goes out from that address to everyone on the email you answer.`,
+  ], why: 'If you didn’t ask for this, ignore this email: nothing changes.' }, c.env.config.publicUrl);
   const sent = await sendFromMailbox(c.env, tx, {
-    actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from,
-    to: [recipient], cc: [], bcc: [], replyTo: [], subject: `Reply to this email to turn on replies from ${from}`, screen: true,
-    text: `Reply to this email with anything, from ${recipient}.\n\nWhen your reply arrives, mail forwarded to you comes from the address it was sent to, and your Reply or Reply all goes out from that address to everyone on the email you answer.\n\nIf you didn't ask for this, ignore this email: nothing changes.`,
+    actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from, fromName: await automatedFromName(tx, w, box, from),
+    to: [recipient], cc: [], bcc: [], replyTo: [], subject, text, html, screen: true,
     inReplyTo: null, references: [copyId], autoSubmitted: 'auto-generated', headers: [await loopMark(c.env, w, 'test:' + copyId), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
   });
   const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '' };

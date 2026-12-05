@@ -29060,11 +29060,15 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     // The live check's predicate (scripts/e2e.ts unsubscribe): a POST form that carries the confirmation.
     assert.ok(/<form method="post"[^>]*>(?:(?!<\/form>)[\s\S])*name="confirm" value="footer"/.test(prompt), 'A footer GET must show a confirmation form.');
     assert.ok(!prompt.includes(email), 'Hosted confirmation must not disclose the recipient address.');
+    // The page is on the sender's link host and speaks for the sender: it names no workspace and draws no wordmark.
+    const neutral = (html: string) => html.includes('from this sender') && !/this workspace|<svg|class="mark"|Nightmail/.test(html) && html.includes('prefers-color-scheme:dark');
+    assert.ok(neutral(prompt), prompt);
     assert.equal(ok(await http('GET', path)), prompt);
     assert.equal(ok(await http('GET', `/v1/contacts/${contact.id}`, key.secret)).marketingConsent, 'subscribed', 'A footer GET (or a link scanner) must not unsubscribe.');
     assert.equal(page(await http('GET', `/v1/contacts/${contact.id}/consent`, key.secret)).length, 1, 'GET visits did not append consent history either.');
     const confirmed = ok(await http('POST', path, undefined, 'confirm=footer', { 'content-type': 'application/x-www-form-urlencoded' }));
     assert.ok(/unsubscribed/i.test(confirmed) && !/<form\b/i.test(confirmed));
+    assert.ok(neutral(confirmed), confirmed);
     assert.ok(!confirmed.includes(email));
     const html = confirmed;
     assert.equal(ok(await http('POST', path, undefined, 'List-Unsubscribe=One-Click', { 'content-type': 'application/x-www-form-urlencoded' })), html);
@@ -29085,6 +29089,7 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
       assert.equal(page.status, 404, bad);
       assert.match(page.headers.get('content-type') ?? '', /^text\/html/);
       assert.match(String(page.body), /unsubscribe link isn’t valid/);
+      assert.ok(!/<svg|class="mark"|Nightmail/.test(String(page.body)), 'An invalid link’s page names no installation either.');
       assert.ok(!String(page.body).includes(email) && !/<form\b/i.test(String(page.body)));
       const probe = await http('HEAD', bad, undefined, undefined, { accept: 'text/html,application/xhtml+xml' });
       assert.deepEqual([probe.status, probe.headers.get('content-type'), probe.body], [page.status, page.headers.get('content-type'), '']);
@@ -29256,6 +29261,7 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     assert.ok(first.includes('Email preferences') && first.includes(`Unsubscribe from ${escaped(news.name)}`) && first.includes(escaped(news.description)) && !first.includes(news.name) && !first.includes('<i>'), 'Topic names and descriptions are text, never markup.');
     assert.ok(checked(first, news.id) && !offered(first, events.id) && first.includes('name="preferences" value="save"') && first.includes('name="preferences" value="all"') && !first.includes(ana.email));
     assert.ok(!/<script/i.test(first) && (first.match(/<form\b[^>]*>/g) ?? []).every((tag: string) => /^<form method="post"( style="[^"]*")?>$/.test(tag)), 'Every form is a plain POST: it works without script.');
+    assert.ok(!/this workspace|<svg|Nightmail/.test(first) && first.includes('prefers-color-scheme:dark'), 'The preference page speaks for the sender alone: no workspace, no wordmark.');
     assert.equal(ok(await http('GET', anas)), first);
     assert.deepEqual([await states(ana, news.id, events.id), await recorded(ana)], [[[news.id, true], [events.id, false]], [[], []]], 'A GET changes nothing.');
     // Asking the link to turn the opt-in topic on is ignored: nothing changes and nothing is recorded.
@@ -29286,7 +29292,9 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     const gone = ok(await http('GET', anas));
     assert.ok(gone.includes('unsubscribed from all marketing emails') && !/<form\b/.test(gone));
     const final = await recorded(ana);
-    assert.match(await post(anas, save([news.id, latest.id], [news.id, latest.id])), /Nothing changed/);
+    // Unsubscribed from everything, a Save has nothing to change, and the heading says what is true.
+    const already = await post(anas, save([news.id, latest.id], [news.id, latest.id]));
+    assert.ok(already.includes('<h1>Already unsubscribed</h1>') && already.includes('You’re unsubscribed from all marketing emails from this sender') && !already.includes('Nothing changed'), already);
     assert.deepEqual(await recorded(ana), final);
     // Ben's link from mail without a topic, in a workspace with topics: what the live check proves of every deployment
     // (scripts/e2e.ts unsubscribe), with its predicate: a GET shows a POST form carrying the confirmation and changes nothing,
@@ -54399,7 +54407,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.deepEqual(await forwardDelivery(hook,m.id),{status:'delivered',last_error:null,routed:true});
           return {m,copy:await copyOf(m.id,hook)};
         };
-        const noticesTo=async(address:string)=>(await db.query(`SELECT subject,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject LIKE 'Not sent:%' AND "to" @> $2::jsonb ORDER BY created_at`,[wid,JSON.stringify([{address}])])).rows;
+        const noticesTo=async(address:string)=>(await db.query(`SELECT subject,from_name,text,html FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject LIKE 'Not sent:%' AND "to" @> $2::jsonb ORDER BY created_at`,[wid,JSON.stringify([{address}])])).rows;
         const freshNotices=()=>db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id LIKE 'relay-notice%'",[wid]);
         const receiptOf=async(mid:string)=>(await db.query('SELECT status,error FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
         const setting=(name:string)=>`/v1/endpoints/${name}/reply-forwarding`;
@@ -54424,6 +54432,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal((await call('GET',setting('replies'))).status,'off');
           const testing=await call('PUT',setting('replies'),{enabled:true});
           assert.deepEqual([testing.status,testing.address,testing.recipient,testing.failure],['testing',biz,owner,null]);
+          // Reply forwarding's own emails are from a name, never a bare address, with an HTML part in the account emails' layout beside the text.
+          const note=async(subject:string)=>(await db.query(`SELECT subject,from_name,text,html FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject LIKE $2 AND "to" @> $3::jsonb ORDER BY created_at DESC LIMIT 1`,[wid,subject,JSON.stringify([{address:owner}])])).rows[0];
+          const branded=(m:Json,...says:string[])=>{assert.ok(m,'sent');assert.ok(m.from_name?.trim()&&!m.from_name.includes('@'),`from a name: ${m.from_name}`);assert.match(m.html??'',/^<!doctype html>[\s\S]*prefers-color-scheme:dark/);for(const words of says)assert.ok(m.text.includes(words)&&m.html.includes(words),words);};
+          branded(await note('Reply to turn on replies from %'),`Reply to this email with anything, from ${owner}.`,biz);
           const test=(await db.query('SELECT copy_id,ses_message_id FROM mail_forward_copies WHERE workspace_id=$1 AND is_setup_test',[wid])).rows[0];
           assert.equal(test.ses_message_id,null);
           // Amazon's Message-ID is on the copy's record in the statement that records the acceptance: the mailbox sync has not run.
@@ -54441,6 +54453,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal((await call('GET',setting('replies'))).status,'testing');
           await take('rtf-test-good',[biz],reply('rtf-test-good',{irt:testId,refs:[test.copy_id,testId]}));
           assert.deepEqual(pick(await act('rtf-test-good')),['test',null,'test_passed']);
+          const on=await note('Replies are on%');assert.equal(on.subject,`Replies are on for ${biz}`);branded(on,'Your reply arrived.',biz);
           view=await call('GET',setting('replies'));assert.deepEqual([view.status,view.failure],['on',null]);
           assert.deepEqual((await db.query('SELECT relay_replies_enabled AS on,relay_replies_auth_mode AS mode FROM mailbox_webhooks WHERE id=$1',[hook])).rows[0],{on:true,mode:'dkim'});
           // One forward per address: another forward on the same route cannot turn it on.
@@ -54497,6 +54510,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await take('rtf-forged',[biz],reply('rtf-forged',{irt:'rtf-one@example.org'}),{scans:{dkimVerdict:{status:'FAIL'},dmarcVerdict:{status:'FAIL'},spfVerdict:{status:'FAIL'}},source:'bounce@spoofer.example'});assert.equal(await decided('rtf-forged'),undefined);
           await freshNotices();assert.equal((await act('rtf-direct')).outcome,'noticed:UNMATCHED');
           const [notice]=await noticesTo(owner);assert.equal(notice.subject,'Not sent: Re: Quote');assert.match(notice.text,/^Your reply was not sent\. Nightmail couldn't tell which email you were answering\./);
+          // Its recipient may have no account: the way on is their own address, never a sign-in.
+          branded(notice,'You can still write to them from your own address.');assert.ok(!/sign in/i.test(notice.text+notice.html));
           // At most one notice an hour per forward: the next refusal is recorded and nothing is sent.
           await take('rtf-direct-2',[biz],reply('rtf-direct-2',{irt:'rtf-one@example.org'}));
           assert.equal((await act('rtf-direct-2')).outcome,'notice_limited:UNMATCHED');assert.equal((await noticesTo(owner)).length,1);
@@ -59139,6 +59154,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         ['links.example.com','/.well-known/acme-challenge/token','pass'],['links.example.com','/.well-known/pki-validation/fileauth.txt','pass'],['links.example.com','/.well-known/other','missing']] as const)
         assert.equal(linkHostRequest(true,host,path,['nightmail.dev']),answer,`${host}${path}`);
       assert.equal(linkHostRequest(false,'links.example.com','/overview',['nightmail.dev']),'other');
+      // The shared link host's root is this installation's own page: the wordmark inline, light and dark, nothing to load.
+      const {sharedLinkPage}=await import('./src/domains/link-hosts.js'),{WORDMARK}=await import('./src/brand-marks.js');
+      const root=sharedLinkPage(new Request('https://links.example.net/'),'links.example.net')!,rootHtml=await root.text();
+      assert.ok(rootHtml.includes('<meta name="color-scheme" content="light dark">')&&rootHtml.includes('prefers-color-scheme:dark')&&rootHtml.includes(`<path fill-rule="evenodd" d="${WORDMARK.d}"/>`)&&/<svg class="mark"[^>]*aria-label="Nightmail"/.test(rootHtml)&&rootHtml.includes('mailto:abuse@'),rootHtml);
+      assert.match(root.headers.get('content-security-policy')??'',/^default-src 'none'; style-src 'unsafe-inline';/);
       } finally { globalThis.fetch=prior; }
     });
   });

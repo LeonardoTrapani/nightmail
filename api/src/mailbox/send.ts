@@ -21,7 +21,7 @@ import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, with
 import { readableMailboxKey } from './setup.js';
 import { attachToMailboxes, htmlToPlain, messageIdList, normalizeSubject, sesMessageId, snippetOf, type Scope } from './store.js';
 import type { SendRequest } from '../sending/schemas.js';
-import { decodeBase64, MAX_JSON_ATTACHMENT_BYTES, mib, validateAttachment } from '../sending/outbound-content.js';
+import { decodeBase64, displayNameAllowed, MAX_JSON_ATTACHMENT_BYTES, mib, validateAttachment } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { withMemory } from '../core/isolate-memory.js';
 import { productName } from '../brand.js';
@@ -245,6 +245,21 @@ export const pinnedMailboxPlacement = (runtime: Runtime, workspace: string, doma
     LEFT JOIN provider_pool_regions p ON p.aws_account_id=pc.aws_account_id AND p.region=${ingress} AND ${poolReceives()}
       AND p.region=${runtime.config.mxInbound?.region ?? null}::text
     WHERE o.id=${domain} AND o.workspace_id=${workspace} AND dc.mx_host IS NOT NULL AND dc.claim_scope<>'account'`;
+
+/**
+ * The name an email Nightmail writes for a workspace goes out under (a forward's confirmation request, and reply
+ * forwarding's test, notice and confirmation): never a bare address, which reads as spam. The mailbox's own name when
+ * the email is from that mailbox's own address, else the workspace's as the product shows it (shownName), else the
+ * address's domain: the first a mail header takes as it is (displayNameAllowed, as every send checks it), so an odd name
+ * falls back and never fails the send.
+ */
+export async function automatedFromName(tx: DbExecutor, w: string, box: { address: string; displayName: string | null }, from = box.address) {
+  const { shownName } = await wrapModuleLoad(() => import('../auth/customer-notices.js'));
+  const workspace = (await tx.execute<{ name: string | null }>(sql`SELECT name FROM workspaces WHERE id=${w}`)).rows[0]?.name ?? '';
+  // Cut by code point (never half a surrogate pair), and within a sender name's 200 characters.
+  const own = box.address.toLowerCase() === from.toLowerCase() ? [...box.displayName?.trim() ?? ''].slice(0, 80).join('') : '';
+  return [own, shownName(workspace), from.split('@')[1]!.slice(0, 200)].find(name => name && !name.includes('"') && displayNameAllowed(name))!;
+}
 
 /** Queues an email from a mailbox through the sending pipeline and stores it in the conversation. Runs inside the caller's transaction. */
 export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message: OutgoingMessage) {

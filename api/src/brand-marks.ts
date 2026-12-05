@@ -1,5 +1,5 @@
 // The NIGHTMAIL wordmark's outline (docs/brand.md), copied from the final vector set in app/public/brand/
 // (nightmail-wordmark-128-*.svg): cap height 1000 units, its full height, one outline filled even-odd, never stretched,
-// respaced or redrawn. The dashboard (app/src/lib/marks.ts) and the API's public pages (the forward confirmation and
-// stop pages, webhooks/endpoints.ts) draw this one copy. It imports nothing, so every package compiles it.
+// respaced or redrawn. The dashboard (app/src/lib/marks.ts), the API's recipient pages (recipient-page.ts) and the support
+// Worker's pages (through recipient-page.ts) draw this one copy. It imports nothing, so every package compiles it.
 export const WORDMARK = { w: 10720, h: 1000, d: 'M0 0L280 0L1020 631.8L1020 0L1300 0L1300 1000L1020 1000L280 368.2L280 1000L0 1000ZM1400 0L1680 0L1680 1000L1400 1000ZM3140 0L2020 0C1887.4 0 1780 107.4 1780 240L1780 760C1780 892.6 1887.4 1000 2020 1000L3140 1000L3140 500L2860 500L2860 720L2060 720L2060 280L3140 280ZM3240 0L3520 0L3520 360L4260 360L4260 0L4540 0L4540 1000L4260 1000L4260 640L3520 640L3520 1000L3240 1000ZM4610 0L5910 0L5910 280L5400 280L5400 1000L5120 1000L5120 280L4610 280ZM5980 0L6392.8 0L6780 686L7167.2 0L7580 0L7580 1000L7300 1000L7300 334.4L6924.3 1000L6635.7 1000L6260 334.4L6260 1000L5980 1000ZM8241.8 0L8558.2 0L9131 1000L8808.3 1000L8726.4 857L8073.6 857L7991.7 1000L7669 1000ZM8234 577L8566 577L8400 287.2ZM9220 0L9500 0L9500 1000L9220 1000ZM9600 0L9880 0L9880 720L10720 720L10720 1000L9600 1000Z' }

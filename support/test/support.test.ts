@@ -1195,6 +1195,7 @@ describe('support Worker', () => {
       const text = await page.text();
       assert.equal(page.status, 200); assert.match(text, /sign in to <a href="https:\/\/dev\.bane\.mx">Nightmail<\/a> and press Help/);
       assert.ok(!text.includes('<form') && !text.includes('Bounces from Gmail'), 'Nothing to press, nothing from the email.');
+      assert.ok(/<svg class="mark"[^>]*aria-label="Nightmail"/.test(text) && text.includes('prefers-color-scheme:dark') && text.includes('<h1>Continue in Help</h1>'), 'Nightmail\'s recipient page: the wordmark, light and dark.');
     }
     // A wake with nobody signed in releases nothing.
     await wakeHook(id);

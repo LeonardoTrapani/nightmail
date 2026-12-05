@@ -29,8 +29,11 @@ export type Notice = { subject: string; text: string; html: string };
  * or such words as a plain paragraph, not set apart (an agent's summary): protected the same way.
  */
 export type Line = string | { text: string; tone: 'muted' | 'strong' } | { quote: string } | { untrusted: string };
-/** `secondary`: a second, quieter way on: a plain link under the action's button (borderless, like everything else). */
-export type Parts = { subject: string; lines: Line[]; card?: ScoreCard; records?: SetupRecord[]; link?: { label: string; url: string }; action: { label: string; url: string }; secondary?: { label: string; url: string }; why: string };
+/**
+ * `secondary`: a second, quieter way on: a plain link under the action's button (borderless, like everything else).
+ * `action` is left out only by an email whose next step is no link (reply forwarding's, src/mailbox/relay/: reply to it).
+ */
+export type Parts = { subject: string; lines: Line[]; card?: ScoreCard; records?: SetupRecord[]; link?: { label: string; url: string }; action?: { label: string; url: string }; secondary?: { label: string; url: string }; why: string };
 /** The sender score as the dashboard's card shows it (app/src/features/score), at the moment the email is made. */
 export type ScoreCard = { score: number; grade: string; /** The daily limit then; null is none. */ daily: number | null; at: Date };
 /** A DNS record as the setup reminder lists it: the name as the DNS provider asks for it (relative to the zone when known). */
@@ -144,7 +147,7 @@ const page = `class="nm-page" bgcolor="${PAPER}"`, ink = (style = '') => `class=
  */
 export function renderNotice(p: Parts, origin: string): Notice {
   const records = p.records ?? [];
-  const text = [...p.card ? [cardText(p.card)] : [], p.lines.map(lineText).join('\n\n'), ...records.map(r => `${r.type} record\nName: ${r.name}\nValue: ${r.value}`), ...p.link ? [`${p.link.label}: ${p.link.url}`] : [], `${p.action.label}: ${p.action.url}`, ...p.secondary ? [`${p.secondary.label}: ${p.secondary.url}`] : [], p.why].join('\n\n') + '\n';
+  const text = [...p.card ? [cardText(p.card)] : [], p.lines.map(lineText).join('\n\n'), ...records.map(r => `${r.type} record\nName: ${r.name}\nValue: ${r.value}`), ...p.link ? [`${p.link.label}: ${p.link.url}`] : [], ...p.action ? [`${p.action.label}: ${p.action.url}`] : [], ...p.secondary ? [`${p.secondary.label}: ${p.secondary.url}`] : [], p.why].join('\n\n') + '\n';
   const field = (label: string, value: string) => `<tr><td class="nm-why" style="width:40px;padding:2px 12px 2px 0;vertical-align:top;font-size:13px;line-height:20px;color:${MUTED};white-space:nowrap">${label}</td><td class="nm-text" style="padding:2px 0;font-family:${MONO};font-size:14px;line-height:20px;color:${INK};word-break:break-all">${escapeHtml(value)}</td></tr>`;
   const paragraphs = p.lines.map(line => typeof line === 'string' ? `<p ${ink()}>${escapeHtml(line)}</p>`
     : 'quote' in line ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px"><tr><td class="nm-quote" style="border-left:3px solid #d4d4d4;padding:2px 0 2px 14px;font-size:15px;line-height:24px;color:${INK};white-space:pre-wrap;word-break:break-word">${quotedHtml(line.quote)}</td></tr></table>`
@@ -158,7 +161,7 @@ export function renderNotice(p: Parts, origin: string): Notice {
     + `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px"><tr><td class="nm-text" style="font-family:${FONT};font-size:16px;line-height:26px;color:${INK}">`
     + `${p.card ? cardHtml(p.card, origin) : ''}${paragraphs}`
     // A table cell carries the fill, so Outlook on Windows (which pads no link) still draws the button.
-    + `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 0"><tr><td class="nm-action-cell" bgcolor="#111111" style="border:1px solid #3a3a3a;border-radius:8px;background-color:#111111"><a class="nm-action" href="${escapeHtml(p.action.url)}" style="display:inline-block;padding:12px 20px;border-radius:8px;background-color:#111111;color:#ffffff;font-family:${FONT};font-size:15px;line-height:20px;font-weight:600;text-decoration:none">${escapeHtml(p.action.label)}</a></td></tr></table>`
+    + (p.action ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 0"><tr><td class="nm-action-cell" bgcolor="#111111" style="border:1px solid #3a3a3a;border-radius:8px;background-color:#111111"><a class="nm-action" href="${escapeHtml(p.action.url)}" style="display:inline-block;padding:12px 20px;border-radius:8px;background-color:#111111;color:#ffffff;font-family:${FONT};font-size:15px;line-height:20px;font-weight:600;text-decoration:none">${escapeHtml(p.action.label)}</a></td></tr></table>` : '')
     // A word too long for the column (a link written out) breaks rather than widening the email on a phone.
     + (p.secondary ? `<p class="nm-text" style="margin:16px 0 0;font-size:15px;line-height:20px;color:${INK};word-break:break-word;overflow-wrap:anywhere"><a class="nm-text" href="${escapeHtml(p.secondary.url)}" style="color:${INK};text-decoration:underline;text-underline-offset:3px">${escapeHtml(p.secondary.label)}</a></p>` : '')
     + `<p class="nm-why" style="margin:32px 0 0;font-size:13px;line-height:20px;color:${MUTED}">${escapeHtml(p.why)}</p>`

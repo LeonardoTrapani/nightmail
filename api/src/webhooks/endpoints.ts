@@ -19,9 +19,9 @@ import { encrypt, decrypt, encryptWebhookHeaders, postWebhook, webhookHeaderView
 import { inboundEventTypes, recordEvents, webhookSecretBinding } from '../mailbox/events.js';
 import { InboundAddressId } from '../mailbox/inbound/threads.js';
 import { createMailbox, htmlToPlain, lockMailboxLane } from '../mailbox/store.js';
-import { mailAttachmentBytes, mailCopyReservation, safeForwardHtml, sendFromMailbox } from '../mailbox/send.js';
+import { automatedFromName, mailAttachmentBytes, mailCopyReservation, safeForwardHtml, sendFromMailbox } from '../mailbox/send.js';
 import { withMemory } from '../core/isolate-memory.js';
-import { AttachmentContentId, AttachmentContentType, blockedExtension, displayNameAllowed, mailAddress } from '../sending/outbound-content.js';
+import { AttachmentContentId, AttachmentContentType, blockedExtension, mailAddress } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { plusBase } from '../mailbox/routing-match.js';
 import { dmarcForwardable } from '../mailbox/ingest/receipts.js';
@@ -30,7 +30,7 @@ import { detachDestination, enableRouting, RoutingKey } from '../mailbox/routing
 import { endpointPolicy, DEFAULT_POLICY, type EndpointPolicy } from '../rituals/retry.js';
 import { endpointCall, endpointPayloads, type EndpointType } from '../ritual-schema.js';
 import { legacyWebhookFormat, loopHeader, productName, webhookFormat } from '../brand.js';
-import { WORDMARK } from '../brand-marks.js';
+import { recipientPage } from '../recipient-page.js';
 import { linkOrigin, servesWorkspace } from '../domains/link-domains.js';
 import { log } from '../log.js';
 import { registerReplyForwarding } from '../mailbox/relay/routes.js';
@@ -481,8 +481,7 @@ const forwardBase = (origin: string) => origin.replace(/\/$/, '') + '/v1/forward
 /**
  * Emails the recipient a single-use, 24-hour confirmation link, as text and as HTML in the account emails' layout
  * (auth/customer-notices.ts renderNotice). The message is sealed: the workspace's sent-mail views show it with the link
- * withheld, because the link alone confirms. It is from a name, never a bare address, which reads as spam: the
- * address's own name, else the workspace's as the product shows it (shownName), else the address's domain.
+ * withheld, because the link alone confirms. It is from a name, never a bare address (automatedFromName).
  */
 async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId: string, address: string, from?: string, createSender = false) {
   let made: { id: string; address: string } | null = null;
@@ -497,10 +496,7 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   await debit(tx, 'global', 'forward-verification:' + addressHash, 5, 'day', 'FORWARD_LIMIT', 'This address has received too many confirmation requests today.');
   const token = randomSecret('fwd_');
   await tx.execute(sql`UPDATE mailbox_webhooks SET proof_hash=${await digest(token)},expires_at=now()+interval '24 hours',requested_at=now(),request_from=${box.address},declined_at=NULL WHERE workspace_id=${w} AND id=${endpointId}`);
-  const { renderNotice, shownName } = await wrapModuleLoad(() => import('../auth/customer-notices.js'));
-  const workspace = (await tx.execute<{ name: string | null }>(sql`SELECT name FROM workspaces WHERE id=${w}`)).rows[0]?.name ?? '';
-  // The first of them a mail header takes as it is (displayNameAllowed, as every send checks it), so an odd name falls back, never fails.
-  const fromName = [box.displayName?.trim().slice(0, 80) ?? '', shownName(workspace), box.address.split('@')[1]!].find(name => name && !name.includes('"') && displayNameAllowed(name))!;
+  const { renderNotice } = await wrapModuleLoad(() => import('../auth/customer-notices.js')), fromName = await automatedFromName(tx, w, box);
   const url = `${forwardBase(origin)}/confirm/${token}`, subject = `Confirm email forwarding from ${box.address}`;
   const asked = `${box.address} would like to forward the email it receives to ${address}.`, held = 'Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.';
   const unknown = `If you don’t recognize this request, ignore this email or choose Decline. Declining stops ${box.address} from asking again for 30 days.`;
@@ -833,29 +829,15 @@ export function registerInboundWebhooks(app: App, deps: Access) {
 // Public, no login: the emailed link is the proof. GET only shows the request (mail scanners
 // follow links); a same-origin POST from the page records the choice.
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
-// One centred card under the wordmark, in the reader's light or dark: the dashboard's ink and primary button (#111 with
-// white words on light, #F2F2F2 with #111 on dark), system sans, flat. Below 480 px the buttons stack full width. No
-// script, font or picture to fetch (the wordmark is inline), so the policy below allows nothing but this style.
-const PAGE_STYLE = `*{box-sizing:border-box}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:24px;color:#171717;background:#f4f4f3;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
-main{max-width:480px;margin:0 auto;padding:12vh 20px 48px}
-.mark{display:block;width:129px;height:12px;margin:0 auto 28px;fill:#171717}
-.card{background:#fff;border:1px solid #e4e4e2;border-radius:12px;padding:32px}
-h1{font-size:22px;line-height:28px;font-weight:600;letter-spacing:-0.01em;margin:0 0 12px;text-wrap:balance}
-p{margin:0 0 16px;color:#3d3d3d}p:last-child{margin-bottom:0}
-strong{font-weight:600;color:#171717;overflow-wrap:anywhere}
-.muted{font-size:14px;line-height:20px;color:#5d5d5d}
-dl{margin:20px 0;border:1px solid #e4e4e2;border-radius:8px}
+// The confirm and stop pages' own parts of the recipient page (recipient-page.ts): the From/To summary and a row of buttons.
+// Below 480 px each label sits over its address, so an address keeps the card's width rather than breaking mid-word.
+const PAGE_STYLE = `dl{margin:20px 0;border:1px solid #e4e4e2;border-radius:8px}
 dl div{display:flex;gap:16px;padding:12px 16px}dl div+div{border-top:1px solid #e4e4e2}
 dt{flex:none;width:40px;font-size:14px;color:#5d5d5d}
 dd{margin:0;min-width:0;font-weight:600;overflow-wrap:anywhere}
 form{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0 0}
-button{font:inherit;font-size:15px;line-height:20px;font-weight:600;min-height:44px;padding:11px 20px;border-radius:8px;border:1px solid #111;background:#111;color:#fff;cursor:pointer}
-button.secondary{background:transparent;color:#171717;border-color:#d4d4d2}
-button:focus-visible{outline:2px solid #171717;outline-offset:2px}
-@media (max-width:480px){main{padding-top:40px}.card{padding:24px 20px}form{flex-direction:column}button{width:100%}}
-@media (prefers-color-scheme:dark){body{background:#0e0e0e;color:#ededed}.mark{fill:#ededed}.card{background:#181818;border-color:#2a2a2a}p{color:#c7c7c7}strong,h1,dd{color:#ededed}.muted,dt{color:#a3a3a3}dl{border-color:#2e2e2e}dl div+div{border-top-color:#2e2e2e}button{background:#f2f2f2;border-color:#f2f2f2;color:#111}button.secondary{background:transparent;color:#ededed;border-color:#3d3d3d}button:focus-visible{outline-color:#ededed}}`;
-const WORDMARK_SVG = `<svg class="mark" viewBox="0 0 ${WORDMARK.w} ${WORDMARK.h}" role="img" aria-label="${productName}"><path fill-rule="evenodd" d="${WORDMARK.d}"/></svg>`;
+@media (max-width:480px){form{flex-direction:column}dl div{flex-direction:column;gap:2px}dt{width:auto}}
+@media (prefers-color-scheme:dark){dt{color:#a3a3a3}dd{color:#ededed}dl{border-color:#2e2e2e}dl div+div{border-top-color:#2e2e2e}}`;
 /**
  * A recipient page. `same-origin`, not `no-referrer`: WebKit (Safari on iOS and macOS, and the web views of Apple Mail and
  * Gmail on an iPhone) sends `Origin: null` on a page's own form POST under no-referrer, which sameOrigin once refused, so
@@ -866,7 +848,7 @@ function page(c: Ctx, title: string, body: string, status: 200 | 403 | 404 | 410
   c.header('Referrer-Policy', 'same-origin');
   c.header('X-Robots-Tag', 'noindex');
   c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
-  return c.html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body><main>${WORDMARK_SVG}<div class="card"><h1>${escapeHtml(title)}</h1>${body}</div></main></body></html>`, status);
+  return c.html(recipientPage(title, body, { style: PAGE_STYLE }), status);
 }
 /** Which address forwards to which, as the request and the stop pages show it. */
 const route = (from: string, to: string) => `<dl><div><dt>From</dt><dd>${escapeHtml(from)}</dd></div><div><dt>To</dt><dd>${escapeHtml(to)}</dd></div></dl>`;

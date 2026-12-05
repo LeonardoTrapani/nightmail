@@ -11,6 +11,7 @@ import { adoptFiledChat } from './conversation.js';
 import { log, logError } from './log.js';
 import { FAVICON_LINKS, favicon } from './favicon.js';
 import { productName } from '../../api/src/brand.js';
+import { recipientPage } from '../../api/src/recipient-page.js';
 export { SupportConversation } from './conversation.js';
 export { SupportIntake } from './intake.js';
 export { SupportTriage } from './triage.js';
@@ -279,23 +280,22 @@ async function intake(request: Request, env: Env): Promise<Response> {
   });
 }
 
-const page = (title: string, body: string, status = 200) => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title>${FAVICON_LINKS}
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.25rem;color:#111}button{font:inherit;padding:.6rem 1.1rem;border-radius:.5rem;border:1px solid #111;background:#111;color:#fff;cursor:pointer}p.muted{color:#666;font-size:.9rem}</style></head><body>${body}</body></html>`,
+// Nightmail's recipient page (api/src/recipient-page.ts): the flat card under the wordmark, light and dark, nothing to load.
+const page = (title: string, body: string, status = 200) => new Response(recipientPage(title, body, { head: `<meta name="robots" content="noindex">${FAVICON_LINKS}` }),
   { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'", 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY' } });
-const escape = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
 /**
  * A confirm link from an earlier support reply. Email no longer unlocks anything, so the page changes nothing and shows
  * nothing from the email: it points to Help, where the person is signed in.
  */
 function confirm(env: Env): Response {
-  return page('Continue in Help', `<h1>Continue in Help</h1><p>To get help with your ${productName} account, sign in to <a href="${new URL(env.NIGHTMAIL_ORIGIN).origin}">${productName}</a> and press Help. There’s nothing to confirm here; you can close this page.</p>`);
+  return page('Continue in Help', `<p>To get help with your ${productName} account, sign in to <a href="${new URL(env.NIGHTMAIL_ORIGIN).origin}">${productName}</a> and press Help. There’s nothing to confirm here; you can close this page.</p>`);
 }
 
 /** Support chat lives in the dashboard's Help panel; direct visits to / or /chat (such as a handoff URL) land here instead of 404. */
 function supportPage(env: Env): Response {
   const dashboard = new URL(env.NIGHTMAIL_ORIGIN).origin;
-  return page(`${productName} Support`, `<h1>${productName} Support</h1><p>Support chat lives in the <a href="${dashboard}">${productName} dashboard</a>. Sign in and open Help.</p>`);
+  return page(`${productName} Support`, `<p>Support chat lives in the <a href="${dashboard}">${productName} dashboard</a>. Sign in and open Help.</p>`);
 }
 
 // Route templates for the request line, never the raw path: paths carry conversation and ticket IDs and confirm tokens,

@@ -211,6 +211,16 @@ export function noticeText(reason: string, recipient: string, business: string) 
 }
 
 /**
+ * What reply forwarding's notice and confirmation are sent with, as routes.ts sends its test: the mailbox forwardSender
+ * picks, the name they go out under (automatedFromName) and the account emails' layout (renderNotice).
+ */
+async function noteSender(tx: DbExecutor, w: string, business: string, requestFrom: string | null) {
+  const { forwardSender } = await import('../../webhooks/endpoints.js'), { automatedFromName, sendFromMailbox } = await import('../send.js'), { renderNotice } = await import('../../auth/customer-notices.js');
+  const box = await forwardSender(tx, w, business, requestFrom);
+  return { box, fromName: await automatedFromName(tx, w, box), renderNotice, sendFromMailbox };
+}
+
+/**
  * One notice to a forward's confirmed recipient, saying a reply was not sent and why. At most one an hour and three a
  * day per forward; past that nothing is sent. It carries the loop mark and Auto-Submitted, so it is never forwarded or
  * answered by another responder, and it answers the reply's own Message-ID so it sits under it.
@@ -218,11 +228,13 @@ export function noticeText(reason: string, recipient: string, business: string) 
 async function sendNotice(runtime: Runtime, tx: DbExecutor, w: string, forward: Forward, reply: Reply, business: string, subject: string, reason: string) {
   if (!forward.allowed) return 'unsent';
   if (!await charge(tx, w, 'relay-notice-hourly:' + forward.id, NOTICES.hour, 'hour') || !await charge(tx, w, 'relay-notice-daily:' + forward.id, NOTICES.day, 'day')) return 'notice_limited';
-  const { forwardSender } = await import('../../webhooks/endpoints.js'), { sendFromMailbox } = await import('../send.js');
-  const box = await forwardSender(tx, w, business, forward.request_from), text = `${noticeText(reason, reply.recipient, business)}\n\nTo answer, sign in to ${productName} and reply there.`;
+  const { box, fromName, renderNotice, sendFromMailbox } = await noteSender(tx, w, business, forward.request_from);
+  // Its recipient may have no account anywhere: the way on is their own address, never a sign-in.
+  const note = renderNotice({ subject: `Not sent: ${subject || '(no subject)'}`.slice(0, 200), lines: [noticeText(reason, reply.recipient, business), 'Nobody on that email received your reply. You can still write to them from your own address.'],
+    why: `Sent because you replied to an email forwarded to you from ${business || box.address}.` }, runtime.config.publicUrl);
   await sendFromMailbox(runtime, tx, {
-    actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address,
-    to: [reply.recipient], cc: [], bcc: [], replyTo: [], subject: `Not sent: ${subject || '(no subject)'}`.slice(0, 200), text, screen: true,
+    actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address, fromName,
+    to: [reply.recipient], cc: [], bcc: [], replyTo: [], subject: note.subject, text: note.text, html: note.html, screen: true,
     inReplyTo: reply.reply_message_id, references: reply.reply_message_id ? [reply.reply_message_id] : [], autoSubmitted: 'auto-replied',
     headers: [await loopMark(runtime, w, 'notice:' + reply.message_id), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
   });
@@ -281,12 +293,12 @@ async function completeTest(runtime: Runtime, tx: DbExecutor, w: string, forward
     return 'test_failed';
   }
   if (reply.auth_mode === 'dkim') await tx.execute(sql`INSERT INTO mail_relay_dkim_domains(workspace_id,domain) VALUES(${w},${domainOf(reply.recipient)}) ON CONFLICT DO NOTHING`);
-  const { forwardSender } = await import('../../webhooks/endpoints.js'), { sendFromMailbox } = await import('../send.js');
-  const box = await forwardSender(tx, w, copy.business_address, forward.request_from);
+  const business = copy.business_address, { box, fromName, renderNotice, sendFromMailbox } = await noteSender(tx, w, business, forward.request_from);
+  const note = renderNotice({ subject: `Replies are on for ${business}`, lines: [`Your reply arrived. From now on, email forwarded to ${reply.recipient} comes from the address it was sent to, such as ${business}, and your Reply or Reply all goes out from that address to everyone on the email you answer.`],
+    why: `Sent because you replied to the test email from ${business}.` }, runtime.config.publicUrl);
   await sendFromMailbox(runtime, tx, {
-    actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address,
-    to: [reply.recipient], cc: [], bcc: [], replyTo: [], subject: 'Replies are on', screen: true,
-    text: `Your reply arrived. From now on, mail forwarded to ${reply.recipient} comes from the address it was sent to, and your Reply or Reply all goes out from that address to everyone on the email you answer.`,
+    actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address, fromName,
+    to: [reply.recipient], cc: [], bcc: [], replyTo: [], subject: note.subject, text: note.text, html: note.html, screen: true,
     inReplyTo: reply.reply_message_id, references: reply.reply_message_id ? [reply.reply_message_id] : [], autoSubmitted: 'auto-replied',
     headers: [await loopMark(runtime, w, 'test:' + reply.message_id), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
   });
