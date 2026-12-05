@@ -6,7 +6,7 @@ An agent can create, wait on and read an inbox through the API, SDK or hosted MC
 
 Every managed inbox, including temporary and sandbox inboxes, has five location labels: `inbox`, `sent`, `junk`, `archive` and `trash`. Existing routes can deliver mail from multiple addresses into one inbox, or into several overlapping inboxes. They share the message content, not the flags or folder entries. Receiving an API reply files a read copy in the **sender’s** Sent folder; retrying its archival does not send another email.
 
-`GET /v1/inboxes/{id}/folders` returns counts, `uidValidity`, `uidNext`, `highestModseq` and an inbox-wide sync `state`. With `GET …/messages?folder=archive`, the cursor is a UID in that folder. Without `folder`, it is still the original delivery cursor. Do not interchange them. `GET …/changes?since=<state>` lists changed and removed message IDs; keep paging while `hasMore` is true. If a checkpoint predates retained expunge history (30 days), `410 CHANGES_EXPIRED` means to list again from scratch.
+`GET /v1/inboxes/{id}/folders` returns counts, `uidValidity`, `uidNext`, `highestModseq` and an inbox-wide sync `state`. Page with the `after` query parameter: pass each page's `cursor` as `after` on the next call. With `GET …/messages?folder=archive`, `cursor` and `after` are UIDs in that folder. Without `folder`, they are delivery cursors. Do not interchange them. `GET …/changes?since=<state>` lists changed and removed message IDs; keep paging while `hasMore` is true. If a checkpoint predates retained expunge history (30 days), `410 CHANGES_EXPIRED` means to list again from scratch.
 
 Use `PATCH …/messages/{messageId}` for read state, flags and keywords, or `POST …/messages/{messageId}/move` or `/copy` with `{"source":"inbox","uid":1,"folder":"archive"}`. Copies have distinct UIDs and share flags within an inbox; `deleted` belongs only to the specified entry. `ifModseq` refuses a stale write with `409 MODIFIED`. `DELETE …/messages/{messageId}` moves an entry to Trash; `permanent=true` removes it. `POST …/folders/{folder}/expunge` with `{}` removes only entries marked deleted, up to 500 per call. Other inboxes retain their copies.
 
@@ -75,7 +75,7 @@ flowchart LR
 
 ## Lifecycle
 
-An API key for an inbox with `read` can see the `junk` flag and SPF, DKIM and DMARC verdicts for mail delivered to **its own inbox**. Agents can use those verdicts to check a sender; they do not make the message content trustworthy. This does not grant access to workspace-wide spam or delivery details in Logs or the inbound API.
+An API key for an inbox with `read` can see the `junk` flag and SPF, DKIM and DMARC verdicts for mail delivered to **its own inbox**. Agents can use those verdicts to check a sender; they do not make the message content trustworthy. `GRAY` is neither a pass nor a failure: for DKIM, no signature by the From domain (unsigned, or signed only by another domain, as mail through a sending service often is); for DMARC, SPF or DKIM passed but the domain publishes no DMARC policy or `p=none`; for SPF, a `none`, `softfail` or `neutral` result. This does not grant access to workspace-wide spam or delivery details in Logs or the inbound API.
 
 ```mermaid
 stateDiagram-v2

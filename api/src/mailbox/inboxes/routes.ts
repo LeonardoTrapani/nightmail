@@ -93,7 +93,7 @@ const Message = z.object({
   junk: z.boolean().describe('SES judged this message spam.'),
   held: z.enum(['quota', 'expired']).nullable().describe('null when delivered; quota or expired when stored but held.'),
   attachmentCount: z.number(),
-  auth: z.object({ spf: z.string().optional(), dkim: z.string().optional(), dmarc: z.string().optional() }).describe('SES verdicts for the sender: PASS, FAIL, GRAY or NONE.'),
+  auth: z.object({ spf: z.string().optional(), dkim: z.string().optional(), dmarc: z.string().optional() }).describe('SES verdicts for the sender: PASS, FAIL, GRAY or NONE. GRAY is neither a pass nor a failure: for dkim, no signature by the From domain (unsigned, or signed only by another domain such as the sending service\u2019s); for dmarc, SPF or DKIM passed but the domain publishes no DMARC policy or p=none; for spf, a none, softfail or neutral result.'),
   simulated: z.boolean().describe('Created by POST /v1/inboxes/{id}/simulate, not received over SMTP.'),
   hiddenContent: z.boolean().describe('Best-effort detection of hidden, styled or invisible content. False does not guarantee visibility.'),
   extract: z.object({
@@ -318,7 +318,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   });
   app.openapi(createRoute({
     ...meta, method: 'post', path: `${item}/simulate`, operationId: 'simulateInboxMessage', summary: 'Deliver test mail to a sandbox inbox',
-    description: 'Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day.',
+    description: 'Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).',
     request: { params, body: json(z.object({ from: z.email().max(254), subject: z.string().max(200).regex(/^[^\r\n]*$/), text: z.string().max(65536), html: z.string().max(65536).optional() }).strict()) },
     responses: { 202: response(z.object({ messageId: z.string(), simulated: z.literal(true) })), ...errors },
   }), async c => {

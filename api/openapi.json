@@ -4285,7 +4285,7 @@
             "type": "string",
             "minLength": 4,
             "maxLength": 12582912,
-            "description": "Base64 (standard or URL-safe alphabet; line breaks are accepted). No data URLs. At most 8 MiB decoded in JSON; upload larger files, up to 25 MiB, as raw bytes to POST /v1/attachments/upload."
+            "description": "Base64 (standard or URL-safe alphabet; line breaks are accepted). No data URLs. At most 8 MiB decoded: a template asset is uploaded only here, as base64 JSON. List the returned tasset_ ID in the template draft’s attachments; together a template’s assets are at most 8 MiB (413 TEMPLATE_ASSETS_TOO_LARGE)."
           }
         },
         "required": [
@@ -9706,7 +9706,7 @@
                     "campaign"
                   ]
                 },
-                "description": "Request fields a send from it can’t use (refused together, as error.details[].unsupported of 422 BUILTIN_DOMAIN_UNSUPPORTED): from (a subdomain of it), replyTo (elsewhere), headers, attachments, template, scheduledAt, kind (marketing) and campaign."
+                "description": "Request fields a send from it can’t use (refused together, as error.details[].unsupported of 422 BUILTIN_DOMAIN_UNSUPPORTED). from: a From address at a subdomain of the built-in domain, such as x@news.acme-k7.nightmail.email; any local part at the domain itself works. replyTo: a Reply-To at any domain but the From address’s. headers: any custom header. attachments: any attachment. template: a stored template. scheduledAt: scheduling. kind: kind marketing. campaign: sending a campaign from it."
               },
               "summary": {
                 "type": "string",
@@ -14871,7 +14871,7 @@
                 "type": "string"
               }
             },
-            "description": "SES verdicts for the sender: PASS, FAIL, GRAY or NONE."
+            "description": "SES verdicts for the sender: PASS, FAIL, GRAY or NONE. GRAY is neither a pass nor a failure: for dkim, no signature by the From domain (unsigned, or signed only by another domain such as the sending service’s); for dmarc, SPF or DKIM passed but the domain publishes no DMARC policy or p=none; for spf, a none, softfail or neutral result."
           },
           "simulated": {
             "type": "boolean",
@@ -21970,7 +21970,7 @@
                         "imap",
                         "smtp"
                       ],
-                      "description": "The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both; a send-only API key signs in to SMTP as apikey. Null when this installation has no IMAP/SMTP gateway."
+                      "description": "The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send and is limited to sender domains or addresses; a send-only key for every domain is refused. Null when this installation has no IMAP/SMTP gateway."
                     }
                   },
                   "required": [
@@ -30611,12 +30611,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { applyAudiencePlan } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await applyAudiencePlan({\n  client,\n  body: {\n    \"planId\": \"plan_123\",\n    \"confirmResubscribe\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { applyAudiencePlan } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await applyAudiencePlan({\n  client,\n  body: {\n    \"planId\": \"aqp_00000000000000000000000000000000\",\n    \"confirmResubscribe\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/audience-query/apply' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"planId\": \"plan_123\",\n  \"confirmResubscribe\": false\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/audience-query/apply' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"planId\": \"aqp_00000000000000000000000000000000\",\n  \"confirmResubscribe\": false\n}'"
           }
         ]
       }
@@ -34290,10 +34290,10 @@
               "maxLength": 200,
               "pattern": "^[\\x21-\\x7E]+$",
               "example": "order-4821-receipt",
-              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
+              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
             },
             "required": false,
-            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
+            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
             "name": "Idempotency-Key",
             "in": "header"
           }
@@ -34476,10 +34476,10 @@
               "maxLength": 200,
               "pattern": "^[\\x21-\\x7E]+$",
               "example": "order-4821-receipt",
-              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
+              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
             },
             "required": false,
-            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
+            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
             "name": "Idempotency-Key",
             "in": "header"
           }
@@ -39155,10 +39155,10 @@
               "maxLength": 200,
               "pattern": "^[\\x21-\\x7E]+$",
               "example": "order-4821-receipt",
-              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
+              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
             },
             "required": false,
-            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
+            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
             "name": "Idempotency-Key",
             "in": "header"
           }
@@ -41702,12 +41702,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createDomain } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createDomain({\n  client,\n  body: {\n    \"name\": \"Example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createDomain } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createDomain({\n  client,\n  body: {\n    \"name\": \"example.com\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/domains' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"name\": \"Example\"\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/domains' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"name\": \"example.com\"\n}'"
           }
         ]
       }
@@ -41885,12 +41885,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { configureDomainMailFrom } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await configureDomainMailFrom({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  body: {\n    \"mailFromDomain\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { configureDomainMailFrom } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await configureDomainMailFrom({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  body: {\n    \"mailFromDomain\": \"bounce.example.com\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/domains/resource_123/mail-from' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"mailFromDomain\": \"example\"\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/domains/resource_123/mail-from' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"mailFromDomain\": \"bounce.example.com\"\n}'"
           }
         ]
       },
@@ -42240,12 +42240,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { chooseReceivingHost } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await chooseReceivingHost({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  body: {\n    \"host\": \"example\",\n    \"confirm\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { chooseReceivingHost } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await chooseReceivingHost({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  body: {\n    \"host\": \"reply.example.com\",\n    \"confirm\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/domains/resource_123/receiving-host' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"host\": \"example\",\n  \"confirm\": false\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/domains/resource_123/receiving-host' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"host\": \"reply.example.com\",\n  \"confirm\": false\n}'"
           }
         ]
       }
@@ -45387,12 +45387,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { unsubscribeByLink } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await unsubscribeByLink({\n  client,\n  path: {\n    \"token\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { unsubscribeByLink } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await unsubscribeByLink({\n  client,\n  path: {\n    \"token\": \"u_0000000000000000000000000000000000000000000000000000000000000000\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/unsubscribe/example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/unsubscribe/u_0000000000000000000000000000000000000000000000000000000000000000' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       },
@@ -45553,12 +45553,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { unsubscribeOneClick } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await unsubscribeOneClick({\n  client,\n  path: {\n    \"token\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { unsubscribeOneClick } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await unsubscribeOneClick({\n  client,\n  path: {\n    \"token\": \"u_0000000000000000000000000000000000000000000000000000000000000000\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/unsubscribe/example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/unsubscribe/u_0000000000000000000000000000000000000000000000000000000000000000' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       }
@@ -50314,12 +50314,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getEndpointReplyForwarding } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getEndpointReplyForwarding({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getEndpointReplyForwarding } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getEndpointReplyForwarding({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/endpoints/Example/reply-forwarding' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/endpoints/example/reply-forwarding' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       },
@@ -50507,12 +50507,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { setEndpointReplyForwarding } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await setEndpointReplyForwarding({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  body: {\n    \"enabled\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { setEndpointReplyForwarding } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await setEndpointReplyForwarding({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  body: {\n    \"enabled\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request PUT \\\n  --url 'https://nightmail.dev/v1/endpoints/Example/reply-forwarding' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"enabled\": false\n}'"
+            "source": "curl --request PUT \\\n  --url 'https://nightmail.dev/v1/endpoints/example/reply-forwarding' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"enabled\": false\n}'"
           }
         ]
       }
@@ -50875,12 +50875,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createEndpoint({\n  client,\n  body: {\n    \"type\": \"slack\",\n    \"name\": \"Example\",\n    \"url\": \"https://example.com/webhook\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createEndpoint({\n  client,\n  body: {\n    \"type\": \"slack\",\n    \"name\": \"example\",\n    \"url\": \"https://example.com/webhook\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/endpoints' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"type\": \"slack\",\n  \"name\": \"Example\",\n  \"url\": \"https://example.com/webhook\"\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/endpoints' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"type\": \"slack\",\n  \"name\": \"example\",\n  \"url\": \"https://example.com/webhook\"\n}'"
           }
         ]
       }
@@ -51050,12 +51050,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getEndpoint({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getEndpoint({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/endpoints/Example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/endpoints/example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       },
@@ -51234,12 +51234,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { updateEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await updateEndpoint({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  body: {},\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { updateEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await updateEndpoint({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  body: {},\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request PATCH \\\n  --url 'https://nightmail.dev/v1/endpoints/Example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{}'"
+            "source": "curl --request PATCH \\\n  --url 'https://nightmail.dev/v1/endpoints/example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{}'"
           }
         ]
       },
@@ -51408,12 +51408,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { deleteEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await deleteEndpoint({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { deleteEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await deleteEndpoint({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request DELETE \\\n  --url 'https://nightmail.dev/v1/endpoints/Example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request DELETE \\\n  --url 'https://nightmail.dev/v1/endpoints/example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       }
@@ -51601,12 +51601,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { sendEndpointVerification } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await sendEndpointVerification({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  body: {},\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { sendEndpointVerification } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await sendEndpointVerification({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  body: {},\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/endpoints/Example/verification' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/endpoints/example/verification' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{}'"
           }
         ]
       }
@@ -51777,12 +51777,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { testEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await testEndpoint({\n  client,\n  path: {\n    \"name\": \"Example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { testEndpoint } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await testEndpoint({\n  client,\n  path: {\n    \"name\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/endpoints/Example/test' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/endpoints/example/test' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       }
@@ -58977,12 +58977,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getInboxChanges } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getInboxChanges({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  query: {\n    \"since\": \"example\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { getInboxChanges } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await getInboxChanges({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  query: {\n    \"since\": \"1\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/inboxes/resource_123/changes?since=example' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+            "source": "curl --request GET \\\n  --url 'https://nightmail.dev/v1/inboxes/resource_123/changes?since=1' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       }
@@ -60940,7 +60940,7 @@
         ],
         "operationId": "simulateInboxMessage",
         "summary": "Deliver test mail to a sandbox inbox",
-        "description": "Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day.",
+        "description": "Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).",
         "parameters": [
           {
             "schema": {
@@ -63394,7 +63394,7 @@
         ],
         "operationId": "addReceivingHost",
         "summary": "Add a receiving host",
-        "description": "Receives mail on another host of the domain, beside every host it already receives on: the domain itself or any of its subdomains. Publish the returned MX record on it; the host receives as soon as the record is seen, also while another provider’s MX stays published beside it. Hosted: public DNS is checked first. A CNAME, one of Nightmail’s own names (custom MAIL FROM, ownership TXT, DKIM), a host another domain receives on (in any workspace), a name another workspace has claimed or a delegated zone is refused; a host whose mail another provider receives needs confirm: true, because publishing Nightmail’s MX there moves that mail. Self-hosted: a subdomain shares the domain’s receipt rule. Adding a removed host again restores it with its addresses; adding a host the domain already receives on returns it.",
+        "description": "Receives mail on another host of the domain (the domain itself or any of its subdomains), beside every host it already receives on. Hosted, before the domain receives anywhere: while its automatic suggestion (such as reply.example.com) was never chosen, doesn’t receive yet and has no addresses, the first host added replaces that suggestion rather than joining it (createInboundSubdomain always adds beside). Publish the returned MX record on it; the host receives as soon as the record is seen, also while another provider’s MX stays published beside it. Hosted: public DNS is checked first. A CNAME, one of Nightmail’s own names (custom MAIL FROM, ownership TXT, DKIM), a host another domain receives on (in any workspace), a name another workspace has claimed or a delegated zone is refused; a host whose mail another provider receives needs confirm: true, because publishing Nightmail’s MX there moves that mail. Self-hosted: a subdomain shares the domain’s receipt rule. Adding a removed host again restores it with its addresses; adding a host the domain already receives on returns it.",
         "parameters": [
           {
             "schema": {
@@ -64172,7 +64172,7 @@
         ],
         "operationId": "createInboundSubdomain",
         "summary": "Add a receiving subdomain",
-        "description": "Adds name.example.com as a receiving host beside the domain’s others (POST /v1/inbound/domains/{id}/hosts with a label does the same). Publish the returned MX record on it. Hosted, the same DNS checks as for any host apply. Self-hosted, it needs no SES verification of its own: the first subdomain adds the wildcard recipient (.example.com) to the receipt rule, which takes up to a minute, and later ones are live immediately; a *.example.com MX record (the domain’s subdomains.dns) also works instead of one record per subdomain. Receiving addresses can then be created on the subdomain. Re-adding a removed subdomain restores it.",
+        "description": "Adds name.example.com as a receiving host beside the domain’s others, once the domain has a receiving host or an automatic suggestion (self-hosted: once receiving is enabled); before that it is 409 MAILBOX_DOMAIN_NOT_ENABLED. POST /v1/inbound/domains/{id}/hosts with a label does the same, except that Hosted it first replaces an automatic suggestion that was never chosen and has no addresses. Publish the returned MX record on it. Hosted, the same DNS checks as for any host apply. Self-hosted, it needs no SES verification of its own: the first subdomain adds the wildcard recipient (.example.com) to the receipt rule, which takes up to a minute, and later ones are live immediately; a *.example.com MX record (the domain’s subdomains.dns) also works instead of one record per subdomain. Receiving addresses can then be created on the subdomain. Re-adding a removed subdomain restores it.",
         "parameters": [
           {
             "schema": {
@@ -65284,12 +65284,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createInboundAddress } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createInboundAddress({\n  client,\n  body: {\n    \"address\": \"example\",\n    \"aliases\": [],\n    \"rules\": [],\n    \"metadata\": {},\n    \"requireDmarc\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createInboundAddress } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createInboundAddress({\n  client,\n  body: {\n    \"address\": \"support@example.com\",\n    \"aliases\": [],\n    \"rules\": [],\n    \"metadata\": {},\n    \"requireDmarc\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/inbound/addresses' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"address\": \"example\",\n  \"aliases\": [],\n  \"rules\": [],\n  \"metadata\": {},\n  \"requireDmarc\": false\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/inbound/addresses' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"address\": \"support@example.com\",\n  \"aliases\": [],\n  \"rules\": [],\n  \"metadata\": {},\n  \"requireDmarc\": false\n}'"
           }
         ]
       }
@@ -66289,10 +66289,10 @@
               "maxLength": 200,
               "pattern": "^[\\x21-\\x7E]+$",
               "example": "order-4821-receipt",
-              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
+              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
             },
             "required": false,
-            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
+            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
             "name": "Idempotency-Key",
             "in": "header"
           }
@@ -68508,10 +68508,10 @@
               "maxLength": 200,
               "pattern": "^[\\x21-\\x7E]+$",
               "example": "order-4821-receipt",
-              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
+              "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice."
             },
             "required": false,
-            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
+            "description": "Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.",
             "name": "Idempotency-Key",
             "in": "header"
           }

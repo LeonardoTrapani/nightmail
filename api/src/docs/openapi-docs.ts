@@ -21,11 +21,24 @@ function resolve(document: Json, schema: Json | undefined, seen = new Set<string
   return resolve(document, document.components?.[section]?.[name], seen);
 }
 
+// A string example that passes the field's published pattern: the first of the name's guess and a few common shapes
+// (a domain, an address, a slug, a number, a prefixed hex ID) that does, so a copied example isn't refused at once.
 function sampleString(name: string, schema: Json): string {
   if (schema.const !== undefined) return String(schema.const);
   if (Array.isArray(schema.enum) && schema.enum.length) return String(schema.enum[0]);
   if (typeof schema.default === 'string') return schema.default;
   if (typeof schema.example === 'string') return schema.example;
+  const guess = namedSampleString(name, schema);
+  if (typeof schema.pattern !== 'string') return guess;
+  let pattern: RegExp;
+  try { pattern = new RegExp(schema.pattern, 'u'); } catch { return guess; }
+  const domain = /mailFrom/i.test(name) ? 'bounce.example.com' : /host/i.test(name) ? 'reply.example.com' : 'example.com';
+  const prefixedHex = /^\^([a-z]+_)\[(?:0-9a-f|a-f0-9)\]\{(\d+)\}\$$/.exec(schema.pattern);
+  const shapes = [guess, domain, `support@${domain}`, 'example', '1', ...(prefixedHex ? [prefixedHex[1] + '0'.repeat(Number(prefixedHex[2]))] : [])];
+  return shapes.find(value => pattern.test(value)) ?? guess;
+}
+
+function namedSampleString(name: string, schema: Json): string {
   if (/^from$/i.test(name)) return 'sender@example.com';
   if (schema.format === 'email' || /^(?:to|email|replyTo)$/i.test(name)) return 'recipient@example.com';
   if (schema.format === 'date-time' || /(?:At|Date)$/i.test(name)) return '2026-09-18T19:00:00Z';
@@ -138,7 +151,8 @@ export const quickstart: { title: string; text: string; code?: string }[] = [
 // Guides beyond the first five minutes, for /docs.md and /llms.txt; the dashboard shows the same text as a Docs guide.
 // The inbound.new migration is a page of its own (the repository's docs/migrate-from-inbound.md, served as its Markdown twin): these point to it.
 const migrateFromInboundGuide = { id: 'migrate-from-inbound', title: 'Migrate from inbound.new', text: `Move domains, addresses, webhooks, forwards and IMAP mailboxes, with their mail, from inbound.new: the full guide is /docs/migrate-from-inbound.md. npx ${sdkPackage}@latest migrate-inbound (with INBOUND_API_KEY and ${apiKeyEnv} set) prints the plan and creates nothing; --apply creates it in ${productName}.` };
-export const guides: { id: string; title: string; text: string; code?: string; language?: string }[] = [agentSetupGuide, builtinDomainGuide, webhookSignatureGuide, migrateFromInboundGuide];
+const emailEventsGuide = { id: 'email-events', title: 'Email events and suppressions', text: `What each email webhook event carries (data.emailId is the id a send returned; no event carries a recipient address), and which addresses ${productName} stops sending to after a hard bounce, a complaint or an address-validation drop, transactional mail included: the full guide is /docs/email-events.md.` };
+export const guides: { id: string; title: string; text: string; code?: string; language?: string }[] = [agentSetupGuide, builtinDomainGuide, webhookSignatureGuide, emailEventsGuide, migrateFromInboundGuide];
 // Core sending and receiving first; campaigns and rules next; dashboard, self-hosted, webhooks and deprecated last.
 const CORE_TAGS = ['Emails', 'Domains', 'Agent inboxes', 'Inbound domains', 'Inbound threads', 'Inbound events', 'Inbound webhooks', 'Webhooks', 'Attachments', 'Metrics', 'ApiKeys', 'Settings'] as const;
 const ADVANCED_TAGS = ['Campaigns', 'Templates', 'Audience', 'Consent', 'Newsletters', 'Routing', 'Rules', 'Endpoints', 'Billing', 'Feedback'] as const;

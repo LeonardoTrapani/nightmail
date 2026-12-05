@@ -16,6 +16,7 @@ import { usePublicOrigin } from '../../data/context'
 import { apiKeyEnv, productName, publicOrigin } from '../../../../api/src/brand'
 import type { GuideBlock, GuideMarkdown } from '../../../guide-markdown'
 import migrateFromInbound from '../../../../docs/migrate-from-inbound.md?guide'
+import emailEvents from '../../../../docs/email-events.md?guide'
 
 export type Guide = { id: string; title: string; summary: string; body: () => ReactNode }
 
@@ -52,7 +53,7 @@ function MailServers() {
       ['Username', 'The inbox address', <code key="u">apikey</code>],
       ['Password', 'The app password', 'The SMTP login'],
     ]} />
-    <p>An SMTP login sends like an API key: the same limits, suppressions and events. It can’t read mail. <Link to="/api-keys?create=smtp">Create an SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
+    <p>An SMTP login is an API key that can only send and is limited to chosen domains or addresses. A send-only key for every domain can’t sign in to SMTP: its login fails. An SMTP login sends like an API key: the same limits, suppressions and events. It can’t read mail. <Link to="/api-keys?create=smtp">Create an SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
   </Section>
 }
 
@@ -126,7 +127,7 @@ export const guides: Guide[] = [
         </ol>
       </Section>
       <Section title="Over the API">
-        <p>Create an address with <Link to="/docs/api/createInboundAddress">createInboundAddress</Link>, list conversations with <Link to="/docs/api/listInboundThreads">listInboundThreads</Link> and reply with <Link to="/docs/api/replyToInboundThread">replyToInboundThread</Link>. From the built-in domain, a reply goes only to members of your workspace for now; to answer anyone else, <Link to="/domains">add a domain of your own</Link>. To get each message as it arrives, subscribe a URL to <code>message.received</code> with <Link to="/docs/api/createInboundWebhook">createInboundWebhook</Link>.</p>
+        <p>Create an address with <Link to="/docs/api/createInboundAddress">createInboundAddress</Link>, list conversations with <Link to="/docs/api/listInboundThreads">listInboundThreads</Link> and reply with <Link to="/docs/api/replyToInboundThread">replyToInboundThread</Link>. From the built-in domain, a reply goes only to members of your workspace for now, except where <code>connection.builtinDomain.repliesToSenders</code> is true: then one reply may go to the sender of the message it answers, if that sender passed authentication and the message isn’t automated (<Link to={`/docs/${builtinDomainGuide.id}`}>what the built-in domain sends</Link>). To answer anyone else, <Link to="/domains">add a domain of your own</Link>. To get each message as it arrives, subscribe a URL to <code>message.received</code> with <Link to="/docs/api/createInboundWebhook">createInboundWebhook</Link>.</p>
       </Section>
     </>,
   },
@@ -218,7 +219,7 @@ export const guides: Guide[] = [
     ...named('inboxes'),
     body: () => <>
       <Section title="What an agent inbox is">
-        <p>A random, unguessable address on your receiving domain that lives for a set time: ten minutes to 30 days. Agents and tests use them to receive sign-up codes, magic links and replies, then throw them away. A <strong>sandbox</strong> inbox has a made-up address that never gets real mail: you send it test mail yourself, so it works before any DNS is set up.</p>
+        <p>A random, unguessable address on your receiving domain that lives for a set time: the dashboard offers ten minutes to 30 days, and the API’s <code>ttlSeconds</code> takes 60 seconds to 30 days. Agents and tests use them to receive sign-up codes, magic links and replies, then throw them away. A <strong>sandbox</strong> inbox has a made-up address that never gets real mail: you send it test mail yourself, so it works before any DNS is set up.</p>
         <Table head={['Stage', 'What happens']} rows={[
           ['Active', 'Mail is delivered: it shows on the inbox’s page, to waiting agents and to webhooks.'],
           ['Expired', 'For one more day, new mail is kept but held: stored and listed, not delivered.'],
@@ -286,6 +287,11 @@ export const guides: Guide[] = [
       <Code label="webhook signature check">{webhookSignatureGuide.code}</Code>
       <p>Find each webhook’s secret in <Link to="/settings#webhooks">Settings → Webhooks</Link>, and for received mail’s webhooks in <Link to="/receiving?tab=destinations">Mail routing → Destinations</Link>.</p>
     </Section>,
+  },
+  {
+    // The same words as /docs/email-events.md, the repository's docs/email-events.md.
+    ...named('email-events'),
+    body: () => <MarkdownGuide guide={emailEvents} />,
   },
   {
     // The same words as /docs/migrate-from-inbound.md, the repository's docs/migrate-from-inbound.md.

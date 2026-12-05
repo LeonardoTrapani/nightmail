@@ -12,7 +12,7 @@ import { templateAssetLinks, templateAssets, templates } from '../db/templates.j
 import { BlockContentError, renderBlockHtml, renderBlockText, validateBlockHtml } from '../campaigns/blocks.js';
 import { readPublicImage } from '../adapters/public-image.js';
 import { readOwnMailObject } from '../mailbox/object-route.js';
-import { AttachmentContentId, AttachmentFilename, AttachmentUpload, decodeBase64, mailAddress, MAX_JSON_ATTACHMENT_BYTES, senderDisplayName, unsubscribePageUrl, validateAttachment, type AttachmentMetadataInput } from './outbound-content.js';
+import { AttachmentContentId, AttachmentFilename, AttachmentMetadata, decodeBase64, MAX_ATTACHMENT_BASE64, mailAddress, MAX_JSON_ATTACHMENT_BYTES, senderDisplayName, unsubscribePageUrl, validateAttachment, type AttachmentMetadataInput } from './outbound-content.js';
 import { productName } from '../brand.js';
 import { SEND_LIMITS } from './limits.js';
 import { enqueue } from '../core/jobs.js';
@@ -34,7 +34,9 @@ const TemplateUpdate = z.object({ revision: z.number().int().positive(), draft: 
 const TemplateRevision = z.object({ revision: z.number().int().positive() }).strict();
 const TemplateArchive = z.object({ archived: z.boolean() }).strict();
 const TemplatePreview = z.object({ html: z.string(), text: z.string(), revision: z.number().int(), published: z.boolean() }).openapi('CampaignTemplatePreview');
-const AssetInput = AttachmentUpload.openapi('TemplateAssetUpload');
+// Not AttachmentUpload's content text: a template asset is uploaded only as base64 JSON here (never POST /v1/attachments/upload),
+// gets a tasset_ ID for the template's attachments, and shares the JSON file limit with the template's other assets.
+const AssetInput = AttachmentMetadata.extend({ content: z.string().min(4).max(MAX_ATTACHMENT_BASE64).describe(`Base64 (standard or URL-safe alphabet; line breaks are accepted). No data URLs. At most ${MAX_ASSET_BYTES / 1024 / 1024} MiB decoded: a template asset is uploaded only here, as base64 JSON. List the returned tasset_ ID in the template draft\u2019s attachments; together a template\u2019s assets are at most ${MAX_ASSET_BYTES / 1024 / 1024} MiB (413 TEMPLATE_ASSETS_TOO_LARGE).`) }).strict().openapi('TemplateAssetUpload');
 const Asset = z.object({ id: z.string(), filename: z.string(), contentType: z.string(), size: z.number().int(), disposition: z.enum(['attachment', 'inline']), contentId: z.string().nullable(), createdAt: z.string() }).openapi('TemplateAsset');
 const ImageImport = z.object({ url: z.string().url().max(2048), filename: AttachmentFilename.optional(), contentId: AttachmentContentId.optional() }).strict().openapi('TemplateImageImport');
 const ImportedImage = z.object({ asset: Asset, src: z.string().regex(/^cid:/) }).openapi('ImportedTemplateImage');

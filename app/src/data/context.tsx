@@ -21,7 +21,7 @@ import { queries, type QueryDef } from './queries'
 import { invalidateResources, resourceOf, staleAfterWrite, type InvalidationTarget } from './invalidation'
 import { useGuardedMutation } from '../lib/single-flight'
 import { SignInConsent } from '../components/LegalLinks'
-import { productName } from '../../../api/src/brand'
+import { addresses, hostedHosts, productName } from '../../../api/src/brand'
 import { ANALYTICS_SESSION_PARAM } from '../../../api/src/analytics-events'
 import type { WorkspaceFocus } from '../../../api/src/auth/workspace-focus'
 import { analytics } from '../lib/analytics'
@@ -91,6 +91,10 @@ const authMessages: Record<string, string> = {
   waitlist: `${productName} is full for now. You’re on the waitlist, and we’ll email you as soon as a place opens.`,
   error: 'Sign-in didn’t finish. Check that you used your invited or approved account.',
 }
+// A refused sign-in on the hosted service says whom to write to: someone who can't sign in can't open Help.
+const lockedOut = new Set(['error', 'method_required', 'google_required'])
+const signInHelp = (result: string) => lockedOut.has(result) && hostedHosts.includes(window.location.hostname)
+  ? <> Still can’t sign in? Email <a href={`mailto:${addresses.support}`}>{addresses.support}</a>.</> : null
 // The section of the current page, without a record from the previous account or workspace in it.
 export function sectionPath(pathname = window.location.pathname) {
   const [section, child] = pathname.split('/').filter(Boolean)
@@ -603,7 +607,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
     return multiTenant
   } })
   const authNotice = authError ? <Alert tone="danger">{String(authError)}</Alert>
-    : authResult && authMessages[authResult] ? <Alert tone={authResult === 'interaction_required' || authResult === 'waitlist' ? 'info' : 'danger'}>{authMessages[authResult]}</Alert>
+    : authResult && authMessages[authResult] ? <Alert tone={authResult === 'interaction_required' || authResult === 'waitlist' ? 'info' : 'danger'}>{authMessages[authResult]}{signInHelp(authResult)}</Alert>
     : notice ? <Alert tone="danger">{notice}</Alert>
     : invitation ? <Alert tone="info" title="You have a workspace invitation">Sign in with an emailed link to the invited address, or its Google account. You join only after you confirm.</Alert>
     // A sign-in link (api/src/auth/signups.ts): the sign-in from this page takes the place for the address it went to.

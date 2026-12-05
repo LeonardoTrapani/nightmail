@@ -17,6 +17,7 @@ export const GUIDE_NAMES: { id: string; title: string; summary: string; markdown
   { id: agentSetupGuide.id, title: agentSetupGuide.title, summary: agentSetupGuide.summary },
   { id: builtinDomainGuide.id, title: builtinDomainGuide.title, summary: builtinDomainGuide.summary },
   { id: webhookSignatureGuide.id, title: webhookSignatureGuide.title, summary: webhookSignatureGuide.summary },
+  { id: 'email-events', title: 'Email events and suppressions', summary: 'What each email webhook event carries, how to match it to your send, and which addresses stop getting mail.', markdown: 'docs/email-events.md' },
   // Written as Markdown (markdown: its file, from the repository's root), which is also the page's Markdown twin.
   { id: 'migrate-from-inbound', title: 'Migrate from inbound.new', summary: 'Move domains, addresses, webhooks, forwards and IMAP mailboxes from inbound.new, with their mail, while inbound.new keeps receiving until you switch.', markdown: 'docs/migrate-from-inbound.md' },
 ]

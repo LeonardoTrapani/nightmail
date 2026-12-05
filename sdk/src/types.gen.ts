@@ -1989,7 +1989,7 @@ export type TemplateAssetUpload = {
     disposition?: 'attachment' | 'inline';
     contentId?: string;
     /**
-     * Base64 (standard or URL-safe alphabet; line breaks are accepted). No data URLs. At most 8 MiB decoded in JSON; upload larger files, up to 25 MiB, as raw bytes to POST /v1/attachments/upload.
+     * Base64 (standard or URL-safe alphabet; line breaks are accepted). No data URLs. At most 8 MiB decoded: a template asset is uploaded only here, as base64 JSON. List the returned tasset_ ID in the template draft’s attachments; together a template’s assets are at most 8 MiB (413 TEMPLATE_ASSETS_TOO_LARGE).
      */
     content: string;
 };
@@ -3944,7 +3944,7 @@ export type DomainReadiness = {
          */
         perMinute: number;
         /**
-         * Request fields a send from it can’t use (refused together, as error.details[].unsupported of 422 BUILTIN_DOMAIN_UNSUPPORTED): from (a subdomain of it), replyTo (elsewhere), headers, attachments, template, scheduledAt, kind (marketing) and campaign.
+         * Request fields a send from it can’t use (refused together, as error.details[].unsupported of 422 BUILTIN_DOMAIN_UNSUPPORTED). from: a From address at a subdomain of the built-in domain, such as x@news.acme-k7.nightmail.email; any local part at the domain itself works. replyTo: a Reply-To at any domain but the From address’s. headers: any custom header. attachments: any attachment. template: a stored template. scheduledAt: scheduling. kind: kind marketing. campaign: sending a campaign from it.
          */
         unsupported: Array<'from' | 'replyTo' | 'headers' | 'attachments' | 'template' | 'scheduledAt' | 'kind' | 'campaign'>;
         /**
@@ -5625,7 +5625,7 @@ export type InboxMessage = {
     held: 'quota' | 'expired' | null;
     attachmentCount: number;
     /**
-     * SES verdicts for the sender: PASS, FAIL, GRAY or NONE.
+     * SES verdicts for the sender: PASS, FAIL, GRAY or NONE. GRAY is neither a pass nor a failure: for dkim, no signature by the From domain (unsigned, or signed only by another domain such as the sending service’s); for dmarc, SPF or DKIM passed but the domain publishes no DMARC policy or p=none; for spf, a none, softfail or neutral result.
      */
     auth: {
         spf?: string;
@@ -8468,7 +8468,7 @@ export type GetCurrentIdentityResponses = {
             name: string;
         }> | null;
         /**
-         * The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both; a send-only API key signs in to SMTP as apikey. Null when this installation has no IMAP/SMTP gateway.
+         * The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send and is limited to sender domains or addresses; a send-only key for every domain is refused. Null when this installation has no IMAP/SMTP gateway.
          */
         mailServers?: {
             imap: string;
@@ -14881,7 +14881,7 @@ export type SendEmailData = {
     body: SendEmailInput;
     headers?: {
         /**
-         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
+         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
          */
         'Idempotency-Key'?: string;
     };
@@ -14952,7 +14952,7 @@ export type SendEmailBatchData = {
     body: SendEmailBatchInput;
     headers?: {
         /**
-         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
+         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
          */
         'Idempotency-Key'?: string;
     };
@@ -16699,7 +16699,7 @@ export type TestCampaignData = {
     body: CampaignTestInput;
     headers?: {
         /**
-         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
+         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
          */
         'Idempotency-Key'?: string;
     };
@@ -26898,7 +26898,7 @@ export type CreateInboundThreadData = {
     body: CreateInboundThread;
     headers?: {
         /**
-         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
+         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
          */
         'Idempotency-Key'?: string;
     };
@@ -27675,7 +27675,7 @@ export type ReplyToInboundThreadData = {
     body: ReplyToInboundThread;
     headers?: {
         /**
-         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
+         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. Only an accepted send (202) is stored and replayed. A request refused before it queued anything (such as 402 BALANCE_EXHAUSTED, 422 RECIPIENT_INELIGIBLE or a 429 limit), or one that rolled back, wrote nothing and releases its key, so retrying it with the same key runs it again. A request that failed after it may have committed leaves the key at 409 IDEMPOTENCY_OUTCOME_UNKNOWN: check the email log (listEmails) before sending again with a new key. A send's key is kept at least 30 days from the request, as long as the log of the emails it queued; then it is deleted, and the same key is a new request that sends again. A scheduled send's key is kept at least 60 days, after which a repeat is refused because its time has passed. Without a key, every request is processed, so a retried send can deliver twice.
          */
         'Idempotency-Key'?: string;
     };
