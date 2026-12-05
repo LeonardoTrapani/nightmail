@@ -2,10 +2,10 @@
 // setEndpointReplyForwarding). Turning it on sends the forward's recipient one test email; the switch goes on when
 // their reply to it arrives and passes the sender check (replies.ts completeTest), which proves, in their own mail
 // app, that a reply reaches Nightmail and can be told to be theirs. Only for a workspace an operator turned reply
-// forwarding on for: everywhere else these answer 404, as if the feature did not exist.
+// forwarding on for: everywhere else these answer 404 REPLY_FORWARDING_UNAVAILABLE, which says so.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
-import { ApiError, errors, notFound, wrapModuleLoad } from '../../core/errors.js';
+import { ApiError, errors, wrapModuleLoad } from '../../core/errors.js';
 import { receivingAdmin } from '../../core/access.js';
 import { isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor } from '../../core/types.js';
@@ -52,7 +52,7 @@ const select = (w: string, name: string) => sql`SELECT h.id,h.key,h.type,h.verif
   h.relay_replies_failure AS failure,(SELECT c.business_address FROM mail_forward_copies c WHERE c.workspace_id=h.workspace_id AND c.endpoint_id=h.id AND c.is_setup_test ORDER BY c.created_at DESC LIMIT 1) AS test_from
   FROM mailbox_webhooks h WHERE h.workspace_id=${w} AND h.key=${name}`;
 async function find(db: DbExecutor, w: string, name: string) {
-  if (!await relayWorkspace(db, w)) notFound('Endpoint');
+  if (!await relayWorkspace(db, w)) throw new ApiError(404, 'REPLY_FORWARDING_UNAVAILABLE', "Reply forwarding isn't turned on for this workspace.");
   const { rows: [row] } = await db.execute<Row>(select(w, name));
   if (!row) throw new ApiError(404, 'NOT_FOUND', `No endpoint named ${name}. List them with listEndpoints.`);
   if (row.type !== 'forward') throw new ApiError(422, 'NOT_A_FORWARD', 'Only a forward endpoint has reply forwarding.');
@@ -97,7 +97,7 @@ async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row) {
 
 export function registerReplyForwarding(app: App) {
   const meta = { security, tags: ['Endpoints'] }, path = '/v1/endpoints/{name}/reply-forwarding', params = z.object({ name: Name });
-  const gate = `Available to workspaces ${productName} has turned reply forwarding on for; otherwise 404.`;
+  const gate = `Available to workspaces ${productName} has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.`;
   app.openapi(createRoute({ ...meta, method: 'get', path, operationId: 'getEndpointReplyForwarding', summary: 'Read a forward’s reply forwarding',
     description: `Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. ${gate}`,
     request: { params }, responses: { 200: response(ReplyForwarding), ...errors } }), async c => {

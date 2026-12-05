@@ -43,7 +43,7 @@ import { StaticEmailBody } from './composer-preview'
 import { composerLoading, invalidSender } from './copy'
 import { campaignRoute, campaignWritable, day } from './shared'
 import { AddressList, PrivateAddress } from '../../components/PrivateAddress'
-import { localLabel, parseUtc, ScheduleField, scheduleError, utcLabel } from '../../components/ScheduleField'
+import { localLabel, parseUtc, ScheduleField, scheduleError, utcField, utcLabel } from '../../components/ScheduleField'
 import { useSingleFlight } from '../../lib/single-flight'
 import { modKey, usePhone } from '../../lib/media'
 import { useLeaveGuard } from '../../lib/leave-guard'
@@ -776,7 +776,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   const api = useApi()
   const toast = useToast()
   const accept = useCampaignCache()
-  const [value, setValue] = useState(() => campaign.scheduledAt!.slice(0, 16))
+  const [value, setValue] = useState(() => utcField(campaign.scheduledAt!))
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
   // Single flight: a second Reschedule before the first answers would send the same change again.

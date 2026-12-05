@@ -20,7 +20,7 @@ import { loadParse5, unsubscribePlaceholder, findCampaign, loadScreen, probeSize
 import { originAllowed, FEEDBACK_LAG_HOLD_MS } from '../sending/events.js';
 import { listMailedCleanly, campaignHealth, rampHistory, rampBatch, rampHealth } from './stats.js';
 import { campaignMessage } from './views.js';
-import { keyedOrigin, type RunRow, campaignScreened, currentScreen, screenCampaignStep, campaignRejected, placeholderKeys, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
+import { keyedOrigin, type RunRow, campaignScreened, currentScreen, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
 import { type AttachmentFacts, validateInterpolationTemplate, validateHtmlUrls, sizeCheck, withPreheader } from '../sending/mime.js';
 import { marketingFooter, actorAssets, campaignTopic, requiredNoticesAllowed } from '../sending/front-door.js';
 import { campaignRef, cancelCampaignWork, reserveCampaign, deliveredBefore, backgroundFailure } from './launch.js';
@@ -120,7 +120,7 @@ async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
   if (!parsedAudience.success || !draft.from || !draft.subject) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_INVALID', 'The frozen campaign draft is incomplete.');
   const audienceSpec = parsedAudience.data;
   const propertyKeys = placeholderKeys(draft, review.rendered);
-  const messageStatic = ![draft.subject, review.rendered.html, review.rendered.text].some(value => value?.includes('{{'));
+  const messageStatic = staticMessage(draft, review.rendered);
 
   // Verify origin + admission + attachments before starting the REPEATABLE READ capture transaction.
   const prepCheck = await runtime.db.transaction(async db => {
@@ -214,7 +214,7 @@ async function prepareStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
     // The reviewed binding, the region's setup and the attachments, outside the send locks (claim locks last).
     const decision = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'prepare', locks: 'none', mails: [reviewedMail(review.draft)] }, undefined, actorAssets(a, review.draft.attachments));
     const lockedAttachments = admitted(runtime, (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${decision} AS s`)).rows[0]!.s, a.workspaceId, { retryable: ['SES_SETUP_REQUIRED'] }).assets;
-    const messageStatic = ![review.draft.subject, review.rendered.html, review.rendered.text].some(value => value?.includes('{{'));
+    const messageStatic = staticMessage(review.draft, review.rendered);
     const started = Date.now();
     if (messageStatic) {
       // Set-based static preparation (used for small <=5,000 sync launches and pre-deploy static reviews mid-prepare).
@@ -253,6 +253,7 @@ async function prepareStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
     if (!recipients.length) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_INVALID', 'The frozen audience is incomplete.');
     const parse = review.rendered.html ? await loadParse5() : undefined;
     validateInterpolationTemplate(review.draft.subject, false);
+    if (review.draft.previewMerged) validateInterpolationTemplate(review.draft.previewText, false);
     const htmlInfo = validateInterpolationTemplate(review.rendered.html, true, parse);
     validateInterpolationTemplate(review.rendered.text, false);
     const htmlStatic = !review.rendered.html?.includes('{{');

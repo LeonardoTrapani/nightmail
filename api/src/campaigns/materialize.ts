@@ -179,9 +179,12 @@ export const staleReview = () => new ApiError(409,'SENDER_BINDING_CHANGED','The 
 export const reviewedMail = (draft: CampaignDraft): AdmissionMail & { from: string; binding?: SendingBinding } => ({ host: draft.from.split('@')[1]!.toLowerCase(), from: draft.from,
   region: draft.region, binding: draft.binding, kind: 'marketing', attachments: [...new Set(draft.attachments)], bodyBytes: 0 });
 const PLACEHOLDER = /{{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*}}/g;
-/** The placeholders a campaign's subject and rendered parts use: the contact properties its audience snapshot keeps. */
-export const placeholderKeys = (draft: Pick<CampaignDraft, 'subject'>, rendered: { html?: string; text?: string }) =>
-  [...new Set([draft.subject, rendered.html ?? '', rendered.text ?? ''].flatMap(value => [...value.matchAll(PLACEHOLDER)].map(match => match[1]!)))];
+/** The placeholders a campaign's subject, preview text and rendered parts use: the contact properties its audience snapshot keeps. */
+export const placeholderKeys = (draft: Pick<CampaignDraft, 'subject' | 'previewText'>, rendered: { html?: string; text?: string }) =>
+  [...new Set([draft.subject, draft.previewText ?? '', rendered.html ?? '', rendered.text ?? ''].flatMap(value => [...value.matchAll(PLACEHOLDER)].map(match => match[1]!)))];
+/** Whether every recipient of a review gets the same copy: no placeholder in anything it fills in (campaignMessage). */
+export const staticMessage = (draft: CampaignDraft, rendered: { html?: string; text?: string }) =>
+  ![draft.subject, draft.previewMerged ? draft.previewText : undefined, rendered.html, rendered.text].some(value => value?.includes('{{'));
 /** Whether the dispatcher screens a campaign's mail (sending/claim.ts prepareMail): live Hosted shared sending. */
 export const campaignScreened = screenedAtDispatch;
 /** The link host of a campaign's copies as its launch froze it; this installation's own origin for a review frozen before

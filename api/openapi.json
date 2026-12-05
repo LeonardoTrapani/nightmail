@@ -6109,7 +6109,7 @@
           "previewText": {
             "type": "string",
             "maxLength": 200,
-            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
           },
           "replyTo": {
             "type": "array",
@@ -6692,7 +6692,7 @@
           "previewText": {
             "type": "string",
             "maxLength": 200,
-            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
           },
           "replyTo": {
             "type": "array",
@@ -7070,7 +7070,7 @@
           "previewText": {
             "type": "string",
             "maxLength": 200,
-            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
           },
           "audience": {
             "type": "object",
@@ -8161,7 +8161,7 @@
               "previewText": {
                 "type": "string",
                 "maxLength": 200,
-                "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+                "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
               },
               "replyTo": {
                 "type": "array",
@@ -50167,7 +50167,7 @@
         ],
         "operationId": "getEndpointReplyForwarding",
         "summary": "Read a forward’s reply forwarding",
-        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.",
+        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
         "parameters": [
           {
             "schema": {
@@ -50340,7 +50340,7 @@
         ],
         "operationId": "setEndpointReplyForwarding",
         "summary": "Turn reply forwarding on or off",
-        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.",
+        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
         "parameters": [
           {
             "schema": {
@@ -61165,7 +61165,7 @@
         ],
         "operationId": "listInboxMessages",
         "summary": "List or wait for inbox messages",
-        "description": "Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call. Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
+        "description": "Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
         "parameters": [
           {
             "schema": {

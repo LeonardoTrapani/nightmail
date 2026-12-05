@@ -4,7 +4,7 @@ import { useApiMutation } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import type { LogEntry } from '../../data/types'
 import { Button, ConfirmDialog, Dialog, DropdownMenu, IconButton, MutationError, useToast, type Column } from '../../components/ui'
-import { parseUtc, ScheduleField, scheduleError, utcLabel } from '../../components/ScheduleField'
+import { parseUtc, ScheduleField, scheduleError, utcField, utcLabel } from '../../components/ScheduleField'
 
 // A sent email scheduled for later (POST /v1/emails/send with scheduledAt) can be canceled or moved until it goes. The
 // Logs page puts both in the row's menu: its last column, which shows the row's chevron otherwise (rows.tsx).
@@ -33,7 +33,7 @@ export function useScheduledActions() {
 function RescheduleEmailDialog({ row, onClose }: { row: LogEntry; onClose: () => void }) {
   const toast = useToast()
   const move = useApiMutation((api, at: string) => api.emails.reschedule(row.id, at), undefined, false, invalidate.scheduledEmail, row.id)
-  const [value, setValue] = useState(() => row.scheduledAt!.slice(0, 16))
+  const [value, setValue] = useState(() => utcField(row.scheduledAt!))
   const [error, setError] = useState('')
   async function submit(event: FormEvent) {
     event.preventDefault()

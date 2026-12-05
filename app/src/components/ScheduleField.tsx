@@ -6,6 +6,8 @@ import { date } from '../lib/format'
 export const utcLabel = (value: string) => `${date(value, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}, ${date(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC`
 export const localLabel = (value: string) => `${new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value))} your time`
 export const parseUtc = (value: string) => value ? new Date(`${value}:00Z`) : null
+/** A stored send time as the field's UTC value, whatever offset it was written with (a self-hosted database may answer in its own time zone). */
+export const utcField = (value: string) => { const at = new Date(value); return Number.isNaN(at.getTime()) ? value.slice(0, 16) : at.toISOString().slice(0, 16) }
 /** What's wrong with a send time, or ''. Campaigns schedule up to a year ahead, single emails up to 30 days. */
 export function scheduleError(value: string, days = 365) {
   const parsed = parseUtc(value)

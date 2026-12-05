@@ -111,7 +111,7 @@ async function templateIssues(runtime: Runtime, node: string, step: FlowSendStep
   }
   const unsendable = sendRefusals(p.subject, rendered).map(why => contextual(at(node, 'template'), node, 'TEMPLATE_CONTENT_INVALID', `Template ${copy.templateId} cannot be sent: ${why} Fix it and publish it again.`));
   if (unsendable.length) return unsendable;
-  // Campaigns never fill in preview text, so a placeholder there is the template's to fix: binding it would not help.
+  // Flows never fill in preview text, so a placeholder there is the template's to fix: binding it would not help.
   const preview = placeholderKeys({ subject: p.previewText ?? '' }, {}).map(name =>
     contextual(at(node, 'template'), node, 'TEMPLATE_CONTENT_INVALID', `Preview text is not personalised: remove {{${name}}} from this template's preview text.`));
   // email is always the person's address; every other placeholder must be one of the step's variables.

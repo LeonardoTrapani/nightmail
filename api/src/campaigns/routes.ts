@@ -23,7 +23,7 @@ import { withBoundedRead } from '../core/read-bounds.js';
 import { rampLines } from '../standing-model.js';
 import { CampaignCreate, Campaign, keyed, draftRegion, draftSender, draftAudience, emptyCounts, campaignReplay, CampaignQuery, CampaignSummary, pageBinding, campaignWhere, READ_LIMIT, findCampaign, LARGE_READ_RESERVE_THRESHOLD, STATS_NOTE, CampaignStats, CampaignContentGuide, loadCampaignBlocks, CampaignPreview, AudienceCounts, CampaignPreviewImage, CampaignState, CampaignUpdate, scope, CampaignArchive, now, Removed, screenBytes, SCREEN, TestCampaign, Receipt, unsubscribePlaceholder, CAMPAIGN_POSTAL_NOTE, CAMPAIGN_SCREEN_NOTE, CAMPAIGN_CAPTURE_NOTE, CampaignSend, CampaignQueued, CampaignSchedule, CampaignCanceled, type CampaignChange, sendingOnly, controlCampaign, pausing, sharedConnection } from '../sending/schemas.js';
 import { statsDue, storedStats, queueCampaignsStats, listedStats, queueCampaignStats, campaignStats } from './stats.js';
-import { assertBlockContent, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignMessage, admitCampaignTest } from './views.js';
+import { assertBlockContent, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignTimes, campaignMessage, admitCampaignTest } from './views.js';
 import { linkAttachments, attachmentRows, bytesDigest } from '../sending/mime.js';
 import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayScreenAtAccept, prepareFrontDoor } from '../sending/front-door.js';
 import { campaignThrough, unknownSenderField } from '../senders/gate.js';
@@ -45,7 +45,7 @@ export function registerCampaigns(app: App) {
       return { ...row!, counts: emptyCounts() };
     }, { replayed: campaignReplay(a) });
     const sendEstimate = (await sendEstimates(c.env, c.env.db, a, [result])).get(result.id) ?? null;
-    return c.json(Campaign.parse({ ...result, archivedAt: result.archivedAt ?? null, url: campaignUrl(c.env, result), delivery: null, sendEstimate }), 201);
+    return c.json(Campaign.parse({ ...campaignTimes(result), url: campaignUrl(c.env, result), delivery: null, sendEstimate }), 201);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/campaigns', operationId: 'listCampaigns', description: `Returns bounded campaign metadata summaries. Fetch an individual campaign for its full editable draft; list drafts omit bodies, defaults, attachments and audience exclusions. Dashboard list counts may be cached for up to 60 seconds; API credentials get exact list counts. getCampaign may reuse counts for up to ${CAMPAIGN_PROGRESS_CACHE_SECONDS} seconds ${CAMPAIGN_PROGRESS_SCOPE}. A newsletter's issues are the campaigns to its list: filter with listId.`, tags: ['Campaigns'], security, request: { query: CampaignQuery }, responses: { 200: response(page(CampaignSummary)), ...errors } }), async c => {
     const a = actor(c), q = c.req.valid('query'), binding = await pageBinding(a, 'campaigns', q), cursor = readCursor(q.cursor, binding);
@@ -166,7 +166,7 @@ export function registerCampaigns(app: App) {
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/campaigns/{id}/state', operationId: 'getCampaignState', description: 'Compact authenticated state for draft sync polling; fetch the full campaign with getCampaign when state changes. Compare all returned fields, not only revision: archive and delivery changes need not increment the draft revision. Omits draft content and delivery counts.', tags: ['Campaigns'], security, request: { params: IdParams }, responses: { 200: response(CampaignState), ...errors } }), async c => {
     const [row] = await c.env.db.select(campaignStateColumns).from(campaigns).where(campaignWhere(actor(c), c.req.valid('param').id)).limit(1);
-    return c.json(CampaignState.parse(row ?? notFound('Campaign')), 200);
+    return c.json(CampaignState.parse(row ? campaignTimes(row) : notFound('Campaign')), 200);
   });
   app.openapi(createRoute({ method: 'patch', path: '/v1/campaigns/{id}', operationId: 'updateCampaign', description: 'Replace the whole draft at the current revision. Read the campaign first: html is block HTML that people may have edited in the dashboard composer, so send the complete updated html rather than a fragment. Rejected content names the unsupported tag or attribute. A failed campaign becomes a draft again.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(CampaignUpdate) }, responses: { 200: response(Campaign), ...errors } }), async c => {
     const a = actor(c, 'send'); const input = c.req.valid('json'); const campaignId = c.req.valid('param').id;
@@ -218,7 +218,7 @@ export function registerCampaigns(app: App) {
     const result = await claimedSend(sendCall(c), a, input, async () => {
       const { row, footer } = await campaignWithFooter(c.env, a, campaignId);
       if (row.archivedAt) throw new ApiError(409, 'CAMPAIGN_ARCHIVED', 'Restore this campaign before sending a test.');
-      const message = await campaignMessage(c.env, row.draft, { id: 'test-recipient', email: input.to, properties: input.data }, true, null);
+      const message = await campaignMessage(c.env, { ...row.draft, previewMerged: true }, { id: 'test-recipient', email: input.to, properties: input.data }, true, null);
       // The test goes through the sender its From domain is assigned to, or the one the caller names (senders/gate.ts).
       await campaignThrough(c, c.env.db, a, row.draft.from, input.senderId);
       await admitCampaignTest(c.env, a, input.to);

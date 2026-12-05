@@ -2,7 +2,7 @@ import { cachedDashboardRead } from '../auth/dashboard-cache.js';
 import { talliesEnabled } from '../sending/tallies.js';
 import type { z } from '@hono/zod-openapi';
 import { sql, getTableColumns, and, inArray } from 'drizzle-orm';
-import { AudienceSpec } from '../core/http.js';
+import { AudienceSpec, isoTime } from '../core/http.js';
 import type { Actor, Runtime, DbExecutor, Ctx } from '../core/types.js';
 import { senderDomainAllowed } from '../core/access.js';
 import { redactCapabilityText, ApiError, logError, schemaIssues, platformMessage, wrapModuleLoad, notFound, denied, describeApiFailure, apiFailureBody } from '../core/errors.js';
@@ -40,6 +40,9 @@ export const campaignStateColumns = {
   id: campaigns.id, revision: campaigns.revision, updatedAt: campaigns.updatedAt,
   state: campaigns.state, scheduledAt: campaigns.scheduledAt, archivedAt: campaigns.archivedAt,
 };
+/** A campaign's times as the API returns them (ISO 8601, UTC), whatever time zone the database session reads them in. */
+export const campaignTimes = <T extends { updatedAt: string; scheduledAt: string | null; archivedAt: string | null; createdAt?: string }>(row: T): T =>
+  ({ ...row, updatedAt: isoTime(row.updatedAt)!, scheduledAt: isoTime(row.scheduledAt), archivedAt: isoTime(row.archivedAt), ...row.createdAt === undefined ? {} : { createdAt: isoTime(row.createdAt)! } });
 // Project the bounded list draft in PostgreSQL, before driver JSON parsing or application allocation.
 const { draft: _draft, stats: _stats, ...campaignRowColumns } = getTableColumns(campaigns);
 export const campaignSummaryColumns = {
@@ -102,7 +105,7 @@ export async function campaignViews<T extends CampaignRow>(runtime: Runtime, a: 
   return rows.map(row => {
     const counts = emptyCounts();
     for (const item of grouped) if (item.campaignId === row.id) { counts.byStatus[item.status] = Number(item.count); counts.total += Number(item.count); }
-    return { ...row, url: campaignUrl(runtime, row), counts, delivery: deliveryView(row, lag, stopped.get(row.id)), ...estimates ? { sendEstimate: estimates.get(row.id) ?? null } : {} };
+    return { ...campaignTimes(row), url: campaignUrl(runtime, row), counts, delivery: deliveryView(row, lag, stopped.get(row.id)), ...estimates ? { sendEstimate: estimates.get(row.id) ?? null } : {} };
   });
 }
 /**
@@ -403,13 +406,15 @@ export async function campaignMessage(runtime: Runtime, draft: CampaignDraft, co
     const values = { ...draft.defaults, ...Object.fromEntries(Object.entries(contact.properties).filter(([, value]) => value !== null && value !== undefined)), email: contact.email, ...(contact.name ? { name: contact.name } : {}) };
     rendered ??= await renderCampaignContent(runtime, draft);
     const parse = rendered.html && (!templateValidated || draft.previewText) ? await loadParse5() : undefined;
-    const parsed = SendInput.safeParse({ from: draft.from, fromName: draft.fromName, to: contact.email, replyTo: draft.replyTo, region: test ? campaignSendRegion(runtime,draft) : draft.region, kind: test ? 'transactional' : 'marketing', subject: interpolate(draft.subject, values, false, templateValidated), html: withPreheader(interpolate(rendered.html, values, true, templateValidated, parse), draft.previewText, parse, version), text: interpolate(rendered.text, values, false, templateValidated), attachments: draft.attachments, tracking: test ? false : draft.tracking });
+    // Preview text is plain text like the subject; withPreheader escapes it into the hidden preheader.
+    const previewText = draft.previewMerged ? interpolate(draft.previewText, values, false, templateValidated) : draft.previewText;
+    const parsed = SendInput.safeParse({ from: draft.from, fromName: draft.fromName, to: contact.email, replyTo: draft.replyTo, region: test ? campaignSendRegion(runtime,draft) : draft.region, kind: test ? 'transactional' : 'marketing', subject: interpolate(draft.subject, values, false, templateValidated), html: withPreheader(interpolate(rendered.html, values, true, templateValidated, parse), previewText, parse, version), text: interpolate(rendered.text, values, false, templateValidated), attachments: draft.attachments, tracking: test ? false : draft.tracking });
     if (!parsed.success) {
       const fields = [...new Set(parsed.error.issues.map(issue => issue.path.join('.') || 'content'))].join(', ');
       throw new ApiError(422, 'CAMPAIGN_RECIPIENT_INVALID', `Recipient or rendered message is invalid (${fields}).`);
     }
     const snapshot = await prepare(parsed.data, rows, htmlValidated);
-    if (draft.previewText !== undefined) snapshot.previewText = draft.previewText;
+    if (previewText !== undefined) snapshot.previewText = previewText;
     return snapshot;
   } catch (error) {
     // Add only a contact identifier to known local validation failures; never rewrite database/provider errors.

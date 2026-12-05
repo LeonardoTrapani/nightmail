@@ -25089,6 +25089,25 @@ describe('Private attachment assets and campaign revisions', () => {
     ok(await http('POST', `/v1/campaigns/${withFallback.id}/test`, key.secret, { to: address() }), 202);
   });
 
+  test('campaign preview text fills in its placeholders for each recipient, in a test and a send, as the subject does', async t => {
+    const key = await keyFixture(t);
+    const list = await resource(t, key.secret, '/v1/lists', { name: unique('preview-list') });
+    const named = await resource(t, key.secret, '/v1/contacts', { email: address(), properties: { firstName: 'Ana <b>' } });
+    const plain = await resource(t, key.secret, '/v1/contacts', { email: address() });
+    for (const contact of [named, plain]) ok(await consent(key.secret, contact.id, 'subscribed'));
+    ok(await http('POST', `/v1/lists/${list.id}/members`, key.secret, { contactIds: [named.id, plain.id] }));
+    // The only placeholder is in the preview text: the copies still differ by recipient.
+    const campaign = await campaignFixture(t, key.secret, { listId: list.id }, { subject: 'News', html: '<p>Visible body</p>', previewText: 'For {{firstName}} & co' });
+    const preheader = async (id: string) => /data-bane-preview="true"[^>]*>([^<]*)<\/div>/.exec(ok(await http('GET', `/v1/emails/${id}/content`, key.secret)).html)?.[1];
+    const tested = ok(await http('POST', `/v1/campaigns/${campaign.id}/test`, key.secret, { to: address(), data: { firstName: 'Sample' } }), 202);
+    assert.equal(await preheader(tested.id), 'For Sample &amp; co');
+    ok(await http('POST', `/v1/campaigns/${campaign.id}/send`, key.secret, { revision: campaign.revision }), 202);
+    await poll(`/v1/campaigns/${campaign.id}`, key.secret, row => row.state === 'done' && row.counts.byStatus.delivered === 2);
+    const sent = page(await http('GET', `/v1/emails?campaignId=${campaign.id}`, key.secret));
+    assert.deepEqual(Object.fromEntries(await Promise.all(sent.map(async (m: Json) => [m.to[0], await preheader(m.id)]))),
+      { [named.email]: 'For Ana &lt;b&gt; &amp; co', [plain.email]: 'For there &amp; co' }, 'Each copy gets its own value, else the fallback, escaped.');
+  });
+
   test('a template may use placeholders: a campaign made from it copies them and personalizes each copy', async t => {
     const key = await keyFixture(t);
     const template = await resource(t, key.secret, '/v1/templates', { name: unique('placeholder-template') });
@@ -25110,6 +25129,21 @@ describe('Private attachment assets and campaign revisions', () => {
 });
 
 describe('Dashboard API capabilities', () => {
+  test('campaign times are UTC ISO 8601 whatever time zone the database session reads them in', async t => {
+    await simulatedSesFixture(t, async ({ db, local }) => {
+      const c = ok(await local('POST', '/v1/campaigns', { name: unique('zone') }), 201), at = new Date(Math.floor(Date.now() / 1000) * 1000 + 3_600_000).toISOString();
+      await db.query('UPDATE sending_campaigns SET scheduled_at=$2, archived_at=now() WHERE id=$1', [c.id, at]);
+      // A self-hosted database whose sessions are not in UTC answers timestamptz text in its own zone.
+      await db.query("SET LOCAL TIME ZONE 'Asia/Kolkata'");
+      assert.match((await db.query('SELECT scheduled_at::text AS s FROM sending_campaigns WHERE id=$1', [c.id])).rows[0].s, /\+05:30$/);
+      const listed = ok(await local('GET', '/v1/campaigns?archived=true')).data.find((row: Json) => row.id === c.id);
+      for (const view of [ok(await local('GET', `/v1/campaigns/${c.id}`)), ok(await local('GET', `/v1/campaigns/${c.id}/state`)), listed]) {
+        assert.equal(view.scheduledAt, at);
+        for (const key of ['scheduledAt', 'archivedAt', 'updatedAt', 'createdAt'].filter(key => key in view)) assert.match(view[key], /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/, `${key}: ${view[key]}`);
+      }
+    });
+  });
+
   test('campaign state is compact, scoped and tracks draft, archive and delivery changes without sending', async t => {
     const db = await fixtureDatabase(t);
     const key = await keyFixture(t);
@@ -40053,6 +40087,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ['entity', '<p>Sam&#112;le{{suffix}}</p>', { suffix: 'Marker' }],
     ];
     for (const [name, html, values, subject] of cases) await everyCopyScreened(f, name, html, [values], subject ? { subject } : {}, 1);
+    // The preview text is filled in per recipient as it is delivered, so the screen reads the assembled phrase there too.
+    await everyCopyScreened(f, 'preview text', '<p>Your account is ready.</p>', [{ left: 'Sample', right: 'Marker' }], { previewText: '{{left}}{{right}}' }, 1);
     assert.equal(f.delivered.size, 0, 'No assembled copy reached SES.');
   });
   reviewScenario('a common harmful value behind twelve harmless decoys, in any form, is screened in its own copy', async f => {
@@ -45513,6 +45549,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(ok(await http('GET',`/v1/inboxes/${bid}/messages?from=user@xn--mnchen-3ya.de`,tok)).data.map((m:Json)=>m.id),[mIdn]);
     assert.deepEqual(ok(await http('GET',`/v1/inboxes/${bid}/messages?subjectContains=plus`,tok)).data.map((m:Json)=>m.id),[mPlus]);
     assert.deepEqual(ok(await http('GET',`/v1/inboxes/${bid}/messages?unread=false`,tok)).data.map((m:Json)=>m.id),[mOld]);
+    // A page's cursor goes back as after or, by its own name, as cursor; two different values are refused, not one silently dropped.
+    const first=ok(await http('GET',`/v1/inboxes/${bid}/messages?limit=2`,tok)),ids=async(query:string)=>ok(await http('GET',`/v1/inboxes/${bid}/messages?limit=2&${query}`,tok)).data.map((m:Json)=>m.id);
+    assert.deepEqual([first.data.map((m:Json)=>m.id),await ids(`cursor=${first.cursor}`),await ids(`after=${first.cursor}`),await ids(`after=${first.cursor}&cursor=${first.cursor}`)],[[mDisp,mPlus],[mMix,mIdn],[mMix,mIdn],[mMix,mIdn]]);
+    error(await http('GET',`/v1/inboxes/${bid}/messages?after=${first.cursor}&cursor=0`,tok),422,'VALIDATION_FAILED');
     // SQL-level verification for quoted local parts, unicode IDN, and group-like display names (never drops true matches).
     for(const raw of ['"john..doe"@example.org','"user@name"@example.org','user@münchen.de','user@例え.jp']){
       const hit=(await a.query("SELECT to_tsvector('simple','Subj Display: '||$1||' body') @@ plainto_tsquery('simple',$1) AS ok",[raw.toLowerCase()])).rows[0].ok;
@@ -54497,8 +54537,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const hook=await confirmedForward('replies',owner);
         await route(biz,['forward:replies'],'replies');
         try{
-          // 1. Not opted in: the API answers as if the feature did not exist, and a forward is unchanged even with its own columns set.
-          error(await local('GET',setting('replies')),404,'NOT_FOUND');error(await local('PUT',setting('replies'),{enabled:true}),404,'NOT_FOUND');
+          // 1. Not opted in: the API says the feature isn't on (not that the endpoint is missing), and a forward is unchanged even with its own columns set.
+          for (const off of [await local('GET',setting('replies')),await local('PUT',setting('replies'),{enabled:true})]) assert.equal(error(off,404,'REPLY_FORWARDING_UNAVAILABLE').message,"Reply forwarding isn't turned on for this workspace.");
           assert.equal((await call('GET','/v1/inbound/overview')).replyForwarding,false);
           await db.query("UPDATE mailbox_webhooks SET relay_replies_enabled=true,relay_replies_status='on' WHERE id=$1",[hook]);
           const before=await take('rtf-off',[biz],customer('rtf-off'),from('ana@example.org'));

@@ -3913,7 +3913,7 @@ export const setDecisionOptIns = <ThrowOnError extends boolean = false>(options:
 /**
  * Read a forward’s reply forwarding
  *
- * Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.
+ * Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.
  */
 export const getEndpointReplyForwarding = <ThrowOnError extends boolean = false>(options: Options<GetEndpointReplyForwardingData, ThrowOnError>): RequestResult<GetEndpointReplyForwardingResponses, GetEndpointReplyForwardingErrors, ThrowOnError> => (options.client ?? client).get<GetEndpointReplyForwardingResponses, GetEndpointReplyForwardingErrors, ThrowOnError>({
     security: [
@@ -3936,7 +3936,7 @@ export const getEndpointReplyForwarding = <ThrowOnError extends boolean = false>
 /**
  * Turn reply forwarding on or off
  *
- * enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.
+ * enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.
  */
 export const setEndpointReplyForwarding = <ThrowOnError extends boolean = false>(options: Options<SetEndpointReplyForwardingData, ThrowOnError>): RequestResult<SetEndpointReplyForwardingResponses, SetEndpointReplyForwardingErrors, ThrowOnError> => (options.client ?? client).put<SetEndpointReplyForwardingResponses, SetEndpointReplyForwardingErrors, ThrowOnError>({
     security: [
@@ -5055,7 +5055,7 @@ export const simulateInboxMessage = <ThrowOnError extends boolean = false>(optio
 /**
  * List or wait for inbox messages
  *
- * Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call. Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
+ * Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
  */
 export const listInboxMessages = <ThrowOnError extends boolean = false>(options: Options<ListInboxMessagesData, ThrowOnError>): RequestResult<ListInboxMessagesResponses, ListInboxMessagesErrors, ThrowOnError> => (options.client ?? client).get<ListInboxMessagesResponses, ListInboxMessagesErrors, ThrowOnError>({
     security: [

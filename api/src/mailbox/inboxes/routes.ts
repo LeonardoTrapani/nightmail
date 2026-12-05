@@ -341,12 +341,18 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   const INBOX_MESSAGES_READ = 5;
   app.openapi(createRoute({
     ...meta, method: 'get', path: messages, operationId: 'listInboxMessages', summary: 'List or wait for inbox messages',
-    description: 'Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call. Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: ' + readLimitNote(INBOX_MESSAGES_READ),
+    description: 'Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: ' + readLimitNote(INBOX_MESSAGES_READ),
     request: { params, query },
     responses: { 200: response(z.object({ data: z.array(Message), cursor: z.string().describe('Pass as after on the next call; unchanged when data is empty.'), hasMore: z.boolean(),
       servedAt: z.string().describe('When this page was read, on the clock storedAt uses: servedAt minus a message’s storedAt is how long it took to reach you after it was stored.') }).openapi('InboxMessagePage')), ...errors },
   }), async c => {
-    const v = access(c, 'read'), q = c.req.valid('query'), { id } = c.req.valid('param');
+    const v = access(c, 'read'), query = c.req.valid('query'), { id } = c.req.valid('param');
+    // cursor is the response's name for the value after takes, so a client may send it back by that name. It is read here,
+    // not declared: MCP already names after as cursor (src/mcp/catalog.ts), and only one of the two may say where the page starts.
+    const after = c.req.query('after'), cursor = c.req.query('cursor');
+    if (cursor !== undefined && !/^\d{1,18}$/.test(cursor)) throw new ApiError(422, 'VALIDATION_FAILED', 'cursor is the cursor from a previous response, as after takes it.', 'cursor');
+    if (cursor !== undefined && after !== undefined && after !== cursor) throw new ApiError(422, 'VALIDATION_FAILED', 'Pass the page cursor as after or as cursor, not two different values.', 'cursor');
+    const q = after === undefined && cursor !== undefined ? { ...query, after: cursor } : query;
     if (q.wait) await reservePolls(c, v.workspaceId, v.keyId, q.wait);
     const addrCap = INBOUND_ADDRESS_PAGE_LIMIT;
     const seqCol = q.folder ? sql`e.uid` : sql`l.inbox_seq`;

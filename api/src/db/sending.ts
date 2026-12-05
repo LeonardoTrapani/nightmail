@@ -66,6 +66,9 @@ export type CampaignDraft = {
   /** Only stored in the launch review: the origin of the links Nightmail adds to its copies (src/domains/link-domains.ts). A
    *  review on the link domain (or from before link hosts) has none: each copy asks when it is made. */
   linkOrigin?: string;
+  /** Set in a launch review (and a campaign test's draft): its preview text's {{placeholders}} are filled in per recipient,
+   *  as its subject's are. A review frozen before they were has none, and its copies keep the preview text as written. */
+  previewMerged?: true;
   name: string; from: string; fromName?: string; previewText?: string; replyTo?: string[]; region: string; subject: string; html?: string;
   attachments: string[]; tracking: boolean; unsubscribePageUrl?: string;
   /** A required notice (src/sending/front-door.ts): to everyone in the audience but the suppressed, without an unsubscribe link. */
