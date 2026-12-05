@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
 import { id } from '../core/http.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
@@ -90,6 +90,20 @@ export function checkTemporaryMailboxRouting(input: { aliases?: string[]; rules?
 export async function checkRuleCapacity(tx:DbExecutor,wid:string,domain:string,except='') {
   if ((await tx.execute(sql`SELECT FROM mailboxes WHERE workspace_id=${wid} AND domain_id=${domain} AND id<>${except} AND expires_at IS NULL AND rules<>'[]'::jsonb ORDER BY created_at,id LIMIT 1 OFFSET 63`)).rowCount)throw new ApiError(409,'MAILBOX_RULE_LIMIT','At most 64 addresses per domain can have wildcard rules.');
 }
+
+type Lease = { kind: 'inbox' | 'address'; expiresAt: string | null; deleteAfter: string | null; retentionMode: string };
+/** No lease and no end: a permanent address, or a persistent inbox. Only these open in a mail app. */
+export const permanentMailbox = (box: Pick<Lease, 'expiresAt' | 'deleteAfter'>) => box.expiresAt === null && box.deleteAfter === null;
+/**
+ * An inbox that only replies, to the people who wrote to it: every expiring or sandbox inbox, whoever asks, and a
+ * persistent one unless the workspace itself is sending (`asWorkspace`: an owner, admin or unrestricted manage key, or
+ * the workspace's own forwarding). An inbox key, a key limited to addresses and an MCP approval never are the workspace.
+ */
+export const replyOnlyInbox = (box: Lease, asWorkspace: boolean) => box.kind === 'inbox' && !(asWorkspace && permanentMailbox(box) && box.retentionMode === 'forever');
+/** The same test for a row read already (workspaceSender is its SQL). */
+export const sendsForWorkspace = (box: Lease & { sendLimits: Partial<SendLimits> }) => permanentMailbox(box) && (box.kind !== 'inbox' || (box.retentionMode === 'forever' && !!box.sendLimits.perDay));
+/** SQL for a mailbox (`b`) the workspace's own mail (a forward, its confirmation request) may be sent from: a permanent address, or a persistent inbox created with sending on. */
+export const workspaceSender = (b: SQL) => sql`(${b}.expires_at IS NULL AND ${b}.delete_after IS NULL AND (${b}.kind<>'inbox' OR (${b}.retention_mode='forever' AND coalesce((${b}.send_limits->>'perDay')::numeric,0)>0)))`;
 
 /** Creates a mailbox with its primary address and aliases. Addresses stay reserved until deletion. */
 export async function createMailbox(tx: DbExecutor, scope: Scope, input: { key?:string|null;domainId: string; domainName: string; address: string; displayName?: string | null; aliases?: string[]; rules?: string[]; metadata?: Record<string, unknown>; origin: 'api' | 'auto'; sendLimits?: Partial<SendLimits>; requireDmarc?: boolean; ttlSeconds?: number }) {

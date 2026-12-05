@@ -4833,7 +4833,7 @@ export const listInboxAppPasswords = <ThrowOnError extends boolean = false>(opti
 /**
  * Create an inbox app password
  *
- * Password shown once; a billable day starts immediately. Grant mail client access to a persistent inbox.
+ * Password shown once. Grants a mail client (IMAP, SMTP) access to a permanent mailbox: a persistent inbox, or a permanent receiving address by its ID. An expiring or sandbox inbox and a temporary address are refused (INBOX_UNAVAILABLE). An address’s first password makes it keep the full copy of each message it receives from then on, as a persistent inbox does: that mail counts toward stored mail and is erased when the address is deleted. Mail it received earlier keeps its 90 days.
  */
 export const createInboxAppPassword = <ThrowOnError extends boolean = false>(options: Options<CreateInboxAppPasswordData, ThrowOnError>): RequestResult<CreateInboxAppPasswordResponses, CreateInboxAppPasswordErrors, ThrowOnError> => (options.client ?? client).post<CreateInboxAppPasswordResponses, CreateInboxAppPasswordErrors, ThrowOnError>({
     security: [
@@ -5538,7 +5538,7 @@ export const listInboundAddresses = <ThrowOnError extends boolean = false>(optio
 /**
  * Create a receivable address
  *
- * Admin only. Mail arrives once the domain is verified and its receiving MX record is active. Hosted, an address on one of your own domains (or a subdomain of one), verified or still being verified, where nothing receives yet turns receiving on at its host, as addReceivingHost does, and the answer’s receiving names the MX record to publish, the host’s status and whether the domain is verified yet; a host whose mail another provider receives today is refused with RECEIVING_HOST_IN_USE and the call that moves it. A refused request creates nothing, and receiving stays as it was. Permanent addresses claim earlier unrouted mail (kept 30 days) for their address or rules; temporary addresses start empty. Expiry stops new delivery and sending without deleting history.
+ * Admin only. Mail arrives once the domain is verified and its receiving MX record is active. Hosted, an address on one of your own domains (or a subdomain of one), verified or still being verified, where nothing receives yet turns receiving on at its host, as addReceivingHost does, and the answer’s receiving names the MX record to publish, the host’s status and whether the domain is verified yet; a host whose mail another provider receives today is refused with RECEIVING_HOST_IN_USE and the call that moves it. A refused request creates nothing, and receiving stays as it was. Permanent addresses claim earlier unrouted mail (kept 30 days) for their address or rules; temporary addresses start empty. Expiry stops new delivery and sending without deleting history. A permanent address opens in a mail app (IMAP, SMTP) with an app password: createInboxAppPassword with its ID.
  *
  * @deprecated
  */
@@ -5565,7 +5565,7 @@ export const createInboundAddress = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * Admin only. Releases this address and removes its per-address state. Stored messages are kept; future mail follows normal routing. Its rule attachments go with it: a two-way rule (split, split-by-meaning) that ran only here is deleted, any other rule stays unattached, and a rule shared with another address keeps running there. If a route delivers to this inbox, pass detach=true to remove it from those routes in the same change.
+ * Admin only. Releases this address and removes its per-address state. Stored messages are kept, except mail kept for a mail app (received after the address got its first app password), which is erased with it as a persistent inbox’s mail is; future mail follows normal routing. Its rule attachments go with it: a two-way rule (split, split-by-meaning) that ran only here is deleted, any other rule stays unattached, and a rule shared with another address keeps running there. If a route delivers to this inbox, pass detach=true to remove it from those routes in the same change.
  *
  * @deprecated
  */
@@ -5611,7 +5611,7 @@ export const getInboundAddress = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Admin only. Only supplied fields change. The address, public sender and expiry are immutable.
+ * Admin only. Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.
  *
  * @deprecated
  */

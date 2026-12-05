@@ -18,7 +18,7 @@ import { approvalField, approvalTie, approvalTies, tiedNextStep, type Tie } from
 import { encrypt, decrypt, encryptWebhookHeaders, postWebhook, webhookHeaderViews, WebhookHeaders, WebhookHeaderViews, webhookSecret, webhookUrl } from './crypto.js';
 import { inboundEventTypes, recordEvents, webhookSecretBinding } from '../mailbox/events.js';
 import { InboundAddressId } from '../mailbox/inbound/threads.js';
-import { createMailbox, htmlToPlain, lockMailboxLane } from '../mailbox/store.js';
+import { createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, sendsForWorkspace, workspaceSender } from '../mailbox/store.js';
 import { automatedFromName, mailAttachmentBytes, mailCopyReservation, safeForwardHtml, sendFromMailbox } from '../mailbox/send.js';
 import { withMemory } from '../core/isolate-memory.js';
 import { AttachmentContentId, AttachmentContentType, blockedExtension, mailAddress } from '../sending/outbound-content.js';
@@ -430,14 +430,19 @@ async function ownSendingDomain(tx: DbExecutor, w: string) {
   return (await tx.execute<{ id: string; name: string }>(sql`SELECT d.id,d.name FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name
     WHERE d.workspace_id=${w} AND ${claimSends()} AND NOT coalesce(dc.identity ? 'builtin',false) ORDER BY dc.sending_state<>'verified',d.created_at LIMIT 1`)).rows[0];
 }
-/** The workspace's permanent addresses (not agent inboxes, not expiring), oldest first, those at a host that receives mail now before any other. */
-const permanentSenders = (tx: DbExecutor, w: string, limit: number) => tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), sql`${mailboxes.kind}<>'inbox' AND ${mailboxes.expiresAt} IS NULL`))
-  .orderBy(sql`(SELECT md.status='active' FROM mailbox_domains md WHERE md.id=${mailboxes.domainId} AND md.workspace_id=${w}) IS NOT TRUE`, mailboxes.createdAt, mailboxes.id).limit(limit);
+/**
+ * The workspace's permanent addresses, then its persistent inboxes that send (nothing expiring), each oldest first, those
+ * at a host that receives mail now before any other. Addresses come first, so a workspace that has one sends from what it
+ * sent from before inboxes could; the built-in domain's inbox (often the oldest mailbox) is taken only when nothing else can.
+ */
+const permanentSenders = (tx: DbExecutor, w: string, limit: number) => tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), workspaceSender(sql`${mailboxes}`)))
+  .orderBy(sql`${mailboxes.kind}='inbox'`, sql`(SELECT md.status='active' FROM mailbox_domains md WHERE md.id=${mailboxes.domainId} AND md.workspace_id=${w}) IS NOT TRUE`, mailboxes.createdAt, mailboxes.id).limit(limit);
 /**
  * The permanent address a forward's confirmation request to `to` is sent from: `from`, else the workspace's oldest that
  * can send it (one at a host that receives mail now before any other; the built-in domain stops sending once a domain
- * of the workspace's own is verified, and may send only to members). An agent inbox only replies and an expiring address
- * may be gone, so neither sends it; a `from` the built-in domain can't send from is refused by the send, as any email
+ * of the workspace's own is verified, and may send only to members). A persistent inbox created with sending on is one
+ * of them. An expiring inbox only replies, an expiring address may be gone and an inbox created with sending off never
+ * sends, so none of those sends it; a `from` the built-in domain can't send from is refused by the send, as any email
  * from it is. Refused here (FORWARD_SENDER_REQUIRED), the answer names an address to create and the exact calls
  * (error.details[0].suggestedFrom; the dashboard offers to create it in one click), or, with none that could ask, what
  * to do first (error.details[0].reason: domain_not_receiving with the domain and its ID, builtin_members_only, or
@@ -448,7 +453,7 @@ async function senderBox(runtime: Runtime, tx: DbExecutor, w: string, to: string
   let box: typeof mailboxes.$inferSelect | undefined, none = false;
   if (from) {
     [box] = await tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), sql`(${mailboxes.id}=${from} OR ${mailboxes.id}=(SELECT mailbox_id FROM mailbox_addresses WHERE workspace_id=${w} AND address=${from.toLowerCase()}))`));
-    if (box && box.kind !== 'inbox' && !box.expiresAt) return box;
+    if (box && sendsForWorkspace(box)) return box;
   } else {
     const boxes = await permanentSenders(tx, w, 20);
     for (const candidate of boxes) { const why = await cannotAsk(runtime, tx, w, candidate.address, to); if (!why) return candidate; refused.add(why); }
@@ -461,8 +466,8 @@ async function senderBox(runtime: Runtime, tx: DbExecutor, w: string, to: string
   const own = !suggested.address && runtime.config.multiTenant && !refused.has('BUILTIN_DOMAIN_RECIPIENT') ? await ownSendingDomain(tx, w) : undefined;
   const reason = suggested.address ? null : own ? 'domain_not_receiving' : refused.has('BUILTIN_DOMAIN_RECIPIENT') ? 'builtin_members_only' : 'no_receiving_domain';
   const why = from ? (!box ? `${from} isn’t one of this workspace’s addresses.`
-      : box.kind === 'inbox' ? `${box.address} is an agent inbox, which only replies, so it can’t send the confirmation request.`
-      : `${box.address} expires, so it can’t send the confirmation request.`)
+      : !permanentMailbox(box) ? (box.kind === 'inbox' ? `${box.address} is an expiring inbox, which only replies, so it can’t send the confirmation request.` : `${box.address} expires, so it can’t send the confirmation request.`)
+      : `${box.address} is an inbox created with sending off, so it can’t send the confirmation request.`)
     : none ? 'Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and this workspace has none yet.'
     : `Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and none of them can send it to ${to}.`;
   const fix = suggested.address ? ` Create one with POST /v1/inbound/addresses and {"address":"${suggested.address}"}, then send this again with "from":"${suggested.address}".`
@@ -501,6 +506,8 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   // The HTML's second link is the address itself, for a reader whose client won't follow the button.
   const { html } = renderNotice({ subject, lines: [asked, held], action: { label: 'Review the request', url }, secondary: { label: url, url }, why: `The link works for 24 hours. ${unknown}` }, c.env.config.publicUrl);
   await sendFromMailbox(c.env, tx, {
+    // The workspace's own request, from a sender senderBox chose (store.ts workspaceSender).
+    asWorkspace: true,
     actor: c.get('actor'), scope: { workspaceId: w }, mailbox: box, from: box.address, fromName, to: [address], cc: [], bcc: [], replyTo: [],
     subject, html,
     text: `${asked}\n\n${held}\n\nTo allow or decline, open this link within 24 hours:\n${url}\n\n${unknown}\n`,
@@ -1037,14 +1044,17 @@ export async function forwardAttachments(runtime: Runtime, w: string, m: Receive
   return { files, left };
 }
 /**
- * The forward's sender: the permanent receiving address the mail was sent to (or its plus base), else the one that
- * asked the recipient to confirm, else the workspace's oldest permanent receiving address. A route can forward mail
+ * The forward's sender: the permanent receiving address (or persistent inbox that sends, store.ts workspaceSender) the
+ * mail was sent to (or its plus base), else the one that asked the recipient to confirm, else the workspace's oldest.
+ * Its callers send with asWorkspace. A route can forward mail
  * for a pattern, a catch-all or an address without an inbox of its own, which has no address to send from.
  */
 export async function forwardSender(tx: DbExecutor, w: string, recipient: string, requestFrom: string | null) {
   const candidates = sql.param([recipient, plusBase(recipient), ...(requestFrom ? [requestFrom] : [])]);
   const [box] = await tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), sql`${mailboxes.id}=(SELECT a.mailbox_id FROM mailbox_addresses a JOIN mailboxes b ON b.id=a.mailbox_id AND b.workspace_id=a.workspace_id
-    WHERE a.workspace_id=${w} AND a.address=ANY(${candidates}::text[]) AND b.kind<>'inbox' AND b.expires_at IS NULL ORDER BY array_position(${candidates}::text[],a.address) LIMIT 1)`));
+    WHERE a.workspace_id=${w} AND a.address=ANY(${candidates}::text[]) AND ${workspaceSender(sql`b`)}
+      -- An inbox only when it is the one that asked the recipient to confirm: that request passed the built-in domain's limits for this recipient.
+      AND (b.kind<>'inbox' OR a.address=${requestFrom}::text) ORDER BY array_position(${candidates}::text[],a.address) LIMIT 1)`));
   if (box) return box;
   // Otherwise its oldest permanent address, as the confirmation request came from one (forwarding doesn't ask again).
   const [oldest] = await permanentSenders(tx, w, 1);
@@ -1130,6 +1140,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       const ancestors = await replies.inboxAncestors(tx, w, address, [...snapshot.references, ...wire(m.inReplyTo) ? [m.inReplyTo!] : []]);
       const quiet = 'color:#666;font-size:12px', label = box.address === business ? box.displayName || business.split('@')[0]! : business.split('@')[0]!;
       const sent = await sendFromMailbox(runtime, tx, {
+        asWorkspace: true,
         actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send'], domains: [] },
         scope: { workspaceId: w }, mailbox: box, from: business,
         fromName: `${sender} via ${label.replace(/[\x00-\x1f@<>\x7f]/g, ' ').slice(0, 80)}`,
@@ -1145,6 +1156,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,thread_id) VALUES(${copyId},${w},${endpointId},${sent.message.sendingEmailId},${address},${business},${JSON.stringify(snapshot)}::jsonb,${m.threadId})`);
     } else {
     const sent = await sendFromMailbox(runtime, tx, {
+      asWorkspace: true,
       actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send'], domains: [] },
       scope: { workspaceId: w }, mailbox: box, from: box.address,
       fromName: `${sender} via ${(box.displayName || box.address.split('@')[0]!).replace(/[\x00-\x1f@<>\x7f]/g, ' ').slice(0, 80)}`,

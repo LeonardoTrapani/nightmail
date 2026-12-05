@@ -19,7 +19,7 @@ import { mailAttachments, mailboxAddresses, mailboxDomains, mailboxes, mailboxMe
 import { recordEvents, mailboxEventCtes } from './events.js';
 import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
 import { readableMailboxKey } from './setup.js';
-import { attachToMailboxes, htmlToPlain, messageIdList, normalizeSubject, sesMessageId, snippetOf, type Scope } from './store.js';
+import { attachToMailboxes, htmlToPlain, messageIdList, normalizeSubject, permanentMailbox, replyOnlyInbox, sesMessageId, snippetOf, type Scope } from './store.js';
 import type { SendRequest } from '../sending/schemas.js';
 import { decodeBase64, displayNameAllowed, MAX_JSON_ATTACHMENT_BYTES, mib, validateAttachment } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
@@ -197,6 +197,13 @@ export type OutgoingMessage = {
   subject: string; text?: string; html?: string; attachments: ResolvedAttachment[];
   fromName?: string; region?: string; tracking?: boolean; screen?: boolean;
   threadId?: string; inReplyTo: string | null; references: string[]; autoSubmitted?: 'auto-generated' | 'auto-replied'; headers: { name: string; value: string }[];
+  /**
+   * The workspace itself is sending (store.ts replyOnlyInbox): an owner, admin or unrestricted manage key, or the
+   * workspace's own forwarding. Only then may a persistent inbox start a thread or write to someone who never wrote to
+   * it. Unset, the default, an inbox only replies to its authors: every caller acting for an inbox key, a key limited
+   * to addresses, an MCP approval or an agent leaves it unset.
+   */
+  asWorkspace?: boolean;
   /** Nightmail-authored mail carrying a single-use capability (fwd_…). Every workspace-visible copy withholds it; only the sent message has it. */
   sealed?: boolean;
   /** replyToInboundThread only: the received message this answers, for a built-in domain's reply to its sender. */
@@ -261,6 +268,9 @@ export async function automatedFromName(tx: DbExecutor, w: string, box: { addres
   return [own, shownName(workspace), from.split('@')[1]!.slice(0, 200)].find(name => name && !name.includes('"') && displayNameAllowed(name))!;
 }
 
+/** EPHEMERAL_REPLY_ONLY: an expiring inbox never starts a thread; a persistent one does only for the workspace itself. */
+export const replyOnlyRefusal = (box: { expiresAt: string | null; deleteAfter: string | null }) => new ApiError(422, 'EPHEMERAL_REPLY_ONLY', permanentMailbox(box)
+  ? 'This credential can only reply from this inbox. A workspace owner or admin, or an unrestricted manage key, can start a thread from it.' : 'An ephemeral inbox cannot start a thread.');
 /** Queues an email from a mailbox through the sending pipeline and stores it in the conversation. Runs inside the caller's transaction. */
 export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message: OutgoingMessage) {
   const recipients = [...message.to, ...message.cc, ...message.bcc];
@@ -280,14 +290,18 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   if (!current) throw new ApiError(404, 'NOT_FOUND', 'Mailbox was not found.');
   message = { ...message, mailbox: current };
   if (current.expiresAt && Date.parse(current.expiresAt) <= Date.now()) throw new ApiError(409, 'MAILBOX_EXPIRED', 'This temporary mailbox is no longer accepting new sends.');
+  // Decided on the row locked here, never the caller's earlier read: an inbox that ended or changed since stays refused.
   if(current.kind==='inbox'&&!message.protocolArchive){
-    if(!message.threadId)throw new ApiError(422,'EPHEMERAL_REPLY_ONLY','An ephemeral inbox cannot start a thread.');
+    const replyOnly=replyOnlyInbox(current,message.asWorkspace===true);
+    if(replyOnly&&!message.threadId)throw replyOnlyRefusal(current);
     if(!current.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: it was created without send: {"enabled": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.');
-    if(!recipients.every(r=>locked.replyAuthors?.includes(r.toLowerCase())))throw new ApiError(403,'RECIPIENT_NOT_ALLOWED','Replies may go only to authors in this inbox and thread.');
+    if(replyOnly&&!recipients.every(r=>locked.replyAuthors?.includes(r.toLowerCase())))throw new ApiError(403,'RECIPIENT_NOT_ALLOWED','Replies may go only to authors in this inbox and thread.');
   }
   await enforceLimits(tx, message);
-  // Shared-pool archives follow the hosted mail store; inbox archives use R2 whenever it is bound.
-  const lifecycle=current.kind!=='inbox'?'default':current.expiresAt?'ephemeral':'kept';
+  // Shared-pool archives follow the hosted mail store; inbox archives use R2 whenever it is bound. An address a mail app
+  // opens (retention forever, migration 632) keeps its sent mail as a persistent inbox does: its Sent folder has bodies.
+  const lifecycle=current.kind==='inbox'?(current.expiresAt?'ephemeral':'kept'):current.retentionMode==='forever'&&permanentMailbox(current)?'kept':'default';
+  const archived=lifecycle!=='default';
   const hostedSentBucket=hostedMailBucket(runtime,lifecycle);
   const bucket=runtime.config.multiTenant ? sql`(SELECT CASE c.kind WHEN 'shared' THEN ${hostedSentBucket ? sql`${hostedSentBucket}::text` : sql`p.inbound_bucket`} ELSE r.bucket END FROM provider_connections c
       LEFT JOIN provider_pool_regions p ON p.region=c.region AND p.aws_account_id=c.aws_account_id
@@ -332,7 +346,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   await tx.update(mailThreads).set({ messageCount: sql`${mailThreads.messageCount} + 1`, lastMessageAt: sql`greatest(${mailThreads.lastMessageAt}, ${now}::timestamptz)` }).where(eq(mailThreads.id, threadId));
   const address = (value: string): MailAddress => ({ name: null, address: value });
   const [row] = await tx.insert(mailMessages).values({
-    lifecycle,rawBucket:!stored?null:message.protocolArchive?.bucket??(current.kind==='inbox'?domain.bucket:null),...(message.protocolArchive?{messageId:message.protocolArchive.clientId,...stored?{rawKey:message.protocolArchive.key,sizeBytes:message.protocolArchive.bytes,mime:message.protocolArchive.mime}:{}}:{}),
+    lifecycle,rawBucket:!stored?null:message.protocolArchive?.bucket??(archived?domain.bucket:null),...(message.protocolArchive?{messageId:message.protocolArchive.clientId,...stored?{rawKey:message.protocolArchive.key,sizeBytes:message.protocolArchive.bytes,mime:message.protocolArchive.mime}:{}}:{}),
     id: messageRowId, ...message.scope, direction: 'outbound', threadId, region: domain.region, domainId: domain.id, sendingEmailId: emailId, senderMailboxId: message.mailbox.id,
     inReplyTo: message.inReplyTo, references: message.references, subject: message.subject, fromAddress: message.from, fromName,
     to: message.to.map(address), cc: message.cc.map(address), bcc: message.bcc.map(address), replyTo: message.replyTo.map(address), envelopeFrom: message.from, envelopeTo: recipients,
@@ -344,7 +358,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
     await tx.insert(attachmentLinks).values(files.map(f=>({...message.scope,attachmentId:f.sourceId,ownerType:'mailbox' as const,ownerId:f.id})));
   }
   if(stored)await attachToMailboxes(tx, message.scope, row!, [message.mailbox.id]);
-  if(stored&&current.kind==='inbox'&&(!message.protocolArchive||files.length))await tx.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload) VALUES(${'archive:'+messageRowId},'mail.archiveSent',${message.scope.workspaceId},jsonb_build_object('messageId',${messageRowId}::text))`);
+  if(stored&&archived&&(!message.protocolArchive||files.length))await tx.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload) VALUES(${'archive:'+messageRowId},'mail.archiveSent',${message.scope.workspaceId},jsonb_build_object('messageId',${messageRowId}::text))`);
   const queued = await recordEvents(tx, message.scope.workspaceId, [{ type: 'message.queued', mailboxId: message.mailbox.id, threadId, messageId: row!.id, data: { to: message.to, subject: message.subject, emailId } }]);
   return { message: row!, runnable: queued };
 }
@@ -379,12 +393,15 @@ export async function queueTrackedMailboxSend(runtime: Runtime, tx: DbExecutor, 
   if (!runtime.config.multiTenant && !owned.has(input.from.toLowerCase())) await assertRegisteredSender(tx, scope, target.region, input.from, 'from');
   const { inReplyTo, references, rest } = splitThreadingHeaders(input.headers ?? []);
   const { message, runnable } = await sendFromMailbox(runtime, tx, {
+    // sendEmail admits replyAddressId only with manage on all domains (sending/routes.ts): the workspace, unless an approval or an agent holds the key.
+    asWorkspace: actor.permissions.includes('manage') && !actor.domains.length && actor.role !== 'member' && !actor.grantId && !actor.agentSetup,
     mailbox, actor, scope, from: input.from.toLowerCase(), fromName: input.fromName, to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo,
     region: input.region, tracking: input.tracking, screen: input.screen, subject: input.subject, text: input.text, html: input.html,
     attachments: files, inReplyTo, references, headers: rest,
   });
   if (runnable) {actor.wakeJobs = Math.max(actor.wakeJobs ?? 0, runnable);actor.wakeJobPool='webhook';}
-  return { id: message.sendingEmailId!, status: 'queued' as const, simulated: isSimulatedSes(runtime), mailboxMessageId: message.id, threadId: message.threadId };
+  // archived: the mailbox keeps its sent mail whole (a persistent inbox, an address a mail app opens), so the caller writes the Sent copy now.
+  return { id: message.sendingEmailId!, status: 'queued' as const, simulated: isSimulatedSes(runtime), mailboxMessageId: message.id, threadId: message.threadId, archived: message.lifecycle !== 'default' };
 }
 
 /** Reply recipients: Reply-To (or From) of an inbound message; the original recipients of an outbound one. */

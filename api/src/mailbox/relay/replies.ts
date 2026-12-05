@@ -234,7 +234,7 @@ async function sendNotice(runtime: Runtime, tx: DbExecutor, w: string, forward: 
   const note = renderNotice({ subject: `Not sent: ${subject || '(no subject)'}`.slice(0, 200), lines: [noticeText(reason, reply.recipient, business), 'Nobody on that email received your reply. You can still write to them from your own address.'],
     why: `Sent because you replied to an email forwarded to you from ${business || box.address}.` }, runtime.config.publicUrl);
   await sendFromMailbox(runtime, tx, {
-    actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address, fromName,
+    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address, fromName,
     to: [reply.recipient], cc: [], bcc: [], replyTo: [], subject: note.subject, text: note.text, html: note.html, screen: true,
     inReplyTo: reply.reply_message_id, references: reply.reply_message_id ? [reply.reply_message_id] : [], autoSubmitted: 'auto-replied',
     headers: [await loopMark(runtime, w, 'notice:' + reply.message_id), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
@@ -273,7 +273,7 @@ async function relay(runtime: Runtime, tx: DbExecutor, w: string, forward: Forwa
   // Only IDs the other side has seen: the email being answered and its own chain. Copy IDs stay in the recipient's inbox.
   const parent = copy.snapshot.messageId, references = [...copy.snapshot.references, ...parent ? [parent] : []];
   const sent = await sendFromMailbox(runtime, tx, {
-    actor: { workspaceId: w, keyId: 'relay:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: business,
+    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: business,
     fromName: box.address === business && box.displayName ? box.displayName : business.split('@')[0]!,
     to: to.to, cc: to.cc, bcc: [], replyTo: [], subject: (m.subject || '(no subject)').slice(0, 998), text: text || '(No plain text)', ...rich && rich.length <= 500_000 ? { html: rich } : {},
     screen: true, threadId: thread, inReplyTo: parent, references, headers: [], attachments: files.files,
@@ -298,7 +298,7 @@ async function completeTest(runtime: Runtime, tx: DbExecutor, w: string, forward
   const note = renderNotice({ subject: `Replies are on for ${business}`, lines: [`Your reply arrived. From now on, email forwarded to ${reply.recipient} comes from the address it was sent to, such as ${business}, and your Reply or Reply all goes out from that address to everyone on the email you answer.`],
     why: `Sent because you replied to the test email from ${business}.` }, runtime.config.publicUrl);
   await sendFromMailbox(runtime, tx, {
-    actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address, fromName,
+    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + forward.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from: box.address, fromName,
     to: [reply.recipient], cc: [], bcc: [], replyTo: [], subject: note.subject, text: note.text, html: note.html, screen: true,
     inReplyTo: reply.reply_message_id, references: reply.reply_message_id ? [reply.reply_message_id] : [], autoSubmitted: 'auto-replied',
     headers: [await loopMark(runtime, w, 'test:' + reply.message_id), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],

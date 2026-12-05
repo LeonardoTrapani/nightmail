@@ -74,7 +74,11 @@ export async function previewPage(rt: Runtime, workspace: string, rows: Row[], w
         continue;
       }
       if (!r.key || !r.bucket || !r.size) continue;
-      const {bytes,complete}=await objectProjection(rt,workspace,r),raw=bytes.toString('base64');
+      // A stored copy that is gone (a default message past its 90 days, in an address a mail app opened later) leaves
+      // its own UID out; the rest of the page is still answered.
+      const read=await objectProjection(rt,workspace,r).catch((error:unknown)=>{if(error instanceof ApiError&&error.code==='MISSING_BODY')return null;throw error;});
+      if(!read)continue;
+      const {bytes,complete}=read,raw=bytes.toString('base64');
       items.push({uid:r.uid,raw,complete});
       if(bytes.length<=CACHE_BYTES)fill.push({mid:r.mid,key:r.key,prefix:raw,complete});
     }

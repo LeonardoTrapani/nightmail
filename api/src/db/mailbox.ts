@@ -70,6 +70,8 @@ export const mailboxes = pgTable('mailboxes', {
   requireDmarc: boolean('require_dmarc').notNull().default(false),
   expiresAt: ts('expires_at'),
   kind: text('kind').$type<'inbox' | 'address'>().notNull().default('address'), deleteAfter: ts('delete_after'),
+  /** forever: its mail's raw is kept until deleted (a persistent inbox, or an address a mail app opens). ephemeral: an expiring inbox. */
+  retentionMode: text('retention_mode').$type<'default' | 'forever' | 'ephemeral'>().notNull().default('default'),
   createdAt: ts('created_at').notNull().defaultNow(), updatedAt: ts('updated_at').notNull().defaultNow(),
 }, t => [index('mailboxes_page').on(t.workspaceId, t.id), index('mailboxes_domain').on(t.workspaceId, t.domainId), index('mailboxes_inbox_page').on(t.workspaceId, t.id).where(sql`${t.kind} = 'inbox'`)]);
 

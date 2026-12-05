@@ -83,7 +83,7 @@ async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row) {
     `When your reply arrives, email forwarded to you comes from the address it was sent to, such as ${from}, and your Reply or Reply all goes out from that address to everyone on the email you answer.`,
   ], why: 'If you didn’t ask for this, ignore this email: nothing changes.' }, c.env.config.publicUrl);
   const sent = await sendFromMailbox(c.env, tx, {
-    actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from, fromName: await automatedFromName(tx, w, box, from),
+    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from, fromName: await automatedFromName(tx, w, box, from),
     to: [recipient], cc: [], bcc: [], replyTo: [], subject, text, html, screen: true,
     inReplyTo: null, references: [copyId], autoSubmitted: 'auto-generated', headers: [await loopMark(c.env, w, 'test:' + copyId), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
   });

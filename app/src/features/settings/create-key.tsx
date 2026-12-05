@@ -108,6 +108,22 @@ function InboxChoice({ name, query, value, onChange, disabled, error, none }: { 
   </fieldset>
 }
 
+/** Which mailbox a mail app opens: every permanent address and persistent inbox, a radio list for the reason InboxChoice
+ *  is one. With none, its place is the link to Mail routing, where New address makes one. */
+function MailboxChoice({ name, options, value, onChange, disabled, error, onLeave }: { name: string; options: ReturnType<typeof useAddressOptions>; value: string; onChange: (id: string) => void; disabled: boolean; error?: string; onLeave: () => void }) {
+  return <fieldset className="settings-key-domains" disabled={disabled} aria-describedby={error ? `${name}-error` : undefined}>
+    <legend className="ui-field__label">Address</legend>
+    {options.isPending && !options.isError ? <p className="muted" role="status">Loading addresses…</p> : !options.items.length && !options.isError ? <div className="keys-form-note"><Link to="/receiving" onClick={onLeave}>Create an address</Link></div>
+      : <div className="settings-key-domain-options">{options.items.map(box => <label key={box.id} className="keys-choice">
+        <input type="radio" name={name} value={box.id} checked={value === box.id} onChange={() => onChange(box.id)} />
+        <span>{box.displayName ? <>{box.displayName} · </> : null}<PrivateAddress value={box.address} /></span>
+      </label>)}</div>}
+    {options.isError && <div className="stack"><MutationError error={options.error} /><Button onClick={() => void options.refetch()}>Retry loading addresses</Button></div>}
+    {options.hasMore && !options.isError && <Button variant="ghost" loading={options.loadingMore} onClick={options.loadMore}>Load more addresses</Button>}
+    {error && <p id={`${name}-error`} className="ui-field__error" role="alert">{error}</p>}
+  </fieldset>
+}
+
 export const chooseAddress = 'Choose an address, or Every address.'
 const tooManyDomains = 'Select up to 50 domains.'
 /** Which receiving addresses a key reaches, or every one, for Create key, Edit key and an SMTP login. It searches and
@@ -380,19 +396,19 @@ export function EditKeyDialog({ apiKey, onClose, returnFocus }: { apiKey: ApiKey
 
 function AppPasswordForm({ open, onOpenChange, onPending, onCreated }: FormProps) {
   const create = useApiMutation((api, input: AppPasswordInput) => api.credentials.createAppPassword(input), undefined, false, invalidate.appPasswords)
-  const inboxes = useInboxOptions('app-password-options', { type: 'persistent' }, open)
+  const mailboxes = useAddressOptions({ enabled: open, permanent: true })
   const [inboxId, setInboxId] = useState('')
   const [name, setName] = useState('')
   const [protocols, setProtocols] = useState<AppPasswordProtocol[]>(['imap', 'smtp'])
   const [errors, setErrors] = useState<Record<string, string>>({})
   const pending = create.isPending
   useEffect(() => onPending(pending), [pending, onPending])
-  const chosen = inboxId || activeInboxes(inboxes)[0]?.id || ''
+  const chosen = inboxId || mailboxes.items[0]?.id || ''
   const toggle = (protocol: AppPasswordProtocol, checked: boolean) => { setErrors(current => ({ ...current, protocols: '' })); setProtocols(current => checked ? [...new Set([...current, protocol])] : current.filter(item => item !== protocol)) }
   async function submit(event: FormEvent) {
     event.preventDefault()
     const next: Record<string, string> = {}
-    if (!chosen) next.inboxId = 'Choose a persistent inbox.'
+    if (!chosen) next.inboxId = 'Choose an address.'
     if (!name.trim()) next.name = 'Enter a name, such as the mail app it’s for.'
     if (!protocols.length) next.protocols = 'Choose IMAP, SMTP or both.'
     setErrors(next)
@@ -400,18 +416,17 @@ function AppPasswordForm({ open, onOpenChange, onPending, onCreated }: FormProps
     try {
       const result = await create.mutateAsync({ inboxId: chosen, name: name.trim(), protocols })
       onOpenChange(false)
-      const inbox = activeInboxes(inboxes).find(box => box.id === chosen)
+      const inbox = mailboxes.items.find(box => box.id === chosen)
       onCreated({ secret: result.password, title: 'App password created',
-        mail: { username: inbox ? <PrivateAddress value={inbox.address} /> : 'The inbox address', imap: protocols.includes('imap'), smtp: protocols.includes('smtp') } })
+        mail: { username: inbox ? <PrivateAddress value={inbox.address} /> : 'The address', imap: protocols.includes('imap'), smtp: protocols.includes('smtp') } })
     } catch { /* Shown in the form. */ }
   }
   const protocolError = errors.protocols || fieldError(create.error, 'protocols')
   return <>
     <form id="create-app-password" className="stack" onSubmit={submit} noValidate>
       <MutationError error={create.error} />
-      {/* A mail app opens only an inbox that keeps its mail; those are made over the API, so its place links the guide. */}
-      <InboxChoice name="app-password-inbox" query={inboxes} value={chosen} onChange={setInboxId} disabled={pending} error={errors.inboxId}
-        none={<Link to="/docs/inboxes" onClick={() => onOpenChange(false)}>Create a persistent inbox</Link>} />
+      {/* A mail app opens any permanent address (Mail routing, New address) or persistent inbox. */}
+      <MailboxChoice name="app-password-inbox" options={mailboxes} value={chosen} onChange={setInboxId} disabled={pending} error={errors.inboxId} onLeave={() => onOpenChange(false)} />
       <Field label="Name" htmlFor="app-password-name" error={errors.name || fieldError(create.error, 'name')}><Input id="app-password-name" value={name} maxLength={100} onChange={event => setName(event.target.value)} autoFocus required disabled={pending} placeholder="Apple Mail" autoComplete="off" /></Field>
       <fieldset className="keys-purpose" disabled={pending}>
         <legend className="ui-field__label">What the mail app can do</legend>

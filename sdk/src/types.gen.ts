@@ -5500,6 +5500,9 @@ export type Inbox = {
          * @deprecated
          */
         perDay: number;
+        /**
+         * An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox created with send.enabled.
+         */
         replyOnly: true;
     };
     usage: {
@@ -26396,6 +26399,10 @@ export type ListInboundAddressesData = {
          * address: receiving addresses only; inbox: agent inboxes only. Default: both.
          */
         kind?: 'address' | 'inbox';
+        /**
+         * true: only permanent addresses and persistent inboxes, the ones a mail app can open with an app password (createInboxAppPassword).
+         */
+        permanent?: 'true';
         q?: string;
         cursor?: string;
         limit?: number;

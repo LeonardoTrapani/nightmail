@@ -11,14 +11,14 @@ const MAX_BULK_PAGES = 10
  * Loads 100 addresses per page (never looping 10 pages automatically), supports server-side search via ?q=,
  * and keeps previous results on screen while typing.
  */
-export function useAddressOptions({ enabled = true, search = '', kind }: { enabled?: boolean; search?: string; kind?: 'address' | 'inbox' } = {}) {
+export function useAddressOptions({ enabled = true, search = '', kind, permanent = false }: { enabled?: boolean; search?: string; kind?: 'address' | 'inbox'; permanent?: boolean } = {}) {
   const api = useApi()
   const q = search.trim()
   const query = useInfiniteQuery({
-    queryKey: ['nightmail', 'inbound-addresses', 'options', kind ?? 'all', q],
+    queryKey: ['nightmail', 'inbound-addresses', 'options', kind ?? 'all', permanent ? 'permanent' : 'any', q],
     enabled,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam, signal }) => api.inbound.addresses({ kind, search: q || undefined, cursor: pageParam }, signal),
+    queryFn: ({ pageParam, signal }) => api.inbound.addresses({ kind, permanent: permanent || undefined, search: q || undefined, cursor: pageParam }, signal),
     getNextPageParam: last => last.nextCursor ?? undefined,
     placeholderData: previous => previous,
     staleTime: 60_000,

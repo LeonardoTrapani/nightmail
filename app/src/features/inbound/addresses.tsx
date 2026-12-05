@@ -192,7 +192,7 @@ function AddressDetail({ id }: { id: string }) {
   const [building, setBuilding] = useState(false)
   const input = edited ?? (current ? formOf(current) : null)
   // Only a failed first load replaces the page: a later refetch that fails keeps the Settings form and its edits.
-  if (gone) return <><PageHeader title="Address" backTo="/receiving" /><EmptyState title="This address no longer exists" description="Its mail stays in Logs." action={<ButtonLink to="/receiving">Back to addresses</ButtonLink>} /></>
+  if (gone) return <><PageHeader title="Address" backTo="/receiving" /><EmptyState title="This address no longer exists" description="Its mail stays in Logs, except mail kept for a mail app." action={<ButtonLink to="/receiving">Back to addresses</ButtonLink>} /></>
   if (address.error && !current) return <><PageHeader title="Address" backTo="/receiving" /><ErrorState error={address.error} onRetry={() => void address.refetch()} /></>
   const base = input?.base
   const dirty = !!base && !!input && (input.displayName.trim() !== (base.displayName ?? '') || !sameList(input.aliases.list, base.aliases) || !!input.aliases.draft.trim())
@@ -244,6 +244,6 @@ function AddressDetail({ id }: { id: string }) {
         </form>}
         <div className="addr-danger"><Button variant="danger" loading={checking} onClick={() => void askDelete()}>Delete address</Button></div>
       </div>}
-    <ConfirmDialog open={confirmDelete} onOpenChange={setConfirmDelete} title="Delete this address?" description={<>Its mail stays in Logs. New mail to it and its aliases follows the domain’s catch-all.{delivering.length > 0 && <> {delivering.length === 1 ? 'The route for ' : 'Routes for '}{delivering.slice(0, 3).map((match, i) => <span key={match}>{i > 0 && (i === Math.min(delivering.length, 3) - 1 && delivering.length <= 3 ? ' and ' : ', ')}<PrivateAddress value={match} /></span>)}{delivering.length > 3 && ` and ${number(delivering.length - 3)} more`} {delivering.length === 1 ? 'delivers' : 'deliver'} here too: deleting takes it out of {delivering.length === 1 ? 'that route' : 'them'}, and a route left with no destination only keeps its mail.</>}</>} confirmLabel="Delete address" danger pending={remove.isPending} onConfirm={deleteAddress} />
+    <ConfirmDialog open={confirmDelete} onOpenChange={setConfirmDelete} title="Delete this address?" description={<>Its mail stays in Logs, except mail kept for a mail app, which is erased. New mail to it and its aliases follows the domain’s catch-all.{delivering.length > 0 && <> {delivering.length === 1 ? 'The route for ' : 'Routes for '}{delivering.slice(0, 3).map((match, i) => <span key={match}>{i > 0 && (i === Math.min(delivering.length, 3) - 1 && delivering.length <= 3 ? ' and ' : ', ')}<PrivateAddress value={match} /></span>)}{delivering.length > 3 && ` and ${number(delivering.length - 3)} more`} {delivering.length === 1 ? 'delivers' : 'deliver'} here too: deleting takes it out of {delivering.length === 1 ? 'that route' : 'them'}, and a route left with no destination only keeps its mail.</>}</>} confirmLabel="Delete address" danger pending={remove.isPending} onConfirm={deleteAddress} />
   </div>
 }

@@ -34124,9 +34124,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         assert.deepEqual((await db.query("SELECT to_addresses,cc_addresses,bcc_addresses,snapshot->>'kind' AS kind FROM sending_emails WHERE workspace_id=$1 AND created_at>now()-interval '1 hour'",[wid])).rows,[{to_addresses:['someone@sender.example'],cc_addresses:[],bcc_addresses:[],kind:'transactional'}]);
         await nextDay();
         assert.match(await refusedFor(answer(first),'already_answered'),/already answered once/);
-        // A sender that didn't pass authentication: an agent inbox already refuses it; an address now refuses it too (a
-        // forged From must not make the built-in domain mail a victim).
-        error(await answer(await fresh({verified:false})),403,'RECIPIENT_NOT_ALLOWED');
+        // A sender that didn't pass authentication is refused by the built-in domain itself, from its inbox answered by the
+        // workspace as from an address (a forged From must not make the built-in domain mail a victim). An inbox key is
+        // refused before that, as an inbox: RECIPIENT_NOT_ALLOWED (agent inbox contracts).
+        assert.match(await refusedFor(answer(await fresh({verified:false})),'unverified'),/didn’t pass authentication/);
         assert.match(await refusedFor(answer(await fresh({verified:false,address:true})),'unverified'),/didn’t pass authentication/);
         // Only the sender: another recipient, a cc, or a Reply-To at another domain is refused.
         assert.match(await refusedFor(answer(await fresh({address:true}),{to:['someone-else@sender.example']}),'not_sender'),/only to the address that sent/);
@@ -48388,14 +48389,124 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await request('GET',`${root}/${other.id}/folders`,token),404);
         ok(await request('DELETE',base,token),202);await db.query('SELECT inbox_retention_batch(25)');
       });
-      const sharedMail=await deliver('two-inboxes',[box.address,other.address]);
+      await t.test('a permanent address opens in a mail app as it is: its first app password keeps its mail from then on, and its folders, UIDs and counts stay',async()=>{
+        const {principal}=await import('./src/protocol/gateway.js'),migration=await readFile(new URL('./migrations/632_permanent_mailboxes.sql',import.meta.url),'utf8');
+        const a=ok(await local('POST','/v1/inbound/addresses',{address:'mailapp@'+host,displayName:'Mail app'}),201),base=`${root}/${a.id}`;
+        const row=async()=>(await db.query('SELECT kind,retention_mode FROM mailboxes WHERE id=$1',[a.id])).rows[0];
+        const signsIn=async(protocol:'imap'|'smtp')=>(await runtime.db.execute(principal(runtime,protocol,sql`b.id=${a.id}`))).rows.length;
+        assert.deepEqual(await row(),{kind:'address',retention_mode:'default'});
+        // Before any mail app: received mail in every state a mailbox keeps, and a sent message.
+        const got=(id:string)=>deliver(id,[a.address],false,true,id,false,{dmarcVerdict:{status:'PASS'}});
+        const unread=await got('app-unread'),seen=await got('app-seen'),junk=await got('app-junk'),filed=await got('app-filed'),binned=await got('app-binned');
+        assert.equal(new Set([unread,seen,junk,filed,binned].map(m=>m.thread_id)).size,5);
+        const patch=(m:Json,change:Json)=>local('PATCH',`/v1/inbound/threads/${m.thread_id}`,{addressId:a.id,...change});
+        ok(await patch(seen,{read:true}));ok(await patch(junk,{spam:true}));ok(await patch(filed,{archived:true}));ok(await patch(binned,{trashed:true}));
+        const send=(subject:string)=>local('POST','/v1/inbound/threads',{addressId:a.id,to:['fresh@example.net'],subject,text:'Test'},'live',{'idempotency-key':unique('idem')});
+        const early=ok(await send('Before'),202);
+        const state=async()=>({
+          folders:(await db.query('SELECT role,uid_next::int,total::int,unseen::int FROM inbox_folders WHERE inbox_id=$1 ORDER BY role',[a.id])).rows,
+          entries:(await db.query('SELECT role,uid::int,message_id FROM inbox_entries WHERE inbox_id=$1 ORDER BY role,uid',[a.id])).rows,
+          counts:(await db.query('SELECT messages::int,unread::int,held::int FROM inbox_state WHERE inbox_id=$1',[a.id])).rows[0]});
+        const where=(s:Json)=>Object.fromEntries(s.entries.map((e:Json)=>[e.message_id,e.role]));
+        // Each folder's counters agree with its entries, and the mailbox's with its messages.
+        const consistent=async(s:Json)=>{
+          const {rows:unseen}=await db.query('SELECT e.role,count(*) FILTER (WHERE NOT l.read)::int AS n FROM inbox_entries e JOIN mailbox_messages l ON l.mailbox_id=e.inbox_id AND l.message_id=e.message_id WHERE e.inbox_id=$1 GROUP BY 1',[a.id]);
+          for(const f of s.folders){
+            const mine=s.entries.filter((e:Json)=>e.role===f.role);
+            assert.equal(f.total,mine.length,f.role+' total');assert.ok(f.uid_next>Math.max(0,...mine.map((e:Json)=>e.uid)),f.role+' uid_next');
+            assert.equal(f.unseen,unseen.find((r:Json)=>r.role===f.role)?.n??0,f.role+' unseen');
+          }
+          const {rows:[n]}=await db.query('SELECT count(*)::int AS messages,count(*) FILTER (WHERE NOT read AND held_reason IS NULL)::int AS unread FROM mailbox_messages WHERE mailbox_id=$1',[a.id]);
+          assert.deepEqual({messages:s.counts.messages,unread:s.counts.unread},n);
+        };
+        const before=await state();await consistent(before);
+        assert.deepEqual(where(before),{[unread.id]:'inbox',[seen.id]:'inbox',[junk.id]:'junk',[filed.id]:'archive',[binned.id]:'trash',[early.id]:'sent'});
+        assert.deepEqual(before.folders.map((f:Json)=>f.role),['archive','drafts','inbox','junk','sent','trash']);
+        // The migration moves no row: an address has had its folders and counters since it became an inbox. Run again, nothing changes.
+        await db.query(migration);await db.query(migration);
+        assert.deepEqual(await state(),before);assert.deepEqual(await row(),{kind:'address',retention_mode:'default'});assert.equal(await signsIn('imap'),0);
+        // The picker's list: permanent addresses and persistent inboxes, and nothing with a lease, which no mail app opens.
+        const lease=ok(await local('POST','/v1/inbound/addresses',{address:'lease-app@'+host,ttlSeconds:600}),201),persistent=ok(await local('POST',root,{type:'persistent',localPart:'kept-app'}),201),sandbox=ok(await local('POST',root,{type:'sandbox'}),201);
+        const listed=ok(await local('GET','/v1/inbound/addresses?permanent=true&limit=100')).data.map((r:Json)=>r.id);
+        assert.ok(listed.includes(a.id)&&listed.includes(persistent.id));
+        for(const id of [lease.id,sandbox.id,box.id,other.id])assert.ok(!listed.includes(id),id);
+        for(const id of [lease.id,sandbox.id,other.id])error(await local('POST',`${root}/${id}/app-passwords`,{name:'No',protocols:['imap']}),409,'INBOX_UNAVAILABLE');
+        assert.equal((await db.query('SELECT retention_mode FROM mailboxes WHERE id=$1',[lease.id])).rows[0].retention_mode,'default');
+        // Its first app password, from an administrator only: IMAP and SMTP sign in, and nothing it holds moved.
+        error(await request('POST',base+'/app-passwords',provision,{name:'Agent',protocols:['imap']}),403);
+        const issued=ok(await local('POST',base+'/app-passwords',{name:'Laptop',protocols:['imap','smtp']}),201);assert.ok(issued.password);
+        assert.deepEqual(await row(),{kind:'address',retention_mode:'forever'});assert.deepEqual(await state(),before);
+        assert.deepEqual([await signsIn('imap'),await signsIn('smtp')],[1,1]);
+        assert.equal((await db.query('SELECT inbox_lock_visible($1,$2,true) AS ok',[wid,a.id])).rows[0].ok,true);
+        assert.deepEqual(ok(await local('GET',`/v1/app-passwords?inboxId=${a.id}`)).data.map((p:Json)=>[p.id,p.inboxAddress]),[[issued.id,a.address]]);
+        // From now on its mail is kept whole, received and sent, and filed after what was there.
+        const later=await got('app-later');assert.equal(later.lifecycle,'kept');assert.equal(later.raw_key,`k/${wid}/${later.id}.eml`);
+        const after=ok(await send('After'),202),sent=(await db.query('SELECT lifecycle,raw_key,size_bytes FROM mail_messages WHERE id=$1',[after.id])).rows[0];
+        assert.equal(sent.lifecycle,'kept');assert.ok(sent.raw_key);assert.equal(s3mail.get(sent.raw_key)!.length,sent.size_bytes);
+        const now=await state();await consistent(now);
+        assert.deepEqual(where(now),{...where(before),[later.id]:'inbox',[after.id]:'sent'});
+        assert.deepEqual(now.entries.filter((e:Json)=>where(before)[e.message_id]),before.entries,'earlier mail keeps its folders and UIDs');
+        const uid=(s:Json,id:string)=>s.entries.find((e:Json)=>e.message_id===id).uid,next=(s:Json,role:string)=>s.folders.find((f:Json)=>f.role===role).uid_next;
+        assert.equal(uid(now,later.id),next(before,'inbox'));assert.equal(uid(now,after.id),next(before,'sent'));
+        // A mail app reads kept mail and mail still inside its 90 days. A message with no stored copy (sent before the
+        // password) answers 404 MISSING_BODY, which the gateway tells the app; never a 500.
+        const gatewayKey=randomUUID(),gateway=async(rpc:Json)=>{
+          const raw=JSON.stringify(rpc),ts=String(Math.floor(Date.now()/1000)),h=(s:string)=>createHash('sha256').update(s).digest('hex'),scope=h(issued.id),digest=h(raw),path='/internal/v1/mail';
+          return app.fetch(new Request('http://127.0.0.1'+path,{method:'POST',body:raw,headers:{'x-bane-content':digest,'x-bane-timestamp':ts,'x-bane-scope':scope,'x-bane-signature':createHmac('sha256',gatewayKey).update(['POST',path,ts,digest,scope].join('\n')).digest('hex')}}),{...runtime,config:{...runtime.config,mailGatewayToken:gatewayKey}});
+        };
+        const body=(folder:string,id:string)=>gateway({op:'body',kid:issued.id,folder,uid:uid(now,id)});
+        const fetched=await body('inbox',later.id);assert.equal(fetched.status,200);assert.match(Buffer.from(await fetched.arrayBuffer()).toString(),/app-later/);
+        assert.equal((await body('inbox',unread.id)).status,200);assert.equal((await body('sent',after.id)).status,200);
+        const absent=await body('sent',early.id);assert.equal(absent.status,404);assert.equal((await absent.json() as Json).error.code,'MISSING_BODY');
+        // Deleting it erases the mail kept for the mail app, as a persistent inbox's is, and keeps the rest as before.
+        ok(await local('DELETE','/v1/inbound/addresses/'+a.id));assert.equal(await signsIn('imap'),0);
+        await db.query('SELECT mail_gc_batch(1000)');
+        assert.deepEqual((await db.query('SELECT id FROM mail_messages WHERE id=ANY($1)',[[unread.id,early.id,later.id,after.id]])).rows.map((r:Json)=>r.id).sort(),[unread.id,early.id].sort());
+      });
+      await t.test('a persistent inbox sends for the workspace as an address does; an expiring inbox and an inbox key still only reply',async()=>{
+        const {forwardSender}=await import('./src/webhooks/endpoints.js');
+        const idem=()=>({'idempotency-key':unique('idem')}),start=(bid:string)=>({addressId:bid,to:['new@example.net'],subject:'Start',text:'Test'});
+        const p=ok(await local('POST',root,{type:'persistent',localPart:'unified',send:{enabled:true},credential:{name:'agent',permissions:['read','modify','send']}}),201),token=p.credential.secret;
+        const scoped=ok(await local('POST','/v1/api-keys',{name:'Inbox agent',access:{type:'inbox',inboxId:p.id,mail:['read','send']}}),201).secret;
+        const lease=ok(await create({send:{enabled:true,perDay:20}}),201),quiet=ok(await local('POST',root,{type:'persistent',localPart:'quiet'}),201);
+        // The workspace starts a thread from it, filed in Sent.
+        const first=ok(await local('POST','/v1/inbound/threads',start(p.id),'live',idem()),202);
+        assert.deepEqual(ok(await local('GET',`${root}/${p.id}/messages?folder=sent`)).data.map((m:Json)=>m.id),[first.id]);
+        const tracked=(bid:string)=>local('POST','/v1/emails/send',{from:p.address,to:'new@example.net',subject:'Tracked',text:'Test',replyAddressId:bid});
+        ok(await tracked(p.id),202);
+        // Its own keys only reply, and only to people who wrote to it.
+        for(const key of [token,scoped])error(await request('POST','/v1/inbound/threads',key,start(p.id),idem()),422,'EPHEMERAL_REPLY_ONLY');
+        const mail=await deliver('unified-in',[p.address],false,true,'unified-in',false,{dmarcVerdict:{status:'PASS'}}),replyPath=`/v1/inbound/threads/${mail.thread_id}/reply`;
+        const reply=(to:string)=>({addressId:p.id,replyToMessageId:mail.id,to:[to],text:'Test'});
+        for(const key of [token,scoped])error(await request('POST',replyPath,key,reply('outsider@example.net'),idem()),403,'RECIPIENT_NOT_ALLOWED');
+        ok(await request('POST',replyPath,token,reply('fixture@example.net'),idem()),202);
+        ok(await local('POST',replyPath,reply('outsider@example.net'),'live',idem()),202);
+        // An expiring inbox is as it was, whoever asks; so is an inbox created with sending off.
+        error(await local('POST','/v1/inbound/threads',start(lease.id),'live',idem()),422,'EPHEMERAL_REPLY_ONLY');
+        error(await local('POST','/v1/inbound/threads',start(quiet.id),'live',idem()),403,'EPHEMERAL_SEND_DISABLED');
+        error(await local('POST',`${root}/${lease.id}/app-passwords`,{name:'No',protocols:['imap']}),409,'INBOX_UNAVAILABLE');
+        // It takes an address's edits, except its sending; an expiring inbox takes none.
+        const edited=ok(await local('PATCH','/v1/inbound/addresses/'+p.id,{displayName:'Unified',aliases:['unified-alias@'+host],metadata:{team:'support'}}));
+        assert.deepEqual([edited.displayName,edited.aliases,edited.metadata],['Unified',['unified-alias@'+host],{team:'support'}]);
+        assert.equal(error(await local('PATCH','/v1/inbound/addresses/'+p.id,{sendLimits:{perDay:5}}),409,'MANAGED_INBOX').field,'sendLimits');
+        error(await local('PATCH','/v1/inbound/addresses/'+lease.id,{displayName:'No'}),409,'MANAGED_INBOX');
+        // Forwarding sends from it when it is the one that asked the recipient; never from a lease or an inbox that doesn't send.
+        assert.equal((await forwardSender(runtime.db,wid,p.address,p.address)).id,p.id);
+        assert.notEqual((await forwardSender(runtime.db,wid,p.address,null)).id,p.id);
+        for(const inbox of [lease,quiet])assert.notEqual((await forwardSender(runtime.db,wid,inbox.address,inbox.address)).id,inbox.id);
+        const forward=(name:string,from:string)=>local('POST','/v1/endpoints',{type:'forward',name,address:'team@outside.example',from});
+        assert.match(error(await forward('lease-forward',lease.address),422,'FORWARD_SENDER_REQUIRED').message,/is an expiring inbox, which only replies/);
+        assert.match(error(await forward('quiet-forward',quiet.address),422,'FORWARD_SENDER_REQUIRED').message,/created with sending off/);
+        const asked=ok(await forward('unified-forward',p.address),201);
+        assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE id=$1',[asked.id])).rows[0].request_from,p.address);
+      });      const sharedMail=await deliver('two-inboxes',[box.address,other.address]);
       await t.test('review H1: generated addresses cannot shadow existing routing; retirement is admin-releasable',async()=>{
         error(await create({localPart:'role'}),403,'PERMISSION_DENIED');error(await local('POST',root,{localPart:'postmaster'}),409,'ADDRESS_RESERVED');
         const team=ok(await local('POST','/v1/inbound/addresses',{address:'team@'+host,rules:['lease*@'+host]}),201);
         const pick=await db.query('SELECT create_ephemeral_inbox($1) AS r',[{wid,admin:false,manageAddress:false,actor:'synthetic',hosted:false,input:{type:'ephemeral',ttlSeconds:60,graceHours:1},locals:['leased']}]);assert.equal(pick.rows[0].r.error,'ADDRESS_TAKEN');
         // A name already taken: the refusal says what holds it and the call that frees it (an agent turning a receiving
         // address into an inbox created the inbox a second after its delete was refused, and was told only "already in use").
-        assert.equal(error(await local('POST',root,{localPart:'team'}),409,'ADDRESS_TAKEN').message,`team@${host} is already the receiving address ${team.id}. To make it an inbox, delete that address first (DELETE /v1/inbound/addresses/${team.id}?detach=true also takes it out of the routes that deliver to it), then create the inbox. Or omit localPart for a random address.`);
+        assert.equal(error(await local('POST',root,{localPart:'team'}),409,'ADDRESS_TAKEN').message,`team@${host} is already the receiving address ${team.id}. A permanent address opens in a mail app as it is: create its app password with POST /v1/inboxes/${team.id}/app-passwords. To replace it with an inbox, delete it first (DELETE /v1/inbound/addresses/${team.id}?detach=true also takes it out of the routes that deliver to it), then create the inbox. Or omit localPart for a random address.`);
         const named=ok(await local('POST',root,{localPart:'leased'}),201);
         assert.equal(error(await local('POST',root,{localPart:'leased'}),409,'ADDRESS_TAKEN').message,`leased@${host} is already the agent inbox ${named.id}: use it (GET /v1/inboxes/${named.id}). Or omit localPart for a random address.`);
         ok(await local('DELETE',`${root}/${named.id}`),202);

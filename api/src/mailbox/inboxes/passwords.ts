@@ -6,6 +6,7 @@ import { actorMailAccess, agentCredentialRefusal, lasting } from '../../core/acc
 import { ApiError, denied, errors, fullAccessRefusal, type Required } from '../../core/errors.js';
 import { id, isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, MailboxAccess } from '../../core/types.js';
+import { inboxStoreReady } from '../objects.js';
 
 export function passwordDigest(pepper: string, value: string) {
   return createHmac('sha256', hkdfSync('sha256', pepper, '', 'bane:protocol-password:v1', 32))
@@ -38,7 +39,7 @@ export function registerInboxPasswords(app: App, access: (c: Ctx) => MailboxAcce
       path: base,
       operationId: 'createInboxAppPassword',
       summary: 'Create an inbox app password',
-      description: 'Password shown once; a billable day starts immediately. Grant mail client access to a persistent inbox.',
+      description: 'Password shown once. Grants a mail client (IMAP, SMTP) access to a permanent mailbox: a persistent inbox, or a permanent receiving address by its ID. An expiring or sandbox inbox and a temporary address are refused (INBOX_UNAVAILABLE). An address’s first password makes it keep the full copy of each message it receives from then on, as a persistent inbox does: that mail counts toward stored mail and is erased when the address is deleted. Mail it received earlier keeps its 90 days.',
       request: {
         params,
         body: json(
@@ -66,16 +67,25 @@ export function registerInboxPasswords(app: App, access: (c: Ctx) => MailboxAcce
         protocols = [...new Set(q.protocols)];
       const actor = c.get('actor');
       const grant = actor?.grantId ?? null;
-      const { rows } = await c.env.db.execute<{ created: string }>(
-        sql`WITH allowed AS (UPDATE inbox_state s SET protocol_passwords=protocol_passwords+1 FROM mailboxes b WHERE b.id=s.inbox_id AND b.workspace_id=${wid} AND b.id=${bid} AND b.kind='inbox' AND b.retention_mode='forever' AND b.delete_after IS NULL AND inbox_lock_visible(b.workspace_id,b.id,true) AND protocol_passwords<20 RETURNING s.inbox_id), issued AS (INSERT INTO inbox_app_passwords(id,inbox_id,name,hash,protocols) SELECT ${kid},inbox_id,${q.name},${hash},${sql.param(protocols)}::text[] FROM allowed RETURNING id,created_at), bound AS (INSERT INTO mail_grant_objects SELECT ${grant}::text,${wid},'protocol',id FROM issued WHERE ${grant}::text IS NOT NULL),
+      // Hosted, kept mail goes to the inbox store, as createInbox requires of a persistent inbox.
+      if (!inboxStoreReady(c.env)) throw new ApiError(503, 'INBOXES_UNAVAILABLE', 'Mail app access is not enabled on this deployment yet.');
+      // A permanent address keeps its mail from its first password on (migration 632 inbox_keep_for_mail_apps), in the
+      // transaction that issues it: refused or rolled back, the address stays as it was.
+      const { rows } = await c.env.db.transaction(async tx => {
+        const { rows: [kept] } = await tx.execute<{ state: 'ready' | 'policy' | 'unavailable' }>(sql`SELECT inbox_keep_for_mail_apps(${wid},${bid},${c.env.config.multiTenant}) AS state`);
+        if (kept?.state === 'policy') throw new ApiError(409, 'BYO_KEPT_POLICY_REQUIRED', 'Update the BYO receiving stack to kept-v1 and have the installation operator verify the binding before opening an address in a mail app.');
+        const issued = await tx.execute<{ created: string }>(
+        sql`WITH allowed AS (UPDATE inbox_state s SET protocol_passwords=protocol_passwords+1 FROM mailboxes b WHERE b.id=s.inbox_id AND b.workspace_id=${wid} AND b.id=${bid} AND b.retention_mode='forever' AND b.expires_at IS NULL AND b.delete_after IS NULL AND inbox_lock_visible(b.workspace_id,b.id,true) AND protocol_passwords<20 RETURNING s.inbox_id), issued AS (INSERT INTO inbox_app_passwords(id,inbox_id,name,hash,protocols) SELECT ${kid},inbox_id,${q.name},${hash},${sql.param(protocols)}::text[] FROM allowed RETURNING id,created_at), bound AS (INSERT INTO mail_grant_objects SELECT ${grant}::text,${wid},'protocol',id FROM issued WHERE ${grant}::text IS NOT NULL),
           audit AS (${auditInsert(auditContext(c), { action: 'app_password.create', workspaceId: wid, target: { type: 'app_password', id: sql`issued.id` }, after: { name: q.name, inboxId: bid, protocols } }, { from: sql`issued` })}) SELECT created_at::text AS created FROM issued`,
-      );
-      if (!rows.length)
-        throw new ApiError(
-          409,
-          'INBOX_UNAVAILABLE',
-          'Choose an active persistent inbox with fewer than 20 app passwords.',
         );
+        if (!issued.rows.length)
+          throw new ApiError(
+            409,
+            'INBOX_UNAVAILABLE',
+            'Choose a permanent address or a persistent inbox with fewer than 20 app passwords. An expiring or sandbox inbox and a temporary address can’t open in a mail app.',
+          );
+        return issued;
+      });
       c.header('Cache-Control', 'no-store');
       return c.json({ id: kid, name: q.name, protocols, password, createdAt: rows[0]!.created }, 201);
     },

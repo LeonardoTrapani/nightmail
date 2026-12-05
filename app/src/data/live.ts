@@ -483,7 +483,7 @@ export function createLiveApi(scope?: RequestScope): Api {
       message: (id, messageId, signal) => call<InboxMessageDetail>(`/inboxes/${idPath(id)}/messages/${idPath(messageId)}?extract=codes,links`, 'GET', undefined, signal),
     },
     inbound: {
-      addresses: async (input, signal) => { const query = new URLSearchParams({ limit: '100', ...(input.kind ? { kind: input.kind } : {}), ...(input.search ? { q: input.search } : {}), ...(input.cursor ? { cursor: input.cursor } : {}) }); const result = await inboundCall<{ data: InboundAddress[]; nextCursor: string | null }>(`/addresses?${query}`, 'GET', undefined, signal); return Object.assign(result.data, { nextCursor: result.nextCursor }) },
+      addresses: async (input, signal) => { const query = new URLSearchParams({ limit: '100', ...(input.kind ? { kind: input.kind } : {}), ...(input.permanent ? { permanent: 'true' } : {}), ...(input.search ? { q: input.search } : {}), ...(input.cursor ? { cursor: input.cursor } : {}) }); const result = await inboundCall<{ data: InboundAddress[]; nextCursor: string | null }>(`/addresses?${query}`, 'GET', undefined, signal); return Object.assign(result.data, { nextCursor: result.nextCursor }) },
       address: (id, signal) => inboundCall<InboundAddress>(`/addresses/${idPath(id)}`, 'GET', undefined, signal),
       createAddress: (input, signal) => inboundCall<InboundAddress>('/addresses', 'POST', input, signal),
       updateAddress: (id, patch, signal) => inboundCall<InboundAddress>(`/addresses/${idPath(id)}`, 'PATCH', patch, signal),

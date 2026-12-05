@@ -425,7 +425,7 @@ export interface Api {
     message(id: string, messageId: string, signal?: AbortSignal): Promise<InboxMessageDetail>
   }
   inbound: {
-    addresses(input: { search?: string; cursor?: string; kind?: 'address' | 'inbox' }, signal?: AbortSignal): Promise<CursorItems<InboundAddress>>
+    addresses(input: { search?: string; cursor?: string; kind?: 'address' | 'inbox'; /** Only permanent addresses and persistent inboxes: what a mail app can open. */ permanent?: boolean }, signal?: AbortSignal): Promise<CursorItems<InboundAddress>>
     address(id: string, signal?: AbortSignal): Promise<InboundAddress>
     createAddress(input: InboundAddressInput, signal?: AbortSignal): Promise<InboundAddress>
     updateAddress(id: string, patch: InboundAddressPatch, signal?: AbortSignal): Promise<InboundAddress>

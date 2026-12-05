@@ -519,6 +519,8 @@ const pages = ids => [
   ['API keys · create key dialog', '/api-keys', { dialog: 'Create key' }],
   // /api-keys?create=smtp opens Create key on an SMTP login: its domains load after it opens.
   ['API keys · SMTP login dialog', '/api-keys?create=smtp', {}],
+  // /api-keys?create=app opens it on an app password: its addresses (permanent ones and persistent inboxes) load after it opens.
+  ['API keys · app password dialog', '/api-keys?create=app', {}],
   // Edit key: a row's menu, then Edit; the dialog opens once the key's domains have loaded.
   ['API keys · edit key dialog', '/api-keys', { menu: ['Actions for Production', 'Edit', 'Edit key'] }],
   ['Senders · create sender dialog', '/senders', { dialog: 'Create sender' }],

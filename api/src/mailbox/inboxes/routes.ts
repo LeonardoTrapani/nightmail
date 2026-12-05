@@ -71,7 +71,7 @@ const Inbox = z.object({
   deleteAfter: z.string().nullable().describe('When the inbox, its mail and its keys are erased.'),
   retention: z.object({mode:z.enum(['forever','ephemeral'])}),
   limits: z.object({messages:z.number().nullable(),bytes:z.number().nullable()}),
-  send: z.object({ enabled: z.boolean(), perDay: z.number().openapi({ deprecated: true, description: 'Deprecated and not enforced: replies have no daily cap. The value set at creation.' }), replyOnly: z.literal(true) }),
+  send: z.object({ enabled: z.boolean(), perDay: z.number().openapi({ deprecated: true, description: 'Deprecated and not enforced: replies have no daily cap. The value set at creation.' }), replyOnly: z.literal(true).describe('An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox created with send.enabled.') }),
   usage: z.object({
     messages: z.number().describe('Messages stored, including held ones.'), bytes: z.number().describe('Bytes stored, including held mail.'),
     held: z.number().describe('Messages stored but not delivered (over a limit or after expiry). List them with include=held.'),
@@ -141,7 +141,7 @@ function takenMessage(address: string, holder: Holder | null) {
   if (!holder) return `${address} is already in use. Omit localPart for a random address, or choose another.`;
   if (holder.how !== 'primary') return `${address} belongs to ${holder.address} (${holder.id}). Remove it there first (PATCH /v1/inbound/addresses/${holder.id}), then create the inbox. ${random}`;
   if (holder.kind === 'inbox') return `${address} is already the agent inbox ${holder.id}: use it (GET /v1/inboxes/${holder.id}). ${random}`;
-  return `${address} is already the receiving address ${holder.id}. To make it an inbox, delete that address first (DELETE /v1/inbound/addresses/${holder.id}?detach=true also takes it out of the routes that deliver to it), then create the inbox. ${random}`;
+  return `${address} is already the receiving address ${holder.id}. A permanent address opens in a mail app as it is: create its app password with POST /v1/inboxes/${holder.id}/app-passwords. To replace it with an inbox, delete it first (DELETE /v1/inbound/addresses/${holder.id}?detach=true also takes it out of the routes that deliver to it), then create the inbox. ${random}`;
 }
 /** Every create refusal names the next step, so an agent can recover without reading docs. */
 function createError(r: CreateResult, input: z.infer<typeof create>, holder: Holder | null = null): ApiError {

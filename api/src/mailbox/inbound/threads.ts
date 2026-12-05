@@ -600,7 +600,7 @@ export async function queueInboundThreadMessage(c: Ctx, actor: Actor, prepare: (
   // Never resolve the parent, recipients, or attachments on replay. The path already binds the thread.
   const result = await idempotent(c.env.db, { ...idempotentRequest(c), workspaceId: actor.workspaceId, actorKeyId: actor.keyId }, body, async db => {
     const outgoing = prepared ?? await prepare(db);
-    fileSent=outgoing.mailbox.kind==='inbox';
+    fileSent=outgoing.mailbox.kind==='inbox'||outgoing.mailbox.retentionMode==='forever';
     const queued = await sendFromMailbox(c.env, db, { ...outgoing, actor });
     runnable = queued.runnable;
     return messageView(queued.message, [outgoing.mailbox.id]);
