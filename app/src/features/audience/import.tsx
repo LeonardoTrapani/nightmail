@@ -21,8 +21,9 @@ const targets = [
 ]
 const COMBINED = '\u0000first-last'
 // A file of up to 1,000,000 rows and 100 MiB goes up in parts the API takes (POST /v1/contact-imports: 50,000 rows and
-// 5 MiB each), each previewed and then committed in order; rows keep the file's numbers. A row without an email, or one
-// that repeats an earlier row's email, is skipped here, as the API would skip it, naming the earlier row.
+// 5 MiB each), each previewed and then committed in order; rows keep the file's numbers. A row with more or fewer cells
+// than the header, one without an email, or one that repeats an earlier row's email, is skipped here, as the API would
+// skip it, naming the earlier row.
 const MAX_ROWS = 1_000_000, MAX_FILE_BYTES = 100 * 1024 * 1024, PART_ROWS = 50_000, PART_BYTES = 5 * 1024 * 1024 - 65_536
 const sample = 'email,name,first_name,plan,country\nada@example.com,Ada Lovelace,Ada,pro,GB\ngrace@example.com,Grace Hopper,Grace,free,US\n'
 const sampleHref = `data:text/csv;charset=utf-8,${encodeURIComponent(sample)}`
@@ -68,6 +69,8 @@ function importParts(text: string, mapping: Record<string, string>) {
         for (const [seen, first] of current) earlier.set(seen, first)
         current.clear(); lines = []; numbers = []; skipped = []; bytes = topBytes
       }
+      // A row the API refuses for its shape is skipped first, so it never claims an email a later, valid row repeats.
+      if (cells.length !== header.length) { skipped.push({ row, field: 'row', message: 'The row has a different number of columns than the header.' }); continue }
       if (!key) { skipped.push({ row, field: 'email', message: 'Email is empty' }); continue }
       const first = earlier.get(key) ?? current.get(key)
       if (first !== undefined) { skipped.push({ row, field: 'email', message: `Same email as row ${first}` }); continue }

@@ -90,8 +90,9 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .mailbox-composer__to { font-size: var(--text-xs); color: var(--color-muted); overflow-wrap: anywhere; }
 .mailbox-composer__to.muted { margin: 0; }
 .inbound-composer__target { display: flex; align-items: center; gap: var(--space-4); min-height: 24px; }
-/* The reviewed recipients: the exact From, To and Cc the API checks before queueing the reply. */
-.inbound-recipients-review { display: grid; gap: var(--space-4); }
+/* The reviewed recipients: the exact From, To and Cc the API checks before queueing the reply. Up to 100 a list, so the
+   review scrolls inside the sticky composer instead of growing it past the screen, where its top could never be seen. */
+.inbound-recipients-review { display: grid; gap: var(--space-4); max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; }
 .inbound-recipients { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: var(--space-8); margin: 0; color: var(--color-text); }
 .inbound-recipients__label { color: var(--color-muted); }
 .inbound-recipients__list { display: flex; flex-wrap: wrap; gap: 0 var(--space-12); min-width: 0; }

@@ -314,7 +314,8 @@ export function ReceivingPage() {
   // A catch-all or wildcard typed into New address opens its route editor instead.
   const [pattern, setPattern] = useState<string | null>(null)
   function update(patch: Record<string, string | null | undefined>) {
-    // From the latest URL: a debounced search write must not undo a filter picked while it waited.
+    // From this render's URL, which useSearchDraft's pause always calls the newest of: a debounced search write must not
+    // undo a filter picked while it waited.
     setParams(previous => {
       const next = new URLSearchParams(previous)
       for (const [k, v] of Object.entries(patch)) { if (v === null || v === undefined || v === '' || (k === 'kind' && v === 'all') || (k === 'tab' && v === 'addresses')) next.delete(k); else next.set(k, v) }

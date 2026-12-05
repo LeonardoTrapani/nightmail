@@ -26,6 +26,8 @@ const views: { value: InboundThreadView; label: string }[] = [{ value: 'inbox', 
 const statusTone = (status: string) => status === 'delivered' ? 'success' as const : ['bounced', 'complained', 'rejected', 'suppressed', 'rendering_failed', 'canceled'].includes(status) ? 'danger' as const : status === 'delayed' ? 'warning' as const : 'neutral' as const
 const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/
 type Addresses = Map<string, InboundAddress>
+// Older pages a linked message may be looked for in before the search gives up.
+const SEEK_PAGES = 15
 const ownAddresses = (addresses: Addresses) => new Set([...addresses.values()].flatMap(address => [...ownAddressesOf(address)]))
 
 function AddressLabels({ ids, addresses }: { ids: string[]; addresses: Addresses }) {
@@ -151,16 +153,26 @@ function Conversation({ thread, addressId, addresses, focusMessage, onAddress }:
   const api = useApi()
   const own = useMemo(() => ownAddresses(addresses), [addresses])
   // Older pages hang off the first page's oldest message; if a refetch moves that boundary, the cursors are stale.
-  const [older, setOlder] = useState<{ anchor: string | undefined; messages: InboundMessage[]; cursor: string | null } | null>(null)
+  const [older, setOlder] = useState<{ key: string; messages: InboundMessage[]; cursor: string | null } | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [olderError, setOlderError] = useState<unknown>(null)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [target, setTarget] = useState<string | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
-  const anchor = thread.messages[0]?.id
-  const olderPages = older && older.anchor === anchor ? older : null
-  useEffect(() => { setOlder(null); setOlderError(null); setExpanded({}); setTarget(null) }, [thread.id, addressId])
-  useEffect(() => { if (older && older.anchor !== anchor) { setOlder(null); setOlderError(null) } }, [older, anchor])
+  // Older pages belong to this conversation, address and first page's oldest message: a change to any drops them in the
+  // same render, so a cursor read for one address never pages another.
+  const olderKey = `${thread.id}:${addressId ?? ''}:${thread.messages[0]?.id ?? ''}`
+  const olderPages = older && older.key === olderKey ? older : null
+  // The older page in flight: another conversation (or leaving) cancels it, so its page never lands in the wrong one.
+  const olderRequest = useRef<AbortController | null>(null)
+  // The linked message last opened, and how many older pages were read looking for it.
+  const focused = useRef<string | null>(null), sought = useRef({ key: '', pages: 0 })
+  useEffect(() => {
+    olderRequest.current?.abort(); olderRequest.current = null; focused.current = null; sought.current = { key: '', pages: 0 }
+    setLoadingOlder(false); setOlder(null); setOlderError(null); setExpanded({}); setTarget(null)
+  }, [thread.id, addressId])
+  useEffect(() => () => { olderRequest.current?.abort(); olderRequest.current = null }, [])
+  useEffect(() => { if (older && older.key !== olderKey) { setOlder(null); setOlderError(null) } }, [older, olderKey])
   const messages = useMemo(() => {
     const seen = new Set<string>()
     return [...(olderPages?.messages ?? []), ...thread.messages].filter(message => !seen.has(message.id) && seen.add(message.id))
@@ -173,7 +185,6 @@ function Conversation({ thread, addressId, addresses, focusMessage, onAddress }:
   const byMessageId = useMemo(() => new Map(messages.filter(m => m.messageId).map(m => [m.messageId!, m])), [messages])
   const lastId = messages.at(-1)?.id
   const showAddresses = !addressId && thread.addressIds.length > 1
-  const focused = useRef<string | null>(null)
   useEffect(() => {
     if (!focusMessage || focused.current === focusMessage || !messages.some(message => message.id === focusMessage)) return
     focused.current = focusMessage
@@ -185,12 +196,24 @@ function Conversation({ thread, addressId, addresses, focusMessage, onAddress }:
   const update = useApiMutation((api, patch: Omit<InboundThreadPatch, 'addressId'>) => api.inbound.updateThread(thread.id, { addressId: stateAddress, ...patch }), undefined, false, invalidate.inboundThreads, [thread.id, stateAddress])
   const act = (patch: Omit<InboundThreadPatch, 'addressId'>) => { update.mutateAsync(patch).catch(() => undefined) }
   async function loadOlder() {
-    if (!olderCursor) return
+    if (!olderCursor || olderRequest.current) return
+    const request = new AbortController()
+    olderRequest.current = request
     setLoadingOlder(true); setOlderError(null)
-    try { const page = await api.inbound.thread(thread.id, { addressId, cursor: olderCursor }); setOlder({ anchor, messages: [...page.messages, ...(olderPages?.messages ?? [])], cursor: page.nextCursor }) }
-    catch (error) { setOlderError(error) }
-    finally { setLoadingOlder(false) }
+    try { const page = await api.inbound.thread(thread.id, { addressId, cursor: olderCursor }, request.signal); if (!request.signal.aborted) setOlder({ key: olderKey, messages: [...page.messages, ...(olderPages?.messages ?? [])], cursor: page.nextCursor }) }
+    catch (error) { if (!request.signal.aborted) setOlderError(error) }
+    finally { if (olderRequest.current === request) { olderRequest.current = null; setLoadingOlder(false) } }
   }
+  // A link to an older message (Logs → Received) pages back until it is shown, then the effect above opens it. Bounded,
+  // so a message that was deleted or moved stops after SEEK_PAGES pages; a failed page waits for its Retry.
+  useEffect(() => {
+    if (!focusMessage || focused.current === focusMessage || messages.some(message => message.id === focusMessage)) return
+    const key = `${thread.id}:${addressId ?? ''}:${focusMessage}`
+    if (sought.current.key !== key) sought.current = { key, pages: 0 }
+    if (!olderCursor || loadingOlder || olderError || olderRequest.current || sought.current.pages >= SEEK_PAGES) return
+    sought.current.pages++
+    void loadOlder()
+  }, [focusMessage, messages, olderCursor, loadingOlder, olderError, thread.id, addressId]) // eslint-disable-line react-hooks/exhaustive-deps
   function replyTo(message: InboundMessage) {
     setTarget(current => current === message.id ? null : message.id)
     requestAnimationFrame(() => composer.current?.focus())
@@ -251,12 +274,24 @@ function Composer({ thread, target, explicit, onClearTarget, addressId, addresse
   const missing = sender && !addresses.has(sender) ? sender : null
   const lookup = useApiQuery(['inbound-reply-address', missing], (api, signal) => missing ? api.inbound.address(missing, signal) : Promise.resolve(null))
   const senderAddress = (sender ? addresses.get(sender) : undefined) ?? lookup.data
+  // A conversation page lists at most 20 addresses per field; the API replies to every stored one (up to 100). A message
+  // with more is read in full first, or the reviewed recipients would differ (INBOUND_RECIPIENTS_CHANGED).
+  const truncated = (target.toCount ?? 0) > target.to.length || (target.ccCount ?? 0) > target.cc.length || (target.replyToCount ?? 0) > target.replyTo.length
+  const full = useApiQuery(['inbound-message', target.id, addressId ?? null, true], (api, signal) => api.inbound.message(target.id, { addressId }, signal), { enabled: truncated })
+  const original = truncated ? full.data ?? null : target
+  const source = original ?? target
   // The exact To/Cc the API will resolve for this sender; it rejects the send if they differ (expectedRecipients).
-  const resolved = senderAddress ? replyRecipients(target, ownAddressesOf(senderAddress), replyAll) : null
-  const withAll = senderAddress && !replyAll ? replyRecipients(target, ownAddressesOf(senderAddress), true) : resolved
+  const resolved = senderAddress && original ? replyRecipients(original, ownAddressesOf(senderAddress), replyAll) : null
+  const withAll = senderAddress && original && !replyAll ? replyRecipients(original, ownAddressesOf(senderAddress), true) : resolved
   const extra = withAll ? withAll.to.length + withAll.cc.length - (resolved?.to.length ?? 0) - (resolved?.cc.length ?? 0) : 0
-  const people = useMemo(() => new Map([target.from, ...target.replyTo, ...target.to, ...target.cc].map(person => [person.address.toLowerCase(), person])), [target])
-  const redirected = target.direction !== 'outbound' && target.replyTo.length > 0 && target.replyTo.some(person => person.address.toLowerCase() !== target.from.address.toLowerCase())
+  const people = useMemo(() => new Map([source.from, ...source.replyTo, ...source.to, ...source.cc].map(person => [person.address.toLowerCase(), person])), [source])
+  const redirected = source.direction !== 'outbound' && source.replyTo.length > 0 && source.replyTo.some(person => person.address.toLowerCase() !== source.from.address.toLowerCase())
+  // Past 100 an address isn't stored, so the reply can't reach it: said before Send, for each list the reply uses.
+  const unkept = !original ? [] : ([
+    ['Reply-To', original.replyToCount, original.replyTo.length, original.direction !== 'outbound'],
+    ['To', original.toCount, original.to.length, original.direction === 'outbound' || replyAll],
+    ['Cc', original.ccCount, original.cc.length, replyAll],
+  ] as const).filter(([, count, kept, used]) => used && (count ?? 0) > kept)
   // From the built-in domain while it sends to members only, said before the reply is written, not after Send
   // (BUILTIN_DOMAIN_RECIPIENT): an agent and a person both took the refusal for a broken reply.
   const builtin = useSession()?.identity?.connection?.builtinDomain
@@ -282,14 +317,17 @@ function Composer({ thread, target, explicit, onClearTarget, addressId, addresse
     <div className="inbound-recipients-review" aria-label="Reply recipients">
       {lookup.error && <ErrorState error={lookup.error} onRetry={() => void lookup.refetch()} />}
       {sender && !senderAddress ? <p className="mailbox-composer__to">The sending address could not be loaded, so its recipients can’t be reviewed.</p>
-        : !senderAddress || !resolved ? <p className="mailbox-composer__to">Choose the sending address to review recipients.</p> : <>
+        : !senderAddress ? <p className="mailbox-composer__to">Choose the sending address to review recipients.</p>
+        : full.error ? <ErrorState error={full.error} onRetry={() => void full.refetch()} />
+        : !resolved ? <p className="mailbox-composer__to muted">Loading every recipient…</p> : <>
           <RecipientList label="From" values={[senderOf(senderAddress).address.toLowerCase()]} people={new Map([[senderOf(senderAddress).address.toLowerCase(), senderOf(senderAddress)]])} />
           {resolved.to.length ? <RecipientList label="To" values={resolved.to} people={people} /> : <p className="mailbox-composer__to">This reply has no recipients outside your own addresses.</p>}
           {resolved.cc.length > 0 && <RecipientList label="Cc" values={resolved.cc} people={people} />}
           {membersOnly && <p className="mailbox-composer__to inbound-recipients__warning">{builtin!.repliesToSenders
             ? <>{builtin!.name} is your built-in domain: for now it replies to members of this workspace, and once to a sender who wrote to it and passed authentication. To answer anyone else, <Link to="/domains">add a domain of your own</Link>.</>
             : <>{builtin!.name} is your built-in domain: for now it replies only to members of this workspace. To answer anyone else, <Link to="/domains">add a domain of your own</Link>.</>}</p>}
-          {redirected && <p className="mailbox-composer__to inbound-recipients__warning">The sender asked for replies to a different address than the one it came from (<bdi><PrivateAddress value={target.from.address} /></bdi>).</p>}
+          {redirected && <p className="mailbox-composer__to inbound-recipients__warning">The sender asked for replies to a different address than the one it came from (<bdi><PrivateAddress value={source.from.address} /></bdi>).</p>}
+          {unkept.map(([field, count, kept]) => <p key={field} className="mailbox-composer__to inbound-recipients__warning">This message named {count!.toLocaleString()} {field} addresses and only the first {kept.toLocaleString()} were kept, so the reply leaves out the rest.</p>)}
         </>}
     </div>
     <Textarea ref={textarea} id="inbound-reply" rows={2} value={text} onChange={event => setText(event.target.value)} placeholder="Write a reply" disabled={send.isPending} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void submit() }} />
@@ -382,6 +420,10 @@ export function AddressMail({ addressId, hidden = false, enabled = true }: { add
           : threads.data.length ? <>
             <ThreadList threads={threads.data} threadId={threadId} addresses={addresses} own={own} addressId={addressId} onSelect={id => change({ thread: id, message: null })} />
             {(pagination.page > 1 || threads.data.nextCursor) && <Pagination page={pagination.page} pageSize={50} nextCursor={threads.data.nextCursor} onPageChange={next => pagination.onPageChange(next, threads.data.nextCursor)} />}
+          </> : pagination.page > 1 ? <>
+            {/* A later page emptied (mail moved or deleted since it was read): Previous stays, so page 1 is one step back. */}
+            <EmptyState title="Nothing on this page" />
+            <Pagination page={pagination.page} pageSize={50} nextCursor={threads.data.nextCursor} onPageChange={next => pagination.onPageChange(next, threads.data.nextCursor)} />
           </> : <EmptyState title={q ? 'No matching conversations' : view === 'inbox' ? 'No mail yet' : `Nothing in ${views.find(item => item.value === view)!.label.toLowerCase()}`} />}
       </aside>
       <div className="mailbox-reader">

@@ -90,12 +90,15 @@ export function useDebounced<T>(value: T, ms = 250) {
 
 /** A list's search box over a search kept in the URL: the box holds its own text while you type and `write`s it once
  * you pause, so typing neither fetches per key nor races the previous navigation. A search changed elsewhere (Back,
- * Clear filters) replaces the text. */
+ * Clear filters) replaces the text. The pause calls the newest `write`, not the one from the keystroke's render: that
+ * one holds the URL as it was then (react-router hands a functional update the render's params), so a filter picked
+ * while the search waited would be undone. */
 export function useSearchDraft(search: string, write: (value: string) => void, ms = 250) {
   const [draft, setDraft] = useState(search)
-  const written = useRef(search), typing = useRef<number | undefined>(undefined)
+  const written = useRef(search), typing = useRef<number | undefined>(undefined), latest = useRef(write)
+  latest.current = write
   useEffect(() => { if (search !== written.current) { window.clearTimeout(typing.current); written.current = search; setDraft(search) } }, [search])
   useEffect(() => () => window.clearTimeout(typing.current), [])
-  const type = (value: string) => { setDraft(value); window.clearTimeout(typing.current); typing.current = window.setTimeout(() => { written.current = value; write(value) }, ms) }
+  const type = (value: string) => { setDraft(value); window.clearTimeout(typing.current); typing.current = window.setTimeout(() => { written.current = value; latest.current(value) }, ms) }
   return [draft, type] as const
 }
