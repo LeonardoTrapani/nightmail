@@ -30,44 +30,44 @@
     // Simulated sending until SES is set up and its AWS keys are Worker secrets.
     "ENABLE_LIVE_SES": "false",
     "NIGHTMAIL_MAIL_STORE": "r2",
-    "NIGHTMAIL_MAIL_BUCKET": "REPLACE_WITH_buckets.mail",
-    "WORK_QUEUE_NAME": "REPLACE_WITH_queues.jobs",
-    "WEBHOOK_QUEUE_NAME": "REPLACE_WITH_queues.webhooks",
-    "FEEDBACK_QUEUE_NAME": "REPLACE_WITH_queues.feedback",
-    "FEEDBACK_PRIORITY_QUEUE_NAME": "REPLACE_WITH_queues.feedbackPriority",
-    "FEEDBACK_DLQ_NAME": "REPLACE_WITH_queues.deadLetterPrimary",
-    "LEGACY_FEEDBACK_DLQ_NAME": "REPLACE_WITH_queues.deadLetterSecondary"
+    "NIGHTMAIL_MAIL_BUCKET": "welkmail-nightmailmail-prod-db3wc3p33cb4h2ph",
+    "WORK_QUEUE_NAME": "welkmail-nightmailjobs-prod-vfsffemw7uazcxuc",
+    "WEBHOOK_QUEUE_NAME": "welkmail-nightmailwebhooks-prod-r3l6ek75nvkx742p",
+    "FEEDBACK_QUEUE_NAME": "welkmail-nightmailfeedback-prod-2dmpuyfoc7bod3x3",
+    "FEEDBACK_PRIORITY_QUEUE_NAME": "welkmail-nightmailfeedbackpriority-prod-esbi4no5vbhdotvk",
+    "FEEDBACK_DLQ_NAME": "welkmail-nightmaildeadletterprimary-prod-iubxct5wzvsjo5sp",
+    "LEGACY_FEEDBACK_DLQ_NAME": "welkmail-nightmaildeadlettersecondary-prod-siwqcygj5jpy3s5d"
   },
   // CAMPAIGN_ROOMS: one per campaign, who has it open in the dashboard (src/campaigns/room.ts).
   "durable_objects": { "bindings": [{ "name": "DISPATCHER", "class_name": "DispatcherShard" }, { "name": "CAMPAIGN_ROOMS", "class_name": "CampaignRoom" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DispatcherShard", "CampaignRoom"] }],
   // stacks/mail.ts output hyperdriveId: the uncached connection to Welk's PostgreSQL.
-  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_hyperdriveId" }],
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "eae5d9b23b914f699d039fe99d7aa5c1" }],
   "browser": { "binding": "BROWSER" },
   "r2_buckets": [
-    { "binding": "ATTACHMENTS", "bucket_name": "REPLACE_WITH_buckets.attachments", "jurisdiction": "eu" },
-    { "binding": "MAIL", "bucket_name": "REPLACE_WITH_buckets.mail", "jurisdiction": "eu" },
-    { "binding": "ANALYTICS", "bucket_name": "REPLACE_WITH_buckets.analytics", "jurisdiction": "eu" }
+    { "binding": "ATTACHMENTS", "bucket_name": "welkmail-nightmailattachments-prod-fsc6xw2hnxtgpe2a", "jurisdiction": "eu" },
+    { "binding": "MAIL", "bucket_name": "welkmail-nightmailmail-prod-db3wc3p33cb4h2ph", "jurisdiction": "eu" },
+    { "binding": "ANALYTICS", "bucket_name": "welkmail-nightmailanalytics-prod-6j2kwfypq77rvdk5", "jurisdiction": "eu" }
   ],
   "queues": {
     "producers": [
-      { "binding": "WAKE_QUEUE", "queue": "REPLACE_WITH_queues.jobs" },
-      { "binding": "WEBHOOK_QUEUE", "queue": "REPLACE_WITH_queues.webhooks" },
-      { "binding": "FEEDBACK_QUEUE", "queue": "REPLACE_WITH_queues.feedback" },
-      { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "REPLACE_WITH_queues.feedbackPriority" },
-      { "binding": "FEEDBACK_DLQ", "queue": "REPLACE_WITH_queues.deadLetterPrimary" },
-      { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "REPLACE_WITH_queues.deadLetterSecondary" }
+      { "binding": "WAKE_QUEUE", "queue": "welkmail-nightmailjobs-prod-vfsffemw7uazcxuc" },
+      { "binding": "WEBHOOK_QUEUE", "queue": "welkmail-nightmailwebhooks-prod-r3l6ek75nvkx742p" },
+      { "binding": "FEEDBACK_QUEUE", "queue": "welkmail-nightmailfeedback-prod-2dmpuyfoc7bod3x3" },
+      { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "welkmail-nightmailfeedbackpriority-prod-esbi4no5vbhdotvk" },
+      { "binding": "FEEDBACK_DLQ", "queue": "welkmail-nightmaildeadletterprimary-prod-iubxct5wzvsjo5sp" },
+      { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "welkmail-nightmaildeadlettersecondary-prod-siwqcygj5jpy3s5d" }
     ],
     "consumers": [
       // Wake messages are hints, not jobs: drain Postgres once for hints already waiting together.
-      { "queue": "REPLACE_WITH_queues.jobs", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 8 },
+      { "queue": "welkmail-nightmailjobs-prod-vfsffemw7uazcxuc", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 8 },
       // Each wake opens up to six delivery slots. Don't merge a burst of wake hints into one drain.
-      { "queue": "REPLACE_WITH_queues.webhooks", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 12 },
-      { "queue": "REPLACE_WITH_queues.feedback", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 5, "max_concurrency": 6, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterPrimary" },
-      { "queue": "REPLACE_WITH_queues.feedbackPriority", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 5, "max_concurrency": 4, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterPrimary" },
+      { "queue": "welkmail-nightmailwebhooks-prod-r3l6ek75nvkx742p", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 12 },
+      { "queue": "welkmail-nightmailfeedback-prod-2dmpuyfoc7bod3x3", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 5, "max_concurrency": 6, "dead_letter_queue": "welkmail-nightmaildeadletterprimary-prod-iubxct5wzvsjo5sp" },
+      { "queue": "welkmail-nightmailfeedbackpriority-prod-esbi4no5vbhdotvk", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 5, "max_concurrency": 4, "dead_letter_queue": "welkmail-nightmaildeadletterprimary-prod-iubxct5wzvsjo5sp" },
       // Both DLQs archive to PostgreSQL/R2, never ingest. Cross-redrive keeps storage outages recoverable.
-      { "queue": "REPLACE_WITH_queues.deadLetterPrimary", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 300, "max_concurrency": 1, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterSecondary" },
-      { "queue": "REPLACE_WITH_queues.deadLetterSecondary", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 300, "max_concurrency": 1, "dead_letter_queue": "REPLACE_WITH_queues.deadLetterPrimary" }
+      { "queue": "welkmail-nightmaildeadletterprimary-prod-iubxct5wzvsjo5sp", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 300, "max_concurrency": 1, "dead_letter_queue": "welkmail-nightmaildeadlettersecondary-prod-siwqcygj5jpy3s5d" },
+      { "queue": "welkmail-nightmaildeadlettersecondary-prod-siwqcygj5jpy3s5d", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 300, "max_concurrency": 1, "dead_letter_queue": "welkmail-nightmaildeadletterprimary-prod-iubxct5wzvsjo5sp" }
     ]
   },
   "triggers": { "crons": ["* * * * *", "7 * * * *"] },
