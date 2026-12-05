@@ -178,7 +178,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         }
       }
       screen ??= await loadScreen();
-      const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required });
+      const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required }, deadline);
       if (!result) { await releaseHeld(); return; }
       if (result.spam >= result.threshold && (required || settings.mode === 'reject')) {
         await rejectHeld('CONTENT_REJECTED_SPAM', { spam: result.spam, model: result.model, threshold: result.threshold }, hosted);

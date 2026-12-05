@@ -20816,6 +20816,28 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     assert.equal((await db.query('SELECT 1 FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, sent.id])).rowCount, 1);
     assert.deepEqual((await claimRows(db, w, path, key)).map(row => [row.hash, row.result.id]), [['flow-step-closed', sent.id]]);
   });
+  test('claim fence: a claim its request left pending over ten minutes (a crash, a failed release) wrote nothing, so a retry claims the key again and sends; every other pending claim is answered as before', async t => {
+    const { db, w, runtime, gate, post } = await claimFirstFixture(t), path = '/v1/emails/send', first = unique('fence-crashed'); gate.release();
+    const body = { from: 'orders@example.com', to: 'customer@example.invalid', region: REGION, template: { name: 'fixture', data: {} } };
+    // A claim of the same request (its key, path and hash) under a new key, pending and that many seconds old; hash: another request's.
+    const pending = async (seconds: number, hash?: string) => { const key = unique('fence-crashed');
+      await db.query(`INSERT INTO sending_idempotency(workspace_id,actor_key_id,path,request_key,request_hash,created_at) SELECT workspace_id,actor_key_id,path,$3,coalesce($4,request_hash),clock_timestamp()-make_interval(secs=>$5::int)
+        FROM sending_idempotency WHERE workspace_id=$1 AND path=$2 AND request_key=$6`, [w, path, key, hash ?? null, seconds, first]); return key; };
+    const emails = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1', [w])).rows[0].n as number;
+    runtime.config.claimFence = true;
+    try {
+      ok(await post(path, body, first), 202);
+      const before = await emails(), crashed = await pending(601), sent = ok(await post(path, body, crashed), 202);
+      assert.deepEqual([await emails(), (await claimRows(db, w, path, crashed))[0]!.result.id], [before + 1, sent.id], 'The retry sent once and holds its result.');
+      assert.deepEqual(ok(await post(path, body, crashed), 202), sent, 'and replays it.');
+      error(await post(path, body, await pending(601, 'another-request')), 409, 'IDEMPOTENCY_CONFLICT');
+      error(await post(path, body, await pending(300)), 409, 'IDEMPOTENCY_IN_PROGRESS');
+      // Without the fence a pending claim may have committed with its write, so its outcome stays unknown.
+      runtime.config.claimFence = false;
+      error(await post(path, body, await pending(601)), 409, 'IDEMPOTENCY_OUTCOME_UNKNOWN');
+      assert.equal(await emails(), before + 1, 'None of the others sent.');
+    } finally { runtime.config.claimFence = false; }
+  });
   test('claim fence: a campaign test', async t => {
     const { db, runtime, post } = await claimFirstFixture(t);
     const draft = ok(await post('/v1/campaigns', { name: 'Fence', from: 'orders@example.com', subject: 'Fence', html: '<p>Fence</p>' }), 201), path = `/v1/campaigns/${draft.id}/test`;
@@ -32334,6 +32356,29 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.equal((await db.query("SELECT status FROM sending_emails WHERE id='em_unscreened'")).rows[0].status, 'queued');
     }));
   });
+  test('a send waits at most 500 ms for JevF and is held; the held-screen sweep waits as long as JEVF_DEADLINE_MS allows', async t => {
+    await simulatedSesFixture(t, async ({ runtime, local, db }) => t.test('synthetic transports', async t => {
+      const { screenHeldMail } = await import('./src/sending/held-screen.js');
+      const wid = runtime.config.workspaceId, acct = '112223330016', origin = 'https://screen.synthetic.invalid', topic = `arn:aws:sns:${REGION}:${acct}:fixture`;
+      const key = ok(await local('POST', '/v1/api-keys', { name: 'held-deadline', permissions: ['send', 'read'] }), 201);
+      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, screen: { mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 4000, maxConcurrency: 8 } } });
+      await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, topic]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('held-deadline.invalid',$1,$1,'verified')`, [wid]);
+      // JevF answers after 1.5 s, or never once its caller has stopped waiting.
+      t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+        assert.equal(String(url), origin);
+        await new Promise<void>((resolve, reject) => { const timer = setTimeout(resolve, 1500); init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(init.signal!.reason); }, { once: true }); });
+        return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } });
+      });
+      const started = Date.now();
+      const accepted = ok(await local('POST', '/v1/emails/send', { from: 'a@held-deadline.invalid', to: 'r@example.invalid', subject: 'Receipt', text: 'Your receipt is attached.' }, 'live', { authorization: `Bearer ${key.secret}` }), 202);
+      const waited = Date.now() - started;
+      assert.ok(waited < 1500, `The send waited ${waited} ms, not for the answer.`);
+      assert.equal((await db.query('SELECT screened FROM sending_emails WHERE id=$1', [accepted.id])).rows[0].screened, false, 'It is held for the sweep.');
+      assert.deepEqual(await screenHeldMail(runtime), { leased: 1, passed: 1, rejected: 0, deferred: 0, remaining: 0 }, 'The sweep waited for the answer.');
+    }));
+  });
   test('mail room holds pre-deploy verdictless rows for screenHeldMail; sweep retries on outage, sends clean rows and rejects spam with email.rejected webhook; refused suppression frees idempotency key', async t => {
     await simulatedSesFixture(t, async ({ runtime, local, db, run }) => t.test('synthetic transports', async t => {
       const { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
@@ -38669,6 +38714,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           }
         assert.deepEqual([said(()=>screenedHtml('<img src="https://x.invalid/hero.png"><p>Hi</p>'))?.message,said(()=>screenedHtml('<img src="https://x.invalid/hero.png">'))?.message],
           ['This message has 1 word beside its images and needs at least 28. Add body text or use smaller images.','This message has no words beside its images and needs at least 28. Add body text or use smaller images.']);
+        // A size that is no number (a bare "%", or digits past any number times a zero side) never lets pictures through: a
+        // "%" declares nothing, so the picture counts at full width, and an area that is no number is too large for any text.
+        const hero='src="https://x.invalid/hero.png"',huge='9'.repeat(400);
+        for (const [check,html] of [[screenedHtml,`<img ${hero} style="width:%">`],[assertKeptImages,`<img ${hero} style="width:%">`],[assertKeptImages,`<div hidden><img ${hero} width="%"></div>`],
+          [assertKeptImages,`<img ${hero} style="display:none" width="%" height="%">`],[assertKeptImages,`<div hidden><img ${hero} width="${huge}" height="0"></div>`]] as const)
+          assert.equal(said(()=>check(html))?.code,'CONTENT_IMAGE_ONLY',html);
+        assert.deepEqual(said(()=>assertKeptImages(`<div hidden><img ${hero} width="${huge}" height="0"></div><p>${some(40)}</p>`)),{code:'CONTENT_IMAGE_ONLY',
+          message:'This message has 40 words beside its images, which are too large for any amount of text. Use smaller images.',details:[{words:40,wordsNeeded:null}]});
       }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
@@ -67224,7 +67277,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.equal(error(await request('POST', '/v1/emails/send', key, { ...sent, senderId: root }), 422, 'VALIDATION_FAILED').message, 'Request fields are invalid: senderId is not a supported field.');
       assert.equal(error(await request('POST', '/v1/emails/batch', key, { emails: [sent], senderId: root }), 422, 'VALIDATION_FAILED').field, 'senderId');
       assert.match(error(await local('POST', '/v1/api-keys', { name: unique('senders-off-key'), senderId: root }), 422, 'VALIDATION_FAILED').message, /senderId is not a field of a key/);
-      // Mail a child sent while senders were on reads as before: no senderId, in the list, the email and its webhook payload.
+      // Mail a child sent while senders were on reads as before: no senderId, in the list, the email, its detail and its webhook payload.
       const email = 'email_' + randomUUID().replaceAll('-', ''), child = 'snd_' + randomUUID().replaceAll('-', '');
       await db.query("INSERT INTO senders(id,workspace_id,parent_id,name,daily_limit) VALUES ($1,$2,$3,'Child',5)", [child, wid, root]);
       await db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,sender_id)
@@ -67233,6 +67286,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
           'attachments','[]'::jsonb,'tracking',false,'headers','[]'::jsonb),true,$4)`, [email, wid, REGION, child]);
       const listed = ok(await request('GET', '/v1/emails', key)).data.find((row: Json) => row.id === email);
       assert.ok(listed && !('senderId' in listed) && !('senderId' in ok(await request('GET', `/v1/emails/${email}`, key))));
+      assert.ok(!('senderId' in ok(await request('GET', `/v1/emails/${email}/detail`, key)).email), 'Nor its detail.');
       // A key made for a child while senders were on works only while they are.
       const childKey = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
       secrets.add(childKey);
@@ -67303,6 +67357,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       for (const [id, sender] of Object.entries(expected)) {
         assert.equal(listed.get(id)?.senderId, sender, id);
         assert.equal(ok(await request('GET', `/v1/emails/${id}`, key)).senderId, sender, id);
+        assert.equal(ok(await request('GET', `/v1/emails/${id}/detail`, key)).email.senderId, sender, id);
       }
       // A is paused by now, so the mail it queued earlier would wait: resume it here (the next test covers that hold).
       assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');

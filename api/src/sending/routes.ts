@@ -184,7 +184,8 @@ export function registerSending(app: App) {
     const snapBytes = await emailSnapshotBytes(c.env.db, a, emailId);
     assertResponseWithinLimit(c.req.raw, snapBytes + 16384);
     const run = async (): Promise<Response> => {
-      const [detail]=await c.env.db.select({mail:emails,fromName:emailColumns.fromName,untrustedContent:sentUntrustedContent,
+      // As listEmails and getEmail: the child sender it went through, only where senders are on.
+      const [detail]=await c.env.db.select({mail:emails,fromName:emailColumns.fromName,untrustedContent:sentUntrustedContent,senderId:sql<string|null>`sending_emails.sender_id`,
         contact:a.domains.length ? sql<null>`NULL` : sql<{id:string;suppressed:boolean;suppressedAt:string|null}|null>`(SELECT jsonb_build_object('id',c.id,'suppressed',c.suppressed,'suppressedAt',CASE WHEN c.suppressed THEN c.suppressed_at END) FROM audience_contacts c
           WHERE c.workspace_id=sending_emails.workspace_id AND c.deleted_at IS NULL AND jsonb_array_length(sending_emails.to_addresses)=1 AND c.email=lower(sending_emails.to_addresses->>0))`,
         timeline:sql<z.input<typeof Event>[]>`(SELECT coalesce(jsonb_agg(t ORDER BY t."createdAt"::timestamptz,t.id),'[]') FROM (
@@ -195,7 +196,7 @@ export function registerSending(app: App) {
       if(!detail) return notFound('Email');
       const {mail,contact,timeline,untrustedContent}=detail, {html,text,attachments}=await visibleEmailContent(c.env,a,mail,untrustedContent);
       const thread=threadView(detail.thread,a.permissions.includes('manage'));
-      const email=emailView({...mail,untrustedContent,subject:a.permissions.includes('manage') ? mail.subject : redactCapabilityText(mail.subject),fromName:detail.fromName,kind:mail.snapshot.kind});
+      const email=emailView({...mail,...(c.env.config.senders ? {senderId:detail.senderId} : {}),untrustedContent,subject:a.permissions.includes('manage') ? mail.subject : redactCapabilityText(mail.subject),fromName:detail.fromName,kind:mail.snapshot.kind});
       return c.json({email,content:{html,text,attachments},contact,thread,events:{data:timeline.slice(0,100).map(r=>visibleEmailEvent(a,r)),nextCursor:nextCursor(timeline as {id:string;createdAt:string}[],100,`email-events:${mail.id}`)}},200);
     };
     return (snapBytes > LARGE_READ_RESERVE_THRESHOLD ? await withBoundedRead(c, () => run(), { route: 'email.detail', workspaceId: a.workspaceId }) : await run()) as never;

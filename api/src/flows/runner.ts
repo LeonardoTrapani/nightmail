@@ -42,7 +42,7 @@ import { sql } from 'drizzle-orm';
 import type { Actor, DbExecutor, JobHandler, Runtime } from '../core/types.js';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
 import { id } from '../core/http.js';
-import { readKey, requestHash } from '../core/idempotency.js';
+import { freeCrashedKey, readKey, requestHash } from '../core/idempotency.js';
 import { JobDeferred, retryDatabaseFailures } from '../core/jobs.js';
 import { utf8Bytes } from '../core/read-bounds.js';
 import { log } from '../log.js';
@@ -52,7 +52,7 @@ import { SendInput, type SendRequest } from '../sending/schemas.js';
 import type { Contact } from './inputs.js';
 import type { FlowDefinition, FlowScalar, FlowSendStep } from './definition.js';
 import { bindValues, decide, enter, type ContactFacts } from './engine.js';
-import { admittedUnder, closeKey, freeCrashedKey, stepScope } from './keys.js';
+import { admittedUnder, closeKey, stepScope } from './keys.js';
 import { FLOW_LIMITS, flowsSend } from './limits.js';
 import type { FlowTemplateCopy } from './validate.js';
 import { FLOW_RENDERERS, stepEmail } from './store.js';
@@ -298,7 +298,7 @@ export async function decideStep(runtime: Runtime, ref: RunRef): Promise<Intent 
       // asking the send path again: whatever it would answer today (a pause, an archived topic), that email went.
       const key = await readKey(tx, scope), admitted = admittedUnder(key, hash);
       if (admitted) return link(admitted);
-      // An attempt that holds the key is left to finish, until it must have crashed (keys.ts freeCrashedKey): then its claim
+      // An attempt that holds the key is left to finish, until it must have crashed (core/idempotency.ts freeCrashedKey): then its claim
       // is freed and the step tried again, so a crash holds the flow's daily room for minutes.
       if (key && key.hash === hash && !key.previous && !await freeCrashedKey(tx, scope, hash)) { await hold(tx, held, 'IDEMPOTENCY_IN_PROGRESS', { ms: PENDING_MS }); return 'held'; }
       return held;

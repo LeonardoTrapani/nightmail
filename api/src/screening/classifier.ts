@@ -20,6 +20,7 @@ const MAX_SIGNALS = SEND_LIMITS.screen.linkHosts, MAX_SIGNAL_BYTES = SEND_LIMITS
 export const chunksFor = (limitBytes: number) => { const width = MAX_BODY - MAX_SIGNAL_BYTES - 1; return 1 + Math.ceil(Math.max(0, limitBytes - width) / (width - OVERLAP - 6)); };
 const TTL_MS = 60 * 60 * 1000;
 const MAX_ENTRIES = 5000;
+/** The longest a request waits while a send waits for its answer: past it the mail is accepted and held (screenHeldMail). */
 const DEADLINE_MS = 500;
 const WINDOW_CONCURRENCY = 4;
 const QUESTIONS = {
@@ -427,9 +428,11 @@ export async function jevQuestions(endpoint:string,apiKey:string,model:string,st
   } finally { inFlight--; }
 }
 /** One window, one verdict. Each actual request has its own deadline, campaign charge and record. */
-async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>): Promise<ScreenResult> {
+// `until`: no caller waits for the answer (screenHeldMail), so a request has the configured deadline (JEVF_DEADLINE_MS),
+// cut to what is left of the run's budget, but never below the accept path's.
+async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>, until?: number): Promise<ScreenResult> {
   const settings = runtime.config.screen!.jevf, timing: CallTiming = { classifier: 'jevf' };
-  const deadline = Math.min(DEADLINE_MS, settings.deadlineMs);
+  const deadline = Math.min(settings.deadlineMs, until === undefined ? DEADLINE_MS : Math.max(DEADLINE_MS, until - Date.now()));
   if (charge) await charge();
   const at = Date.now(), { endpoint, apiKey, model } = settings;
   try {
@@ -455,8 +458,9 @@ function classifierState(snapshot: EmailSnapshot, required: boolean, textHtmlOve
   return (body: string) => ({email:{from:required?sender:sender.slice(0,100),kind:snapshot.kind,subject:required?subject:subject.slice(0,200),body},signals:{recipients,textHtmlOverlap}});
 }
 /** Harm verdict for one snapshot, or null when the installation has no classifier configured. A campaign test has
- *  the campaign limit. `call` names the email on each request's line and gets the last request's outcome back. */
-export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, required=false, call?: ScreenCall): Promise<ScreenResult | null> {
+ *  the campaign limit. `call` names the email on each request's line and gets the last request's outcome back.
+ *  `until`: screened after accept (screenHeldMail) by then, with the configured deadline rather than the accept path's. */
+export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, required=false, call?: ScreenCall, until?: number): Promise<ScreenResult | null> {
   const settings = runtime.config.screen;
   if (!settings) return null;
   const from = formattedSender(snapshot.from, snapshot.fromName);
@@ -466,9 +470,9 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
   const hit = cache.get(key);
   if (hit && hit.expires > now) return hit.result;
   if (hit) cache.delete(key);
-  // Concurrent copies share one request; failures are not cached so the next copy retries.
+  // Concurrent copies share one request (a send never waits on the sweep's longer one); failures are not cached so the next copy retries.
   let pending=flights.get(runtime.storage);if(!pending){pending=new Map();flights.set(runtime.storage,pending);}
-  const existing=pending.get(key);if(existing)return existing;
+  const flight=until === undefined ? key : `held:${key}`, existing=pending.get(flight);if(existing)return existing;
   const limits=runtime.config.screenLimits, test=!!(snapshot.testCampaignId || snapshot.testFlowId);
   const lookup=body(snapshot,test ? limits.campaignBytes : limits.messageBytes,test ? 'campaign' : 'message').then(async ({bodies,textHtmlOverlap})=>{
     const state=classifierState(snapshot,required,textHtmlOverlap);
@@ -478,14 +482,14 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
     await Promise.all(Array.from({ length: Math.min(bodies.length, WINDOW_CONCURRENCY) }, async () => {
       while (next < bodies.length) {
         const w = next++;
-        results[w] = await evaluate(runtime, state(bodies[w]!), call, w, bodies.length, 1);
+        results[w] = await evaluate(runtime, state(bodies[w]!), call, w, bodies.length, 1, undefined, until);
       }
     }));
     return { ...results.reduce(decisiveVerdict), digest: key };
-  });pending.set(key,lookup);
+  });pending.set(flight,lookup);
   try{const result=await lookup;cache.set(key,{expires:now+TTL_MS,result});
     while(cache.size>MAX_ENTRIES)cache.delete(cache.keys().next().value!);return result;
-  }finally{pending.delete(key);}
+  }finally{pending.delete(flight);}
 }
 
 // A Hosted campaign is screened copy by copy, exactly as single messages are, but each distinct copy only once

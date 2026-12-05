@@ -22,8 +22,6 @@ export const stepScope = (step: { workspaceId: string; enrollmentId: string; nod
 export const flowStepKey = (enrollmentId: string, node: string) => `flow:${enrollmentId}:${node}`;
 /** The marker's request hash. A request's hash is a SHA-256 digest (64 hex characters), so none can equal it. */
 export const CLOSED_KEY = 'flow-step-closed';
-/** A pending claim this old is from an attempt taken to have crashed: the replay rule's own limit (core/idempotency.ts replay). */
-const CRASHED_SECONDS = 600;
 const row = (s: IdempotencyScope) => sql`workspace_id = ${s.workspaceId} AND actor_key_id = ${s.actorKeyId} AND path = ${s.path} AND request_key = ${s.key}`;
 
 /** The email a key's record says the step's request admitted, if it holds one. */
@@ -58,15 +56,4 @@ export async function closeKey(tx: DbExecutor, scope: IdempotencyScope, requestH
     }
   }
   return 'busy';
-}
-/**
- * Frees the claim of an attempt that crashed: pending, of this request, and over ten minutes old by the database's clock.
- * Says whether it did. Safe under the fence even if that attempt is only slow: the request's hash is every attempt's, so a
- * late one may complete a newer attempt's claim, but a result is stored under a key at most once (completeHeld needs it
- * pending), in the transaction that writes the email, and is never deleted. At most one attempt commits an email; every
- * other rolls back, and a late one whose claim is gone commits nothing.
- */
-export async function freeCrashedKey(tx: DbExecutor, scope: IdempotencyScope, requestHash: string) {
-  return (await tx.execute(sql`DELETE FROM sending_idempotency WHERE ${row(scope)} AND result IS NULL AND request_hash = ${requestHash}
-    AND created_at < clock_timestamp() - make_interval(secs => ${CRASHED_SECONDS}) RETURNING 1`)).rows.length > 0;
 }

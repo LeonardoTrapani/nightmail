@@ -37,12 +37,13 @@ export const visibleWords = (text: string) => text.match(VISIBLE_WORDS)?.length 
 // Pictures carry words the screen cannot read: a probation message is refused when its images, by the size a client
 // draws them at, outweigh the words beside them. A 200 x 200 logo needs none; every further 600 x 300 needs 25 words.
 const IMAGE_FREE_PIXELS = 200 * 200, IMAGE_PIXELS_PER_WORD = 600 * 300 / 25;
-const tooFewWords = (imageArea: number, words: number) => imageArea > IMAGE_FREE_PIXELS + words * IMAGE_PIXELS_PER_WORD;
+// An area that is no number (NaN: an infinite side times a zero one) is refused: no count of words lets it through.
+const tooFewWords = (imageArea: number, words: number) => !(imageArea <= IMAGE_FREE_PIXELS + words * IMAGE_PIXELS_PER_WORD);
 /** The fewest words that let pictures of this drawn area through, by the rule's own comparison (tooFewWords), so a
  *  message with exactly this many passes and one with a word fewer does not. Undefined when no count could. */
 function wordsNeeded(imageArea: number) {
   let n = Math.max(0, Math.ceil((imageArea - IMAGE_FREE_PIXELS) / IMAGE_PIXELS_PER_WORD));
-  if (!Number.isSafeInteger(n)) return Number.isNaN(n) ? 0 : undefined;
+  if (!Number.isSafeInteger(n)) return undefined;
   while (tooFewWords(imageArea, n)) n++;
   while (n > 0 && !tooFewWords(imageArea, n - 1)) n--;
   return n;
@@ -682,7 +683,8 @@ const UA_SCALE: Record<string, number> = { small: 1 / 1.2, sub: 1 / 1.2, sup: 1 
 const PREHEADER_STYLE = 'display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all';
 const hides = (style: string) => /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?|max-height\s*:\s*0(?:px)?|font-size\s*:\s*[01](?:\.\d+)?(?:px|pt)?)\s*(?:;|$)/i.test(style);
 
-const lengthOf = (v: string | undefined) => v === undefined ? undefined : /%$/.test(v) ? Math.round(parseFloat(v) * 6) : /^\d+$/.test(v) ? Number(v) : px(v);
+// A percentage is of a 600 px column; one with no number before it ("%") declares nothing.
+const lengthOf = (v: string | undefined) => v === undefined ? undefined : /%$/.test(v) ? (/^(?:\d+(?:\.\d+)?|\.\d+)%$/.test(v) ? Math.round(parseFloat(v) * 6) : undefined) : /^\d+$/.test(v) ? Number(v) : px(v);
 /** The area a client draws a picture at: per side the larger of the attribute and the style, full width when neither is declared. */
 function drawnArea(attribute: (name: string) => string | undefined, style: (name: string) => string | undefined) {
   const side = (name: 'width' | 'height') => { const sizes = [lengthOf(style(name)), lengthOf(attribute(name))].filter((n): n is number => n !== undefined); return sizes.length ? Math.max(...sizes) : undefined; };

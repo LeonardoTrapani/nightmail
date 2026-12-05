@@ -104,6 +104,21 @@ const rolledBackRequests = new WeakSet<Request>();
 export const rolledBack = (c: Ctx) => { rolledBackRequests.add(c.req.raw); };
 // `held` (the fence): only a claim that is still this request's, by its hash.
 const release = (db: DbExecutor, s: IdempotencyScope, held?: string) => db.execute(sql`DELETE FROM sending_idempotency WHERE ${where(s)} AND result IS NULL${held === undefined ? sql`` : sql` AND request_hash = ${held}`}`);
+/** A pending claim this old is from an attempt taken to have crashed: the replay rule's own limit (replay). */
+const CRASHED_SECONDS = 600;
+/**
+ * Frees the claim of an attempt that crashed: pending, of this request, and over ten minutes old by the database's clock.
+ * Says whether it did. Only under the fence: a fenced attempt stores its result in the transaction that writes (completeHeld),
+ * so a claim still pending wrote nothing. Safe even if that attempt is only slow: the request's hash is every attempt's, so a
+ * late one may complete a newer attempt's claim, but a result is stored under a key at most once (completeHeld needs it
+ * pending) and is never deleted. At most one attempt commits; every other rolls back, and a late one whose claim is gone
+ * commits nothing. Flows free a crashed step's key with it too (flows/runner.ts).
+ */
+export async function freeCrashedKey(db: DbExecutor, s: IdempotencyScope, requestHash: string) {
+  return (await db.execute(sql`DELETE FROM sending_idempotency WHERE ${where(s)} AND result IS NULL AND request_hash = ${requestHash}
+    AND created_at < clock_timestamp() - make_interval(secs => ${CRASHED_SECONDS}) RETURNING 1`)).rows.length > 0;
+}
+const crashed = (state: ClaimState, hash: string) => !state.busy && state.hash === hash && !state.previous && Date.now() - Date.parse(state.createdAt!) >= CRASHED_SECONDS * 1000;
 
 const inProgress = () => new ApiError(409, 'IDEMPOTENCY_IN_PROGRESS', 'Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.', undefined, true);
 /** The replay rule. Returns the stored result of a finished request; throws for every other state. */
@@ -114,7 +129,7 @@ export function replay<T>(state: ClaimState, hash: string): T {
   if (stored?.unknown === true) throw new ApiError(409, 'IDEMPOTENCY_OUTCOME_UNKNOWN', 'The original request failed after it may have committed. Check whether it took effect before starting another request.');
   if (stored?.oversized === true) throw oversizedResultError(typeof stored.id === 'string' ? stored.id : null);
   if (!stored) {
-    if (Date.now() - Date.parse(state.createdAt!) >= 600_000) throw new ApiError(409, 'IDEMPOTENCY_OUTCOME_UNKNOWN', 'No result was recorded within ten minutes. Check whether the request took effect before starting another.');
+    if (Date.now() - Date.parse(state.createdAt!) >= CRASHED_SECONDS * 1000) throw new ApiError(409, 'IDEMPOTENCY_OUTCOME_UNKNOWN', 'No result was recorded within ten minutes. Check whether the request took effect before starting another.');
     throw inProgress();
   }
   return stored as T;
@@ -127,7 +142,8 @@ export function replay<T>(state: ClaimState, hash: string): T {
  *   it: the claim commits first, pending, and the transaction stores the result with the write. A failure leaves no
  *   result, so it frees the key; a commit whose acknowledgement was lost keeps its result and replays.
  * - fence (Config.claimFence): with prepare, the write commits only while the claim is still this request's (completeHeld),
- *   and a failure frees only that claim.
+ *   and a failure frees only that claim. A claim of this request left pending over ten minutes wrote nothing, so it is freed
+ *   and claimed again (freeCrashedKey) rather than answered IDEMPOTENCY_OUTCOME_UNKNOWN.
  * - replayed: rechecks that the caller may still read a replayed result.
  * - timings: a send's request timings (claimedSend, always with prepare): the claim, the transaction and the release.
  */
@@ -139,7 +155,12 @@ export async function idempotent<T extends Record<string, unknown>>(db: Database
   const hash = await requestHash(body);
   const answer = async (tx: DbExecutor, state: ClaimState) => { const result = replay<T>(state, hash); await replayed?.(tx, result); return result; };
   if (prepare) {
-    const state = await timedStep(timings, 'claim-db', () => claim(db, scope, hash));
+    let state = await timedStep(timings, 'claim-db', () => claim(db, scope, hash));
+    if (state && fence && crashed(state, hash)) {
+      state = await timedStep(timings, 'claim-db', async () => { await freeCrashedKey(db, scope, hash); return claim(db, scope, hash); });
+      // Still pending: younger by the database's clock, or another retry's new claim. Either is in flight.
+      if (state && !state.busy && state.hash === hash && !state.previous) throw inProgress();
+    }
     if (state) return answer(db, state);
     try {
       await prepare();
