@@ -1,5 +1,5 @@
-// Welk's self-hosted installation at https://mail.welk.app, a single-tenant deployment that signs in with Google Workspace.
-// Its Cloudflare resources (EU R2 buckets, EU queues, Hyperdrive) come from Welk's stacks/mail.ts: replace every
+// Allen's self-hosted installation at https://mail.heyallen.com, a single-tenant deployment that signs in with Google Workspace.
+// Its Cloudflare resources (EU R2 buckets, EU queues, Hyperdrive) come from Allen's stacks/mail.ts: replace every
 // REPLACE_WITH_* value with that stack's outputs before deploying. The account comes from CLOUDFLARE_ACCOUNT_ID.
 // Worker secrets, never set here: NIGHTMAIL_ROOT_SECRET, ACCOUNT_CLIENT_ID, ACCOUNT_CLIENT_SECRET (the Google OAuth web
 // client's, which registers ${PUBLIC_URL}/api/auth/callback/account as its redirect URI), AUTH_ALLOWED_SUBJECTS, and the AWS keys
@@ -9,7 +9,7 @@
   "name": "welk-nightmail",
   "define": { "NIGHTMAIL_AWS_NAMES": "true" },
   "workers_dev": false,
-  "routes": [{ "pattern": "mail.welk.app", "custom_domain": true }],
+  "routes": [{ "pattern": "mail.heyallen.com", "custom_domain": true }],
   "main": "src/worker.ts",
   "compatibility_date": "2026-09-08",
   "compatibility_flags": ["nodejs_compat"],
@@ -21,7 +21,7 @@
     "run_worker_first": ["/", "/v1", "/v1/*", "/api", "/api/*", "/mcp", "/mcp/*", "/.well-known", "/.well-known/*", "/unsubscribe", "/unsubscribe/*", "/i/*", "/health", "/health/*", "/internal/*", "/openapi.json", "/docs.md", "/docs/operations/*", "/docs/tags/*", "/llms.txt"]
   },
   "vars": {
-    "PUBLIC_URL": "https://mail.welk.app",
+    "PUBLIC_URL": "https://mail.heyallen.com",
     // Google Workspace OIDC: RS256 ID tokens, no acr, and a client secret (ACCOUNT_CLIENT_SECRET, client_secret_post).
     "ACCOUNT_ISSUER": "https://accounts.google.com",
     "ACCOUNT_ID_TOKEN_ALG": "RS256",
