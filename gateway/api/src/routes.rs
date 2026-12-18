@@ -9,8 +9,8 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, TRANSFER_ENCODING,
-    UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HOST, HeaderValue,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Version};
@@ -551,7 +551,17 @@ fn finish(
         None => (&died, None, None),
     };
     let mut response = match result {
-        Ok(body) => respond(answering.success, request_id, body.clone()),
+        Ok(body) => {
+            let mut res = respond(answering.success, request_id, body.clone());
+            if let Some(tag) = outcome
+                .as_ref()
+                .and_then(|o| o.etag.as_deref())
+                .and_then(|tag| HeaderValue::from_str(tag).ok())
+            {
+                res.headers_mut().insert(ETAG, tag);
+            }
+            res
+        }
         Err(failure) => failure.response(request_id),
     };
     if let (Some(_), Some(took)) = (workspace, timing) {
@@ -815,7 +825,7 @@ pub fn ledger(openapi: &Value) -> String {
     let ts_count = ops.len() - owned_count;
     let total = ops.len();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1/R2 reads [18 R1 + 21 R2], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1/R2/R3 reads [18 R1 + 21 R2 + 27 R3], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
     )
 }
@@ -867,8 +877,9 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 39 R1/R2 read routes (`reads/`) both approval-backed and child-sender keys are left
-  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode).
+  request passes through; on the 66 R1/R2/R3 read routes (`reads/`) both approval-backed and child-sender keys are left
+  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode);
+  `nm_mbx_` inbox keys also pass through on inbound/inbox routes without touching the database.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
@@ -885,6 +896,15 @@ Deferred from Milestone R2 to R4 (12 of the 33 planned R2 operations remain prox
 - `listCampaigns` (`GET /v1/campaigns`), `getCampaign` (`GET /v1/campaigns/{id}`), `getCampaignStats` (`GET /v1/campaigns/{id}/stats`): read-side background `campaignStats` job enqueues (`listId` / `statsDue`), Durable Object `agentVisit` presence, and `campaignViews`/`sendEstimates`/`deliveryView`.
 - `getNewsletter` (`GET /v1/newsletters/{id}`): read-side background `audience.newsletterReaders` job enqueue for stale large lists (`> 10,000` members).
 - `getContactImport` (`GET /v1/contact-imports/{id}`): streams up to 50,000-row JSON payloads under `IMPORT_GET_RESERVATION_BYTES` concurrency lease (`429`/`503 IMPORT_CONCURRENCY_LIMIT`).
+
+Deferred from Milestone R3 to R4 (11 of the 38 planned R3 operations remain proxied to TypeScript):
+- `listEndpoints` (`GET /v1/endpoints`), `getEndpoint` (`GET /v1/endpoints/{name}`), `getEndpointReplyForwarding` (`GET /v1/endpoints/{name}/reply-forwarding`), `listInboundEndpoints` (`GET /v1/inbound/endpoints`), `getInboundOverview` (`GET /v1/inbound/overview`): decrypt `mailbox_webhooks.encrypted_target` via AES-256-GCM (`endpointTarget`/`endpointView`, plus `compileConfig` fallback in `getInboundOverview`).
+- `listInboundEvents` (`GET /v1/inbound/events`): optional long-poll `wait` (0–30 s) with `reservePolls` budget reservation and `longPoll` waiting.
+- `listInboxMessages` (`GET /v1/inboxes/{id}/messages`): optional Durable-Object-backed long-poll `wait` (0–30 s) with `reservePolls`, plus `visibleMail` (`parse5` HTML/CSS parsing and OTP/link extraction).
+- `getRuleVersion` (`GET /v1/rules/version`): long-poll (`wait` defaults to 25 s) with mandatory `reservePolls` extra budget charge and `waitForPollTick`.
+- `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`): `includeDelivery=true` performs S3/R2 URL signing (`mailboxS3`/`signedUrl`) and `archiveMailboxFiles`; `includeHtml=true` parses HTML via `parse5` (`boundedHtmlFragment`); default calls `safeMailText`/`visibleMail` (`parse5`) when `text IS NULL`.
+- `getInboundThread` (`GET /v1/inbound/threads/{threadId}`): calls `messageView` -> `safeMailText`/`visibleMail` (`parse5`) when `text IS NULL`, plus `htmlToPlain` and `replyText`.
+- `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`): performs S3/R2 attachment URL signing (`mailboxS3`/`signedUrl`), `safeForwardHtml` sanitization, and `visibleMail` (`parse5`).
 
 ";
 
@@ -1310,6 +1330,8 @@ pub(crate) mod tests {
             mailgw_enabled: false,
             flows: false,
             has_builtin_domain: false,
+            regional_sending: Some(false),
+            has_mx_inbound_region: false,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -1864,6 +1886,15 @@ pub(crate) mod tests {
             "/v1/metrics",
             "/v1/api-keys",
             "/v1/templates",
+            "/v1/inbound/policy",
+            "/v1/inbound/domains",
+            "/v1/inbound/addresses",
+            "/v1/inboxes",
+            "/v1/inboxes/mbx_1/changes?since=0",
+            "/v1/inbound/threads",
+            "/v1/inbound/messages",
+            "/v1/routing",
+            "/v1/rules",
         ] {
             let req = format!(
                 "GET {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"

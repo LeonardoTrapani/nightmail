@@ -44,8 +44,9 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 39 R1/R2 read routes (`reads/`) both approval-backed and child-sender keys are left
-  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode).
+  request passes through; on the 66 R1/R2/R3 read routes (`reads/`) both approval-backed and child-sender keys are left
+  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode);
+  `nm_mbx_` inbox keys also pass through on inbound/inbox routes without touching the database.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
@@ -63,7 +64,16 @@ Deferred from Milestone R2 to R4 (12 of the 33 planned R2 operations remain prox
 - `getNewsletter` (`GET /v1/newsletters/{id}`): read-side background `audience.newsletterReaders` job enqueue for stale large lists (`> 10,000` members).
 - `getContactImport` (`GET /v1/contact-imports/{id}`): streams up to 50,000-row JSON payloads under `IMPORT_GET_RESERVATION_BYTES` concurrency lease (`429`/`503 IMPORT_CONCURRENCY_LIMIT`).
 
-Coverage: 42/259 public OpenAPI operations owned in Rust on their stated request shapes (40 GET reads: 1 existing `getEmail` + 39 R1/R2 reads [18 R1 + 21 R2], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; 2 POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). 217/259 pass through to TypeScript.
+Deferred from Milestone R3 to R4 (11 of the 38 planned R3 operations remain proxied to TypeScript):
+- `listEndpoints` (`GET /v1/endpoints`), `getEndpoint` (`GET /v1/endpoints/{name}`), `getEndpointReplyForwarding` (`GET /v1/endpoints/{name}/reply-forwarding`), `listInboundEndpoints` (`GET /v1/inbound/endpoints`), `getInboundOverview` (`GET /v1/inbound/overview`): decrypt `mailbox_webhooks.encrypted_target` via AES-256-GCM (`endpointTarget`/`endpointView`, plus `compileConfig` fallback in `getInboundOverview`).
+- `listInboundEvents` (`GET /v1/inbound/events`): optional long-poll `wait` (0–30 s) with `reservePolls` budget reservation and `longPoll` waiting.
+- `listInboxMessages` (`GET /v1/inboxes/{id}/messages`): optional Durable-Object-backed long-poll `wait` (0–30 s) with `reservePolls`, plus `visibleMail` (`parse5` HTML/CSS parsing and OTP/link extraction).
+- `getRuleVersion` (`GET /v1/rules/version`): long-poll (`wait` defaults to 25 s) with mandatory `reservePolls` extra budget charge and `waitForPollTick`.
+- `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`): `includeDelivery=true` performs S3/R2 URL signing (`mailboxS3`/`signedUrl`) and `archiveMailboxFiles`; `includeHtml=true` parses HTML via `parse5` (`boundedHtmlFragment`); default calls `safeMailText`/`visibleMail` (`parse5`) when `text IS NULL`.
+- `getInboundThread` (`GET /v1/inbound/threads/{threadId}`): calls `messageView` -> `safeMailText`/`visibleMail` (`parse5`) when `text IS NULL`, plus `htmlToPlain` and `replyText`.
+- `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`): performs S3/R2 attachment URL signing (`mailboxS3`/`signedUrl`), `safeForwardHtml` sanitization, and `visibleMail` (`parse5`).
+
+Coverage: 69/259 public OpenAPI operations owned in Rust on their stated request shapes (67 GET reads: 1 existing `getEmail` + 66 R1/R2/R3 reads [18 R1 + 21 R2 + 27 R3], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; 2 POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). 190/259 pass through to TypeScript.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
@@ -160,39 +170,39 @@ Coverage: 42/259 public OpenAPI operations owned in Rust on their stated request
 | receiveCloudFormationSnsEvent | POST | /v1/events/cloudformation | typescript |
 | receiveSesSnsEvent | POST | /v1/events/ses | typescript |
 | sendFeedback | POST | /v1/feedback | typescript |
-| listInboundAddresses | GET | /v1/inbound/addresses | typescript |
+| listInboundAddresses | GET | /v1/inbound/addresses | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical domain, origin, kind, permanent=true, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createInboundAddress | POST | /v1/inbound/addresses | typescript |
 | deleteInboundAddress | DELETE | /v1/inbound/addresses/{addressId} | typescript |
-| getInboundAddress | GET | /v1/inbound/addresses/{addressId} | typescript |
+| getInboundAddress | GET | /v1/inbound/addresses/{addressId} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateInboundAddress | PATCH | /v1/inbound/addresses/{addressId} | typescript |
 | setInboundAddressFlow | PATCH | /v1/inbound/addresses/{addressId}/flow | typescript |
-| listInboundDomains | GET | /v1/inbound/domains | typescript |
-| getInboundDomain | GET | /v1/inbound/domains/{id} | typescript |
+| listInboundDomains | GET | /v1/inbound/domains | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
+| getInboundDomain | GET | /v1/inbound/domains/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateInboundDomain | PATCH | /v1/inbound/domains/{id} | typescript |
 | checkInboundDomain | POST | /v1/inbound/domains/{id}/check | typescript |
 | disableInboundDomain | POST | /v1/inbound/domains/{id}/disable | typescript |
 | enableInboundDomain | POST | /v1/inbound/domains/{id}/enable | typescript |
-| listReceivingHosts | GET | /v1/inbound/domains/{id}/hosts | typescript |
+| listReceivingHosts | GET | /v1/inbound/domains/{id}/hosts | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | addReceivingHost | POST | /v1/inbound/domains/{id}/hosts | typescript |
 | removeReceivingHost | DELETE | /v1/inbound/domains/{id}/hosts/{hostId} | typescript |
 | updateReceivingHost | PATCH | /v1/inbound/domains/{id}/hosts/{hostId} | typescript |
-| listInboundSubdomains | GET | /v1/inbound/domains/{id}/subdomains | typescript |
+| listInboundSubdomains | GET | /v1/inbound/domains/{id}/subdomains | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional status (active, disabled, all), canonical host cursor (1 to 200 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createInboundSubdomain | POST | /v1/inbound/domains/{id}/subdomains | typescript |
 | removeInboundSubdomain | DELETE | /v1/inbound/domains/{id}/subdomains/{subdomainId} | typescript |
-| getInboundSubdomain | GET | /v1/inbound/domains/{id}/subdomains/{subdomainId} | typescript |
+| getInboundSubdomain | GET | /v1/inbound/domains/{id}/subdomains/{subdomainId} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateInboundSubdomain | PATCH | /v1/inbound/domains/{id}/subdomains/{subdomainId} | typescript |
 | listInboundEndpoints | GET | /v1/inbound/endpoints | typescript |
 | listInboundEvents | GET | /v1/inbound/events | typescript |
-| listInboundMessages | GET | /v1/inbound/messages | typescript |
+| listInboundMessages | GET | /v1/inbound/messages | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, includeDelivery, region, threadId, direction, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | getInboundMessage | GET | /v1/inbound/messages/{messageId} | typescript |
 | getInboundAttachment | GET | /v1/inbound/messages/{messageId}/attachments/{attachmentId} | typescript |
 | downloadInboundAttachment | GET | /v1/inbound/messages/{messageId}/parts/{attachmentId} | typescript |
 | redeliverInboundMessage | POST | /v1/inbound/messages/{messageId}/redeliver | typescript |
 | getInboundOverview | GET | /v1/inbound/overview | typescript |
-| getInboundScanPolicy | GET | /v1/inbound/policy | typescript |
+| getInboundScanPolicy | GET | /v1/inbound/policy | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateInboundScanPolicy | PATCH | /v1/inbound/policy | typescript |
 | releaseRetiredAddress | DELETE | /v1/inbound/retired/{address} | typescript |
-| listInboundThreads | GET | /v1/inbound/threads | typescript |
+| listInboundThreads | GET | /v1/inbound/threads | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, view, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createInboundThread | POST | /v1/inbound/threads | typescript |
 | getInboundThread | GET | /v1/inbound/threads/{threadId} | typescript |
 | updateInboundThread | PATCH | /v1/inbound/threads/{threadId} | typescript |
@@ -202,21 +212,21 @@ Coverage: 42/259 public OpenAPI operations owned in Rust on their stated request
 | deleteInboundWebhook | DELETE | /v1/inbound/webhooks/{id} | typescript |
 | getInboundWebhook | GET | /v1/inbound/webhooks/{id} | typescript |
 | updateInboundWebhook | PATCH | /v1/inbound/webhooks/{id} | typescript |
-| listInboundWebhookDeliveries | GET | /v1/inbound/webhooks/{id}/deliveries | typescript |
+| listInboundWebhookDeliveries | GET | /v1/inbound/webhooks/{id}/deliveries | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | retryInboundWebhookDelivery | POST | /v1/inbound/webhooks/{id}/deliveries/{deliveryId}/retry | typescript |
 | rotateInboundWebhookSecret | POST | /v1/inbound/webhooks/{id}/rotate-secret | typescript |
 | testInboundWebhook | POST | /v1/inbound/webhooks/{id}/test | typescript |
 | createInboxConnection | POST | /v1/inbox-connections | typescript |
-| listInboxes | GET | /v1/inboxes | typescript |
+| listInboxes | GET | /v1/inboxes | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical type, status, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createInbox | POST | /v1/inboxes | typescript |
 | deleteInbox | DELETE | /v1/inboxes/{id} | typescript |
-| getInbox | GET | /v1/inboxes/{id} | typescript |
+| getInbox | GET | /v1/inboxes/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateInbox | PATCH | /v1/inboxes/{id} | typescript |
 | listInboxAppPasswords | GET | /v1/inboxes/{id}/app-passwords | typescript |
 | createInboxAppPassword | POST | /v1/inboxes/{id}/app-passwords | typescript |
 | revokeInboxAppPassword | DELETE | /v1/inboxes/{id}/app-passwords/{passwordId} | typescript |
-| getInboxChanges | GET | /v1/inboxes/{id}/changes | typescript |
-| listInboxFolders | GET | /v1/inboxes/{id}/folders | typescript |
+| getInboxChanges | GET | /v1/inboxes/{id}/changes | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, required canonical non-negative integer since (0 to 999999999999999999), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
+| listInboxFolders | GET | /v1/inboxes/{id}/folders | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createInboxFolder | POST | /v1/inboxes/{id}/folders | typescript |
 | deleteInboxFolder | DELETE | /v1/inboxes/{id}/folders/{folder} | typescript |
 | updateInboxFolder | PATCH | /v1/inboxes/{id}/folders/{folder} | typescript |
@@ -252,35 +262,35 @@ Coverage: 42/259 public OpenAPI operations owned in Rust on their stated request
 | configureRegionAutoValidation | PUT | /v1/regions/{region}/auto-validation | typescript |
 | discoverRegion | GET | /v1/regions/{region}/discovery | typescript |
 | provisionRegion | POST | /v1/regions/{region}/provision | typescript |
-| getRouting | GET | /v1/routing | typescript |
+| getRouting | GET | /v1/routing | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query or format=config, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | applyRouting | PUT | /v1/routing | typescript |
-| getRoutingAudit | GET | /v1/routing/audit | typescript |
-| listRoutes | GET | /v1/routing/routes | typescript |
+| getRoutingAudit | GET | /v1/routing/audit | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical resource, actor, UTC ISO since (1970..=9999), version:resourceId cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
+| listRoutes | GET | /v1/routing/routes | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical match cursor (1 to 254 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createRoute | POST | /v1/routing/routes | typescript |
 | deleteRoute | DELETE | /v1/routing/routes/{id} | typescript |
-| getRoute | GET | /v1/routing/routes/{id} | typescript |
+| getRoute | GET | /v1/routing/routes/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID or key of 1 to 128 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateRoute | PATCH | /v1/routing/routes/{id} | typescript |
 | testRouting | POST | /v1/routing/test | typescript |
-| listRoutingVersions | GET | /v1/routing/versions | typescript |
-| getRoutingVersion | GET | /v1/routing/versions/{v} | typescript |
+| listRoutingVersions | GET | /v1/routing/versions | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical numeric cursor (0 to 999999999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
+| getRoutingVersion | GET | /v1/routing/versions/{v} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), non-negative integer v (0 to 999999999), optional canonical offset cursor (0 to 99999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | restoreRoutingVersion | POST | /v1/routing/versions/{v}/restore | typescript |
-| getRules | GET | /v1/rules | typescript |
+| getRules | GET | /v1/rules | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer version, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | applyRules | PUT | /v1/rules | typescript |
 | attachRules | PUT | /v1/rules/attachments | typescript |
 | checkRule | POST | /v1/rules/check | typescript |
 | setDecisionOptIns | PUT | /v1/rules/decisions | typescript |
-| listRuleVersions | GET | /v1/rules/history | typescript |
-| listRuleRecipes | GET | /v1/rules/recipes | typescript |
+| listRuleVersions | GET | /v1/rules/history | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
+| listRuleRecipes | GET | /v1/rules/recipes | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createRuleFromRecipe | POST | /v1/rules/recipes | typescript |
 | restoreRuleVersion | POST | /v1/rules/restore | typescript |
 | deleteRule | DELETE | /v1/rules/scripts/{key} | typescript |
-| getRule | GET | /v1/rules/scripts/{key} | typescript |
+| getRule | GET | /v1/rules/scripts/{key} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), rule key of 1 to 63 lowercase letters, digits or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateRule | PATCH | /v1/rules/scripts/{key} | typescript |
 | saveRule | PUT | /v1/rules/scripts/{key} | typescript |
 | updateRuleFromRecipe | PUT | /v1/rules/scripts/{key}/recipe | typescript |
-| listRuleTemplates | GET | /v1/rules/templates | typescript |
+| listRuleTemplates | GET | /v1/rules/templates | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | testRules | POST | /v1/rules/test | typescript |
-| getRuleTypings | GET | /v1/rules/typings | typescript |
+| getRuleTypings | GET | /v1/rules/typings | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | getRuleVersion | GET | /v1/rules/version | typescript |
 | listSegments | GET | /v1/segments | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100 (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createSegment | POST | /v1/segments | typescript |

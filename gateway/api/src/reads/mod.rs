@@ -1,10 +1,10 @@
-//! Expanded single-round-trip read routes (R1 + R2), sharing the same API-key credential, budget-charge and
+//! Expanded single-round-trip read routes (R1 + R2 + R3), sharing the same API-key credential, budget-charge and
 //! `last_used_at` CTE semantics as `db.rs` / `api/src/auth/keys.ts`.
 //!
-//! All 39 routes (18 R1 + 21 R2) run in reverse-proxy mode (`!proxy.reads_only()`). In dedicated read-slot mode
+//! All 66 routes (18 R1 + 21 R2 + 27 R3) run in reverse-proxy mode (`!proxy.reads_only()`). In dedicated read-slot mode
 //! (`NIGHTMAIL_ORIGIN_MODE=reads`), only routes whose columns are already granted to the restricted
 //! reader role in `api/scripts/grant-origin-reads.ts` are enabled (`listEmails`, which shares
-//! `getEmail`'s granted tables); the other 38 stay gated to reverse-proxy mode until their grants land.
+//! `getEmail`'s granted tables); the other 65 stay gated to reverse-proxy mode until their grants land.
 //!
 //! Sender-bound keys (`sender_id IS NOT NULL`) and MCP-approval-backed keys (`grant_id IS NOT NULL`)
 //! are left uncharged, untouched and unread in SQL, and returned as `Read::Unowned` so the caller
@@ -34,6 +34,131 @@ macro_rules! auth_params {
 macro_rules! auth_ok {
     () => {
         "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL AND credential.sender_id IS NULL"
+    };
+}
+
+/// Predicate satisfied only for an active, within-budget, non-sender, non-grant, unrestricted `manage` API key
+/// (used by admin-only `mailboxAuth` and `receivingAdmin` statements so refused callers skip data scans).
+macro_rules! mailbox_admin_ok {
+    () => {
+        concat!(
+            auth_ok!(),
+            " AND jsonb_array_length(credential.domains) = 0 AND credential.permissions ? 'manage'"
+        )
+    };
+}
+
+/// Predicate satisfied for `mailboxAuth` with `domainMailAccess` (`GET /v1/inbound/threads`, `GET /v1/inbound/messages`):
+/// unrestricted `manage`, OR domain-restricted with `read` or `manage`.
+macro_rules! domain_mail_ok {
+    () => {
+        concat!(
+            auth_ok!(),
+            " AND ((jsonb_array_length(credential.domains) = 0 AND credential.permissions ? 'manage') OR (jsonb_array_length(credential.domains) > 0 AND (credential.permissions ? 'read' OR credential.permissions ? 'manage')))"
+        )
+    };
+}
+
+/// `api/src/domains/mail.ts hostInDomains` for an address SQL expression against `credential.domains`.
+macro_rules! host_in_domains {
+    ($addr:expr) => {
+        concat!(
+            "(position('@' in ",
+            $addr,
+            ") > 0 AND EXISTS (SELECT FROM jsonb_array_elements_text(credential.domains) limit_domain(name) WHERE lower(regexp_replace(",
+            $addr,
+            ", '^.*@', '')) = limit_domain.name OR right(lower(regexp_replace(",
+            $addr,
+            ", '^.*@', '')), length(limit_domain.name) + 1) = '.' || limit_domain.name))"
+        )
+    };
+}
+
+/// `api/src/domains/mail.ts addressedToDomains` for a message-ID SQL expression against `credential.domains`.
+macro_rules! addressed_to_domains {
+    ($msg_id:expr) => {
+        concat!(
+            "EXISTS (SELECT FROM mail_messages addressed WHERE addressed.id = ",
+            $msg_id,
+            " AND CASE WHEN addressed.direction = 'outbound' THEN ",
+            host_in_domains!("addressed.from_address"),
+            " ELSE EXISTS (SELECT FROM jsonb_array_elements_text(addressed.envelope_to) envelope(recipient) WHERE ",
+            host_in_domains!("envelope.recipient"),
+            ") END)"
+        )
+    };
+}
+
+/// `api/src/mailbox/inbound/thread-view.ts liveBox` for a mailbox-ID SQL expression.
+macro_rules! live_box {
+    ($bid:expr) => {
+        concat!(
+            "NOT EXISTS (SELECT FROM mailboxes ended WHERE ended.id = ",
+            $bid,
+            " AND ended.delete_after <= statement_timestamp())"
+        )
+    };
+}
+
+/// `api/src/db/mailbox.ts retainedMail('perMessage')` for a `mail_messages` alias.
+macro_rules! retained_mail_per_message {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".lifecycle = 'default' OR COALESCE((SELECT true FROM mailbox_messages l JOIN mailboxes b ON b.id = l.mailbox_id WHERE l.message_id = ",
+            $alias,
+            ".id AND (b.delete_after IS NULL OR b.delete_after > statement_timestamp()) LIMIT 1), false))"
+        )
+    };
+}
+
+/// `api/src/mailbox/inbound/bounds.ts sliceJsonbArray`.
+macro_rules! slice_jsonb_array {
+    ($col:expr, $limit:literal) => {
+        concat!(
+            "CASE WHEN jsonb_array_length(",
+            $col,
+            ") <= ",
+            $limit,
+            " THEN ",
+            $col,
+            " ELSE coalesce((SELECT jsonb_agg(e ORDER BY ord) FROM (SELECT e, ord FROM jsonb_array_elements(",
+            $col,
+            ") WITH ORDINALITY t(e, ord) LIMIT ",
+            $limit,
+            ") s), '[]'::jsonb) END"
+        )
+    };
+}
+
+/// `api/src/mailbox/inbound/bounds.ts messageFieldCount`.
+macro_rules! message_field_count {
+    ($col:expr, $verdicts:expr, $key:literal) => {
+        concat!(
+            "greatest(jsonb_array_length(",
+            $col,
+            "), coalesce((",
+            $verdicts,
+            "->>'",
+            $key,
+            "')::int, 0))::int"
+        )
+    };
+}
+
+/// `api/src/core/states.ts receivingSetup` for a `domain_claims` alias.
+macro_rules! receiving_setup_sql {
+    ($dc:literal) => {
+        concat!(
+            "(SELECT CASE WHEN j.status IN ('pending','running') THEN jsonb_build_object('status','provisioning') WHEN j.status = 'failed' THEN jsonb_build_object('status','failed','error',j.last_error) END FROM jobs j WHERE ",
+            $dc,
+            ".identity->>'receivingRequested' IS NOT NULL AND j.id = (CASE WHEN ",
+            $dc,
+            ".mx_host IS NULL THEN 'domain.verify:' ELSE 'domain.mx:' END) || ",
+            $dc,
+            ".token::text)"
+        )
     };
 }
 
@@ -214,8 +339,12 @@ macro_rules! contact_json {
 pub(crate) mod audience_campaigns;
 pub(crate) mod billing_usage;
 pub(crate) mod content_analytics;
+pub(crate) mod display_text;
 pub(crate) mod domains_infra;
 pub(crate) mod emails;
+pub(crate) mod inbound_domains;
+pub(crate) mod inboxes_messages;
+pub(crate) mod routing_rules;
 pub(crate) mod workspace_identity;
 
 use std::collections::BTreeMap;
@@ -238,7 +367,7 @@ use crate::routes::{Answering, Route};
 /// `api/src/core/read-bounds.ts PAGE_MAX_BYTES`.
 pub(crate) const PAGE_MAX_BYTES: usize = 512 * 1024;
 
-/// Every statement registered by the 6 read submodules (R1 + R2), appended to `db::statements()`.
+/// Every statement registered by the 9 read submodules (R1 + R2 + R3), appended to `db::statements()`.
 pub(crate) fn statements() -> Vec<&'static Statement> {
     let mut all = Vec::new();
     all.extend(emails::statements());
@@ -247,11 +376,14 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(billing_usage::statements());
     all.extend(workspace_identity::statements());
     all.extend(content_analytics::statements());
+    all.extend(inbound_domains::statements());
+    all.extend(inboxes_messages::statements());
+    all.extend(routing_rules::statements());
     all
 }
 
-/// Parity-ledger entries for all 39 R1 (18) + R2 (21) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 39] = [
+/// Parity-ledger entries for all 66 R1 (18) + R2 (21) + R3 (27) read routes (none may contain `|`).
+pub(crate) const ROUTES: [Route; 66] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -487,6 +619,169 @@ pub(crate) const ROUTES: [Route; 39] = [
         path: "/v1/logs",
         shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, direction, status, kind, campaignId, UTC ISO from/to (from < to, 1970..=9999) and counts=false (no region, search or counts=true), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // R3 (27)
+    Route {
+        operation_id: "getInboundScanPolicy",
+        method: "GET",
+        path: "/v1/inbound/policy",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundWebhookDeliveries",
+        method: "GET",
+        path: "/v1/inbound/webhooks/{id}/deliveries",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundDomains",
+        method: "GET",
+        path: "/v1/inbound/domains",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundDomain",
+        method: "GET",
+        path: "/v1/inbound/domains/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listReceivingHosts",
+        method: "GET",
+        path: "/v1/inbound/domains/{id}/hosts",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundSubdomains",
+        method: "GET",
+        path: "/v1/inbound/domains/{id}/subdomains",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional status (active, disabled, all), canonical host cursor (1 to 200 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundSubdomain",
+        method: "GET",
+        path: "/v1/inbound/domains/{id}/subdomains/{subdomainId}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundAddresses",
+        method: "GET",
+        path: "/v1/inbound/addresses",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical domain, origin, kind, permanent=true, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundAddress",
+        method: "GET",
+        path: "/v1/inbound/addresses/{addressId}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboxes",
+        method: "GET",
+        path: "/v1/inboxes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical type, status, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInbox",
+        method: "GET",
+        path: "/v1/inboxes/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboxFolders",
+        method: "GET",
+        path: "/v1/inboxes/{id}/folders",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboxChanges",
+        method: "GET",
+        path: "/v1/inboxes/{id}/changes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, required canonical non-negative integer since (0 to 999999999999999999), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundThreads",
+        method: "GET",
+        path: "/v1/inbound/threads",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, view, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundMessages",
+        method: "GET",
+        path: "/v1/inbound/messages",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, includeDelivery, region, threadId, direction, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRouting",
+        method: "GET",
+        path: "/v1/routing",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query or format=config, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listRoutes",
+        method: "GET",
+        path: "/v1/routing/routes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical match cursor (1 to 254 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRoute",
+        method: "GET",
+        path: "/v1/routing/routes/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID or key of 1 to 128 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRoutingAudit",
+        method: "GET",
+        path: "/v1/routing/audit",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical resource, actor, UTC ISO since (1970..=9999), version:resourceId cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listRoutingVersions",
+        method: "GET",
+        path: "/v1/routing/versions",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical numeric cursor (0 to 999999999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRoutingVersion",
+        method: "GET",
+        path: "/v1/routing/versions/{v}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), non-negative integer v (0 to 999999999), optional canonical offset cursor (0 to 99999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRules",
+        method: "GET",
+        path: "/v1/rules",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer version, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRule",
+        method: "GET",
+        path: "/v1/rules/scripts/{key}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), rule key of 1 to 63 lowercase letters, digits or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listRuleVersions",
+        method: "GET",
+        path: "/v1/rules/history",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listRuleRecipes",
+        method: "GET",
+        path: "/v1/rules/recipes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listRuleTemplates",
+        method: "GET",
+        path: "/v1/rules/templates",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRuleTypings",
+        method: "GET",
+        path: "/v1/rules/typings",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -565,6 +860,60 @@ const ANS_LIST_LIST_MEMBERS: Answering =
     get_answers("/v1/lists/:id/members", "GET /v1/lists/:id/members");
 const ANS_GET_METRICS: Answering = get_answers("/v1/metrics", "GET /v1/metrics");
 const ANS_LIST_LOGS: Answering = get_answers("/v1/logs", "GET /v1/logs");
+const ANS_GET_INBOUND_SCAN_POLICY: Answering =
+    get_answers("/v1/inbound/policy", "GET /v1/inbound/policy");
+const ANS_LIST_INBOUND_WEBHOOK_DELIVERIES: Answering = get_answers(
+    "/v1/inbound/webhooks/:id/deliveries",
+    "GET /v1/inbound/webhooks/:id/deliveries",
+);
+const ANS_LIST_INBOUND_DOMAINS: Answering =
+    get_answers("/v1/inbound/domains", "GET /v1/inbound/domains");
+const ANS_GET_INBOUND_DOMAIN: Answering =
+    get_answers("/v1/inbound/domains/:id", "GET /v1/inbound/domains/:id");
+const ANS_LIST_RECEIVING_HOSTS: Answering = get_answers(
+    "/v1/inbound/domains/:id/hosts",
+    "GET /v1/inbound/domains/:id/hosts",
+);
+const ANS_LIST_INBOUND_SUBDOMAINS: Answering = get_answers(
+    "/v1/inbound/domains/:id/subdomains",
+    "GET /v1/inbound/domains/:id/subdomains",
+);
+const ANS_GET_INBOUND_SUBDOMAIN: Answering = get_answers(
+    "/v1/inbound/domains/:id/subdomains/:subdomainId",
+    "GET /v1/inbound/domains/:id/subdomains/:subdomainId",
+);
+const ANS_LIST_INBOUND_ADDRESSES: Answering =
+    get_answers("/v1/inbound/addresses", "GET /v1/inbound/addresses");
+const ANS_GET_INBOUND_ADDRESS: Answering = get_answers(
+    "/v1/inbound/addresses/:addressId",
+    "GET /v1/inbound/addresses/:addressId",
+);
+const ANS_LIST_INBOXES: Answering = get_answers("/v1/inboxes", "GET /v1/inboxes");
+const ANS_GET_INBOX: Answering = get_answers("/v1/inboxes/:id", "GET /v1/inboxes/:id");
+const ANS_LIST_INBOX_FOLDERS: Answering =
+    get_answers("/v1/inboxes/:id/folders", "GET /v1/inboxes/:id/folders");
+const ANS_GET_INBOX_CHANGES: Answering =
+    get_answers("/v1/inboxes/:id/changes", "GET /v1/inboxes/:id/changes");
+const ANS_LIST_INBOUND_THREADS: Answering =
+    get_answers("/v1/inbound/threads", "GET /v1/inbound/threads");
+const ANS_LIST_INBOUND_MESSAGES: Answering =
+    get_answers("/v1/inbound/messages", "GET /v1/inbound/messages");
+const ANS_GET_ROUTING: Answering = get_answers("/v1/routing", "GET /v1/routing");
+const ANS_LIST_ROUTES: Answering = get_answers("/v1/routing/routes", "GET /v1/routing/routes");
+const ANS_GET_ROUTE: Answering =
+    get_answers("/v1/routing/routes/:id", "GET /v1/routing/routes/:id");
+const ANS_GET_ROUTING_AUDIT: Answering = get_answers("/v1/routing/audit", "GET /v1/routing/audit");
+const ANS_LIST_ROUTING_VERSIONS: Answering =
+    get_answers("/v1/routing/versions", "GET /v1/routing/versions");
+const ANS_GET_ROUTING_VERSION: Answering =
+    get_answers("/v1/routing/versions/:v", "GET /v1/routing/versions/:v");
+const ANS_GET_RULES: Answering = get_answers("/v1/rules", "GET /v1/rules");
+const ANS_GET_RULE: Answering = get_answers("/v1/rules/scripts/:key", "GET /v1/rules/scripts/:key");
+const ANS_LIST_RULE_VERSIONS: Answering = get_answers("/v1/rules/history", "GET /v1/rules/history");
+const ANS_LIST_RULE_RECIPES: Answering = get_answers("/v1/rules/recipes", "GET /v1/rules/recipes");
+const ANS_LIST_RULE_TEMPLATES: Answering =
+    get_answers("/v1/rules/templates", "GET /v1/rules/templates");
+const ANS_GET_RULE_TYPINGS: Answering = get_answers("/v1/rules/typings", "GET /v1/rules/typings");
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -742,7 +1091,72 @@ pub(crate) struct LogsQuery {
     pub to: Option<String>,
 }
 
-/// A matched canonical R1 or R2 read request ready to dispatch once authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundSubdomainsQuery {
+    pub status: String,
+    pub cursor: Option<String>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundAddressesQuery {
+    pub domain: Option<String>,
+    pub origin: Option<String>,
+    pub kind: Option<String>,
+    pub permanent: bool,
+    pub cursor: Option<String>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboxesQuery {
+    pub kind_type: Option<String>,
+    pub status: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundThreadsQuery {
+    pub address_id: Option<String>,
+    pub view: String,
+    pub cursor: Option<TemplateCursor>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundMessagesQuery {
+    pub address_id: Option<String>,
+    pub include_delivery: bool,
+    pub region: Option<String>,
+    pub thread_id: Option<String>,
+    pub direction: String,
+    pub cursor: Option<TemplateCursor>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoutingAuditQuery {
+    pub resource: Option<String>,
+    pub actor: Option<String>,
+    pub since: Option<String>,
+    pub cursor: Option<(i32, String)>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoutingVersionQuery {
+    pub cursor: i32,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IntCursorPageQuery {
+    pub cursor: Option<i32>,
+    pub limit: i64,
+}
+
+/// A matched canonical R1, R2 or R3 read request ready to dispatch once authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     // R1 (18)
@@ -804,6 +1218,53 @@ pub(crate) enum Target {
     },
     GetMetrics(MetricsQuery),
     ListLogs(LogsQuery),
+    // R3 (27)
+    GetInboundScanPolicy,
+    ListInboundWebhookDeliveries {
+        id: String,
+        query: BoundPageQuery,
+    },
+    ListInboundDomains,
+    GetInboundDomain(String),
+    ListReceivingHosts(String),
+    ListInboundSubdomains {
+        id: String,
+        query: InboundSubdomainsQuery,
+    },
+    GetInboundSubdomain {
+        id: String,
+        subdomain_id: String,
+    },
+    ListInboundAddresses(InboundAddressesQuery),
+    GetInboundAddress(String),
+    ListInboxes(InboxesQuery),
+    GetInbox(String),
+    ListInboxFolders(String),
+    GetInboxChanges {
+        id: String,
+        since: i64,
+    },
+    ListInboundThreads(InboundThreadsQuery),
+    ListInboundMessages(InboundMessagesQuery),
+    GetRouting {
+        config_format: bool,
+    },
+    ListRoutes(IdPageQuery),
+    GetRoute(String),
+    GetRoutingAudit(RoutingAuditQuery),
+    ListRoutingVersions(IntCursorPageQuery),
+    GetRoutingVersion {
+        version: i32,
+        query: RoutingVersionQuery,
+    },
+    GetRules {
+        version: Option<i32>,
+    },
+    GetRule(String),
+    ListRuleVersions(IntCursorPageQuery),
+    ListRuleRecipes,
+    ListRuleTemplates,
+    GetRuleTypings,
 }
 
 /// Whether a request URI is eligible for `NIGHTMAIL_ORIGIN_MODE=reads` under today's
@@ -850,6 +1311,13 @@ impl Target {
                         || (!settings.has_builtin_domain
                             && settings.daily_headroom_percent.is_some()))
             }
+            Self::ListInboundDomains | Self::GetInboundDomain(_) => {
+                settings.regional_sending.is_some()
+                    && !(settings.multi_tenant && settings.has_mx_inbound_region)
+            }
+            Self::ListInboundThreads(_) | Self::ListInboundMessages(_) => {
+                settings.public_url.is_some()
+            }
             _ => true,
         }
     }
@@ -895,11 +1363,38 @@ impl Target {
             Self::ListListMembers { .. } => &ANS_LIST_LIST_MEMBERS,
             Self::GetMetrics(_) => &ANS_GET_METRICS,
             Self::ListLogs(_) => &ANS_LIST_LOGS,
+            Self::GetInboundScanPolicy => &ANS_GET_INBOUND_SCAN_POLICY,
+            Self::ListInboundWebhookDeliveries { .. } => &ANS_LIST_INBOUND_WEBHOOK_DELIVERIES,
+            Self::ListInboundDomains => &ANS_LIST_INBOUND_DOMAINS,
+            Self::GetInboundDomain(_) => &ANS_GET_INBOUND_DOMAIN,
+            Self::ListReceivingHosts(_) => &ANS_LIST_RECEIVING_HOSTS,
+            Self::ListInboundSubdomains { .. } => &ANS_LIST_INBOUND_SUBDOMAINS,
+            Self::GetInboundSubdomain { .. } => &ANS_GET_INBOUND_SUBDOMAIN,
+            Self::ListInboundAddresses(_) => &ANS_LIST_INBOUND_ADDRESSES,
+            Self::GetInboundAddress(_) => &ANS_GET_INBOUND_ADDRESS,
+            Self::ListInboxes(_) => &ANS_LIST_INBOXES,
+            Self::GetInbox(_) => &ANS_GET_INBOX,
+            Self::ListInboxFolders(_) => &ANS_LIST_INBOX_FOLDERS,
+            Self::GetInboxChanges { .. } => &ANS_GET_INBOX_CHANGES,
+            Self::ListInboundThreads(_) => &ANS_LIST_INBOUND_THREADS,
+            Self::ListInboundMessages(_) => &ANS_LIST_INBOUND_MESSAGES,
+            Self::GetRouting { .. } => &ANS_GET_ROUTING,
+            Self::ListRoutes(_) => &ANS_LIST_ROUTES,
+            Self::GetRoute(_) => &ANS_GET_ROUTE,
+            Self::GetRoutingAudit(_) => &ANS_GET_ROUTING_AUDIT,
+            Self::ListRoutingVersions(_) => &ANS_LIST_ROUTING_VERSIONS,
+            Self::GetRoutingVersion { .. } => &ANS_GET_ROUTING_VERSION,
+            Self::GetRules { .. } => &ANS_GET_RULES,
+            Self::GetRule(_) => &ANS_GET_RULE,
+            Self::ListRuleVersions(_) => &ANS_LIST_RULE_VERSIONS,
+            Self::ListRuleRecipes => &ANS_LIST_RULE_RECIPES,
+            Self::ListRuleTemplates => &ANS_LIST_RULE_TEMPLATES,
+            Self::GetRuleTypings => &ANS_GET_RULE_TYPINGS,
         }
     }
 }
 
-/// Positive grammar matching the 39 canonical R1/R2 read routes; anything else returns `None` and
+/// Positive grammar matching the 66 canonical R1/R2/R3 read routes; anything else returns `None` and
 /// passes through to TypeScript untouched.
 pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
     let segments: Vec<&str> = path.split('/').collect();
@@ -1414,6 +1909,385 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
                 to,
             }))
         }
+        // R3 (27)
+        ["", "v1", "inbound", "policy"] if query.is_none() => Some(Target::GetInboundScanPolicy),
+        ["", "v1", "inbound", "webhooks", id, "deliveries"] if plain_id(id, 120) => {
+            let expected = format!("inbound-webhook-deliveries:{id}");
+            let query = parse_bound_page(query, &expected)?;
+            Some(Target::ListInboundWebhookDeliveries {
+                id: (*id).to_owned(),
+                query,
+            })
+        }
+        ["", "v1", "inbound", "domains"] if query.is_none() => Some(Target::ListInboundDomains),
+        ["", "v1", "inbound", "domains", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetInboundDomain((*id).to_owned()))
+        }
+        ["", "v1", "inbound", "domains", id, "hosts"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::ListReceivingHosts((*id).to_owned()))
+        }
+        ["", "v1", "inbound", "domains", id, "subdomains"] if plain_id(id, 120) => {
+            let mut params = parse_raw_query_max(query, 200)?;
+            let status = match take_param(&mut params, "status") {
+                Some(raw) if matches!(raw, "active" | "disabled" | "all") => raw.to_owned(),
+                Some(_) => return None,
+                None => "active".to_owned(),
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) if is_host_cursor(raw, 200) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params.is_empty().then_some(Target::ListInboundSubdomains {
+                id: (*id).to_owned(),
+                query: InboundSubdomainsQuery {
+                    status,
+                    cursor,
+                    limit,
+                },
+            })
+        }
+        [
+            "",
+            "v1",
+            "inbound",
+            "domains",
+            id,
+            "subdomains",
+            subdomain_id,
+        ] if plain_id(id, 120) && plain_id(subdomain_id, 120) && query.is_none() => {
+            Some(Target::GetInboundSubdomain {
+                id: (*id).to_owned(),
+                subdomain_id: (*subdomain_id).to_owned(),
+            })
+        }
+        ["", "v1", "inbound", "addresses"] => {
+            let mut params = parse_raw_query_max(query, 253)?;
+            let domain = match take_param(&mut params, "domain") {
+                Some(raw)
+                    if (1..=253).contains(&raw.len())
+                        && raw
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') =>
+                {
+                    Some(raw.to_ascii_lowercase())
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            let origin = match take_param(&mut params, "origin") {
+                Some(raw) if matches!(raw, "api" | "auto") => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let kind = match take_param(&mut params, "kind") {
+                Some(raw) if matches!(raw, "address" | "inbox") => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let permanent = match take_param(&mut params, "permanent") {
+                Some("true") => true,
+                Some(_) => return None,
+                None => false,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) if plain_id(raw, 200) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboundAddresses(InboundAddressesQuery {
+                    domain,
+                    origin,
+                    kind,
+                    permanent,
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "inbound", "addresses", address_id]
+            if plain_id(address_id, 120) && query.is_none() =>
+        {
+            Some(Target::GetInboundAddress((*address_id).to_owned()))
+        }
+        ["", "v1", "inboxes"] => {
+            let mut params = parse_query(query)?;
+            let kind_type = match take_param(&mut params, "type") {
+                Some(raw) if matches!(raw, "ephemeral" | "sandbox" | "persistent") => {
+                    Some(raw.to_owned())
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            let status = match take_param(&mut params, "status") {
+                Some(raw) if matches!(raw, "active" | "expired" | "deleting") => {
+                    Some(raw.to_owned())
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboxes(InboxesQuery {
+                    kind_type,
+                    status,
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "inboxes", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetInbox((*id).to_owned()))
+        }
+        ["", "v1", "inboxes", id, "folders"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::ListInboxFolders((*id).to_owned()))
+        }
+        ["", "v1", "inboxes", id, "changes"] if plain_id(id, 120) => {
+            let mut params = parse_query(query)?;
+            let since_raw = take_param(&mut params, "since")?;
+            let since = parse_canonical_u64(since_raw, 18)?;
+            let since = i64::try_from(since).ok()?;
+            params.is_empty().then_some(Target::GetInboxChanges {
+                id: (*id).to_owned(),
+                since,
+            })
+        }
+        ["", "v1", "inbound", "threads"] => {
+            let mut params = parse_raw_query_max(query, 300)?;
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let view = match take_param(&mut params, "view") {
+                Some(raw)
+                    if matches!(
+                        raw,
+                        "all" | "inbox" | "archive" | "starred" | "trash" | "spam"
+                    ) =>
+                {
+                    raw.to_owned()
+                }
+                Some(_) => return None,
+                None => "all".to_owned(),
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_inbound_cursor(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboundThreads(InboundThreadsQuery {
+                    address_id,
+                    view,
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "inbound", "messages"] => {
+            let mut params = parse_raw_query_max(query, 300)?;
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let include_delivery = match take_param(&mut params, "includeDelivery") {
+                Some(raw) => parse_bool_str(raw)?,
+                None => false,
+            };
+            let region = match take_param(&mut params, "region") {
+                Some(raw) if plain_id(raw, 40) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let thread_id = match take_param(&mut params, "threadId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let direction = match take_param(&mut params, "direction") {
+                Some(raw) if matches!(raw, "inbound" | "outbound") => raw.to_owned(),
+                Some(_) => return None,
+                None => "inbound".to_owned(),
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_inbound_cursor(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboundMessages(InboundMessagesQuery {
+                    address_id,
+                    include_delivery,
+                    region,
+                    thread_id,
+                    direction,
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "routing"] => match query {
+            None => Some(Target::GetRouting {
+                config_format: false,
+            }),
+            Some("format=config") => Some(Target::GetRouting {
+                config_format: true,
+            }),
+            Some(_) => None,
+        },
+        ["", "v1", "routing", "routes"] => {
+            let mut params = parse_raw_query_max(query, 320)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_route_match_cursor(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 100,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListRoutes(IdPageQuery { cursor, limit }))
+        }
+        ["", "v1", "routing", "routes", id] if plain_id(id, 128) && query.is_none() => {
+            Some(Target::GetRoute((*id).to_owned()))
+        }
+        ["", "v1", "routing", "audit"] => {
+            let mut params = parse_raw_query_max(query, 240)?;
+            let resource = match take_param(&mut params, "resource") {
+                Some(raw) if plain_id(raw, 128) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let actor = match take_param(&mut params, "actor") {
+                Some(raw) => Some(decode_colon_token(raw, 200, true)?),
+                None => None,
+            };
+            let since = match take_param(&mut params, "since") {
+                Some(raw) => Some(decode_uri_iso_utc(raw)?.0),
+                None => None,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => {
+                    let decoded = decode_colon_token(raw, 200, false)?;
+                    let (ver_str, res_id) = decoded.split_once(':')?;
+                    if !(1..=9).contains(&ver_str.len())
+                        || !ver_str.bytes().all(|b| b.is_ascii_digit())
+                        || res_id.is_empty()
+                        || !res_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        return None;
+                    }
+                    let ver: i32 = ver_str.parse().ok()?;
+                    Some((ver, res_id.to_owned()))
+                }
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 50,
+            };
+            params
+                .is_empty()
+                .then_some(Target::GetRoutingAudit(RoutingAuditQuery {
+                    resource,
+                    actor,
+                    since,
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "routing", "versions"] => {
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(i32::try_from(parse_canonical_u64(raw, 9)?).ok()?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 50,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListRoutingVersions(IntCursorPageQuery {
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "routing", "versions", v] => {
+            let version = i32::try_from(parse_canonical_u64(v, 9)?).ok()?;
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => i32::try_from(parse_canonical_u64(raw, 5)?).ok()?,
+                None => 0,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 50,
+            };
+            params.is_empty().then_some(Target::GetRoutingVersion {
+                version,
+                query: RoutingVersionQuery { cursor, limit },
+            })
+        }
+        ["", "v1", "rules"] => {
+            let mut params = parse_query(query)?;
+            let version = match take_param(&mut params, "version") {
+                Some(raw) => Some(parse_positive_i32(raw)?),
+                None => None,
+            };
+            params.is_empty().then_some(Target::GetRules { version })
+        }
+        ["", "v1", "rules", "scripts", key] if is_rule_key(key) && query.is_none() => {
+            Some(Target::GetRule((*key).to_owned()))
+        }
+        ["", "v1", "rules", "history"] => {
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(parse_positive_i32(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListRuleVersions(IntCursorPageQuery {
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "rules", "recipes"] if query.is_none() => Some(Target::ListRuleRecipes),
+        ["", "v1", "rules", "templates"] if query.is_none() => Some(Target::ListRuleTemplates),
+        ["", "v1", "rules", "typings"] if query.is_none() => Some(Target::GetRuleTypings),
         _ => None,
     }
 }
@@ -1531,6 +2405,78 @@ pub(crate) async fn execute(
         Target::ListLogs(query) => {
             content_analytics::list_logs(db, settings, key_hash, &query).await
         }
+        Target::GetInboundScanPolicy => {
+            inbound_domains::get_inbound_scan_policy(db, settings, key_hash).await
+        }
+        Target::ListInboundWebhookDeliveries { id, query } => {
+            inbound_domains::list_inbound_webhook_deliveries(db, settings, key_hash, &id, &query)
+                .await
+        }
+        Target::ListInboundDomains => {
+            inbound_domains::list_inbound_domains(db, settings, key_hash).await
+        }
+        Target::GetInboundDomain(id) => {
+            inbound_domains::get_inbound_domain(db, settings, key_hash, &id).await
+        }
+        Target::ListReceivingHosts(id) => {
+            inbound_domains::list_receiving_hosts(db, settings, key_hash, &id).await
+        }
+        Target::ListInboundSubdomains { id, query } => {
+            inbound_domains::list_inbound_subdomains(db, settings, key_hash, &id, &query).await
+        }
+        Target::GetInboundSubdomain { id, subdomain_id } => {
+            inbound_domains::get_inbound_subdomain(db, settings, key_hash, &id, &subdomain_id).await
+        }
+        Target::ListInboundAddresses(query) => {
+            inbound_domains::list_inbound_addresses(db, settings, key_hash, &query).await
+        }
+        Target::GetInboundAddress(address_id) => {
+            inbound_domains::get_inbound_address(db, settings, key_hash, &address_id).await
+        }
+        Target::ListInboxes(query) => {
+            inboxes_messages::list_inboxes(db, settings, key_hash, &query).await
+        }
+        Target::GetInbox(id) => inboxes_messages::get_inbox(db, settings, key_hash, &id).await,
+        Target::ListInboxFolders(id) => {
+            inboxes_messages::list_inbox_folders(db, settings, key_hash, &id).await
+        }
+        Target::GetInboxChanges { id, since } => {
+            inboxes_messages::get_inbox_changes(db, settings, key_hash, &id, since).await
+        }
+        Target::ListInboundThreads(query) => {
+            inboxes_messages::list_inbound_threads(db, settings, key_hash, &query).await
+        }
+        Target::ListInboundMessages(query) => {
+            inboxes_messages::list_inbound_messages(db, settings, key_hash, &query).await
+        }
+        Target::GetRouting { config_format } => {
+            routing_rules::get_routing(db, settings, key_hash, config_format).await
+        }
+        Target::ListRoutes(query) => {
+            routing_rules::list_routes(db, settings, key_hash, &query).await
+        }
+        Target::GetRoute(id) => routing_rules::get_route(db, settings, key_hash, &id).await,
+        Target::GetRoutingAudit(query) => {
+            routing_rules::get_routing_audit(db, settings, key_hash, &query).await
+        }
+        Target::ListRoutingVersions(query) => {
+            routing_rules::list_routing_versions(db, settings, key_hash, &query).await
+        }
+        Target::GetRoutingVersion { version, query } => {
+            routing_rules::get_routing_version(db, settings, key_hash, version, &query).await
+        }
+        Target::GetRules { version } => {
+            routing_rules::get_rules(db, settings, key_hash, version).await
+        }
+        Target::GetRule(key) => routing_rules::get_rule(db, settings, key_hash, &key).await,
+        Target::ListRuleVersions(query) => {
+            routing_rules::list_rule_versions(db, settings, key_hash, &query).await
+        }
+        Target::ListRuleRecipes => routing_rules::list_rule_recipes(db, settings, key_hash).await,
+        Target::ListRuleTemplates => {
+            routing_rules::list_rule_templates(db, settings, key_hash).await
+        }
+        Target::GetRuleTypings => routing_rules::get_rule_typings(db, settings, key_hash).await,
     }
 }
 
@@ -1547,6 +2493,24 @@ pub(crate) async fn run<F>(
 where
     F: FnOnce(&KeyRow, &Row) -> Result<String, Failure>,
 {
+    run_with_etag(db, settings, key_hash, statement, extra, |key, row| {
+        render(key, row).map(|body| (body, None))
+    })
+    .await
+}
+
+/// Like `run`, but also emits an optional `ETag` header on `Ok` (e.g. `getRouting`, `getRules`).
+pub(crate) async fn run_with_etag<F>(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    statement: &Statement,
+    extra: &[&(dyn ToSql + Sync)],
+    render: F,
+) -> Read
+where
+    F: FnOnce(&KeyRow, &Row) -> Result<(String, Option<String>), Failure>,
+{
     let clock_iso = clock::now_iso();
     let mut values: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(3 + extra.len());
     values.push(&settings.rate_limit);
@@ -1557,36 +2521,97 @@ where
     let started = Instant::now();
     let rows = db.query(statement, &values).await;
     let timing = started.elapsed();
-    let outcome = |workspace, result| Outcome {
+    let outcome = |workspace, etag, result| Outcome {
         workspace,
         timing,
+        etag,
         result,
     };
     let rows = match rows {
         Ok(rows) => rows,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(outcome(None, None, Err(failure))),
     };
     if rows.len() > 1 {
-        return Read::Answered(outcome(None, Err(Failure::internal())));
+        return Read::Answered(outcome(None, None, Err(Failure::internal())));
     }
     let Some(row) = rows.first() else {
         return match auth::working_key(None) {
-            Ok(_) => Read::Answered(outcome(None, Err(Failure::internal()))),
-            Err(failure) => Read::Answered(outcome(None, Err(failure))),
+            Ok(_) => Read::Answered(outcome(None, None, Err(Failure::internal()))),
+            Err(failure) => Read::Answered(outcome(None, None, Err(failure))),
         };
     };
     let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
         Ok(key) => key,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(outcome(None, None, Err(failure))),
     };
     let unowned = key.sender_id.is_some() || key.grant_id.is_some();
     match (unowned, key.used) {
         (true, None) => return Read::Unowned,
         (false, Some(_)) => {}
-        _ => return Read::Answered(outcome(None, Err(Failure::internal()))),
+        _ => return Read::Answered(outcome(None, None, Err(Failure::internal()))),
     }
-    let result = render(&key, row);
-    Read::Answered(outcome(Some(key.workspace_id), result))
+    match render(&key, row) {
+        Ok((body, etag)) => Read::Answered(outcome(Some(key.workspace_id), etag, Ok(body))),
+        Err(failure) => Read::Answered(outcome(Some(key.workspace_id), None, Err(failure))),
+    }
+}
+
+/// Reads `credential.id AS key_id` from a `read_statement!` row.
+pub(crate) fn row_key_id(row: &Row) -> Result<String, Failure> {
+    row.try_get("key_id").map_err(|_| Failure::internal())
+}
+
+/// Mirrors `api/src/mailbox/inbound/bounds.ts fitPageByBytes`.
+/// Returns `(kept_count, has_more)` given each item's UTF-8 JSON byte length (always keeping at least 1 if non-empty).
+pub(crate) fn fit_page_by_bytes(
+    sizes: &[usize],
+    has_more_from_query: bool,
+    max_bytes: usize,
+    overhead: usize,
+) -> (usize, bool) {
+    if sizes.is_empty() {
+        return (0, has_more_from_query);
+    }
+    let mut bytes = overhead;
+    let mut count = 0;
+    for (i, &item_bytes) in sizes.iter().enumerate() {
+        let size = item_bytes.saturating_add(usize::from(i > 0));
+        if i > 0 && bytes.saturating_add(size) > max_bytes {
+            return (count, true);
+        }
+        bytes = bytes.saturating_add(size);
+        count += 1;
+    }
+    (count, has_more_from_query)
+}
+
+/// Sorts JSON object keys to match JavaScript `Object.keys(JSON.parse(pg_jsonb::text))`:
+/// canonical array-index keys (`0..=2^32-2`) ascending numerically first, then Postgres `jsonb`
+/// order (shorter UTF-8 byte length first, then bytewise).
+pub(crate) fn sort_js_jsonb_keys(keys: &mut [String]) {
+    let array_index = |s: &str| -> Option<u32> {
+        if s == "0" {
+            return Some(0);
+        }
+        if s.starts_with('0')
+            || s.is_empty()
+            || s.len() > 10
+            || !s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let n: u64 = s.parse().ok()?;
+        (n < u64::from(u32::MAX)).then_some(n as u32)
+    };
+    keys.sort_by(|a, b| match (array_index(a), array_index(b)) {
+        (Some(ai), Some(bi)) => ai.cmp(&bi),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a
+            .len()
+            .cmp(&b.len())
+            .then_with(|| a.as_bytes().cmp(b.as_bytes())),
+    });
 }
 
 /// Maps SQLSTATE `57014` (`statement_timeout`) to `422 READ_TOO_LARGE` (`api/src/core/http.ts readLimit`).
@@ -1927,6 +2952,27 @@ pub(crate) fn decode_template_cursor(raw: &str) -> Option<TemplateCursor> {
     let (at, id): (String, String) = serde_json::from_slice(&bytes).ok()?;
     let id_len = id.encode_utf16().count();
     if id_len == 0 || id_len > 120 || id.contains('\0') || !is_valid_timestamp(&at, true) {
+        return None;
+    }
+    Some(TemplateCursor { at, id })
+}
+
+/// Strict canonical subset of `api/src/mailbox/inbound/threads.ts decodeCursor`:
+/// base64url of `["YYYY-MM-DDTHH:MM:SS(.f{1,6})?Z", "id"]` (Zod `z.iso.datetime()` requires trailing `Z`).
+pub(crate) fn decode_inbound_cursor(raw: &str) -> Option<TemplateCursor> {
+    if raw.is_empty() || raw.len() > 300 {
+        return None;
+    }
+    let bytes = base64url_decode_strict(raw)?;
+    let (at, id): (String, String) = serde_json::from_slice(&bytes).ok()?;
+    let id_len = id.encode_utf16().count();
+    if id_len == 0
+        || id_len > 120
+        || id.contains('\0')
+        || !at.ends_with('Z')
+        || !is_valid_timestamp(&at, false)
+        || clock::ms_from_iso(&at).is_none()
+    {
         return None;
     }
     Some(TemplateCursor { at, id })
@@ -2312,6 +3358,10 @@ fn is_valid_log_status(value: &str) -> bool {
 
 /// Splits a non-empty query string into unique `(key, raw_value)` pairs without percent-decoding values.
 fn parse_raw_query(query: Option<&str>) -> Option<Vec<(&str, &str)>> {
+    parse_raw_query_max(query, 240)
+}
+
+fn parse_raw_query_max(query: Option<&str>, max_val_len: usize) -> Option<Vec<(&str, &str)>> {
     let Some(raw) = query else {
         return Some(Vec::new());
     };
@@ -2321,7 +3371,7 @@ fn parse_raw_query(query: Option<&str>) -> Option<Vec<(&str, &str)>> {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     for part in raw.split('&') {
         let (key, value) = part.split_once('=')?;
-        if !plain_id(key, 40) || value.is_empty() || value.len() > 240 {
+        if !plain_id(key, 40) || value.is_empty() || value.len() > max_val_len {
             return None;
         }
         if pairs.iter().any(|(existing, _)| *existing == key) {
@@ -2330,6 +3380,96 @@ fn parse_raw_query(query: Option<&str>) -> Option<Vec<(&str, &str)>> {
         pairs.push((key, value));
     }
     Some(pairs)
+}
+
+fn is_host_cursor(value: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_rule_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+fn parse_canonical_u64(raw: &str, max_digits: usize) -> Option<u64> {
+    if raw.is_empty() || raw.len() > max_digits || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn parse_positive_i32(raw: &str) -> Option<i32> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: i32 = raw.parse().ok()?;
+    (parsed >= 1).then_some(parsed)
+}
+
+fn decode_route_match_cursor(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = *bytes.get(i + 1)?;
+            let h2 = *bytes.get(i + 2)?;
+            let ch = match (h1, h2.to_ascii_uppercase()) {
+                (b'4', b'0') => '@',
+                (b'2', b'A') => '*',
+                (b'2', b'B') => '+',
+                _ => return None,
+            };
+            out.push(ch);
+            i += 3;
+            continue;
+        }
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'+' | b'*' | b'-')) {
+            return None;
+        }
+        out.push(char::from(b));
+        i += 1;
+    }
+    (1..=254).contains(&out.len()).then_some(out)
+}
+
+fn decode_colon_token(raw: &str, max_len: usize, allow_dot: bool) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = *bytes.get(i + 1)?;
+            let h2 = *bytes.get(i + 2)?;
+            if h1 == b'3' && matches!(h2, b'A' | b'a') {
+                out.push(':');
+                i += 3;
+                continue;
+            }
+            return None;
+        }
+        let b = bytes[i];
+        let ok = b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'-' | b':')
+            || (allow_dot && b == b'.');
+        if !ok {
+            return None;
+        }
+        out.push(char::from(b));
+        i += 1;
+    }
+    (1..=max_len).contains(&out.len()).then_some(out)
 }
 
 /// Parses a `YYYY-MM-DD` date in `1970..=9999` with strict calendar-day validation.
@@ -2711,14 +3851,44 @@ mod tests {
             "/v1/lists/lst_1/members",
             "/v1/metrics",
             "/v1/logs",
+            "/v1/inbound/policy",
+            "/v1/inbound/webhooks/mwh_1/deliveries",
+            "/v1/inbound/domains",
+            "/v1/inbound/domains/dom_1",
+            "/v1/inbound/domains/dom_1/hosts",
+            "/v1/inbound/domains/dom_1/subdomains",
+            "/v1/inbound/domains/dom_1/subdomains/mdom_1",
+            "/v1/inbound/addresses",
+            "/v1/inbound/addresses/mbx_1",
+            "/v1/inboxes",
+            "/v1/inboxes/mbx_1",
+            "/v1/inboxes/mbx_1/folders",
+            "/v1/inbound/threads",
+            "/v1/inbound/messages",
+            "/v1/routing",
+            "/v1/routing/routes",
+            "/v1/routing/routes/rte_1",
+            "/v1/routing/audit",
+            "/v1/routing/versions",
+            "/v1/routing/versions/0",
+            "/v1/rules",
+            "/v1/rules/scripts/my-rule",
+            "/v1/rules/history",
+            "/v1/rules/recipes",
+            "/v1/rules/templates",
+            "/v1/rules/typings",
         ] {
             assert!(!is_reads_slot_target(ungranted, None), "{ungranted}");
         }
+        assert!(!is_reads_slot_target(
+            "/v1/inboxes/mbx_1/changes",
+            Some("since=0")
+        ));
     }
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 39);
+        assert_eq!(ROUTES.len(), 66);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -2855,5 +4025,140 @@ mod tests {
             embedded, expected,
             "campaign_content_guide.md is out of sync with api/src/campaigns/blocks.ts"
         );
+    }
+
+    #[test]
+    fn r3_routes_cursors_display_text_and_fixtures() {
+        assert!(match_route("/v1/inbound/policy", None).is_some());
+        assert!(match_route("/v1/inbound/policy", Some("a=1")).is_none());
+        assert!(match_route("/v1/inbound/domains", None).is_some());
+        assert!(
+            match_route(
+                "/v1/inbound/domains/dom_1/subdomains",
+                Some("status=all&cursor=a.example.com&limit=10")
+            )
+            .is_some()
+        );
+        assert!(
+            match_route(
+                "/v1/inbound/addresses",
+                Some("domain=EXAMPLE.COM&permanent=true")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/inbound/addresses", Some("q=support")).is_none());
+        assert!(match_route("/v1/inboxes", Some("type=ephemeral&status=active")).is_some());
+        assert!(match_route("/v1/inboxes", Some("q=foo")).is_none());
+        assert!(match_route("/v1/inboxes/mbx_1/changes", None).is_none());
+        assert!(match_route("/v1/inboxes/mbx_1/changes", Some("since=0")).is_some());
+        assert!(match_route("/v1/inboxes/mbx_1/changes", Some("since=01")).is_none());
+        assert!(
+            match_route(
+                "/v1/inboxes/mbx_1/changes",
+                Some("since=999999999999999999")
+            )
+            .is_some()
+        );
+        assert!(
+            match_route(
+                "/v1/inboxes/mbx_1/changes",
+                Some("since=1000000000000000000")
+            )
+            .is_none()
+        );
+        assert!(match_route("/v1/inbound/threads", Some("view=inbox&limit=20")).is_some());
+        assert!(match_route("/v1/inbound/threads", Some("q=hello")).is_none());
+        assert!(
+            match_route(
+                "/v1/inbound/messages",
+                Some("includeDelivery=true&direction=outbound")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/routing", Some("format=config")).is_some());
+        assert!(match_route("/v1/routing", Some("format=other")).is_none());
+        assert!(match_route("/v1/routing/routes", Some("cursor=*%40acme.com&limit=50")).is_some());
+        assert!(
+            match_route(
+                "/v1/routing/audit",
+                Some("cursor=12%3Arte_1&since=2026-12-01T00%3A00%3A00Z")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/routing/versions", Some("cursor=0")).is_some());
+        assert!(match_route("/v1/routing/versions/0", Some("cursor=0")).is_some());
+        assert!(match_route("/v1/routing/versions/01", None).is_none());
+        assert!(match_route("/v1/rules", Some("version=42")).is_some());
+        assert!(match_route("/v1/rules", Some("version=0")).is_none());
+        assert!(match_route("/v1/rules", Some("version=2147483648")).is_none());
+        assert!(match_route("/v1/rules/scripts/my-rule-1", None).is_some());
+        assert!(match_route("/v1/rules/scripts/Bad", None).is_none());
+        assert!(match_route("/v1/rules/history", Some("cursor=5&limit=10")).is_some());
+        assert!(match_route("/v1/rules/recipes", None).is_some());
+        assert!(match_route("/v1/rules/templates", None).is_some());
+        assert!(match_route("/v1/rules/typings", None).is_some());
+        // Deferred R3 routes must remain unowned.
+        assert!(match_route("/v1/endpoints", None).is_none());
+        assert!(match_route("/v1/inbound/events", None).is_none());
+        assert!(match_route("/v1/inbound/overview", None).is_none());
+        assert!(match_route("/v1/inbound/endpoints", None).is_none());
+        assert!(match_route("/v1/inbound/messages/msg_1", None).is_none());
+        assert!(match_route("/v1/inbound/threads/thr_1", None).is_none());
+        assert!(match_route("/v1/inboxes/mbx_1/messages", None).is_none());
+        assert!(match_route("/v1/inboxes/mbx_1/messages/msg_1", None).is_none());
+        assert!(match_route("/v1/rules/version", None).is_none());
+
+        // Inbound cursor requires trailing Z (Zod z.iso.datetime()).
+        let ok_cur = base64url_encode(br#"["2026-12-18T14:30:00.123456Z","thr_1"]"#);
+        assert_eq!(
+            decode_inbound_cursor(&ok_cur),
+            Some(TemplateCursor {
+                at: "2026-12-18T14:30:00.123456Z".into(),
+                id: "thr_1".into(),
+            })
+        );
+        let bad_off = base64url_encode(br#"["2026-12-18T14:30:00+00:00","thr_1"]"#);
+        assert_eq!(decode_inbound_cursor(&bad_off), None);
+
+        // display_text edge cases matching api/src/mailbox/inboxes/content.ts.
+        use display_text::display_text;
+        assert_eq!(display_text("Hello world"), "Hello world");
+        assert_eq!(display_text("a\u{200B}b\u{FEFF}c\u{202E}d"), "abcd");
+        assert_eq!(display_text("a\u{200D}b"), "ab");
+        assert_eq!(display_text("م\u{200C}ا"), "م\u{200C}ا");
+        assert_eq!(
+            display_text("👨\u{200D}👩\u{200D}👧"),
+            "👨\u{200D}👩\u{200D}👧"
+        );
+        assert_eq!(display_text("1\u{FE0F}\u{20E3}"), "1\u{FE0F}\u{20E3}");
+        assert_eq!(display_text("1\u{FE0F}"), "1");
+        assert_eq!(display_text("❤\u{FE0F}\u{200D}🔥"), "❤\u{FE0F}\u{200D}🔥");
+        assert_eq!(display_text("a\u{E0001}b"), "ab");
+
+        // fit_page_by_bytes keeps at least one item even when oversized.
+        assert_eq!(fit_page_by_bytes(&[], false, 100, 10), (0, false));
+        assert_eq!(fit_page_by_bytes(&[500], false, 100, 10), (1, false));
+        assert_eq!(fit_page_by_bytes(&[40, 40, 40], false, 100, 10), (2, true));
+
+        // sort_js_jsonb_keys puts array indices first numerically, then jsonb (len, bytewise).
+        let mut ks: Vec<String> = ["zeta", "ab", "10", "2", "0", "aa", "01"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        sort_js_jsonb_keys(&mut ks);
+        assert_eq!(ks, ["0", "2", "10", "01", "aa", "ab", "zeta"]);
+
+        // Embedded ritual fixtures parse cleanly.
+        let recipes: Value = serde_json::from_str(include_str!("rule_recipes.json")).unwrap();
+        assert_eq!(recipes["decisionPricePerThousand"], "0.00");
+        assert_eq!(recipes["data"].as_array().unwrap().len(), 10);
+        let typings: Value = serde_json::from_str(include_str!("rule_typings_base.json")).unwrap();
+        assert!(
+            typings["prefix"]
+                .as_str()
+                .unwrap()
+                .contains("declare const endpoints:")
+        );
+        assert!(!typings["baseCompletions"].as_array().unwrap().is_empty());
     }
 }

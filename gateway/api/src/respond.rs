@@ -64,6 +64,7 @@ pub struct Required {
     pub permission: Option<&'static str>,
     pub level: Option<&'static str>,
     pub scope: Option<&'static str>,
+    pub credential: Option<&'static str>,
     pub person: Option<&'static str>,
     pub header: &'static str,
 }
@@ -73,6 +74,7 @@ pub const SENT_MAIL_READ: Required = Required {
     permission: Some("sentMail"),
     level: Some("read"),
     scope: None,
+    credential: None,
     person: None,
     header: "sent_mail=read",
 };
@@ -81,6 +83,7 @@ pub const SENT_MAIL_READ_WORKSPACE: Required = Required {
     permission: Some("sentMail"),
     level: Some("read"),
     scope: Some("workspace"),
+    credential: None,
     person: None,
     header: "sent_mail=read; scope=\"workspace\"",
 };
@@ -89,6 +92,7 @@ pub const RECEIVED_MAIL_READ: Required = Required {
     permission: Some("receivedMail"),
     level: Some("read"),
     scope: None,
+    credential: None,
     person: None,
     header: "received_mail=read",
 };
@@ -97,6 +101,7 @@ pub const RECEIVED_MAIL_READ_WORKSPACE: Required = Required {
     permission: Some("receivedMail"),
     level: Some("read"),
     scope: Some("workspace"),
+    credential: None,
     person: None,
     header: "received_mail=read; scope=\"workspace\"",
 };
@@ -105,6 +110,7 @@ pub const SEND_EMAIL_ON: Required = Required {
     permission: Some("sendEmail"),
     level: Some("on"),
     scope: None,
+    credential: None,
     person: None,
     header: "send_email=on",
 };
@@ -113,6 +119,7 @@ pub const AUDIENCE_READ: Required = Required {
     permission: Some("audience"),
     level: Some("read"),
     scope: None,
+    credential: None,
     person: None,
     header: "audience=read",
 };
@@ -121,6 +128,7 @@ pub const AUDIENCE_READ_WORKSPACE: Required = Required {
     permission: Some("audience"),
     level: Some("read"),
     scope: Some("workspace"),
+    credential: None,
     person: None,
     header: "audience=read; scope=\"workspace\"",
 };
@@ -129,6 +137,7 @@ pub const CONFIGURATION_READ: Required = Required {
     permission: Some("configuration"),
     level: Some("read"),
     scope: None,
+    credential: None,
     person: None,
     header: "configuration=read",
 };
@@ -137,6 +146,7 @@ pub const CONFIGURATION_READ_WORKSPACE: Required = Required {
     permission: Some("configuration"),
     level: Some("read"),
     scope: Some("workspace"),
+    credential: None,
     person: None,
     header: "configuration=read; scope=\"workspace\"",
 };
@@ -145,6 +155,7 @@ pub const CONFIGURATION_WRITE: Required = Required {
     permission: Some("configuration"),
     level: Some("write"),
     scope: None,
+    credential: None,
     person: None,
     header: "configuration=write",
 };
@@ -153,6 +164,7 @@ pub const CONFIGURATION_WRITE_WORKSPACE: Required = Required {
     permission: Some("configuration"),
     level: Some("write"),
     scope: Some("workspace"),
+    credential: None,
     person: None,
     header: "configuration=write; scope=\"workspace\"",
 };
@@ -161,6 +173,7 @@ pub const CONFIGURATION_WRITE_ADMIN: Required = Required {
     permission: Some("configuration"),
     level: Some("write"),
     scope: None,
+    credential: None,
     person: Some("admin"),
     header: "configuration=write; person=admin",
 };
@@ -169,6 +182,7 @@ pub const PERSON_ADMIN: Required = Required {
     permission: None,
     level: None,
     scope: None,
+    credential: None,
     person: Some("admin"),
     header: "person=admin",
 };
@@ -177,8 +191,54 @@ pub const PERSON_ADMIN_WORKSPACE: Required = Required {
     permission: None,
     level: None,
     scope: Some("workspace"),
+    credential: None,
     person: Some("admin"),
     header: "scope=\"workspace\"; person=admin",
+};
+/// Reading receiving addresses and agent inboxes (`/v1/inbound/addresses*`, `/v1/inboxes*`).
+pub const INBOXES_READ: Required = Required {
+    permission: Some("inboxes"),
+    level: Some("read"),
+    scope: None,
+    credential: None,
+    person: None,
+    header: "inboxes=read",
+};
+/// Reading receiving addresses and agent inboxes on the whole workspace (domain-restricted key refused).
+pub const INBOXES_READ_WORKSPACE: Required = Required {
+    permission: Some("inboxes"),
+    level: Some("read"),
+    scope: Some("workspace"),
+    credential: None,
+    person: None,
+    header: "inboxes=read; scope=\"workspace\"",
+};
+/// Reading receiving domains, policy, routing or rules.
+pub const RECEIVING_RULES_READ: Required = Required {
+    permission: Some("receivingRules"),
+    level: Some("read"),
+    scope: None,
+    credential: None,
+    person: None,
+    header: "receiving_rules=read",
+};
+/// Reading receiving domains, policy, routing or rules on the whole workspace.
+pub const RECEIVING_RULES_READ_WORKSPACE: Required = Required {
+    permission: Some("receivingRules"),
+    level: Some("read"),
+    scope: Some("workspace"),
+    credential: None,
+    person: None,
+    header: "receiving_rules=read; scope=\"workspace\"",
+};
+/// Reading inbound delivery details (`GET /v1/inbound/messages?includeDelivery=true`).
+pub const RECEIVED_MAIL_DELIVERY: Required = Required {
+    permission: Some("receivedMail"),
+    level: Some("read"),
+    scope: Some("allAddresses"),
+    credential: Some("notDelegated"),
+    person: None,
+    header: "received_mail=read; scope=\"allAddresses\"; credential=not_delegated",
 };
 
 /// One refusal or failure (api/src/core/errors.ts ApiError).
@@ -261,6 +321,7 @@ impl Failure {
                     permission: required.permission,
                     level: required.level,
                     scope: required.scope,
+                    credential: required.credential,
                     person: required.person,
                 }),
             },
@@ -346,6 +407,8 @@ struct Needs {
     level: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     person: Option<&'static str>,
 }

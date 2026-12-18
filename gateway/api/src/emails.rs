@@ -47,6 +47,8 @@ pub struct Outcome {
     pub workspace: Option<String>,
     /// What the key statement took, waiting for a connection included.
     pub timing: Duration,
+    /// Optional `ETag` response header emitted on success (e.g. `getRouting`, `getRules`).
+    pub etag: Option<String>,
     pub result: Result<String, Failure>,
 }
 
@@ -73,6 +75,7 @@ pub async fn get_email(
     let outcome = |workspace, result| Outcome {
         workspace,
         timing,
+        etag: None,
         result,
     };
     let key = match row.and_then(auth::working_key) {

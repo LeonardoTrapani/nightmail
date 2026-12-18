@@ -57,6 +57,13 @@ pub struct Owned {
     pub flows: bool,
     /// True when NIGHTMAIL_BUILTIN_DOMAIN (or legacy alias) is set and non-empty.
     pub has_builtin_domain: bool,
+    /// Hosted: `NIGHTMAIL_REGIONAL_SENDING` (or legacy alias): `Some(false)` when self-hosted,
+    /// absent, or `"false"`; `Some(true)` when `"true"`; `None` when invalid/non-UTF-8.
+    pub regional_sending: Option<bool>,
+    /// True when hosted and `NIGHTMAIL_MX_INBOUND_REGION` (or legacy alias) is set and non-empty
+    /// (or non-UTF-8), so inbound domain views pass through to TypeScript rather than guessing
+    /// whether `mxInbound` credentials are active.
+    pub has_mx_inbound_region: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -272,6 +279,34 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         ],
     )
     .is_some_and(|value| !value.is_empty());
+    let regional_sending = if !multi_tenant {
+        Some(false)
+    } else {
+        match [
+            "NIGHTMAIL_REGIONAL_SENDING",
+            "BANE_REGIONAL_SENDING",
+            "MX_REGIONAL_SENDING",
+        ]
+        .into_iter()
+        .find_map(&env)
+        {
+            None => Some(false),
+            Some(raw) => match raw.to_str() {
+                Some("false") => Some(false),
+                Some("true") => Some(true),
+                _ => None,
+            },
+        }
+    };
+    let has_mx_inbound_region = multi_tenant
+        && [
+            "NIGHTMAIL_MX_INBOUND_REGION",
+            "BANE_MX_INBOUND_REGION",
+            "MX_MX_INBOUND_REGION",
+        ]
+        .into_iter()
+        .find_map(&env)
+        .is_some_and(|raw| !raw.is_empty());
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -292,6 +327,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         mailgw_enabled,
         flows,
         has_builtin_domain,
+        regional_sending,
+        has_mx_inbound_region,
     }))
 }
 

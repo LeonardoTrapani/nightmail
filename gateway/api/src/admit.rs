@@ -99,6 +99,7 @@ pub async fn send(
         outcome: Box::new(Outcome {
             workspace: None,
             timing: std::time::Duration::ZERO,
+            etag: None,
             result,
         }),
         wake: Vec::new(),
@@ -147,6 +148,7 @@ pub async fn send(
         outcome: Box::new(Outcome {
             workspace,
             timing,
+            etag: None,
             result,
         }),
         wake,
