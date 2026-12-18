@@ -26,7 +26,7 @@
     "NIGHTMAIL_ORIGIN_URL": "http://127.0.0.1:8889",
     "NIGHTMAIL_ORIGIN_TRAFFIC": "canary",
     "NIGHTMAIL_BACKGROUND_OWNER": "worker",
-    "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "0.01",
+    "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "0.10",
     "NIGHTMAIL_MAIL_BUCKET": "nightmail-prod-mail",
     "BYO_STACK_PREFIX": "Nightmail",
     // Connected AWS accounts' SNS topics and stacks report here, and their role allows only this host.
