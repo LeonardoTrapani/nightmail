@@ -4834,12 +4834,8 @@ export type RoutingChange = {
 };
 
 export type RoutingDiff = {
-    before: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
-    after: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
+    before: MailRoute | null;
+    after: MailRoute | null;
 };
 
 export type CreateMailRoute = {
@@ -4893,12 +4889,8 @@ export type UpdateMailRoute = {
 export type RoutingAuditEntry = {
     version: number;
     resourceId: string;
-    before: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
-    after: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
+    before: MailRoute | null;
+    after: MailRoute | null;
     actor: {
         type: string;
         id: string;
@@ -6734,9 +6726,10 @@ export type InboundOverview = {
          * attachedTo as addresses: an inbox ID reads as its primary address.
          */
         addresses: Array<string>;
-        recipe: RuleRecipeRef & ({
-            [key: string]: unknown;
-        } | null);
+        /**
+         * The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.
+         */
+        recipe: RuleRecipeRef | null;
         /**
          * False when it is turned off: it keeps its addresses and doesn’t run.
          */
@@ -6777,9 +6770,10 @@ export type InboundOverview = {
          * attachedTo as addresses: an inbox ID reads as its primary address.
          */
         addresses: Array<string>;
-        recipe: RitualRecipeRef & ({
-            [key: string]: unknown;
-        } | null);
+        /**
+         * The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.
+         */
+        recipe: RitualRecipeRef | null;
         /**
          * False when it is turned off: it keeps its addresses and doesn’t run.
          */
@@ -6826,9 +6820,10 @@ export type InboundOverviewRoute = {
      */
     match: string;
     host: string;
-    address: InboundAddress & ({
-        [key: string]: unknown;
-    } | null);
+    /**
+     * The address that owns this route (address, inbox and address-pattern rows).
+     */
+    address: InboundAddress | null;
     /**
      * The explicit route for this match, when one exists.
      */
@@ -7692,9 +7687,10 @@ export type PublicStats = {
 };
 
 export type OverviewSetup = {
-    domains: DomainPage & ({
-        [key: string]: unknown;
-    } | null);
+    /**
+     * The ten newest domains, exactly as listDomains with limit=10 and refresh=false returns them (continue there with nextCursor). Null when listDomains would refuse the caller, such as a member or a self-hosted installation without live SES.
+     */
+    domains: DomainPage | null;
     /**
      * Null when listApiKeys would refuse the caller: it needs unrestricted manage, and agent tokens never list keys.
      */

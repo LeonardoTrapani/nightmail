@@ -20,6 +20,10 @@ export { DispatcherShard, CampaignRoom };
 // Keep top-level evaluation empty so cold-started isolates answer /health without
 // loading OpenAPI/Zod schemas, Better Auth, MCP, Drizzle, pg or AWS SDK clients.
 const fastSecure = admission.secureResponse;
+// Edge rate limiters fail open on Cloudflare binding outages (matching allowPreview/allowAnalytics) so a limiter fault
+// does not 503-brick auth or SNS ingress; per-key DB budgets and per-isolate caps still apply.
+const allowLimit = (limiter: RateLimit, options: RateLimitOptions, code: string) =>
+  limiter.limit(options).then(r => r.success, () => { logging.log('warn', { code }); return true; });
 
 // A page this Worker answers from the static assets (the homepage, a dashboard route's shell, a page not found), as
 // Workers Assets sent it but never transformed on the way, and compressed here, which no-transform stops Cloudflare
@@ -282,14 +286,14 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
     return await work({ db, dbTiming: dbTiming.snapshot, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
-      allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
-      allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
+      allowSnsCertMiss: async peer => allowLimit(env.SNS_CERT_MISSES, { key: `bane:sns-miss:${await core.digest(peer)}` }, 'SNS_RATE_LIMIT_UNAVAILABLE'),
+      allowMalformedSns: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-malformed:${await core.digest(peer)}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
-      allowSnsFailure: async peer => (await env.ADMISSION.limit({key:`bane:sns-invalid:${await core.digest(peer)}`,delta:300} as RateLimitOptions)).success,
+      allowSnsFailure: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-invalid:${await core.digest(peer)}`, delta: 300 } as RateLimitOptions, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // 6,000 units of 16 KiB a minute per workspace in each location: about 94 MiB of preview memory, eight previews at the limit.
       // The per-isolate budget is the memory bound, so a limiter that rejects the weight fails open.
       allowPreview:(workspaceId,bytes)=>env.ADMISSION.limit({key:`bane:preview:${workspaceId}`,delta:Math.max(1,Math.ceil(bytes/16384))} as RateLimitOptions).then(r=>r.success,()=>{core.log('warn',{code:'PREVIEW_RATE_LIMIT_UNAVAILABLE'});return true;}),
-      allowFeedbackTopic:async arn=>(await env.ADMISSION.limit({key:`feedback:${arn}`})).success,
+      allowFeedbackTopic: arn => allowLimit(env.ADMISSION, { key: `feedback:${arn}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // Dashboard analytics (src/analytics/routes.ts): their own bucket and limiter where the config binds them. A limiter that
       // fails lets the batch through; the per-process cap still applies.
       analyticsStorage: env.ANALYTICS ? r2Storage(env.ANALYTICS) : undefined,
@@ -370,7 +374,7 @@ export class SupportPlatform extends WorkerEntrypoint<Env> implements SupportPla
     const config = () => configFor(this.env, CONFIG_KEYS, loadConfig);
     // The conversation of a request() call rides on the runtime, like the caller: no HTTP request can set either.
     return supportPlatform(async (request, conversation) => {
-      if (!(await this.env.ADMISSION.limit({ key: 'bane:support-platform' })).success) return core.admissionDenied({ limiter: 'worker' });
+      if (!(await allowLimit(this.env.ADMISSION, { key: 'bane:support-platform' }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'))) return core.admissionDenied({ limiter: 'worker' });
       return withRuntime(this.env, async runtime => app.fetch(request, { ...runtime, ...platformRuntime(conversation) }), SUPPORT_POOL, this.ctx);
     }, config);
   }
@@ -480,7 +484,7 @@ export default {
       const feedbackIngress = admission.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
         ?? await mxRequestLane(request,pathname === '/internal/v1/mx' ? mxInboundKey(env) : undefined);
-      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `${legacySlugs[0]}:default:${peer}` })).success) return admission.admissionDenied({ limiter: 'worker' });
+      if (!feedbackIngress && !(await allowLimit(env.ADMISSION, { key: lane ?? `${legacySlugs[0]}:default:${peer}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'))) return admission.admissionDenied({ limiter: 'worker' });
       const admissionMs = performance.now() - admissionStarted;
       const headers = clientHeaders(request, address);
       // A browser's WebSocket can't send headers: the campaign room's upgrade names its account and workspace in the query,
@@ -655,11 +659,14 @@ export default {
       }
       try { const { drainFeedbackRecovery } = await import('./ses/feedback.js'); await drainFeedbackRecovery(runtime); }
       catch { core.log('error',{code:'FEEDBACK_RECOVERY_DRAIN_FAILED'}); }
-      await reconcileSharedConnections(runtime); // Installation work must not depend on a workspace or a successful queue drain.
-      // A pool region nothing has sent through yet still gets its SES quota sampled (Glass, the customer share); never throws.
-      await (await core.wrapModuleLoad(() => import('./sending/quota.js'))).refreshPoolQuotas(runtime);
-      // Glass's deliverability sources (SES health, VDM, Spamhaus DBL), each due at its own time; never throws.
-      await (await core.wrapModuleLoad(() => import('./operator/glass-deliverability.js'))).refreshDeliverabilitySources(runtime);
+      try { await reconcileSharedConnections(runtime); } // Installation work must not depend on a workspace or a successful queue drain.
+      catch (error) { core.logError(error, { code: 'SHARED_SETUP_FAILED' }, 'warn'); }
+      // A pool region nothing has sent through yet still gets its SES quota sampled (Glass, the customer share).
+      try { await (await core.wrapModuleLoad(() => import('./sending/quota.js'))).refreshPoolQuotas(runtime); }
+      catch (error) { core.logError(error, { code: 'POOL_QUOTA_REFRESH_FAILED' }, 'warn'); }
+      // Glass's deliverability sources (SES health, VDM, Spamhaus DBL), each due at its own time.
+      try { await (await core.wrapModuleLoad(() => import('./operator/glass-deliverability.js'))).refreshDeliverabilitySources(runtime); }
+      catch (error) { core.logError(error, { code: 'DELIVERABILITY_SOURCES_REFRESH_FAILED' }, 'warn'); }
       try { await syncOutboundMessages(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_OUTBOUND_SYNC_FAILED' }); }
       // Screen any pre-deploy or rollout-window rows held with screened=false outside the mail room before waking shards.
       try { await (await core.wrapModuleLoad(() => import('./sending/held-screen.js'))).screenHeldMail(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
@@ -692,16 +699,17 @@ export default {
       // The raw-event audit is independent of dispatch, folding, and the hourly whole-workspace tally repairs.
       afterwards(env, ctx, async rt => { await (await import('./sending/tallies.js')).auditSendingOutcomePage(rt); });
       // Last, after recovery: GET /v1/public/stats serves only what this writes. Best-effort and time-bounded.
-      await publicStatsTick(runtime);
+      try { await publicStatsTick(runtime); }
+      catch (error) { core.logError(error, { code: 'PUBLIC_STATS_TICK_FAILED' }, 'warn'); }
       // Sender standing: every ten minutes (elected), the score, limit and ladder of each Hosted workspace.
-      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./standing/engine.js'))).standingTick(runtime);
+      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./standing/engine.js'))).standingTick(runtime); } catch (error) { core.logError(error, { code: 'STANDING_TICK_FAILED' }, 'warn'); }
       // All installation modes need the scanner. Schedule independently of dispatch and ordinary queue recovery.
       afterwards(env, ctx, async score => {
         try { await (await import('./standing/sender-display-score.js')).ensureSenderDisplayDiscovery(score.db); }
         catch { core.log('warn', { code: 'DISPLAY_SCORE_DISCOVERY_FAILED' }); }
       });
-      // The sign-ups list: a sync run while any waitlist row or sign-up is due (src/auth/signups.ts). It never throws.
-      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./auth/signups.js'))).signupsTick(runtime);
+      // The sign-ups list: a sync run while any waitlist row or sign-up is due (src/auth/signups.ts).
+      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./auth/signups.js'))).signupsTick(runtime); } catch (error) { core.logError(error, { code: 'SIGNUPS_TICK_FAILED' }, 'warn'); }
       // Billing: the auto-recharge sweep and Stripe reconciliation (elected every 5 minutes).
       if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./billing/stripe/jobs.js'))).billingMinute(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
       // New domains whose records are still missing an hour on: a DNS check each (elected every 5 minutes, src/domains/setup.ts).

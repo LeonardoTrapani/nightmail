@@ -1,6 +1,7 @@
 import { Plugin } from '@opencode/plugin';
 import type { OpenCodeWorkerd } from '@opencode/sdk/workerd';
 import type { Env } from '../env.js';
+import { timeoutSignal } from '../nightmail.js';
 import { MissingSecret } from '../tokens.js';
 import { withSpent, type Harness, type HarnessEvent, type HarnessTool, type TurnInput, type TurnResult, type Usage } from './harness.js';
 import { TOOLS, ToolFailure, type Param, type ToolHost } from './tools.js';
@@ -31,6 +32,10 @@ const MAX_STEPS = 25;
 const TURN_OPEN = 'support:opencode-turn-open';
 /** How long the first turn after a cut-off one waits for OpenCode's resumed run to start (it starts at boot). */
 const RESUME_WAIT_MS = 3_000;
+/** Per-request ceiling on an outbound model gateway call so a hung stream or socket cannot wedge the Durable Object. */
+const MODEL_FETCH_TIMEOUT_MS = 120_000;
+/** Grace period after aborting a turn before closing the event stream if OpenCode never emits an interrupted event. */
+const INTERRUPT_GRACE_MS = 10_000;
 /** OpenCode's error type for a response the provider blocked or the model refused. */
 const CONTENT_FILTER = 'provider.content-filter';
 /** Deny everything, then allow these tools (OpenCode lists only the tools a session's rules allow). */
@@ -124,7 +129,7 @@ export function modelFetch(env: Env): Fetch {
     const headers = new Headers(request.headers);
     headers.delete('x-api-key');
     headers.set('authorization', `Bearer ${key}`);
-    const send = new Request(request, { headers, redirect: 'manual' });
+    const send = new Request(request, { headers, redirect: 'manual', signal: timeoutSignal(MODEL_FETCH_TIMEOUT_MS, request.signal) });
     const started = Date.now(), response = await (env.MODEL_FAKE ? env.MODEL_FAKE.fetch(send) : fetch(send));
     if (!response.body) return response;
     // One line per model call: how long the gateway took to answer, to send its first bytes and to finish (no content).
@@ -317,7 +322,11 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
           }
         }
       })();
-      const stop = () => { void opencode.sessions.interrupt({ sessionID } as never).catch(() => {}); };
+      let interruptGrace: ReturnType<typeof setTimeout> | undefined;
+      const stop = () => {
+        void opencode.sessions.interrupt({ sessionID } as never).catch(() => {});
+        interruptGrace ??= setTimeout(() => { outcome = 'interrupted'; listen.abort(); }, INTERRUPT_GRACE_MS);
+      };
       signal.addEventListener('abort', stop, { once: true });
       let prompted = false;
       try {
@@ -338,6 +347,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
         // Whatever its steps had spent goes with the error, so the caller counts it (harness.ts spentBy).
         throw withSpent(error, usage);
       } finally {
+        if (interruptGrace !== undefined) clearTimeout(interruptGrace);
         signal.removeEventListener('abort', stop);
         listen.abort();
         current.host = null; current.allowed = new Set();

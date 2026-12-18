@@ -1,6 +1,7 @@
 import { createMcpHandler, Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/validators/cf-worker';
-import { bearerActor, dispatchAsActor, dispatchAsMailboxAccess, workspaceBearer } from '../auth/keys.js';
+import { bearerActor, dispatchAsActor, dispatchAsBearer, dispatchAsMailboxAccess, workspaceBearer } from '../auth/keys.js';
+import { log } from '../log.js';
 import { agentSetupRefusal, agentTokenMintRefusal, keyAdminRefusal, lastingRefusal, memberAdminManage, memberAdminRefusal, receivingAdminRefusal, workspaceMailAccess } from '../core/access.js';
 import { denied, requiredFor, type Required, ModuleLoadError } from '../core/errors.js';
 import { requestOrigin, withOuterRequest, type Actor, type MailboxAccess, type App, type Ctx, type Runtime } from '../core/types.js';
@@ -406,18 +407,17 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
       }
       // The trusted in-process dispatch still traverses API validation, permissions,
       // region/domain rules, rate limits and durable jobs, inside the /mcp request: it keeps that request's ID, client
-      // network and user agent (origin), for the audit trail. An approval's or inbox key's identity rides on the runtime
-      // and no credential is forwarded; an API key or agent token is the call's own bearer, so REST authenticates and
-      // authorizes it as over HTTP.
+      // network and user agent (origin), for the audit trail. Every principal rides on the runtime via its private
+      // symbol and no bearer is forwarded: API keys and agent tokens were already authenticated and charged once at
+      // /mcp ingress (eventsCredential.get still forwards the bearer so long-lived event streams re-check revocation).
       const headers = new Headers({ Accept: 'application/json' });
       if (args.body !== undefined) headers.set('Content-Type', 'application/json');
       if (typeof args.idempotencyKey === 'string') headers.set('Idempotency-Key', args.idempotencyKey);
       if (typeof args.ifMatch === 'string') headers.set('If-Match', /^".*"$/.test(args.ifMatch) ? args.ifMatch : `"${args.ifMatch}"`);
-      if (key) headers.set('Authorization', `Bearer ${key.bearer}`);
       const mutating = isMutatingOp(op);
       const internal = new Request(url, { method: op.method.toUpperCase(), headers, redirect: 'manual', ...(args.body !== undefined ? { body: JSON.stringify(args.body) } : {}) });
       if (!mutating) setResponseByteLimit(internal, MCP_REST_RESPONSE_LIMIT);
-      const response = key ? await app.fetch(internal, withOuterRequest(runtime, origin)) : 'admin' in actor ? await dispatchAsMailboxAccess(app, internal, runtime, actor, origin) : await dispatchAsActor(app, internal, runtime, actor, origin);
+      const response = key ? await dispatchAsBearer(app, internal, runtime, actor as Actor, origin) : 'admin' in actor ? await dispatchAsMailboxAccess(app, internal, runtime, actor, origin) : await dispatchAsActor(app, internal, runtime, actor, origin);
       const status = response.status;
       let apiRequestId = response.headers.get('x-request-id');
       let text: string;
@@ -568,8 +568,12 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
             throw err;
           }
         }
-        if (!(object(output.structuredContent) && output.structuredContent.responseTruncated === true) && !op.validateOutput(status, output.structuredContent)) {
-          fail('INVALID_API_RESPONSE', 'API response does not match the tool output schema. The operation may already have completed; reconcile before retrying.');
+        if (!(object(output.structuredContent) && output.structuredContent.responseTruncated === true)) {
+          const checked = op.checkOutput(status, output.structuredContent);
+          if (!checked.valid) {
+            log('warn', { code: 'MCP_OUTPUT_SCHEMA_MISMATCH', tool: id, status, apiRequestId, issues: checked.issues });
+            fail('INVALID_API_RESPONSE', 'API response does not match the tool output schema. The operation may already have completed; reconcile before retrying.');
+          }
         }
       }
       const notice = op.untrustedContent && object(output.structuredContent) && untrustedNotice(output.structuredContent);
@@ -668,8 +672,8 @@ export function registerMcp(app: App): void {
       return serve(app, c, principal, catalog, listings);
     };
     // Three kinds of bearer: a key limited to addresses or an inbox, a workspace API key or agent token (authenticated
-    // exactly as REST authenticates it: the /mcp request counts against its minute budget, and so does each tool call,
-    // a REST request made with it), else an account-service access token.
+    // and charged once at /mcp ingress via bearerActor, then dispatched in-process via dispatchAsBearer; events/stream
+    // re-authenticates on each read), else an account-service access token.
     const bearer = c.req.header('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
     const inboxKey = bearer && inboxKeyBearer.test(bearer) ? bearer : undefined;
     const response = preflight ? new Response(null, { status: 204 })

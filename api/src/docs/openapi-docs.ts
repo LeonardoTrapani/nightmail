@@ -5,7 +5,7 @@ import { GUIDE_INDEX } from './guide-index.js';
 import type { App } from '../core/types.js';
 import { apiKeyEnv, productName, publicOrigin, sdkPackage } from '../brand.js';
 import { permissionExtension, permissionOf } from '../core/operation-permissions.js';
-import { describeBody, responseRows, schemaType, type Field } from './schema-fields.js';
+import { describeBody, normalizeNullableRefs, responseRows, schemaType, type Field } from './schema-fields.js';
 
 type Json = Record<string, any>;
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
@@ -179,7 +179,7 @@ function operationMarker(operation: Json): string {
 }
 
 export function createRegisteredDocument(app: App) {
-  const document = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0', description: 'Send, receive and reply to email on your own domains. 202 means queued, not delivered.' } }) as Json;
+  const document = normalizeNullableRefs(app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0', description: 'Send, receive and reply to email on your own domains. 202 means queued, not delivered.' } }) as Json);
   document.info['x-quickstart'] = quickstart;
   const used = [...new Set(operationEntries(document).map(entry => entry.operation.tags?.[0] ?? 'API'))];
   document.tags = used.sort((a, b) => tagRank(a) - tagRank(b)).map(name => ({ name }));

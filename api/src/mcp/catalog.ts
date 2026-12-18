@@ -7,6 +7,8 @@ import { productName } from '../brand.js';
 import { permissionOf } from '../core/operation-permissions.js';
 import { flowsRoute } from '../flows/gate.js';
 import { sendersRoute, withoutSenderField } from '../senders/paths.js';
+import { normalizeNullableRefs } from '../docs/schema-fields.js';
+import { API_FIELD_NAMES } from '../api-field-names.js';
 
 type ObjectValue = Record<string, any>;
 /** Toolsets group tools for advertising only; authority comes from the grant and the API. */
@@ -18,6 +20,7 @@ export interface McpOperation {
   readonly apiArgs: (args: ObjectValue) => ObjectValue;
   readonly validate: (value: unknown) => boolean;
   readonly validateOutput: (status: number, value: unknown) => boolean;
+  readonly checkOutput: (status: number, value: unknown) => { valid: true } | { valid: false; issues: string[] };
   readonly pollPage: boolean;
   /** Mailbox content or receiving administration: hidden from outbound-only and domain-restricted grants. */
   readonly inbound?: boolean;
@@ -204,7 +207,28 @@ function localSchema(spec: ObjectValue, root: Tool['inputSchema']): Tool['inputS
   if (bytes(schema) > 512 * 1024) invalid('Tool schema exceeds its byte limit.');
   return schema as unknown as Tool['inputSchema'];
 }
-function validator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema']>): (value: unknown) => boolean {
+type OutputCheckResult = { valid: true } | { valid: false; issues: string[] };
+type OutputCheck = (value: unknown) => OutputCheckResult;
+const SCHEMA_KEYWORD = /^[A-Za-z0-9_$-]{1,40}$/;
+let knownFieldNames: ReadonlySet<string> | undefined;
+function sanitizeOutputIssues(errors: readonly { instanceLocation?: string; keyword?: string }[]): string[] {
+  const fields = knownFieldNames ??= new Set(API_FIELD_NAMES);
+  const seen = new Set<string>(), out: string[] = [];
+  for (const unit of errors) {
+    const raw = typeof unit.instanceLocation === 'string' ? unit.instanceLocation.replace(/^#\/?/, '') : '';
+    const segments = raw ? raw.split('/').map(s => s.replaceAll('~1', '/').replaceAll('~0', '~')) : [];
+    const shown = segments.slice(0, 8).map(s => /^\d+$/.test(s) ? s : fields.has(s) ? s : '*');
+    const path = shown.join('.') + (segments.length > 8 ? '.…' : '');
+    const keyword = typeof unit.keyword === 'string' && SCHEMA_KEYWORD.test(unit.keyword) ? unit.keyword : 'invalid';
+    const entry = `${path || '(root)'}: ${keyword}`;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    if (out.length < 5) out.push(entry);
+  }
+  if (seen.size > out.length) out.push(`and ${seen.size - out.length} more`);
+  return out;
+}
+function compileValidator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema']>): OutputCheck {
   const copy = structuredClone(schema) as Schema;
   // Advertise formats, but let the API enforce them: cfworker's URL/email formats are not Zod's.
   // Only visit schema positions, never properties named "format" or enum/const data.
@@ -224,7 +248,14 @@ function validator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema'
   }
   annotations(copy);
   const compiled = new Validator(copy, '2020-12', true);
-  return value => compiled.validate(value).valid;
+  return value => {
+    const res = compiled.validate(value);
+    return res.valid ? { valid: true } : { valid: false, issues: sanitizeOutputIssues(res.errors) };
+  };
+}
+function validator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema']>): (value: unknown) => boolean {
+  const check = compileValidator(schema);
+  return value => check(value).valid;
 }
 function freeze(value: unknown): void {
   if (value && typeof value === 'object') {
@@ -318,7 +349,7 @@ function descriptionFor(name: string, operation: ObjectValue): string {
 
 function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boolean) {
   const variants: Tool['inputSchema'][] = [];
-  const validators = new Map<number, (value: unknown) => boolean>();
+  const validators = new Map<number, OutputCheck>();
   for (const [status, definition] of Object.entries(operation.responses)) {
     // A 303 with a JSON body (a stored preview's link) is a result too: the tool returns the link, never the bytes behind it.
     if (!/^2\d\d$/.test(status) && !(status === '303' && reference(spec, definition as ObjectValue).content?.['application/json'])) continue;
@@ -331,12 +362,14 @@ function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boo
       root = { ...root, properties: { ...rest, nextCursor: { ...cursor, description: 'Pass as cursor to continue.' } }, required: ['data', 'nextCursor'] };
     }
     const schema = { type: 'object' as const, ...root };
-    validators.set(Number(status), validator(localSchema(spec, schema)));
+    validators.set(Number(status), compileValidator(localSchema(spec, schema)));
     if (!variants.some(v => JSON.stringify(v) === JSON.stringify(schema))) variants.push(schema);
   }
   if (!variants.length) invalid('Expected a successful response.');
+  const checkOutput = (status: number, value: unknown): OutputCheckResult =>
+    validators.get(status)?.(value) ?? { valid: false, issues: ['(status): unexpected'] };
   return { outputSchema: localSchema(spec, variants.length === 1 ? variants[0] : { type: 'object', anyOf: variants }),
-    validateOutput: (status: number, value: unknown) => validators.get(status)?.(value) === true };
+    checkOutput, validateOutput: (status: number, value: unknown) => checkOutput(status, value).valid };
 }
 
 // What bounds the per-operation catalog is the legacy session ID (session.ts), which carries 4 characters per listed tool
@@ -345,7 +378,7 @@ function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boo
 // suite keeps (1,800). Raised from 256 for flows' operations, about 265 with them.
 const MAX_OPERATION_TOOLS = 320;
 export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, McpOperation> {
-  const document = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } });
+  const document = normalizeNullableRefs(app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } }));
   // While senders are off no tool lists their senderId field, as the published reference never does: every schema below (a
   // tool's input, its output and their $defs) and its validator come from the document without it.
   const spec = senders ? document : withoutSenderField(document);
@@ -394,9 +427,14 @@ export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, M
         if (name === 'enableInboundDomain') result.body = { force: false };
         return result;
       };
-      let { outputSchema, validateOutput } = successSchemas(spec, operation, pollPage);
+      let { outputSchema, checkOutput, validateOutput } = successSchemas(spec, operation, pollPage);
       const invitations = Object.hasOwn(INVITATIONS, name) ? INVITATIONS[name] : undefined;
-      if (invitations) { const check = validator(invitations.output); outputSchema = invitations.output; validateOutput = (status, value) => status === 200 && check(value); }
+      if (invitations) {
+        const check = compileValidator(invitations.output);
+        outputSchema = invitations.output;
+        checkOutput = (status, value) => status === 200 ? check(value) : { valid: false, issues: ['(status): unexpected'] };
+        validateOutput = (status, value) => checkOutput(status, value).valid;
+      }
       const tag = operation.tags?.[0], toolset = TAG_TOOLSET[tag] ?? invalid(`Unknown toolset for ${name}`);
       const receiving = ['routing', 'rules', 'endpoints'].includes(toolset) || (toolset === 'admin' && tag.startsWith('Inbound ')) || tag === 'Inbound addresses' || name === 'createInboxConnection';
       const tool: Tool = { name, description: descriptionFor(name, operation), inputSchema: input, outputSchema, annotations: { readOnlyHint: !write, destructiveHint: write && (method === 'delete' || /^(?:delete|remove|revoke|cancel|disable|rotate|restore|apply|release)/.test(name)), idempotentHint: !write || method === 'put', openWorldHint: true } };
@@ -407,7 +445,7 @@ export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, M
       const ownerOnly = receiving || ownerRoute(method, path);
       operations.set(name, Object.freeze({ tool, method, path, queryParameters, write, confirm, apiArgs, pollPage, toolset, receiving, inbound: receiving || toolset === 'inboxes', inbox: INBOX_PERMISSIONS[name], untrustedContent: UNTRUSTED_READS.has(name), permission, ownerOnly, mailbox,
         receivingConsent: receivingConsentRoute(path), unrestricted: unrestrictedRoute(path), keyAdmin: keyAdminRoute(method, path), agentTokenMint: agentTokenMintRoute(method, path),
-        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), validateOutput,
+        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), checkOutput, validateOutput,
         ...(flowsRoute(method, path) ? { feature: 'flows' as const } : sendersRoute(path) ? { feature: 'senders' as const } : {}) }));
     }
   }

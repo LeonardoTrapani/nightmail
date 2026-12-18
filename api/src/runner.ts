@@ -101,7 +101,11 @@ try {
         // Don't stall mail dispatch while waiting for a platform pool to come online.
         if (runtime.config.multiTenant && !sharedSetup && Date.now() - lastSharedSetup >= 60_000) {
           lastSharedSetup = Date.now();
-          sharedSetup = reconcileSharedConnections(runtime).catch(() => log('warn', { code: 'SHARED_SETUP_FAILED' })).then(() => refreshPoolQuotas(runtime)).then(() => refreshDeliverabilitySources(runtime)).finally(() => { sharedSetup = undefined; });
+          sharedSetup = reconcileSharedConnections(runtime).catch(error => logError(error, { code: 'SHARED_SETUP_FAILED' }, 'warn'))
+            .then(() => refreshPoolQuotas(runtime)).catch(error => logError(error, { code: 'POOL_QUOTA_REFRESH_FAILED' }, 'warn'))
+            .then(() => refreshDeliverabilitySources(runtime)).catch(error => logError(error, { code: 'DELIVERABILITY_SOURCES_REFRESH_FAILED' }, 'warn'))
+            .then(() => undefined)
+            .finally(() => { sharedSetup = undefined; });
         }
         // Health (src/operator/health/routes.ts): what is falling behind, once a minute, in the background. There are no Cloudflare
         // queues here: the jobs table is the queue. This process's own counts (its jobs' database errors) go first.
@@ -114,7 +118,13 @@ try {
         // GET /v1/public/stats serves only what this writes. In the background, so dispatch never waits on it.
         if (!publicStats && Date.now() - lastPublicStats >= 60_000) {
           lastPublicStats = Date.now();
-          publicStats = foldSendingTallies(runtime).catch(() => log('warn', { code: 'SENDING_TALLIES_FOLD_FAILED' })).then(() => publicStatsTick(runtime)).then(() => standingTick(runtime)).then(() => signupsTick(runtime)).then(async () => { await auditSendingOutcomePage(runtime); }).finally(() => { publicStats = undefined; });
+          publicStats = foldSendingTallies(runtime).catch(error => logError(error, { code: 'SENDING_TALLIES_FOLD_FAILED' }, 'warn'))
+            .then(() => publicStatsTick(runtime)).catch(error => logError(error, { code: 'PUBLIC_STATS_TICK_FAILED' }, 'warn'))
+            .then(() => standingTick(runtime)).catch(error => logError(error, { code: 'STANDING_TICK_FAILED' }, 'warn'))
+            .then(() => signupsTick(runtime)).catch(error => logError(error, { code: 'SIGNUPS_TICK_FAILED' }, 'warn'))
+            .then(() => auditSendingOutcomePage(runtime)).catch(error => logError(error, { code: 'SENDING_OUTCOME_AUDIT_FAILED' }, 'warn'))
+            .then(() => undefined)
+            .finally(() => { publicStats = undefined; });
         }
         // Keep the display scanner scheduled without reserving a dispatch lane or using a request to seed it.
         if (!display && Date.now() - lastDisplay >= 60_000) {

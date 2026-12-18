@@ -54,6 +54,8 @@ export const ACCESS_CHANGED = 'This conversation ended because your access to a 
 export const LEGACY_ENDED = 'This conversation has ended. Open Help to start a new one.';
 /** How long a chat's opening record waits for registration's answer before the alarm treats the opening as interrupted. */
 export const OPENING_MS = 2 * 60_000;
+/** How long one chat or email agent turn may run (matches triage.ts TURN_MS). */
+export const TURN_MS = 4 * 60_000;
 export const HELD = `Thanks for writing. I’ve passed this to the ${productName} team to check, and someone will reply here, usually within one business day.\n\n${productName} support (AI)`;
 /** An email turn that ended without calling reply gets this once, as a hidden follow-up in the same session. */
 export const NUDGE = '[You ended your turn without calling reply, so the customer has no answer yet. Nothing you write as text is sent. Call reply now with your whole answer to their email.]';

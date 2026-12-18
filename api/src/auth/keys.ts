@@ -37,6 +37,20 @@ export async function dispatchAsActor(app: Pick<App, 'fetch'>, request: Request,
   const delegatedRuntime: DelegatedRuntime = { ...withOuterRequest(runtime, origin), [delegatedActor]: identity };
   return await app.fetch(request, delegatedRuntime);
 }
+const delegatedBearer = Symbol('mcpBearer');
+type DelegatedBearerRuntime = Runtime & { [delegatedBearer]?: Actor };
+/**
+ * In-process REST dispatch for a workspace API key or agent token that /mcp already authenticated and charged against
+ * its minute budget on the same HTTP request. Separate from delegatedActor so delegatedIdentity stays reserved for
+ * MCP OAuth sign-ins (e.g. operatorGate), and still traverses every REST permission, mailboxAuth and long-poll check.
+ */
+export async function dispatchAsBearer(app: Pick<App, 'fetch'>, request: Request, runtime: Runtime, identity: Actor, origin: RequestOrigin): Promise<Response> {
+  if ((identity.credential !== 'apiKey' && identity.credential !== 'agentToken') || !identity.keyId || !identity.workspaceId) {
+    throw denied('PERMISSION_DENIED', 'Invalid delegated API principal.', {});
+  }
+  const delegatedRuntime: DelegatedBearerRuntime = { ...withOuterRequest(runtime, origin), [delegatedBearer]: identity };
+  return await app.fetch(request, delegatedRuntime);
+}
 
 // `credential` returns at most one authorized row. Charge the originating principal
 // (the grant for agent tokens), but touch only the credential actually presented.
@@ -289,11 +303,14 @@ export async function bearerActor(c: Ctx, token: string): Promise<Actor> {
 
 export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
   const delegated = (c.env as DelegatedRuntime)[delegatedActor];
+  const preauth = (c.env as DelegatedBearerRuntime)[delegatedBearer];
   const authorization = c.req.header('authorization');
   if (delegated) {
     c.set('actor', delegated);
     const maxRequests = c.env.config.apiRateLimitPerMinute;
     checkBudget(c,await timed(c,'budget-db',()=>chargeGrantBudget(c.env,delegated.workspaceId,delegated.keyId)),maxRequests);
+  } else if (preauth) {
+    c.set('actor', preauth);
   } else if (authorization !== undefined) {
     const token = authorization.match(/^Bearer (.+)$/i)?.[1];
     if (!token || token.length > 16 * 1024) throw new ApiError(401, 'AUTH_INVALID', 'The API token is invalid or has been revoked.');

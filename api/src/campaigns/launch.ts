@@ -186,10 +186,14 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
     { recipients: judgedRecipients ?? queued, matched: null, risky: risky?.total ?? 0, neverMailed: null, lastSent: await audienceMod.listLastSent(db, a, draft.audience.listId) }, { launch: true });
   const plan = input.pacing?.plan === 'recommended' && readiness?.plan ? readiness.plan.batches : null;
   // A consent confirmation answers a new domain or a size jump, not a blocklist: after one, only a ramp will do.
-  const consentWaives = !!input.consent && readiness?.required?.reason !== 'BLOCKLISTED';
+  const blocklisted = readiness?.required?.reason === 'BLOCKLISTED';
+  const consentWaives = !!input.consent && !blocklisted;
   if (readiness?.required && !plan && !consentWaives && !(input.pacing?.perDay != null && input.pacing.perDay <= readiness.required.maxPerDay))
-    throw new ApiError(422, 'RAMP_REQUIRED', `${readiness.summary} Send it with the recommended plan (pacing.plan "recommended"), a daily limit of at most ${readiness.required.maxPerDay.toLocaleString('en-US')}, or confirm where this list's consent comes from (consent).`, 'pacing');
-  const consent = input.consent ? { source: input.consent.source, confirmedBy: a.keyId, confirmedAt: now() } : null;
+    throw new ApiError(422, 'RAMP_REQUIRED', blocklisted
+      ? `${readiness.summary} Send it with the recommended plan (pacing.plan "recommended") or a daily limit of at most ${readiness.required.maxPerDay.toLocaleString('en-US')}.`
+      : `${readiness.summary} Send it with the recommended plan (pacing.plan "recommended"), a daily limit of at most ${readiness.required.maxPerDay.toLocaleString('en-US')}, or confirm where this list's consent comes from (consent).`, 'pacing');
+  // Do not persist consent on a blocklisted launch: POST /v1/campaigns/{id}/pacing treats stored consent as waiving rampRequiredCap.
+  const consent = consentWaives && input.consent ? { source: input.consent.source, confirmedBy: a.keyId, confirmedAt: now() } : null;
   // The send locks. The campaign is still the revision that was captured, or the launch fails and its capture rolls back.
   const held = await lockSendScope(db, a.workspaceId, { campaignId });
   editable(await findCampaign(db, a, campaignId, true), input.revision);

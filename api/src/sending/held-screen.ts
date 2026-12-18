@@ -66,7 +66,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
     // A row that could not be judged now (an outage, a failure of its own) waits 45 s out of oldest-first order so
     // failing rows never starve rows behind them while still coming due on the very next minute cron tick.
-    const releaseHeld = async (reason: 'screen' | 'connection' = 'screen') => {
+    const releaseHeld = async (reason: 'screen' | 'connection' | 'other' = 'screen') => {
       deferred++;
       if (reason === 'screen') consecutiveOutages++;
       await runtime.db.execute(sql`UPDATE sending_emails SET lease_until = clock_timestamp() + interval '45 seconds'
@@ -188,12 +188,12 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       const nextSnap: EmailSnapshot = { ...(rules === 'probation' ? copy : snapshot), screenVerdict: { status: 'passed', spam: result.spam, model: result.model, digest: result.digest, rules } };
       await passHeld(nextSnap, hosted);
     } catch (error) {
-      if (error instanceof ModuleLoadError) { await releaseHeld(); throw error; }
+      if (error instanceof ModuleLoadError) { await releaseHeld('other'); throw error; }
       if (error instanceof ApiError && !error.retryable && error.code !== 'CONTENT_SCREEN_UNAVAILABLE') {
         await rejectHeld(error.code);
         return;
       }
-      await releaseHeld();
+      await releaseHeld(error instanceof ApiError && error.code === 'CONTENT_SCREEN_UNAVAILABLE' ? 'screen' : 'other');
     }
   };
 

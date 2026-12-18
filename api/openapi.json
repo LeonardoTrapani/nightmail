@@ -12595,28 +12595,22 @@
         "type": "object",
         "properties": {
           "before": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           },
           "after": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           }
@@ -12766,28 +12760,22 @@
             "type": "string"
           },
           "before": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           },
           "after": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           },
@@ -17836,16 +17824,13 @@
                   "description": "attachedTo as addresses: an inbox ID reads as its primary address."
                 },
                 "recipe": {
-                  "allOf": [
+                  "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.",
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/RuleRecipeRef"
                     },
                     {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script."
+                      "type": "null"
                     }
                   ]
                 },
@@ -17927,16 +17912,13 @@
                   "description": "attachedTo as addresses: an inbox ID reads as its primary address."
                 },
                 "recipe": {
-                  "allOf": [
+                  "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.",
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/RitualRecipeRef"
                     },
                     {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script."
+                      "type": "null"
                     }
                   ]
                 },
@@ -18037,16 +18019,13 @@
             "type": "string"
           },
           "address": {
-            "allOf": [
+            "description": "The address that owns this route (address, inbox and address-pattern rows).",
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/InboundAddress"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "description": "The address that owns this route (address, inbox and address-pattern rows)."
+                "type": "null"
               }
             ]
           },
@@ -20762,16 +20741,13 @@
         "type": "object",
         "properties": {
           "domains": {
-            "allOf": [
+            "description": "The ten newest domains, exactly as listDomains with limit=10 and refresh=false returns them (continue there with nextCursor). Null when listDomains would refuse the caller, such as a member or a self-hosted installation without live SES.",
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/DomainPage"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "description": "The ten newest domains, exactly as listDomains with limit=10 and refresh=false returns them (continue there with nextCursor). Null when listDomains would refuse the caller, such as a member or a self-hosted installation without live SES."
+                "type": "null"
               }
             ]
           },

@@ -10,7 +10,7 @@ import { ToolFailure, toolNames } from '../agent/tools.js';
 import { untrusted } from '../agent/projection.js';
 import { productName } from '../../../api/src/brand.js';
 import { log, logError } from '../log.js';
-import { EMAIL_BURST, EMAIL_BURST_MS, FIXED_SUBJECT, FIXED, helpLine, HELD, NUDGE, ALREADY_REPLIED, FIXED_LABEL, SIGNIN_CHECKS, CLAIM_WAIT_MS, UNCLAIMED, CLAIMED, unclaimedLine, Snapshot, Incoming, Registration, Decision, Answer, Imported, AnswerRow, Forward, ForwardReason, ActiveTurn, internal, agentSnapshot, AGENT_SUBJECT, AGENT_FEEDBACK_SUBJECT, credentialOf, agentEmail, agentTriageReply, snapshotOf, receivedOn, dmarcOf, codeOf, platformError, bodyOf, freshKey, recipientOf, failedTurn, charged, answerJob, answerPayload, answerProgress, cappedRow, nextSignInCheck } from './state.js';
+import { EMAIL_BURST, EMAIL_BURST_MS, TURN_MS, FIXED_SUBJECT, FIXED, helpLine, HELD, NUDGE, ALREADY_REPLIED, FIXED_LABEL, SIGNIN_CHECKS, CLAIM_WAIT_MS, UNCLAIMED, CLAIMED, unclaimedLine, Snapshot, Incoming, Registration, Decision, Answer, Imported, AnswerRow, Forward, ForwardReason, ActiveTurn, internal, agentSnapshot, AGENT_SUBJECT, AGENT_FEEDBACK_SUBJECT, credentialOf, agentEmail, agentTriageReply, snapshotOf, receivedOn, dmarcOf, codeOf, platformError, bodyOf, freshKey, recipientOf, failedTurn, charged, answerJob, answerPayload, answerProgress, cappedRow, nextSignInCheck } from './state.js';
 import type { ConversationStore } from './store.js';
 import type { Access } from './actions.js';
 import type { Inbox } from './inbox.js';
@@ -559,8 +559,11 @@ export class Email {
         for (const prompt of [input, { ...input, text: NUDGE, images: [] }]) {
           if (prompt !== input && (progress.model !== undefined || refused || turn.unticketed || stop.signal.aborted)) break;
           const turns = prompt === input ? 1 : 0;
-          const result: TurnResult = await external(agent.turn(prompt, this.a.toolHost(), () => {}, stop.signal).catch(error => { this.s.chargeLost(error, turns); throw error; }));
-          this.s.charge(result.usage, turns, failedTurn(result, progress.model !== undefined));
+          const timedOut = AbortSignal.timeout(TURN_MS);
+          const result: TurnResult = await external(agent.turn(prompt, this.a.toolHost(), () => {}, AbortSignal.any([stop.signal, timedOut])).catch(error => { this.s.chargeLost(error, turns); throw error; }));
+          const expired = timedOut.aborted && result.aborted && !turn.stopReason;
+          this.s.charge(result.usage, turns, expired || failedTurn(result, progress.model !== undefined));
+          if (expired) { log('warn', { event: 'email', code: 'TURN_TIMED_OUT', conversation: meta.conversationId }); break; }
           refused ||= !!result.refused;
         }
       } finally { if (this.s.turn === turn) this.s.turn = null; }
