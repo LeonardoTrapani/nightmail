@@ -61,7 +61,16 @@ const stages = [stage('production', 'wrangler.prod.jsonc'), stage('dev', 'wrangl
 
 const str = (value: unknown) => typeof value === 'string' && value ? value : undefined;
 const iso = (ms: number) => new Date(ms).toISOString();
-const p95 = (values: number[]) => { if (!values.length) return undefined; const sorted = [...values].sort((a, b) => a - b); return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]; };
+// Each kept line stands for 1/sampleRate requests, and a slow one is always kept (src/log.ts): weigh each by its count, or
+// a route's p95 is mostly its rare slow lines.
+type Sample = { ms: number; weight: number };
+const p95 = (values: Sample[]) => {
+  if (!values.length) return undefined;
+  const sorted = [...values].sort((a, b) => a.ms - b.ms), target = sorted.reduce((sum, item) => sum + item.weight, 0) * 0.95;
+  let seen = 0;
+  for (const item of sorted) { seen += item.weight; if (seen >= target) return item.ms; }
+  return sorted.at(-1)!.ms;
+};
 const round = (value: number) => Math.round(value);
 const pct = (part: number, whole: number) => whole ? `${(100 * part / whole).toFixed(part / whole < 0.01 ? 2 : 1)}%` : '–';
 const cell = (value: unknown) => String(value ?? '').replaceAll('|', '\\|').replaceAll('\n', ' ');
@@ -164,7 +173,7 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
   // A failed request's error line (its code, and for an unexpected failure the stack) joins its request line by ID.
   const errors = new Map<string, Json>();
   for (const { source } of problemLines) if (str(source.requestId) && !source.jobId && typeof source.status === 'number') errors.set(source.requestId, source);
-  const samples = new Map<string, number[]>(), workspaces = new Map<Failure, Set<string>>();
+  const samples = new Map<string, Sample[]>(), workspaces = new Map<Failure, Set<string>>();
   const note = (code: string, level: Code['level'], where: string, count: number) => {
     const entry = window.codes[code] ??= { count: 0, level, where: {} };
     entry.count += count; if (level === 'error') entry.level = 'error';
@@ -181,7 +190,7 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
     const deploy = str(source.deploy) ?? (version ? `version:${version}` : 'unknown');
     const release = window.deploys[deploy] ??= { total: 0, c5: 0 };
     release.total += weight;
-    if (status < 400) { const list = samples.get(key) ?? []; if (typeof source.durationMs === 'number') list.push(source.durationMs); samples.set(key, list); continue; }
+    if (status < 400) { const list = samples.get(key) ?? []; if (typeof source.durationMs === 'number') list.push({ ms: source.durationMs, weight }); samples.set(key, list); continue; }
     const code = str(source.code) ?? str(error?.code) ?? `HTTP_${status}`;
     entry.codes[code] = (entry.codes[code] ?? 0) + weight;
     note(code, status >= 500 ? 'error' : 'warn', key, weight);

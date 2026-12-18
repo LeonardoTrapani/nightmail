@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError, errors, logError } from '../core/errors.js';
-import { response } from '../core/http.js';
+import { response, statementTimedOut } from '../core/http.js';
 import type { App, DbExecutor, Runtime } from '../core/types.js';
 import { cachedDashboardRead } from '../auth/dashboard-cache.js';
 import { poolSends } from '../core/states.js';
@@ -61,9 +61,9 @@ const PUBLIC_STATS_LIMITS = sql`SELECT set_config('lock_timeout', ${String(PUBLI
 async function refreshMinuteBuckets(
   db: Pick<DbExecutor, 'execute'>,
   multiTenant: boolean,
-  params: { at: SQL; ref: SQL; hour: SQL; oldest: SQL; deadline: number; privacy: Privacy; skipUnchangedTrailing: boolean },
+  params: { at: SQL; ref: SQL; hour: SQL; oldest: SQL; deadline: number; privacy: Privacy; skipUnchangedTrailing: boolean; inTransaction?: boolean },
 ): Promise<boolean> {
-  const { at, ref, hour, oldest, deadline, privacy, skipUnchangedTrailing } = params;
+  const { at, ref, hour, oldest, deadline, privacy, skipUnchangedTrailing, inTransaction } = params;
   const minutes = (n: number) => sql`(${ref} - ${`${n} minutes`}::interval)`;
   let closedChanged = false;
   const aggregate = (from: SQL, to: SQL) => sql`
@@ -154,15 +154,34 @@ async function refreshMinuteBuckets(
       (SELECT coalesce(sum(minutes), 0) FROM public_stats_hours WHERE hour >= ${oldest} AND hour < ${upToHour})
       + (SELECT count(*) FROM public_stats_minutes WHERE minute >= ${upToHour} AND minute <= ${upTo})
       > extract(epoch FROM ${upTo} - ${oldest})::int / 60 AS complete`)).rows[0]?.complete;
+  // Under publicStatsTick's statement_timeout a chunk far slower than the last is cancelled: it rolls back to its savepoint
+  // alone (false) and the span drops to a quarter, keeping the tick's trailing minutes and earlier chunks. Without the
+  // savepoint the whole tick rolled back, and the next one replayed the same doubling into the same timeout.
+  const fillGap = async (from: SQL, to: SQL) => {
+    if (!inTransaction) { await compute(from, to); return true; }
+    await db.execute(sql`SAVEPOINT public_stats_gap`);
+    try { await compute(from, to); }
+    catch (error) {
+      if (!statementTimedOut(error)) throw error;
+      await db.execute(sql`ROLLBACK TO SAVEPOINT public_stats_gap`);
+      return false;
+    }
+    await db.execute(sql`RELEASE SAVEPOINT public_stats_gap`);
+    return true;
+  };
   for (let span = 60; Date.now() < deadline && !(await complete());) {
     const [gap] = (await db.execute<{ newest: string | null }>(sql`SELECT max(m)::text AS newest
       FROM generate_series(${oldest}, ${upTo}, interval '1 minute') AS m
       WHERE NOT EXISTS (SELECT FROM public_stats_minutes b WHERE b.minute = m)`)).rows;
     if (!gap?.newest) break;
     const started = Date.now();
-    await compute(sql`greatest(${gap.newest}::timestamptz - ${`${span - 1} minutes`}::interval, ${oldest})`, sql`${gap.newest}::timestamptz + interval '1 minute'`);
+    if (!(await fillGap(sql`greatest(${gap.newest}::timestamptz - ${`${span - 1} minutes`}::interval, ${oldest})`, sql`${gap.newest}::timestamptz + interval '1 minute'`))) {
+      span = Math.max(Math.floor(span / 4), TRAILING_MINUTES);
+      continue;
+    }
     const elapsed = Date.now() - started;
-    span = elapsed < 1000 ? Math.min(span * 2, MONTH_MINUTES) : elapsed > 4000 ? Math.max(span / 2, TRAILING_MINUTES) : span;
+    // Halving at half the 4 s statement budget keeps it reachable (the timeout used to cancel a chunk before 4 s ever showed).
+    span = elapsed < 1000 ? Math.min(span * 2, MONTH_MINUTES) : elapsed > PUBLIC_STATS_STATEMENT_MS / 2 ? Math.max(Math.floor(span / 2), TRAILING_MINUTES) : span;
   }
   return closedChanged;
 }
@@ -239,7 +258,7 @@ export async function publicStatsTick(runtime: Pick<Runtime, 'db' | 'config'>, b
       await tx.execute(PUBLIC_STATS_LIMITS);
       if (!(await tx.execute(sql`SELECT 1 WHERE pg_try_advisory_xact_lock(275813, 1)`)).rowCount) return null;
       const at = sql`now()`, ref = sql`date_trunc('minute', ${at}, 'UTC')`, hour = sql`date_trunc('hour', ${at}, 'UTC')`, oldest = sql`(${hour} - interval '30 days')`;
-      const closedChanged = await refreshMinuteBuckets(tx, runtime.config.multiTenant, { at, ref, hour, oldest, deadline: Date.now() + budgetMs, privacy: PUBLIC_STATS_PRIVACY, skipUnchangedTrailing: true });
+      const closedChanged = await refreshMinuteBuckets(tx, runtime.config.multiTenant, { at, ref, hour, oldest, deadline: Date.now() + budgetMs, privacy: PUBLIC_STATS_PRIVACY, skipUnchangedTrailing: true, inTransaction: true });
       const [state] = (await tx.execute<{ current: boolean; at: string }>(sql`
         SELECT to_char(${at} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at,
           coalesce((SELECT stats->>'generatedAt' = to_char(${hour} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')

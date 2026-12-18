@@ -201,6 +201,13 @@ function isRuntimePoolCall(call: ts.CallExpression, sf: ts.SourceFile): boolean 
   return ts.isPropertyAccessExpression(pool) && pool.name.text === 'db' && RUNTIME_POOL_OWNERS.test(unwrap(pool.expression).getText(sf).replace(/\s+/g, ''));
 }
 
+/** `DbExecutor`, `Pick<DbExecutor, …>` or `DbExecutor | undefined`, but not `(tx: DbExecutor) => …` (a callback's parameter). */
+function typedDbExecutor(type: ts.TypeNode): boolean {
+  if (ts.isFunctionTypeNode(type) || ts.isConstructorTypeNode(type)) return false;
+  if (ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName) && type.typeName.text === 'DbExecutor') return true;
+  return ts.forEachChild(type, c => ts.isTypeNode(c) ? typedDbExecutor(c) || undefined : undefined) ?? false;
+}
+
 /** `loadRuntimeOverrides(runtime)` without `{ db }` (or a spread that may carry it) reads through `runtime.db`. */
 function loadsOverridesFromPool(call: ts.CallExpression): boolean {
   if (tailIdent(call.expression) !== 'loadRuntimeOverrides') return false;
@@ -230,7 +237,9 @@ function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings
   const scopeStack = ['<top>'];
   // inTx: inside a .transaction(tx => ...) callback. inExecutor: inside a function given a DbExecutor, which may be a tx.
   const txCallbacks = new Set<ts.Node>(), detachedCallbacks = new Set<ts.Node>();
-  let inTx = false, inExecutor = false;
+  // inOwnExecutor: inside a function whose own parameter is typed DbExecutor (a callback parameter typed
+  // (tx: DbExecutor) => … does not count), where the caller may pass a transaction holding the only connection.
+  let inTx = false, inExecutor = false, inOwnExecutor = false;
   // A parameter typed DbExecutor, or with a type declared in this file that carries one (SendCall's db).
   const executorTypes = ['DbExecutor'];
   for (const st of sf.statements) if ((ts.isTypeAliasDeclaration(st) || ts.isInterfaceDeclaration(st)) && /\bDbExecutor\b/.test(st.getText(sf))) executorTypes.push(st.name.text);
@@ -282,12 +291,13 @@ function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings
         }
         const label = nextScope ? undefined : fnName;
         if (label) scopeStack.push(label);
-        const outerTx = inTx, outerExecutor = inExecutor;
-        if (detachedCallbacks.has(n)) inTx = inExecutor = false;
+        const outerTx = inTx, outerExecutor = inExecutor, outerOwnExecutor = inOwnExecutor;
+        if (detachedCallbacks.has(n)) inTx = inExecutor = inOwnExecutor = false;
         if (txCallbacks.has(n)) inTx = true;
         if (n.parameters.some(p => p.type && executorType.test(p.type.getText(sf)))) inExecutor = true;
+        if (n.parameters.some(p => p.type && typedDbExecutor(p.type))) inOwnExecutor = true;
         try { withBindings(adds, sigs, reqs, () => ts.forEachChild(n, c => visit(c, 0))); }
-        finally { inTx = outerTx; inExecutor = outerExecutor; }
+        finally { inTx = outerTx; inExecutor = outerExecutor; inOwnExecutor = outerOwnExecutor; }
         if (label) scopeStack.pop();
         return;
       }
@@ -308,6 +318,8 @@ function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings
         if (method && DETACHED_CALLS.has(method)) for (const a of n.arguments) if (isFn(unwrap(a))) detachedCallbacks.add(unwrap(a));
         if (inTx && isRuntimePoolCall(n, sf)) {
           findings.push({ rule: 'no-runtime-db-in-tx', file: rel, line: lineOf(n), scope: scopeStack.at(-1)!, detail: `${callee.getText(sf).replace(/\s+/g, '')}() on the request pool inside a transaction: use tx` });
+        } else if (inOwnExecutor && isRuntimePoolCall(n, sf)) {
+          findings.push({ rule: 'no-runtime-db-in-tx', file: rel, line: lineOf(n), scope: scopeStack.at(-1)!, detail: `${callee.getText(sf).replace(/\s+/g, '')}() on the request pool beside a DbExecutor parameter that may be a tx: use it, or deferNudge` });
         }
         if ((inTx || inExecutor) && loadsOverridesFromPool(n)) {
           findings.push({ rule: 'no-runtime-db-in-tx', file: rel, line: lineOf(n), scope: scopeStack.at(-1)!, detail: 'loadRuntimeOverrides() without { db } where a transaction may hold the pool' });

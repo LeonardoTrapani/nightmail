@@ -221,6 +221,14 @@ export async function flushScreenObservability(runtime: Runtime) {
   if (runtime.deferNudge) runtime.deferNudge(async rt => { await flushScreenCalls(rt.db, runtime.db); });
   else await flushScreenCalls(runtime.db);
 }
+/**
+ * Counts refused verdicts outside `db`, which may be the caller's transaction: the refusal rolls it back, and on a Worker
+ * that transaction holds the invocation's only connection, so the count runs once the request has finished.
+ */
+async function countScreenedApart(runtime: Runtime, query: SQL) {
+  if (runtime.deferNudge) runtime.deferNudge(async rt => { await rt.db.execute(query).catch(() => {}); });
+  else await runtime.db.execute(query).catch(() => {});
+}
 export function mayScreenAtAccept(runtime: Runtime, items: readonly (Pick<EmailSnapshot, 'screen' | 'kind'> | { snapshot: Pick<EmailSnapshot, 'screen' | 'kind'> })[], overrides?: ScreenPolicyOverrides) {
   if (isSimulatedSes(runtime)) return false;
   const mode = (overrides ?? screenPolicyOverrides(runtime)).classifierMode ?? 'enforce';
@@ -420,9 +428,9 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
       rejected: v.rejected ? 1 : 0,
     }));
     if (hostedJudged.length) {
-      await runtime.db.execute(countScreened(sql`SELECT ${a.workspaceId}::text AS workspace_id, x.rejected
+      await countScreenedApart(runtime, countScreened(sql`SELECT ${a.workspaceId}::text AS workspace_id, x.rejected
         FROM jsonb_to_recordset(${JSON.stringify(hostedJudged)}::jsonb) x(recipients jsonb, rejected int)
-        WHERE hosted_real_cost(x.recipients) > 0`)).catch(() => {});
+        WHERE hosted_real_cost(x.recipients) > 0`));
     }
     for (const r of rejected) {
       log('warn', { code: 'CONTENT_REJECTED_SPAM', workspaceId: a.workspaceId, emailId: r.task.message.emailId, spam: r.result.spam, model: r.result.model, threshold: r.result.threshold });
