@@ -222,10 +222,15 @@ export async function receivingRegion(db: DbExecutor, wid: string, row: HostedDo
 /** A check of a domain on our own MX hostname found its ownership TXT proof missing: counted, with no name. */
 const txtUnproved=()=>log('info',{code:'RECEIVING_MX_CHECK',reason:'txt_unproved'});
 /** A Hosted domain's own MX hostname (mailbox/dns.ts expectedMx), by its ID: null for Amazon SES, and always self-hosted. */
-export async function claimMxHost(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<string|null> {
-  if (!runtime.config.multiTenant) return null;
-  const {rows:[row]}=await runtime.db.execute<{mx_host:string|null}>(sql`SELECT dc.mx_host FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${wid} AND d.id=${domainId}`);
-  return row?.mx_host ?? null;
+export const claimMxHost=async(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<string|null>=>(await claimMxHosts(runtime,wid,domainId)).mxHost;
+/** claimMxHost, with the own MX hostname the domain may move to (transitionMxHost), in one read. */
+export async function claimMxHosts(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<{mxHost:string|null;transition:string|null}> {
+  if (!runtime.config.multiTenant) return {mxHost:null,transition:null};
+  const {rows:[row]}=await runtime.db.execute<Pick<HostedDomain,'mx_host'|'region'|'claim_scope'|'identity'> & {connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}|null}>(sql`SELECT dc.mx_host,d.region,dc.claim_scope,dc.identity,
+    CASE WHEN pc.id IS NOT NULL THEN jsonb_build_object('kind',pc.kind,'legacy',pc.legacy) END AS connection
+    FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name
+    LEFT JOIN regional_connections pc ON pc.id=dc.connection_id AND pc.workspace_id=dc.workspace_id AND pc.region=d.region WHERE d.workspace_id=${wid} AND d.id=${domainId}`);
+  return {mxHost:row?.mx_host ?? null,transition:row?.connection ? transitionMxHost(runtime.config,{...row,connection:row.connection}) : null};
 }
 /** The readiness document is derived: SES/DNS facts give the records, the explicit states give every boolean. */
 export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinScope'>): Readiness {
@@ -395,13 +400,14 @@ const receivingHostConflict=(error:unknown)=>{
 const receivingMx=(db:DbExecutor,row:HostedDomain,wid:string,config:Pick<Config,'receivingMx'|'mxInbound'>):Promise<DomainObservation>=>observeReceiving(db,row,wid,dnsUnavailable,transitionMxHost(config,row));
 /**
  * While NIGHTMAIL_RECEIVING_MX is on: the own MX hostname a domain on Amazon SES (no mx_host) may move its receiving MX to.
- * Only a shared-pool claim that receives through SES in our mail server's region; never BYO, an account-wide import, the
- * adopted platform domain or a built-in one. Its checks accept either record, and domain.mx adopts the hostname once every
- * receiving host points at it alone (adoptTransitionMx). Null for every other domain, which is checked as before.
+ * Only a shared-pool claim that receives through SES in our mail server's region; never BYO, an account-wide import or a
+ * built-in one. Its checks accept either record, and domain.mx adopts the hostname once every receiving host points at it
+ * alone (adoptTransitionMx). The adopted platform domain is accepted on either record for good but never adopts it: it has
+ * no ownership TXT, which a claim on our hostname must prove. Null for every other domain, which is checked as before.
  */
-export const transitionMxHost=(config:Pick<Config,'receivingMx'|'mxInbound'>,row:Pick<HostedDomain,'mx_host'|'region'|'claim_scope'|'connection'|'identity'>)=>
+export const transitionMxHost=(config:Pick<Config,'receivingMx'|'mxInbound'>,row:Pick<HostedDomain,'mx_host'|'region'|'claim_scope'|'identity'> & {connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}})=>
   !row.mx_host && config.receivingMx && config.mxInbound?.region===row.region && row.connection.kind==='shared' && row.connection.legacy!==false
-    && row.claim_scope!=='account' && !row.identity?.adopted && !row.identity?.builtin ? config.receivingMx : null;
+    && row.claim_scope!=='account' && !row.identity?.builtin ? config.receivingMx : null;
 /**
  * A domain moving off Amazon SES whose every receiving host, as just checked, holds exactly one MX record, our own
  * hostname, with nothing to flag, and whose ownership TXT was just proven: the claim adopts the hostname (mx_host), so
@@ -411,7 +417,7 @@ export const transitionMxHost=(config:Pick<Config,'receivingMx'|'mxInbound'>,row
  */
 async function adoptTransitionMx(db:DbExecutor,config:Pick<Config,'receivingMx'|'mxInbound'>,current:HostedDomain,observed:HostedDomain,observation:DomainObservation,proven:boolean|undefined,wid:string):Promise<DomainObservation> {
   const moving=transitionMxHost(config,current), ownRow=current.hosts.find(h=>h.own);
-  if (!moving || moving!==transitionMxHost(config,observed) || proven!==true || !current.ever_proven) return observation;
+  if (!moving || moving!==transitionMxHost(config,observed) || current.identity?.adopted || proven!==true || !current.ever_proven) return observation;
   const seen=[...(observation.own ? [observation.own] : []),...observation.hosts.values()];
   // Every host it receives on was checked (one added since this check began was not), and each points at our hostname alone.
   const covered=(!ownRow || hostRemoved(ownRow.status) || !!observation.own) && current.hosts.every(h=>h.own || hostRemoved(h.status) || observation.hosts.has(h.host));

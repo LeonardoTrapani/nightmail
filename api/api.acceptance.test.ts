@@ -52787,9 +52787,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Only a shared-pool domain on Amazon SES, in our mail server's region, with the switch on, may move.
       const mover = { mx_host: null, region: REGION, claim_scope: 'exclusive', connection: { kind: 'shared' }, identity: null } as any, on = { receivingMx: own, mxInbound: { region: REGION } } as any;
       assert.equal(transitionMxHost(on, mover), own);
+      // The adopted platform domain, proven by the operator's attestation rather than a TXT record, receives on either too.
+      assert.equal(transitionMxHost(on, { ...mover, identity: { adopted: { arn: 'a', fingerprint: 'f' } } }), own);
       for (const [why, config, row] of [['switch off', { ...on, receivingMx: undefined }, mover], ['another region', on, { ...mover, region: 'eu-west-1' }], ['BYO', on, { ...mover, connection: { kind: 'byo' } }],
         ['sending-only connection', on, { ...mover, connection: { kind: 'shared', legacy: false } }], ['account-wide import', on, { ...mover, claim_scope: 'account' }],
-        ['adopted platform domain', on, { ...mover, identity: { adopted: { arn: 'a', fingerprint: 'f' } } }], ['built-in', on, { ...mover, identity: { builtin: true } }], ['on our hostname', on, { ...mover, mx_host: own }]])
+        ['built-in', on, { ...mover, identity: { builtin: true } }], ['on our hostname', on, { ...mover, mx_host: own }]])
         assert.equal(transitionMxHost(config, row), null, why);
 
       // Off again: the domain added while it was on keeps our record; one added now gets Amazon SES's.
@@ -53296,14 +53298,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
   test('own MX: a domain on Amazon SES keeps receiving on either record while the switch is on, and adopts our hostname once it is its only MX and its ownership is proven', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch, local }) => {
       const own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
       const f = await mxFixture(t, runtime, db, fetch), { wid } = f, { domainMx } = await import('./src/domains/hosted.js');
-      const mx = new Map<string, string[]>(), txt = new Map<string, string>(), networkGuard = globalThis.fetch;
+      const mx = new Map<string, string[]>(), txt = new Map<string, string>(), txtLookups = new Set<string>(), networkGuard = globalThis.fetch;
       t.after(() => { globalThis.fetch = networkGuard; });
       globalThis.fetch = async (input: RequestInfo | URL) => {
         const url = new URL(String(input)); assert.ok(['cloudflare-dns.com', 'dns.google'].includes(url.hostname));
         const name = url.searchParams.get('name')!, type = url.searchParams.get('type'), records = type === 'MX' ? mx.get(name) : undefined, proof = type === 'TXT' ? txt.get(name) : undefined;
+        if (type === 'TXT') txtLookups.add(name);
         return Response.json(records ? { Status: 0, Answer: records.map(data => ({ name, type: 15, data })) } : proof ? { Status: 0, Answer: [{ name: name + '.', type: 16, data: `"${proof}"` }] } : { Status: 3 });
       };
       t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
@@ -53329,6 +53332,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       txt.delete(`_nightmail.${name}`);
       assert.deepEqual((await check([`10 ${own}.`])).slice(0, 4), [null, 'active', 'active', 'active'], 'ours alone without fresh ownership proof: receiving, not adopted');
       assert.equal(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED').length, 0);
+      // "Check MX now" answers as domain.mx checks it: our hostname alone is receiving, not another provider's.
+      const checked = ok(await local('POST', `/v1/inbound/domains/${id}/check`));
+      assert.deepEqual([checked.mx.state, checked.mx.expected.value, checked.hosts.map((h: Json) => h.mx?.state)], ['active', ses, ['active']]);
       txt.set(`_nightmail.${name}`, token);
       assert.deepEqual(await check([`10 ${own}.`]), [own, 'active', 'active', 'active', own, own], 'ours alone: adopted');
       assert.deepEqual(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED').map(({ level, code, domainId }) => ({ level, code, domainId })), [{ level: 'info', code: 'RECEIVING_MX_PROMOTED', domainId: id }]);
@@ -53336,6 +53342,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // From here it is checked as a domain on our hostname: still receiving, and the switch no longer matters.
       runtime.config.receivingMx = undefined;
       assert.deepEqual(await check([`10 ${own}.`]), [own, 'active', 'active', 'active', own, own], 'pinned');
+      // An adopted claim (the platform domain) has no ownership TXT: our hostname alone is accepted, but never adopted, so
+      // its checks never look for a TXT record it cannot have.
+      runtime.config.receivingMx = own;
+      const adopted = `${unique('mx-adopted')}.example`;
+      await f.domain(adopted);
+      await db.query(`UPDATE domain_claims SET identity='{"ses":{"VerificationStatus":"SUCCESS"},"proven":true,"mx":null,"note":null,"adopted":{"arn":"a","fingerprint":"f"}}' WHERE workspace_id=$1 AND name=$2`, [wid, adopted]);
+      const { rows: [claim] } = await db.query('SELECT dc.token,d.id FROM domain_claims dc JOIN operation_domains d USING(workspace_id,name) WHERE dc.workspace_id=$1 AND dc.name=$2', [wid, adopted]);
+      mx.set(adopted, [`10 ${own}.`]); txtLookups.clear();
+      await domainMx(runtime, { domainId: claim.id, token: claim.token }, { id: unique('job'), workspaceId: wid, attempts: 1 } as any);
+      const { rows: [seen] } = await db.query(`SELECT dc.mx_host,m.mx->>'state' AS state FROM domain_claims dc JOIN mailbox_domains m ON m.workspace_id=dc.workspace_id AND m.domain_id=$3 AND m.parent_id IS NULL WHERE dc.workspace_id=$1 AND dc.name=$2`, [wid, adopted, claim.id]);
+      assert.deepEqual([seen.mx_host, seen.state, [...txtLookups].filter(n => !n.startsWith('_dmarc.'))], [null, 'active', []]);
+      assert.equal(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED').length, 1);
+      assert.ok(!lines.some(l => l.reason === 'txt_unproved'));
     });
   });
   test('own MX: a commit accounts for the secondary recipient or leaves the whole envelope to retry', async t => {

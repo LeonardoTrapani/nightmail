@@ -32,7 +32,7 @@ import { registerLogs } from '../logs/routes.js';
 import { registerInboundOverview } from './inbound/overview.js';
 import { AddressState, assertInboundRecipients, createInboundThreadRoute, InboundAddressId, inboundReplyTarget, queueInboundThreadMessage, registerInboundThreadReads, replyToInboundThreadRoute, visibleThreadAddresses } from './inbound/threads.js';
 import { inboxKeyBearer, inboxKeyPrefix, legacyAddressOperations, productName } from '../brand.js';
-import { claimMxHost, followMxJob, receivingIssueSchema } from '../domains/hosted.js';
+import { claimMxHost, claimMxHosts, followMxJob, receivingIssueSchema } from '../domains/hosted.js';
 import { rememberHostRemoval } from '../domains/claims.js';
 import { addHost, enableHosted, listHosts, planReceiving, receiveInTransaction, removeHost, updateHost } from '../domains/receiving/hosts.js';
 
@@ -299,12 +299,13 @@ function registerReceivingDomains(app: App) {
     if (c.env.config.multiTenant) {
       // Every host of the domain, not only the one this answer's mx reads: the same DNS check the hourly sweep runs, now.
       if ((await c.env.db.execute(followMxJob(row.workspaceId, sql`SELECT d.id,dc.token FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${row.workspaceId} AND d.id=${row.id}`))).rowCount) { const actor = c.get('actor'); if (actor) actor.wakeJobs = Math.max(actor.wakeJobs ?? 0, 1); }
-      const [view] = await domainViews(c, [row]), mxHost = await claimMxHost(c.env, row.workspaceId, row.id);
-      const mx = await checkMx(view!.name, view!.region, mxHost);
+      // A domain moving off Amazon SES is checked as domain.mx checks it: our own hostname is accepted beside SES's.
+      const [view] = await domainViews(c, [row]), { mxHost, transition } = await claimMxHosts(c.env, row.workspaceId, row.id);
+      const mx = await checkMx(view!.name, view!.region, mxHost, undefined, transition);
       const hostRows = await listHosts(c, row);
       const hosts = await Promise.all(hostRows.slice(0, 20).map(async h => ({
         id: h.id, name: h.name, status: h.status,
-        mx: h.status === 'removed' ? h.mx : h.name === view!.name ? mx : await checkMx(h.name, view!.region, mxHost),
+        mx: h.status === 'removed' ? h.mx : h.name === view!.name ? mx : await checkMx(h.name, view!.region, mxHost, undefined, transition),
       })));
       for (const h of hosts) if (h.status !== 'removed' && h.mx) countOwnMxCheck(h.mx, mxHost);
       if (!hosts.some(h => h.name === view!.name)) countOwnMxCheck(mx, mxHost);
