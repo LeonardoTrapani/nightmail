@@ -130,10 +130,25 @@ export function modelFetch(env: Env): Fetch {
     // One line per model call: how long the gateway took to answer, to send its first bytes and to finish (no content).
     const headersMs = Date.now() - started;
     let firstByteMs: number | undefined, bytes = 0;
-    const timed = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) { firstByteMs ??= Date.now() - started; bytes += chunk.byteLength; controller.enqueue(chunk); },
-      flush() { log('info', { event: 'model', code: 'MODEL_CALL', status: response.status, headersMs, firstByteMs, durationMs: Date.now() - started, bytes }); },
-    }));
+    // Logged when the body ends or its reader stops early: OpenCode cancels a stream once it has the last event, so the
+    // end of the stream alone is never reached in production.
+    let logged = false;
+    const report = (ended: 'done' | 'cancelled' | 'failed') => {
+      if (logged) return;
+      logged = true;
+      log('info', { event: 'model', code: 'MODEL_CALL', status: response.status, ended, headersMs, firstByteMs, durationMs: Date.now() - started, bytes });
+    };
+    const reader = response.body.getReader();
+    const timed = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) { report('done'); controller.close(); return; }
+          firstByteMs ??= Date.now() - started; bytes += value.byteLength; controller.enqueue(value);
+        } catch (error) { report('failed'); controller.error(error); }
+      },
+      cancel(reason) { report('cancelled'); return reader.cancel(reason); },
+    });
     return new Response(timed, response);
   };
 }
