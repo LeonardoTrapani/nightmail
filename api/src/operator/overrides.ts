@@ -10,7 +10,7 @@
 import { z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { setOriginSampleRateOverride } from '../adapters/origin-edge.js';
-import { ApiError, notFound } from '../core/errors.js';
+import { ApiError, databaseCodeOf, notFound } from '../core/errors.js';
 import { id } from '../core/http.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
 import { log } from '../log.js';
@@ -106,9 +106,14 @@ export type CachedOverride = {
   version: number;
 };
 
-const CACHE_TTL_MS = 5_000;
+const CACHE_TTL_MS = 15_000;
+const FAIL_BACKOFF_MS = 15_000;
+const REFRESH_LEASE_MS = 10_000;
 const LOAD_WARN_COOLDOWN_MS = 30_000;
 const cache = new WeakMap<object, { rows: CachedOverride[]; fetchedAt: number }>();
+const retryAfter = new WeakMap<object, number>();
+const failedExecutors = new WeakSet<object>();
+const refreshReservedUntil = new WeakMap<object, number>();
 const inflight = new WeakMap<object, Promise<CachedOverride[]>>();
 let lastLoadWarnAt = 0;
 
@@ -139,55 +144,105 @@ function parseCachedRow(row: { id: string; key: string; value: unknown; scope: u
   return { id: row.id, key, value: value.data, scope, expiresAtMs, version: Number(row.version) };
 }
 
-/** True when this isolate's override cache for `scope` has not been refreshed within CACHE_TTL_MS. */
-export function isRuntimeOverridesStale(scope: object | undefined): boolean {
+/** Reserves a single background refresh slot per isolate scope when stale and outside failure backoff. */
+export function claimRuntimeOverridesRefresh(scope: object | undefined): boolean {
   if (!scope) return false;
+  const now = Date.now();
   const hit = cache.get(scope);
-  return !hit || Date.now() - hit.fetchedAt >= CACHE_TTL_MS;
+  if (hit && now - hit.fetchedAt < CACHE_TTL_MS) return false;
+  if ((retryAfter.get(scope) ?? 0) > now) return false;
+  if ((refreshReservedUntil.get(scope) ?? 0) > now) return false;
+  refreshReservedUntil.set(scope, now + REFRESH_LEASE_MS);
+  return true;
 }
 
-/** Reads active overrides from Postgres at most once per CACHE_TTL_MS per isolate (0 DB round trips when warm). */
-export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force?: boolean }): Promise<CachedOverride[]> {
-  if (!runtime.config.multiTenant || !runtime.db || typeof runtime.db.execute !== 'function') return Promise.resolve([]);
-  const key = scopeOf(runtime), now = Date.now(), hit = cache.get(key);
+/** Releases a reserved background refresh slot for `scope` after the attempt completes or aborts early. */
+export function releaseRuntimeOverridesRefresh(scope: object | undefined): void {
+  if (scope) refreshReservedUntil.delete(scope);
+}
+
+/** Reads active overrides from Postgres at most once per CACHE_TTL_MS per isolate (0 DB round trips when warm).
+ *  Callers already inside a transaction must pass `options.db` (the active `tx`) so they never self-deadlock on a
+ *  single-connection Worker pool. Failures back off for FAIL_BACKOFF_MS and keep unexpired cached rows. */
+export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force?: boolean; db?: DbExecutor }): Promise<CachedOverride[]> {
+  const executor = options?.db ?? runtime.db;
+  const inTx = Boolean(options?.db && options.db !== runtime.db);
+  const key = runtime.db ? scopeOf(runtime) : undefined;
+  if (!runtime.config.multiTenant || !executor || typeof executor.execute !== 'function') {
+    releaseRuntimeOverridesRefresh(key);
+    return Promise.resolve([]);
+  }
+  const cacheKey = key ?? executor, now = Date.now(), hit = cache.get(cacheKey);
   if (!options?.force && hit && now - hit.fetchedAt < CACHE_TTL_MS) {
+    releaseRuntimeOverridesRefresh(cacheKey);
     const rows = activeOnly(hit.rows, now);
     syncOriginOverride(runtime.config.publicUrl, rows);
     return Promise.resolve(rows);
   }
+  if (!options?.force && ((retryAfter.get(cacheKey) ?? 0) > now || (inTx && failedExecutors.has(executor)))) {
+    releaseRuntimeOverridesRefresh(cacheKey);
+    const fallback = hit ? activeOnly(hit.rows, now) : [];
+    syncOriginOverride(runtime.config.publicUrl, fallback);
+    return Promise.resolve(fallback);
+  }
   if (!options?.force) {
-    const pending = inflight.get(runtime.db);
+    const pending = inflight.get(executor);
     if (pending) return pending;
   }
   let load: Promise<CachedOverride[]> | undefined;
   const run = async (): Promise<CachedOverride[]> => {
+    let savepoint = false;
     try {
-      const { rows: raw } = await runtime.db.execute<{ id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }>(sql`
+      // Inside a caller transaction, isolate the read behind a savepoint (as audience/counts.ts does) so a
+      // timeout or SQL error here never leaves the caller's transaction in 25P02 aborted state.
+      if (inTx) {
+        await executor.execute(sql`SAVEPOINT runtime_overrides_read`);
+        savepoint = true;
+      }
+      const { rows: raw } = await executor.execute<{ id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }>(sql`
         SELECT id, key, value, scope, (extract(epoch FROM expires_at) * 1000)::float8 AS "expiresAtMs", version::int AS version
         FROM runtime_overrides
         WHERE ended_at IS NULL AND expires_at > now()
         ORDER BY version DESC, created_at DESC, id DESC
         LIMIT 200`);
+      if (savepoint) {
+        await executor.execute(sql`RELEASE SAVEPOINT runtime_overrides_read`);
+        savepoint = false;
+      }
       const fetchedAt = Date.now();
+      retryAfter.delete(cacheKey);
       const parsed = raw.map(parseCachedRow).filter((r): r is CachedOverride => r !== null && r.expiresAtMs > fetchedAt);
-      cache.set(key, { rows: parsed, fetchedAt });
+      cache.set(cacheKey, { rows: parsed, fetchedAt });
       syncOriginOverride(runtime.config.publicUrl, parsed);
       return parsed;
-    } catch {
+    } catch (error) {
+      if (savepoint) {
+        try {
+          await executor.execute(sql`ROLLBACK TO SAVEPOINT runtime_overrides_read`);
+          await executor.execute(sql`RELEASE SAVEPOINT runtime_overrides_read`);
+        } catch { /* Connection is already broken; the caller's next statement surfaces it. */ }
+      }
       const at = Date.now();
+      // Only a failure on the isolate's own runtime.db backs off the whole isolate; a caller-supplied
+      // transaction failure (e.g. already aborted by earlier work) stays scoped to that executor.
+      if (inTx) failedExecutors.add(executor);
+      else retryAfter.set(cacheKey, at + FAIL_BACKOFF_MS);
       if (at - lastLoadWarnAt >= LOAD_WARN_COOLDOWN_MS) {
         lastLoadWarnAt = at;
-        log('warn', { code: 'RUNTIME_OVERRIDES_LOAD_FAILED', staleKept: !!hit });
+        const databaseCode = databaseCodeOf(error);
+        const errorName = error instanceof Error ? error.name : undefined;
+        log('warn', { code: 'RUNTIME_OVERRIDES_LOAD_FAILED', staleKept: !!hit, ...(databaseCode ? { databaseCode } : {}), ...(errorName ? { errorName } : {}) });
       }
       const fallback = hit ? activeOnly(hit.rows, at) : [];
       syncOriginOverride(runtime.config.publicUrl, fallback);
       return fallback;
     } finally {
-      if (load && inflight.get(runtime.db) === load) inflight.delete(runtime.db);
+      if (load && inflight.get(executor) === load) inflight.delete(executor);
+      releaseRuntimeOverridesRefresh(cacheKey);
     }
   };
   load = run();
-  inflight.set(runtime.db, load);
+  inflight.set(executor, load);
   return load;
 }
 
@@ -207,7 +262,12 @@ export function seedRuntimeOverrides(runtime: OverrideRuntime, rows: CachedOverr
 
 /** Clears this isolate's cached overrides (for tests). */
 export function clearRuntimeOverridesCache(runtime?: OverrideRuntime) {
-  if (runtime?.db) cache.delete(scopeOf(runtime));
+  if (runtime?.db) {
+    const key = scopeOf(runtime);
+    cache.delete(key);
+    retryAfter.delete(key);
+    refreshReservedUntil.delete(key);
+  }
   setOriginSampleRateOverride(runtime?.config.publicUrl ?? '', undefined);
 }
 

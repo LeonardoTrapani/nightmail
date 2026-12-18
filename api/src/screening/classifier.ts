@@ -7,7 +7,7 @@ import { keepScreenCall, outbound } from './calls.js';
 import { cssRules, selectorList, selectorSubjects, stringEnd, unescapeCss, VISIBLE_WORDS } from './screened-html.js';
 import { formattedSender } from '../sending/mime.js';
 import { SEND_LIMITS } from '../sending/limits.js';
-import { getClassifierTargetOverride, loadRuntimeOverrides } from '../operator/overrides.js';
+import { getClassifierTargetOverride } from '../operator/overrides.js';
 
 // The outbound gate asks whether the mail would deceive or harm its recipient. JevF judges every window.
 
@@ -451,7 +451,6 @@ async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | und
   if (charge) { await charge(); charged = true; }
   let useSecondary = false, probingPrimary = false;
   if (secondary) {
-    await loadRuntimeOverrides(runtime);
     const source = call?.kind === 'inbound' ? 'inbound' : call?.campaignId ? 'campaign' : undefined;
     const pin = getClassifierTargetOverride(runtime, call?.workspaceId, source);
     if (pin === 'secondary') useSecondary = true;

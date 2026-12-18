@@ -391,8 +391,28 @@ function afterwards(env: Env, ctx: ExecutionContext | undefined, work: (runtime:
 async function flushDueCounters(env: Env, ctx: ExecutionContext | undefined) {
   try { const { countersDue, flushCounters } = await import('./operator/health/counters.js'); if (countersDue()) afterwards(env, ctx, runtime => flushCounters(runtime.db)); } catch { /* Counted again with the next batch. */ }
 }
+const overrideRefreshGate = new WeakMap<object, number>();
 async function refreshDueOverrides(env: Env, ctx: ExecutionContext | undefined) {
-  try { const { isRuntimeOverridesStale, loadRuntimeOverrides } = await import('./operator/overrides.js'); if (isRuntimeOverridesStale(env.HYPERDRIVE)) afterwards(env, ctx, runtime => loadRuntimeOverrides(runtime)); } catch { /* Fail-closed; next request retries. */ }
+  const scope = env.HYPERDRIVE;
+  if (!scope) return;
+  const now = Date.now();
+  if ((overrideRefreshGate.get(scope) ?? 0) > now) return;
+  overrideRefreshGate.set(scope, now + 5_000);
+  let claimed = false;
+  let release: ((s: object | undefined) => void) | undefined;
+  try {
+    const { claimRuntimeOverridesRefresh, releaseRuntimeOverridesRefresh, loadRuntimeOverrides } = await import('./operator/overrides.js');
+    release = releaseRuntimeOverridesRefresh;
+    if (!claimRuntimeOverridesRefresh(scope)) return;
+    claimed = true;
+    overrideRefreshGate.set(scope, Date.now() + 10_000);
+    afterwards(env, ctx, async runtime => {
+      try { await loadRuntimeOverrides(runtime); }
+      finally { releaseRuntimeOverridesRefresh(scope); }
+    });
+    claimed = false;
+  } catch { /* Fail-closed; next request retries after backoff. */ }
+  finally { if (claimed) release?.(scope); }
 }
 /**
  * The support platform's service-binding entrypoint (api/README.md "Support integration"): the bane-support Worker in

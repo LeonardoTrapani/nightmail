@@ -205,6 +205,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         }
       }
       screen ??= await loadScreen();
+      if (runtime.config.screen?.secondary) await loadRuntimeOverrides(runtime);
       const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required }, deadline);
       if (!result) { await releaseHeld(); return; }
       if (result.spam >= result.threshold && overrides.classifierMode !== 'flag' && (required || settings.mode === 'reject')) {

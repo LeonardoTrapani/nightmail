@@ -252,6 +252,7 @@ export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef,
       const key = work[next++]!, input = inputs.get(key)!;
       let row = rows.get(key)!;
       while (!row.judged) {
+        if (runtime.config.screen?.secondary) await (await import('../operator/overrides.js')).loadRuntimeOverrides(runtime);
         const result = await screen.screenWindow(runtime, input, row.windows, call, key, charge, deadline, refund);
         const winner = row.threshold === null || row.model === null ? result : screen.decisiveVerdict({ spam: row.spam, model: row.model, threshold: row.threshold }, result);
         const [moved] = (await runtime.db.execute<Row>(sql`UPDATE sending_campaign_screens SET windows=windows+1,spam=${winner.spam},model=${winner.model},threshold=${winner.threshold},

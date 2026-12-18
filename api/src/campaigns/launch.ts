@@ -121,7 +121,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const topic = await campaignTopic(db, a.workspaceId, draft, true);
   const rendered = await renderCampaignContent(runtime, draft), cfg = runtime.config;
   // What the campaign's screen would refuse in the background, measured now; admission refuses it for screened mail.
-  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime, { db });
   const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   let oversize: ApiError | undefined;
   if (screenedAtDispatch(runtime, true, screenOverrides)) {

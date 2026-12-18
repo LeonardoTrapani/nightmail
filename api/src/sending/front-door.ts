@@ -297,7 +297,7 @@ export type Prescreen = { verdicts: Map<string, ScreenResult>; collect?: boolean
  *  at accept time before anything enters sending_emails. Parallelizes batch screening with bounded concurrency. */
 async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[], decided: Admitted, probation: boolean, batch: boolean, db: DbExecutor = runtime.db, prescreen?: Prescreen) {
   if (isSimulatedSes(runtime)) return;
-  await loadRuntimeOverrides(runtime);
+  await loadRuntimeOverrides(runtime, { db });
   const settings = runtime.config.screen;
   const allAttachIds = [...new Set(out.flatMap(m => m.snapshot.attachments))];
   let loadedAttachments: Map<string, typeof attachments.$inferSelect> | undefined;
@@ -381,6 +381,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
         const call = { emailId: task.message.emailId, workspaceId: a.workspaceId, region: task.region, kind: task.copy.kind, required: task.required };
         try {
           // Under a mailbox send's locks, only a verdict asked before them, for exactly this content: never the classifier.
+          if (settings.secondary && !(prescreen && !prescreen.collect)) await loadRuntimeOverrides(runtime, { db });
           const result = prescreen && !prescreen.collect ? prescreen.verdicts.get(await screen.screenKey(scopedRuntime, task.copy, task.required))
             : await screen.screenSnapshot(scopedRuntime, task.copy, task.required, call);
           if (!result) {
@@ -639,7 +640,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   if (platformTestTo) for (const m of out) m.platformTestTo = platformTestTo;
   // A reply by header joins the conversation it answers only when its sender can read that message.
   await joinReplies(call.db ?? call.runtime.db, actorMailAccess(a), out.map(m => m.snapshot));
-  if (!isSimulatedSes(call.runtime)) await loadRuntimeOverrides(call.runtime);
+  if (!isSimulatedSes(call.runtime)) await loadRuntimeOverrides(call.runtime, { db: call.db });
   const screened = out.some(m => mayRunAcceptPolicy(call.runtime, [m], screenPolicyOverrides(call.runtime, a.workspaceId, screenSourceOf(a.keyId, m.snapshot)))), needsPrep = out.some(m => m.template) || screened;
   if (!needsPrep) return admitSends(call, input, out, { actor: a }, { batch, scheduledAt });
   return claimedSend(call, a, input, async () => {
@@ -752,7 +753,7 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   const snapshot = await prepare(parsed.data, null);
   if (request.mime) passThrough(snapshot, request.mime, !!isBulk);
   const cfg = runtime.config, sim = isSimulatedSes(runtime);
-  if (!sim) await loadRuntimeOverrides(runtime);
+  if (!sim) await loadRuntimeOverrides(runtime, { db });
   const mailboxOverrides = screenPolicyOverrides(runtime, a.workspaceId, screenSourceOf(a.keyId, snapshot));
   const oversize = cfg.screen && !sim && cfg.hostedScreen && mailboxOverrides.classifierMode !== 'bypass_hosted' && mailboxOverrides.classifierMode !== 'bypass_all' ? await screenRefusal(runtime, snapshot) : undefined;
   const message: Outgoing = { snapshot, recipients: hostedCost(request.to, request.cc, request.bcc), marketing: !!isBulk, oversize };
