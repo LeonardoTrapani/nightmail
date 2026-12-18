@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, eq, gt, isNull, sql, type SQL } from 'drizzle-orm';
 import type { MiddlewareHandler } from 'hono';
-import { ApiError, denied, requiredOf, errors, wrapModuleLoad } from '../core/errors.js';
+import { ApiError, denied, requiredOf, errors, logError, transientDatabaseError, wrapModuleLoad } from '../core/errors.js';
 import { actor, agentTokenMintRefusal, keyAdminRefusal, senderDomainAllowed } from '../core/access.js';
 import { digest, hasSessionCookie, id, IdParams, isoTime, json, PageQuery, page, randomSecret, response, security, timed } from '../core/http.js';
 import { waitForPollTick, withOuterRequest } from '../core/types.js';
@@ -111,10 +111,13 @@ export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T
   const deadline = Date.now() + seconds * 1000, unchanged = keyUnchanged(c), inboxes = wake && seconds > 0 ? c.env.inboxWake : undefined;
   let fired = false;
   const watch = () => { fired = false; const w = inboxes!.watch(wake!.workspaceId, wake!.inboxId, deadline - Date.now()); return { ...w, woken: w.woken.then(() => { fired = true; }) }; };
-  let watching: ReturnType<typeof watch> | undefined;
+  let watching: ReturnType<typeof watch> | undefined, found: { result: T } | undefined;
   try {
     for (let left = seconds; ; left--) {
-      const readAt = Date.now(), result = await read();
+      const readAt = Date.now();
+      let result: T;
+      try { result = await read(); } catch (error) { return pollEnded(error, found); }
+      found = { result };
       if (done(result) || !left || Date.now() >= deadline || c.req.raw.signal.aborted) return result;
       if (inboxes) watching ??= watch();
       await waitForPollTick(c, Math.min(1000, Math.max(0, deadline - Date.now())), watching?.woken);
@@ -125,9 +128,19 @@ export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T
         const gap = WOKEN_GAP_MS - (Date.now() - readAt);
         if (gap > 0) await waitForPollTick(c, Math.min(gap, Math.max(0, deadline - Date.now())));
       }
-      if (unchanged && !await unchanged()) return result;
+      let same = true;
+      if (unchanged) try { same = await unchanged(); } catch (error) { return pollEnded(error, found); }
+      if (!same) return result;
     }
   } finally { watching?.cancel(); }
+}
+/** After its first read a poll owes its caller only what it has found, which it may answer with at any second: a database
+ *  briefly unavailable to a later read or re-check ends it with that, and the caller polls again from there, instead of
+ *  losing the wait to a 503. The failure is logged with its SQLSTATE. Anything else, and a first read's failure, is thrown. */
+function pollEnded<T>(error: unknown, found: { result: T } | undefined): T {
+  if (!found || !transientDatabaseError(error)) throw error;
+  logError(error, { code: 'LONG_POLL_READ_FAILED' }, 'warn');
+  return found.result;
 }
 /** For a request made with an inbox key, an API key, an agent token or a sign-in: whether it still has exactly the access the
  *  request authenticated with. */

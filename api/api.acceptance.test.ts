@@ -27595,6 +27595,27 @@ describe('Dashboard API capabilities', () => {
       // XX000 is every internal error: only the read-only message is transient.
       error(await refused(wrapped('XX000', 'unexpected chunk number 2 (expected 1) for toast value 16397')), 500, 'INTERNAL_ERROR');
       assert.equal(ok(await request('GET', '/v1/emails', reader.secret)).data.length >= 0, true, 'the next request succeeds');
+      // Production, 2026-12-17: a long poll that had found nothing yet answered 503 when a later read failed, and its caller
+      // lost the wait. After its first read a poll owes only what it has: it ends with that (the same cursor) and the
+      // caller polls again. The failure is still logged with its SQLSTATE.
+      const query = db.query.bind(db) as (...args: unknown[]) => Promise<unknown>;
+      let failOn: RegExp | null = null, failAt = 0;
+      t.mock.method(db, 'query', ((...args: unknown[]) => {
+        const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string } | undefined)?.text ?? '';
+        if (failOn?.test(text) && --failAt === 0) { failOn = null; return Promise.reject(Object.assign(new Error('Failed to acquire a connection from the pool.'), { code: '58000' })); }
+        return query(...args);
+      }) as typeof db.query);
+      const poller = ok(await local('POST', '/v1/api-keys', { name: 'Refusal poller', permissions: ['read', 'send', 'manage'] }), 201); secrets.add(poller.secret);
+      const cursor = ok(await request('GET', '/v1/inbound/events', poller.secret)).cursor;
+      const interrupted = async (statement: RegExp, nth: number) => {
+        failOn = statement; failAt = nth; logs.length = 0;
+        const page = ok(await request('GET', `/v1/inbound/events?after=${cursor}&wait=3`, poller.secret));
+        assert.equal(failOn, null, `the poll's read ${statement} failed`);
+        assert.deepEqual([page.data, page.cursor], [[], cursor]);
+        assert.equal(logs.find(line => line.code === 'LONG_POLL_READ_FAILED')?.databaseCode, '58000');
+      };
+      await interrupted(/from "mailbox_events" left join/, 2); // its second read of the events
+      await interrupted(/^SELECT permissions, domains FROM api_keys/, 1); // the key's re-check before that read
       t.mock.restoreAll();
       for (const level of ['error', 'warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
       // Jobs: a refusal is retried with backoff (attempt charged); a real bug still fails the job.
