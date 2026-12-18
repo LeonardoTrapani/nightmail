@@ -27611,6 +27611,26 @@ describe('Dashboard API capabilities', () => {
       assert.equal(logs.find(line => line.code === 'DATABASE_UNAVAILABLE' && line.operation === 'campaign.run')?.databaseCode, '58000');
       assert.deepEqual(await job(unique('read-only-job-'), readOnly), { status: 'pending', attempts: 1, last_error: 'DATABASE_UNAVAILABLE', later: true });
       assert.deepEqual(await job(unique('broken-job-'), wrapped('42703', 'column "missing" does not exist')), { status: 'failed', attempts: 1, last_error: 'JOB_INTERNAL_ERROR', later: true });
+      // A handler wrapped in retryDatabaseFailures (here a campaign's stats count) used to turn both into
+      // OPERATION_TEMPORARILY_UNAVAILABLE with nothing in its log line to say what failed: a refusal is DATABASE_UNAVAILABLE
+      // with its SQLSTATE like any job's, and anything else it retries logs its cause's type and Nightmail's frames.
+      const { campaignStatsJob } = await import('./src/campaigns/stats.js');
+      const counted = async (id: string, campaign: () => unknown, pass?: unknown) => {
+        await db.query("INSERT INTO jobs(id, workspace_id, type, payload, available_at) VALUES ($1, $2, 'sending.campaignStats', $3::jsonb, now() - interval '1 second')", [id, wid, JSON.stringify({ campaignId: unique('campaign_'), pass })]);
+        logs.length = 0;
+        // The campaign's row is read through this stand-in; every other statement goes to the database.
+        const reading = (rt: import('./src/core/types.js').Runtime): import('./src/core/types.js').Runtime => ({ ...rt, db: new Proxy(rt.db, { get: (target, name) => name === 'select' ? () => ({ from: () => ({ where: async () => [campaign()] }) }) : Reflect.get(target, name) }) });
+        assert.equal(await processJobs(runtime, { 'sending.campaignStats': (rt, payload, ran) => campaignStatsJob(reading(rt), payload, ran) }, 1, 1), 1);
+        const { rows: [row] } = await db.query('SELECT status, attempts, last_error, available_at > now() AS later FROM jobs WHERE id = $1', [id]);
+        const line = logs.find(entry => entry.jobId === id && entry.level !== 'info');
+        return { ...row, code: line?.code, databaseCode: line?.databaseCode, errorType: line?.errorType, statsFrame: typeof line?.stack === 'string' && line.stack.includes('src/campaigns/stats.ts') };
+      };
+      assert.deepEqual(await counted(unique('refused-stats-'), () => { throw wrapped('58000', 'Failed to acquire a connection from the pool.'); }),
+        { status: 'pending', attempts: 1, last_error: 'DATABASE_UNAVAILABLE', later: true, code: 'DATABASE_UNAVAILABLE', databaseCode: '58000', errorType: 'Error', statsFrame: true });
+      // A pass carried between runs that lost its sums fails in the count itself.
+      const reviewId = unique('review_'), computedAt = new Date().toISOString();
+      assert.deepEqual(await counted(unique('broken-stats-'), () => ({ reviewId, state: 'sent', expanded: 1, total: 1, stats: null, updatedAt: computedAt }), { reviewId, computedAt, revision: '0', ordinal: 0, groups: null }),
+        { status: 'pending', attempts: 1, last_error: 'OPERATION_TEMPORARILY_UNAVAILABLE', later: true, code: 'OPERATION_TEMPORARILY_UNAVAILABLE', databaseCode: undefined, errorType: 'TypeError', statsFrame: true });
     });
   });
 

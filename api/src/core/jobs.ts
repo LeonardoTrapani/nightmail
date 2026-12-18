@@ -73,10 +73,12 @@ export class JobDeferred extends Error {
   constructor(readonly availableAt: string, readonly payload?: Record<string, unknown>, readonly keepAttempts = false) { super('Job deferred.'); }
 }
 
+// A transient database failure or conflict passes through: processJobs settles it as DATABASE_UNAVAILABLE with its
+// SQLSTATE, as for any job. Anything else is retried too, its cause kept so that the job's log line says what failed.
 export const retryDatabaseFailures = (handler: JobHandler): JobHandler => async (runtime, payload, job) => {
   try { await handler(runtime, payload, job); } catch (error) {
-    if (error instanceof ApiError || error instanceof JobDeferred) throw error;
-    throw new ApiError(503, 'OPERATION_TEMPORARILY_UNAVAILABLE', 'The background operation could not complete; it will be retried.', undefined, true);
+    if (error instanceof ApiError || error instanceof JobDeferred || transientDatabaseError(error) || databaseConflict(error)) throw error;
+    throw Object.assign(new ApiError(503, 'OPERATION_TEMPORARILY_UNAVAILABLE', 'The background operation could not complete; it will be retried.', undefined, true), { cause: error });
   }
 };
 
@@ -174,7 +176,9 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
     // A job that fails for good is never due again: its available_at is when it failed, which the health tick counts
     // within the hour (src/operator/health/routes.ts jobs-failed), where a retry's is when it is next due.
     await settle(runtime.db.update(jobs).set({ status: retry ? 'pending' : 'failed', leaseUntil: null, lastError: code, availableAt: new Date(Date.now() + (retry ? delay : 0)).toISOString(), ...(job.type==='mailbox.webhook' && job.webhook?{payload:{...handlerPayload,maxAttempts:mailboxWebhookAttempts(job.webhook)}}:handlerPayload!==job.payload?{payload:handlerPayload}:{}) }).where(fence));
-    logError(error, { ...context, code, retryable: retry, claimMs, claimBatchSize, jobMs: Date.now() - jobStarted });
+    // A retried failure's own cause (retryDatabaseFailures) is what the line describes: its type, SQLSTATE and frames.
+    const cause = error instanceof ApiError && error.cause instanceof Error && !(error.cause instanceof ApiError) ? error.cause : error;
+    logError(cause, { ...context, code, retryable: retry, claimMs, claimBatchSize, jobMs: Date.now() - jobStarted });
   };
   const handle = async (job: Claimed, index: number, claimMs: number, claimBatchSize: number) => {
     const jobStarted = Date.now();
