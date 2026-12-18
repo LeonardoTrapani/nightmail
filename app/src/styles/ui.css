@@ -726,9 +726,12 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
   .ui-subnav { display: none; }
   .ui-subnav__picker { display: block; }
 }
-/* A selector the shell's sidebar lists (SubNav inSidebar, from 900px): the header, then the content across the page. */
-.ui-subnav-frame--sidebar > .ui-subnav-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: 'head' 'main'; row-gap: var(--page-head-gap); }
+/* A selector the shell's sidebar lists (SubNav inSidebar, from 900px): the header (when given), then the content across the page. */
+.ui-subnav-frame--sidebar { display: flex; flex: 1 0 auto; flex-direction: column; min-width: 0; }
+.ui-subnav-frame--sidebar > .ui-subnav-layout { flex: 1 0 auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: 'main'; row-gap: 0; }
+.ui-subnav-frame--sidebar > .ui-subnav-layout--head { grid-template-rows: auto minmax(0, 1fr); grid-template-areas: 'head' 'main'; row-gap: var(--page-head-gap); }
 .ui-subnav-frame--sidebar > .ui-subnav-layout > .ui-subnav__head { margin-bottom: 0; }
+.ui-subnav-frame--sidebar > .ui-subnav-layout > .ui-subnav-main { display: flex; flex-direction: column; align-self: stretch; min-height: 0; }
 /* Detail: one row of facts under the header, each a muted label over its value, set off by the space below. Every value
    holds one line (cut with an ellipsis), so the row is as tall loaded as loading. */
 .ui-facts-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--space-16) var(--space-24); margin: 0; padding-bottom: var(--space-16); }

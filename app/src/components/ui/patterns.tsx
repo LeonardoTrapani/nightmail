@@ -95,12 +95,13 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
   header?: ReactNode; busy?: string; title?: ReactNode; titleAs?: 'h1' | 'div'; label: string; groups: SubNavGroup[]; top?: ReactNode; after?: ReactNode; pickerGroups?: SubNavGroup[]; fallback?: string; picker?: ReactNode;
   replace?: boolean; scrollRef?: Ref<HTMLDivElement>; main?: 'div' | 'main'; children: ReactNode; className?: string;
   /** The shell's sidebar lists these rows as the page's nested rows (ShellSidebar.tsx): from 900px the column and the
-   *  picker are not drawn and the content takes the page's width. Below 900px nothing changes. Needs `header`. */
+   *  picker are not drawn and the content takes the page's width. Below 900px nothing changes. Omit `header` when the
+   *  content brings its own. */
   inSidebar?: boolean;
 }) {
   const navigate = useNavigate();
   const compact = useCompactShell();
-  const bySidebar = inSidebar && header != null && !compact;
+  const bySidebar = inSidebar && !compact;
   const Title = titleAs, Main = main;
   const listed = pickerGroups.flatMap(group => group.items);
   const current = listed.find(item => item.current);
@@ -118,7 +119,7 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
       : <button key={rowId(item)} type="button" {...shared} aria-pressed={Boolean(item.current)} disabled={item.disabled} onClick={item.onSelect}>{inner}</button>;
   };
   return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', bySidebar && 'ui-subnav-frame--sidebar', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
-    {header != null ? <div className="ui-subnav__head">{header}</div> : <Title className="ui-subnav__title">{title}</Title>}
+    {header != null ? <div className="ui-subnav__head">{header}</div> : !bySidebar && <Title className="ui-subnav__title">{title}</Title>}
     {!bySidebar && <div className="ui-subnav">
       {top && <div className="ui-subnav__top">{top}</div>}
       <div className="ui-subnav__scroll" ref={scrollRef}><nav aria-label={label}>

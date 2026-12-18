@@ -284,6 +284,7 @@ function ReplyForwardingDialog({ name, open, onOpenChange }: { name: string | nu
 export function ReceivingPage() {
   const [params, setParams] = useSearchParams()
   const { canAdminister } = useWorkspaceAccess()
+  const compact = useCompactShell()
   // A link from before a rename shows today's tab at once, and the address bar then says its name.
   const asked = params.get('tab') ?? '', legacy = legacyTab[asked]
   const tab: Tab = legacy ?? (asked === 'rules' || asked === 'destinations' ? asked : 'addresses')
@@ -366,7 +367,7 @@ export function ReceivingPage() {
     {/* The page's one action. An address's mail is on its own page; every address's mail is in Logs. */}
     {/* Until a domain receives, the first-run steps carry the way in; a dead button here would only say no. */}
     <SubNav inSidebar label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
-      header={<PageHeader title="Mail routing" actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />}
+      header={<PageHeader title={compact ? 'Mail routing' : concepts[manage ? tab : 'addresses'].title} actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />}
       groups={groups} pickerGroups={pickerGroups}>
       {overview.error && !data ? <ErrorState error={overview.error} onRetry={() => void overview.refetch()} />
         : !data || !counts ? <ReceivingBodySkeleton />

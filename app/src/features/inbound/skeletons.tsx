@@ -2,6 +2,7 @@ import { AtSign, Send, Workflow } from 'lucide-react'
 import { useSearchParams } from 'react-router'
 import { Button, ControlSkeleton, Icon, PageHeader, Skeleton, SkeletonText, SubNav, type SubNavItem } from '../../components/ui'
 import { useWorkspaceAccess } from '../../data/context'
+import { useCompactShell } from '../../lib/media'
 import { concepts } from './concepts'
 
 // Mail routing's loading block, shared between the route skeleton (before the inbound chunk and its CSS arrive) and the
@@ -16,6 +17,7 @@ export function ReceivingBodySkeleton() {
 // Mail routing's frame as the page draws it before its overview arrives, over the page's own loading block.
 export function ReceivingRouteSkeleton() {
   const { canAdminister } = useWorkspaceAccess()
+  const compact = useCompactShell()
   const [params] = useSearchParams()
   const asked = params.get('tab') ?? ''
   const tab = asked === 'rules' || asked === 'rituals' ? 'rules' : asked === 'destinations' || asked === 'endpoints' ? 'destinations' : 'addresses'
@@ -27,7 +29,7 @@ export function ReceivingRouteSkeleton() {
     ] : []),
   ]
   return <SubNav inSidebar label="Mail routing" busy="Loading receiving"
-    header={<PageHeader title="Mail routing" actions={canAdminister && <Button variant="primary" disabled>New address</Button>} />}
+    header={<PageHeader title={compact ? 'Mail routing' : concepts[canAdminister ? tab : 'addresses'].title} actions={canAdminister && <Button variant="primary" disabled>New address</Button>} />}
     groups={[{ items }]}>
     <ReceivingBodySkeleton />
   </SubNav>

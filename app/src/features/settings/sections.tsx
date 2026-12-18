@@ -3,6 +3,7 @@ import { useLocation } from 'react-router'
 import { Activity, Lock, Receipt, Send, SlidersHorizontal, User, Users, Webhook, type LucideIcon } from 'lucide-react'
 import { Icon, PageHeader, SubNav, type SubNavGroup } from '../../components/ui'
 import { useSession, useWorkspaceAccess } from '../../data/context'
+import { useCompactShell } from '../../lib/media'
 import './hosted.css'
 
 // Hosted settings' frame, shared by the page and its skeleton: the grouped list of sections (SubNav, as Docs has) beside
@@ -16,6 +17,7 @@ const groups: { title: string; items: { key: SectionKey; label: string; icon: Lu
   { title: 'Workspace', items: [{ key: 'general', label: 'General', icon: SlidersHorizontal }, { key: 'members', label: 'Members', icon: Users, admin: true }, { key: 'sending', label: 'Sending', icon: Send, admin: true }, { key: 'webhooks', label: 'Webhooks', icon: Webhook, admin: true }, { key: 'activity', label: 'Activity', icon: Activity, admin: true }, { key: 'billing', label: 'Billing', icon: Receipt }] },
   { title: 'Personal', items: [{ key: 'account', label: 'Account', icon: User }] },
 ]
+const allSections = groups.flatMap(group => group.items)
 
 /** The section the URL names (General when it names none, or one this workspace doesn't list), whether it is locked for
  *  this member, and the list beside it. `section` names the section a page of its own belongs to (a webhook's page, a
@@ -39,11 +41,14 @@ export function useSettingsSection(section?: SectionKey) {
 }
 
 /** The page: Settings' header, then the list and the section beside it, inside the page's one width. A section's link replaces the history entry: the
- *  sections are one page. Keyed by section, so switching fades the new one in. A page with its own title in the column
- *  (a webhook, a connected agent) passes `titleAs="div"`, so its header is the page's title. */
+ *  sections are one page. Keyed by section, so switching fades the new one in. From 900px, `titleAs="h1"` renders the
+ *  active section's label and a sub-page (`titleAs="div"`, a webhook or connected agent) omits the outer header. */
 export function SettingsFrame({ nav, section, titleAs = 'h1', children }: { nav: SubNavGroup[]; section: SectionKey; titleAs?: 'h1' | 'div'; children: ReactNode }) {
-  return <SubNav inSidebar className="hosted-settings" label="Settings sections" replace groups={nav}
-    header={titleAs === 'h1' ? <PageHeader title="Settings" /> : <div className="ui-page-header"><div className="ui-subnav__title">Settings</div></div>}>
+  const compact = useCompactShell()
+  const title = compact ? 'Settings' : allSections.find(item => item.key === section)?.label ?? 'Settings'
+  const header = titleAs === 'h1' ? <PageHeader title={title} />
+    : compact ? <div className="ui-page-header"><div className="ui-subnav__title">Settings</div></div> : undefined
+  return <SubNav inSidebar className="hosted-settings" label="Settings sections" replace groups={nav} header={header}>
     <div key={section} className="hosted-settings__content" data-section={section}>{children}</div>
   </SubNav>
 }

@@ -214,10 +214,6 @@ export function AppShell() {
     const preferred = regions.data?.defaultRegion
     if (!access.multiTenant && regions.data && !current && enabled.length) setRegionId(enabled.find(region => region.region === preferred)?.region ?? enabled[0].region)
   }, [access.multiTenant, regions.data, current, enabled, setRegionId])
-  // Docs pages name themselves (features/docs).
-  // Glass is named in the window title for staff only, so anyone else sees what an unknown address shows.
-  const titled = access.multiTenant ? staffLinks.filter(([path]) => path !== '/glass' || session?.identity?.operator || session?.identity?.staffSignIn) : selfHostedLinks
-  useEffect(() => { if (location.pathname === '/docs' || location.pathname.startsWith('/docs/')) return; document.title = `${[...newsletters, ...pages, ...titled].find(([path]) => location.pathname.startsWith(path))?.[1] ?? productName.toLowerCase()} · ${productName.toLowerCase()}` }, [location.pathname, newsletters.map(([, title]) => title).join('\n'), titled.length, mailGateway, flowsOn, sendersOn]) // eslint-disable-line react-hooks/exhaustive-deps
   // "/" jumps to the page's search box, as in most list-heavy tools, unless you are already typing somewhere.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -320,6 +316,13 @@ export function AppShell() {
   const staff = Boolean(identity?.operator || identity?.staffSignIn)
   const entries = sidebarEntries(ordered, { canAdminister: access.canAdminister, hosted: access.multiTenant, ownAws, staff, uiNotes: canNote }, glyphOf, locked)
   const place = sidebarPlace(entries, location, shownUnder)
+  // Docs pages name themselves (features/docs). Staff links (including Glass) are absent from `entries` for non-staff,
+  // so anyone else sees the generic title there; /newsletters and /newsletters/new aren't listed while 0–3 newsletters show inline.
+  const pageTitle = place.row?.label ?? (location.pathname === '/newsletters' || location.pathname === '/newsletters/new' ? 'Newsletters' : productName.toLowerCase())
+  useEffect(() => {
+    if (location.pathname === '/docs' || location.pathname.startsWith('/docs/')) return
+    document.title = `${pageTitle} · ${productName.toLowerCase()}`
+  }, [location.pathname, location.search, location.hash, shownUnder, pageTitle])
   const [sidebarHidden, toggleSidebar] = useSidebarHidden()
   const overlays = <><AgentWaiting />{connectHost}{support.mode && <SupportHost chat={support} />}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
   // Notices are the shell's, under the bar (the tabs below 900 px) and over the page: in one place on every page, so going from one page to

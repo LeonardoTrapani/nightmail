@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Activity, HeartPulse, History, ListChecks, MailCheck, MessageSquare, ShieldAlert, StickyNote, UserPlus, type LucideIcon } from 'lucide-react'
 import { Icon, PageHeader, SubNav } from '../../components/ui'
 import { useSession } from '../../data/context'
+import { useCompactShell } from '../../lib/media'
 
 export type OperatorView = 'queue' | 'health' | 'signups' | 'waitlist' | 'abuse' | 'lists' | 'actions'
 export type OperatorTab = 'queue' | 'health' | 'signups' | 'abuse' | 'actions' | 'feedback' | 'notes'
@@ -30,8 +31,10 @@ export const useOperatorTabs = () => useSession()?.identity?.uiNotes === true ? 
 // Operator's views (/operator, /operator/feedback, /operator/notes) share one header and side selector, so switching
 // between them or loading a view never moves the frame.
 export function OperatorFrame({ current, actions, busy, children }: { current: OperatorTab; actions?: ReactNode; busy?: string; children: ReactNode }) {
+  const compact = useCompactShell()
   const sections = useOperatorTabs()
-  return <SubNav inSidebar className="op-frame" label="Operator views" busy={busy} header={<PageHeader title="Operator" actions={actions} />}
+  const title = compact ? 'Operator' : notesSections.find(section => section.value === current)?.label ?? 'Operator'
+  return <SubNav inSidebar className="op-frame" label="Operator views" busy={busy} header={<PageHeader title={title} actions={actions} />}
     groups={[{ items: sections.map(section => ({ to: operatorTabPath(section.value), label: section.label, lead: <Icon icon={section.icon} />, current: current === section.value })) }]}>{children}</SubNav>
 }
 
@@ -47,6 +50,8 @@ export function GlassHeaderActions({ asOf }: { asOf: ReactNode }) {
 }
 // Glass's two boards (Live, Deliverability) share one header (with the live clock) and side selector.
 export function GlassFrame({ view, asOf, busy, children }: { view: GlassView; asOf: ReactNode; busy?: string; children: ReactNode }) {
-  return <SubNav inSidebar className="glass-frame" label="Glass views" busy={busy} header={<PageHeader title="Glass" actions={<GlassHeaderActions asOf={asOf} />} />}
+  const compact = useCompactShell()
+  const title = compact ? 'Glass' : glassSections.find(section => section.value === view)?.label ?? 'Glass'
+  return <SubNav inSidebar className="glass-frame" label="Glass views" busy={busy} header={<PageHeader title={title} actions={<GlassHeaderActions asOf={asOf} />} />}
     groups={[{ items: glassSections.map(section => ({ to: section.to, label: section.label, lead: <Icon icon={section.icon} />, current: view === section.value })) }]}>{children}</SubNav>
 }
