@@ -5,7 +5,7 @@ import type { LifecycleRule, S3Client as S3ClientType } from '@aws-sdk/client-s3
 import type { SNSClient as SNSClientType } from '@aws-sdk/client-sns';
 import type { STSClient as STSClientType } from '@aws-sdk/client-sts';
 import { ApiError, lazyModule, ModuleLoadError } from '../core/errors.js';
-import { assertSesConfigured } from '../core/ses.js';
+import { abortingFetchHandler, assertSesConfigured } from '../core/ses.js';
 import { log } from '../log.js';
 import type { DbExecutor, JobHandler, Runtime } from '../core/types.js';
 import { jobs } from '../db/core.js';
@@ -51,7 +51,7 @@ export const loadMailboxSetupSdk = lazyModule((): Promise<MailboxSetupSdk> => Pr
 ]).then(([ses, s3, sns, sts, { FetchHttpHandler }]) => ({ ses, s3, sns, sts, FetchHttpHandler })));
 async function awsConfig(region:string, credentials:NonNullable<Runtime['config']['aws']>, requestTimeout = 15000) {
   const sdk = await loadMailboxSetupSdk();
-  return { sdk, config: { region, credentials, ignoreConfiguredEndpointUrls: true, maxAttempts: 2, requestHandler: new sdk.FetchHttpHandler({ requestTimeout }) } };
+  return { sdk, config: { region, credentials, ignoreConfiguredEndpointUrls: true, maxAttempts: 2, requestHandler: abortingFetchHandler(sdk.FetchHttpHandler, requestTimeout) } };
 }
 import {storageBinding} from './ingest/input.js';
 import { hasTags, tagKey, TAG_PREFIX } from '../core/resource-tags.js';

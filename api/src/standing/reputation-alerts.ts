@@ -1,10 +1,13 @@
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { ApiError, lazyModule } from '../core/errors.js';
+import { rowId } from '../core/http.js';
+import { abortingFetchHandler } from '../core/ses.js';
+import { poolSends } from '../core/states.js';
 import { log } from '../log.js';
 import type { JobHandler, Runtime } from '../core/types.js';
 import { jobs } from '../db/core.js';
 import { sesSettings } from '../db/ses-regions.js';
-import { enqueue, retryDatabaseFailures } from '../core/jobs.js';
+import { noteEnqueued, retryDatabaseFailures } from '../core/jobs.js';
 import { productName } from '../brand.js';
 
 // SES console thresholds. "Near" alerts fire at 80% of a threshold.
@@ -47,25 +50,84 @@ const DAY_MS = 24 * 3600_000;
 const loadReputationDeps = lazyModule(() => Promise.all([import('@aws-sdk/client-cloudwatch'), import('@smithy/fetch-http-handler'), import('../ses/setup.js')]));
 export async function checkReputationAlerts(runtime: Runtime): Promise<number> {
   if (!runtime.config.reputationAlertUrl || !runtime.config.aws || !runtime.config.liveEnabled) return 0;
-  // CloudWatch rates still describe one provider account. Read each region once, but keep alert ledgers per workspace.
-  const settings = await runtime.db.select({ workspaceId: sesSettings.workspaceId, regions: sesSettings.enabledRegions }).from(sesSettings);
-  const regions = new Set(settings.flatMap(row => row.regions));
-  if (!regions.size) return 0;
+  // CloudWatch rates describe one provider account per region. In hosted mode inspect only ready platform pool
+  // regions (never BYO regions) and deduplicate once per (account, region, metric) instead of per workspace.
+  const targets: { account: string; region: string }[] = runtime.config.multiTenant
+    ? (await runtime.db.execute<{ account: string; region: string }>(sql`SELECT DISTINCT p.aws_account_id AS account, p.region
+        FROM provider_pool_regions p
+        WHERE ${poolSends()} ${runtime.config.platformAccount ? sql`AND p.aws_account_id = ${runtime.config.platformAccount}` : sql``}
+        ORDER BY p.aws_account_id, p.region`)).rows
+    : [...new Set((await runtime.db.select({ workspaceId: sesSettings.workspaceId, regions: sesSettings.enabledRegions }).from(sesSettings)).flatMap(row => row.regions))]
+        .sort()
+        .map(region => ({ account: '', region }));
+  if (!targets.length) return 0;
   const [{ CloudWatchClient }, { FetchHttpHandler }, { readReputation }] = await loadReputationDeps();
-  let queued = 0;
-  for (const region of regions) {
-    const cw = new CloudWatchClient({ region, credentials: runtime.config.aws, maxAttempts: 1, requestHandler: new FetchHttpHandler({ requestTimeout: 10000 }) });
+  const byRegion = new Map<string, string[]>();
+  for (const target of targets) {
+    const accounts = byRegion.get(target.region);
+    if (accounts) { if (!accounts.includes(target.account)) accounts.push(target.account); }
+    else byRegion.set(target.region, [target.account]);
+  }
+  const readings: { account: string; region: string; metric: Metric; value: number }[] = [];
+  for (const [region, accounts] of byRegion) {
+    const cw = new CloudWatchClient({ region, credentials: runtime.config.aws, maxAttempts: 1, requestHandler: abortingFetchHandler(FetchHttpHandler, 10000) });
     try {
       const reputation = await readReputation(cw, AbortSignal.timeout(20000));
       if (!reputation.available) { log('warn', { code: 'REPUTATION_ALERT_SKIPPED', region, message: reputation.reason }); continue; }
       for (const metric of Object.keys(THRESHOLDS) as Metric[]) {
         const value = reputation[metric];
         if (value == null) continue;
-        for (const owner of settings) if (owner.regions.includes(region) && await queueIfChanged(runtime, owner.workspaceId, region, metric, value)) queued++;
+        for (const account of accounts) readings.push({ account, region, metric, value });
       }
     } finally { cw.destroy(); }
   }
-  return queued;
+  if (!readings.length) return 0;
+  const ledgerWorkspaceId = runtime.config.workspaceId;
+  const now = Date.now();
+  return runtime.db.transaction(async tx => {
+    const lockKeys = [...new Set(readings.map(r => `${JOB}:${ledgerWorkspaceId}:${r.account}`))].sort();
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(h) FROM (SELECT hashtextextended(k, 0) AS h FROM unnest(${sql.param(lockKeys)}::text[]) AS k ORDER BY 1 OFFSET 0) ordered`);
+    const readRegions = [...new Set(readings.map(r => r.region))];
+    // Uses jobs_reputation_ledger (workspace_id, created_at DESC) WHERE type = 'reputation.alert'.
+    // An alert whose delivery failed was never seen: leaving it out lets the next hourly check raise the level again.
+    const { rows: recent } = await tx.execute<{ account: string; region: string; metric: string; level: string | null; at_ms: number | string }>(sql`
+      SELECT account, region, metric, level, at_ms FROM (
+        SELECT coalesce(payload->>'account', '') AS account, payload->>'region' AS region, payload->>'metric' AS metric,
+          payload->>'level' AS level, (extract(epoch FROM created_at) * 1000)::float8 AS at_ms, created_at,
+          row_number() OVER (PARTITION BY coalesce(payload->>'account', ''), payload->>'region', payload->>'metric' ORDER BY created_at DESC) AS rn
+        FROM jobs
+        WHERE workspace_id = ${ledgerWorkspaceId}
+          AND type = ${JOB}
+          AND status <> 'failed'
+          AND payload->>'region' = ANY(${sql.param(readRegions)}::text[])
+          AND payload->>'metric' IN ('bounceRate', 'complaintRate')
+      ) ranked WHERE rn <= 24 ORDER BY created_at DESC`);
+    const historyByKey = new Map<string, { level: Level; at: number }[]>();
+    for (const row of recent) {
+      const key = `${row.account}\0${row.region}\0${row.metric}`;
+      const list = historyByKey.get(key) ?? [];
+      list.push({ level: (LEVELS as readonly string[]).includes(String(row.level)) ? row.level as Level : 'ok', at: Number(row.at_ms) });
+      historyByKey.set(key, list);
+    }
+    const toInsert: { id: string; type: string; workspaceId: string; payload: Record<string, unknown> }[] = [];
+    for (const reading of readings) {
+      let history = historyByKey.get(`${reading.account}\0${reading.region}\0${reading.metric}`) ?? [];
+      if (!history.length && reading.account) history = historyByKey.get(`\0${reading.region}\0${reading.metric}`) ?? [];
+      const decision = decideAlert(reading.metric, reading.value, history, now);
+      if (!decision) continue;
+      toInsert.push({
+        id: rowId('job'),
+        type: JOB,
+        workspaceId: ledgerWorkspaceId,
+        payload: { region: reading.region, metric: reading.metric, ...decision, value: reading.value, ...(reading.account ? { account: reading.account } : {}) },
+      });
+    }
+    if (toInsert.length) {
+      await tx.insert(jobs).values(toInsert);
+      noteEnqueued(toInsert.length);
+    }
+    return toInsert.length;
+  });
 }
 
 /** Pure alert decision. `history` is newest first. Returns null when no message should be sent. */
@@ -80,21 +142,6 @@ export function decideAlert(metric: Metric, value: number, history: { level: Lev
   if (history[0] && now - history[0].at < COOLDOWN_MS) return null;
   if (lastDay.some(entry => entry.level === next)) return null;
   return { level: next, previous };
-}
-
-async function queueIfChanged(runtime: Runtime, workspaceId: string, region: string, metric: Metric, value: number) {
-  return runtime.db.transaction(async tx => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`${JOB}:${workspaceId}:${region}:${metric}`}))`);
-    // An alert whose delivery failed was never seen: leaving it out lets the next hourly check raise the level again.
-    const recent = await tx.select({ payload: jobs.payload, createdAt: jobs.createdAt }).from(jobs)
-      .where(and(eq(jobs.workspaceId, workspaceId), eq(jobs.type, JOB), sql`${jobs.payload}->>'region' = ${region}`, sql`${jobs.payload}->>'metric' = ${metric}`, sql`${jobs.status} <> 'failed'`))
-      .orderBy(desc(jobs.createdAt)).limit(24);
-    const history = recent.map(row => ({ level: (LEVELS as readonly string[]).includes(String(row.payload.level)) ? row.payload.level as Level : 'ok' as Level, at: Date.parse(row.createdAt) }));
-    const decision = decideAlert(metric, value, history, Date.now());
-    if (!decision) return false;
-    await enqueue(tx, { type: JOB, workspaceId, payload: { region, metric, ...decision, value } });
-    return true;
-  });
 }
 
 const names: Record<Metric, string> = { bounceRate: 'Bounce rate', complaintRate: 'Complaint rate' };

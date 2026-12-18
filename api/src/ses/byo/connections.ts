@@ -404,10 +404,15 @@ export const tenantStatusJob: JobHandler = retryDatabaseFailures(async (runtime,
   }
 });
 
-// Platform maintenance, never called by an HTTP request. One failed tenant or region must not stop the rest.
-export async function reconcileSharedConnections(runtime: Runtime) {
+const RECONCILE_LIMIT = 25;
+const RECONCILE_BUDGET_MS = 5_000;
+// Platform maintenance, never called by an HTTP request. One failed tenant or region must not stop the rest,
+// and each minute-cron pass is bounded by row limit and wall-clock deadline so it cannot exhaust the cron budget.
+export async function reconcileSharedConnections(runtime: Runtime, budgetMs = RECONCILE_BUDGET_MS) {
   if (!runtime.config.multiTenant || isSimulatedSes(runtime)) return;
+  const deadline = Date.now() + budgetMs;
   for (const region of sharedRegions(runtime)) {
+    if (Date.now() >= deadline) break;
     // Virginia is outbound-only. Its provisioning and enrollment have a separate release gate.
     if (region==='us-east-1') continue;
     try {
@@ -423,8 +428,10 @@ export async function reconcileSharedConnections(runtime: Runtime) {
           log('warn',{operation:'shared-receiving-setup',region,code:awsError(e).code});
         }
       }
-      const pending = await runtime.db.execute<Pick<Row,'id'|'workspace_id'>>(sql`SELECT id,workspace_id FROM provider_connections WHERE kind='shared' AND region=${region} AND tenant_state<>'ready'`);
+      if (Date.now() >= deadline) break;
+      const pending = await runtime.db.execute<Pick<Row,'id'|'workspace_id'>>(sql`SELECT id,workspace_id FROM provider_connections WHERE kind='shared' AND region=${region} AND tenant_state<>'ready' ORDER BY CASE tenant_state WHEN 'pending' THEN 0 ELSE 1 END, id LIMIT ${RECONCILE_LIMIT}`);
       for (const row of pending.rows) {
+        if (Date.now() >= deadline) break;
         try { await ensureTenant(runtime, row.workspace_id, row.id); }
         catch (e) { if (e instanceof ModuleLoadError) throw e; log('warn', { operation: 'shared-tenant-setup', region, connectionId: row.id, code: awsError(e).code }); }
       }

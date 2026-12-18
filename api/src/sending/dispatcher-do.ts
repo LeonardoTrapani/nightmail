@@ -172,7 +172,8 @@ export class DispatcherShard extends DurableObject<Env> {
       const resized = desired() !== identity.shard.count;
       const report = resized ? undefined : await runDispatcher(runtime, {
         ...identity, gate, priorityWake: this.priorityWake,
-        until: started + RUN_MS, lanes: 2, batchSize: deps.shardLeaseSize(gate.quota?.maxSendRate,identity.shard.count,runtime.config.dispatch.bulk), sendConcurrency: 6, wakeMs,
+        until: started + RUN_MS, lanes: 2, batchSize: deps.shardLeaseSize(gate.quota?.maxSendRate,identity.shard.count,runtime.config.dispatch.bulk), // Keep pool max (2) + sendConcurrency (4) within the 6-socket Worker/DO ceiling (still well above TARGET_SHARD_RATE).
+        sendConcurrency: 4, wakeMs,
         onGate: state => persistGate(state), stop: () => desired() !== identity.shard.count,
       });
       await persistGate(gate, true);
@@ -189,11 +190,16 @@ export class DispatcherShard extends DurableObject<Env> {
         // a wake that reached just this shard is not lost and a resize is not a fan-out from every old shard.
         if (!report?.idle && this.env?.DISPATCHER) {
           const targets = identity.shard.index === 0 ? Array.from({ length: count }, (_, i) => i) : [identity.shard.index % count];
-          this.ctx.waitUntil(Promise.allSettled(targets.map(i => {
-            const target: Identity = { accountId: identity.accountId, region: identity.region, shard: { index: i, count }, autoScale: true };
-            const stub = this.env.DISPATCHER.get(this.env.DISPATCHER.idFromName(dispatcherName(target)), { locationHint: 'enam' });
-            return stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(identity.region)}&shard=${i}&count=${count}${identity.accountId ? `&account=${encodeURIComponent(identity.accountId)}` : ''}${priority || this.priorityPending ? '&priority=1' : ''}&auto=1`);
-          })));
+          this.ctx.waitUntil((async () => {
+            for (let start = 0; start < targets.length; start += 4) {
+              await Promise.allSettled(targets.slice(start, start + 4).map(async i => {
+                const target: Identity = { accountId: identity.accountId, region: identity.region, shard: { index: i, count }, autoScale: true };
+                const stub = this.env.DISPATCHER.get(this.env.DISPATCHER.idFromName(dispatcherName(target)), { locationHint: 'enam' });
+                const res = await stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(identity.region)}&shard=${i}&count=${count}${identity.accountId ? `&account=${encodeURIComponent(identity.accountId)}` : ''}${priority || this.priorityPending ? '&priority=1' : ''}&auto=1`);
+                await res.body?.cancel();
+              }));
+            }
+          })());
         }
         next = undefined;
       } else if (report) {

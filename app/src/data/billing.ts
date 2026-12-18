@@ -39,7 +39,7 @@ export const billingApi = {
   ledger: (cursor: string | undefined, signal?: AbortSignal) => request<Page<LedgerEntry>>(`/v1/billing/ledger?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   payments: (cursor: string | undefined, signal?: AbortSignal) => request<Page<Payment>>(`/v1/billing/payments?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   payment: (id: string, signal?: AbortSignal) => request<Payment>(`/v1/billing/payments/${encodeURIComponent(id)}`, { signal }),
-  topUp: (input: { amountCents: number; method: 'checkout' | 'saved_card' }) => request<{ attemptId: string; status: PaymentStatus; checkoutUrl: string | null; expiresAt: string | null }>('/v1/billing/top-ups', { method: 'POST', body: input, idempotencyKey: crypto.randomUUID() }),
+  topUp: (input: { amountCents: number; method: 'checkout' | 'saved_card' }, idempotencyKey: string) => request<{ attemptId: string; status: PaymentStatus; checkoutUrl: string | null; expiresAt: string | null }>('/v1/billing/top-ups', { method: 'POST', body: input, idempotencyKey }),
   autoRecharge: (input: AutoRechargeInput) => request<BillingSummary>('/v1/billing/auto-recharge', { method: 'PUT', body: input }),
   setupCard: () => request<{ checkoutUrl: string; expiresAt: string }>('/v1/billing/payment-method', { method: 'POST' }),
   removeCard: () => request<BillingSummary>('/v1/billing/payment-method', { method: 'DELETE' }),

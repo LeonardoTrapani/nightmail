@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import { ApiError, lazyModule } from '../../core/errors.js';
-import { assertSharedAccount } from '../../core/ses.js';
+import { abortingFetchHandler, assertSharedAccount } from '../../core/ses.js';
 import type { Config, Runtime } from '../../core/types.js';
 import { connectionReady } from '../../core/states.js';
 import { productName } from '../../brand.js';
@@ -17,7 +17,7 @@ export function platformCredentials(runtime: Runtime) {
 }
 async function sts(region: string, credentials: Credentials) {
   const [{ STSClient, AssumeRoleCommand, GetCallerIdentityCommand }, { FetchHttpHandler }] = await loadStsSdk();
-  return { client: new STSClient({ region, credentials, ignoreConfiguredEndpointUrls: true, maxAttempts: 1, requestHandler: new FetchHttpHandler({ requestTimeout: 4000 }) }), AssumeRoleCommand, GetCallerIdentityCommand };
+  return { client: new STSClient({ region, credentials, ignoreConfiguredEndpointUrls: true, maxAttempts: 1, requestHandler: abortingFetchHandler(FetchHttpHandler, 4000) }), AssumeRoleCommand, GetCallerIdentityCommand };
 }
 export async function caller(region: string, credentials: Credentials) {
   const { client, GetCallerIdentityCommand } = await sts(region, credentials);

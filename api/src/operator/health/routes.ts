@@ -130,6 +130,7 @@ type Database = { heldDomains?: string[]; /** What the support AI cost since UTC
   /** Abuse alerts that should have gone out and have not (late: unposted past ABUSE.lateMinutes; failed; expired unposted), of them the high ones, and those posted but unconfirmed. */
   abuseUndelivered?: { late: number; failed: number; expired: number; high: number; unconfirmed?: number; limited?: number };
   abuseFailures?: Record<string,{count:number;seconds:number}> | null;
+  /** Set when the isolated abuse_failures probe timed out/failed so abuse-item-failing stays blind without blinding database. */ abuseFailuresUnknown?: boolean;
   /** Sample runs in a row that set no marks: a session it can't see the start of held the write lock on sent-mail events, or the check failed. */ abuseSampleHeld?: number | null;
   /** Seconds since the oldest outstanding observation or due time, by stage. */ abuseBehind?: Record<string, number | null> | null;
   screenCalls?: { failures: number; ok: number; workspaces: number } | null;
@@ -364,7 +365,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
 
   let database: Rollup['database'] = null;
   if (sample.database) {
-    const { heldDomains, supportAiToday, abuseUndelivered, abuseBehind, abuseFailures, abuseSampleHeld, screenCalls, activeOverrides, ...d } = sample.database;
+    const { heldDomains, supportAiToday, abuseUndelivered, abuseBehind, abuseFailures, abuseFailuresUnknown, abuseSampleHeld, screenCalls, activeOverrides, ...d } = sample.database;
     const screenOutage = !!screenCalls && screenCalls.failures >= SCREEN.failures && screenCalls.ok === 0 && screenCalls.workspaces >= SCREEN.workspaces;
     const screenParts: string[] = [];
     if (screenOutage) screenParts.push(`${count(screenCalls!.failures)} classifier failures and 0 ok across ${count(screenCalls!.workspaces)} workspaces in ${SCREEN.windowMinutes} min`);
@@ -384,7 +385,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
         expired && `${count(expired)} expired unposted`, limited && `${count(limited)} rate limited (Slack answers 429; still waiting)`, unconfirmed && `${count(unconfirmed)} posted but unconfirmed (Slack didn't answer; check the channel)`].filter(Boolean).join(', ')}.`, ABUSE.remindMinutes, high > 0 ? 'critical' : 'warning');
     }
     if ((abuseSampleHeld ?? 0) >= ABUSE.sampleHeldRuns) find('abuse-sample-held', null, abuseSampleHeld!, `the sample set no new marks ${count(abuseSampleHeld!)} runs in a row: a database session it can't see the start of is writing sent-mail events, or its check failed (ABUSE_SAMPLE_MARKS_HELD in Workers logs). Until a run sets them, workspaces with nothing to sample are read again every run. No mail is skipped.`, ABUSE.remindMinutes);
-    for (const [stage, failed] of Object.entries(abuseFailures ?? {})) {
+    if (!abuseFailuresUnknown) for (const [stage, failed] of Object.entries(abuseFailures ?? {})) {
       const affected = stage==='scores' ? 'clusters cannot be scored; no alert can be raised for them'
         : stage==='links' ? 'groups cannot be formed or scored; no alert can be raised for them'
         : stage==='signIns' ? 'sign-ins cannot be folded' : 'payments cannot be folded';
@@ -412,7 +413,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
   else if (sample.mx === null) blind.add('mx');
   else mxMemory = undefined;
   // An alert of a host whose counts are unknown this tick neither opens nor clears.
-  const blindKey = (key: string) => mxBlind(key, unknownMx);
+  const blindKey = (key: string) => mxBlind(key, unknownMx) || (Boolean(sample.database?.abuseFailuresUnknown) && key.startsWith('abuse-item-failing:'));
 
   // A streak whose probe failed this tick is kept as it was, so one failed probe does not start every count over.
   for (const [key, n] of Object.entries(memory.streaks)) if (!(key in streaks) && (blind.has(sectionOf(key)) || blindKey(key))) streaks[key] = n;
@@ -599,7 +600,7 @@ export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: Q
         'limited',count(*) FILTER (WHERE status='stored' AND limited>=${ABUSE.rateLimitedMost} AND created_at>=now()-make_interval(mins=>${ABUSE.lateMinutes})),
         'unconfirmed',count(*) FILTER (WHERE status='unconfirmed' AND sent_at>now()-interval '1 day'))
         FROM abuse_alerts WHERE created_at>now()-interval '2 days') AS "abuseUndelivered",
-      ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse?.abuseFailures ?? sql`NULL`} AS "abuseFailures",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",
+      ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",
       (SELECT json_build_object(
         'failures', count(*) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]))::int,
         'ok', count(*) FILTER (WHERE outcome = 'ok')::int,
@@ -612,6 +613,16 @@ export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: Q
       coalesce((SELECT extract(epoch FROM now()-min(xact_start)) FROM ${activity}),0)::int AS "oldestTransactionSeconds",
       (SELECT count(*) FROM ${activity} AND state='active' AND query_start<now()-interval '30 seconds')::int AS "slowQueries",
       (SELECT count(*) FROM ${activity} AND wait_event_type='Lock')::int AS "lockWaits",pg_database_size(current_database())::float8 AS "sizeBytes"`)).rows[0] ?? null);
+  if (abuse) {
+    // Isolate abuse_work_versions failure lookup under its own WRITE_LIMITS (3 s) probe so it can never blind database.
+    const abuseFail = await probe(db, 'abuse_failures', async tx => ({
+      value: (await tx.execute<{ v: Database['abuseFailures'] }>(sql`SELECT ${abuse.abuseFailures} AS v`)).rows[0]?.v ?? null,
+    }));
+    if (database) {
+      if (abuseFail) database.abuseFailures = abuseFail.value;
+      else database.abuseFailuresUnknown = true;
+    }
+  }
   // Our own inbound mail server's hosts, while it reports (src/operator/health/mx.ts).
   let mx: Sample['mx'];
   if (config.mxHealthTopic) {
@@ -728,6 +739,7 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
       if (gone || refusing.clearTries >= TICK.clearRetryMinutes) Object.assign(refusing, { since: 0, sent: 0, ended: 0, lastClear: ended, clearTries: 0 });
     }
     statements += PROBES * 4; // Each probe: BEGIN, the limits, the read, COMMIT.
+    if (config.multiTenant && config.abuseMonitoring) statements += 4; // Isolated abuse_failures probe.
     // MX: the history transaction (4), then the live probe with its baseline integrity read (7).
     if (config.mxHealthTopic) statements += 11;
     const sample = await measure(runtime, input.queues ?? [], memory);

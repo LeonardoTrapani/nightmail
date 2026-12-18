@@ -120,11 +120,14 @@ async function wakeDispatchers(env: Env, region: string, accountId?: string, ema
   const count = shardsForRate(rate, fallback);
   nextShard ??= Math.floor(Math.random() * 0x100000000);
   const indexes = emails !== undefined && emails <= 6 ? [nextShard++ % count] : Array.from({ length: count }, (_, i) => i);
-  await Promise.all(indexes.map(index => {
-    const identity = { accountId, region, shard: { index, count }, autoScale: true };
-    const stub = env.DISPATCHER.get(env.DISPATCHER.idFromName(dispatcherName(identity)), { locationHint: 'enam' });
-    return stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(region)}&shard=${index}&count=${count}${accountId ? `&account=${encodeURIComponent(accountId)}` : ''}${priority ? '&priority=1' : ''}&auto=1`);
-  }));
+  for (let i = 0; i < indexes.length; i += 4) {
+    await Promise.all(indexes.slice(i, i + 4).map(async index => {
+      const identity = { accountId, region, shard: { index, count }, autoScale: true };
+      const stub = env.DISPATCHER.get(env.DISPATCHER.idFromName(dispatcherName(identity)), { locationHint: 'enam' });
+      const res = await stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(region)}&shard=${index}&count=${count}${accountId ? `&account=${encodeURIComponent(accountId)}` : ''}${priority ? '&priority=1' : ''}&auto=1`);
+      await res.body?.cancel();
+    }));
+  }
 }
 
 // An agent's read or save, told to the campaign's room (src/campaigns/room.ts) beside the request, never in its way. A
@@ -176,9 +179,9 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
   const value: unknown = (env as unknown as Record<string, unknown>)[key];
   return typeof value === 'string' && value ? value : fallback;
 };
-/** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
- *  outbound connections a Worker invocation may open. */
-const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
+/** Database connections for a drain of `concurrency` jobs, leaving `reserve` slots inside the six simultaneous
+ *  outbound connections a Worker invocation may open for outbound HTTP/DO calls and background work. */
+const poolSize = (concurrency: number, reserve = 2) => Math.max(1, Math.min(6 - reserve, concurrency + 1));
 // Tracks wall time inside one Worker request's pg Pool (numbers only; never inspects SQL or parameters).
 // Intervals and query timestamps are kept (bounded) so snapshot(since) scopes each internal or detached read
 // (e.g. mcp/events.ts long-poll loops and nested /mcp calls) to [since, now] without mutating outer request totals.
@@ -378,14 +381,65 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
       else await client.end();
     }
     // Dispatch and immediate webhook nudges open no database connection.
-    if (ctx && nudges.length) ctx.waitUntil(withRuntime(env, async runtime => { for (const nudge of nudges) await nudge(runtime); }));
+    if (ctx && nudges.length) afterwards(env, ctx, async runtime => { for (const nudge of nudges) await nudge(runtime); });
   }
 }
-// Optional background work gets a separate connection and never delays its caller. Health samples
-// may be lost; durable Logs tickets have their own recovery cadence. Each task sets its own limits.
+/** At most two background tasks run in parallel per Worker invocation, sharing one bounded pool. */
+const AFTERWARDS_CONCURRENCY = 2;
+/** Outer pool for scheduled(): steps run sequentially and afterwards() uses up to AFTERWARDS_CONCURRENCY beside it. */
+const SCHEDULED_POOL = 2;
+type BackgroundRunner = {
+  env: Env;
+  queue: ((runtime: Runtime) => Promise<unknown>)[];
+  running: boolean;
+  wake?: () => void;
+};
+const backgroundRunners = new WeakMap<ExecutionContext, BackgroundRunner>();
+// Optional background work shares one invocation-scoped bounded pool and never delays its caller or
+// crosses Cloudflare Worker requests. Health samples may be lost; durable Logs tickets have their own recovery cadence.
 function afterwards(env: Env, ctx: ExecutionContext | undefined, work: (runtime: Runtime) => Promise<unknown>) {
-  try { if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(withRuntime(env, async runtime => { await work(runtime); }).catch(() => { /* Background failures do not fail the served request or queue event. */ })); }
-  catch { /* Background failures do not fail the served request or queue event. */ }
+  try {
+    if (typeof ctx?.waitUntil !== 'function') return;
+    let runner = backgroundRunners.get(ctx);
+    if (!runner) { runner = { env, queue: [], running: false }; backgroundRunners.set(ctx, runner); }
+    runner.env = env;
+    runner.queue.push(work);
+    if (runner.running) { runner.wake?.(); return; }
+    runner.running = true;
+    const drain = (async () => {
+      try {
+        while (runner.queue.length) {
+          await withRuntime(runner.env, async runtime => {
+            await new Promise<void>(resolve => {
+              let active = 0, settled = false;
+              const finish = () => { if (!settled && active === 0 && runner.queue.length === 0) { settled = true; runner.wake = undefined; resolve(); } };
+              const pump = () => {
+                while (active < AFTERWARDS_CONCURRENCY && runner.queue.length) {
+                  const task = runner.queue.shift()!;
+                  active++;
+                  void Promise.resolve()
+                    .then(() => task({ ...runtime, config: { ...runtime.config } }))
+                    .catch(() => { /* Background failures do not fail the served request or queue event. */ })
+                    .finally(() => { active--; pump(); finish(); });
+                }
+                finish();
+              };
+              runner.wake = pump;
+              pump();
+            });
+          }, AFTERWARDS_CONCURRENCY);
+        }
+      } catch {
+        runner.queue.length = 0;
+        /* Background failures do not fail the served request or queue event. */
+      } finally {
+        runner.wake = undefined;
+        runner.running = false;
+      }
+    })();
+    try { ctx.waitUntil(drain); }
+    catch { runner.queue.length = 0; runner.wake = undefined; runner.running = false; }
+  } catch { /* Background failures do not fail the served request or queue event. */ }
 }
 // What this isolate counted (its jobs' database errors, its error lines), at most every 20 seconds.
 async function flushDueCounters(env: Env, ctx: ExecutionContext | undefined) {
@@ -654,7 +708,7 @@ export default {
       // Wait in place up to 45 s for a job due soon (paced campaign releases), and schedule at most one follow-up.
       const outcome = await followDueJobs(runtime, () => sample ? drainJobs(runtime,1,1,1000,pool) : drainJobs(runtime,100,concurrency,10000,pool), delaySeconds => (hooks?env.WEBHOOK_QUEUE:env.WAKE_QUEUE).send({ kind: sample ? 'abuse-sample' : 'wake' }, { delaySeconds }), sample ? 0 : 45000,pool);
       core.log('info', { code: 'QUEUE_FOLLOW', outcome });
-    }, poolSize(concurrency));
+    }, sample ? 2 : poolSize(concurrency, hooks ? 3 : 2));
     batch.ackAll();
     await flushDueCounters(env, ctx);
   },
@@ -752,7 +806,7 @@ export default {
       if (runtime.config.flows) try { await (await core.wrapModuleLoad(() => import('./flows/runner.js'))).seedFlowTicks(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'FLOW_TICK_SEED_FAILED' }); }
       // Minute cron: recover orchestration jobs whose wake was lost. A failing lane skips neither the others nor the steps below.
       const follow = async (lane: string, run: () => Promise<unknown>) => { try { await run(); } catch (error) { core.logError(error, { code: 'FOLLOW_DUE_JOBS_FAILED', lane }); } };
-      await follow('work', () => followDueJobs(runtime, () => drainJobs(runtime, 100, concurrency, 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work'));
+      await follow('work', () => followDueJobs(runtime, () => drainJobs(runtime, 100, Math.min(concurrency, SCHEDULED_POOL), 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work'));
       if (runtime.config.abuseMonitoring) await follow('abuseSample', () => followDueJobs(runtime, async()=>{}, delaySeconds=>env.WAKE_QUEUE.send({kind:'abuse-sample'},{delaySeconds}),0,'abuseSample'));
       if (env.WEBHOOK_QUEUE) await follow('webhooks', () => followDueJobs(runtime, async()=>{}, delaySeconds=>env.WEBHOOK_QUEUE!.send({kind:'wake'},{delaySeconds}),0,'webhooks'));
       // Fold sending_campaign_tallies and sending_metrics_hourly delta rows in bounded chunks every minute.
@@ -777,6 +831,6 @@ export default {
       if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./domains/setup.js'))).domainSetupTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
-    }, poolSize(concurrency));
+    }, SCHEDULED_POOL);
   },
 } satisfies ExportedHandler<Env>;

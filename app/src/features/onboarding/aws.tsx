@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, X } from 'lucide-react'
 import { Alert, Button, ButtonLink, Checkbox, Dialog, Field, Input, Select, Textarea } from '../../components/ui'
@@ -220,10 +220,22 @@ function SettingUp({ regions }: { regions: ByoRegion[] }) {
   </Status>
 }
 
+const PENDING_DOMAIN_POLL = { initialMs: 2_000, maxMs: 10_000, factor: 1.5, maxAttempts: 16 } as const
 // A domain added in the connect step exists once its region is set up: then the add-domain step opens its records.
 export function PendingDomain({ name, onFound }: { name: string; onFound: (id: string | null) => void }) {
-  const domains = useApiQuery(['domains', 'onboarding-aws', name], async (api, signal) =>
-    (await walkSendingDomains(api, signal)).find(domain => domain.name === name) ?? null, { interval: 2000 })
+  const attempts = useRef({ name, count: 0 })
+  if (attempts.current.name !== name) attempts.current = { name, count: 0 }
+  // useApiQuery sets refetchIntervalInBackground: false; stop early once found and back off with a retry cap.
+  const domains = useApiQuery(['domains', 'onboarding-aws', name], async (api, signal) => {
+    const match = (await walkSendingDomains(api, signal, domain => domain.name === name)).find(domain => domain.name === name) ?? null
+    if (!match && attempts.current.name === name) attempts.current.count += 1
+    return match
+  }, {
+    interval: current => {
+      if (current || attempts.current.count >= PENDING_DOMAIN_POLL.maxAttempts) return false
+      return Math.min(PENDING_DOMAIN_POLL.maxMs, Math.round(PENDING_DOMAIN_POLL.initialMs * PENDING_DOMAIN_POLL.factor ** Math.max(0, attempts.current.count - 1)))
+    },
+  })
   const found = domains.data
   useEffect(() => { if (found) onFound(found.id) }, [found?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { const timer = setTimeout(() => onFound(null), 120_000); return () => clearTimeout(timer) }, []) // eslint-disable-line react-hooks/exhaustive-deps

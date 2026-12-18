@@ -445,22 +445,30 @@ function AddCredit({ open, onOpenChange, summary: b }: { open: boolean; onOpenCh
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [charging, setCharging] = useState<string | null>(null)
+  // Keep one idempotency key per (amount, method) submission until a terminal outcome or dialog close so retries after
+  // a timeout, lost response, or ambiguous poll cannot double-charge.
+  const submitKey = useRef<{ signature: string; key: string } | null>(null)
+  useEffect(() => { if (!open) submitKey.current = null }, [open])
   useEffect(() => { if (open) { setConfirming(false); setError(null); setMethod(card ? 'saved_card' : 'checkout') } }, [open, card])
   const amount = preset === 'custom' ? parseDollars(custom) : preset
   const invalid = amount === null || amount < CREDIT.minTopUpCents || amount > CREDIT.maxTopUpCents
   const charge = usePaymentPoll(charging, payment => {
     setCharging(null); setBusy(false); refresh()
+    if (final(payment)) submitKey.current = null
     if (payment?.status === 'succeeded') { toast(added(payment.amountCents), 'success'); onOpenChange(false) }
     else setError(new Error(payment?.failure ? `${declineText(payment.failure.code)}.` : 'The charge didn’t finish. Check Payments in a minute.'))
   })
   async function pay() {
-    if (invalid) return
+    if (invalid || busy || charge.waiting) return
     if (amount! > 20_000 && !confirming) { setConfirming(true); return }
+    const signature = `${amount!}:${method}`
+    if (submitKey.current?.signature !== signature) submitKey.current = { signature, key: crypto.randomUUID() }
+    const key = submitKey.current.key
     setBusy(true); setError(null)
     try {
-      const result = await billingApi.topUp({ amountCents: amount!, method })
+      const result = await billingApi.topUp({ amountCents: amount!, method }, key)
       if (result.checkoutUrl) { window.location.assign(result.checkoutUrl); return }
-      if (result.status === 'succeeded' || result.status === 'failed') { setCharging(null); setBusy(false); refresh(); if (result.status === 'succeeded') { toast(added(amount!), 'success'); onOpenChange(false) } else setError(new Error('The card was declined.')); return }
+      if (result.status === 'succeeded' || result.status === 'failed') { submitKey.current = null; setCharging(null); setBusy(false); refresh(); if (result.status === 'succeeded') { toast(added(amount!), 'success'); onOpenChange(false) } else setError(new Error('The card was declined.')); return }
       setCharging(result.attemptId)
     } catch (cause) { setError(cause); setBusy(false) }
   }

@@ -11,13 +11,16 @@ const def = <T>(key: readonly unknown[], read: QueryDef<T>['read']): QueryDef<T>
 
 const SENDING_DOMAINS_MAX_PAGES = 50
 /** Walks GET /v1/domains cursors with refresh=false up to a bounded cap so workspaces with >10 domains see all of them. */
-export async function walkSendingDomains(api: Api, signal?: AbortSignal): Promise<Domain[]> {
+export async function walkSendingDomains(api: Api, signal?: AbortSignal, stopWhen?: (domain: Domain) => boolean): Promise<Domain[]> {
   const items: Domain[] = []
+  const seenCursors = new Set<string>()
   let cursor: string | undefined
   for (let pages = 0; pages < SENDING_DOMAINS_MAX_PAGES; pages++) {
     const page = await api.domains.list({ pageSize: 10, cursor, refresh: false }, signal)
     items.push(...page.items)
-    if (!page.nextCursor) break
+    if (stopWhen && page.items.some(stopWhen)) break
+    if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
+    seenCursors.add(page.nextCursor)
     cursor = page.nextCursor
   }
   return items

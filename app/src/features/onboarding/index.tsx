@@ -46,6 +46,36 @@ const code = (error: unknown) => error instanceof ApiError ? error.code : undefi
 // limit, standing, domain counts) that Overview reads.
 // A poll leaves a read in flight to finish: cancelling it each tick starved the session whenever /v1/me took longer than
 // the tick (it never answered, so a new workspace stayed "starting").
+const HOSTED_SETUP_POLL = { initialMs: 1_500, maxMs: 5_000, factor: 1.5, maxAttempts: 24 } as const
+const BUILTIN_DOMAIN_POLL = { initialMs: 1_500, maxMs: 5_000, factor: 1.5, maxAttempts: 40 } as const
+function useBackedOffPoll(active: boolean, onTick: () => void, { initialMs, maxMs, factor, maxAttempts }: { initialMs: number; maxMs: number; factor: number; maxAttempts: number }) {
+  const tickRef = useRef(onTick)
+  tickRef.current = onTick
+  useEffect(() => {
+    if (!active) return
+    let stopped = false, attempts = 0, delay = initialMs
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = (ms: number) => {
+      if (stopped || attempts >= maxAttempts) return
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        if (stopped || attempts >= maxAttempts || document.visibilityState !== 'visible') return
+        attempts += 1
+        tickRef.current()
+        delay = Math.min(maxMs, Math.round(delay * factor))
+        schedule(delay)
+      }, ms)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') schedule(delay)
+      else clearTimeout(timer)
+    }
+    if (document.visibilityState === 'visible') schedule(delay)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisibility) }
+  }, [active, initialMs, maxMs, factor, maxAttempts])
+}
+
 function useRefreshIdentity() {
   const client = useQueryClient()
   return (poll = false) => { void client.invalidateQueries({ queryKey: ['identity'], exact: true }, { cancelRefetch: !poll }).catch(() => {}) }
@@ -204,11 +234,7 @@ function OnboardingSteps({ stage }: { stage: NonNullable<OnboardingStage> }) {
   // A workspace made seconds ago whose sign-up is still writing its Hosted mail (GET /v1/me's hostedSetup): the session is
   // read again until it is there, rather than starting Hosted mail here as well.
   const starting = identity?.hostedSetup === 'starting'
-  useEffect(() => {
-    if (!starting) return
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') refreshIdentity(true) }, 250)
-    return () => clearInterval(timer)
-  }, [starting]) // eslint-disable-line react-hooks/exhaustive-deps
+  useBackedOffPoll(starting, () => refreshIdentity(true), HOSTED_SETUP_POLL)
   // Without a choice to make, a workspace with no connection starts Hosted mail at once, as choosing it would.
   const autoHosted = sending && !offerByo && !picked && !starting && connection.data === null
   useEffect(() => { if (autoHosted && !shared.error) choose('shared') }, [autoHosted, shared.error]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -238,11 +264,7 @@ function OnboardingSteps({ stage }: { stage: NonNullable<OnboardingStage> }) {
   // No built-in domain to send from (an installation without them, or one that stopped sending): Add domain instead.
   const noBuiltin = !sending && !starting && !readingIdentity && (builtin == null || builtin.sending === 'off' || builtin.sending === 'closed')
   // A built-in domain still being set up reports pending: the session is read again until it sends.
-  useEffect(() => {
-    if (!hosted || sending || builtin?.sending !== 'pending') return
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') refreshIdentity(true) }, 1500)
-    return () => clearInterval(timer)
-  }, [hosted, sending, builtin?.sending]) // eslint-disable-line react-hooks/exhaustive-deps
+  useBackedOffPoll(hosted && !sending && builtin?.sending === 'pending', () => refreshIdentity(true), BUILTIN_DOMAIN_POLL)
   // Get started's agent prompt reads the built-in domain: read it now, so the prompt is ready at once.
   const prefetch = usePrefetchQueries()
   useEffect(() => { if (builtinReady && builtin?.id) void prefetch([queries.domain(builtin.id)]) }, [builtinReady, builtin?.id]) // eslint-disable-line react-hooks/exhaustive-deps

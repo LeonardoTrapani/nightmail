@@ -6,7 +6,7 @@ import type { SESv2Client, Tenant } from '@aws-sdk/client-sesv2';
 import type { Subscription } from '@aws-sdk/client-sns';
 import type { CloudWatchClient } from '@aws-sdk/client-cloudwatch';
 import { ApiError, lazyModule, logError, ModuleLoadError } from '../core/errors.js';
-import { assertSesConfigured } from '../core/ses.js';
+import { abortingFetchHandler, assertSesConfigured } from '../core/ses.js';
 import type { Config, Runtime } from '../core/types.js';
 import { claimNameAllowed, domainName } from '../domains/claims.js';
 import type { IdentityFacts } from '../core/states.js';
@@ -183,7 +183,7 @@ async function clients(runtime: Runtime, region: string, context: SetupContext) 
   assertSesConfigured(runtime);
   if (!/^[a-z]{2}(?:-[a-z]+)+-\d$/.test(region)) throw new ApiError(422, 'INVALID_REGION', 'Use a valid AWS region.', 'region');
   const sdk = await loadSetupSdk();
-  const config = { region, credentials: runtime.config.aws, ignoreConfiguredEndpointUrls: true, maxAttempts: 1, requestHandler: new sdk.FetchHttpHandler({ requestTimeout: 10000 }) };
+  const config = { region, credentials: runtime.config.aws, ignoreConfiguredEndpointUrls: true, maxAttempts: 1, requestHandler: abortingFetchHandler(sdk.FetchHttpHandler, 10000) };
   const result = { ses: new sdk.sesv2.SESv2Client(config), sns: new sdk.sns.SNSClient(config), sts: new sdk.sts.STSClient(config), cw: new sdk.cw.CloudWatchClient(config), sdk };
   const deadline = <Input extends object, Output>(next: (args: { input: Input }) => Promise<Output>) => async (args: { input: Input }) => {
     if (deadlineSignal.aborted) throw new ApiError(503, 'AWS_SETUP_TIMEOUT', 'The AWS setup time budget was exceeded. Retry later.', undefined, true);
@@ -445,7 +445,7 @@ export async function scanRegionPage(runtime:Runtime,region:string,installation:
       const supported=receivingRegions.has(region);
       const receiving:NonNullable<Inventory['receiving']>={supported,set:null,rules:[]};
       if (supported) {
-        const classic=new SESClient({region,credentials:runtime.config.aws,ignoreConfiguredEndpointUrls:true,maxAttempts:1,requestHandler:new FetchHttpHandler({requestTimeout:10000})});
+        const classic=new SESClient({region,credentials:runtime.config.aws,ignoreConfiguredEndpointUrls:true,maxAttempts:1,requestHandler:abortingFetchHandler(FetchHttpHandler,10000)});
         try {
           const r=await classic.send(new DescribeActiveReceiptRuleSetCommand({}),opts);
           if (r.Metadata && (!r.Metadata.Name || !Array.isArray(r.Rules))) throw unknownInventory();

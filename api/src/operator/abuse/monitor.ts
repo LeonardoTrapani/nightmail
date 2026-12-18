@@ -946,18 +946,26 @@ export const abuseStageJob: JobHandler = async (runtime,payload,job) => {
 // already handled by another seed must disappear from Health without operator cleanup.
 function liveFailures(stage?: AbuseStage) {
   const sources: SQL[] = [];
-  if (!stage || stage==='signIns') sources.push(sql`SELECT 'signIns' AS stage,abuse_key(a.issuer,a.subject) AS key,a.last_at AS at,a.attempts AS n
-    FROM nightmail_signin_attempts a WHERE observed IS NOT NULL AND EXISTS(SELECT FROM failed WHERE stage='signIns')`);
-  if (!stage || stage==='payments') sources.push(sql`SELECT 'payments' AS stage,abuse_key(id) AS key,updated_at AS at,0 AS n
-    FROM billing_payment_attempts WHERE EXISTS(SELECT FROM failed WHERE stage='payments')`);
-  if (!stage || stage==='clusters') sources.push(sql`SELECT 'links' AS stage,abuse_key(a_type,a_id) AS key,min(pending_since) AS at,0 AS n
-    FROM identity_links WHERE pending AND EXISTS(SELECT FROM failed WHERE stage='links') GROUP BY a_type,a_id
-    UNION ALL SELECT 'scores',abuse_key(id),least(score_requested_at,scored_at+interval '30 minutes'),0
-    FROM abuse_clusters WHERE EXISTS(SELECT FROM failed WHERE stage='scores')`);
+  // Probe each source table via its existing timestamp index on f.version_at instead of scanning the whole table
+  // to compute the STABLE abuse_key() across every row when abuse_work_versions has a failure.
+  if (!stage || stage==='signIns') sources.push(sql`SELECT f.* FROM failed f WHERE f.stage='signIns'
+    AND EXISTS (SELECT 1 FROM nightmail_signin_attempts a WHERE a.last_at=f.version_at AND a.attempts=f.version_count
+      AND a.observed IS NOT NULL AND abuse_key(a.issuer,a.subject) COLLATE "C"=f.source_key)`);
+  if (!stage || stage==='payments') sources.push(sql`SELECT f.* FROM failed f WHERE f.stage='payments' AND f.version_count=0
+    AND EXISTS (SELECT 1 FROM billing_payment_attempts p WHERE p.updated_at=f.version_at
+      AND abuse_key(p.id) COLLATE "C"=f.source_key)`);
+  if (!stage || stage==='clusters') sources.push(sql`SELECT f.* FROM failed f WHERE f.stage='links' AND f.version_count=0
+    AND EXISTS (SELECT 1 FROM identity_links l WHERE l.pending AND l.pending_since=f.version_at
+      AND abuse_key(l.a_type,l.a_id) COLLATE "C"=f.source_key
+      AND NOT EXISTS (SELECT 1 FROM identity_links e WHERE e.pending AND e.a_type=l.a_type AND e.a_id=l.a_id AND e.pending_since<f.version_at))
+    UNION ALL SELECT f.* FROM failed f WHERE f.stage='scores' AND f.version_count=0
+    AND EXISTS (SELECT 1 FROM abuse_clusters ac
+      WHERE (ac.score_requested_at=f.version_at OR ac.scored_at=f.version_at-interval '30 minutes')
+        AND least(ac.score_requested_at,ac.scored_at+interval '30 minutes')=f.version_at
+        AND abuse_key(ac.id) COLLATE "C"=f.source_key)`);
   return sql`WITH failed AS MATERIALIZED (SELECT * FROM abuse_work_versions WHERE failures>0
-    ${stage==='clusters' ? sql`AND stage IN ('links','scores')` : stage ? sql`AND stage=${stage}` : sql``}),
-    current AS (${sql.join(sources,sql` UNION ALL `)})
-    SELECT f.* FROM failed f JOIN current c ON (c.stage,c.key COLLATE "C",c.at,c.n)=(f.stage,f.source_key,f.version_at,f.version_count)`;
+    ${stage==='clusters' ? sql`AND stage IN ('links','scores')` : stage ? sql`AND stage=${stage}` : sql``})
+    ${sql.join(sources,sql` UNION ALL `)}`;
 }
 export const abuseFailures = sql`(SELECT json_object_agg(stage,json_build_object('count',n,'seconds',seconds)) FROM
   (SELECT stage,count(*) AS n,extract(epoch FROM now()-min(first_failed_at)) AS seconds FROM (${liveFailures()}) live GROUP BY stage) totals)`;

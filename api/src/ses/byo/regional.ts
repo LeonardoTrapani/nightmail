@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import { z } from '@hono/zod-openapi';
 import { createHash } from 'node:crypto';
 import { ApiError, denied, lazyModule, ModuleLoadError, notFound } from '../../core/errors.js';
+import { abortingFetchHandler } from '../../core/ses.js';
 import { idempotencyKey } from '../../core/idempotency.js';
 import { chargeBudget, id } from '../../core/http.js';
 import { log } from '../../log.js';
@@ -554,7 +555,7 @@ export async function requestProductionAccess(r:Runtime,wid:string,region:string
   await Promise.all([loadStsSdk(),loadSetupSdk()]);
   const aws=await assume(r,region,c.role_arn!,c.external_id,false,byoSessionPolicy('account',{region,account:c.aws_account_id,connectionId:c.id}),{connectionId:c.id,purpose:'account'});
   const [{SESv2Client,GetAccountCommand,PutAccountDetailsCommand},{FetchHttpHandler}]=await Promise.all([import('@aws-sdk/client-sesv2'),import('@smithy/fetch-http-handler')]);
-  const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:8000})});
+  const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,8000)});
   const save=(production:boolean,review:{status:string;caseId:string|null}|null)=>r.db.execute(sql`UPDATE provider_connection_regions SET scan_facts=scan_facts||${JSON.stringify({production,review})}::jsonb WHERE connection_id=${c.id} AND region=${region}`);
   try {
     const now=await client.send(new GetAccountCommand({})),current=now.Details?.ReviewDetails;
@@ -687,7 +688,7 @@ async function readStack(r:Runtime,c:V5Connection,stackName:string,verify=false)
   let scope;
   try { scope=await scoped(r,c,'us-east-2','stack',verify); } catch(e) { if (e instanceof ModuleLoadError) throw e; if (awsError(e).code==='AWS_ACCESS_DENIED') return null; throw e; }
   const [{CloudFormationClient,DescribeStacksCommand,DescribeStackResourceCommand},{FetchHttpHandler}]=await loadCloudFormation();
-  const client=new CloudFormationClient({region:'us-east-2',credentials:scope.config.aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:5000})});
+  const client=new CloudFormationClient({region:'us-east-2',credentials:scope.config.aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,5000)});
   const unreadable=(e:unknown)=>(e as Error)?.name==='ValidationError' || awsError(e).code==='AWS_ACCESS_DENIED';
   try {
     const stack=(await client.send(new DescribeStacksCommand({StackName:stackName}))).Stacks?.[0];
@@ -816,7 +817,7 @@ const healthJob=runV5(async(r,c)=>{
     try {
       const aws=await assume(r,region,c.role_arn!,c.external_id,false,byoSessionPolicy('quota',{region,account:c.aws_account_id,connectionId:c.id}),{connectionId:c.id,purpose:'quota'});
       const [{SESv2Client,GetAccountCommand},{FetchHttpHandler}]=await Promise.all([import('@aws-sdk/client-sesv2'),import('@smithy/fetch-http-handler')]);
-      const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:8000})});
+      const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,8000)});
       let a;try { a=await client.send(new GetAccountCommand({})); } finally { client.destroy(); }
       const review=a.Details?.ReviewDetails,q=a.SendQuota;
       await r.db.execute(sql`UPDATE provider_connection_regions SET scan_facts=scan_facts||${JSON.stringify({production:a.ProductionAccessEnabled,review:review?{status:review.Status??'UNKNOWN',caseId:review.CaseId??null}:null,enforcement:a.EnforcementStatus,sendingEnabled:a.SendingEnabled,
@@ -847,7 +848,7 @@ export async function prepareStackUpdate(r:Runtime,wid:string) {
   await Promise.all([loadStsSdk(),loadSetupSdk()]);
   const aws=await assume(r,'us-east-2',c.role_arn!,c.external_id,false,byoSessionPolicy('update',{region:'us-east-2',account:c.aws_account_id,connectionId:c.id,stack:c.stack_name,templateUrl,changeSet}),{connectionId:c.id,purpose:'update'});
   const [{CloudFormationClient,DescribeStacksCommand,CreateChangeSetCommand},{FetchHttpHandler}]=await loadCloudFormation();
-  const client=new CloudFormationClient({region:'us-east-2',credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:8000})});
+  const client=new CloudFormationClient({region:'us-east-2',credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,8000)});
   try {
     const stack=(await client.send(new DescribeStacksCommand({StackName:c.stack_id}))).Stacks?.[0];
     if (!stack || /^DELETE_/.test(stack.StackStatus ?? '')) throw conflict('STACK_UNKNOWN',`The ${productName} stack is gone. Disconnect, then connect again.`);

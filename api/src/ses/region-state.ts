@@ -61,24 +61,26 @@ const regionRows = (runtime: Runtime, workspaceId: string) => Promise.all([
   runtime.db.select({ region: sesRegions.region, account: sesRegions.trustedAccountId, arn: sesRegions.trustedTopicArn }).from(sesRegions).where(eq(sesRegions.workspaceId, workspaceId)),
   runtime.db.select({ region: mailboxRegions.region, account: mailboxRegions.accountId, arn: mailboxRegions.topicArn }).from(mailboxRegions).where(eq(mailboxRegions.workspaceId, workspaceId)),
 ]);
+type RegionRows = Awaited<ReturnType<typeof regionRows>>;
+const REGION_CACHE_MAX = 1024;
 // Per-isolate cache for the SES callback route only (one POST per SES event, ~23/s mid-send, 3 queries each).
+// Cache only resolved values — never a pending Promise backed by a per-request pg.Pool across Cloudflare Worker requests.
 // Callers must treat a cached miss as unknown and re-resolve fresh before rejecting (see the SNS route).
-const regionCache = new Map<string, { expires: number; rows: ReturnType<typeof regionRows> }>();
+const regionCache = new Map<string, { expires: number; rows: RegionRows }>();
 const loadSesSetup = lazyModule(() => import('./setup.js'));
 export async function resolveRegionRuntime(runtime: Runtime, options: { cacheMs?: number; workspaceId?: string } = {}): Promise<Runtime> {
   const workspaceId = options.workspaceId ?? runtime.config.workspaceId;
-  let rows: ReturnType<typeof regionRows>;
   const cached = options.cacheMs ? regionCache.get(workspaceId) : undefined;
+  let rows: RegionRows;
   if (cached && cached.expires > Date.now()) rows = cached.rows;
   else {
-    rows = regionRows(runtime, workspaceId);
+    rows = await regionRows(runtime, workspaceId);
     if (options.cacheMs) {
-      const entry = { expires: Date.now() + options.cacheMs, rows };
-      regionCache.set(workspaceId, entry);
-      rows.catch(() => { if (regionCache.get(workspaceId) === entry) regionCache.delete(workspaceId); });
+      if (regionCache.size >= REGION_CACHE_MAX) regionCache.clear();
+      regionCache.set(workspaceId, { expires: Date.now() + options.cacheMs, rows });
     }
   }
-  const [settings, trusted, inbound] = await rows;
+  const [settings, trusted, inbound] = rows;
   const { setupResources } = await loadSesSetup();
   const resources = setupResources(settings.installationId);
   const valid = trusted.filter(row => row.account && /^\d{12}$/.test(row.account) && row.arn === `arn:aws:sns:${row.region}:${row.account}:${resources.topicName}`);
