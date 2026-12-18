@@ -1,19 +1,118 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, eq, isNull, notInArray, sql, gt, asc } from 'drizzle-orm';
-import type { App, DbExecutor } from '../core/types.js';
+import type { Actor, App, DbExecutor, Runtime } from '../core/types.js';
 import { actor } from '../core/access.js';
 import { errors, ApiError, databaseCodeOf, notFound } from '../core/errors.js';
-import { security, readLimitNote, response, page, budgetedRead, readLimit, json, rowId, IdParams, PageQuery, id } from '../core/http.js';
+import { security, readLimitNote, response, page, budgetedRead, readLimit, json, rowId, IdParams, PageQuery, id, isoTime } from '../core/http.js';
 import { productName } from '../brand.js';
 import { contacts, listMembers, lists, consentAudit, segments } from '../db/audience.js';
 import { contactTopicStates, recordTopicChoices } from './topics.js';
 import { buildBoundedPageJson } from '../core/read-bounds.js';
-import { riskFor, type Risk } from './hygiene/lists.js';
-import { AUDIENCE_READ_SECONDS, ContactQuery, ContactRead, withAudienceReadMemory, findList, CONTACT_LIST_IDS_PAGE_MAX, AUDIENCE_READ_MAX_BYTES, ContactInput, Contact, scopeValues, lockLists, isContactSizeCheckViolation, contactBody, ContactDetail, findContact, CONTACT_LIST_IDS_SINGLE_MAX, ContactPatch, scope, Deleted, ConsentInput, Audit, paginate, ListQuery, ListRead, listColumns, ListInput, List, SearchQuery, Segment, SegmentInput, findSegment, Counts } from './schemas.js';
+import { bouncedElsewhere, classifyAddress, combinedRisk, domainOf, domainRisks, hygieneLists, riskFor, type Risk } from './hygiene/lists.js';
+import { AUDIENCE_READ_SECONDS, CONTACT_PROPERTIES_DB_MAX_BYTES, CONTACT_PROPERTIES_MAX_KEYS, ContactBatchInput, ContactBatchResult, ContactQuery, ContactRead, withAudienceReadMemory, findList, CONTACT_LIST_IDS_PAGE_MAX, AUDIENCE_READ_MAX_BYTES, ContactInput, Contact, scopeValues, lockLists, isContactSizeCheckViolation, contactBody, ContactDetail, findContact, CONTACT_LIST_IDS_SINGLE_MAX, ContactPatch, scope, Deleted, ConsentInput, Audit, paginate, ListQuery, ListRead, listColumns, ListInput, List, SearchQuery, Segment, SegmentInput, findSegment, Counts } from './schemas.js';
 import { boundedContactPage, readContacts, recordConsent, searchText, readLists, lockContacts } from './consent.js';
 import { PREVIEW_READ_SECONDS, previewSegmentCounts } from './segments.js';
 import { registerAudienceImports } from './imports.js';
 import { eraseContactFlowData } from '../flows/erase.js';
+
+type BatchContactRow = {
+  id: string; workspace_id: string; email: string; name: string | null;
+  properties: Record<string, string | number | boolean | null>;
+  marketing_consent: 'unknown' | 'subscribed' | 'unsubscribed';
+  suppressed: boolean; suppression_reason: string | null;
+  risk: string | null; risk_allowed: boolean;
+  last_open_at: string | null; last_click_at: string | null;
+  observed_since: string | null; open_observed_since: string | null; click_observed_since: string | null;
+  deleted_at: string | null; created_at: string; updated_at: string; inserted: boolean;
+};
+
+async function upsertContactsBatch(runtime: Runtime, identity: Actor, items: z.infer<typeof ContactInput>[]) {
+  const byEmail = new Map<string, { item: z.infer<typeof ContactInput>; order: number }>();
+  items.forEach((item, order) => byEmail.set(item.email, { item, order }));
+  const unique = [...byEmail.values()].sort((a, b) => a.item.email < b.item.email ? -1 : a.item.email > b.item.email ? 1 : 0);
+  const allListIds = [...new Set(unique.flatMap(u => u.item.listIds ?? []))].sort();
+  const hygiene = await hygieneLists(runtime.db);
+  const classified = unique.map(u => ({ ...u, own: classifyAddress(u.item.email, hygiene), domain: domainOf(u.item.email) }));
+  const dnsDomains = classified.filter(c => !c.own || c.own.risk === 'role').map(c => c.domain);
+  const domainMap = dnsDomains.length ? await domainRisks(runtime, hygiene, dnsDomains, 0) : new Map();
+  const payload = classified.map(({ item, own, domain }) => ({
+    id: rowId('con'),
+    email: item.email,
+    name: item.name ?? null,
+    properties: item.properties,
+    risk: combinedRisk(own, own && own.risk !== 'role' ? undefined : domainMap.get(domain)),
+  }));
+  const now = new Date().toISOString();
+  try {
+    const upserted = await runtime.db.transaction(async tx => {
+      // Strict lock order: lists (FOR SHARE, asc id) -> contacts (asc email) -> listMembers (separate statement so triggers never double-count).
+      if (allListIds.length) await lockLists(tx, identity, allListIds);
+      const { rows } = await tx.execute<BatchContactRow & { bad: boolean }>(sql`
+        WITH incoming AS (
+          SELECT r.id, r.email, r.name, r.properties, r.risk
+          FROM jsonb_to_recordset(${JSON.stringify(payload)}::jsonb) AS r(id text, email text, name text, properties jsonb, risk text)
+          ORDER BY r.email
+        ), upserted AS (
+          INSERT INTO audience_contacts AS c (id, workspace_id, email, name, properties, risk)
+          SELECT i.id, ${identity.workspaceId}, i.email, i.name, i.properties,
+            CASE WHEN i.risk IS NOT NULL THEN i.risk WHEN ${bouncedElsewhere(sql`i.email`, sql`${identity.workspaceId}::text`)} THEN 'dead' END
+          FROM incoming i
+          ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET
+            name = coalesce(excluded.name, c.name),
+            properties = c.properties || excluded.properties,
+            updated_at = ${now}
+          WHERE c.deleted_at IS NULL
+          RETURNING c.id, c.workspace_id, c.email, c.name, c.properties, c.marketing_consent, c.suppressed, c.suppression_reason,
+            c.risk, c.risk_allowed, c.last_open_at::text AS last_open_at, c.last_click_at::text AS last_click_at,
+            c.observed_since::text AS observed_since, c.open_observed_since::text AS open_observed_since, c.click_observed_since::text AS click_observed_since,
+            c.deleted_at::text AS deleted_at, c.created_at::text AS created_at, c.updated_at::text AS updated_at, (xmax = 0) AS inserted
+        )
+        SELECT u.*,
+          ((NOT u.inserted AND (SELECT count(*) FROM jsonb_object_keys(u.properties)) > ${CONTACT_PROPERTIES_MAX_KEYS})
+            OR octet_length(u.properties::text) > ${CONTACT_PROPERTIES_DB_MAX_BYTES}) AS bad
+        FROM upserted u`);
+      if (rows.some(r => r.bad)) {
+        throw new ApiError(422, 'VALIDATION_FAILED', 'Merged contact properties must have at most 50 keys and total at most 16 KiB of JSON.', 'contacts');
+      }
+      if (allListIds.length && rows.length) {
+        const idByEmail = new Map(rows.map(r => [r.email, r.id]));
+        const memberListIds: string[] = [], memberContactIds: string[] = [];
+        for (const { item } of unique) {
+          const contactId = idByEmail.get(item.email);
+          if (!contactId || !item.listIds?.length) continue;
+          for (const listId of new Set(item.listIds)) { memberListIds.push(listId); memberContactIds.push(contactId); }
+        }
+        if (memberListIds.length) {
+          await tx.execute(sql`INSERT INTO audience_list_members (workspace_id, list_id, contact_id)
+            SELECT ${identity.workspaceId}, m.list_id, m.contact_id
+            FROM unnest(${sql.param(memberListIds)}::text[], ${sql.param(memberContactIds)}::text[]) AS m(list_id, contact_id)
+            ORDER BY m.list_id, m.contact_id
+            ON CONFLICT (workspace_id, list_id, contact_id) DO NOTHING`);
+        }
+      }
+      return rows;
+    });
+    let created = 0, updated = 0;
+    const data = upserted
+      .sort((a, b) => byEmail.get(a.email)!.order - byEmail.get(b.email)!.order)
+      .map(row => {
+        if (row.inserted) created++; else updated++;
+        return contactBody({
+          id: row.id, workspaceId: row.workspace_id, email: row.email, name: row.name, properties: row.properties,
+          marketingConsent: row.marketing_consent, suppressed: row.suppressed, suppressionReason: row.suppression_reason,
+          risk: row.risk, riskAllowed: row.risk_allowed,
+          lastOpenAt: isoTime(row.last_open_at), lastClickAt: isoTime(row.last_click_at),
+          observedSince: isoTime(row.observed_since), openObservedSince: isoTime(row.open_observed_since),
+          clickObservedSince: isoTime(row.click_observed_since), deletedAt: isoTime(row.deleted_at),
+          createdAt: isoTime(row.created_at)!, updatedAt: isoTime(row.updated_at)!,
+        });
+      });
+    return { data, created, updated, skipped: unique.length - upserted.length };
+  } catch (err) {
+    if (isContactSizeCheckViolation(err)) throw new ApiError(422, 'VALIDATION_FAILED', 'Contact properties must total at most 16 KiB of JSON.', 'contacts');
+    throw err;
+  }
+}
 
 export function registerAudience(app: App) {
   app.openapi(createRoute({ method: 'get', path: '/v1/contacts', operationId: 'listContacts', tags: ['Audience'], security, description: `Active contacts with current list IDs. A search that is one complete email address returns that contact (exact, any case). Any other search is a case-insensitive literal substring of the email or name. Consent and suppression filters are independent. Pages are also bounded by response size and may return fewer than limit contacts; follow nextCursor while non-null. ${readLimitNote(AUDIENCE_READ_SECONDS)}`, request: { query: ContactQuery }, responses: { 200: response(page(ContactRead)), ...errors } }), async c => {
@@ -53,6 +152,11 @@ export function registerAudience(app: App) {
       throw err;
     }
     return c.json(contactBody(contact), 201);
+  });
+  app.openapi(createRoute({ method: 'post', path: '/v1/contacts/batch', operationId: 'upsertContacts', tags: ['Audience'], security, summary: 'Upsert contacts in a batch', description: 'Create or update up to 1,000 contacts by email in a single request. Existing active contacts keep their consent, suppression and risk, have properties merged (at most 50 keys and 16 KiB total), and are added to any supplied listIds (manage permission required). Deleted retained-consent contacts are skipped; use imports to restore them. Unknown email domains are checked asynchronously in the background.', request: { body: json(ContactBatchInput) }, responses: { 200: response(ContactBatchResult), ...errors } }), async c => {
+    const identity = actor(c, 'editContent'), { contacts: items } = c.req.valid('json');
+    if (items.some(item => item.listIds?.length)) actor(c, 'manage');
+    return c.json(await upsertContactsBatch(c.env, identity, items), 200);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/contacts/{id}', operationId: 'getContact', tags: ['Audience'], security, request: { params: IdParams }, responses: { 200: response(ContactDetail), ...errors } }), async c => {
     const identity = actor(c), row = await findContact(c.env.db, identity, c.req.valid('param').id);

@@ -731,10 +731,10 @@ export type MailboxSendRequest = { protocolEnvelope?:boolean; mime?: string; fro
   /** A thread reply: the received message it answers (builtin-domain.ts builtinReplyException). */
   builtinReply?: import('../domains/builtin-domain.js').BuiltinReply };
 /** Queues one transactional email from a mailbox through the send admission and dispatch pipeline, with extra MIME
- * headers. Only sendFromMailbox calls it, under the send locks it holds, with the verdicts prescreenMailboxSend asked
- * before them (`prescreen`; without them it asks the classifier itself, under the locks). prescreenMailboxSend calls it
- * too, outside any transaction and taking no lock (held 'none', a prescreen to collect): it builds the same message, is
- * decided the same, asks the classifier, and queues nothing. */
+ * headers. Under send locks (held !== 'none'), it never runs a live classifier HTTP fetch: when `prescreen` is omitted
+ * (or pre-tx prescreening failed), it passes an empty verdict map so the message is accepted and held unscreened
+ * (screened = false) for screenHeldMail instead of holding DB locks across network I/O. prescreenMailboxSend and
+ * prescreenDomainSend call it outside any transaction (held 'none', collect: true) to collect verdicts first. */
 export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: SendScope | 'none', a: Actor, request: MailboxSendRequest, replyAuthors: string[] | null, prescreen?: Prescreen) {
   sesHeaders(request.headers.length);
   // A built-in domain stops sending once the workspace's own verifies, and its Reply-To stays at its own name, here as on POST /v1/emails/send.
@@ -779,7 +779,8 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   const acceptOverrides = screenPolicyOverrides(runtime, a.workspaceId, screenSourceOf(a.keyId, snapshot));
   if (mayRunAcceptPolicy(runtime, [message], acceptOverrides)) {
     const prob = cfg.multiTenant ? (await db.execute<{ p: ProbationReason | null }>(sql`SELECT ${probationReason(sql`${a.workspaceId}`)} AS p`)).rows[0]?.p !== null : false;
-    await screenOutgoingAtAccept(runtime, a, [message], decided, prob, false, db, prescreen);
+    const lockedPrescreen = prescreen ?? (held !== 'none' ? { verdicts: new Map() } : undefined);
+    await screenOutgoingAtAccept(runtime, a, [message], decided, prob, false, db, lockedPrescreen);
   }
   if (prescreen?.collect) return { emailId: '', snapshot: message.snapshot };
   const receipt = await queueEmail(runtime, db, a, message.snapshot, message.emailId, !!message.countScreened, !message.heldForScreen);

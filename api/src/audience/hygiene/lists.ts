@@ -2,9 +2,10 @@ import { z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import { log } from '../../log.js';
 import { logError } from '../../core/errors.js';
+import { noteEnqueued } from '../../core/jobs.js';
 import type { DbExecutor, JobHandler, Runtime } from '../../core/types.js';
 import { ALLOWED, buildLists, fetchSource, SOURCES, type BuiltLists, type FetchedSource } from './sources.js';
-import { resolveMailDomains, type MailDomain } from './mail-dns.js';
+import { MAX_DNS_CONCURRENCY, resolveMailDomains, type MailDomain } from './mail-dns.js';
 
 // List hygiene, at the front door. An address that looks like a spam trap or can't reach a person is flagged on its contact
 // (audience_contacts.risk, migration 497) when the contact is created or imported, and the hourly pass below flags the
@@ -77,25 +78,33 @@ export function makeLists(built: Pick<BuiltLists, 'version' | 'disposable' | 'pr
     isDisposable: domain => { for (let name = domain.toLowerCase(); name.includes('.'); name = name.slice(name.indexOf('.') + 1)) { if (ALLOWED.has(name)) return false; if (has(name)) return true; } return false; } };
 }
 const loadHygieneSnapshot = async (): Promise<BuiltLists> => (await import('../../../generated/hygiene-snapshot.js')).HYGIENE_SNAPSHOT;
-let held: { lists: HygieneLists; checkedAt: number } | undefined, loading: Promise<HygieneLists> | undefined;
+// Cache only the resolved, immutable snapshot — never an in-flight DB Promise across Cloudflare Worker requests
+// backed by per-request pg.Pool instances or a caller's transaction.
+let held: { lists: HygieneLists; checkedAt: number } | undefined;
 const LISTS_CHECK_MS = 10 * 60_000;
 /** The lists this isolate already holds, without reading anything: for the send path and sign-ins. */
 export const peekHygieneLists = () => held?.lists ?? null;
-export function hygieneLists(db: DbExecutor): Promise<HygieneLists> {
-  if (held && Date.now() - held.checkedAt < LISTS_CHECK_MS) return Promise.resolve(held.lists);
-  return loading ??= (async () => {
-    try {
-      const [current] = (await db.execute<{ version: string }>(sql`SELECT version FROM hygiene_lists WHERE name = 'built'`)).rows;
-      if (held && (current?.version ?? null) === (held.lists.source === 'synced' ? held.lists.version : null)) { held.checkedAt = Date.now(); return held.lists; }
-      if (current) {
-        const [row] = (await db.execute<{ version: string; body: string; meta: { providers: string[]; roles: string[] } }>(sql`SELECT version, body, meta FROM hygiene_lists WHERE name = 'built'`)).rows;
-        if (row) { held = { lists: makeLists({ version: row.version, disposable: row.body, ...row.meta }, 'synced'), checkedAt: Date.now() }; return held.lists; }
-      }
-      const snapshot = await loadHygieneSnapshot();
-      held = { lists: makeLists(snapshot, 'snapshot'), checkedAt: Date.now() };
-      return held.lists;
-    } finally { loading = undefined; }
-  })();
+export async function hygieneLists(db: DbExecutor): Promise<HygieneLists> {
+  const cached = held;
+  if (cached && Date.now() - cached.checkedAt < LISTS_CHECK_MS) return cached.lists;
+  const [current] = (await db.execute<{ version: string }>(sql`SELECT version FROM hygiene_lists WHERE name = 'built'`)).rows;
+  const latest = held;
+  if (latest && (current?.version ?? null) === (latest.lists.source === 'synced' ? latest.lists.version : null)) {
+    held = { lists: latest.lists, checkedAt: Date.now() };
+    return latest.lists;
+  }
+  if (current) {
+    const [row] = (await db.execute<{ version: string; body: string; meta: { providers: string[]; roles: string[] } }>(sql`SELECT version, body, meta FROM hygiene_lists WHERE name = 'built'`)).rows;
+    if (row) {
+      const lists = makeLists({ version: row.version, disposable: row.body, ...row.meta }, 'synced');
+      held = { lists, checkedAt: Date.now() };
+      return lists;
+    }
+  }
+  const snapshot = await loadHygieneSnapshot();
+  const lists = makeLists(snapshot, 'snapshot');
+  held = { lists, checkedAt: Date.now() };
+  return lists;
 }
 /** For tests: forget what this isolate holds. */
 export function forgetHygieneLists() { held = undefined; }
@@ -177,10 +186,12 @@ export const staticRiskSql = (email: string, workspaceId: string, lists: Hygiene
   const own = classifyAddress(email, lists);
   return own ? sql`${own.risk}::text` : sql`CASE WHEN ${bouncedElsewhere(sql`${email}::text`, sql`${workspaceId}::text`)} THEN 'dead' END`;
 };
-/** A new contact's stored risk, its domain checked now (from the cache, or DNS within budgetMs). */
-export async function riskFor(runtime: Pick<Runtime, 'db' | 'config'>, email: string, workspaceId: string, budgetMs = 1_500): Promise<SQL> {
+/** A new contact's stored risk. Defaults to cached domain verdicts only (budgetMs = 0), queueing unknown domains for
+ *  the async resolver so contact writes never block on inline DoH fetches. */
+export async function riskFor(runtime: Pick<Runtime, 'db' | 'config'>, email: string, workspaceId: string, budgetMs = 0): Promise<SQL> {
   const lists = await hygieneLists(runtime.db), own = classifyAddress(email, lists), domain = domainOf(email);
-  const risk = combinedRisk(own, own && own.risk !== 'role' ? undefined : (await domainRisks(runtime, lists, [domain], Date.now() + budgetMs)).get(domain));
+  const deadline = budgetMs > 0 ? Date.now() + budgetMs : 0;
+  const risk = combinedRisk(own, own && own.risk !== 'role' ? undefined : (await domainRisks(runtime, lists, [domain], deadline)).get(domain));
   return risk ? sql`${risk}::text` : sql`CASE WHEN ${bouncedElsewhere(sql`${email}::text`, sql`${workspaceId}::text`)} THEN 'dead' END`;
 }
 /** A contact campaigns and marketing sends skip: flagged, and not allowed by its owner. */
@@ -207,7 +218,7 @@ export function riskCounts(rows: { risk: string | null; count: number }[]) {
 // checked yet, or checked more than a day ago, is looked up now when there is time (a contact created, an import previewed),
 // and otherwise left 'pending' for the resolver below. Providers on the lists are never looked up. Never per address.
 export type DomainRisk = 'no_mail_domain';
-const DOMAIN = { freshHours: 24, unknownRetryMinutes: 60, keepDays: 90, concurrency: 24 } as const;
+const DOMAIN = { freshHours: 24, unknownRetryMinutes: 60, keepDays: 90, concurrency: MAX_DNS_CONCURRENCY } as const;
 type DomainRow = { domain: string; verdict: 'pending' | MailDomain['verdict']; mx: string[]; fresh: boolean };
 const riskOfDomain = (row: Pick<DomainRow, 'verdict'> | undefined): DomainRisk | undefined =>
   row?.verdict === 'no_mail' ? 'no_mail_domain' : undefined;
@@ -223,7 +234,7 @@ export async function domainRisks(runtime: Pick<Runtime, 'db' | 'config'>, lists
   const due = wanted.filter(d => !known.get(d)?.fresh);
   const looked = due.length && deadline > Date.now() ? await resolveMailDomains(url, due, deadline, DOMAIN.concurrency) : new Map<string, MailDomain>();
   if (looked.size) await storeVerdicts(runtime.db, lists, looked);
-  const queued = due.filter(d => !looked.has(d) && !known.has(d));
+  const queued = due.filter(d => !looked.has(d) && !known.has(d)).sort();
   if (queued.length) {
     await runtime.db.execute(sql`INSERT INTO hygiene_mail_domains (domain) SELECT unnest(${sql.param(queued)}::text[]) ON CONFLICT (domain) DO NOTHING`);
     await wakeResolver(runtime.db);
@@ -236,14 +247,16 @@ async function storeVerdicts(db: DbExecutor, lists: HygieneLists, looked: Map<st
   await db.execute(sql`INSERT INTO hygiene_mail_domains AS h (domain, verdict, detail, mx, listed, checked_at, requested_at)
     SELECT r.domain, r.verdict, r.detail, coalesce(ARRAY(SELECT jsonb_array_elements_text(r.mx)), '{}'), r.listed, now(), now()
     FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS r(domain text, verdict text, detail text, mx jsonb, listed boolean)
+    ORDER BY r.domain
     ON CONFLICT (domain) DO UPDATE SET verdict = excluded.verdict, detail = excluded.detail, mx = excluded.mx, listed = excluded.listed,
       checked_at = excluded.checked_at, requested_at = excluded.requested_at`);
 }
 // One resolver run queued at a time, through the shared schedule row (job_schedule), as the other maintenance jobs elect.
 async function wakeResolver(db: DbExecutor) {
-  await db.execute(sql`WITH elected AS (INSERT INTO job_schedule (workspace_id, next_wake_at) VALUES ('maintenance:hygiene-domains', now() + interval '1 minute')
+  const res = await db.execute(sql`WITH elected AS (INSERT INTO job_schedule (workspace_id, next_wake_at) VALUES ('maintenance:hygiene-domains', now() + interval '1 minute')
       ON CONFLICT (workspace_id) DO UPDATE SET next_wake_at = excluded.next_wake_at WHERE job_schedule.next_wake_at <= now() RETURNING 1)
     INSERT INTO jobs (id, workspace_id, type, payload) SELECT 'job_' || replace(gen_random_uuid()::text, '-', ''), 'platform', 'hygiene.resolveDomains', '{}'::jsonb FROM elected`);
+  noteEnqueued(res.rowCount ?? 0);
 }
 /**
  * The resolver: pending domains (and ones whose last lookup failed an hour ago or more), oldest first, within the budget.
@@ -259,7 +272,7 @@ export async function resolvePendingDomains(runtime: Pick<Runtime, 'db' | 'confi
     WHERE domain IN (SELECT domain FROM hygiene_mail_domains WHERE (verdict = 'pending' AND requested_at <= now())
       OR (verdict = 'unknown' AND requested_at <= now() - make_interval(mins => ${DOMAIN.unknownRetryMinutes})) ORDER BY requested_at LIMIT 2000 FOR UPDATE SKIP LOCKED)
     RETURNING domain`);
-  const looked = await resolveMailDomains(url, rows.map(r => r.domain), deadline, 32);
+  const looked = await resolveMailDomains(url, rows.map(r => r.domain), deadline, DOMAIN.concurrency);
   if (looked.size) await storeVerdicts(runtime.db, lists, looked);
   const left = rows.filter(r => !looked.has(r.domain)).map(r => r.domain);
   if (left.length) await runtime.db.execute(sql`UPDATE hygiene_mail_domains SET requested_at = now() WHERE domain = ANY(${sql.param(left)}::text[]) AND verdict = 'pending'`);

@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import { ApiError, ModuleLoadError, errors, notFound } from '../core/errors.js';
 import { json, response, security } from '../core/http.js';
 import { withMemory } from '../core/isolate-memory.js';
-import type { App, Runtime } from '../core/types.js';
+import type { App, DbExecutor, Runtime } from '../core/types.js';
 import { log } from '../log.js';
 import { INBOUND_ADDRESS_STORE_LIMIT } from '../mailbox/inbound/bounds.js';
 import { extractParsedBody, parseInboundMime, type ParsedMailBody } from '../mailbox/ingest/pipeline.js';
@@ -16,6 +16,7 @@ import { operatorActor, operatorRequestHash, writeOperatorAudit } from './routes
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 200;
 const TIME_BUDGET_MS = 15_000;
+const FETCH_CONCURRENCY = 4;
 
 const WorkspaceParam = z.object({ id: z.string().min(1).max(100) });
 const HeadersSchema = z.object({ 'Idempotency-Key': z.string().min(1).max(200).optional() });
@@ -94,6 +95,188 @@ function classifyFailure(error: unknown): string {
   return 'storage_error';
 }
 
+type RowOutcome =
+  | { kind: 'parsed'; body: ParsedMailBody }
+  | { kind: 'oversized' }
+  | { kind: 'unreadable'; reason: string };
+
+type MessageUpdate = {
+  id: string; isOversized: boolean; text: string | null; html: string | null; snippet: string;
+  bodyTruncated: boolean; mime: string | null; headers: string; inReplyTo: string | null;
+  references: string; replyTo: string; sentAt: string | null; status: string; verdictPatch: string;
+};
+
+type InitRow = {
+  ws_exists: boolean; claimed: boolean; prior_hash: string | null;
+  prior_response: ReparseResult | { _pending: true } | null; candidates: Candidate[];
+};
+
+const isPendingResponse = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && (value as { _pending?: unknown })._pending === true;
+
+function resolvePrior(prior: { request_hash: string; response: ReparseResult | { _pending: true } } | undefined, requestHash: string): ReparseResult {
+  if (prior && prior.request_hash !== requestHash) {
+    throw new ApiError(409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for a different request.');
+  }
+  if (!prior || isPendingResponse(prior.response)) {
+    throw new ApiError(409, 'IDEMPOTENCY_IN_PROGRESS', 'A request with this Idempotency-Key is still running. Retry with the same key.', undefined, true);
+  }
+  return prior.response as ReparseResult;
+}
+
+async function fetchAndParseCandidate(rt: Runtime, wid: string, row: Candidate, signal: AbortSignal): Promise<RowOutcome> {
+  if (!canReadBucket(rt, row.raw_bucket)) return { kind: 'unreadable', reason: 'storage_unavailable' };
+  if (row.size_bytes !== null && (!Number.isSafeInteger(row.size_bytes) || row.size_bytes < 0)) return { kind: 'unreadable', reason: 'invalid_size' };
+  if (row.size_bytes !== null && row.size_bytes > PARSE_LIMIT) return { kind: 'oversized' };
+  if (isS3Bucket(row.raw_bucket) && !row.region) return { kind: 'unreadable', reason: 'missing_region' };
+  try {
+    return await withMailObjects(rt, wid, row.region ?? '', row.raw_bucket, async (o) => {
+      const size = row.size_bytes ?? await o.head(row.raw_key);
+      if (size === null) return { kind: 'unreadable' as const, reason: 'object_missing' };
+      if (!Number.isSafeInteger(size) || size < 0) return { kind: 'unreadable' as const, reason: 'invalid_size' };
+      if (size > PARSE_LIMIT) return { kind: 'oversized' as const };
+      return withMemory(
+        size * 3 + 1024 * 1024,
+        async () => {
+          const stream = await o.get(row.raw_key);
+          if (!stream) return { kind: 'unreadable' as const, reason: 'object_missing' };
+          const raw = await readMailBytes(stream, size, PARSE_LIMIT);
+          const email = await parseInboundMime(raw);
+          if (!email) return { kind: 'unreadable' as const, reason: 'parse_failed' };
+          return { kind: 'parsed' as const, body: extractParsedBody(email, raw) };
+        },
+        { route: 'operator.reparseAppendedMail', workspaceId: wid, signal },
+      );
+    });
+  } catch (error) {
+    return { kind: 'unreadable', reason: classifyFailure(error) };
+  }
+}
+
+async function claimAndFetchCandidates(rt: Runtime, operatorId: string, wid: string, idemKey: string | undefined, requestHash: string | null, after: string | null, limit: number): Promise<InitRow> {
+  const { rows: [init] } = await rt.db.execute<InitRow>(idemKey && requestHash
+    ? sql`WITH ws AS (
+          SELECT id FROM workspaces WHERE id = ${wid}
+        ), claimed AS (
+          INSERT INTO operator_idempotency (operator_id, key, request_hash, response)
+          SELECT ${operatorId}, ${idemKey}, ${requestHash}, '{"_pending":true}'::jsonb FROM ws
+          ON CONFLICT (operator_id, key) DO NOTHING
+          RETURNING true AS ok
+        ), prior AS (
+          SELECT request_hash, response FROM operator_idempotency
+          WHERE EXISTS (SELECT 1 FROM ws) AND operator_id = ${operatorId} AND key = ${idemKey}
+        ), cand AS (
+          SELECT id, region, raw_bucket, raw_key, size_bytes, mime FROM mail_messages
+          WHERE EXISTS (SELECT 1 FROM claimed) AND workspace_id = ${wid} AND ${unparsedAppend}
+            ${after ? sql`AND id > ${after}` : sql``}
+          ORDER BY id LIMIT ${limit + 1}
+        )
+        SELECT EXISTS (SELECT 1 FROM ws) AS ws_exists, EXISTS (SELECT 1 FROM claimed) AS claimed,
+          (SELECT request_hash FROM prior) AS prior_hash, (SELECT response FROM prior) AS prior_response,
+          coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM cand c), '[]'::jsonb) AS candidates`
+    : sql`WITH ws AS (
+          SELECT id FROM workspaces WHERE id = ${wid}
+        ), cand AS (
+          SELECT id, region, raw_bucket, raw_key, size_bytes, mime FROM mail_messages
+          WHERE EXISTS (SELECT 1 FROM ws) AND workspace_id = ${wid} AND ${unparsedAppend}
+            ${after ? sql`AND id > ${after}` : sql``}
+          ORDER BY id LIMIT ${limit + 1}
+        )
+        SELECT EXISTS (SELECT 1 FROM ws) AS ws_exists, false AS claimed,
+          NULL::text AS prior_hash, NULL::jsonb AS prior_response,
+          coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM cand c), '[]'::jsonb) AS candidates`);
+  return init!;
+}
+
+async function processBatch(rt: Runtime, wid: string, batch: Candidate[], signal: AbortSignal) {
+  const deadline = Date.now() + TIME_BUDGET_MS;
+  const outcomes: RowOutcome[] = [];
+  let next = 0, stoppedEarly = false;
+  const worker = async () => {
+    while (next < batch.length) {
+      if (next > 0 && Date.now() >= deadline) { stoppedEarly = true; return; }
+      const idx = next++;
+      outcomes[idx] = await fetchAndParseCandidate(rt, wid, batch[idx]!, signal);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, batch.length) }, worker));
+  const unreadable: { id: string; reason: string }[] = [];
+  const updates: MessageUpdate[] = [];
+  for (let i = 0; i < next; i++) {
+    const row = batch[i]!, outcome = outcomes[i]!;
+    if (outcome.kind === 'unreadable') {
+      unreadable.push({ id: row.id, reason: outcome.reason });
+    } else if (outcome.kind === 'oversized') {
+      updates.push({
+        id: row.id, isOversized: true, text: null, html: null, snippet: '', bodyTruncated: true,
+        mime: null, headers: '[]', inReplyTo: null, references: '[]', replyTo: '[]', sentAt: null,
+        status: 'unparsed', verdictPatch: '{"body":{"parsed":false}}',
+      });
+    } else {
+      const parsedBody = outcome.body, nextMime = parsedBody.mime ?? row.mime;
+      const verdictPatch = {
+        body: { parsed: true },
+        ...(parsedBody.replyToCount > INBOUND_ADDRESS_STORE_LIMIT ? { replyToCount: parsedBody.replyToCount } : {}),
+        ...(parsedBody.referencesCount > INBOUND_ADDRESS_STORE_LIMIT ? { referencesCount: parsedBody.referencesCount } : {}),
+      };
+      updates.push({
+        id: row.id, isOversized: false,
+        text: parsedBody.text === null ? null : mailText(parsedBody.text),
+        html: parsedBody.html === null ? null : mailText(parsedBody.html),
+        snippet: mailText(parsedBody.snippet), bodyTruncated: parsedBody.bodyTruncated,
+        mime: nextMime ? mailJson(nextMime) : null, headers: mailJson(parsedBody.headers),
+        inReplyTo: parsedBody.inReplyTo ? mailText(parsedBody.inReplyTo) : null,
+        references: mailJson(parsedBody.references), replyTo: mailJson(parsedBody.replyTo),
+        sentAt: parsedBody.sentAt, status: parsedBody.status, verdictPatch: mailJson(verdictPatch),
+      });
+    }
+  }
+  return { processed: next, lastId: next > 0 ? batch[next - 1]!.id : null, stoppedEarly, unreadable, updates };
+}
+
+async function flushUpdates(tx: DbExecutor, wid: string, updates: MessageUpdate[]) {
+  if (!updates.length) {
+    const { rows: [rem] } = await tx.execute<{ n: number }>(sql`
+      SELECT count(*)::int AS n FROM mail_messages WHERE workspace_id = ${wid} AND ${unparsedAppend}`);
+    return { parsed: 0, oversized: 0, remaining: rem?.n ?? 0 };
+  }
+  const { rows: [counts] } = await tx.execute<{ parsed: number; oversized: number; remaining: number }>(sql`
+    WITH updated AS (
+      UPDATE mail_messages AS m SET
+        text = u.u_text, html = u.u_html, snippet = u.u_snippet, body_truncated = u.u_body_truncated,
+        mime = CASE WHEN u.is_oversized THEN m.mime ELSE u.u_mime END,
+        headers = CASE WHEN NOT u.is_oversized AND m.headers = '[]'::jsonb THEN u.u_headers ELSE m.headers END,
+        in_reply_to = CASE WHEN u.is_oversized THEN m.in_reply_to ELSE coalesce(m.in_reply_to, u.u_in_reply_to) END,
+        "references" = CASE WHEN NOT u.is_oversized AND m."references" = '[]'::jsonb THEN u.u_references ELSE m."references" END,
+        reply_to = CASE WHEN NOT u.is_oversized AND m.reply_to = '[]'::jsonb THEN u.u_reply_to ELSE m.reply_to END,
+        sent_at = CASE WHEN u.is_oversized THEN m.sent_at ELSE coalesce(m.sent_at, u.u_sent_at) END,
+        status = u.u_status, verdicts = m.verdicts || u.verdict_patch, updated_at = now()
+      FROM unnest(
+        ${sql.param(updates.map(u => u.id))}::text[],
+        ${sql.param(updates.map(u => u.isOversized))}::boolean[],
+        ${sql.param(updates.map(u => u.text))}::text[],
+        ${sql.param(updates.map(u => u.html))}::text[],
+        ${sql.param(updates.map(u => u.snippet))}::text[],
+        ${sql.param(updates.map(u => u.bodyTruncated))}::boolean[],
+        ${sql.param(updates.map(u => u.mime))}::jsonb[],
+        ${sql.param(updates.map(u => u.headers))}::jsonb[],
+        ${sql.param(updates.map(u => u.inReplyTo))}::text[],
+        ${sql.param(updates.map(u => u.references))}::jsonb[],
+        ${sql.param(updates.map(u => u.replyTo))}::jsonb[],
+        ${sql.param(updates.map(u => u.sentAt))}::timestamptz[],
+        ${sql.param(updates.map(u => u.status))}::text[],
+        ${sql.param(updates.map(u => u.verdictPatch))}::jsonb[]
+      ) AS u(u_id, is_oversized, u_text, u_html, u_snippet, u_body_truncated, u_mime, u_headers, u_in_reply_to, u_references, u_reply_to, u_sent_at, u_status, verdict_patch)
+      WHERE m.workspace_id = ${wid} AND m.id = u.u_id AND ${unparsedAppend}
+      RETURNING m.id, u.is_oversized
+    )
+    SELECT
+      (SELECT count(*)::int FROM updated WHERE NOT is_oversized) AS parsed,
+      (SELECT count(*)::int FROM updated WHERE is_oversized) AS oversized,
+      (SELECT count(*)::int FROM mail_messages WHERE workspace_id = ${wid} AND ${unparsedAppend} AND NOT (id = ANY(SELECT id FROM updated))) AS remaining`);
+  return counts ?? { parsed: 0, oversized: 0, remaining: 0 };
+}
+
 export function registerOperatorReparseAppended(app: App) {
   app.openapi(
     createRoute({
@@ -108,168 +291,47 @@ export function registerOperatorReparseAppended(app: App) {
       responses: { 200: response(ReparseResponse), ...errors },
     }),
     async (c) => {
-      const operator = await operatorActor(c, 'operator');
-      const wid = c.req.valid('param').id;
-      const body = c.req.valid('json');
-      const after = decodeCursor(body.cursor);
-      const rt = c.env;
-
-      const { rows: [ws] } = await rt.db.execute<{ id: string }>(sql`SELECT id FROM workspaces WHERE id = ${wid}`);
-      if (!ws) notFound('Workspace');
-
-      const idemKey = c.req.header('Idempotency-Key');
-      const requestHash = idemKey ? operatorRequestHash(c, body) : null;
-      if (idemKey) {
-        const { rows: [prior] } = await rt.db.execute<{ request_hash: string; response: ReparseResult }>(sql`
-          SELECT request_hash, response FROM operator_idempotency
-          WHERE operator_id = ${operator.userId} AND key = ${idemKey}`);
-        if (prior) {
-          if (prior.request_hash !== requestHash) {
-            throw new ApiError(409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for a different request.');
-          }
-          return c.json(prior.response, 200);
-        }
+      const operator = await operatorActor(c, 'operator'), wid = c.req.valid('param').id, body = c.req.valid('json');
+      const after = decodeCursor(body.cursor), rt = c.env;
+      const idemKey = c.req.header('Idempotency-Key'), requestHash = idemKey ? operatorRequestHash(c, body) : null;
+      const init = await claimAndFetchCandidates(rt, operator.userId, wid, idemKey, requestHash, after, body.limit);
+      if (!init.ws_exists) notFound('Workspace');
+      if (idemKey && requestHash && !init.claimed) {
+        const prior = init.prior_hash !== null && init.prior_response !== null
+          ? { request_hash: init.prior_hash, response: init.prior_response }
+          : (await rt.db.execute<{ request_hash: string; response: ReparseResult | { _pending: true } }>(sql`
+              SELECT request_hash, response FROM operator_idempotency WHERE operator_id = ${operator.userId} AND key = ${idemKey}`)).rows[0];
+        return c.json(resolvePrior(prior, requestHash), 200);
       }
-
-      const { rows } = await rt.db.execute<Candidate>(sql`
-        SELECT id, region, raw_bucket, raw_key, size_bytes, mime
-        FROM mail_messages
-        WHERE workspace_id = ${wid} AND ${unparsedAppend}
-          ${after ? sql`AND id > ${after}` : sql``}
-        ORDER BY id
-        LIMIT ${body.limit + 1}`);
-
-      const hasMoreFetched = rows.length > body.limit;
-      const batch = rows.slice(0, body.limit);
-      const deadline = Date.now() + TIME_BUDGET_MS;
-
-      let processed = 0;
-      let parsed = 0;
-      let oversized = 0;
-      const unreadable: { id: string; reason: string }[] = [];
-      let lastId: string | null = null;
-      let stoppedEarly = false;
-
-      type RowOutcome =
-        | { kind: 'parsed'; body: ParsedMailBody }
-        | { kind: 'oversized' }
-        | { kind: 'unreadable'; reason: string };
-
-      for (let i = 0; i < batch.length; i++) {
-        if (i > 0 && Date.now() >= deadline) {
-          stoppedEarly = true;
-          break;
-        }
-        const row = batch[i]!;
-        let outcome: RowOutcome;
-
-        if (!canReadBucket(rt, row.raw_bucket)) {
-          outcome = { kind: 'unreadable', reason: 'storage_unavailable' };
-        } else if (row.size_bytes !== null && (!Number.isSafeInteger(row.size_bytes) || row.size_bytes < 0)) {
-          outcome = { kind: 'unreadable', reason: 'invalid_size' };
-        } else if (row.size_bytes !== null && row.size_bytes > PARSE_LIMIT) {
-          outcome = { kind: 'oversized' };
-        } else if (isS3Bucket(row.raw_bucket) && !row.region) {
-          outcome = { kind: 'unreadable', reason: 'missing_region' };
-        } else {
-          try {
-            outcome = await withMailObjects(rt, wid, row.region ?? '', row.raw_bucket, async (o) => {
-              const size = row.size_bytes ?? await o.head(row.raw_key);
-              if (size === null) return { kind: 'unreadable' as const, reason: 'object_missing' };
-              if (!Number.isSafeInteger(size) || size < 0) return { kind: 'unreadable' as const, reason: 'invalid_size' };
-              if (size > PARSE_LIMIT) return { kind: 'oversized' as const };
-              return withMemory(
-                size * 3 + 1024 * 1024,
-                async () => {
-                  const stream = await o.get(row.raw_key);
-                  if (!stream) return { kind: 'unreadable' as const, reason: 'object_missing' };
-                  const raw = await readMailBytes(stream, size, PARSE_LIMIT);
-                  const email = await parseInboundMime(raw);
-                  if (!email) return { kind: 'unreadable' as const, reason: 'parse_failed' };
-                  return { kind: 'parsed' as const, body: extractParsedBody(email, raw) };
-                },
-                { route: 'operator.reparseAppendedMail', workspaceId: wid, signal: c.req.raw.signal },
-              );
-            });
-          } catch (error) {
-            outcome = { kind: 'unreadable', reason: classifyFailure(error) };
+      let completed = false;
+      try {
+        const hasMoreFetched = init.candidates.length > body.limit, batch = init.candidates.slice(0, body.limit);
+        const { processed, lastId, stoppedEarly, unreadable, updates } = await processBatch(rt, wid, batch, c.req.raw.signal);
+        const nextCursor = (hasMoreFetched || stoppedEarly) && lastId !== null ? encodeCursor(lastId) : null;
+        const result = await rt.db.transaction(async (tx) => {
+          const { parsed, oversized, remaining } = await flushUpdates(tx, wid, updates);
+          const out: ReparseResult = { processed, parsed, oversized, unreadable, nextCursor, remaining };
+          await writeOperatorAudit(tx, c, operator, wid, {
+            action: 'operator-reparse-appended-mail',
+            after: { processed, parsed, oversized, unreadableCount: unreadable.length, remaining },
+            reason: body.reason,
+            ticketRef: body.ticketRef,
+          });
+          if (idemKey && requestHash) {
+            await tx.execute(sql`UPDATE operator_idempotency SET response = ${JSON.stringify(out)}::jsonb
+              WHERE operator_id = ${operator.userId} AND key = ${idemKey}`);
           }
-        }
-
-        if (outcome.kind === 'unreadable') {
-          unreadable.push({ id: row.id, reason: outcome.reason });
-        } else if (outcome.kind === 'oversized') {
-          const res = await rt.db.execute(sql`
-            UPDATE mail_messages SET
-              text = NULL, html = NULL, snippet = '', body_truncated = true, status = 'unparsed',
-              verdicts = verdicts || '{"body":{"parsed":false}}'::jsonb, updated_at = now()
-            WHERE workspace_id = ${wid} AND id = ${row.id} AND ${unparsedAppend}`);
-          if ((res.rowCount ?? 0) > 0) oversized++;
-        } else {
-          const parsedBody = outcome.body;
-          const nextMime = parsedBody.mime ?? row.mime;
-          const verdictPatch = {
-            body: { parsed: true },
-            ...(parsedBody.replyToCount > INBOUND_ADDRESS_STORE_LIMIT ? { replyToCount: parsedBody.replyToCount } : {}),
-            ...(parsedBody.referencesCount > INBOUND_ADDRESS_STORE_LIMIT ? { referencesCount: parsedBody.referencesCount } : {}),
-          };
-          const res = await rt.db.execute(sql`
-            UPDATE mail_messages SET
-              text = ${parsedBody.text === null ? null : mailText(parsedBody.text)},
-              html = ${parsedBody.html === null ? null : mailText(parsedBody.html)},
-              snippet = ${mailText(parsedBody.snippet)},
-              body_truncated = ${parsedBody.bodyTruncated},
-              mime = ${nextMime ? mailJson(nextMime) : null}::jsonb,
-              headers = CASE WHEN headers = '[]'::jsonb THEN ${mailJson(parsedBody.headers)}::jsonb ELSE headers END,
-              in_reply_to = coalesce(in_reply_to, ${parsedBody.inReplyTo ? mailText(parsedBody.inReplyTo) : null}),
-              "references" = CASE WHEN "references" = '[]'::jsonb THEN ${mailJson(parsedBody.references)}::jsonb ELSE "references" END,
-              reply_to = CASE WHEN reply_to = '[]'::jsonb THEN ${mailJson(parsedBody.replyTo)}::jsonb ELSE reply_to END,
-              sent_at = coalesce(sent_at, ${parsedBody.sentAt}::timestamptz),
-              status = ${parsedBody.status},
-              verdicts = verdicts || ${mailJson(verdictPatch)}::jsonb,
-              updated_at = now()
-            WHERE workspace_id = ${wid} AND id = ${row.id} AND ${unparsedAppend}`);
-          if ((res.rowCount ?? 0) > 0) parsed++;
-        }
-
-        processed++;
-        lastId = row.id;
-      }
-
-      const nextCursor = (hasMoreFetched || stoppedEarly) && lastId !== null ? encodeCursor(lastId) : null;
-      const { rows: [rem] } = await rt.db.execute<{ n: number }>(sql`
-        SELECT count(*)::int AS n FROM mail_messages
-        WHERE workspace_id = ${wid} AND ${unparsedAppend}`);
-      const remaining = rem?.n ?? 0;
-
-      const result: ReparseResult = { processed, parsed, oversized, unreadable, nextCursor, remaining };
-
-      await rt.db.transaction(async (tx) => {
-        await writeOperatorAudit(tx, c, operator, wid, {
-          action: 'operator-reparse-appended-mail',
-          after: { processed, parsed, oversized, unreadableCount: unreadable.length, remaining },
-          reason: body.reason,
-          ticketRef: body.ticketRef,
+          return out;
         });
-        if (idemKey && requestHash) {
-          await tx.execute(sql`
-            INSERT INTO operator_idempotency(operator_id, key, request_hash, response)
-            VALUES(${operator.userId}, ${idemKey}, ${requestHash}, ${JSON.stringify(result)}::jsonb)
-            ON CONFLICT(operator_id, key) DO NOTHING`);
+        completed = true;
+        log('info', { code: 'OPERATOR_REPARSE_APPENDED_MAIL', workspaceId: wid, processed, parsed: result.parsed, oversized: result.oversized, unreadableCount: unreadable.length, remaining: result.remaining });
+        return c.json(result, 200);
+      } catch (error) {
+        if (idemKey && !completed) {
+          await rt.db.execute(sql`DELETE FROM operator_idempotency WHERE operator_id = ${operator.userId} AND key = ${idemKey} AND response = '{"_pending":true}'::jsonb`).catch(() => {});
         }
-      });
-
-      log('info', {
-        code: 'OPERATOR_REPARSE_APPENDED_MAIL',
-        workspaceId: wid,
-        processed,
-        parsed,
-        oversized,
-        unreadableCount: unreadable.length,
-        remaining,
-      });
-
-      return c.json(result, 200);
+        throw error;
+      }
     },
   );
 }

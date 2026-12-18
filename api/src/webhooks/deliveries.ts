@@ -1,5 +1,5 @@
 import { recordAudit, auditInsert, auditContext } from '../auth/audit.js';
-import { approvalField, tiedNextStep, tieAllows } from '../mcp/approval-ties.js';
+import { approvalField, approvalTies, tiedNextStep, tieAllows } from '../mcp/approval-ties.js';
 import { z, createRoute } from '@hono/zod-openapi';
 import { and, eq, lt, desc, sql, asc } from 'drizzle-orm';
 import { WebhookUrlHint, webhookUrlHint } from '../core/access.js';
@@ -63,7 +63,9 @@ export async function retrySendingDelivery(_runtime: Runtime, tx: DbExecutor, a:
 export function registerWebhooks(app: App) {
   app.openapi(createRoute({ method: 'get', path: '/v1/webhooks', operationId: 'listWebhooks', tags: ['Webhooks'], security, request: { query: PageQuery }, responses: { 200: response(page(webhookSchema).openapi('WebhookPage')), ...errors } }), async c => {
     const a = workspaceActor(c), q = c.req.valid('query'); const rows = await c.env.db.select().from(webhooks).where(and(scoped(webhooks, a), q.cursor ? lt(webhooks.id, q.cursor) : undefined)).orderBy(desc(webhooks.id)).limit(q.limit + 1);
-    return c.json({ data: await Promise.all(rows.slice(0, q.limit).map(row => metadata(c.env, row, a))), nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.id : null }, 200);
+    const items = rows.slice(0, q.limit);
+    const approvals = await approvalTies(c.env, a.workspaceId, ['webhook'], items.map(row => row.id));
+    return c.json({ data: await Promise.all(items.map(row => metadata(c.env, row, a, approvals.get(row.id) ?? null))), nextCursor: rows.length > q.limit ? items.at(-1)!.id : null }, 200);
   });
   // The signing secret comes back once with the new endpoint, like an API key, so a first delivery can be verified
   // without a rotation; revealWebhookSecret reads it again later and rotateWebhookSecret replaces it.

@@ -1,4 +1,4 @@
-import { approvalTie } from '../mcp/approval-ties.js';
+import { approvalTie, type Tie } from '../mcp/approval-ties.js';
 import { z } from '@hono/zod-openapi';
 import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
@@ -50,10 +50,10 @@ export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: st
   if (grant?.workspaceId !== a.workspaceId || !grant.permissions.includes('manage')) throw new ApiError(401, 'AUTH_INVALID', 'The MCP approval behind this request was revoked while it ran. Nothing was changed.');
   await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId}) ON CONFLICT DO NOTHING`);
 }
-export async function metadata(runtime: Runtime, row: typeof webhooks.$inferSelect, a: Actor) {
+export async function metadata(runtime: Runtime, row: typeof webhooks.$inferSelect, a: Actor, approval?: Tie | null) {
   const { encryptedSecret: _, encryptedHeaders, workspaceId: _w, reconfirm: _r, ...value } = row;
   return { ...value, url: webhookUrlHint(value.url), headers: await webhookHeaderViews(runtime, encryptedHeaders, secretBinding(row, row.id), a.permissions.includes('manage')),
-    approval: await approvalTie(runtime, row.workspaceId, ['webhook'], row.id) };
+    approval: approval === undefined ? await approvalTie(runtime, row.workspaceId, ['webhook'], row.id) : approval };
 }
 
 // The single endpoint rule for sending and inbound webhooks: public HTTPS DNS names only, never

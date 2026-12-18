@@ -722,6 +722,36 @@ export type Contact = {
     updatedAt: string;
 };
 
+export type BatchUpsertContactsResult = {
+    data: Array<Contact>;
+    created: number;
+    updated: number;
+    /**
+     * Contacts skipped because their address belongs to a deleted retained-consent record.
+     */
+    skipped: number;
+};
+
+export type BatchUpsertContactsInput = {
+    /**
+     * Up to 1000 contacts to create or update by email. Duplicate emails in the same request keep the last entry. Never changes consent or suppression, and never restores a deleted contact.
+     */
+    contacts: Array<{
+        email: string;
+        name?: string;
+        /**
+         * Up to 50 key/value pairs, at most 16 KiB of JSON total.
+         */
+        properties?: {
+            [key: string]: string | number | boolean | null;
+        };
+        /**
+         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
+         */
+        listIds?: Array<string>;
+    }>;
+};
+
 export type ContactDetail = {
     id: string;
     workspaceId: string;
@@ -9881,6 +9911,71 @@ export type CreateContactResponses = {
 };
 
 export type CreateContactResponse = CreateContactResponses[keyof CreateContactResponses];
+
+export type UpsertContactsData = {
+    body: BatchUpsertContactsInput;
+    path?: never;
+    query?: never;
+    url: '/v1/contacts/batch';
+};
+
+export type UpsertContactsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type UpsertContactsError = UpsertContactsErrors[keyof UpsertContactsErrors];
+
+export type UpsertContactsResponses = {
+    /**
+     * Success
+     */
+    200: BatchUpsertContactsResult;
+};
+
+export type UpsertContactsResponse = UpsertContactsResponses[keyof UpsertContactsResponses];
 
 export type DeleteContactData = {
     body?: never;

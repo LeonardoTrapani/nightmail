@@ -251,7 +251,7 @@ export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef,
     while (next < work.length && Date.now() < deadline) {
       const key = work[next++]!, input = inputs.get(key)!;
       let row = rows.get(key)!;
-      while (!row.judged) {
+      while (!row.judged && Date.now() < deadline) {
         if (runtime.config.screen?.secondary) await (await import('../operator/overrides.js')).loadRuntimeOverrides(runtime);
         const result = await screen.screenWindow(runtime, input, row.windows, call, key, charge, deadline, refund);
         const winner = row.threshold === null || row.model === null ? result : screen.decisiveVerdict({ spam: row.spam, model: row.model, threshold: row.threshold }, result);
@@ -366,7 +366,9 @@ export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state
   };
   try {
     pages: while (progress.screenedThrough < through) {
+      if (progress.screenedThrough > state.screenedThrough && Date.now() - started >= SCREEN_BUDGET_MS) break;
       const page = await recipientChunk(runtime.db, row.reviewId!, progress.screenedThrough, Math.min(SCREEN_PAGE, through - progress.screenedThrough));
+      if (!page.length) throw new ApiError(409, 'CAMPAIGN_SNAPSHOT_INVALID', 'The frozen audience is incomplete.');
       for (let next = 0; next < page.length;) {
         const group = [page[next]!];
         let bytes = Math.max(largest, Number(page[next]!.snapshot_bytes ?? 0));

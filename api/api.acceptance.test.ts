@@ -1074,7 +1074,7 @@ test('MCP: every listed input schema is one the model APIs accept: plain listing
   // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
   const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools];
   const openMaps = new Set(['addresses.body.metadata', 'addresses.body.split|0.params', 'domains.body.metadata', 'rules.body.params', 'rules.body.senderLists', 'rules.body.recipe|0.params',
-    'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
+    'contacts.body.contacts[].properties', 'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
   // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset; staff sign-ins add the support tools.
   const plain = [...resourceTools(catalog), workspaceResource, ...supportTools];
   assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
@@ -31427,23 +31427,29 @@ describe('List hygiene', () => {
               : mx(`mx.${name}`);
             return Response.json(answer);
           });
-          const create = async (email: string) => ok(await local('POST', '/v1/contacts', { email }), 201).risk?.reason ?? null;
-          assert.deepEqual([await create('x@gone.example'), await create('abuse@nullmx.example'), await create('n@nomx.example'), await create('a@aonly.example'),
-            await create('s@servfail.example'), await create('f@fine.example'), await create('g@gmail.com')],
+          const create = async (email: string) => ok(await local('POST', '/v1/contacts', { email }), 201);
+          // Contact writes never block on inline DoH: uncached domains are queued as pending and only local risks return immediately.
+          const created = [await create('x@gone.example'), await create('abuse@nullmx.example'), await create('n@nomx.example'), await create('a@aonly.example'),
+            await create('s@servfail.example'), await create('f@fine.example'), await create('g@gmail.com')];
+          assert.equal(calls.length, 0, 'POST /v1/contacts checks cached verdicts only and queues unknown domains asynchronously.');
+          assert.deepEqual(created.map(c => c.risk?.reason ?? null), [null, 'role', null, null, null, null, null]);
+          await hygiene.resolvePendingDomains(runtime, 5_000);
+          await db.query("DELETE FROM jobs WHERE type = 'hygiene.resolveDomains'; DELETE FROM job_schedule WHERE workspace_id = 'maintenance:hygiene-domains'");
+          assert.deepEqual(await Promise.all(created.map(async c => (await db.query('SELECT risk FROM audience_contacts WHERE id = $1', [c.id])).rows[0].risk)),
             ['no_mail_domain', 'no_mail_domain', 'no_mail_domain', null, null, null, null], 'A domain that can\'t receive mail outranks a role name; a failed lookup flags nobody.');
           assert.ok(!calls.some(c => c.startsWith('gmail.com/')), 'Providers on the lists are never looked up.');
           const verdicts = Object.fromEntries((await db.query("SELECT domain, verdict || coalesce('/' || detail, '') AS v FROM hygiene_mail_domains WHERE domain LIKE '%.example'")).rows.map(r => [r.domain, r.v]));
           assert.deepEqual([verdicts['gone.example'], verdicts['nullmx.example'], verdicts['nomx.example'], verdicts['aonly.example'], verdicts['servfail.example']],
             ['no_mail/nxdomain', 'no_mail/null_mx', 'no_mail/no_mx', 'ok', 'unknown']);
-          // Cached a day: a second contact at the domain asks nothing.
+          // Cached a day: a second contact at the domain returns its cached verdict immediately and asks nothing.
           const asked = calls.length;
-          assert.equal(await create('y@gone.example'), 'no_mail_domain');
+          assert.equal((await create('y@gone.example')).risk?.reason ?? null, 'no_mail_domain');
           assert.equal(calls.length, asked);
 
           // A shared mail server does not make an unlisted domain disposable.
           await hygiene.domainRisks(runtime, await hygiene.hygieneLists(runtime.db), traps, Date.now() + 5_000);
           await hygiene.syncHygieneLists(runtime, fetcher, true);
-          assert.equal(await create('reader@trapmx1.example'), 'disposable');
+          assert.equal((await create('reader@trapmx1.example')).risk?.reason ?? null, 'disposable');
           // A day's change is bounded: a source that suddenly adds 10,000 domains (over 2% of the ~214,000 built) keeps the
           // last built lists until accepted.
           const kept = (await built()).version;
@@ -31456,7 +31462,7 @@ describe('List hygiene', () => {
           sources.mailchecker = many('d', 50000).join('\n');
           await hygiene.syncHygieneLists(runtime, fetcher, true, true);
           hygiene.forgetHygieneLists();
-          assert.equal(await create('z@newtrap.example'), null);
+          assert.equal((await create('z@newtrap.example')).risk?.reason ?? null, null);
 
           // An import: the preview counts the domains' verdicts (outranking a role name), and the commit stores them.
           const csv = ['Email', 'p@gone.example', 'abuse@nomx.example', 'q@fine.example', 'r@newtrap2.example', 'postmaster@fine.example'].join('\n');

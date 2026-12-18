@@ -515,6 +515,11 @@ async function audience() {
   const contact = await api('createContact', { body: { email: success, name: prefix } });
   const c = { id: contact.id };
   defer(`delete contact ${c.id}`, async () => check((await api('deleteContact', { path: c })).deleted, 'contact not deleted'));
+  const batchEmail = simulator('success', '-batch');
+  const batched = await api('upsertContacts', { body: { contacts: [{ email: batchEmail, name: prefix, properties: { run: prefix } }] } });
+  const batchContact = batched.data[0];
+  check(!!batchContact && batchContact.email === batchEmail && batched.created + batched.updated === 1, 'batch contact upsert failed');
+  if (batchContact) defer(`delete batch contact ${batchContact.id}`, async () => check((await api('deleteContact', { path: { id: batchContact.id } })).deleted, 'batch contact not deleted'));
   check(contact.email === success, 'contact address differs');
   const list = await api('createContactList', { body: { name: prefix } });
   const l = { id: list.id };

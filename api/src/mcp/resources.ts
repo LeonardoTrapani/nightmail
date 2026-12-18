@@ -44,7 +44,7 @@ const resources: Record<string, { label: string; actions: Record<string, string>
     list: 'listDomains', get: 'getDomain', create: 'createDomain', delete: 'deleteDomain', verify: 'verifyDomain', mailFrom: 'configureDomainMailFrom', removeMailFrom: 'removeDomainMailFrom', receivingHost: 'chooseReceivingHost', listInbound: 'listInboundDomains', getInbound: 'getInboundDomain', updateInbound: 'updateInboundDomain', checkInbound: 'checkInboundDomain', enableInbound: 'enableInboundDomain', disableInbound: 'disableInboundDomain', listHosts: 'listReceivingHosts', addHost: 'addReceivingHost', updateHost: 'updateReceivingHost', removeHost: 'removeReceivingHost', listSubdomains: 'listInboundSubdomains', createSubdomain: 'createInboundSubdomain', getSubdomain: 'getInboundSubdomain', updateSubdomain: 'updateInboundSubdomain', removeSubdomain: 'removeInboundSubdomain',
   } },
   contacts: { label: 'Contacts (profile metadata does not imply consent)', actions: {
-    list: 'listContacts', get: 'getContact', create: 'createContact', update: 'updateContact', delete: 'deleteContact', consent: 'updateContactConsent', consentEvents: 'listContactConsentEvents',
+    list: 'listContacts', get: 'getContact', create: 'createContact', batch: 'upsertContacts', update: 'updateContact', delete: 'deleteContact', consent: 'updateContactConsent', consentEvents: 'listContactConsentEvents',
   } },
   imports: { label: 'CSV contact imports', actions: {
     preview: 'previewContactImport', list: 'listContactImports', get: 'getContactImport', commit: 'commitContactImport',

@@ -56,11 +56,6 @@
     "api/src/mailbox/routes.ts:updateInboundAddress": {
       "db": 9
     },
-    "api/src/operator/reparse-appended.ts:operatorReparseAppendedMail": {
-      "stmts": 84,
-      "cc": 46,
-      "db": 8
-    },
     "api/src/protocol/gateway.ts:POST /internal/v1/mail": {
       "stmts": 127,
       "cc": 78,
@@ -71,9 +66,6 @@
     },
     "api/src/rituals/routes.ts:testRules": {
       "cc": 45
-    },
-    "api/src/sending/templates.ts:deleteTemplateAsset": {
-      "db": 5
     },
     "api/src/ses/byo/connections.ts:deleteConnection": {
       "db": 10
@@ -128,7 +120,6 @@
       "api/src/audience/counts.ts": 3,
       "api/src/audience/hygiene/lists.ts": 4,
       "api/src/audience/query.ts": 5,
-      "api/src/audience/topics.ts": 1,
       "api/src/auth/keys.ts": 1,
       "api/src/auth/signups.ts": 8,
       "api/src/billing/cron.ts": 3,
@@ -161,7 +152,6 @@
       "api/src/operator/abuse/monitor.ts": 5,
       "api/src/operator/glass-deliverability.ts": 3,
       "api/src/operator/health/explain.ts": 2,
-      "api/src/operator/reparse-appended.ts": 2,
       "api/src/protocol/mx.ts": 1,
       "api/src/rituals/routes.ts": 1,
       "api/src/rituals/version.ts": 1,
@@ -177,7 +167,7 @@
       "api/src/ses/regions.ts": 1,
       "api/src/support/agents.ts": 1,
       "api/src/support/conversations.ts": 1,
-      "api/src/support/staff-mail.ts": 9,
+      "api/src/support/staff-mail.ts": 6,
       "api/src/webhooks/crypto.ts": 5,
       "api/src/webhooks/endpoints.ts": 2
     },

@@ -214,8 +214,9 @@ export type OutgoingMessage = {
   resolveSender?: boolean;
   /** True only for forwarded copies sent by sendForward: governed by FORWARDS_PER_HOUR and forward loop guards, not mailbox per-recipient / per-thread reply-loop limits. Never set from public API inputs. */
   forwardedCopy?: boolean;
-  /** The classifier's verdicts on this message, asked before the caller's transaction (prescreenMailboxSend). With them
-   *  nothing under the locks asks the classifier; without them, queueMailboxEmail asks it there. */
+  /** The classifier's verdicts on this message, asked before the caller's transaction (prescreenMailboxSend /
+   *  prescreenDomainSend). Without them under send locks, queueMailboxEmail holds the message unscreened instead of
+   *  issuing a live classifier fetch inside the transaction. */
   prescreen?: Prescreen;
 };
 /** Withholds single-use capabilities (a forward confirmation; a sign-in link, signups.ts signinLinkUrl) from stored, workspace-visible copies of sealed mail. */
@@ -335,7 +336,8 @@ export async function screensMailboxSend(runtime: Runtime, screen?: boolean) {
  * each message as sendFromMailbox will, from the mailbox as it reads now, without a lock, and asks the classifier what
  * queueMailboxEmail would. The transaction takes a verdict only for exactly the content it queues (its verdict key): what
  * changed meanwhile, or got no answer, is held unscreened for screenHeldMail, never sent unscreened. Undefined when
- * nothing would be screened or this check failed: queueMailboxEmail then decides as it always has, under the locks.
+ * nothing would be screened or this check failed: when screening applies under send locks, queueMailboxEmail then holds
+ * the message unscreened for screenHeldMail rather than issuing a classifier fetch inside the transaction.
  */
 export async function prescreenMailboxSend(runtime: Runtime, message: OutgoingMessage): Promise<Prescreen | undefined> {
   if (!await screensMailboxSend(runtime, message.screen)) return undefined;
@@ -453,14 +455,11 @@ async function enforceDomainLimits(tx: DbExecutor, workspaceId: string, from: st
   if (threadId && counts!.thread >= DEFAULT_SEND_LIMITS.perThreadPer10Minutes) throw new ApiError(429, 'THREAD_LOOP_SUSPECTED', `This address sent ${counts!.thread} messages in this conversation in the last 10 minutes. Wait before replying again.`, undefined, true);
 }
 
-export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: Omit<OutgoingMessage, 'mailbox' | 'protocolArchive' | 'answering'>) {
-  const recipients = [...message.to, ...message.cc, ...message.bcc];
-  if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
-  if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
-  if (!message.forwardedCopy) await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
+export type DomainOutgoingMessage = Omit<OutgoingMessage, 'mailbox' | 'protocolArchive' | 'answering'>;
+async function domainRequests(runtime: Runtime, db: DbExecutor, message: DomainOutgoingMessage) {
   const host = message.from.slice(message.from.lastIndexOf('@') + 1).toLowerCase();
   const domainRegion = regionalSending(runtime) || message.region ? message.region
-    : (await tx.execute<{ region: string }>(runtime.config.multiTenant
+    : (await db.execute<{ region: string }>(runtime.config.multiTenant
       ? sql`SELECT d.region FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name
           WHERE d.workspace_id=${message.scope.workspaceId} AND ${claimSends()} AND (d.name=${host} OR right(${host},length(d.name)+1)='.'||d.name)
           ORDER BY length(d.name) DESC, dc.sending_state<>'verified', d.created_at LIMIT 1`
@@ -481,6 +480,28 @@ export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: 
     region: regionalSending(runtime) ? message.region : domainRegion, subject: message.subject, html: message.html, text: message.text,
     mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed,
   }));
+  return { domainRegion, headers, fromName, requests };
+}
+/** sendFromDomain's classifier verdicts, asked before the caller's transaction so JevF never runs under DB locks. */
+export async function prescreenDomainSend(runtime: Runtime, message: DomainOutgoingMessage): Promise<Prescreen | undefined> {
+  if (!await screensMailboxSend(runtime, message.screen)) return undefined;
+  const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
+  try {
+    const { requests } = await domainRequests(runtime, runtime.db, message);
+    const prescreen: Prescreen = { verdicts: new Map(), collect: true };
+    const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, runtime.db, message.actor, message.from);
+    for (const request of requests) await queueMailboxEmail(runtime, runtime.db, 'none', { ...message.actor, ...(senderId ? { senderId } : {}) }, request, null, prescreen);
+    return { verdicts: prescreen.verdicts };
+  } catch {
+    return undefined;
+  }
+}
+export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: DomainOutgoingMessage) {
+  const recipients = [...message.to, ...message.cc, ...message.bcc];
+  if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
+  if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
+  if (!message.forwardedCopy) await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
+  const { domainRegion, headers, fromName, requests } = await domainRequests(runtime, tx, message);
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const held = await lockSendScope(tx, message.scope.workspaceId);
   const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, tx, message.actor, message.from);
@@ -555,7 +576,7 @@ async function trackedMessage(runtime: Runtime, tx: DbExecutor, actor: Actor, ma
   };
 }
 /** A tracked send's classifier verdicts, asked before its transaction (prescreenMailboxSend); undefined when they can't
- *  be, and the transaction then decides as it always has. */
+ *  be, and the transaction then holds the message unscreened instead of calling the classifier under locks. */
 export async function prescreenTrackedSend(runtime: Runtime, actor: Actor, mailboxId: string, input: SendRequest, field: 'replyAddressId' | 'replyMailboxId', files: ResolvedAttachment[]) {
   try { return await prescreenMailboxSend(runtime, await trackedMessage(runtime, runtime.db, actor, mailboxId, input, field, files, false)); } catch { return undefined; }
 }

@@ -35,6 +35,7 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `denyAgentDevice` | Human step: a signed-in person denies an agent’s code at /connect. |
 | `listContacts` | `contacts` · `list` · sending |
 | `createContact` | `contacts` · `create` · sending |
+| `upsertContacts` | `contacts` · `batch` · sending |
 | `getContact` | `contacts` · `get` · sending |
 | `updateContact` | `contacts` · `update` · sending |
 | `deleteContact` | `contacts` · `delete` · sending |

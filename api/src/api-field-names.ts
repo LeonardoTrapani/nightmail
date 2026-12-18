@@ -951,6 +951,7 @@ export const API_FIELD_NAMES: readonly string[] = [
   "until",
   "untrustedContent",
   "updateAvailable",
+  "updated",
   "updatedAt",
   "url",
   "usage",

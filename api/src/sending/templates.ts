@@ -3,7 +3,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-
 import { Buffer } from 'node:buffer';
 import { actor } from '../core/access.js';
 import { ApiError, requiredOf, unrestrictedRequired, errors, notFound } from '../core/errors.js';
-import { chargeRenderBudget, id, IdParams, json, literalSearch, PageQuery, page, response, security } from '../core/http.js';
+import { chargeRenderBudget, id, IdParams, json, literalSearch, PageQuery, page, response, rowId, security } from '../core/http.js';
 import type { Actor, App, DbExecutor, Runtime } from '../core/types.js';
 import { assertResponseWithinLimit, MEMORY_LIMITS, reserveMemory, type MemoryLease } from '../core/isolate-memory.js';
 import { streamBase64JsonResponse } from '../core/read-bounds.js';
@@ -15,7 +15,7 @@ import { readOwnMailObject } from '../mailbox/object-route.js';
 import { AttachmentContentId, AttachmentFilename, AttachmentMetadata, decodeBase64, MAX_ATTACHMENT_BASE64, mailAddress, MAX_JSON_ATTACHMENT_BYTES, senderDisplayName, unsubscribePageUrl, validateAttachment, type AttachmentMetadataInput } from './outbound-content.js';
 import { productName } from '../brand.js';
 import { SEND_LIMITS } from './limits.js';
-import { enqueue } from '../core/jobs.js';
+import { noteEnqueued } from '../core/jobs.js';
 import { templateAssetKey } from '../core/storage-keys.js';
 import { uploadReservation } from '../core/upload-reservation.js';
 import { PREVIEW_ROUTE_NOTE, previewResponses, refuseHead, renderPreview } from './preview-images.js';
@@ -176,5 +176,34 @@ export function registerTemplates(app: App) {
       timeoutError: () => new ApiError(504, 'DOWNLOAD_TIMEOUT', 'The template asset was not read in time.'),
     }) as never;
   });
-  app.openapi(createRoute({ method: 'delete', path: '/v1/template-assets/{id}', operationId: 'deleteTemplateAsset', tags: ['Templates'], security, request: { params: IdParams }, responses: { 200: response(Removed), ...errors } }), async c => { const identity = manageTemplates(c), assetId = c.req.valid('param').id; await c.env.db.transaction(async db => { const [row] = await db.select().from(templateAssets).where(and(eq(templateAssets.workspaceId, identity.workspaceId), eq(templateAssets.id, assetId))).limit(1).for('update'); if (!row) notFound('Template asset'); const linked = await db.select({ id: templateAssetLinks.assetId }).from(templateAssetLinks).where(and(eq(templateAssetLinks.workspaceId, identity.workspaceId), eq(templateAssetLinks.assetId, assetId))).limit(1); const cloned = await db.select({ id: attachments.id }).from(attachments).where(and(eq(attachments.workspaceId, identity.workspaceId), eq(attachments.sourceTemplateAssetId, assetId))).limit(1); if (linked.length || cloned.length) throw new ApiError(409, 'TEMPLATE_ASSET_IN_USE', 'Remove this asset from template drafts, published revisions, and retained campaigns first.'); await enqueue(db, { workspaceId: identity.workspaceId, type: 'maintenance.deleteAttachment', payload: { key: row!.storageKey } }); await db.delete(templateAssets).where(and(eq(templateAssets.workspaceId, identity.workspaceId), eq(templateAssets.id, assetId))); }); return c.json({ id: assetId, deleted: true as const }, 200); });
+  app.openapi(createRoute({ method: 'delete', path: '/v1/template-assets/{id}', operationId: 'deleteTemplateAsset', tags: ['Templates'], security, request: { params: IdParams }, responses: { 200: response(Removed), ...errors } }), async c => {
+    const identity = manageTemplates(c), assetId = c.req.valid('param').id, wid = identity.workspaceId;
+    const outcome = await c.env.db.transaction(async db => {
+      // Lock the asset first in its own statement so a waiting DELETE sees a fresh READ COMMITTED snapshot
+      // after a concurrent replaceLinks/instantiateTemplate commits, then check, delete and enqueue in one CTE.
+      await db.execute(sql`SELECT FROM template_assets WHERE workspace_id = ${wid} AND id = ${assetId} FOR UPDATE`);
+      const { rows: [row] } = await db.execute<{ found: boolean; in_use: boolean }>(sql`
+        WITH target AS (
+          SELECT id, storage_key FROM template_assets WHERE workspace_id = ${wid} AND id = ${assetId}
+        ), in_use AS (
+          SELECT EXISTS (SELECT 1 FROM template_asset_links WHERE workspace_id = ${wid} AND asset_id = ${assetId})
+            OR EXISTS (SELECT 1 FROM sending_attachments WHERE workspace_id = ${wid} AND source_template_asset_id = ${assetId}) AS used
+        ), deleted AS (
+          DELETE FROM template_assets
+          WHERE workspace_id = ${wid} AND id = ${assetId} AND NOT (SELECT used FROM in_use)
+          RETURNING id, storage_key
+        ), queued AS (
+          INSERT INTO jobs (id, workspace_id, type, payload)
+          SELECT ${rowId('job')}, ${wid}, 'maintenance.deleteAttachment', jsonb_build_object('key', storage_key)
+          FROM deleted
+          RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM target) AS found, (SELECT used FROM in_use) AS in_use, (SELECT count(*)::int FROM queued) AS queued`);
+      return row;
+    });
+    if (!outcome?.found) notFound('Template asset');
+    if (outcome.in_use) throw new ApiError(409, 'TEMPLATE_ASSET_IN_USE', 'Remove this asset from template drafts, published revisions, and retained campaigns first.');
+    noteEnqueued(1);
+    return c.json({ id: assetId, deleted: true as const }, 200);
+  });
 }

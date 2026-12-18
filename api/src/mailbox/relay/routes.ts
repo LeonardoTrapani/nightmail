@@ -12,7 +12,8 @@ import type { App, Ctx, DbExecutor } from '../../core/types.js';
 import { docsUrl, productName } from '../../brand.js';
 import { decrypt } from '../../webhooks/crypto.js';
 import { resolveForwardSender, targetBinding } from '../../webhooks/endpoints.js';
-import { automatedFromName, sendFromDomain, sendFromMailbox } from '../send.js';
+import { automatedFromName, prescreenDomainSend, prescreenMailboxSend, screensMailboxSend, sendFromDomain, sendFromMailbox } from '../send.js';
+import type { Prescreen } from '../../sending/front-door.js';
 import { ADDRESS, lockMailboxLane } from '../store.js';
 import { loopMark, newCopyId, recipientHash, relayCharge, relayConflict, relayWorkspace, TESTS_PER_HOUR } from './replies.js';
 
@@ -72,23 +73,27 @@ async function testSender(c: Ctx, tx: DbExecutor, w: string, row: Row) {
  * counts. It is from a name (automatedFromName), as text and as HTML in the account emails' layout (renderNotice), with
  * nothing to follow: the reply is the step.
  */
-async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row) {
-  if (!row.verified || row.declined_at || row.paused) throw new ApiError(409, 'FORWARD_NOT_CONFIRMED', 'Reply forwarding needs a forward its recipient has allowed and that is not paused.');
-  const other = await relayConflict(tx, w, row.id);
-  if (other) throw new ApiError(409, 'REPLY_FORWARDING_CONFLICT', `${other.key ?? 'Another forward'} already has replies on for an address this forward is on. Only one forward per address can: turn it off there first.`);
-  if (!await relayCharge(tx, w, 'relay-test-hourly:' + row.id, TESTS_PER_HOUR, 'hour')) throw new ApiError(429, 'REPLY_TEST_LIMIT', `At most ${TESTS_PER_HOUR} test emails per forward per hour.`, undefined, true);
-  const recipient = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).toLowerCase(), { box, from } = await testSender(c, tx, w, row), copyId = newCopyId(from);
+async function buildTestMessage(c: Ctx, db: DbExecutor, w: string, row: Row) {
+  const recipient = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).toLowerCase(), { box, from } = await testSender(c, db, w, row), copyId = newCopyId(from);
   const { renderNotice } = await wrapModuleLoad(() => import('../../auth/customer-notices.js'));
   const { subject, text, html } = renderNotice({ subject: `Reply to turn on replies from ${from}`, lines: [
     { text: `Reply to this email with anything, from ${recipient}.`, tone: 'strong' },
     `When your reply arrives, email forwarded to you comes from the address it was sent to, such as ${from}, and your Reply or Reply all goes out from that address to everyone on the email you answer.`,
   ], why: 'If you didn’t ask for this, ignore this email: nothing changes.' }, c.env.config.publicUrl);
   const testMsg = {
-    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send' as const], domains: [] }, scope: { workspaceId: w }, from, fromName: await automatedFromName(tx, w, box ?? { address: from, displayName: null }, from),
+    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send' as const], domains: [] }, scope: { workspaceId: w }, from, fromName: await automatedFromName(db, w, box ?? { address: from, displayName: null }, from),
     to: [recipient], cc: [], bcc: [], replyTo: [], subject, text, html, screen: true,
     inReplyTo: null, references: [copyId], autoSubmitted: 'auto-generated' as const, headers: [await loopMark(c.env, w, 'test:' + copyId), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
   };
-  const sent = box ? await sendFromMailbox(c.env, tx, { ...testMsg, mailbox: box }) : await sendFromDomain(c.env, tx, testMsg);
+  return { recipient, box, from, copyId, testMsg };
+}
+async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row, prescreen?: Prescreen) {
+  if (!row.verified || row.declined_at || row.paused) throw new ApiError(409, 'FORWARD_NOT_CONFIRMED', 'Reply forwarding needs a forward its recipient has allowed and that is not paused.');
+  const other = await relayConflict(tx, w, row.id);
+  if (other) throw new ApiError(409, 'REPLY_FORWARDING_CONFLICT', `${other.key ?? 'Another forward'} already has replies on for an address this forward is on. Only one forward per address can: turn it off there first.`);
+  if (!await relayCharge(tx, w, 'relay-test-hourly:' + row.id, TESTS_PER_HOUR, 'hour')) throw new ApiError(429, 'REPLY_TEST_LIMIT', `At most ${TESTS_PER_HOUR} test emails per forward per hour.`, undefined, true);
+  const { recipient, box, from, copyId, testMsg } = await buildTestMessage(c, tx, w, row);
+  const sent = box ? await sendFromMailbox(c.env, tx, { ...testMsg, mailbox: box, prescreen }) : await sendFromDomain(c.env, tx, { ...testMsg, prescreen });
   const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '' };
   await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,is_setup_test) VALUES(${copyId},${w},${row.id},${sent.message.sendingEmailId},${recipient},${from},${JSON.stringify(snapshot)}::jsonb,true)`);
   // Only a forward still allowed and not paused: one stopped while the test was being sent keeps what the Stop left, and the test is not sent.
@@ -110,14 +115,21 @@ export function registerReplyForwarding(app: App) {
     description: `enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most ${TESTS_PER_HOUR} an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. ${gate}`,
     request: { params, body: json(z.object({ enabled: z.boolean() }).strict()) }, responses: { 200: response(ReplyForwarding), ...errors } }), async c => {
     const w = receivingAdmin(c, 'change reply forwarding').workspaceId, name = c.req.valid('param').name, { enabled } = c.req.valid('json');
-    await find(c.env.db, w, name);
+    const current = await find(c.env.db, w, name);
+    let prescreen: Prescreen | undefined;
+    if (enabled && current.verified && !current.declined_at && !current.paused && await screensMailboxSend(c.env, true)) {
+      try {
+        const { box, testMsg } = await buildTestMessage(c, c.env.db, w, current);
+        prescreen = box ? await prescreenMailboxSend(c.env, { ...testMsg, mailbox: box }) : await prescreenDomainSend(c.env, testMsg);
+      } catch { /* refused inside the transaction, or held unscreened */ }
+    }
     await c.env.db.transaction(async tx => {
       // The address lane serializes endpoint writes. The forward's own row is written last, after the test's send, in the
       // order a forward takes its locks (sendForward): holding the row across a send could deadlock with one.
       await lockMailboxLane(tx, w, 'address');
       const { rows: [row] } = await tx.execute<Row>(select(w, name));
       if (!row) throw new ApiError(404, 'NOT_FOUND', `No endpoint named ${name}. List them with listEndpoints.`);
-      if (enabled) await startTest(c, tx, w, row);
+      if (enabled) await startTest(c, tx, w, row, prescreen);
       else await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='off',relay_replies_test_copy=NULL,relay_replies_failure=NULL,updated_at=now() WHERE workspace_id=${w} AND id=${row.id}`);
     });
     if (enabled) c.get('actor').wakeJobs = 1;
