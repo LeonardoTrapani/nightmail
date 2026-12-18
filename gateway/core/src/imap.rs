@@ -1585,28 +1585,33 @@ fn earlier(
             uids.retain(|u| within(want, *u) && held.binary_search(u).is_err());
             runs(&uids)
         }
-        None => {
-            let top = f.next.saturating_sub(1);
-            let mut gaps = vec![];
-            for &(a, b) in want {
-                let (mut next, b) = (a.max(1), b.min(top));
-                for &u in held[held.partition_point(|&h| h < next)..]
-                    .iter()
-                    .take_while(|&&u| u <= b)
-                {
-                    if u > next {
-                        gaps.push((next, u - 1))
-                    }
-                    next = u + 1;
-                }
-                if next <= b {
-                    gaps.push((next, b))
-                }
-            }
-            gaps
-        }
+        None => missing_runs(&held, want, f.next.saturating_sub(1)),
     };
     Ok((!gone.is_empty()).then(|| format!("* VANISHED (EARLIER) {}", set(&gone))))
+}
+fn missing_runs(held: &[u32], want: &[(u32, u32)], top: u32) -> Vec<(u32, u32)> {
+    let mut gaps = vec![];
+    for &(a, b) in want {
+        let first = a.max(1);
+        let b = b.min(top);
+        let mut next = Some(first);
+        for &u in held[held.partition_point(|&h| h < first)..]
+            .iter()
+            .take_while(|&&u| u <= b)
+        {
+            let Some(start) = next else { break };
+            if u > start {
+                gaps.push((start, u - 1));
+            }
+            next = u.checked_add(1);
+        }
+        if let Some(start) = next
+            && start <= b
+        {
+            gaps.push((start, b));
+        }
+    }
+    gaps
 }
 /// RFC 4731: the requested MIN, MAX, COUNT and ALL of the matches, without MIN, MAX and ALL when nothing matched, and
 /// the MODSEQ a MODSEQ criterion asks for (RFC 7162 3.1.10).
@@ -2536,6 +2541,14 @@ mod tests {
             step("c SELECT INBOX (QRESYNC (1 7 1:3,9))").ends_with(&tail(
                 "* VANISHED (EARLIER) 2\r\nc OK [READ-WRITE] Completed\r\n"
             ))
+        );
+        assert_eq!(
+            missing_runs(&[1, u32::MAX], &[(1, u32::MAX)], u32::MAX),
+            vec![(2, u32::MAX - 1)]
+        );
+        assert_eq!(
+            missing_runs(&[u32::MAX], &[(u32::MAX, u32::MAX)], u32::MAX),
+            vec![]
         );
     }
 

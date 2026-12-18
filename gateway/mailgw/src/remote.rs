@@ -392,7 +392,8 @@ impl Api {
         principal.started = started;
         principal.until = principal
             .expires_in_ms
-            .map(|ms| Instant::now() + Duration::from_millis(ms.max(0.0) as u64));
+            .map(|ms| login_expiry(Instant::now(), ms).ok_or(503u16))
+            .transpose()?;
         if !self.current(&principal) {
             return Err(503);
         }
@@ -404,6 +405,19 @@ impl Api {
         }
         Ok(principal)
     }
+}
+/// Upper bound on a session's `expiresInMs` deadline so far-future keys cannot overflow `Instant`.
+const MAX_LOGIN_EXPIRY: Duration = Duration::from_secs(365 * 24 * 3600);
+fn login_expiry(now: Instant, ms: f64) -> Option<Instant> {
+    if !ms.is_finite() {
+        return None;
+    }
+    let wait = if ms <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(ms.min(MAX_LOGIN_EXPIRY.as_millis() as f64) as u64)
+    };
+    now.checked_add(wait)
 }
 /// How long an upload to the API (an APPEND or an SMTP submission, up to 40 MiB) may take.
 const UPLOAD: Duration = Duration::from_secs(120);
@@ -633,6 +647,10 @@ impl Store {
         self.page_wait.set(Duration::ZERO);
         self.page.get_mut().clear();
         drop(self.upload.take());
+        self.discard_spool();
+    }
+    pub fn discard_spool(&mut self) {
+        drop(self.spool.take());
     }
     pub fn new(api: Arc<Api>, p: Principal) -> Result<Self> {
         let meta = p.folders.clone();
@@ -1576,11 +1594,19 @@ impl MailStore for Streaming<'_> {
 impl Submitter for Store {
     /// DATA goes to a disk spool as it arrives, so a 36 MiB message isn't held in memory.
     fn begin(&mut self) -> bool {
+        self.discard_spool();
         self.spool = crate::upload::Spool::new().ok();
         self.spool.is_some()
     }
     fn data(&mut self, chunk: &[u8]) -> bool {
-        self.spool.as_mut().is_some_and(|s| s.write(chunk))
+        if self.spool.as_mut().is_some_and(|s| s.write(chunk)) {
+            return true;
+        }
+        self.discard_spool();
+        false
+    }
+    fn abort(&mut self) {
+        self.discard_spool();
     }
     /// The message streams to the API as the request body, with the envelope in x-bane-submit; both are signed, and the
     /// signature names the kind (api/src/protocol/admission.ts).
@@ -2779,6 +2805,136 @@ mod tests {
         assert!(store.upload.is_none());
         assert_eq!(lanes.each_ref().map(|l| l.available_permits()), free);
         assert_eq!(global.available_permits(), 8);
+    }
+
+    #[test]
+    fn login_expiry_rejects_non_finite_and_clamps_overflow() {
+        let now = Instant::now();
+        assert_eq!(login_expiry(now, 0.0), Some(now));
+        assert_eq!(login_expiry(now, -50.0), Some(now));
+        assert_eq!(
+            login_expiry(now, 1500.0),
+            Some(now + Duration::from_millis(1500))
+        );
+        assert_eq!(login_expiry(now, 1e30), Some(now + MAX_LOGIN_EXPIRY));
+        assert_eq!(
+            login_expiry(now, u64::MAX as f64),
+            Some(now + MAX_LOGIN_EXPIRY)
+        );
+        assert_eq!(login_expiry(now, f64::NAN), None);
+        assert_eq!(login_expiry(now, f64::INFINITY), None);
+        assert_eq!(login_expiry(now, f64::NEG_INFINITY), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn smtp_spool_is_dropped_on_abort_and_finish_command() {
+        let api = Arc::new(Api::new("http://127.0.0.1:9".into(), "k".repeat(32)).unwrap());
+        let mut store = Store::new(api, principal()).unwrap();
+        assert!(store.begin());
+        assert!(store.data(b"hello\r\n"));
+        assert!(store.spool.is_some());
+        store.abort();
+        assert!(store.spool.is_none());
+        assert!(store.begin());
+        store.finish_command();
+        assert!(store.spool.is_none());
+        assert!(!store.data(b"after drop"));
+        assert!(store.spool.is_none());
+
+        // Refused header sender during SMTP DATA releases the spool immediately.
+        let mut smtp = mailgw_core::smtp::Smtp::new(true);
+        smtp.authenticated = true;
+        let account = mailgw_core::session::Account::new(
+            "box_test".into(),
+            vec!["x@example.invalid".into()],
+            "x".into(),
+            true,
+        );
+        let now = store::Date::default();
+        assert!(
+            smtp.step(b"EHLO c.invalid\r\n", &account, &mut store, now)
+                .bytes
+                .starts_with(b"250")
+        );
+        assert!(
+            smtp.step(
+                b"MAIL FROM:<x@example.invalid>\r\n",
+                &account,
+                &mut store,
+                now
+            )
+            .bytes
+            .starts_with(b"250")
+        );
+        assert!(
+            smtp.step(
+                b"RCPT TO:<r@example.invalid>\r\n",
+                &account,
+                &mut store,
+                now
+            )
+            .bytes
+            .starts_with(b"250")
+        );
+        assert!(
+            smtp.step(b"DATA\r\n", &account, &mut store, now)
+                .bytes
+                .starts_with(b"354")
+        );
+        assert!(store.spool.is_some());
+        smtp.step(
+            b"From: other@elsewhere.invalid\r\n",
+            &account,
+            &mut store,
+            now,
+        );
+        smtp.step(b"\r\n", &account, &mut store, now);
+        let refused = smtp.step(b".\r\n", &account, &mut store, now);
+        assert!(refused.bytes.starts_with(b"553"));
+        assert!(store.spool.is_none());
+
+        // Oversize DATA drops the spool immediately before the terminating dot.
+        assert!(
+            smtp.step(
+                b"MAIL FROM:<x@example.invalid>\r\n",
+                &account,
+                &mut store,
+                now
+            )
+            .bytes
+            .starts_with(b"250")
+        );
+        assert!(
+            smtp.step(
+                b"RCPT TO:<r@example.invalid>\r\n",
+                &account,
+                &mut store,
+                now
+            )
+            .bytes
+            .starts_with(b"250")
+        );
+        assert!(
+            smtp.step(b"DATA\r\n", &account, &mut store, now)
+                .bytes
+                .starts_with(b"354")
+        );
+        smtp.step(
+            b"From: x@example.invalid\r\n\r\n",
+            &account,
+            &mut store,
+            now,
+        );
+        assert!(store.spool.is_some());
+        let too_big = vec![b'a'; mailgw_core::smtp::MAX_SIZE];
+        smtp.step(&too_big, &account, &mut store, now);
+        assert!(store.spool.is_none());
+        assert!(smtp.receiving_data());
+        assert!(
+            smtp.step(b".\r\n", &account, &mut store, now)
+                .bytes
+                .starts_with(b"552")
+        );
     }
 
     /// One inbox's slow FETCHes fill only their own lanes' budget for bodies: the next body there waits and is refused

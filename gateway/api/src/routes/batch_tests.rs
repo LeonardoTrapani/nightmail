@@ -423,16 +423,24 @@ async fn ineligible_recipients_across_items_name_their_index() {
 #[tokio::test]
 async fn a_failed_statement_is_answered_here_once_and_never_passed_through() {
     let unavailable = "The database is briefly unavailable. Retry the request.";
-    for reply in [Reply::HangUp, Reply::Error("55P03", "lock timeout")] {
+    let unknown = "The send result is unknown. Check the send before retrying, or use the same Idempotency-Key.";
+    for (reply, code, message, retry) in [
+        (Reply::HangUp, "SEND_RESULT_UNKNOWN", unknown, false),
+        (
+            Reply::Error("55P03", "lock timeout"),
+            "DATABASE_UNAVAILABLE",
+            unavailable,
+            true,
+        ),
+    ] {
         let mut server = server(vec![reply]).await;
         let answer = exchange(server.address, &post(&batch(3), Some("k1"))).await;
         let (status, head, body) = read(&answer);
+        assert_eq!(status, 503);
+        assert_eq!(body, envelope(head, code, message, retry, ""));
         assert_eq!(
-            (status, body),
-            (
-                503,
-                envelope(head, "DATABASE_UNAVAILABLE", unavailable, true, "").as_str()
-            )
+            values(head, "retry-after"),
+            if retry { vec!["1"] } else { vec![] }
         );
         sent_as(&SEND_KEY, &server.statements.recv().await.unwrap());
         quiet(&mut server).await;

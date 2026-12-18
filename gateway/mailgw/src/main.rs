@@ -406,7 +406,9 @@ impl Gateway {
                                 }
                                 Core::Smtp(s) => {
                                     let reply = s.step(&bytes, identity, store, now);
-                                    store.finish_command();
+                                    if !s.receiving_data() {
+                                        store.finish_command();
+                                    }
                                     reply
                                 }
                             })
@@ -438,13 +440,19 @@ impl Gateway {
                             if let Core::Smtp(s) = &mut core {
                                 s.refuse_data();
                             }
+                            if let Some(store) = backend.as_mut() {
+                                store.discard_spool();
+                            }
                             write(&mut stream, b"452 4.3.1 Submission capacity busy\r\n").await?;
                             continue;
                         };
                         data_permit = Some((permit, Instant::now() + DATA_MAX));
                     }
                 } else {
-                    drop(data_permit.take())
+                    drop(data_permit.take());
+                    if let Some(store) = backend.as_mut() {
+                        store.discard_spool();
+                    }
                 }
                 if login.is_none() && Instant::now() >= auth_deadline {
                     if smtp {

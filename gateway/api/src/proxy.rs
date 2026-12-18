@@ -266,11 +266,7 @@ fn unavailable(method: &Method, started: Instant, uncertain_send: bool) -> Respo
     let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let failure = if uncertain_send {
         // Node may already have admitted the send. Do not suggest an automatic retry.
-        Failure::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SEND_RESULT_UNKNOWN",
-            "The send result is unknown. Check the send before retrying, or use the same Idempotency-Key.",
-        )
+        Failure::send_result_unknown()
     } else {
         Failure::new(
             StatusCode::SERVICE_UNAVAILABLE,

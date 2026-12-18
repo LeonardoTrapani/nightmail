@@ -125,6 +125,13 @@ impl Failure {
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "AUTH_INVALID", message)
     }
+    pub fn send_result_unknown() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SEND_RESULT_UNKNOWN",
+            "The send result is unknown. Check the send before retrying, or use the same Idempotency-Key.",
+        )
+    }
     pub fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -217,8 +217,13 @@ async fn dispatch(
     let peer = match app.proxy.authorize(peer, &mut request) {
         Ok(peer) => peer,
         Err(status) => {
-            return Failure::known(status, "ORIGIN_REFUSED", "Request refused by the origin.")
-                .response(&RequestId::new());
+            // Omit x-request-id so the edge treats this pre-forward refusal as an unforwarded
+            // origin rejection and trips its cooldown instead of forwarding a raw 503.
+            let mut response =
+                Failure::known(status, "ORIGIN_REFUSED", "Request refused by the origin.")
+                    .response(&RequestId::new());
+            response.headers_mut().remove("x-request-id");
+            return response;
         }
     };
     if request.method() == Method::GET && request.uri() == "/readyz" {
@@ -761,11 +766,14 @@ Every request, owned or not, meets these limits before it is routed:
 - A write the client leaves waiting for 60 s ends the connection; Node waits for as long as the client does.
 
 Every statement this server sends waits at most 5 seconds for a row or notification lock (55P03, answered 503
-DATABASE_UNAVAILABLE), where TypeScript waits for as long as the lock is held, and its answer at most 15 seconds: then
-the request is answered 503 DATABASE_UNAVAILABLE, never retried or passed through, while the statement is left to finish
-on its connection, which is closed after it. A send so answered may still have been admitted, as when the connection is
-lost mid-statement. Nothing bounds the statement on the database's side: a wait for a table lock (behind a migration)
-comes before the statement's own lock limit applies.
+DATABASE_UNAVAILABLE), where TypeScript waits for as long as the lock is held. Reads and other non-send statements wait
+at most 5 seconds for their answer (matching the edge's read deadline); send admissions wait at most 15 seconds. On
+direct connections (not port 6432), startup `options` sets `statement_timeout` to 4.5 seconds (14 seconds with sends
+enabled) unless `DATABASE_URL` already specifies it; behind transaction-pooler port 6432 the database role bounds
+`statement_timeout`. A statement still running past its client deadline keeps its pool slot at most 2 seconds for reads
+(5 seconds for sends) waiting for an empty-query fence before closing. A timeout or lost connection during send
+execution answers 503 SEND_RESULT_UNKNOWN without retry advice: the send may already have committed. A timeout before
+execution or on a read answers 503 DATABASE_UNAVAILABLE. Neither is retried or passed through.
 
 sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
 claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
@@ -1683,5 +1691,55 @@ pub(crate) mod tests {
             }
         }
         assert!(server.statements.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn origin_authorize_refusals_omit_request_id() {
+        let token = "a".repeat(64);
+        let origin = crate::origin::Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("reads".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        let config = config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "127.0.0.1:9".parse().unwrap(),
+            header_timeout: WAIT,
+            owned: None,
+        };
+        let router = router(Proxy::new(&config).with_origin(origin), None);
+        let listener = TcpListener::bind(config.listen).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let limits = crate::server::Limits::new(16);
+            crate::server::serve(
+                listener,
+                router,
+                std::future::pending(),
+                Duration::ZERO,
+                limits,
+            )
+            .await;
+        });
+        let path = format!("/v1/emails/{ID}");
+        let mismatch = format!(
+            "GET {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: false\r\n\r\n"
+        );
+        let bad_token = format!(
+            "GET {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: wrong\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
+        );
+        for (request, expected) in [(mismatch, 503u16), (bad_token, 403u16)] {
+            let answer = exchange(address, &request).await;
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head[9..12].parse().unwrap();
+            assert_eq!(status, expected, "{body}");
+            assert!(values(head, "x-request-id").is_empty(), "{head}");
+            assert_eq!(values(head, "content-type"), ["application/json"]);
+            assert_eq!(values(head, "cache-control"), ["no-store"]);
+            assert_eq!(values(head, "content-length"), [body.len().to_string()]);
+            assert!(body.contains("\"code\":\"ORIGIN_REFUSED\""), "{body}");
+        }
     }
 }

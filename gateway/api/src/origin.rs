@@ -1,6 +1,7 @@
 //! The edge may assert an address only on its authenticated hop. Node gets a different proof.
 
 use std::env;
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::body::HttpBody;
@@ -36,9 +37,15 @@ pub struct Origin {
 
 impl Origin {
     pub fn load() -> Result<Option<Self>, Invalid> {
-        let mode = env::var_os(MODE);
-        let edge = env::var_os(EDGE);
-        let front = env::var_os(FRONT);
+        Self::load_from(|name| env::var_os(name))
+    }
+
+    pub(crate) fn load_from(
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<Self>, Invalid> {
+        let mode = env(MODE);
+        let edge = env(EDGE);
+        let front = env(FRONT);
         // An empty, non-Unicode or incomplete setting must never select the legacy listener.
         if mode.is_none() && edge.is_none() && front.is_none() {
             return Ok(None);
@@ -49,12 +56,12 @@ impl Origin {
             Some("reads") => (false, true),
             _ => return Err(Invalid(MODE)),
         };
-        let live = match env::var(LIVE).as_deref() {
-            Ok("false") => "false",
-            Ok("true") if !shadow => "true",
+        let live = match env(LIVE).as_ref().and_then(|value| value.to_str()) {
+            Some("false") => "false",
+            Some("true") if !shadow => "true",
             _ => return Err(Invalid(LIVE)),
         };
-        if env::var_os("NIGHTMAIL_TEST_TRUSTED_FRONT").is_some() {
+        if env("NIGHTMAIL_TEST_TRUSTED_FRONT").is_some() {
             return Err(Invalid("NIGHTMAIL_TEST_TRUSTED_FRONT"));
         }
 

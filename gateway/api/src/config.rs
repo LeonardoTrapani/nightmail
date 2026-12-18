@@ -94,6 +94,14 @@ impl Config {
 impl Connection {
     /// Nothing without DATABASE_URL.
     pub fn load(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Self>, Invalid> {
+        let mut connection = Self::load_unbounded(env)?;
+        if let Some(connection) = connection.as_mut() {
+            apply_statement_timeout(&mut connection.postgres, crate::db::READ_STATEMENT_TIMEOUT);
+        }
+        Ok(connection)
+    }
+
+    fn load_unbounded(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Self>, Invalid> {
         let pool = read(&env, "NIGHTMAIL_DB_POOL", "4")?
             .parse()
             .ok()
@@ -185,8 +193,16 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
             allowed_subjects.push(subject.to_owned());
         }
     }
-    let connection = Connection::load(&env)?;
+    let mut connection = Connection::load_unbounded(&env)?;
     let sends = sends(&env, connection.is_some())?;
+    if let Some(connection) = connection.as_mut() {
+        let timeout = if sends {
+            crate::db::SEND_STATEMENT_TIMEOUT
+        } else {
+            crate::db::READ_STATEMENT_TIMEOUT
+        };
+        apply_statement_timeout(&mut connection.postgres, timeout);
+    }
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -330,6 +346,37 @@ fn postgres(url: &str) -> Option<tokio_postgres::Config> {
     });
     config.ssl_negotiation(SslNegotiation::Postgres);
     Some(config)
+}
+
+/// Applies a session `statement_timeout` via startup `options` on direct connections so Postgres cancels slow
+/// queries before the client deadline. Skipped on transaction-pooler port 6432 (PgBouncer rejects unknown startup
+/// parameters with 08P01; set `statement_timeout` on the database role there) and when `DATABASE_URL` already sets it.
+fn apply_statement_timeout(postgres: &mut tokio_postgres::Config, timeout: Duration) {
+    if postgres.get_ports().contains(&6432) {
+        return;
+    }
+    let flag = format!("-c statement_timeout={}", timeout.as_millis());
+    match postgres.get_options() {
+        Some(existing) if has_statement_timeout(existing) => {}
+        Some(existing) if !existing.trim().is_empty() => {
+            let combined = format!("{existing} {flag}");
+            postgres.options(combined);
+        }
+        _ => {
+            postgres.options(flag);
+        }
+    }
+}
+
+fn has_statement_timeout(options: &str) -> bool {
+    options.split_ascii_whitespace().any(|token| {
+        let name = token.trim_start_matches('-');
+        let name = name
+            .strip_prefix('c')
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(name);
+        name.starts_with("statement_timeout=") || name.starts_with("statement-timeout=")
+    })
 }
 
 /// Percent-decoding as tokio-postgres's URL parser does it: a `%` without two hex digits is itself.
@@ -825,5 +872,59 @@ mod tests {
                 Err(Invalid("NIGHTMAIL_MAX_CONNECTIONS"))
             );
         }
+    }
+
+    #[test]
+    fn direct_connections_set_statement_timeout_and_pooler_or_explicit_values_are_left_alone() {
+        let opts = |vars: &[(&str, &str)]| {
+            load(vars)
+                .unwrap()
+                .owned
+                .unwrap()
+                .connection
+                .postgres
+                .get_options()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            opts(&[UPSTREAM, LOCAL]).as_deref(),
+            Some("-c statement_timeout=4500")
+        );
+        assert_eq!(
+            opts(&[
+                UPSTREAM,
+                LOCAL,
+                ("NIGHTMAIL_RS_SENDS", "self-hosted-simulated")
+            ])
+            .as_deref(),
+            Some("-c statement_timeout=14000")
+        );
+        assert_eq!(
+            opts(&[
+                UPSTREAM,
+                (
+                    "DATABASE_URL",
+                    "postgres://localhost/db?options=-c%20jit%3Doff"
+                )
+            ])
+            .as_deref(),
+            Some("-c jit=off -c statement_timeout=4500")
+        );
+        for explicit in [
+            "-c statement_timeout=1234",
+            "-cstatement_timeout=0",
+            "--statement-timeout=2500",
+        ] {
+            let encoded = explicit.replace(' ', "%20").replace('=', "%3D");
+            let url = format!("postgres://localhost/db?options={encoded}");
+            assert_eq!(
+                opts(&[UPSTREAM, ("DATABASE_URL", &url)]).as_deref(),
+                Some(explicit)
+            );
+        }
+        assert_eq!(
+            opts(&[UPSTREAM, ("DATABASE_URL", "postgres://localhost:6432/db")]),
+            None
+        );
     }
 }

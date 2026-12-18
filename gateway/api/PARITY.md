@@ -26,11 +26,14 @@ Every request, owned or not, meets these limits before it is routed:
 - A write the client leaves waiting for 60 s ends the connection; Node waits for as long as the client does.
 
 Every statement this server sends waits at most 5 seconds for a row or notification lock (55P03, answered 503
-DATABASE_UNAVAILABLE), where TypeScript waits for as long as the lock is held, and its answer at most 15 seconds: then
-the request is answered 503 DATABASE_UNAVAILABLE, never retried or passed through, while the statement is left to finish
-on its connection, which is closed after it. A send so answered may still have been admitted, as when the connection is
-lost mid-statement. Nothing bounds the statement on the database's side: a wait for a table lock (behind a migration)
-comes before the statement's own lock limit applies.
+DATABASE_UNAVAILABLE), where TypeScript waits for as long as the lock is held. Reads and other non-send statements wait
+at most 5 seconds for their answer (matching the edge's read deadline); send admissions wait at most 15 seconds. On
+direct connections (not port 6432), startup `options` sets `statement_timeout` to 4.5 seconds (14 seconds with sends
+enabled) unless `DATABASE_URL` already specifies it; behind transaction-pooler port 6432 the database role bounds
+`statement_timeout`. A statement still running past its client deadline keeps its pool slot at most 2 seconds for reads
+(5 seconds for sends) waiting for an empty-query fence before closing. A timeout or lost connection during send
+execution answers 503 SEND_RESULT_UNKNOWN without retry advice: the send may already have committed. A timeout before
+execution or on a read answers 503 DATABASE_UNAVAILABLE. Neither is retried or passed through.
 
 sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
 claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).

@@ -28,17 +28,25 @@ use crate::respond::Failure;
 
 /// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a request waits for its statement's answer. Past it the request is answered 503 and the statement left to
-/// finish: nothing this server can send stops it without a second connection (see `abandon`). Above every statement's
-/// 5 s lock wait. TypeScript waits for as long as the statement runs.
+/// How long a read or other non-send statement waits for its answer, aligned with the edge Worker's 5 s read deadline
+/// (api/src/adapters/origin-edge.ts).
+pub(crate) const READ_STATEMENT_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a send-admission statement waits for its answer. Above every statement's 5 s lock wait so a lock-timeout
+/// rollback (55P03) arrives before the client deadline reports SEND_RESULT_UNKNOWN.
 pub(crate) const STATEMENT_DEADLINE: Duration = Duration::from_secs(15);
-/// How long an abandoned statement may keep its connection out of the pool before the connection is closed regardless.
-const ABANDONED: Duration = Duration::from_secs(60);
+/// Server-side `statement_timeout` applied on direct connections (via startup `options`, not on pooler port 6432).
+/// Set below the matching client deadline so Postgres cancels slow work cleanly (57014) and the connection is recycled.
+pub(crate) const READ_STATEMENT_TIMEOUT: Duration = Duration::from_millis(4_500);
+pub(crate) const SEND_STATEMENT_TIMEOUT: Duration = Duration::from_millis(14_000);
+/// How long an abandoned statement may keep its pool slot while waiting for the empty-query fence before closing.
+const ABANDONED_READ: Duration = Duration::from_secs(2);
+const ABANDONED_SEND: Duration = Duration::from_secs(5);
 
 pub struct Statement {
     pub name: &'static str,
     pub sql: &'static str,
     pub params: &'static [Type],
+    admits_send: bool,
 }
 
 /// The one email of an ID that a key may see: api/src/sending/schemas.ts mailWhere over api/src/campaigns/views.ts emailColumns.
@@ -92,6 +100,7 @@ macro_rules! visible_email {
 /// An empty chargeable also leaves budget empty, so touched updates nothing. Parameters: the minute budget, the
 /// key's hash, this process's clock, the email's ID, reads only. The final query must not name `touched`.
 pub static KEY_GET_EMAIL: Statement = Statement {
+    admits_send: false,
     name: "key_get_email",
     params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL],
     sql: concat!(
@@ -148,6 +157,7 @@ LEFT JOIN LATERAL (
 /// the issuer, multi-tenant, the allowed subjects, the email's ID, the key's permissions and domains. Never part of the
 /// statement above: that one updates api_keys, and revoking an approval locks the approval first and the key after it.
 pub static GRANT_GET_EMAIL: Statement = Statement {
+    admits_send: false,
     name: "grant_get_email",
     params: &[
         Type::TEXT,
@@ -182,6 +192,7 @@ LEFT JOIN LATERAL (
 
 /// api/src/operator/health/counters.ts WRITE_LIMITS, verbatim: what the health write runs under, transaction-local.
 pub static HEALTH_LIMITS: Statement = Statement {
+    admits_send: false,
     name: "health_limits",
     params: &[],
     sql: "SELECT set_config('lock_timeout','1000',true),set_config('statement_timeout','3000',true)",
@@ -190,6 +201,7 @@ pub static HEALTH_LIMITS: Statement = Statement {
 /// api/src/operator/health/counters.ts flushCounters, verbatim as drizzle sends it. Parameter: the batch. It writes the rows
 /// in key order, so two processes writing the same minute never deadlock.
 pub static HEALTH_MINUTES: Statement = Statement {
+    admits_send: false,
     name: "health_minutes",
     params: &[Type::JSONB],
     sql: "INSERT INTO health_minutes AS m (minute,kind,key,n,errors,ms,slowest,hist)
@@ -277,6 +289,7 @@ fn send_statement(
 ) -> Statement {
     let sql = format!("{head}{}{SEND_FINAL}", fixture_sql(fixture));
     Statement {
+        admits_send: true,
         name,
         // Made once per process.
         sql: Box::leak(sql.into_boxed_str()),
@@ -341,6 +354,7 @@ const SEND_NOKEY_PARAMS: &[Type] = &[
 /// (app.ts calls dispatch once per region). One statement, so one round trip, whatever the count. Its commit waits for
 /// the database's one notification lock, which every notifying transaction takes in turn: 5 s at most.
 pub static SEND_WAKE: Statement = Statement {
+    admits_send: false,
     name: "send_wake",
     params: &[Type::TEXT_ARRAY],
     sql: "WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout) \
@@ -350,6 +364,7 @@ pub static SEND_WAKE: Statement = Statement {
 /// Postgres's jit setting, read once at start when sends are on (admit.rs check_jit). A JIT-compiled S1 costs about 50 ms
 /// a send: it is sent unnamed, so planned (and compiled) every time.
 pub static JIT_SETTING: Statement = Statement {
+    admits_send: false,
     name: "jit_setting",
     params: &[],
     sql: "SELECT current_setting('jit') AS jit",
@@ -397,8 +412,10 @@ pub struct Database {
     /// How long a connection may idle, and be used at all from its start, before it is closed.
     idle: Duration,
     lifetime: Duration,
-    /// How long a request waits for its statement's answer.
+    /// How long a send-admission statement waits for its answer (non-send statements are capped at READ_STATEMENT_DEADLINE).
     deadline: Duration,
+    /// How long an abandoned send connection may hold its pool slot (non-send statements are capped at ABANDONED_READ).
+    abandoned_wait: Duration,
 }
 
 /// The pool's fast recycling checks only for a closed socket. Until a statement is complete,
@@ -463,6 +480,7 @@ impl Database {
             idle,
             lifetime,
             deadline: STATEMENT_DEADLINE,
+            abandoned_wait: ABANDONED_SEND,
         })
     }
 
@@ -498,7 +516,7 @@ impl Database {
         false
     }
 
-    /// Give abandoned statements the remaining request drain, not another 60 seconds. Dropping
+    /// Give abandoned statements the remaining request drain, not their full abandon window. Dropping
     /// the set aborts any stragglers so the last counter write can acquire a pool slot.
     pub async fn drain(&self, end: Instant) {
         let Some(mut tasks) = self
@@ -559,6 +577,9 @@ impl Database {
     ) -> Result<Vec<Row>, Failure> {
         let request = InFlight(Some(self.connection().await?));
         let connection = request.0.as_ref().ok_or_else(Failure::internal)?;
+        // Checkout and preparation cannot enqueue mail. Once execution starts, a lost
+        // answer can follow a commit even if the client never saw a row.
+        let mut admitting = false;
         let sent = async {
             match self.statements {
                 Statements::Unnamed => {
@@ -567,6 +588,7 @@ impl Database {
                         .copied()
                         .zip(statement.params.iter().cloned())
                         .collect();
+                    admitting = statement.admits_send;
                     connection.query_typed(statement.sql, &typed).await
                 }
                 Statements::Prepared => {
@@ -574,19 +596,31 @@ impl Database {
                         .prepare_typed_cached(statement.sql, statement.params)
                         .await;
                     match prepared {
-                        Ok(prepared) => connection.query(&prepared, values).await,
+                        Ok(prepared) => {
+                            admitting = statement.admits_send;
+                            connection.query(&prepared, values).await
+                        }
                         Err(error) => Err(error),
                     }
                 }
             }
         };
-        let Ok(rows) = timeout(self.deadline, sent).await else {
+        let deadline = if statement.admits_send {
+            self.deadline
+        } else {
+            self.deadline.min(READ_STATEMENT_DEADLINE)
+        };
+        let Ok(rows) = timeout(deadline, sent).await else {
             tracing::warn!(
                 code = "DATABASE_STATEMENT_DEADLINE",
                 statement = statement.name
             );
-            self.abandon(request);
-            return Err(unavailable());
+            self.abandon(request, admitting);
+            return Err(if admitting {
+                Failure::send_result_unknown()
+            } else {
+                unavailable()
+            });
         };
         // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
         // every later use of the connection would fail the same way. Discard connection exceptions (08) and driver
@@ -601,7 +635,17 @@ impl Database {
         if reusable {
             request.recycle();
         }
-        rows.map_err(|error| failure(&error))
+        rows.map_err(|error| {
+            let code = error.code().map(SqlState::code);
+            if admitting && matches!(code, None | Some("08003" | "08006" | "08007" | "40003")) {
+                Failure {
+                    database_code: code.map(str::to_owned),
+                    ..Failure::send_result_unknown()
+                }
+            } else {
+                failure(&error)
+            }
+        })
     }
 
     pub async fn key_get_email(
@@ -748,10 +792,11 @@ impl Database {
 
     /// A connection whose statement is still running past its deadline, which may yet commit (a send it admits stays
     /// admitted, as when a connection is lost mid-statement). Its answer is never read. The connection stays out of the pool
-    /// until Postgres has answered an empty query sent behind the statement, so the pool never opens more connections than
-    /// its size while abandoned statements run, and is then closed, never reused. Cancelling the statement would take a
-    /// second connection, and a cancel through a transaction pooler can reach another client's statement.
-    fn abandon(&self, request: InFlight) {
+    /// briefly until Postgres answers an empty query sent behind the statement (or the bounded wait expires), so the pool
+    /// avoids immediate connection pileup without wedging slots behind a stalled read or socket, and is then closed, never
+    /// reused. Cancelling the statement would take a second connection, and a cancel through a transaction pooler can reach
+    /// another client's statement.
+    fn abandon(&self, request: InFlight, admitting: bool) {
         let mut abandoned = self
             .abandoned
             .lock()
@@ -760,9 +805,14 @@ impl Database {
             return;
         };
         while tasks.try_join_next().is_some() {}
+        let wait = if admitting {
+            self.abandoned_wait
+        } else {
+            self.abandoned_wait.min(ABANDONED_READ)
+        };
         tasks.spawn(async move {
             if let Some(connection) = &request.0 {
-                drop(timeout(ABANDONED, connection.simple_query("")).await);
+                drop(timeout(wait, connection.simple_query("")).await);
             }
             drop(request);
         });
@@ -1790,5 +1840,82 @@ pub(crate) mod tests {
         for _ in 0..4 {
             assert_eq!(seen.recv().await.unwrap().tags, "PBDES");
         }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_read_releases_its_pool_slot_when_its_wait_expires() {
+        let (_release, released) = oneshot::channel();
+        let (address, _seen) = stand_in(vec![Reply::Held(released)]).await;
+        let mut database = database(address).with_deadline(Duration::from_millis(50));
+        database.abandoned_wait = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let failed = database
+            .key_get_email(1200, "hash", "em_1", false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            code_of(&failed),
+            (503, "DATABASE_UNAVAILABLE", true, Some("1"))
+        );
+        assert_eq!(database.connections(), 1, "held during fence wait");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while database.connections() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("abandoned slot released");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn prepared_send_timeout_before_execute_stays_retryable_and_after_execute_is_unknown() {
+        let (_release_prep, released_prep) = oneshot::channel();
+        let (address, _seen) = stand_in(vec![Reply::Held(released_prep)]).await;
+        let mut database = Database::new(&Connection {
+            postgres: format!("postgres://api@{address}/test").parse().unwrap(),
+            pool: 1,
+            statements: Statements::Prepared,
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(1800),
+        })
+        .unwrap()
+        .with_deadline(Duration::from_millis(50));
+        database.abandoned_wait = Duration::from_millis(50);
+        let empty_rows = serde_json::json!([]);
+        let policy = serde_json::json!({});
+        let admission = Admission {
+            path: "/v1/emails/send",
+            rows: &empty_rows,
+            policy: &policy,
+            claim: None,
+        };
+        let prep = database
+            .send_admission(1200, "hash", &admission)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            code_of(&prep),
+            (503, "DATABASE_UNAVAILABLE", true, Some("1"))
+        );
+
+        let (_release_exec, released_exec) = oneshot::channel();
+        let (address, _seen) =
+            stand_in(vec![Reply::Rows(vec![], None), Reply::Held(released_exec)]).await;
+        let mut database = Database::new(&Connection {
+            postgres: format!("postgres://api@{address}/test").parse().unwrap(),
+            pool: 1,
+            statements: Statements::Prepared,
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(1800),
+        })
+        .unwrap()
+        .with_deadline(Duration::from_millis(50));
+        database.abandoned_wait = Duration::from_millis(50);
+        let exec = database
+            .send_admission(1200, "hash", &admission)
+            .await
+            .unwrap_err();
+        assert_eq!(code_of(&exec), (503, "SEND_RESULT_UNKNOWN", false, None));
     }
 }
