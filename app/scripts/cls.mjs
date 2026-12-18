@@ -18,10 +18,8 @@
 //   CLS_SCALE=<n>      device pixel ratio of every pass (default 1). At 2 the hairline edges are half a pixel
 //                      (tokens.css, --hairline), as on a phone or a Retina display: the layout must be the same.
 //   CLS_FONTS=late     deliver web fonts 1.8 s late, to measure the fallback-to-web-font swap
-//   CLS_HOME=tv        measure only the homepage's pages (below), on desktop and phone, over a build in app/dist-tv:
-//                      ./node_modules/.bin/vite build --outDir dist-tv
 // Writes .cls/report.json (every shift with its source elements), .cls/summary.md (also appended to
-// $GITHUB_STEP_SUMMARY) and a screenshot per failing page with the shifted elements outlined (with CLS_HOME=tv, in .cls/tv).
+// $GITHUB_STEP_SUMMARY) and a screenshot per failing page with the shifted elements outlined.
 //
 // Live rules (`live`): on Driftwood's rules page, an agent's API key saves the open rule once the page has settled
 // (`apply`: the change lands in the editor and a toast names who made it), or after a keystroke in the editor
@@ -38,10 +36,6 @@
 // out does with another button, see it `still` (reduced motion: the same layout, one frame drawn). Its first screen
 // comes from home.html (home-tv.ts) and the app takes over by itself (tv/shell/boot.js: once the first pictures are in,
 // or after 8 s), with no input: a load waits for that takeover, so it is measured too.
-//
-// CLS_HOME=tv measures the homepage's pages alone, each on desktop and on a phone, over a second build (app/dist-tv;
-// ci.yml runs it in one shard after the rest, from when a build chose its homepage with VITE_HOME): signed out, playing
-// `alone`; signed in and its button to Overview, `still`.
 //
 // Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` (or, for an icon alone, whose label is it) opens its dialog (a bottom
 // sheet on a phone), and the measurement covers the load and the open dialog together, once its entrance has ended.
@@ -67,12 +61,11 @@ import { liveSource, seed, start } from './cls-fixture.mjs';
 import { isPublicPage } from '../../api/src/docs/site-index.ts';
 
 const LIMIT = 0.001, JOB_TIMEOUT_MS = 90_000;
-const television = process.env.CLS_HOME === 'tv';
-const app = resolve(dirname(fileURLToPath(import.meta.url)), '..'), repo = resolve(app, '..'), out = join(app, '.cls', television ? 'tv' : '');
+const app = resolve(dirname(fileURLToPath(import.meta.url)), '..'), repo = resolve(app, '..'), out = join(app, '.cls');
 const only = process.env.CLS_ONLY ? new RegExp(process.env.CLS_ONLY, 'i') : null;
 // Each in-flight page owns a renderer. Leave room for the fixture API, other shards and their databases.
 const workers = Number(process.env.CLS_WORKERS) || Math.min(8, availableParallelism() * 2);
-// In CI one fixture owns the exclusive measurements and the TV build. The other fixtures hash shared
+// In CI one fixture owns the exclusive measurements. The other fixtures hash shared
 // measurements by page, viewport/theme and navigation mode. With no shard arguments, run both lanes.
 const exclusive = process.env.CLS_SHARD_INDEX === 'alone';
 const shards = Number(process.env.CLS_SHARD_COUNT ?? 1), shard = Number(process.env.CLS_SHARD_INDEX ?? 0);
@@ -568,12 +561,6 @@ const pages = ids => [
   ['Support · continue email · signed out', `/support/continue/${ids.outConversation}/${ids.outMessage}`, { user: null, dialog: 'Answer me by email instead' }],
 ];
 
-// The homepage's pages (CLS_HOME=tv, above), each also in the phone pass.
-const televisionPages = [
-  ['Signed out · television', '/', { user: null, alone: true }],
-  ['Homepage · signed in · television', '/', { still: true }],
-  ['Overview · from the television', '/overview', { from: '/', click: 'Open dashboard', still: true }],
-];
 // The phone pass: the pages someone opens on a phone (every list as cards, the details they open, Settings), light only.
 const phonePages = new Set([
   'Flows', 'Flow', 'Flow · person', 'Flow · person not found', 'Flow · review', 'Flow · review expired', 'Flow · review resume', 'Flow · review stale', 'Flow · review consumed', 'Flow · paused', 'Flow · draft trigger only', 'Flow · draft partial', 'Flow · draft complete', 'Flow · draft odd', 'Flow · draft hostile', 'Flow · draft two conditions', 'Flow · draft eight steps', 'Flow · long words', 'Flow · nothing waiting', 'Flow · member', 'Flow · review · member', 'Flows · none',
@@ -1778,14 +1765,14 @@ os.execv(chrome, [chrome, *sys.argv[1:]])
 // CI's build name one on this machine), which the first server takes, or null where the build paints none.
 const paintedPort = (() => {
   try {
-    const origin = /<script src="\/theme\.js"[^>]* data-origin="(http:\/\/127\.0\.0\.1:(\d+))"/.exec(readFileSync(join(repo, television ? 'app/dist-tv' : 'app/dist', 'docs/api/sendEmail.html'), 'utf8'));
+    const origin = /<script src="\/theme\.js"[^>]* data-origin="(http:\/\/127\.0\.0\.1:(\d+))"/.exec(readFileSync(join(repo, 'app/dist', 'docs/api/sendEmail.html'), 'utf8'));
     return origin ? Number(origin[2]) : null;
   } catch { return null; }
 })();
 const browserPromise = chromium.launch({ ...chrome ? { executablePath: chrome } : { channel: 'chrome' }, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', ...SCALE !== 1 ? [`--force-device-scale-factor=${SCALE}`] : []] })
   .finally(() => { if (launcherDir) rmSync(launcherDir, { recursive: true, force: true }); });
 browserPromise.catch(() => {});
-const fx = await start(repo, { dist: television ? 'app/dist-tv' : 'app/dist', port: paintedPort, servers: Math.min(2, Math.ceil(workers / 8)), delay: apiDelay, fontDelay: lateFonts ? FONT_DELAY_MS : 0, throttle, log: message => console.log(`${elapsed()} ${message}`) }).catch(async error => {
+const fx = await start(repo, { dist: 'app/dist', port: paintedPort, servers: Math.min(2, Math.ceil(workers / 8)), delay: apiDelay, fontDelay: lateFonts ? FONT_DELAY_MS : 0, throttle, log: message => console.log(`${elapsed()} ${message}`) }).catch(async error => {
   await browserPromise.then(b => b.close(), () => {});
   throw error;
 });
@@ -1796,8 +1783,8 @@ try {
   console.log(`${elapsed()} seeded`);
   const jobs = [];
   const passes = [['desktop', 'light'], ['desktop', 'dark'], ...process.env.CLS_PHONE === '0' ? [] : [['phone', 'light']]];
-  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, sidebar, skipped, step, start, wide, firstTouch, lands, other }] of television ? televisionPages : pages(ids)) {
-    if (only && !only.test(name) || pass === 'phone' && !television && !phonePages.has(name) || phoneOnly && pass !== 'phone') continue;
+  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, sidebar, skipped, step, start, wide, firstTouch, lands, other }] of pages(ids)) {
+    if (only && !only.test(name) || pass === 'phone' && !phonePages.has(name) || phoneOnly && pass !== 'phone') continue;
     // `wide` pages take the desktop passes at 3440 × 1440.
     const device = wide && pass === 'desktop' ? 'wide' : pass;
     const slug = `${name}-${device === 'phone' ? 'phone' : scheme}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -1810,7 +1797,7 @@ try {
   const weight = job => (job.support ? 4 : 0) + (job.live ? 2 : 0) + (job.name === 'Overview' && job.mode === 'load' ? 3 : 0);
   jobs.forEach((job, index) => { job.index = index; });
   const queue = [...jobs].sort((a, b) => weight(b) - weight(a));
-  inventorySize = jobs.length; // Full production or TV inventory, before assigning a shard.
+  inventorySize = jobs.length; // Full inventory, before assigning a shard.
   const shared = queue.filter(job => !job.alone && !exclusive && (shards === 1 || createHash('sha256').update(job.slug).digest().readUInt32BE(0) % (shards - 1) === shard));
   const alone = queue.filter(job => job.alone && (exclusive || shards === 1));
   console.log(`${elapsed()} shard ${exclusive ? 'alone' : shard}/${shards}: measuring ${shared.length + alone.length} of ${queue.length} page loads, ${workers} at a time`);
@@ -1834,7 +1821,7 @@ try {
 }
 results = results.filter(Boolean);
 if (process.env.SHARD_REPORT) {
-  const id = television ? 'tv' : exclusive ? 'alone' : String(shard);
+  const id = exclusive ? 'alone' : String(shard);
   appendFileSync(process.env.SHARD_REPORT, JSON.stringify({ id, ran: results.length, total: inventorySize }) + '\n');
 }
 const { markdown, failed } = summarize(results, ((Date.now() - began) / 1000).toFixed(0));

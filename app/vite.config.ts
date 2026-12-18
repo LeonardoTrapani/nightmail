@@ -134,7 +134,6 @@ const inlineScriptsKept = (): Plugin => ({
 // and check builds them all (bun run build, or vite build).
 const pages = !process.env.NIGHTMAIL_SPA_ONLY
 
-// (VITE_HOME, which once chose between two homepages, is read by nothing: the workflows that still set it change no build.)
 export default defineConfig({
   // VITE_DESIGN_SHEET is always a literal, set or not, so a build without it folds the design sheet's gate to false and
   // drops its chunk (src/lib/design-sheet.ts).

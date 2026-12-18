@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          filter: blob:none
           persist-credentials: false
       - id: scope
         env:
@@ -58,6 +59,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
@@ -230,8 +232,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [integration-contract, integration-rest, simulated-a-h, simulated-rest]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+        fixture: [integration-contract, integration-core, integration-rest, simulated-a-h, simulated-rest]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     services:
       postgres:
@@ -271,20 +273,56 @@ jobs:
           rows=$(jq -ces 'select(length > 0)' "$RUNNER_TEMP/shard-report.jsonl")
           echo "slot$SLOT=$rows" | tee -a "$GITHUB_OUTPUT"
 
-  # The same four shards through the Rust front (docs/ci.md). Not required yet: no required check needs this job, it
-  # reports no shard, and continue-on-error keeps the run's conclusion, which is production's proof (dev-proof.sh).
-  # The steps' own limits keep a hang a step failure, and the run inside that proof's 25-minute wait.
-  acceptance-rust:
+  # Build nightmail-api once and cache it by exact SHA so acceptance-rust shards do not compile it in parallel.
+  # Not required yet: no required check needs this job, and continue-on-error keeps a Rust build failure non-blocking.
+  rust-api-build:
     needs: changes
     if: needs.changes.outputs.gateway == 'true' || (needs.changes.outputs.api == 'true' && needs.changes.outputs.acceptance == 'true')
+    continue-on-error: true
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.0
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.verify.outcome == 'success' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: bin
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: gateway/target/release/nightmail-api
+          key: nightmail-api-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+      # Its own key: the release build must not become, or start from, the gateway check's target directory.
+      - if: steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gateway/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('gateway/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+      - name: Build the Rust front
+        if: steps.bin.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        working-directory: gateway
+        run: rm -f target/release/nightmail-api && rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal && cargo build --release --locked --bin nightmail-api
+      - id: verify
+        run: test -x gateway/target/release/nightmail-api
+
+  # The same shards through the Rust front (docs/ci.md). Not required yet: no required check needs this job, it
+  # reports no shard, and continue-on-error keeps a Rust failure non-blocking.
+  acceptance-rust:
+    needs: [changes, rust-api-build]
+    if: needs.rust-api-build.outputs.ready == 'true'
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
-        fixture: [integration-contract, integration-rest, simulated-a-h, simulated-rest]
+        fixture: [integration-contract, integration-core, integration-rest, simulated-a-h, simulated-rest]
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.0
     timeout-minutes: 22
     services:
       postgres:
@@ -297,6 +335,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - id: bin
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: gateway/target/release/nightmail-api
+          key: nightmail-api-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+      - name: Require cached Rust front binary
+        run: test -x gateway/target/release/nightmail-api || { echo '::error::Cached nightmail-api binary missing after rust-api-build.'; exit 1; }
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
           node-version: 24.16.0
@@ -304,21 +349,8 @@ jobs:
         with:
           bun-version: 1.3.14
       - *bun-cache
-      # Its own key: the release build must not become, or start from, the gateway check's target directory.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            gateway/target
-          key: cargo-release-${{ runner.os }}-${{ hashFiles('gateway/Cargo.lock') }}
-          restore-keys: cargo-release-${{ runner.os }}-
       - run: for pkg in api .github/s3-fixture; do (cd "$pkg" && bun install --frozen-lockfile); done
         timeout-minutes: 3
-      - name: Build the Rust front
-        timeout-minutes: 5
-        working-directory: gateway
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal && cargo build --release --locked --bin nightmail-api
       - name: Run all acceptance tests through the Rust front
         timeout-minutes: 8
         run: bash ../.github/scripts/acceptance.sh
@@ -347,6 +379,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
@@ -367,12 +400,35 @@ jobs:
           BASE: ${{ needs.changes.outputs.base }}
         run: bash ../.github/scripts/preview.sh
 
+  # Populate the exact-SHA dashboard build and Playwright browser cache once so cls-shard runners do not race on vite build.
+  cls-prep:
+    needs: changes
+    if: needs.changes.outputs.cls == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24.16.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-1.3.14-${{ runner.os }}-${{ runner.arch }}-cls-${{ hashFiles('api/bun.lock', 'app/bun.lock') }}
+      - run: for pkg in api app; do (cd "$pkg" && bun install --frozen-lockfile); done
+      - uses: ./.github/actions/cls-build
+
   # Layout shift on every main dashboard page (light and dark, cold load and in-app navigation, throttled network,
   # slow out-of-order API responses) against the production build and a throwaway API with synthetic data.
   # Fails above CLS 0.001 on any page; the longest task per in-app navigation is reported. Locally: cd app && bun run cls.
   cls-shard:
     outputs: *shard-outputs
-    needs: changes
+    needs: [changes, cls-prep]
     if: needs.changes.outputs.cls == 'true'
     strategy:
       fail-fast: false
@@ -401,9 +457,9 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
-          key: bun-1.3.14-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('api/bun.lock', 'app/bun.lock') }}
+          key: bun-1.3.14-${{ runner.os }}-${{ runner.arch }}-cls-${{ hashFiles('api/bun.lock', 'app/bun.lock') }}
       - run: for pkg in api app; do (cd "$pkg" && bun install --frozen-lockfile); done
-      # Builds the dashboard (build already type-checked it), then measures it with Chrome against Postgres.
+      # Restores the exact-SHA build and Chromium cached by cls-prep (building only on a cache miss).
       - uses: ./.github/actions/cls-build
       - name: Measure layout shift on every page
         if: matrix.shard != 'docs'
@@ -423,17 +479,6 @@ jobs:
           SHARD_REPORT: *shard-report
           CLS_PG_URL: postgresql://postgres:fixture-admin@127.0.0.1:5432/postgres
         run: node scripts/docs-sweep.mjs
-      # The television homepage, the dev stage's "/" (VITE_HOME=tv: deploy.yml), built beside the production one and
-      # measured on its own (scripts/cls.mjs, CLS_HOME=tv), in one shard.
-      - name: Measure layout shift on the television homepage
-        if: matrix.shard == 'alone'
-        working-directory: app
-        env:
-          VITE_HOME: tv
-          SHARD_REPORT: *shard-report
-          CLS_HOME: tv
-          CLS_PG_URL: postgresql://postgres:fixture-admin@127.0.0.1:5432/postgres
-        run: ./node_modules/.bin/vite build --outDir dist-tv && node scripts/cls.mjs
       - *publish-shard
       - name: Upload the shift sources
         if: failure()
@@ -525,9 +570,9 @@ jobs:
           suite = os.environ['SUITE']
           # Independent of the workflow matrix: deleting an entry must not shrink the expected set.
           inventories = {
-              'acceptance': [['integration-contract', 'integration-rest', 'simulated-a-h', 'simulated-rest']],
+              'acceptance': [['integration-contract', 'integration-core', 'integration-rest', 'simulated-a-h', 'simulated-rest']],
               'support': [['chat', 'queues']],
-              'cls': [[*map(str, range(8)), 'alone'], ['tv'], ['docs']],
+              'cls': [[*map(str, range(8)), 'alone'], ['docs']],
           }[suite]
           expected = {shard for group in inventories for shard in group}
           seen, errors = {}, []
@@ -607,13 +652,16 @@ jobs:
           [[ -n $failed ]] || exit 0
 
           # A failed follower can be rebuilt without being ejected. Match its PR, reason and exact group SHA.
-          query='query($owner: String!, $repo: String!, $pr: Int!) {
+          query=$(cat <<'GRAPHQL'
+          query($owner: String!, $repo: String!, $pr: Int!) {
             repository(owner: $owner, name: $repo) { pullRequest(number: $pr) {
               timelineItems(last: 100, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
                 nodes { ... on RemovedFromMergeQueueEvent { reason beforeCommit { oid } } }
               }
             } }
-          }'
+          }
+          GRAPHQL
+          )
           for poll in {0..12}; do
             if (( poll > 0 )); then sleep 15; fi
             if removed=$(gh api graphql -f query="$query" -f owner="$GITHUB_REPOSITORY_OWNER" \

@@ -33,7 +33,14 @@ fi
 api=false sdk=false dashboard=false acceptance=false gateway=false support=false audit=true
 while IFS= read -r -d '' path; do
   case "$path" in
-    .github/workflows/*|.github/actions/*|.github/scripts/*|*/bun.lock|*/bun.lockb|*/Cargo.lock|*/package-lock.json|*/pnpm-lock.yaml|*/yarn.lock) all=true ;;
+    .github/workflows/*|.github/actions/*|.github/scripts/*) all=true ;;
+    api/bun.lock) api=true; acceptance=true ;;
+    app/bun.lock) dashboard=true ;;
+    sdk/bun.lock) sdk=true; acceptance=true ;;
+    support/bun.lock) support=true ;;
+    gateway/Cargo.lock) gateway=true ;;
+    .github/s3-fixture/bun.lock) acceptance=true ;;
+    */bun.lock|*/bun.lockb|*/Cargo.lock|*/package-lock.json|*/pnpm-lock.yaml|*/yarn.lock) all=true ;;
     # These Markdown files are runtime inputs or executable examples/assertions.
     app/src/features/legal/content/*.md) dashboard=true ;;
     support/VOICE.md|support/src/*.md) support=true ;;
@@ -47,11 +54,12 @@ while IFS= read -r -d '' path; do
     domain-connect/*|infra/aws-shared/*|infra/pulumi/receiving-alarm.ts|.github/s3-fixture/*) acceptance=true ;;
   esac
   case "$path" in
-    # The dashboard imports these API modules directly and renders /openapi.json. It does not import sdk/src.
-    api/openapi.json|api/src/analytics-events.ts|api/src/billing/rates.ts|api/src/block-style.ts|api/src/brand.ts|api/src/mcp-clients.ts|api/src/ritual-schema.ts|api/src/standing-model.ts|api/src/webhook-signature-guide.ts) dashboard=true ;;
+    # The dashboard imports these API modules (including transitive API imports) and renders /openapi.json. It does not import sdk/src.
+    api/openapi.json|api/src/agent/key-name.ts|api/src/agent/setup-guide.ts|api/src/analytics-events.ts|api/src/auth/state.ts|api/src/auth/workspace-focus.ts|api/src/billing/rates.ts|api/src/block-style.ts|api/src/brand-marks.ts|api/src/brand.ts|api/src/core/security-headers.ts|api/src/docs/dashboard-reference.ts|api/src/docs/guide-index.ts|api/src/docs/schema-fields.ts|api/src/docs/site-index.ts|api/src/domains/builtin-limits.ts|api/src/domains/dns-messages.ts|api/src/flows/limits.ts|api/src/mailbox/dmarc-policy.ts|api/src/mcp-clients.ts|api/src/policy-changes.ts|api/src/ritual-schema.ts|api/src/sending/attachment-limits.ts|api/src/standing-model.ts|api/src/standing/ramp-lines.ts|api/src/support-contract.ts|api/src/webhook-signature-guide.ts) dashboard=true ;;
   esac
   case "$path" in
-    api/src/brand.ts|api/src/log.ts|api/src/billing/rates.ts|api/src/mail-servers.ts|api/src/output-gate.ts|api/src/plain-text.ts|api/wrangler.prod.jsonc) support=true ;;
+    # The support Worker imports these API modules (including transitive API imports) and reads api/wrangler.prod.jsonc in tests.
+    api/src/billing/rates.ts|api/src/brand-marks.ts|api/src/brand.ts|api/src/core/capabilities.ts|api/src/log.ts|api/src/mail-servers.ts|api/src/output-gate.ts|api/src/plain-text.ts|api/src/policy-changes.ts|api/src/recipient-page.ts|api/src/support-contract.ts|api/wrangler.prod.jsonc) support=true ;;
   esac
   case "$path" in
     # Dashboard modules and assets exercised directly by api.acceptance.test.ts.
@@ -70,6 +78,16 @@ if [[ $GITHUB_EVENT_NAME == pull_request && ${PR_FULL_CI:-} != true &&
   api=true sdk=true dashboard=true build=true
   acceptance=false cls=false preview=false support=false gateway=false
 fi
-for key in base api sdk dashboard build acceptance preview cls gateway support audit; do
-  printf '%s=%s\n' "$key" "${!key}"
-done | tee -a "$GITHUB_OUTPUT"
+cat <<EOF | tee -a "$GITHUB_OUTPUT"
+base=$base
+api=$api
+sdk=$sdk
+dashboard=$dashboard
+build=$build
+acceptance=$acceptance
+preview=$preview
+cls=$cls
+gateway=$gateway
+support=$support
+audit=$audit
+EOF

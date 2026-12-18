@@ -46,6 +46,7 @@ shard() (
   export PUBLIC_URL="http://127.0.0.1:$PORT" API_BASE_URL="http://127.0.0.1:$PORT"
   mkdir -p "$HOME/objects"
   pids=()
+  # shellcheck disable=SC2329 # Invoked by trap EXIT below.
   cleanup() {
     local rc=$?
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null || :; done
@@ -147,6 +148,7 @@ JS
 sim='^(SIMULATED SES:|Hosted account re-home:)'
 heavy='^(Hosted account re-home:|SIMULATED SES: .* (campaign screen:|hosted campaigns? |cold isolates ))'
 contract='^(Hosted MCP OAuth and tools|Dashboard API capabilities|Public contract and authentication)( |$)'
+core='^(Flows (inputs|validation|definitions|activation|test email)|Billing: (metering, gate and settlement|Stripe|API, MCP and notices)|Transactional sending, idempotency and scoped authorization)( |$)'
 a_h='^SIMULATED SES: real SDK transport and direct event fanout [a-hA-H]'
 flaky='\[flaky #[0-9]+\]'
 if [[ -n ${ACCEPTANCE_JUNIT:-} ]]; then mkdir -p "$ACCEPTANCE_JUNIT"; fi
@@ -156,10 +158,14 @@ run_fixture() (
   local group=$1 suffix=$2 include='^' fixture port storage
   local filters=()
   case $group in
-    integration|integration-contract|integration-rest)
+    integration|integration-contract|integration-core|integration-rest)
       fixture=integration; port=$api_port; storage=$storage_port
       filters+=(--test-skip-pattern="$sim")
-      case $group in integration-contract) include=$contract ;; integration-rest) filters+=(--test-skip-pattern="$contract") ;; esac ;;
+      case $group in
+        integration-contract) include=$contract ;;
+        integration-core) filters+=(--test-skip-pattern="$contract"); include=$core ;;
+        integration-rest) filters+=(--test-skip-pattern="$contract" --test-skip-pattern="$core") ;;
+      esac ;;
     simulated|simulated-heavy|simulated-all|simulated-a-h|simulated-rest)
       fixture=simulated; port=$sim_port; storage=$sim_storage_port; include=$sim
       case $group in
