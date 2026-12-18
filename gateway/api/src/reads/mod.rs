@@ -1,10 +1,10 @@
-//! Expanded single-round-trip read routes (R1), sharing the same API-key credential, budget-charge and
+//! Expanded single-round-trip read routes (R1 + R2), sharing the same API-key credential, budget-charge and
 //! `last_used_at` CTE semantics as `db.rs` / `api/src/auth/keys.ts`.
 //!
-//! All 18 routes run in reverse-proxy mode (`!proxy.reads_only()`). In dedicated read-slot mode
+//! All 39 routes (18 R1 + 21 R2) run in reverse-proxy mode (`!proxy.reads_only()`). In dedicated read-slot mode
 //! (`NIGHTMAIL_ORIGIN_MODE=reads`), only routes whose columns are already granted to the restricted
 //! reader role in `api/scripts/grant-origin-reads.ts` are enabled (`listEmails`, which shares
-//! `getEmail`'s granted tables); the other 17 stay gated to reverse-proxy mode until their grants land.
+//! `getEmail`'s granted tables); the other 38 stay gated to reverse-proxy mode until their grants land.
 //!
 //! Sender-bound keys (`sender_id IS NOT NULL`) and MCP-approval-backed keys (`grant_id IS NOT NULL`)
 //! are left uncharged, untouched and unread in SQL, and returned as `Read::Unowned` so the caller
@@ -191,9 +191,32 @@ LEFT JOIN LATERAL (
     };
 }
 
+/// A contact `c` as `audience_campaigns::RawContact` reads it, with at most `$lists` of its lists' IDs
+/// (`api/src/audience/consent.ts readContacts`). `properties` is kept as Postgres text for `js_json`.
+macro_rules! contact_json {
+    ($lists:literal) => {
+        concat!(
+            "jsonb_build_object('id', c.id, 'workspaceId', c.workspace_id, 'email', c.email, 'name', c.name,
+    'properties', c.properties::text, 'marketingConsent', c.marketing_consent, 'suppressed', c.suppressed,
+    'suppressionReason', c.suppression_reason, 'risk', c.risk, 'riskAllowed', c.risk_allowed,
+    'lastOpenAt', c.last_open_at::text, 'lastClickAt', c.last_click_at::text, 'observedSince', c.observed_since::text,
+    'openObservedSince', c.open_observed_since::text, 'clickObservedSince', c.click_observed_since::text,
+    'deletedAt', c.deleted_at::text, 'createdAt', c.created_at::text, 'updatedAt', c.updated_at::text,
+    'listIds', to_jsonb(ARRAY(SELECT m.list_id FROM audience_list_members m
+      JOIN audience_lists l ON l.workspace_id = m.workspace_id AND l.id = m.list_id
+      WHERE m.workspace_id = c.workspace_id AND m.contact_id = c.id ORDER BY m.list_id ASC LIMIT ",
+            $lists,
+            ")))"
+        )
+    };
+}
+
 pub(crate) mod audience_campaigns;
+pub(crate) mod billing_usage;
+pub(crate) mod content_analytics;
 pub(crate) mod domains_infra;
 pub(crate) mod emails;
+pub(crate) mod workspace_identity;
 
 use std::collections::BTreeMap;
 
@@ -215,17 +238,20 @@ use crate::routes::{Answering, Route};
 /// `api/src/core/read-bounds.ts PAGE_MAX_BYTES`.
 pub(crate) const PAGE_MAX_BYTES: usize = 512 * 1024;
 
-/// Every statement registered by the 3 read submodules, appended to `db::statements()`.
+/// Every statement registered by the 6 read submodules (R1 + R2), appended to `db::statements()`.
 pub(crate) fn statements() -> Vec<&'static Statement> {
     let mut all = Vec::new();
     all.extend(emails::statements());
     all.extend(domains_infra::statements());
     all.extend(audience_campaigns::statements());
+    all.extend(billing_usage::statements());
+    all.extend(workspace_identity::statements());
+    all.extend(content_analytics::statements());
     all
 }
 
-/// Parity-ledger entries for all 18 R1 read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 18] = [
+/// Parity-ledger entries for all 39 R1 (18) + R2 (21) read routes (none may contain `|`).
+pub(crate) const ROUTES: [Route; 39] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -334,6 +360,133 @@ pub(crate) const ROUTES: [Route; 18] = [
         path: "/v1/campaigns/{id}/state",
         shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // --- R2 (21 routes; all gated to reverse-proxy mode only until grant-origin-reads.ts adds grants) ---
+    Route {
+        operation_id: "getBilling",
+        method: "GET",
+        path: "/v1/billing",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set when hosted, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getBillingUsage",
+        method: "GET",
+        path: "/v1/billing/usage",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical from/to YYYY-MM-DD (1970..=9999), granularity (hour, day, month) and meter, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listBillingLedger",
+        method: "GET",
+        path: "/v1/billing/ledger",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional unsigned 64-bit integer cursor (1..=19 digits) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listBillingPayments",
+        method: "GET",
+        path: "/v1/billing/payments",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical base64url at-and-id cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getBillingPayment",
+        method: "GET",
+        path: "/v1/billing/payments/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 100 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getUsage",
+        method: "GET",
+        path: "/v1/usage",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical ENABLE_LIVE_SES/AWS/DISPATCH_DAILY_HEADROOM_PERCENT settings when hosted, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listActivity",
+        method: "GET",
+        path: "/v1/activity",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listWorkspaceInvitations",
+        method: "GET",
+        path: "/v1/workspaces/current/invitations",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listWorkspaceMembers",
+        method: "GET",
+        path: "/v1/workspaces/current/members",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listApiKeys",
+        method: "GET",
+        path: "/v1/api-keys",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and includeRevoked, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listAppPasswords",
+        method: "GET",
+        path: "/v1/app-passwords",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (inboxId passes through to mailboxAuth), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listRegions",
+        method: "GET",
+        path: "/v1/regions",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set and static AWS credentials or none (no AWS_RUNTIME_CREDENTIALS), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getCurrentIdentity",
+        method: "GET",
+        path: "/v1/me",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set without MAILGW_API_TOKEN or hosted built-in domain, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getCampaignContentGuide",
+        method: "GET",
+        path: "/v1/campaign-content-guide",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listCampaignTemplates",
+        method: "GET",
+        path: "/v1/templates",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical base64url template cursor, limit 1..=100, archived and publishedOnly (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getCampaignTemplate",
+        method: "GET",
+        path: "/v1/templates/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listNewsletters",
+        method: "GET",
+        path: "/v1/newsletters",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listContactImports",
+        method: "GET",
+        path: "/v1/contact-imports",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listListMembers",
+        method: "GET",
+        path: "/v1/lists/{id}/members",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search or email), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getMetrics",
+        method: "GET",
+        path: "/v1/metrics",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical UTC ISO from/to (1970..=9999), stream, granularity (day, hour, 10m) and include (previous, streams) without region, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listLogs",
+        method: "GET",
+        path: "/v1/logs",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, direction, status, kind, campaignId, UTC ISO from/to (from < to, 1970..=9999) and counts=false (no region, search or counts=true), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -376,6 +529,42 @@ const ANS_GET_TEMPLATE_ASSET: Answering =
     get_answers("/v1/template-assets/:id", "GET /v1/template-assets/:id");
 const ANS_GET_CAMPAIGN_STATE: Answering =
     get_answers("/v1/campaigns/:id/state", "GET /v1/campaigns/:id/state");
+const ANS_GET_BILLING: Answering = get_answers("/v1/billing", "GET /v1/billing");
+const ANS_GET_BILLING_USAGE: Answering = get_answers("/v1/billing/usage", "GET /v1/billing/usage");
+const ANS_LIST_BILLING_LEDGER: Answering =
+    get_answers("/v1/billing/ledger", "GET /v1/billing/ledger");
+const ANS_LIST_BILLING_PAYMENTS: Answering =
+    get_answers("/v1/billing/payments", "GET /v1/billing/payments");
+const ANS_GET_BILLING_PAYMENT: Answering =
+    get_answers("/v1/billing/payments/:id", "GET /v1/billing/payments/:id");
+const ANS_GET_USAGE: Answering = get_answers("/v1/usage", "GET /v1/usage");
+const ANS_LIST_ACTIVITY: Answering = get_answers("/v1/activity", "GET /v1/activity");
+const ANS_LIST_WORKSPACE_INVITATIONS: Answering = get_answers(
+    "/v1/workspaces/current/invitations",
+    "GET /v1/workspaces/current/invitations",
+);
+const ANS_LIST_WORKSPACE_MEMBERS: Answering = get_answers(
+    "/v1/workspaces/current/members",
+    "GET /v1/workspaces/current/members",
+);
+const ANS_LIST_API_KEYS: Answering = get_answers("/v1/api-keys", "GET /v1/api-keys");
+const ANS_LIST_APP_PASSWORDS: Answering = get_answers("/v1/app-passwords", "GET /v1/app-passwords");
+const ANS_LIST_REGIONS: Answering = get_answers("/v1/regions", "GET /v1/regions");
+const ANS_GET_CURRENT_IDENTITY: Answering = get_answers("/v1/me", "GET /v1/me");
+const ANS_GET_CAMPAIGN_CONTENT_GUIDE: Answering = get_answers(
+    "/v1/campaign-content-guide",
+    "GET /v1/campaign-content-guide",
+);
+const ANS_LIST_CAMPAIGN_TEMPLATES: Answering = get_answers("/v1/templates", "GET /v1/templates");
+const ANS_GET_CAMPAIGN_TEMPLATE: Answering =
+    get_answers("/v1/templates/:id", "GET /v1/templates/:id");
+const ANS_LIST_NEWSLETTERS: Answering = get_answers("/v1/newsletters", "GET /v1/newsletters");
+const ANS_LIST_CONTACT_IMPORTS: Answering =
+    get_answers("/v1/contact-imports", "GET /v1/contact-imports");
+const ANS_LIST_LIST_MEMBERS: Answering =
+    get_answers("/v1/lists/:id/members", "GET /v1/lists/:id/members");
+const ANS_GET_METRICS: Answering = get_answers("/v1/metrics", "GET /v1/metrics");
+const ANS_LIST_LOGS: Answering = get_answers("/v1/logs", "GET /v1/logs");
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,9 +646,106 @@ pub(crate) struct TopicsQuery {
     pub archived: bool,
 }
 
-/// A matched canonical R1 read request ready to dispatch once authenticated.
+/// Decoded `[updatedAt, id]` template cursor (`api/src/sending/templates.ts readTemplateCursor`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateCursor {
+    pub at: String,
+    pub id: String,
+}
+
+/// Decoded `at|id` pipe cursor (`api/src/billing/stripe/client.ts listPayments`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PipeCursor {
+    pub at: String,
+    pub id: String,
+}
+
+/// Decoded `[at, direction, id, binding]` log cursor (`api/src/logs/routes.ts readCursor`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogCursor {
+    pub at: String,
+    pub direction: String,
+    pub id: String,
+    pub binding: String,
+}
+
+/// Parsed canonical query for `GET /v1/billing/usage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BillingUsageQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub granularity: String,
+    pub meter: Option<String>,
+}
+
+/// Parsed canonical query for `GET /v1/billing/ledger` (default limit 50).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BillingLedgerQuery {
+    pub cursor: Option<i64>,
+    pub limit: i64,
+}
+
+/// Parsed canonical query for `GET /v1/billing/payments` (default limit 50).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BillingPaymentsQuery {
+    pub cursor: Option<PipeCursor>,
+    pub limit: i64,
+}
+
+/// Parsed canonical query for `GET /v1/api-keys` (default limit 25, includeRevoked true).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApiKeysQuery {
+    pub cursor: Option<String>,
+    pub limit: i64,
+    pub include_revoked: bool,
+}
+
+/// Parsed canonical query for `GET /v1/templates` (no `search`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TemplatesQuery {
+    pub cursor: Option<TemplateCursor>,
+    pub limit: i64,
+    pub archived: bool,
+    pub published_only: bool,
+}
+
+/// Parsed canonical query for `GET /v1/newsletters`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewslettersQuery {
+    pub cursor: Option<BoundCursor>,
+    pub limit: i64,
+}
+
+/// Parsed canonical query for `GET /v1/metrics` (no `region`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetricsQuery {
+    pub from: Option<String>,
+    pub from_ms: Option<i64>,
+    pub to: Option<String>,
+    pub to_ms: Option<i64>,
+    pub stream: Option<String>,
+    pub granularity: String,
+    pub include_previous: bool,
+    pub include_streams: bool,
+}
+
+/// Parsed canonical query for `GET /v1/logs` (no `region`, `search`, or `counts=true`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogsQuery {
+    pub cursor: Option<LogCursor>,
+    pub limit: i64,
+    pub direction: String,
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub campaign_id: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// A matched canonical R1 or R2 read request ready to dispatch once authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
+    // R1 (18)
     ListEmails(EmailListQuery),
     ListEmailEvents {
         id: String,
@@ -493,6 +779,31 @@ pub(crate) enum Target {
     GetSegment(String),
     GetTemplateAsset(String),
     GetCampaignState(String),
+    // R2 (21)
+    GetBilling,
+    GetBillingUsage(BillingUsageQuery),
+    ListBillingLedger(BillingLedgerQuery),
+    ListBillingPayments(BillingPaymentsQuery),
+    GetBillingPayment(String),
+    GetUsage,
+    ListActivity,
+    ListWorkspaceInvitations,
+    ListWorkspaceMembers,
+    ListApiKeys(ApiKeysQuery),
+    ListAppPasswords,
+    ListRegions,
+    GetCurrentIdentity,
+    GetCampaignContentGuide,
+    ListCampaignTemplates(TemplatesQuery),
+    GetCampaignTemplate(String),
+    ListNewsletters(NewslettersQuery),
+    ListContactImports(IdPageQuery),
+    ListListMembers {
+        id: String,
+        query: ContactsQuery,
+    },
+    GetMetrics(MetricsQuery),
+    ListLogs(LogsQuery),
 }
 
 /// Whether a request URI is eligible for `NIGHTMAIL_ORIGIN_MODE=reads` under today's
@@ -504,8 +815,43 @@ pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
 impl Target {
     /// Whether `api/scripts/grant-origin-reads.ts` already grants the restricted read-slot role
     /// every column this route reads (`listEmails` shares `getEmail`'s exact granted tables).
+    /// Must remain strictly `ListEmails` until new column grants are deployed.
     pub(crate) fn reads_slot_eligible(&self) -> bool {
         matches!(self, Self::ListEmails(_))
+    }
+
+    /// Whether the process configuration carries every setting required to answer this route
+    /// without guessing (checked before charging budget or touching Postgres; `false` passes through).
+    pub(crate) fn supported_by(&self, settings: &Owned) -> bool {
+        match self {
+            Self::GetBilling => !settings.multi_tenant || settings.public_url.is_some(),
+            Self::GetUsage => {
+                !settings.multi_tenant
+                    || (settings.live_enabled.is_some()
+                        && settings.aws_fingerprint.is_some()
+                        && settings.daily_headroom_percent.is_some())
+            }
+            Self::ListApiKeys(_)
+            | Self::ListCampaignTemplates(_)
+            | Self::GetCampaignTemplate(_)
+            | Self::ListNewsletters(_) => settings.public_url.is_some(),
+            Self::ListRegions => {
+                settings.public_url.is_some()
+                    && !settings.ses_feedback_url_invalid
+                    && settings.aws_fingerprint.is_some()
+            }
+            Self::GetCurrentIdentity => {
+                settings.public_url.is_some()
+                    && settings.live_enabled.is_some()
+                    && settings.aws_fingerprint.is_some()
+                    && settings.oauth_scope_prefix.is_some()
+                    && !settings.mailgw_enabled
+                    && (!settings.multi_tenant
+                        || (!settings.has_builtin_domain
+                            && settings.daily_headroom_percent.is_some()))
+            }
+            _ => true,
+        }
     }
 
     pub(crate) fn answering(&self) -> &'static Answering {
@@ -528,11 +874,32 @@ impl Target {
             Self::GetSegment(_) => &ANS_GET_SEGMENT,
             Self::GetTemplateAsset(_) => &ANS_GET_TEMPLATE_ASSET,
             Self::GetCampaignState(_) => &ANS_GET_CAMPAIGN_STATE,
+            Self::GetBilling => &ANS_GET_BILLING,
+            Self::GetBillingUsage(_) => &ANS_GET_BILLING_USAGE,
+            Self::ListBillingLedger(_) => &ANS_LIST_BILLING_LEDGER,
+            Self::ListBillingPayments(_) => &ANS_LIST_BILLING_PAYMENTS,
+            Self::GetBillingPayment(_) => &ANS_GET_BILLING_PAYMENT,
+            Self::GetUsage => &ANS_GET_USAGE,
+            Self::ListActivity => &ANS_LIST_ACTIVITY,
+            Self::ListWorkspaceInvitations => &ANS_LIST_WORKSPACE_INVITATIONS,
+            Self::ListWorkspaceMembers => &ANS_LIST_WORKSPACE_MEMBERS,
+            Self::ListApiKeys(_) => &ANS_LIST_API_KEYS,
+            Self::ListAppPasswords => &ANS_LIST_APP_PASSWORDS,
+            Self::ListRegions => &ANS_LIST_REGIONS,
+            Self::GetCurrentIdentity => &ANS_GET_CURRENT_IDENTITY,
+            Self::GetCampaignContentGuide => &ANS_GET_CAMPAIGN_CONTENT_GUIDE,
+            Self::ListCampaignTemplates(_) => &ANS_LIST_CAMPAIGN_TEMPLATES,
+            Self::GetCampaignTemplate(_) => &ANS_GET_CAMPAIGN_TEMPLATE,
+            Self::ListNewsletters(_) => &ANS_LIST_NEWSLETTERS,
+            Self::ListContactImports(_) => &ANS_LIST_CONTACT_IMPORTS,
+            Self::ListListMembers { .. } => &ANS_LIST_LIST_MEMBERS,
+            Self::GetMetrics(_) => &ANS_GET_METRICS,
+            Self::ListLogs(_) => &ANS_LIST_LOGS,
         }
     }
 }
 
-/// Positive grammar matching the 18 canonical R1 read routes; anything else returns `None` and
+/// Positive grammar matching the 39 canonical R1/R2 read routes; anything else returns `None` and
 /// passes through to TypeScript untouched.
 pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
     let segments: Vec<&str> = path.split('/').collect();
@@ -743,6 +1110,310 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
         ["", "v1", "campaigns", id, "state"] if plain_id(id, 120) && query.is_none() => {
             Some(Target::GetCampaignState((*id).to_owned()))
         }
+        ["", "v1", "billing"] if query.is_none() => Some(Target::GetBilling),
+        ["", "v1", "billing", "usage"] => {
+            let mut params = parse_query(query)?;
+            let from = match take_param(&mut params, "from") {
+                Some(raw) => Some(parse_calendar_date(raw)?),
+                None => None,
+            };
+            let to = match take_param(&mut params, "to") {
+                Some(raw) => Some(parse_calendar_date(raw)?),
+                None => None,
+            };
+            let granularity = match take_param(&mut params, "granularity") {
+                Some(raw) if matches!(raw, "hour" | "day" | "month") => raw.to_owned(),
+                Some(_) => return None,
+                None => "day".to_owned(),
+            };
+            let meter = match take_param(&mut params, "meter") {
+                Some(raw)
+                    if matches!(
+                        raw,
+                        "send"
+                            | "receive"
+                            | "omen"
+                            | "decision"
+                            | "storage"
+                            | "byo_send"
+                            | "byo_receive"
+                    ) =>
+                {
+                    Some(raw.to_owned())
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::GetBillingUsage(BillingUsageQuery {
+                    from,
+                    to,
+                    granularity,
+                    meter,
+                }))
+        }
+        ["", "v1", "billing", "ledger"] => {
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => {
+                    if !(1..=19).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    Some(raw.parse::<i64>().ok()?)
+                }
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 50,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListBillingLedger(BillingLedgerQuery {
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "billing", "payments"] => {
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_pipe_cursor(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 50,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListBillingPayments(BillingPaymentsQuery {
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "billing", "payments", id] if plain_id(id, 100) && query.is_none() => {
+            Some(Target::GetBillingPayment((*id).to_owned()))
+        }
+        ["", "v1", "usage"] if query.is_none() => Some(Target::GetUsage),
+        ["", "v1", "activity"] if query.is_none() => Some(Target::ListActivity),
+        ["", "v1", "workspaces", "current", "invitations"] if query.is_none() => {
+            Some(Target::ListWorkspaceInvitations)
+        }
+        ["", "v1", "workspaces", "current", "members"] if query.is_none() => {
+            Some(Target::ListWorkspaceMembers)
+        }
+        ["", "v1", "api-keys"] => {
+            let mut params = parse_query(query)?;
+            let cursor = take_param(&mut params, "cursor").map(str::to_owned);
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let include_revoked = match take_param(&mut params, "includeRevoked") {
+                Some(raw) => parse_bool_str(raw)?,
+                None => true,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListApiKeys(ApiKeysQuery {
+                    cursor,
+                    limit,
+                    include_revoked,
+                }))
+        }
+        ["", "v1", "app-passwords"] if query.is_none() => Some(Target::ListAppPasswords),
+        ["", "v1", "regions"] if query.is_none() => Some(Target::ListRegions),
+        ["", "v1", "me"] if query.is_none() => Some(Target::GetCurrentIdentity),
+        ["", "v1", "campaign-content-guide"] if query.is_none() => {
+            Some(Target::GetCampaignContentGuide)
+        }
+        ["", "v1", "templates"] => {
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_template_cursor(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let archived = match take_param(&mut params, "archived") {
+                Some(raw) => parse_bool_str(raw)?,
+                None => false,
+            };
+            let published_only = match take_param(&mut params, "publishedOnly") {
+                Some(raw) => parse_bool_str(raw)?,
+                None => false,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListCampaignTemplates(TemplatesQuery {
+                    cursor,
+                    limit,
+                    archived,
+                    published_only,
+                }))
+        }
+        ["", "v1", "templates", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetCampaignTemplate((*id).to_owned()))
+        }
+        ["", "v1", "newsletters"] => {
+            let mut params = parse_query(query)?;
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => {
+                    let parsed = decode_bound_cursor(raw)?;
+                    if !is_hex24(&parsed.binding) {
+                        return None;
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListNewsletters(NewslettersQuery { cursor, limit }))
+        }
+        ["", "v1", "contact-imports"] => Some(Target::ListContactImports(parse_id_page(query)?)),
+        ["", "v1", "lists", id, "members"] if plain_id(id, 120) => Some(Target::ListListMembers {
+            id: (*id).to_owned(),
+            query: parse_contacts_query(query)?,
+        }),
+        ["", "v1", "metrics"] => {
+            let mut params = parse_raw_query(query)?;
+            let (from, from_ms) = match take_param(&mut params, "from") {
+                Some(raw) => {
+                    let (text, ms) = decode_uri_iso_utc(raw)?;
+                    (Some(text), Some(ms))
+                }
+                None => (None, None),
+            };
+            let (to, to_ms) = match take_param(&mut params, "to") {
+                Some(raw) => {
+                    let (text, ms) = decode_uri_iso_utc(raw)?;
+                    (Some(text), Some(ms))
+                }
+                None => (None, None),
+            };
+            let stream = match take_param(&mut params, "stream") {
+                Some(raw) if matches!(raw, "transactional" | "marketing") => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let granularity = match take_param(&mut params, "granularity") {
+                Some(raw) if matches!(raw, "day" | "hour" | "10m") => raw.to_owned(),
+                Some(_) => return None,
+                None => "day".to_owned(),
+            };
+            let (mut include_previous, mut include_streams) = (false, false);
+            if let Some(raw) = take_param(&mut params, "include") {
+                let decoded = decode_uri_commas(raw)?;
+                if decoded.is_empty() {
+                    return None;
+                }
+                for part in decoded.split(',') {
+                    match part {
+                        "previous" => include_previous = true,
+                        "streams" => include_streams = true,
+                        _ => return None,
+                    }
+                }
+            }
+            params
+                .is_empty()
+                .then_some(Target::GetMetrics(MetricsQuery {
+                    from,
+                    from_ms,
+                    to,
+                    to_ms,
+                    stream,
+                    granularity,
+                    include_previous,
+                    include_streams,
+                }))
+        }
+        ["", "v1", "logs"] => {
+            let mut params = parse_raw_query(query)?;
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_log_cursor(raw)?),
+                None => None,
+            };
+            let direction = match take_param(&mut params, "direction") {
+                Some(raw) if matches!(raw, "all" | "sent" | "received") => raw.to_owned(),
+                Some(_) => return None,
+                None => "all".to_owned(),
+            };
+            let status = match take_param(&mut params, "status") {
+                Some(raw) if is_valid_log_status(raw) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let kind = match take_param(&mut params, "kind") {
+                Some(raw) if matches!(raw, "transactional" | "marketing") => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let campaign_id = match take_param(&mut params, "campaignId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let (from, from_ms) = match take_param(&mut params, "from") {
+                Some(raw) => {
+                    let (text, ms) = decode_uri_iso_utc(raw)?;
+                    (Some(text), Some(ms))
+                }
+                None => (None, None),
+            };
+            let (to, to_ms) = match take_param(&mut params, "to") {
+                Some(raw) => {
+                    let (text, ms) = decode_uri_iso_utc(raw)?;
+                    (Some(text), Some(ms))
+                }
+                None => (None, None),
+            };
+            if let Some(raw) = take_param(&mut params, "counts")
+                && raw != "false"
+            {
+                return None;
+            }
+            if !params.is_empty() {
+                return None;
+            }
+            // Mirror LogQuery Zod refinements (invalid combinations pass through to TS for exact 422).
+            if let (Some(f), Some(t)) = (from_ms, to_ms)
+                && f >= t
+            {
+                return None;
+            }
+            let only_received = matches!(status.as_deref(), Some("received" | "spam"));
+            if direction == "received"
+                && ((status.is_some() && !only_received) || kind.is_some() || campaign_id.is_some())
+            {
+                return None;
+            }
+            if only_received && (direction == "sent" || kind.is_some() || campaign_id.is_some()) {
+                return None;
+            }
+            Some(Target::ListLogs(LogsQuery {
+                cursor,
+                limit,
+                direction,
+                status,
+                kind,
+                campaign_id,
+                from,
+                to,
+            }))
+        }
         _ => None,
     }
 }
@@ -804,6 +1475,61 @@ pub(crate) async fn execute(
         }
         Target::GetCampaignState(id) => {
             audience_campaigns::get_campaign_state(db, settings, key_hash, &id).await
+        }
+        Target::GetBilling => billing_usage::get_billing(db, settings, key_hash).await,
+        Target::GetBillingUsage(query) => {
+            billing_usage::get_billing_usage(db, settings, key_hash, &query).await
+        }
+        Target::ListBillingLedger(query) => {
+            billing_usage::list_billing_ledger(db, settings, key_hash, &query).await
+        }
+        Target::ListBillingPayments(query) => {
+            billing_usage::list_billing_payments(db, settings, key_hash, &query).await
+        }
+        Target::GetBillingPayment(id) => {
+            billing_usage::get_billing_payment(db, settings, key_hash, &id).await
+        }
+        Target::GetUsage => billing_usage::get_usage(db, settings, key_hash).await,
+        Target::ListActivity => workspace_identity::list_activity(db, settings, key_hash).await,
+        Target::ListWorkspaceInvitations => {
+            workspace_identity::list_workspace_invitations(db, settings, key_hash).await
+        }
+        Target::ListWorkspaceMembers => {
+            workspace_identity::list_workspace_members(db, settings, key_hash).await
+        }
+        Target::ListApiKeys(query) => {
+            workspace_identity::list_api_keys(db, settings, key_hash, &query).await
+        }
+        Target::ListAppPasswords => {
+            workspace_identity::list_app_passwords(db, settings, key_hash).await
+        }
+        Target::ListRegions => workspace_identity::list_regions(db, settings, key_hash).await,
+        Target::GetCurrentIdentity => {
+            workspace_identity::get_current_identity(db, settings, key_hash).await
+        }
+        Target::GetCampaignContentGuide => {
+            content_analytics::get_campaign_content_guide(db, settings, key_hash).await
+        }
+        Target::ListCampaignTemplates(query) => {
+            content_analytics::list_campaign_templates(db, settings, key_hash, &query).await
+        }
+        Target::GetCampaignTemplate(id) => {
+            content_analytics::get_campaign_template(db, settings, key_hash, &id).await
+        }
+        Target::ListNewsletters(query) => {
+            content_analytics::list_newsletters(db, settings, key_hash, &query).await
+        }
+        Target::ListContactImports(query) => {
+            content_analytics::list_contact_imports(db, settings, key_hash, &query).await
+        }
+        Target::ListListMembers { id, query } => {
+            content_analytics::list_list_members(db, settings, key_hash, &id, &query).await
+        }
+        Target::GetMetrics(query) => {
+            content_analytics::get_metrics(db, settings, key_hash, &query).await
+        }
+        Target::ListLogs(query) => {
+            content_analytics::list_logs(db, settings, key_hash, &query).await
         }
     }
 }
@@ -1121,6 +1847,51 @@ pub(crate) fn build_bounded_page_json(
     Some(out)
 }
 
+/// `api/src/core/http.ts isoTime` over either Postgres (` `) or ISO-8601 (`T`, `Z` / `±HH[:MM]`) text.
+pub(crate) fn iso_any(text: &str) -> Result<String, Failure> {
+    clock::ms_from_iso(text)
+        .and_then(clock::iso)
+        .ok_or_else(Failure::internal)
+}
+
+pub(crate) fn iso_any_opt(text: Option<&str>) -> Result<Option<String>, Failure> {
+    text.map(iso_any).transpose()
+}
+
+/// ECMAScript `encodeURIComponent` (leaves `A-Za-z0-9-_.!~*'()` unescaped; UTF-8 bytes `%XX`).
+pub(crate) fn encode_uri_component(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+        {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+/// Prefix of `canonical({ environment: 'live', filters, resource, workspaceId })`
+/// up to (not including) the JSON-encoded `workspaceId` and closing `}`.
+pub(crate) fn resource_page_binding_prefix(
+    resource: &str,
+    filters: &BTreeMap<&str, &str>,
+) -> String {
+    let filters_json = serde_json::to_string(filters).unwrap_or_else(|_| "{}".to_owned());
+    let resource_json = serde_json::to_string(resource).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        r#"{{"environment":"live","filters":{filters_json},"resource":{resource_json},"workspaceId":"#
+    )
+}
+
 /// Prefix of `canonical({ environment: 'live', filters, resource: 'emails', workspaceId })`
 /// up to (not including) the JSON-encoded `workspaceId` and closing `}`.
 pub(crate) fn email_page_binding_prefix(
@@ -1138,8 +1909,88 @@ pub(crate) fn email_page_binding_prefix(
     if let Some(v) = status {
         filters.insert("status", v);
     }
-    let filters_json = serde_json::to_string(&filters).unwrap_or_else(|_| "{}".to_owned());
-    format!(r#"{{"environment":"live","filters":{filters_json},"resource":"emails","workspaceId":"#)
+    resource_page_binding_prefix("emails", &filters)
+}
+
+/// `api/src/sending/templates.ts templateCursor`.
+pub(crate) fn encode_template_cursor(updated_at: &str, id: &str) -> Option<String> {
+    let json = serde_json::to_string(&(updated_at, id)).ok()?;
+    Some(base64url_encode(json.as_bytes()))
+}
+
+/// Strict canonical subset of `api/src/sending/templates.ts readTemplateCursor`.
+pub(crate) fn decode_template_cursor(raw: &str) -> Option<TemplateCursor> {
+    if raw.is_empty() || raw.len() > 200 {
+        return None;
+    }
+    let bytes = base64url_decode_strict(raw)?;
+    let (at, id): (String, String) = serde_json::from_slice(&bytes).ok()?;
+    let id_len = id.encode_utf16().count();
+    if id_len == 0 || id_len > 120 || id.contains('\0') || !is_valid_timestamp(&at, true) {
+        return None;
+    }
+    Some(TemplateCursor { at, id })
+}
+
+/// `api/src/billing/stripe/client.ts listPayments` cursor (`base64url(at_text + "|" + id)`).
+pub(crate) fn encode_pipe_cursor(at_text: &str, id: &str) -> String {
+    encode_audit_cursor(at_text, id)
+}
+
+/// Strict canonical subset of `api/src/billing/stripe/client.ts listPayments` cursor decode.
+pub(crate) fn decode_pipe_cursor(raw: &str) -> Option<PipeCursor> {
+    if raw.is_empty() || raw.len() > 200 {
+        return None;
+    }
+    let bytes = base64url_decode_strict(raw)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let (at, id) = text.split_once('|')?;
+    if id.contains('|') || !plain_id(id, 100) || !is_valid_timestamp(at, true) {
+        return None;
+    }
+    Some(PipeCursor {
+        at: at.to_owned(),
+        id: id.to_owned(),
+    })
+}
+
+/// `api/src/logs/routes.ts` cursor (`base64url(JSON.stringify([at, direction, id, binding]))`).
+pub(crate) fn encode_log_cursor(
+    at: &str,
+    direction: &str,
+    id: &str,
+    binding: &str,
+) -> Option<String> {
+    let json = serde_json::to_string(&(at, direction, id, binding)).ok()?;
+    Some(base64url_encode(json.as_bytes()))
+}
+
+/// Strict canonical subset of `api/src/logs/routes.ts readCursor`.
+pub(crate) fn decode_log_cursor(raw: &str) -> Option<LogCursor> {
+    if raw.is_empty() || raw.len() > 200 {
+        return None;
+    }
+    let bytes = base64url_decode_strict(raw)?;
+    let (at, direction, id, binding): (String, String, String, String) =
+        serde_json::from_slice(&bytes).ok()?;
+    if !matches!(direction.as_str(), "sent" | "received") {
+        return None;
+    }
+    if id.is_empty()
+        || id.encode_utf16().count() > 120
+        || id.contains('\0')
+        || !at.ends_with('Z')
+        || !is_valid_timestamp(&at, false)
+        || !is_hex24(&binding)
+    {
+        return None;
+    }
+    Some(LogCursor {
+        at,
+        direction,
+        id,
+        binding,
+    })
 }
 
 /// `api/src/sending/schemas.ts pageBinding(a, 'emails', filters)` (24 lowercase hex chars).
@@ -1448,6 +2299,137 @@ fn take_param<'a>(params: &mut Vec<(&'a str, &'a str)>, name: &str) -> Option<&'
     Some(params.swap_remove(pos).1)
 }
 
+fn is_hex24(value: &str) -> bool {
+    value.len() == 24
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_log_status(value: &str) -> bool {
+    is_valid_email_status(value) || matches!(value, "received" | "spam")
+}
+
+/// Splits a non-empty query string into unique `(key, raw_value)` pairs without percent-decoding values.
+fn parse_raw_query(query: Option<&str>) -> Option<Vec<(&str, &str)>> {
+    let Some(raw) = query else {
+        return Some(Vec::new());
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for part in raw.split('&') {
+        let (key, value) = part.split_once('=')?;
+        if !plain_id(key, 40) || value.is_empty() || value.len() > 240 {
+            return None;
+        }
+        if pairs.iter().any(|(existing, _)| *existing == key) {
+            return None;
+        }
+        pairs.push((key, value));
+    }
+    Some(pairs)
+}
+
+/// Parses a `YYYY-MM-DD` date in `1970..=9999` with strict calendar-day validation.
+fn parse_calendar_date(raw: &str) -> Option<String> {
+    let days = clock::days_from_date(raw)?;
+    (days >= 0).then(|| raw.to_owned())
+}
+
+/// Parses a canonical UTC ISO-8601 datetime (`YYYY-MM-DDTHH:MM:SS(.f{1,6})?Z`, year `1970..=9999`),
+/// allowing raw `:` or `%3A`/`%3a` and rejecting any other percent-escape, space, or offset.
+fn decode_uri_iso_utc(raw: &str) -> Option<(String, i64)> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = *bytes.get(i + 1)?;
+            let h2 = *bytes.get(i + 2)?;
+            if h1 == b'3' && matches!(h2, b'A' | b'a') {
+                out.push(':');
+                i += 3;
+                continue;
+            }
+            return None;
+        }
+        let b = bytes[i];
+        if !(b.is_ascii_digit() || matches!(b, b'-' | b'T' | b':' | b'.' | b'Z')) {
+            return None;
+        }
+        out.push(char::from(b));
+        i += 1;
+    }
+    if out.len() > 40 || !out.ends_with('Z') || !is_valid_timestamp(&out, false) {
+        return None;
+    }
+    let ms = clock::ms_from_iso(&out)?;
+    (ms >= 0).then_some((out, ms))
+}
+
+/// Decodes an ASCII comma-separated token list allowing raw `,` or `%2C`/`%2c`.
+fn decode_uri_commas(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() > 120 {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = *bytes.get(i + 1)?;
+            let h2 = *bytes.get(i + 2)?;
+            if h1 == b'2' && matches!(h2, b'C' | b'c') {
+                out.push(',');
+                i += 3;
+                continue;
+            }
+            return None;
+        }
+        let b = bytes[i];
+        if !(b.is_ascii_lowercase() || b == b',') {
+            return None;
+        }
+        out.push(char::from(b));
+        i += 1;
+    }
+    Some(out)
+}
+
+fn parse_contacts_query(query: Option<&str>) -> Option<ContactsQuery> {
+    let mut params = parse_query(query)?;
+    let cursor = take_param(&mut params, "cursor").map(str::to_owned);
+    let limit = match take_param(&mut params, "limit") {
+        Some(raw) => parse_limit(raw)?,
+        None => 25,
+    };
+    let consent = match take_param(&mut params, "consent") {
+        Some(raw) if matches!(raw, "unknown" | "subscribed" | "unsubscribed") => {
+            Some(raw.to_owned())
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    let suppressed = match take_param(&mut params, "suppressed") {
+        Some(raw) => Some(parse_bool_str(raw)?),
+        None => None,
+    };
+    let risky = match take_param(&mut params, "risky") {
+        Some("true") => true,
+        Some(_) => return None,
+        None => false,
+    };
+    params.is_empty().then_some(ContactsQuery {
+        cursor,
+        limit,
+        consent,
+        suppressed,
+        risky,
+    })
+}
+
 fn parse_id_page(query: Option<&str>) -> Option<IdPageQuery> {
     let mut params = parse_query(query)?;
     let cursor = take_param(&mut params, "cursor").map(str::to_owned);
@@ -1708,6 +2690,27 @@ mod tests {
             "/v1/segments/seg_1",
             "/v1/template-assets/tasset_1",
             "/v1/campaigns/cmp_1/state",
+            "/v1/billing",
+            "/v1/billing/usage",
+            "/v1/billing/ledger",
+            "/v1/billing/payments",
+            "/v1/billing/payments/bpa_1",
+            "/v1/usage",
+            "/v1/activity",
+            "/v1/workspaces/current/invitations",
+            "/v1/workspaces/current/members",
+            "/v1/api-keys",
+            "/v1/app-passwords",
+            "/v1/regions",
+            "/v1/me",
+            "/v1/campaign-content-guide",
+            "/v1/templates",
+            "/v1/templates/tpl_1",
+            "/v1/newsletters",
+            "/v1/contact-imports",
+            "/v1/lists/lst_1/members",
+            "/v1/metrics",
+            "/v1/logs",
         ] {
             assert!(!is_reads_slot_target(ungranted, None), "{ungranted}");
         }
@@ -1715,7 +2718,7 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 18);
+        assert_eq!(ROUTES.len(), 39);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -1744,5 +2747,113 @@ mod tests {
         );
         assert!(stmt.sql.contains("LEFT JOIN LATERAL"));
         assert!(stmt.sql.contains(") payload ON true"));
+    }
+
+    #[test]
+    fn r2_cursors_queries_and_content_guide_sync() {
+        let tpl = encode_template_cursor("2026-12-18 14:30:00.5+00", "tpl_1").unwrap();
+        assert_eq!(
+            decode_template_cursor(&tpl),
+            Some(TemplateCursor {
+                at: "2026-12-18 14:30:00.5+00".into(),
+                id: "tpl_1".into(),
+            })
+        );
+        let pipe = encode_pipe_cursor("2026-12-18 14:30:00+00", "bpa_1");
+        assert_eq!(
+            decode_pipe_cursor(&pipe),
+            Some(PipeCursor {
+                at: "2026-12-18 14:30:00+00".into(),
+                id: "bpa_1".into(),
+            })
+        );
+        let bind = "0123456789abcdef01234567";
+        let logc = encode_log_cursor("2026-12-18T14:30:00.123456Z", "sent", "em_1", bind).unwrap();
+        assert_eq!(
+            decode_log_cursor(&logc),
+            Some(LogCursor {
+                at: "2026-12-18T14:30:00.123456Z".into(),
+                direction: "sent".into(),
+                id: "em_1".into(),
+                binding: bind.into(),
+            })
+        );
+        assert_eq!(
+            encode_uri_component("a/b c_1-2.~!'()*"),
+            "a%2Fb%20c_1-2.~!'()*"
+        );
+        assert!(match_route("/v1/billing/ledger", Some("cursor=9223372036854775807")).is_some());
+        assert!(match_route("/v1/billing/ledger", Some("cursor=9223372036854775808")).is_none());
+        assert!(match_route("/v1/billing/payments/bpa_1", None).is_some());
+        assert!(match_route(&format!("/v1/billing/payments/{}", "a".repeat(101)), None).is_none());
+        assert!(match_route("/v1/app-passwords", Some("inboxId=mbx_1")).is_none());
+        assert!(match_route("/v1/app-passwords", None).is_some());
+        assert!(match_route(
+            "/v1/metrics",
+            Some("from=2026-12-01T00%3A00%3A00Z&to=2026-12-18T00:00:00.000Z&include=previous%2Cstreams")
+        ).is_some());
+        assert!(match_route("/v1/metrics", Some("region=us-east-1")).is_none());
+        assert!(match_route("/v1/logs", Some("counts=true")).is_none());
+        assert!(match_route("/v1/logs", Some("counts=false&direction=sent")).is_some());
+        assert!(match_route("/v1/logs", Some("direction=sent&status=received")).is_none());
+        assert!(
+            match_route(
+                "/v1/logs",
+                Some("from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z")
+            )
+            .is_none()
+        );
+        assert!(
+            match_route(
+                "/v1/lists/lst_1/members",
+                Some("consent=subscribed&risky=true")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/lists/lst_1/members", Some("search=ada")).is_none());
+
+        // Verify embedded campaign_content_guide.md stays aligned with api/src/campaigns/blocks.ts.
+        let embedded = include_str!("campaign_content_guide.md");
+        let blocks = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../api/src/campaigns/blocks.ts"
+        ))
+        .unwrap();
+        let marker = "export const CAMPAIGN_CONTENT_GUIDE = `";
+        let start = blocks.find(marker).unwrap() + marker.len();
+        let bytes = blocks.as_bytes();
+        let mut i = start;
+        let mut raw = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                match bytes[i] {
+                    b'n' => raw.push('\n'),
+                    b't' => raw.push('\t'),
+                    b'`' => raw.push('`'),
+                    b'\\' => raw.push('\\'),
+                    b'$' => raw.push('$'),
+                    other => raw.push(char::from(other)),
+                }
+                i += 1;
+            } else if bytes[i] == b'`' {
+                break;
+            } else {
+                let ch = blocks[i..].chars().next().unwrap();
+                raw.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        let expected = raw
+            .replace("${productName}", "Nightmail")
+            .replace(
+                "${SEND_LIMITS.screen.campaignBytes.toLocaleString('en-US')}",
+                "131,072",
+            )
+            .replace("${linkDomain}", "links.nightmailedge.com");
+        assert_eq!(
+            embedded, expected,
+            "campaign_content_guide.md is out of sync with api/src/campaigns/blocks.ts"
+        );
     }
 }

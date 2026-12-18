@@ -31,6 +31,32 @@ pub struct Owned {
     pub allowed_subjects: Vec<String>,
     /// NIGHTMAIL_RS_SENDS=self-hosted-simulated: this server answers the sends it owns (routes.rs).
     pub sends: bool,
+    /// PUBLIC_URL normalized to its canonical origin (no trailing slash, default port stripped),
+    /// or `None` when absent/empty/invalid (routes needing it pass through to TypeScript).
+    pub public_url: Option<String>,
+    /// SES_FEEDBACK_URL when set to a valid `http(s)://` URL of at most 2048 bytes.
+    pub ses_feedback_url: Option<String>,
+    /// True when SES_FEEDBACK_URL is set to a non-empty value outside that shape.
+    pub ses_feedback_url_invalid: bool,
+    /// ENABLE_LIVE_SES: `Some(false)` when absent or `"false"`, `Some(true)` for `"true"`, else `None`.
+    pub live_enabled: Option<bool>,
+    /// Whether both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are non-empty (without AWS_RUNTIME_CREDENTIALS).
+    pub aws_configured: bool,
+    /// SHA-256 hex digest of `JSON.stringify([id, secret, sessionToken])` or `"null"` (raw secrets are never retained).
+    /// `None` when AWS_RUNTIME_CREDENTIALS is set or an AWS variable is non-UTF-8.
+    pub aws_fingerprint: Option<String>,
+    /// DISPATCH_DAILY_HEADROOM_PERCENT as a decimal string in `0..=100` (default `"10"`), or `None` if empty/invalid.
+    pub daily_headroom_percent: Option<String>,
+    /// OAUTH_SCOPE_PREFIX: `"bane"` (default) or `"nightmail"`, or `None` if invalid.
+    pub oauth_scope_prefix: Option<&'static str>,
+    /// DASHBOARD_ANALYTICS == `"on"`.
+    pub dashboard_analytics: bool,
+    /// True when MAILGW_API_TOKEN is set and non-empty (`getCurrentIdentity` passes through).
+    pub mailgw_enabled: bool,
+    /// NIGHTMAIL_FLOWS == `"on"` (hosted only).
+    pub flows: bool,
+    /// True when NIGHTMAIL_BUILTIN_DOMAIN (or legacy alias) is set and non-empty.
+    pub has_builtin_domain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +229,49 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         };
         apply_statement_timeout(&mut connection.postgres, timeout);
     }
+    let public_url = soft_text(&env, "PUBLIC_URL").and_then(|value| parse_public_url(&value));
+    let (ses_feedback_url, ses_feedback_url_invalid) = match env("SES_FEEDBACK_URL") {
+        None => (None, false),
+        Some(raw) => match raw.into_string() {
+            Ok(value) if value.is_empty() => (None, false),
+            Ok(value) if is_http_url(&value, 2048) => (Some(value), false),
+            _ => (None, true),
+        },
+    };
+    let live_enabled = match env("ENABLE_LIVE_SES") {
+        None => Some(false),
+        Some(raw) => match raw.to_str() {
+            Some("false") => Some(false),
+            Some("true") => Some(true),
+            _ => None,
+        },
+    };
+    let (aws_configured, aws_fingerprint) = aws_settings(&env);
+    let daily_headroom_percent = match env("DISPATCH_DAILY_HEADROOM_PERCENT") {
+        None => Some("10".to_owned()),
+        Some(raw) => raw.to_str().and_then(parse_headroom_percent),
+    };
+    let oauth_scope_prefix = match env("OAUTH_SCOPE_PREFIX") {
+        None => Some("bane"),
+        Some(raw) => match raw.to_str() {
+            Some("bane") => Some("bane"),
+            Some("nightmail") => Some("nightmail"),
+            _ => None,
+        },
+    };
+    let dashboard_analytics = soft_text(&env, "DASHBOARD_ANALYTICS").as_deref() == Some("on");
+    let mailgw_enabled = env("MAILGW_API_TOKEN").is_some_and(|value| !value.is_empty());
+    let flows = multi_tenant
+        && first_env(&env, &["NIGHTMAIL_FLOWS", "BANE_FLOWS", "MX_FLOWS"]).as_deref() == Some("on");
+    let has_builtin_domain = first_env(
+        &env,
+        &[
+            "NIGHTMAIL_BUILTIN_DOMAIN",
+            "BANE_BUILTIN_DOMAIN",
+            "MX_BUILTIN_DOMAIN",
+        ],
+    )
+    .is_some_and(|value| !value.is_empty());
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -211,7 +280,160 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         senders,
         allowed_subjects,
         sends,
+        public_url,
+        ses_feedback_url,
+        ses_feedback_url_invalid,
+        live_enabled,
+        aws_configured,
+        aws_fingerprint,
+        daily_headroom_percent,
+        oauth_scope_prefix,
+        dashboard_analytics,
+        mailgw_enabled,
+        flows,
+        has_builtin_domain,
     }))
+}
+
+fn soft_text(env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<String> {
+    env(name)?.into_string().ok()
+}
+
+fn first_env(env: &impl Fn(&str) -> Option<OsString>, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(value) = env(name) {
+            return value.into_string().ok();
+        }
+    }
+    None
+}
+
+fn aws_settings(env: &impl Fn(&str) -> Option<OsString>) -> (bool, Option<String>) {
+    if env("AWS_RUNTIME_CREDENTIALS").is_some_and(|value| !value.is_empty()) {
+        return (false, None);
+    }
+    let opt = |name: &str| -> Result<Option<String>, ()> {
+        match env(name) {
+            None => Ok(None),
+            Some(raw) => match raw.into_string() {
+                Ok(value) if value.is_empty() => Ok(None),
+                Ok(value) => Ok(Some(value)),
+                Err(_) => Err(()),
+            },
+        }
+    };
+    let (Ok(id), Ok(secret), Ok(token)) = (
+        opt("AWS_ACCESS_KEY_ID"),
+        opt("AWS_SECRET_ACCESS_KEY"),
+        opt("AWS_SESSION_TOKEN"),
+    ) else {
+        return (false, None);
+    };
+    match (id, secret) {
+        (Some(id), Some(secret)) => {
+            let Ok(payload) = serde_json::to_string(&(&id, &secret, token.as_deref())) else {
+                return (false, None);
+            };
+            (true, Some(crate::auth::digest(&payload)))
+        }
+        _ => (false, Some(crate::auth::digest("null"))),
+    }
+}
+
+/// Normalizes `PUBLIC_URL` to `new URL(v).origin` matching `api/src/config.ts:512-513`.
+/// Returns `None` for any non-canonical, non-ASCII, or unsupported origin so callers pass through.
+fn parse_public_url(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw.bytes().any(|b| {
+            b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'@' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
+    let (scheme, rest, default_port) = if raw.len() > 8 && raw[..8].eq_ignore_ascii_case("https://")
+    {
+        ("https", &raw[8..], 443u16)
+    } else if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        ("http", &raw[7..], 80u16)
+    } else {
+        return None;
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port_str)) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower
+        .split('.')
+        .all(|label| label.bytes().all(|b| b.is_ascii_digit()))
+        && (host_lower
+            .split('.')
+            .any(|label| label.len() > 1 && label.starts_with('0'))
+            || host_lower.parse::<std::net::Ipv4Addr>().is_err())
+    {
+        return None;
+    }
+    if scheme == "http" && host_lower != "localhost" && host_lower != "127.0.0.1" {
+        return None;
+    }
+    match port {
+        Some(p) if p != default_port => Some(format!("{scheme}://{host_lower}:{p}")),
+        _ => Some(format!("{scheme}://{host_lower}")),
+    }
+}
+
+fn is_http_url(raw: &str, max_len: usize) -> bool {
+    if raw.is_empty()
+        || raw.len() > max_len
+        || !raw.is_ascii()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    raw.parse::<Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("https" | "http"))
+            && uri.host().is_some_and(|host| !host.is_empty())
+    })
+}
+
+fn parse_headroom_percent(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || trimmed.bytes().filter(|&b| b == b'.').count() > 1
+        || trimmed == "."
+    {
+        return None;
+    }
+    let value: f64 = trimmed.parse().ok()?;
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then(|| trimmed.to_owned())
 }
 
 const SENDS: &str = "NIGHTMAIL_RS_SENDS";
@@ -926,5 +1148,71 @@ mod tests {
             opts(&[UPSTREAM, ("DATABASE_URL", "postgres://localhost:6432/db")]),
             None
         );
+    }
+
+    #[test]
+    fn r2_public_url_and_optional_settings_soft_parse() {
+        for (raw, expected) in [
+            ("https://nightmail.dev", Some("https://nightmail.dev")),
+            ("https://NightMail.DEV/", Some("https://nightmail.dev")),
+            ("https://nightmail.dev:443", Some("https://nightmail.dev")),
+            (
+                "https://nightmail.dev:8443/",
+                Some("https://nightmail.dev:8443"),
+            ),
+            ("http://127.0.0.1:8787", Some("http://127.0.0.1:8787")),
+            ("http://localhost:80/", Some("http://localhost")),
+            ("http://example.com", None),
+            ("https://user@nightmail.dev", None),
+            ("https://nightmail.dev/path", None),
+            ("https://nightmail.dev?a=1", None),
+            ("https://nightmail.dev#x", None),
+            ("https://0192.0.2.1", None),
+            ("", None),
+            ("true", None),
+        ] {
+            assert_eq!(parse_public_url(raw).as_deref(), expected, "{raw:?}");
+        }
+        let owned = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("PUBLIC_URL", "https://mail.example/"),
+            ("AWS_ACCESS_KEY_ID", "AKIA"),
+            ("AWS_SECRET_ACCESS_KEY", "SECRET"),
+            ("ENABLE_LIVE_SES", "true"),
+            ("DISPATCH_DAILY_HEADROOM_PERCENT", "12.5"),
+            ("OAUTH_SCOPE_PREFIX", "nightmail"),
+            ("DASHBOARD_ANALYTICS", "on"),
+            ("MULTI_TENANT", "true"),
+            ("NIGHTMAIL_FLOWS", "on"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert_eq!(owned.public_url.as_deref(), Some("https://mail.example"));
+        assert!(owned.aws_configured);
+        assert_eq!(owned.live_enabled, Some(true));
+        assert_eq!(owned.daily_headroom_percent.as_deref(), Some("12.5"));
+        assert_eq!(owned.oauth_scope_prefix, Some("nightmail"));
+        assert!(owned.dashboard_analytics);
+        assert!(owned.flows);
+        assert_eq!(
+            owned.aws_fingerprint.as_deref(),
+            Some(crate::auth::digest(r#"["AKIA","SECRET",null]"#).as_str())
+        );
+        // Raw AWS secret must never appear in Debug output.
+        assert!(!format!("{owned:?}").contains("SECRET"));
+        // Runtime credentials disable static fingerprint so routes pass through.
+        let runtime_creds = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("AWS_RUNTIME_CREDENTIALS", "1"),
+            ("AWS_ACCESS_KEY_ID", "AKIA"),
+            ("AWS_SECRET_ACCESS_KEY", "SECRET"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert_eq!(runtime_creds.aws_fingerprint, None);
     }
 }

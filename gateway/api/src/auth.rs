@@ -7,7 +7,8 @@ use crate::clock;
 use crate::emails::Found;
 use crate::respond::{
     CONFIGURATION_WRITE, CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, Details,
-    Failure, Required, SEND_EMAIL_ON, SENT_MAIL_READ,
+    Failure, PERSON_ADMIN, RECEIVED_MAIL_READ, RECEIVED_MAIL_READ_WORKSPACE, Required,
+    SEND_EMAIL_ON, SENT_MAIL_READ,
 };
 
 /// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
@@ -164,15 +165,52 @@ pub fn may_read(key: &KeyRow) -> Result<(), Failure> {
     require_read(key, &SENT_MAIL_READ)
 }
 
+/// Mirrors `api/src/core/errors.ts denied()`'s trailing `" Needs ..."` sentence (omitted when `permission` is `None`).
+fn needs_suffix(required: &Required) -> String {
+    let Some(permission) = required.permission else {
+        return String::new();
+    };
+    let label = permission_label(permission);
+    let level = match required.level {
+        Some(lvl) if lvl != "on" => format!(": {lvl}"),
+        _ => String::new(),
+    };
+    let scope = match required.scope {
+        Some("workspace") => " on the whole workspace".to_owned(),
+        Some("allAddresses") => " on every address".to_owned(),
+        Some(other) => match other.split_once(':') {
+            Some((_, rest)) => format!(" for {rest}"),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    format!(" Needs {label}{level}{scope}.")
+}
+
 /// Refuses a key that lacks `read` (or `manage`) for `required` (api/src/core/access.ts actor + missingPermission).
 pub fn require_read(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
     if key.manages() || key.may("read") {
         return Ok(());
     }
-    let label = permission_label(required.permission);
     let message = format!(
-        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}. Needs {label}: read.",
-        limits(key)
+        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+    failure.required = Some(required);
+    Err(failure)
+}
+
+/// Refuses a key that lacks `manage` for `required` (api/src/core/access.ts actor(c, 'manage') + missingPermission).
+pub fn require_manage(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
+    if key.manages() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Make it Full access in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
     );
     let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
     failure.required = Some(required);
@@ -180,7 +218,7 @@ pub fn require_read(key: &KeyRow, required: &'static Required) -> Result<(), Fai
 }
 
 /// Refuses a sender-domain-restricted key on a workspace-wide route (api/src/app.ts unrestrictedRoute middleware).
-/// Call BEFORE `require_read`, matching the middleware ordering in api/src/app.ts:465-469.
+/// Call BEFORE `require_read` / `require_manage`, matching the middleware ordering in api/src/app.ts:465-469.
 pub fn require_unrestricted(
     key: &KeyRow,
     area: &str,
@@ -189,14 +227,75 @@ pub fn require_unrestricted(
     if key.domains.is_empty() {
         return Ok(());
     }
-    let label = permission_label(required.permission);
     let message = format!(
-        "{} {area} a full-access key: {FULL_ACCESS_KEY}. Needs {label}: {} on the whole workspace.",
+        "{} {area} a full-access key: {FULL_ACCESS_KEY}.{}",
         limits(key),
-        required.level
+        needs_suffix(required)
     );
     let mut failure = Failure::new(StatusCode::FORBIDDEN, "UNRESTRICTED_KEY_REQUIRED", message);
     failure.required = Some(required);
+    Err(failure)
+}
+
+/// Refuses an agent-setup key on `/v1/billing*` (api/src/core/access.ts agentSetupRefusal).
+/// Call AFTER `require_unrestricted` and BEFORE `!multi_tenant` / `require_read` / `require_manage`.
+pub fn require_not_agent_setup_billing(key: &KeyRow) -> Result<(), Failure> {
+    if !key.agent_setup {
+        return Ok(());
+    }
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        "A key an agent received at setup can't read or change billing. An owner or admin does that in the dashboard (Settings → Billing).",
+    );
+    failure.required = Some(&PERSON_ADMIN);
+    Err(failure)
+}
+
+/// Refusal for API keys on `/v1/activity`, `/v1/workspaces/current/members` and `/v1/workspaces/current/invitations`
+/// (`api/src/core/access.ts memberAdminRefusal`).
+pub fn dashboard_auth_required() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "DASHBOARD_AUTH_REQUIRED",
+        "Members, invitations and Activity are for an owner or admin in person: a signed-in dashboard session or their own MCP sign-in. API keys and agent tokens cannot.",
+    );
+    failure.required = Some(&PERSON_ADMIN);
+    failure
+}
+
+/// Refuses an unrestricted API key without `manage` on `GET /v1/app-passwords`
+/// (`api/src/mailbox/inboxes/passwords.ts managerRequired` + `fullAccessRefusal`).
+/// Call AFTER `require_unrestricted`.
+pub fn require_app_password_manager(key: &KeyRow, key_id: &str) -> Result<(), Failure> {
+    if key.manages() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Mail client passwords need Full access: make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/{key_id} with {{\"permissions\":[\"read\",\"send\",\"manage\"]}}. Until then this key gets the same answer.{}",
+        limits(key),
+        needs_suffix(&CONFIGURATION_WRITE_WORKSPACE)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+    failure.required = Some(&CONFIGURATION_WRITE_WORKSPACE);
+    Err(failure)
+}
+
+/// Refuses an API key that cannot read received mail on `GET /v1/logs` when `direction=received` or
+/// `status` is `received`/`spam` (`api/src/logs/routes.ts logAccess`). Call AFTER `require_read`.
+pub fn require_received_mail(key: &KeyRow) -> Result<(), Failure> {
+    if key.domains.is_empty() && key.manages() {
+        return Ok(());
+    }
+    if !key.domains.is_empty() {
+        return require_unrestricted(key, "Received mail needs", &RECEIVED_MAIL_READ_WORKSPACE);
+    }
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "ADMIN_REQUIRED",
+        "Received mail requires a dashboard session or a manage credential. Needs Received mail: read.",
+    );
+    failure.required = Some(&RECEIVED_MAIL_READ);
     Err(failure)
 }
 
@@ -545,5 +644,44 @@ pub(crate) mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn r2_refusal_helpers_match_ts_wording() {
+        use crate::respond::PERSON_ADMIN_WORKSPACE;
+        let scoped = key(&["send"], &["acme.com"]);
+        let b_scope =
+            require_unrestricted(&scoped, "Billing needs", &PERSON_ADMIN_WORKSPACE).unwrap_err();
+        assert_eq!(b_scope.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert!(!b_scope.message.contains("Needs "));
+        let send_only = key(&["send"], &[]);
+        let b_read = require_read(&send_only, &PERSON_ADMIN).unwrap_err();
+        assert_eq!(b_read.code, "PERMISSION_DENIED");
+        assert!(!b_read.message.contains("Needs "));
+        let read_only = key(&["read"], &[]);
+        let b_mgr = require_manage(&read_only, &PERSON_ADMIN).unwrap_err();
+        assert!(b_mgr.message.contains("Make it Full access"));
+        assert!(!b_mgr.message.contains("Needs "));
+        let mut agent = key(&["manage"], &[]);
+        agent.agent_setup = true;
+        assert_eq!(
+            require_not_agent_setup_billing(&agent).unwrap_err().code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(dashboard_auth_required().code, "DASHBOARD_AUTH_REQUIRED");
+        let app_pw = require_app_password_manager(&read_only, "key_123").unwrap_err();
+        assert_eq!(app_pw.code, "ADMIN_REQUIRED");
+        assert!(app_pw.message.contains("PATCH /v1/api-keys/key_123"));
+        assert!(
+            app_pw
+                .message
+                .ends_with("Needs Configuration: write on the whole workspace.")
+        );
+        let recv_ro = require_received_mail(&read_only).unwrap_err();
+        assert_eq!(recv_ro.code, "ADMIN_REQUIRED");
+        assert_eq!(recv_ro.required, Some(&RECEIVED_MAIL_READ));
+        let recv_scoped = require_received_mail(&key(&["manage"], &["acme.com"])).unwrap_err();
+        assert_eq!(recv_scoped.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert_eq!(recv_scoped.required, Some(&RECEIVED_MAIL_READ_WORKSPACE));
     }
 }

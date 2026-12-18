@@ -1205,11 +1205,15 @@ static MINUTE_STALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// Forty 401s relayed for a credentialed request: the failed-request budget of this minute, used up.
 async fn fail_forty(server: &mut Server) {
-    let me = format!(
-        "GET /v1/me HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
+    let domains = format!(
+        "GET /v1/domains HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
     );
     for _ in 0..40 {
-        assert!(exchange(server.address, &me).await.ends_with("upstream"));
+        assert!(
+            exchange(server.address, &domains)
+                .await
+                .ends_with("upstream")
+        );
         server.upstream.recv().await.unwrap();
     }
     assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);

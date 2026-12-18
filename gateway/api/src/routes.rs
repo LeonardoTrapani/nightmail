@@ -292,6 +292,7 @@ async fn guarded(
     // their column grants land and `Target::reads_slot_eligible` expands.
     if let Some((target, key_hash)) = read_target(&request)
         && (!proxy.reads_only() || target.reads_slot_eligible())
+        && target.supported_by(&owned.settings)
     {
         let answering = target.answering();
         return spawn_read(
@@ -814,7 +815,7 @@ pub fn ledger(openapi: &Value) -> String {
     let ts_count = ops.len() - owned_count;
     let total = ops.len();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1 reads, of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1/R2 reads [18 R1 + 21 R2], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
     )
 }
@@ -866,7 +867,7 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 18 R1 read routes (`reads/`) both approval-backed and child-sender keys are left
+  request passes through; on the 39 R1/R2 read routes (`reads/`) both approval-backed and child-sender keys are left
   uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode).
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
@@ -874,6 +875,16 @@ self-hosted simulated mode only:
   process answers before it has loaded the large hygiene lists.
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
+
+Deferred from Milestone R2 to R4 (12 of the 33 planned R2 operations remain proxied to TypeScript):
+- `getPublicStats` (`GET /v1/public/stats`): unauthenticated (`security: []`, outside `api_keys` auth) with a 60 s `cachedDashboardRead` returning `x-nightmail-stats-cache: hit|miss`.
+- `listInboxAppPasswords` (`GET /v1/inboxes/{id}/app-passwords`): retiring/deprecated (`Deprecation`/`Sunset`/`Link` headers and background write to `deprecated_call_days`) behind `mailboxAuth`.
+- `listDomains` (`GET /v1/domains`), `getDomain` (`GET /v1/domains/{id}`), `getOverviewSetup` (`GET /v1/overview/setup`): complex TS-only `derivedReadiness` + `withLinkRecords` + `domainHosts`; self-hosted paths call AWS SES and DNS (`localDmarc`).
+- `getSesSettings` (`GET /v1/settings/ses`): calls external AWS SES `GetAccountCommand`.
+- `getSenderScore` (`GET /v1/sender-score`): complex TS-only standing/scoring model (30-day decay, factor re-weighting, hysteresis, ladder/self-service).
+- `listCampaigns` (`GET /v1/campaigns`), `getCampaign` (`GET /v1/campaigns/{id}`), `getCampaignStats` (`GET /v1/campaigns/{id}/stats`): read-side background `campaignStats` job enqueues (`listId` / `statsDue`), Durable Object `agentVisit` presence, and `campaignViews`/`sendEstimates`/`deliveryView`.
+- `getNewsletter` (`GET /v1/newsletters/{id}`): read-side background `audience.newsletterReaders` job enqueue for stale large lists (`> 10,000` members).
+- `getContactImport` (`GET /v1/contact-imports/{id}`): streams up to 50,000-row JSON payloads under `IMPORT_GET_RESERVATION_BYTES` concurrency lease (`429`/`503 IMPORT_CONCURRENCY_LIMIT`).
 
 ";
 
@@ -1287,6 +1298,18 @@ pub(crate) mod tests {
             senders: false,
             allowed_subjects: vec!["s".into()],
             sends: options.sends,
+            public_url: Some("https://mail.example".into()),
+            ses_feedback_url: None,
+            ses_feedback_url_invalid: false,
+            live_enabled: Some(false),
+            aws_configured: false,
+            aws_fingerprint: Some(crate::auth::digest("null")),
+            daily_headroom_percent: Some("10".into()),
+            oauth_scope_prefix: Some("bane"),
+            dashboard_analytics: false,
+            mailgw_enabled: false,
+            flows: false,
+            has_builtin_domain: false,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -1687,9 +1710,9 @@ pub(crate) mod tests {
         let mut server = server(vec![]).await;
         // 401s relayed for credentialed /v1 requests; the second kind carries no credential.
         for _ in 0..40 {
-            let answer = exchange(server.address, &get("/v1/me")).await;
+            let answer = exchange(server.address, &get("/v1/domains")).await;
             assert!(answer.ends_with("upstream"));
-            let bare = "GET /v1/me HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+            let bare = "GET /v1/domains HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
             exchange(server.address, bare).await;
         }
         assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);
@@ -1704,7 +1727,7 @@ pub(crate) mod tests {
         assert!(!timed(head));
         assert!(server.statements.try_recv().is_err(), "uncharged");
         assert!(
-            exchange(server.address, &get("/v1/me"))
+            exchange(server.address, &get("/v1/domains"))
                 .await
                 .ends_with("upstream")
         );
@@ -1835,6 +1858,12 @@ pub(crate) mod tests {
             "/v1/emails?limit=0",
             "/v1/contacts",
             "/v1/settings/workspace",
+            "/v1/billing",
+            "/v1/me",
+            "/v1/logs",
+            "/v1/metrics",
+            "/v1/api-keys",
+            "/v1/templates",
         ] {
             let req = format!(
                 "GET {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"

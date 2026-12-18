@@ -61,84 +61,124 @@ impl fmt::Display for RequestId {
 /// Nightmail-Required-Permission header (requiredHeaderValue).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Required {
-    pub permission: &'static str,
-    pub level: &'static str,
+    pub permission: Option<&'static str>,
+    pub level: Option<&'static str>,
     pub scope: Option<&'static str>,
     pub person: Option<&'static str>,
     pub header: &'static str,
 }
 
-/// Reading sent mail (getEmail, listEmails, listEmailEvents, getAttachment).
+/// Reading sent mail (getEmail, listEmails, listEmailEvents, getAttachment, getMetrics, getUsage, listLogs).
 pub const SENT_MAIL_READ: Required = Required {
-    permission: "sentMail",
-    level: "read",
+    permission: Some("sentMail"),
+    level: Some("read"),
     scope: None,
     person: None,
     header: "sent_mail=read",
 };
+/// Reading workspace-wide sent-mail metrics and usage (unrestricted key required).
+pub const SENT_MAIL_READ_WORKSPACE: Required = Required {
+    permission: Some("sentMail"),
+    level: Some("read"),
+    scope: Some("workspace"),
+    person: None,
+    header: "sent_mail=read; scope=\"workspace\"",
+};
+/// Reading received mail (listLogs with direction=received or status=received/spam).
+pub const RECEIVED_MAIL_READ: Required = Required {
+    permission: Some("receivedMail"),
+    level: Some("read"),
+    scope: None,
+    person: None,
+    header: "received_mail=read",
+};
+/// Reading received mail on the whole workspace (unrestricted key required).
+pub const RECEIVED_MAIL_READ_WORKSPACE: Required = Required {
+    permission: Some("receivedMail"),
+    level: Some("read"),
+    scope: Some("workspace"),
+    person: None,
+    header: "received_mail=read; scope=\"workspace\"",
+};
 /// Sending (sendEmail).
 pub const SEND_EMAIL_ON: Required = Required {
-    permission: "sendEmail",
-    level: "on",
+    permission: Some("sendEmail"),
+    level: Some("on"),
     scope: None,
     person: None,
     header: "send_email=on",
 };
 /// Reading audience, templates and campaigns.
 pub const AUDIENCE_READ: Required = Required {
-    permission: "audience",
-    level: "read",
+    permission: Some("audience"),
+    level: Some("read"),
     scope: None,
     person: None,
     header: "audience=read",
 };
 /// Reading workspace-wide audience resources (unrestricted key required).
 pub const AUDIENCE_READ_WORKSPACE: Required = Required {
-    permission: "audience",
-    level: "read",
+    permission: Some("audience"),
+    level: Some("read"),
     scope: Some("workspace"),
     person: None,
     header: "audience=read; scope=\"workspace\"",
 };
 /// Reading workspace configuration and sending webhook deliveries.
 pub const CONFIGURATION_READ: Required = Required {
-    permission: "configuration",
-    level: "read",
+    permission: Some("configuration"),
+    level: Some("read"),
     scope: None,
     person: None,
     header: "configuration=read",
 };
 /// Reading workspace-wide configuration or webhooks (unrestricted key required).
 pub const CONFIGURATION_READ_WORKSPACE: Required = Required {
-    permission: "configuration",
-    level: "read",
+    permission: Some("configuration"),
+    level: Some("read"),
     scope: Some("workspace"),
     person: None,
     header: "configuration=read; scope=\"workspace\"",
 };
 /// Administering API keys and agent tokens (manage permission required).
 pub const CONFIGURATION_WRITE: Required = Required {
-    permission: "configuration",
-    level: "write",
+    permission: Some("configuration"),
+    level: Some("write"),
     scope: None,
     person: None,
     header: "configuration=write",
 };
 /// Administering API keys and agent tokens (unrestricted manage key required).
 pub const CONFIGURATION_WRITE_WORKSPACE: Required = Required {
-    permission: "configuration",
-    level: "write",
+    permission: Some("configuration"),
+    level: Some("write"),
     scope: Some("workspace"),
     person: None,
     header: "configuration=write; scope=\"workspace\"",
 };
 /// Administering API keys and agent tokens (agent-setup keys are refused).
 pub const CONFIGURATION_WRITE_ADMIN: Required = Required {
-    permission: "configuration",
-    level: "write",
+    permission: Some("configuration"),
+    level: Some("write"),
     scope: None,
     person: Some("admin"),
     header: "configuration=write; person=admin",
+};
+/// Workspace activity, members, invitations and billing (owner/admin area; no `permission` field).
+pub const PERSON_ADMIN: Required = Required {
+    permission: None,
+    level: None,
+    scope: None,
+    person: Some("admin"),
+    header: "person=admin",
+};
+/// Domain-restricted key on `/v1/billing*` (`scope="workspace"; person=admin`).
+pub const PERSON_ADMIN_WORKSPACE: Required = Required {
+    permission: None,
+    level: None,
+    scope: Some("workspace"),
+    person: Some("admin"),
+    header: "scope=\"workspace\"; person=admin",
 };
 
 /// One refusal or failure (api/src/core/errors.ts ApiError).
@@ -300,8 +340,10 @@ pub struct Recipient {
 
 #[derive(Serialize)]
 struct Needs {
-    permission: &'static str,
-    level: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -418,5 +460,32 @@ mod tests {
         ] {
             assert_eq!(tenths(Duration::from_micros(micros)), expected);
         }
+    }
+
+    #[test]
+    fn person_admin_required_omits_permission_and_level() {
+        let id = RequestId::from_u128(ID);
+        let mut f = Failure::new(StatusCode::FORBIDDEN, "DASHBOARD_AUTH_REQUIRED", "Nope.");
+        f.required = Some(&PERSON_ADMIN);
+        assert!(f.body(&id).contains(r#""required":{"person":"admin"}"#));
+        assert_eq!(
+            f.response(&id)
+                .headers()
+                .get("nightmail-required-permission")
+                .and_then(|v| v.to_str().ok()),
+            Some("person=admin")
+        );
+        f.required = Some(&PERSON_ADMIN_WORKSPACE);
+        assert!(
+            f.body(&id)
+                .contains(r#""required":{"scope":"workspace","person":"admin"}"#)
+        );
+        assert_eq!(
+            f.response(&id)
+                .headers()
+                .get("nightmail-required-permission")
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"scope="workspace"; person=admin"#)
+        );
     }
 }

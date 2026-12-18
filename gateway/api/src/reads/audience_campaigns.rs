@@ -57,26 +57,6 @@ macro_rules! read_gate {
     };
 }
 
-/// A contact `c` as `RawContact` reads it, with at most `$lists` of its lists' IDs
-/// (`api/src/audience/consent.ts readContacts`). `properties` is its text: see the module comment.
-macro_rules! contact_json {
-    ($lists:literal) => {
-        concat!(
-            "jsonb_build_object('id', c.id, 'workspaceId', c.workspace_id, 'email', c.email, 'name', c.name,
-    'properties', c.properties::text, 'marketingConsent', c.marketing_consent, 'suppressed', c.suppressed,
-    'suppressionReason', c.suppression_reason, 'risk', c.risk, 'riskAllowed', c.risk_allowed,
-    'lastOpenAt', c.last_open_at::text, 'lastClickAt', c.last_click_at::text, 'observedSince', c.observed_since::text,
-    'openObservedSince', c.open_observed_since::text, 'clickObservedSince', c.click_observed_since::text,
-    'deletedAt', c.deleted_at::text, 'createdAt', c.created_at::text, 'updatedAt', c.updated_at::text,
-    'listIds', to_jsonb(ARRAY(SELECT m.list_id FROM audience_list_members m
-      JOIN audience_lists l ON l.workspace_id = m.workspace_id AND l.id = m.list_id
-      WHERE m.workspace_id = c.workspace_id AND m.contact_id = c.id ORDER BY m.list_id ASC LIMIT ",
-            $lists,
-            ")))"
-        )
-    };
-}
-
 /// A list `l` as `RawList` reads it (`api/src/audience/schemas.ts listColumns`: never a newsletter's sender or
 /// readers), with the sums of its count rows while `$counted` holds (`api/src/audience/consent.ts readLists`).
 macro_rules! list_json {
@@ -548,15 +528,15 @@ fn written_page(rows: &[(String, String)], more: bool) -> Result<String, Failure
 }
 
 /// One JSON object, written member by member in the order TypeScript's object lists them.
-struct Object(String);
+pub(crate) struct Object(String);
 
 impl Object {
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         Self(String::from("{"))
     }
 
     /// A member whose value is JSON already. Every name here is a plain word: nothing to escape.
-    fn raw(&mut self, name: &str, json: &str) {
+    pub(crate) fn raw(&mut self, name: &str, json: &str) {
         if self.0.len() > 1 {
             self.0.push(',');
         }
@@ -566,13 +546,13 @@ impl Object {
         self.0.push_str(json);
     }
 
-    fn member<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) -> Option<()> {
+    pub(crate) fn member<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) -> Option<()> {
         let json = serde_json::to_string(value).ok()?;
         self.raw(name, &json);
         Some(())
     }
 
-    fn close(mut self) -> String {
+    pub(crate) fn close(mut self) -> String {
         self.0.push('}');
         self.0
     }
@@ -658,7 +638,7 @@ struct TopicState {
 
 /// listContacts's answer: `readContacts` over the page, then `api/src/core/read-bounds.ts buildBoundedPageJson`.
 /// `candidates` is how many rows the statement found before it cut the page by size.
-fn contacts_page(items: Value, candidates: i32, limit: i64) -> Result<String, Failure> {
+pub(crate) fn contacts_page(items: Value, candidates: i32, limit: i64) -> Result<String, Failure> {
     let mut contacts: Vec<RawContact> = stored(items)?;
     contacts.truncate(page_size(limit));
     let rows = contacts
@@ -935,7 +915,7 @@ const JSON_DEPTH: usize = 64;
 /// - an object's members keep Postgres's order, but for the names JavaScript lists first (`array_index`).
 ///
 /// None for text that isn't JSON, or nests deeper than `JSON_DEPTH`.
-fn js_json(text: &str) -> Option<String> {
+pub(crate) fn js_json(text: &str) -> Option<String> {
     let mut reader = JsonText { text, at: 0 };
     let mut out = String::with_capacity(text.len());
     reader.value(&mut out, 0)?;
