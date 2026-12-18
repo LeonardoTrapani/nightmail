@@ -252,7 +252,9 @@ function principalOf(c: Ctx, route: string) {
   return c.get('principal')?.type ?? actor?.credential ?? (actor ? 'internal' : c.get('mailboxAccess') ? 'inboxKey' : 'anonymous');
 }
 // One line per request: what the nightly report (scripts/nightly-report.ts) counts. Successes are sampled (core.log).
-// A request that took SLOW_REQUEST_MS or longer is marked `slow` and always written (src/log.ts), like every 5xx. Each
+// A request that took SLOW_REQUEST_MS or longer is marked `slow` and always written (src/log.ts), like every 5xx. A long
+// poll's sleeps are not work: `durationMs` is the time the request was busy and `pollWaitMs` the time it slept, so an idle
+// 30-second poll is a routine (sampled) success, not a slow one, and the report's p95 measures work, not `wait`. Each
 // request is also counted for the health tick (src/operator/health/counters.ts): its route's latency, its workspace's reads, its
 // error code and SQLSTATE, so those exist without a log search. Counting is in memory; the Worker (src/worker.ts) and the
 // Node server (src/server.ts) write the counts afterwards, on their own, so nothing here waits for or schedules that.
@@ -262,14 +264,14 @@ function logRequest(c: Ctx, durationMs: number, startMono: number, retiringRoute
   const status = c.res.status, route = routeOf(c), failure = c.get('failure');
   const timings = c.get('serverTimings'), code = failure ? errorCodeOf(failure.code) : undefined;
   const timingFields = timings.length ? Object.fromEntries(timings.map(item => [item.name, Number(item.durationMs.toFixed(1))])) : undefined;
-  const db = durationMs >= SLOW_DB_TIMING_MS ? c.env?.dbTiming?.(startMono) : undefined;
+  const pollWaitMs = c.get('pollWaitMs'), activeMs = Math.max(0, durationMs - (pollWaitMs ?? 0));
+  const db = activeMs >= SLOW_DB_TIMING_MS ? c.env?.dbTiming?.(startMono) : undefined;
   const refusedOrigin = route === '/internal/v1/analytics' && code === 'ORIGIN_NOT_ALLOWED';
   const origin = refusedOrigin ? c.req.header('origin') : undefined;
   const workspace = c.get('principal')?.workspace ?? (c.get('actor') as Ctx['var']['actor'] | undefined)?.workspaceId ?? c.get('mailboxAccess')?.workspaceId;
   const notice = retiringRoutes.get(c.req.method + ' ' + route);
   const noticeDay = notice ? new Date().toISOString().slice(0, 10) : undefined;
   if (notice && noticeDay) noticeResponse(c, notice, workspace || c.get('rateLimitedWorkspace'), noticeDay);
-  const activeMs = Math.max(0, durationMs - (c.get('pollWaitMs') ?? 0));
   const periodic = c.get('probe');
   if (periodic) {
     countProbe(periodic, { status, durationMs: activeMs, code, databaseCode: failure?.databaseCode });
@@ -279,7 +281,8 @@ function logRequest(c: Ctx, durationMs: number, startMono: number, retiringRoute
   }
   countRequest({ route, method: c.req.method, status, durationMs: activeMs, workspace: workspace || undefined, code, databaseCode: failure?.databaseCode });
   log(status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info', {
-    event: 'request', requestId: c.get('requestId'), route, method: c.req.method, status, durationMs, slow: durationMs >= SLOW_REQUEST_MS || undefined,
+    event: 'request', requestId: c.get('requestId'), route, method: c.req.method, status, durationMs: activeMs, slow: activeMs >= SLOW_REQUEST_MS || undefined,
+    pollWaitMs: pollWaitMs ? Math.round(pollWaitMs) : undefined,
     ...(noticeDay && { deprecationDay: noticeDay, deprecationEvent: 'attempt' }),
     ...(failure?.mcpStale ? { protocolEra: 'legacy', staleReason: failure.mcpStale } : {}),
     code, field: failure?.field, reason: failure?.reason, steps: failure?.steps, databaseCode: failure?.databaseCode, attachment: failure?.attachmentTypes,

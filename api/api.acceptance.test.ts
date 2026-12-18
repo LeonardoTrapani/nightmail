@@ -60598,15 +60598,26 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const timer = t.mock.method(globalThis, 'setTimeout', ((cb: (...args: any[]) => void, ms?: number, ...args: any[]) =>
         ms === 1000 || ms === 2500 ? timeout(() => { now += ms; nextQueryMs = afterTickMs; afterTickMs = 0; cb(...args); }, 0) : timeout(cb, ms, ...args)) as typeof setTimeout);
       const wire = t.mock.method(db, 'query', ((...args: unknown[]) => { now += nextQueryMs; nextQueryMs = 0; return Reflect.apply(query, db, args); }) as typeof db.query);
+      // The request lines say the same: the poll's sleep is pollWaitMs, not durationMs, so an idle poll is a routine success
+      // (sampled like one, never `slow`) and the nightly report's p95 measures the work, not the wait.
+      const lines: Json[] = [];
+      for (const level of ['error', 'info', 'warn'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(String(line))); } catch { /* not a log line */ } });
+      const logged = (reply: Reply) => lines.find(l => l.event === 'request' && l.requestId === reply.headers.get('x-request-id'));
       try {
-        const start = now;
-        assert.deepEqual(ok(await local('GET', `/v1/inboxes/${box.id}/messages?wait=30`)).data, []);
+        const start = now, keep = t.mock.method(Math, 'random', () => 0); // Keep the sampled success line.
+        const idle = await local('GET', `/v1/inboxes/${box.id}/messages?wait=30`);
+        keep.mock.restore();
+        assert.deepEqual(ok(idle).data, []);
         assert.equal(now - start, 30_085);
+        const line = logged(idle)!;
+        assert.deepEqual([line.route, line.durationMs, line.pollWaitMs, line.slow, line.sampleRate], ['/v1/inboxes/:id/messages', 85, 30_000, undefined, 0.1]);
         assert.equal(ok(await local('GET', `/v1/rules/version?after=${version}&wait=25`)).changed, false);
         const mcp = ok(await request('POST', '/mcp?codemode=true', box.credential.secret, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'waitForMessage', arguments: { inboxId: box.id } } }, { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' })).result;
         assert.deepEqual(mcp.structuredContent.data, []);
         afterTickMs = 31_000; // The event read after the first sleep takes the poll past its deadline.
-        assert.deepEqual(ok(await local('GET', '/v1/inbound/events?after=0&wait=30&types=message.received')).data, []);
+        const late = await local('GET', '/v1/inbound/events?after=0&wait=30&types=message.received');
+        assert.deepEqual(ok(late).data, []);
+        assert.deepEqual([logged(late)!.durationMs >= 31_000, logged(late)!.pollWaitMs, logged(late)!.slow], [true, 1000, true], 'A slow read during a poll is still a slow request.');
         nextQueryMs = 31_000;
         ok(await local('GET', '/v1/me'));
       } finally { timer.mock.restore(); wire.mock.restore(); clock.mock.restore(); }
