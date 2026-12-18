@@ -108,12 +108,13 @@ export type CachedOverride = {
 
 const CACHE_TTL_MS = 15_000;
 const FAIL_BACKOFF_MS = 15_000;
-const REFRESH_LEASE_MS = 10_000;
+const REFRESH_LEASE_MS = 20_000;
 const LOAD_WARN_COOLDOWN_MS = 30_000;
 const cache = new WeakMap<object, { rows: CachedOverride[]; fetchedAt: number }>();
 const retryAfter = new WeakMap<object, number>();
 const failedExecutors = new WeakSet<object>();
-const refreshReservedUntil = new WeakMap<object, number>();
+const refreshReserved = new WeakMap<object, { token: number; until: number }>();
+let nextRefreshToken = 0;
 const inflight = new WeakMap<object, Promise<CachedOverride[]>>();
 let lastLoadWarnAt = 0;
 
@@ -144,21 +145,24 @@ function parseCachedRow(row: { id: string; key: string; value: unknown; scope: u
   return { id: row.id, key, value: value.data, scope, expiresAtMs, version: Number(row.version) };
 }
 
-/** Reserves a single background refresh slot per isolate scope when stale and outside failure backoff. */
-export function claimRuntimeOverridesRefresh(scope: object | undefined): boolean {
-  if (!scope) return false;
+/** Reserves a single background refresh slot per isolate scope when stale and outside failure backoff: a lease token
+ *  (> 0) for the caller that must release it, or 0 when another refresh holds the slot or none is due. */
+export function claimRuntimeOverridesRefresh(scope: object | undefined): number {
+  if (!scope) return 0;
   const now = Date.now();
   const hit = cache.get(scope);
-  if (hit && now - hit.fetchedAt < CACHE_TTL_MS) return false;
-  if ((retryAfter.get(scope) ?? 0) > now) return false;
-  if ((refreshReservedUntil.get(scope) ?? 0) > now) return false;
-  refreshReservedUntil.set(scope, now + REFRESH_LEASE_MS);
-  return true;
+  if (hit && now - hit.fetchedAt < CACHE_TTL_MS) return 0;
+  if ((retryAfter.get(scope) ?? 0) > now) return 0;
+  if ((refreshReserved.get(scope)?.until ?? 0) > now) return 0;
+  const token = ++nextRefreshToken;
+  refreshReserved.set(scope, { token, until: now + REFRESH_LEASE_MS });
+  return token;
 }
 
-/** Releases a reserved background refresh slot for `scope` after the attempt completes or aborts early. */
-export function releaseRuntimeOverridesRefresh(scope: object | undefined): void {
-  if (scope) refreshReservedUntil.delete(scope);
+/** Releases the refresh slot for `scope` only when `token` is still its lease: a refresh whose lease expired and was
+ *  claimed again never releases its successor's. */
+export function releaseRuntimeOverridesRefresh(scope: object | undefined, token: number): void {
+  if (scope && token && refreshReserved.get(scope)?.token === token) refreshReserved.delete(scope);
 }
 
 /** Reads active overrides from Postgres at most once per CACHE_TTL_MS per isolate (0 DB round trips when warm).
@@ -168,19 +172,14 @@ export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force
   const executor = options?.db ?? runtime.db;
   const inTx = Boolean(options?.db && options.db !== runtime.db);
   const key = runtime.db ? scopeOf(runtime) : undefined;
-  if (!runtime.config.multiTenant || !executor || typeof executor.execute !== 'function') {
-    releaseRuntimeOverridesRefresh(key);
-    return Promise.resolve([]);
-  }
+  if (!runtime.config.multiTenant || !executor || typeof executor.execute !== 'function') return Promise.resolve([]);
   const cacheKey = key ?? executor, now = Date.now(), hit = cache.get(cacheKey);
   if (!options?.force && hit && now - hit.fetchedAt < CACHE_TTL_MS) {
-    releaseRuntimeOverridesRefresh(cacheKey);
     const rows = activeOnly(hit.rows, now);
     syncOriginOverride(runtime.config.publicUrl, rows);
     return Promise.resolve(rows);
   }
   if (!options?.force && ((retryAfter.get(cacheKey) ?? 0) > now || (inTx && failedExecutors.has(executor)))) {
-    releaseRuntimeOverridesRefresh(cacheKey);
     const fallback = hit ? activeOnly(hit.rows, now) : [];
     syncOriginOverride(runtime.config.publicUrl, fallback);
     return Promise.resolve(fallback);
@@ -238,7 +237,6 @@ export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force
       return fallback;
     } finally {
       if (load && inflight.get(executor) === load) inflight.delete(executor);
-      releaseRuntimeOverridesRefresh(cacheKey);
     }
   };
   load = run();
@@ -266,7 +264,7 @@ export function clearRuntimeOverridesCache(runtime?: OverrideRuntime) {
     const key = scopeOf(runtime);
     cache.delete(key);
     retryAfter.delete(key);
-    refreshReservedUntil.delete(key);
+    refreshReserved.delete(key);
   }
   setOriginSampleRateOverride(runtime?.config.publicUrl ?? '', undefined);
 }

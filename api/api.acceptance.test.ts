@@ -40109,7 +40109,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
   test('break-glass control plane: runtime_overrides API/CLI, bypass_all preserving local rules, release-held safety, secondary failover, campaign budget refund/deadline, and screen-unavailable alert', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => t.test('synthetic transports', async t => {
-      const { clearRuntimeOverridesCache, loadRuntimeOverrides, getStandingAutoPauseMode } = await import('./src/operator/overrides.js');
+      const { clearRuntimeOverridesCache, loadRuntimeOverrides, getStandingAutoPauseMode, peekRuntimeOverrides, claimRuntimeOverridesRefresh, releaseRuntimeOverridesRefresh } = await import('./src/operator/overrides.js');
       const { resetClassifierBreaker, screenSnapshot, screenWindow, screenInput } = await import('./src/screening/classifier.js');
       const { originRequest } = await import('./src/adapters/origin-edge.js');
       const { runOverrideCli } = await import('./scripts/override.js');
@@ -40117,6 +40117,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const { runDispatcher } = await import('./src/sending/dispatcher.js');
       const { initialGate } = await import('./src/sending/quota.js');
       const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
+      const { sql } = await import('drizzle-orm');
       t.after(() => { clearRuntimeOverridesCache(runtime); resetClassifierBreaker(); });
 
       const wid = runtime.config.workspaceId, acct = '112223330099';
@@ -40307,6 +40308,80 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(httpRel.ids, ['em_bg_mkt']);
       const denied = await fetch(new Request(`${PUBLIC_ORIGIN}/v1/operator/overrides`, { headers: auth }));
       assert.equal(denied.status, 403);
+
+      // 8. A Worker request's pool has one connection: under a transaction, runtime.db waits for itself. Here runtime.db
+      // throws while the transaction is open, so a read that reaches for it shows up as trapped (the loader swallows it).
+      const poolScope = {};
+      let txOpen = false, trapped = 0, poolCalls = 0;
+      const realDb = runtime.db;
+      const trap = new Proxy(realDb, { get(target, prop) {
+        if (txOpen) { trapped++; throw new Error('POOL_REENTRANCY_DEADLOCK'); }
+        const value = Reflect.get(target, prop, target);
+        return prop === 'execute' ? (...args: unknown[]) => { poolCalls++; return (value as (...a: unknown[]) => unknown).apply(target, args); } : typeof value === 'function' ? value.bind(target) : value;
+      } });
+      const pooled = { ...runtime, jwksCacheScope: poolScope, db: trap };
+      t.after(() => clearRuntimeOverridesCache(pooled));
+      const counting = <T extends object>(tx: T, count: () => void) => new Proxy(tx, { get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        return prop === 'execute' ? (...args: unknown[]) => { count(); return (value as (...a: unknown[]) => unknown).apply(target, args); } : typeof value === 'function' ? value.bind(target) : value;
+      } });
+      const pausedRow = await runOverrideCli(db, ['set', 'standing.auto_pause', 'monitor_only', '--minutes', '5', '--reason', 'Single-connection pool reentrancy drill'], () => {}) as Json;
+      const cachedIds = () => peekRuntimeOverrides(pooled).map(o => o.id);
+      // a. With { db: tx } the read goes through the transaction, never the pool, and warms the isolate cache: the next
+      //    read inside the same transaction touches neither.
+      clearRuntimeOverridesCache(pooled);
+      await realDb.transaction(async tx => {
+        let txCalls = 0;
+        const counted = counting(tx, () => txCalls++);
+        txOpen = true;
+        try {
+          assert.deepEqual((await loadRuntimeOverrides(pooled, { db: counted, force: true })).map(o => o.id), [pausedRow.id]);
+          assert.ok(txCalls > 0, 'The forced read ran on the transaction');
+          const warm = txCalls;
+          assert.deepEqual((await loadRuntimeOverrides(pooled, { db: counted })).map(o => o.id), [pausedRow.id]);
+          assert.equal(txCalls, warm, 'A warm cache reads no transaction');
+        } finally { txOpen = false; }
+      });
+      assert.equal(trapped, 0, 'runtime.db was never touched while the transaction held the connection');
+      assert.deepEqual(cachedIds(), [pausedRow.id]);
+      // b. A failed read inside the caller's transaction (runtime_overrides not on its search_path: 42P01) rolls back to
+      //    its savepoint, so the transaction stays usable (no 25P02); that transaction is not asked again, and the isolate
+      //    does not back off: runtime.db outside the transaction still reads.
+      clearRuntimeOverridesCache(pooled);
+      await realDb.transaction(async tx => {
+        let txCalls = 0;
+        const counted = counting(tx, () => txCalls++);
+        const prevSearchPath = (await tx.execute<{ p: string }>(sql`SELECT current_setting('search_path') AS p`)).rows[0]!.p;
+        await tx.execute(sql`SELECT set_config('search_path', 'pg_catalog', true)`);
+        txOpen = true;
+        try {
+          assert.deepEqual(await loadRuntimeOverrides(pooled, { db: counted }), [], 'A cold cache fails closed');
+          const failed = txCalls;
+          assert.ok(failed > 0);
+          assert.equal((await tx.execute<{ one: number }>(sql`SELECT 1 AS one`)).rows[0]?.one, 1, 'The savepoint kept the transaction usable');
+          assert.deepEqual(await loadRuntimeOverrides(pooled, { db: counted }), []);
+          assert.equal(txCalls, failed, 'A transaction whose read failed is not asked again');
+        } finally {
+          txOpen = false;
+          await tx.execute(sql`SELECT set_config('search_path', ${prevSearchPath}, true)`);
+        }
+      });
+      assert.equal(trapped, 0);
+      const before = poolCalls;
+      assert.deepEqual((await loadRuntimeOverrides(pooled)).map(o => o.id), [pausedRow.id], 'A transaction failure does not back off the isolate');
+      assert.equal(poolCalls, before + 1);
+      // c. Only the lease's owner releases the refresh slot.
+      const leaseScope = {};
+      const lease = claimRuntimeOverridesRefresh(leaseScope);
+      assert.ok(lease > 0);
+      assert.equal(claimRuntimeOverridesRefresh(leaseScope), 0, 'One refresh per scope at a time');
+      releaseRuntimeOverridesRefresh(leaseScope, lease + 1);
+      assert.equal(claimRuntimeOverridesRefresh(leaseScope), 0, 'Another token does not release the lease');
+      releaseRuntimeOverridesRefresh(leaseScope, lease);
+      const next = claimRuntimeOverridesRefresh(leaseScope);
+      assert.ok(next > lease, 'The owner released it');
+      releaseRuntimeOverridesRefresh(leaseScope, next);
+      await runOverrideCli(db, ['end', pausedRow.id, '--reason', 'End single-connection pool reentrancy drill'], () => {});
     }));
   });
 

@@ -5,7 +5,7 @@ import { relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
-export type RuleId = 'no-db-in-loop' | 'no-ext-in-loop' | 'fetch-timeout' | 'no-unbounded-parallel' | 'no-async-foreach';
+export type RuleId = 'no-db-in-loop' | 'no-ext-in-loop' | 'fetch-timeout' | 'no-unbounded-parallel' | 'no-async-foreach' | 'no-runtime-db-in-tx';
 export interface RouteBudget { stmts?: number; cc?: number; db?: number; }
 export interface BudgetFile {
   version: 1;
@@ -24,10 +24,16 @@ export interface LintResult {
 }
 
 const DEFAULTS: BudgetFile['defaults'] = { maxStmts: 80, maxCc: 35, maxInlineDb: 4, maxConsecutiveDb: 1 };
-const RULES: readonly RuleId[] = ['no-db-in-loop', 'no-ext-in-loop', 'fetch-timeout', 'no-unbounded-parallel', 'no-async-foreach'];
+const RULES: readonly RuleId[] = ['no-db-in-loop', 'no-ext-in-loop', 'fetch-timeout', 'no-unbounded-parallel', 'no-async-foreach', 'no-runtime-db-in-tx'];
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
 const DB_METHODS = new Set(['execute', 'select', 'insert', 'update', 'delete', 'query', 'transaction']);
 const DB_RECEIVERS = /^(?:db|tx|trx|executor|exec|pool|client|pg|conn|connection|database)$/i;
+// no-runtime-db-in-tx: a Worker request's pool has one connection (Pool({ max: 1 })), so the outer pool used while a
+// transaction holds it waits for itself (10-20 s, then a connect timeout). Node and the tests use max: 10 and never see it.
+const RUNTIME_DB_METHODS = new Set(['execute', 'select', 'insert', 'update', 'delete', 'transaction']);
+const RUNTIME_POOL_OWNERS = /^(?:runtime|rt|c\.env|call\.runtime)$/;
+// Callbacks that run after the transaction commits, on a connection of their own.
+const DETACHED_CALLS = new Set(['deferNudge', 'detach', 'afterwards']);
 const STORAGE_METHODS = new Set(['get', 'put', 'head', 'delete', 'list']);
 const STORAGE_RECEIVERS = /^(?:storage|bucket|r2|s3|objects|mailObjects|objectStore)$/i;
 const SKIP_SEND_RECEIVERS = /^(?:ws|socket|webSocket|port|server|channel|res|reply|response)$/i;
@@ -55,7 +61,7 @@ const tailIdent = (expr: ts.Expression): string | null => {
 const sortObj = <T>(rec: Record<string, T>): Record<string, T> =>
   Object.fromEntries(Object.keys(rec).sort().map(k => [k, rec[k]!]));
 const emptyRules = (): BudgetFile['rules'] =>
-  ({ 'no-db-in-loop': {}, 'no-ext-in-loop': {}, 'fetch-timeout': {}, 'no-unbounded-parallel': {}, 'no-async-foreach': {} });
+  ({ 'no-db-in-loop': {}, 'no-ext-in-loop': {}, 'fetch-timeout': {}, 'no-unbounded-parallel': {}, 'no-async-foreach': {}, 'no-runtime-db-in-tx': {} });
 
 function collectFiles(targets: string[], out: string[] = []): string[] {
   for (const target of targets) {
@@ -187,6 +193,23 @@ function bindNames(name: ts.BindingName, out: Set<string>) {
   else for (const el of name.elements) if (ts.isBindingElement(el)) bindNames(el.name, out);
 }
 
+/** `runtime.db.select(...)`, `c.env.db.execute(...)`: a query on the request's own pool rather than a transaction. */
+function isRuntimePoolCall(call: ts.CallExpression, sf: ts.SourceFile): boolean {
+  const callee = unwrap(call.expression);
+  if (!ts.isPropertyAccessExpression(callee) || !RUNTIME_DB_METHODS.has(callee.name.text)) return false;
+  const pool = unwrap(callee.expression);
+  return ts.isPropertyAccessExpression(pool) && pool.name.text === 'db' && RUNTIME_POOL_OWNERS.test(unwrap(pool.expression).getText(sf).replace(/\s+/g, ''));
+}
+
+/** `loadRuntimeOverrides(runtime)` without `{ db }` (or a spread that may carry it) reads through `runtime.db`. */
+function loadsOverridesFromPool(call: ts.CallExpression): boolean {
+  if (tailIdent(call.expression) !== 'loadRuntimeOverrides') return false;
+  const options = call.arguments[1] && unwrap(call.arguments[1]);
+  if (!options) return true;
+  if (!ts.isObjectLiteralExpression(options)) return false;
+  return !options.properties.some(p => ts.isSpreadAssignment(p) || (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && ts.isIdentifier(p.name) && p.name.text === 'db');
+}
+
 function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings: Finding[]) {
   const text = readFileSync(absPath, 'utf8');
   const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, absPath.endsWith('.mjs') ? ts.ScriptKind.JS : ts.ScriptKind.TS);
@@ -205,6 +228,13 @@ function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings
   };
   const shadowed = new Set<string>(), signalVars = new Set<string>(), reqVars = new Set<string>();
   const scopeStack = ['<top>'];
+  // inTx: inside a .transaction(tx => ...) callback. inExecutor: inside a function given a DbExecutor, which may be a tx.
+  const txCallbacks = new Set<ts.Node>(), detachedCallbacks = new Set<ts.Node>();
+  let inTx = false, inExecutor = false;
+  // A parameter typed DbExecutor, or with a type declared in this file that carries one (SendCall's db).
+  const executorTypes = ['DbExecutor'];
+  for (const st of sf.statements) if ((ts.isTypeAliasDeclaration(st) || ts.isInterfaceDeclaration(st)) && /\bDbExecutor\b/.test(st.getText(sf))) executorTypes.push(st.name.text);
+  const executorType = new RegExp(`\\b(?:${executorTypes.join('|')})\\b`);
 
   function withBindings(adds: string[], sigs: string[], reqs: string[], run: () => void) {
     const prevS = adds.filter(k => !shadowed.has(k)), prevG = sigs.filter(k => !signalVars.has(k)), prevR = reqs.filter(k => !reqVars.has(k));
@@ -252,7 +282,12 @@ function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings
         }
         const label = nextScope ? undefined : fnName;
         if (label) scopeStack.push(label);
-        withBindings(adds, sigs, reqs, () => ts.forEachChild(n, c => visit(c, 0)));
+        const outerTx = inTx, outerExecutor = inExecutor;
+        if (detachedCallbacks.has(n)) inTx = inExecutor = false;
+        if (txCallbacks.has(n)) inTx = true;
+        if (n.parameters.some(p => p.type && executorType.test(p.type.getText(sf)))) inExecutor = true;
+        try { withBindings(adds, sigs, reqs, () => ts.forEachChild(n, c => visit(c, 0))); }
+        finally { inTx = outerTx; inExecutor = outerExecutor; }
         if (label) scopeStack.pop();
         return;
       }
@@ -268,6 +303,15 @@ function scanFile(absPath: string, rel: string, routes: RouteMetrics[], findings
       }
       if (ts.isCallExpression(n)) {
         const callee = unwrap(n.expression);
+        const method = tailIdent(callee);
+        if (method === 'transaction' && ts.isPropertyAccessExpression(callee) && isFn(n.arguments[0]) && n.arguments[0].parameters[0] && ts.isIdentifier(n.arguments[0].parameters[0].name)) txCallbacks.add(n.arguments[0]);
+        if (method && DETACHED_CALLS.has(method)) for (const a of n.arguments) if (isFn(unwrap(a))) detachedCallbacks.add(unwrap(a));
+        if (inTx && isRuntimePoolCall(n, sf)) {
+          findings.push({ rule: 'no-runtime-db-in-tx', file: rel, line: lineOf(n), scope: scopeStack.at(-1)!, detail: `${callee.getText(sf).replace(/\s+/g, '')}() on the request pool inside a transaction: use tx` });
+        }
+        if ((inTx || inExecutor) && loadsOverridesFromPool(n)) {
+          findings.push({ rule: 'no-runtime-db-in-tx', file: rel, line: lineOf(n), scope: scopeStack.at(-1)!, detail: 'loadRuntimeOverrides() without { db } where a transaction may hold the pool' });
+        }
         if (ts.isIdentifier(callee) && callee.text === 'fetch' && !shadowed.has('fetch') && !fetchHasSignal(n, signalVars, reqVars) && !hasIgnore(n, 'no-timeout')) {
           findings.push({ rule: 'fetch-timeout', file: rel, line: lineOf(n), scope: scopeStack.at(-1)!, detail: 'fetch() missing signal / AbortSignal.timeout' });
         }

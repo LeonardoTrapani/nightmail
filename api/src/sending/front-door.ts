@@ -381,7 +381,6 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
         const call = { emailId: task.message.emailId, workspaceId: a.workspaceId, region: task.region, kind: task.copy.kind, required: task.required };
         try {
           // Under a mailbox send's locks, only a verdict asked before them, for exactly this content: never the classifier.
-          if (settings.secondary && !(prescreen && !prescreen.collect)) await loadRuntimeOverrides(runtime, { db });
           const result = prescreen && !prescreen.collect ? prescreen.verdicts.get(await screen.screenKey(scopedRuntime, task.copy, task.required))
             : await screen.screenSnapshot(scopedRuntime, task.copy, task.required, call);
           if (!result) {

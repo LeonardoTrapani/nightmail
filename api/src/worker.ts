@@ -398,21 +398,21 @@ async function refreshDueOverrides(env: Env, ctx: ExecutionContext | undefined) 
   const now = Date.now();
   if ((overrideRefreshGate.get(scope) ?? 0) > now) return;
   overrideRefreshGate.set(scope, now + 5_000);
-  let claimed = false;
-  let release: ((s: object | undefined) => void) | undefined;
+  let claimed = 0;
+  let release: ((s: object | undefined, token: number) => void) | undefined;
   try {
     const { claimRuntimeOverridesRefresh, releaseRuntimeOverridesRefresh, loadRuntimeOverrides } = await import('./operator/overrides.js');
     release = releaseRuntimeOverridesRefresh;
-    if (!claimRuntimeOverridesRefresh(scope)) return;
-    claimed = true;
+    const lease = claimed = claimRuntimeOverridesRefresh(scope);
+    if (!lease) return;
     overrideRefreshGate.set(scope, Date.now() + 10_000);
     afterwards(env, ctx, async runtime => {
       try { await loadRuntimeOverrides(runtime); }
-      finally { releaseRuntimeOverridesRefresh(scope); }
+      finally { releaseRuntimeOverridesRefresh(scope, lease); }
     });
-    claimed = false;
+    claimed = 0;
   } catch { /* Fail-closed; next request retries after backoff. */ }
-  finally { if (claimed) release?.(scope); }
+  finally { if (claimed) release?.(scope, claimed); }
 }
 /**
  * The support platform's service-binding entrypoint (api/README.md "Support integration"): the bane-support Worker in

@@ -13,6 +13,8 @@ import {savePreview} from './preview.js';
 import { sealedPassthrough, submittedFile, type Submitted } from './submit.js';
 import { parseSubmission, sealedMime } from './submission-mime.js';
 
+const SEND_LOCK_TIMEOUT = '3s';
+
 /** An app password's SMTP submission: sent from its inbox and kept, as the app wrote it without blind recipients, in
  *  its Sent folder. When the copy doesn't fit the inbox's quota the message is still sent, without the copy, and the
  *  answer says so (sentCopy false). */
@@ -87,6 +89,10 @@ export async function contentWrite(c: Ctx, p: Submitted) {
   let settled = false;
   const sent = await rt.db.transaction(async (tx) => {
     settled = false;
+    // One stalled mailbox must not hold a pooled connection: wait at most SEND_LOCK_TIMEOUT for inbox_state or the send
+    // scope's locks, far above a normal send's 25-150 ms, then give a retryable 503 (55P03, TRANSIENT_SQLSTATES) that
+    // the gateway answers 451 so the client retries, instead of queueing up to 100 s behind the lock.
+    await tx.execute(sql`SELECT set_config('lock_timeout',${SEND_LOCK_TIMEOUT},true)`);
     const box = (
       await tx
         .select()

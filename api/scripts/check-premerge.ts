@@ -826,7 +826,8 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
 
 // 18. API route complexity and scalability (scripts/lint-api-routes.ts): semantic AST checks ratcheted against
 // scripts/api-route-budget.json (statement count, cyclomatic complexity, inline DB/ext calls in loops, fetch
-// timeouts, and unbounded Promise.all(.map) I/O). Fails on regressions; warns when a budget entry can be tightened.
+// timeouts, unbounded Promise.all(.map) I/O, and the request pool used inside a transaction). Fails on regressions;
+// warns when a budget entry can be tightened.
 {
   const { lintApiRoutes } = await import('./lint-api-routes.js');
   const result = lintApiRoutes();

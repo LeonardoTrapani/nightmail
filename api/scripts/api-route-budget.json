@@ -200,7 +200,10 @@
       "api/src/sending/dispatcher.ts": 1,
       "api/src/worker.ts": 1
     },
-    "no-async-foreach": {}
+    "no-async-foreach": {},
+    "no-runtime-db-in-tx": {
+      "api/src/campaigns/run.ts": 1
+    }
   },
   "runtime": {}
 }
