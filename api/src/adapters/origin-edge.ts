@@ -42,6 +42,16 @@ export function workerResponse(response: Response, admissionMs: number, runtimeM
 type OriginService = Pick<Fetcher, 'fetch'>;
 type OriginRead = { service: OriginService; request: Request };
 
+const defaultSampleRate = 0.01;
+
+function originSampleRate(env: object): number {
+  const raw = setting(env, 'ORIGIN_SAMPLE_RATE');
+  if (raw === undefined) return defaultSampleRate;
+  if (!raw || raw.trim() !== raw) return 0;
+  const rate = Number(raw);
+  return Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : 0;
+}
+
 // Only canonical API-key detail reads. Leave cookies, cross-environment requests,
 // WebSockets and other credentials to the ordinary API with their original headers.
 export function originRequest(env: object, request: Request, url: URL, headers: Headers): OriginRead | undefined {
@@ -50,7 +60,9 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
       !/^\/v1\/emails\/email_[a-z0-9]{32}$/.test(url.pathname) || headers.has('cookie') || headers.has('upgrade') ||
       requestHeaderNames('environment').some(name => headers.has(name))) return;
   const bearer = headers.get('authorization')?.match(/^Bearer (.+)$/i);
-  if (!bearer?.[1] || !apiKeyBearer.test(bearer[1]) || Math.random() >= 0.01) return;
+  if (!bearer?.[1] || !apiKeyBearer.test(bearer[1])) return;
+  const rate = originSampleRate(env);
+  if (rate === 0 || (rate < 1 && Math.random() >= rate)) return;
 
   const service = (env as { NIGHTMAIL_ORIGIN_VPC?: OriginService }).NIGHTMAIL_ORIGIN_VPC;
   const target = setting(env, 'ORIGIN_URL');
@@ -58,7 +70,10 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
   if (typeof service?.fetch !== 'function' || !target || !/^http:\/\/127\.0\.0\.1:(8789|8889)$/.test(target) ||
       !token || !/^[a-f0-9]{64}$/.test(token)) throw new Error('Invalid Nightmail origin configuration');
   const ip = request.headers.get('CF-Connecting-IP');
-  if (!ip) throw new Error('Missing client address');
+  if (!ip) {
+    log('warn', { code: 'ORIGIN_READ_FALLBACK', reason: 'missing_client_ip' });
+    return;
+  }
   // Keep caller-supplied routing headers out of the private hop. Unrelated client
   // metadata can also exceed the gate's HTTP/1 header limit.
   const outgoing = new Headers({ authorization: bearer[0] });
@@ -114,26 +129,22 @@ async function fetchOrigin({ request, service }: OriginRead, env: object): Promi
     if (!request.signal.aborted) await trip();
     throw error;
   }
-  // The private Rust-only slot declined this key before charging it. This is
-  // neither an outage nor permission to retry an ambiguous origin response.
-  if (response.status === 204) {
-    if (!response.headers.has('x-request-id') && response.headers.get('x-nightmail-origin-unowned') === '1') return;
-    throw new Error('Unexpected empty origin read');
-  }
-  if (response.status >= 300 && response.status < 400) {
-    await response.body?.cancel();
-    throw new Error('Unexpected origin redirect');
-  }
-  if (response.status >= 500 && !response.headers.has('x-request-id')) {
-    // Only the gate can issue this refusal, before forwarding. A backend 503 or
-    // an exception from a VPC fetch has no such guarantee.
-    const skipped = response.status === 503 && response.headers.get('x-nightmail-not-forwarded') === '1';
-    await response.body?.cancel();
-    await trip();
-    if (skipped) return;
-    throw new Error('Origin gateway failed');
-  }
-  return response;
+  // A private handoff is the only empty response that authorizes an immediate local read.
+  const { status, headers } = response;
+  const requestId = headers.get('x-request-id');
+  if (status === 204 && requestId === null && headers.get('x-nightmail-origin-unowned') === '1') return;
+
+  // Every routed API read returns JSON with a Nightmail request ID, even on refusal.
+  // A tunnel error page or empty acknowledgement is not an API result. Keep the body streaming.
+  if ((status === 200 || status >= 400) && response.body && /^req_[0-9a-f]{32}$/.test(requestId ?? '') &&
+      /^application\/json(?:\s*;|$)/i.test(headers.get('content-type') ?? '')) return response;
+
+  // Only the gate can prove that the read never reached the backend. Every other failure
+  // may already have charged the read, so never replay this request.
+  void response.body?.cancel().catch(() => {});
+  await trip();
+  if (status === 503 && requestId === null && headers.get('x-nightmail-not-forwarded') === '1') return;
+  throw new Error('Unexpected origin response');
 }
 
 export async function originOrLocal(origin: OriginRead, env: object, runtimeStarted: number, local: () => Promise<Response>) {

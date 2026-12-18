@@ -21,7 +21,12 @@
     "not_found_handling": "none",
     "run_worker_first": ["/", "/v1", "/v1/*", "/api", "/api/*", "/mcp", "/mcp/*", "/.well-known", "/.well-known/*", "/unsubscribe", "/unsubscribe/*", "/i/*", "/health", "/health/*", "/internal/*", "/openapi.json", "/docs.md", "/docs/operations/*", "/docs/tags/*", "/llms.txt"]
   },
+  "vpc_services": [{ "binding": "NIGHTMAIL_ORIGIN_VPC", "service_id": "01a26ba4-9956-7aa2-8f0c-9ba2c27bcd1f" }],
   "vars": {
+    "NIGHTMAIL_ORIGIN_URL": "http://127.0.0.1:8889",
+    "NIGHTMAIL_ORIGIN_TRAFFIC": "canary",
+    "NIGHTMAIL_BACKGROUND_OWNER": "worker",
+    "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "0.01",
     "NIGHTMAIL_MAIL_BUCKET": "nightmail-prod-mail",
     "BYO_STACK_PREFIX": "Nightmail",
     // Connected AWS accounts' SNS topics and stacks report here, and their role allows only this host.
