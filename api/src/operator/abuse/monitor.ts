@@ -692,14 +692,19 @@ async function sampleSends(runtime: Hosted, run: Run) {
     for (const workspace of due) {
       // Out of time or work: the next run starts at this workspace.
       if (sampled >= SAMPLED_A_RUN || spent(run)) { cut(run, 'sample'); return sampled; }
-      // A workspace whose sample fails or times out is skipped until the cursor comes round again.
+      // A workspace whose sample fails or times out (57014) while stage budget remains is skipped until the cursor comes
+      // round again; stage deadline expiry (StageDeadline) and transient lock contention (55P03) still stop and retry.
       try {
         const added = await bounded(runtime, tx => sampleWorkspace(runtime, tx, run, workspace.id, floor(sql`${workspace.id}`), settled));
         run.advanced = true; // The workspace cursor committed even if no mail qualified.
         if (added !== null) { run.added += added; run.items = ++sampled; }
       } catch (error) {
-        if (timeError(error)) throw error;
-        log('warn', { code: 'ABUSE_STEP_FAILED', step: 'workspace' });
+        const code = databaseCodeOf(error);
+        if (error instanceof StageDeadline || code === '55P03' || (code === '57014' && spent(run))) throw error;
+        await bounded(runtime, tx => tx.execute(samplePosition(workspace.id)));
+        run.cursors.workspaces = workspace.id;
+        run.advanced = true;
+        log('warn', { code: 'ABUSE_STEP_FAILED', step: 'workspace', ...(code ? { reason: code } : {}) });
       }
     }
     run.cursors.workspaces = ids.length < WORKSPACE_PAGE ? '' : ids.at(-1)!.id;

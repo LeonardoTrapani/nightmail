@@ -1360,6 +1360,9 @@ fn cut_return(bytes: &[u8]) -> Option<(Vec<u8>, Return)> {
         Some(mut list) => {
             let mut patterns = vec![];
             loop {
+                if patterns.len() >= LIST_PATTERNS {
+                    return None;
+                }
                 let (p, n) = token(list)?;
                 patterns.push(p.into_owned());
                 list = match &list[n..] {
@@ -1409,6 +1412,18 @@ fn list_extended(
     r: &mut Reply,
 ) -> Result<(), Error> {
     use std::{collections::BTreeSet, ops::Bound};
+    if patterns.len() > LIST_PATTERNS {
+        return Err(Error::Limit);
+    }
+    let total_bytes = patterns
+        .iter()
+        .filter(|p| !p.is_empty())
+        .try_fold(0usize, |acc, p| {
+            acc.checked_add(reference.len())?.checked_add(p.len())
+        });
+    if total_bytes.is_none_or(|n| n > LIST_BYTES) {
+        return Err(Error::Limit);
+    }
     let names = s.folders();
     let held: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let mut candidates = held.clone();
@@ -1425,7 +1440,7 @@ fn list_extended(
     let listed: usize = candidates.iter().map(|n| n.len() + 1).sum();
     let work: usize = globs
         .iter()
-        .map(|g| g.len() - g.iter().take_while(|c| !WILD.contains(c)).count())
+        .map(|g| (g.len() - g.iter().take_while(|c| !WILD.contains(c)).count()).max(1))
         .sum();
     if work.saturating_mul(listed) > LIST_WORK {
         return Err(Error::Limit);
@@ -1651,6 +1666,9 @@ const WILD: &[u8] = b"*%";
 /// Matching steps one LIST may spend past the pattern's literal start, across every folder:
 /// its wildcard part times the bytes of all names. Folder queries sit far below it.
 const LIST_WORK: usize = 1 << 20;
+/// Maximum patterns and combined reference+pattern bytes an extended LIST may hold.
+const LIST_PATTERNS: usize = 256;
+const LIST_BYTES: usize = 2 * wire::MAX_LINE;
 /// The pattern with each run of wildcards written as its widest member, which matches the same names.
 fn widest(pat: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();

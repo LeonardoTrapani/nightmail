@@ -376,12 +376,13 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   // Automatic pause: checked at most every 30 minutes while releasing, so always before a new daily window
   // opens; a resume restarts the 30 minutes so a deliberate resume is not immediately re-paused.
   const hosted = runtime.config.multiTenant && row.account?.kind === 'shared';
-  // `rampStep`: a ramp step's batch paused it. That batch is done with: a resume starts a new hour on the same step.
+  // Any quarantine on a ramped campaign ends its open ramp window: that pre-pause batch is done with, so a resume
+  // starts a fresh hour on the same step instead of re-evaluating those ordinals. `rampStep` is passed by the ramp check.
   const guardLines = rampLines(runtime.config.rampLines);
   const quarantine = async (unhealthy: { code: string; message: string }, rampStep?: number) => {
     const paused = await runtime.db.transaction(async tx => {
       const moved = await tx.execute(hosted ? quarantineCampaign(ref, unhealthy) : pauseCampaign(ref, unhealthy));
-      if (moved.rows.length && rampStep !== undefined) await tx.execute(restartRampWindow(ref));
+      if (moved.rows.length && (rampStep !== undefined || row.rampStep !== null || (hosted && !row.simulated))) await tx.execute(restartRampWindow(ref));
       if (moved.rows.length && hosted) await (await wrapModuleLoad(() => import('../standing/engine.js'))).applyChange(tx, { workspaceId: a.workspaceId, actor: { kind: 'system', via: 'job' }, kind: 'quarantine',
         details: { campaignId: row.id, campaignName: row.draft.name ?? row.id, code: unhealthy.code, message: unhealthy.message } });
       return moved;

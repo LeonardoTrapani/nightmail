@@ -251,11 +251,18 @@ async function checkRecipientsEligible(db: DbExecutor, workspaceId: string, out:
     reply_authors: m.snapshot.replyAuthors ?? [],
     topic: m.snapshot.topicId ?? null,
   }));
+  // LATERAL + LIMIT 1 forces an indexed nested-loop probe on audience_contacts_email_scope(workspace_id, email)
+  // per destination instead of a hash/merge join scanning every contact in the workspace (jsonb_* estimates 100x100 rows).
   const { rows } = await db.execute<{ ord: number; email: string; reason: string }>(sql`
     SELECT x.ord, d.email, cause.reason
     FROM jsonb_to_recordset(${JSON.stringify(input)}::jsonb) AS x(ord int, marketing boolean, destinations jsonb, reply_authors jsonb, topic text)
     CROSS JOIN LATERAL jsonb_array_elements_text(x.destinations) WITH ORDINALITY d(email, n)
-    LEFT JOIN audience_contacts c ON c.workspace_id = ${workspaceId} AND c.email = d.email
+    LEFT JOIN LATERAL (
+      SELECT c.workspace_id, c.id, c.email, c.marketing_consent, c.suppressed, c.suppression_reason, c.deleted_at, c.risk, c.risk_allowed
+      FROM audience_contacts c
+      WHERE c.workspace_id = ${workspaceId} AND c.email = d.email
+      LIMIT 1
+    ) c ON true
     CROSS JOIN LATERAL (SELECT ${recipientIneligibleReasonSql({ marketing: sql`x.marketing`, replyAuthors: sql`x.reply_authors`, topic: sql`x.topic`, risk: true })} AS reason) cause
     WHERE cause.reason IS NOT NULL
     ORDER BY x.ord, d.n`);
@@ -664,6 +671,8 @@ export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], c
 // joinReplies) and marketing mail (whose footer needs the workspace's postal address before the statement that finds
 // the workspace) keep their normal authenticated handler (including error ordering).
 export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>SQL) {
+  // When hosted front-door screening is on, mayScreenAtAccept is always true for live sends; return before reading JSON or running Zod twice.
+  if(!isSimulatedSes(c.env) && c.env.config.multiTenant && c.env.config.hostedScreen)return;
   if(!/^application\/json(?:\s*;|$)/i.test(c.req.header('content-type')??''))return;
   await boundRequestBody(c);
   const body=await c.req.json().catch(()=>undefined), batch=c.req.path==='/v1/emails/batch';

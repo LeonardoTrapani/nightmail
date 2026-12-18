@@ -42,9 +42,20 @@ function apiOrigin(apiUrl: string) {
   }
   return base.origin
 }
+function attachmentBody(bytes: Uint8Array | ArrayBuffer | Blob): Blob {
+  if (bytes instanceof Blob) return bytes
+  if (bytes instanceof Uint8Array) {
+    // Copy into an exact-sized Uint8Array rather than using bytes.slice().buffer:
+    // Node.js Buffer.prototype.slice() returns a view over the shared Buffer pool ArrayBuffer.
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    return new Blob([copy])
+  }
+  return new Blob([bytes])
+}
 export async function uploadAttachmentBytes(options: UploadAttachmentBytesOptions): Promise<UploadedAttachment> {
   const endpoint = new URL('/v1/attachments/upload', apiOrigin(options.apiUrl))
-  const bytes = options.bytes instanceof Blob ? options.bytes : new Blob([options.bytes instanceof Uint8Array ? options.bytes.slice().buffer : options.bytes])
+  const bytes = attachmentBody(options.bytes)
   const response = await fetch(endpoint, {
     method: 'POST', signal: options.signal, body: bytes, redirect: 'error',
     headers: {

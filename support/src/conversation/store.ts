@@ -514,6 +514,6 @@ export function mirrored(row: MirrorRow, stored: Map<string, Attachment>): Mirro
   const files = attachments.flatMap(id => { const a = stored.get(id); return a ? [{ id, name: a.name.slice(0, 80), type: a.type, size: a.size }] : []; });
   const author = row.role === 'user' ? 'customer' : row.kind === 'notice' || row.kind === 'waiting' || row.kind === 'status' || row.kind === 'unanswered' || row.kind === 'ticket_note' ? 'system' : 'agent';
   return { id: row.id, author, kind: row.kind, text: row.text.slice(0, 16_000), tools: author === 'agent' ? tools : [], attachments, ...files.length ? { files } : {},
-    ...(author === 'customer' || row.kind === 'unanswered') && row.source ? { source: row.source } : {}, ...author === 'agent' && row.kind === 'held' && row.reason ? { reason: row.reason } : {},
+    ...(author === 'customer' || row.kind === 'unanswered') && row.source ? { source: row.source } : {}, ...author === 'agent' && row.kind === 'held' ? { reason: row.reason ?? 'earlier' } : {},
     ...author === 'agent' && row.kind === 'held' ? { delivery: 'held' as const } : author === 'agent' && row.channel === 'email' ? { delivery: 'sent' as const } : {}, at: row.at };
 }

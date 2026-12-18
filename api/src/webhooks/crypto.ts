@@ -9,7 +9,7 @@ import { digest, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
 import { JobDeferred, noteEnqueued } from '../core/jobs.js';
-import { beforeSending, retryAfterMs } from '../rituals/retry.js';
+import { beforeSending, ORIGIN_TLS_HOLD_MS, statusRetryAfterMs } from '../rituals/retry.js';
 import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox/events.js';
 import { jobs } from '../db/core.js';
 import { endpoints } from '../db/mailbox.js';
@@ -67,10 +67,21 @@ export function webhookUrl(runtime: Pick<Runtime, 'config'>, value: string) {
   return url.toString();
 }
 const hookTimeouts=new Map<string,{count:number;until:number}>();
-/** Answers that say the endpoint is overloaded or down, which open its breaker like timeouts do. */
-const OVERLOADED = new Set([429, 502, 503, 504]);
+const TLS_ERROR_CODE = /^(?:ERR_TLS_\w+|CERT_\w+|UNABLE_TO_\w+|DEPTH_ZERO_\w+|SELF_SIGNED_\w+)$/;
+const NETWORK_ERROR_CODE = /^(?:E[A-Z0-9_]+|UND_ERR_\w+)$/;
+function networkFailureHoldMs(error: unknown, aborted: boolean): number | null {
+  if (aborted || (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'))) return 0;
+  if (error instanceof ApiError) return null;
+  const direct = (error as { code?: unknown } | null)?.code;
+  const cause = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+  const code = typeof direct === 'string' ? direct : typeof cause === 'string' ? cause : null;
+  if (code !== null && TLS_ERROR_CODE.test(code)) return ORIGIN_TLS_HOLD_MS;
+  if (error instanceof TypeError || (code !== null && NETWORK_ERROR_CODE.test(code))) return 0;
+  return null;
+}
 /** The one outbound transport for sending and inbound webhooks: no redirects, five-second budget, response bodies discarded.
- *  Three timeouts or overloaded answers in a row hold every delivery to the endpoint for 30 s, or its Retry-After (up to 15 min). */
+ *  Three consecutive 429, 5xx, timeout or network failures hold every delivery to the endpoint for 30 s, its Retry-After,
+ *  or 15 min for origin TLS failures (525/526 or TLS certificate errors). */
 export async function postWebhook(runtime: Runtime, url: string, headers: Record<string, string>, body: string, encryptedHeaders: string | null, binding: string, timeoutSeconds=5) {
   const key=await digest(binding+'\n'+url),prior=hookTimeouts.get(key);
   // Nothing leaves while the breaker is open: return only this claim's attempt. Resetting the count let every delivery to an
@@ -85,17 +96,18 @@ export async function postWebhook(runtime: Runtime, url: string, headers: Record
   const trip=(holdMs:number)=>{
     const last=hookTimeouts.get(key), count=1+(last && last.until>Date.now()?last.count:0);
     if(!last && hookTimeouts.size>=1024)hookTimeouts.delete(hookTimeouts.keys().next().value!);
-    // A later timeout or 503 never shortens a window an endpoint's Retry-After already asked for.
-    hookTimeouts.set(key,{count,until:Math.max(last?.until??0,Date.now()+Math.max(30000+timeoutSeconds*1000,Math.min(holdMs,15*60000)))});
+    // A later timeout or 5xx never shortens a window an endpoint's Retry-After or TLS hold already asked for.
+    hookTimeouts.set(key,{count,until:Math.max(last?.until??0,Date.now()+Math.max(30000+timeoutSeconds*1000,Math.min(holdMs,ORIGIN_TLS_HOLD_MS)))});
   };
   try {
     const result=runtime.webhookFetch?await runtime.webhookFetch(url,init):await fetch(url,{...init,redirect:'manual'});
     if(result instanceof Response) await result.body?.cancel();
     const retryAfter=result instanceof Response?result.headers.get('retry-after'):result.retryAfter;
-    if(OVERLOADED.has(result.status))trip(retryAfterMs(retryAfter));else hookTimeouts.delete(key);
+    if(result.status===429 || result.status>=500)trip(statusRetryAfterMs(result.status,retryAfter));else hookTimeouts.delete(key);
     return {status:result.status,retryAfter};
   }catch(error){
-    if(init.signal.aborted || error instanceof Error && error.name==='TimeoutError')trip(0);
+    const holdMs=networkFailureHoldMs(error,init.signal.aborted);
+    if(holdMs!==null)trip(holdMs);
     throw error;
   }
 }

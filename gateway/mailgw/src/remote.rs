@@ -6,7 +6,7 @@ use hmac::{Hmac, Mac};
 use mailgw_core::{
     imap::Imap,
     search::Field,
-    session::{Identity, Protocol, Reply},
+    session::{Action, Identity, Protocol, Reply},
     smtp::{Sent, Submission, SubmitError, Submitter},
     store::{self, Applied, Change, Entry, Flags, Folder, FolderOp, MailStore, Mode, Quota},
 };
@@ -875,15 +875,24 @@ impl Store {
             *stale = false;
         }
         let reply = match sink {
-            Some(sink) => core.step(
-                bytes,
-                identity,
-                &mut Streaming {
+            Some(sink) => {
+                let mut streaming = Streaming {
                     store: self,
                     sink: std::cell::RefCell::new(sink),
-                },
-                now,
-            ),
+                    failed: std::cell::Cell::new(false),
+                };
+                let reply = core.step(bytes, identity, &mut streaming, now);
+                if streaming.failed.get() {
+                    // A failed or timed-out sink write may leave the stream half-flushed:
+                    // close the connection without writing any further bytes.
+                    Reply {
+                        bytes: Vec::new(),
+                        action: Action::Close,
+                    }
+                } else {
+                    reply
+                }
+            }
             None => core.step(bytes, identity, self, now),
         };
         drop(self.body_permit.get_mut().take());
@@ -1539,10 +1548,13 @@ fn batch_ticket(t: &Value, i: usize) -> Value {
 struct Streaming<'a> {
     store: &'a mut Store,
     sink: std::cell::RefCell<Sink<'a>>,
+    failed: std::cell::Cell<bool>,
 }
 impl MailStore for Streaming<'_> {
     fn flush(&self, out: &mut Vec<u8>) -> Result<(), store::Error> {
-        if !(self.sink.borrow_mut())(out) {
+        if self.failed.get() || !(self.sink.borrow_mut())(out) {
+            self.failed.set(true);
+            out.clear();
             return Err(store::Error::Unavailable);
         }
         out.clear();

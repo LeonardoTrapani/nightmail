@@ -184,7 +184,7 @@ async function loadMessage(runtime: Runtime, w: string, messageId: string, withR
   const [row] = await runtime.db
     .select({
       message: mailMessages,
-      parts: sql<Part[]>`coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.id,'filename',filename,'contentType',content_type,'contentId',content_id,'size',size_bytes,'contentDisposition',disposition) ORDER BY id) FROM mail_attachments a WHERE a.workspace_id=${w} AND a.message_id=${mailMessages.id}),'[]')`,
+      parts: sql<Part[]>`coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.id,'filename',a.filename,'contentType',a.content_type,'contentId',a.content_id,'size',a.size_bytes,'contentDisposition',a.disposition) ORDER BY a.id) FROM mail_attachments a WHERE a.workspace_id=${w} AND a.message_id=${messageId}),'[]')`,
     })
     .from(mailMessages)
     .where(and(eq(mailMessages.workspaceId, w), eq(mailMessages.id, messageId), retainedMail()));

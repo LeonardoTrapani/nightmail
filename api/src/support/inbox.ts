@@ -171,7 +171,7 @@ const MirrorMessage = z.object({
   files: z.array(File).max(20).optional().describe('The attachments’ names, types and sizes, beside their IDs.'),
   source: z.string().max(100).optional().describe('A customer email: the message it came from at a support address; or the support platform\u2019s record that it won\u2019t answer that email until its sender claims it (system, kind unanswered). Kept only when it is one; anything else is dropped, never refused, so the mirror never stalls on it.'),
   delivery: z.enum(['sent', 'failed', 'held']).optional().describe('An agent answer only: sent, failed, or held (frozen before a staff reply and never sent).'),
-  reason: z.enum(HELD_REASONS).optional().describe('A held agent answer only: why it was not sent.'),
+  reason: z.enum(HELD_REASONS).nullable().optional().describe('A held agent answer only: why it was not sent.'),
   at: z.iso.datetime({ offset: true }).optional().describe('When it was written; default now, at most 5 minutes ahead.'),
 }).strict();
 const MirrorState = z.object({
@@ -490,7 +490,9 @@ export function registerSupportInbox(app: App) {
       const { rows: existing } = await tx.execute<{ id: string; conversation_id: string; seq: number }>(sql`SELECT id, conversation_id, seq FROM support_messages WHERE id = ANY(${sql.param(messages.map(m => m.id))}::text[])`);
       if (existing.some(e => e.conversation_id !== id)) throw conflict();
       const known = new Map(existing.map(e => [e.id, e.seq]));
-      const fresh = messages.filter(m => !known.has(m.id)).map((m, i) => ({ ...m, seq: conv!.messages + i + 1 }));
+      // Older support Workers may mirror legacy held rows without a reason (or null) during rolling deploys;
+      // default to 'earlier' (HELD_REASONS) so mirrors never 422 while still failing closed under freshReason.
+      const fresh = messages.filter(m => !known.has(m.id)).map((m, i) => ({ ...m, seq: conv!.messages + i + 1, ...(m.delivery === 'held' && !m.reason ? { reason: 'earlier' as const } : {}) }));
       if (fresh.length) {
         // A source is kept only when it is a message received at a support address: the inbox shows that email in full.
         const supportAddresses = c.env.config.support?.addressIds ?? [];
@@ -816,10 +818,17 @@ export function registerSupportInbox(app: App) {
   // A held agent answer: staff send it (as the agent wrote it, or edited) as their own reply, or discard it. Either is
   // decided once; what goes out is a staff reply, delivered like any other. Sent as written, it reads as the agent's own
   // answers do on that channel: plain text by email (the support platform sends the agent's email answers so), Markdown
-  // in the chat panel. One held because the person's access shrank, or written by an earlier build, may hold account
-  // details they can no longer see: it is never sent, as written or edited. Staff write a fresh reply, which replaces it.
+  // in the chat panel. Only one held by a staff pause or the output check may go as written; any other reason (or none
+  // recorded) fails closed so an answer that may hold details they can no longer see is never sent as written. Staff
+  // write a fresh reply, which replaces it.
   const DraftParams = ConversationParam.extend({ messageId: z.string().regex(MESSAGE_ID) });
-  const FRESH_REPLY: Record<string, string> = { access: 'This person’s access changed after the agent wrote this answer', earlier: 'An earlier version of the agent wrote this answer' };
+  const FRESH_REPLY: Record<string, string> = {
+    access: 'This person’s access changed after the agent wrote this answer',
+    earlier: 'An earlier version of the agent wrote this answer',
+    closed: 'The conversation ended before this answer went out',
+  };
+  const freshReason = (reason: string | null) => reason === 'gate' || reason === 'paused' ? undefined
+    : (reason && FRESH_REPLY[reason]) || 'Why this answer was held isn’t known';
   async function heldDraft(tx: DbExecutor, id: string, messageId: string, lock = true) {
     // answered: a reply written after it reached the customer (a staff reply, or an agent answer not held or failed).
     const { rows: [draft] } = await tx.execute<{ text: string; held: boolean; outcome: string | null; reason: string | null; answered: boolean }>(sql`SELECT m.text, m.author = 'agent' AND m.delivery = 'held' AS held,
@@ -837,11 +846,12 @@ export function registerSupportInbox(app: App) {
    * approved "Send the held answer" (support-approvals.ts) both send through here.
    */
   async function sendDraft(tx: DbExecutor, operator: OperatorIdentity, conversation: Locked, id: string, messageId: string, edited?: string) {
+    if (conversation.status === 'closed') throw closedConversation();
     const draft = await heldDraft(tx, id, messageId), written = draft.text.trim(), asWritten = conversation.channel === 'email' ? plainText(written) : written;
     // What the check held stays held for an agent, as written or edited: a person sends it from the dashboard.
     if (operator.agent && draft.reason === 'gate') throw new CheckRefusal(['held by the output check'],
       'Nothing was sent. The support AI’s answer was held by its own output check, so only a person can send it, from the dashboard. Write a fresh reply instead.');
-    const unchanged = edited === undefined || edited === written || edited === asWritten, fresh = draft.reason ? FRESH_REPLY[draft.reason] : undefined;
+    const unchanged = edited === undefined || edited === written || edited === asWritten, fresh = freshReason(draft.reason);
     if (fresh && unchanged) throw new ApiError(409, 'SUPPORT_DRAFT_FRESH_REPLY', `${fresh}, so it can’t be sent. Write a fresh reply.`, 'text');
     // As written, it would answer an earlier moment than a reply the customer already has: staff edit it, or discard it.
     if (draft.answered && unchanged) throw new ApiError(409, 'SUPPORT_DRAFT_STALE', 'A newer reply already reached the customer, so this held answer can’t be sent as written. Edit it, or discard it.', 'text');
@@ -857,7 +867,7 @@ export function registerSupportInbox(app: App) {
    */
   async function draftPreview(db: DbExecutor, id: string, messageId: string, channel: string) {
     try {
-      const draft = await heldDraft(db, id, messageId, false), written = draft.text.trim(), fresh = draft.reason ? FRESH_REPLY[draft.reason] : undefined;
+      const draft = await heldDraft(db, id, messageId, false), written = draft.text.trim(), fresh = freshReason(draft.reason);
       return { text: channel === 'email' ? plainText(written) : written, held: heldWhy(draft.reason), blocked: fresh ? `${fresh}, so it can’t be sent. Write a fresh reply.`
         : draft.answered ? 'A newer reply already reached the customer, so this held answer can’t be sent as written.' : null };
     } catch (error) {

@@ -55,7 +55,7 @@ const hostedMail = (multiTenant: boolean) => multiTenant ? sql`((e.feedback_topi
  * workspace, address, subject or per-workspace figure. `asOf` lets acceptance tests evaluate fixture data at a fixed
  * instant; the cron always uses now().
  */
-export async function refreshPublicStats(db: Pick<DbExecutor, 'execute'>, multiTenant: boolean, options: { asOf?: string; budgetMs?: number; privacy?: Privacy } = {}): Promise<PublicStats> {
+export async function refreshPublicStats(db: Pick<DbExecutor, 'execute'>, multiTenant: boolean, options: { asOf?: string; budgetMs?: number; privacy?: Privacy; reuseLatency?: boolean } = {}): Promise<PublicStats> {
   const deadline = Date.now() + (options.budgetMs ?? 10_000), privacy = options.privacy ?? PUBLIC_STATS_PRIVACY;
   const at = options.asOf ? sql`${options.asOf}::timestamptz` : sql`now()`, ref = sql`date_trunc('minute', ${at}, 'UTC')`, hour = sql`date_trunc('hour', ${at}, 'UTC')`;
   const minutes = (n: number) => sql`(${ref} - ${`${n} minutes`}::interval)`, oldest = sql`(${hour} - interval '30 days')`;
@@ -122,8 +122,14 @@ export async function refreshPublicStats(db: Pick<DbExecutor, 'execute'>, multiT
   const available = r.workspaces >= privacy.workspaces;
   // Admission (sending_emails.created_at) to the dispatcher's 'accepted' event (sending_email_events.created_at, written
   // when SES returns a MessageId). Campaign mail is paced and scheduled mail waits on purpose, so both are left out.
-  // The sample reads mail, so it is taken only when the figures are published.
-  const [latency] = available ? (await db.execute<{ ms: number | null; workspaces: number }>(sql`
+  // The sample reads mail, so it is taken only when the figures are published. Its window is completed whole UTC hours,
+  // so publicStatsTick reuses the stored hour's latency once materialized past the hour's first minute (while still
+  // keeping public_stats_minutes fresh every minute for /glass).
+  const [cached] = available && options.reuseLatency ? (await db.execute<{ ms: number | null; fresh: boolean }>(sql`
+    SELECT CASE WHEN stats->>'generatedAt' = ${r.through} AND stats->>'available' = 'true' THEN (stats->>'medianSendLatencyMs')::int END AS ms,
+      coalesce(stats->>'generatedAt' = ${r.through} AND stats->>'available' = 'true' AND generated_at >= ${hour} + interval '1 minute', false) AS fresh
+    FROM public_stats WHERE singleton`)).rows : [];
+  const [latency] = available && !cached?.fresh ? (await db.execute<{ ms: number | null; workspaces: number }>(sql`
     SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM a.accepted_at - d.created_at) * 1000) AS ms, count(DISTINCT d.workspace_id)::int AS workspaces
     FROM (SELECT e.workspace_id, e.id, e.created_at FROM sending_emails e
       WHERE e.created_at >= ${hour} - interval '24 hours' AND e.created_at < ${hour} AND ${settled} AND ${hostedMail(multiTenant)}
@@ -141,7 +147,9 @@ export async function refreshPublicStats(db: Pick<DbExecutor, 'execute'>, multiT
     acceptedLastHour: acceptedHourly[23]!,
     acceptedHourly,
     deliveryRate: outcomes > 0 ? (privacy.round ? Math.round(delivered / outcomes * 1000) / 1000 : delivered / outcomes) : null,
-    medianSendLatencyMs: latency?.ms == null || latency.workspaces < privacy.hourWorkspaces ? null : privacy.round ? Math.round(Number(latency.ms) / 10) * 10 : Math.round(Number(latency.ms)),
+    medianSendLatencyMs: cached?.fresh ? cached.ms
+      : latency?.ms == null || latency.workspaces < privacy.hourWorkspaces ? null
+      : privacy.round ? Math.round(Number(latency.ms) / 10) * 10 : Math.round(Number(latency.ms)),
     regions: r.regions,
   } : { generatedAt: r.through, available, acceptedLast30Days: null, acceptedLastHour: null, acceptedHourly: Array(24).fill(null), deliveryRate: null, medianSendLatencyMs: null, regions: [] };
   await db.execute(sql`INSERT INTO public_stats (singleton, stats, generated_at) VALUES (true, ${JSON.stringify(stats)}::jsonb, ${at})
@@ -154,7 +162,7 @@ export async function publicStatsTick(runtime: Pick<Runtime, 'db' | 'config'>, b
   try {
     await runtime.db.transaction(async tx => {
       if (!(await tx.execute(sql`SELECT 1 WHERE pg_try_advisory_xact_lock(275813, 1)`)).rowCount) return;
-      await refreshPublicStats(tx, runtime.config.multiTenant, { budgetMs });
+      await refreshPublicStats(tx, runtime.config.multiTenant, { budgetMs, reuseLatency: true });
     });
   } catch { log('warn', { code: 'PUBLIC_STATS_REFRESH_FAILED', message: 'The last published figures stay in place; the next minute retries.' }); }
 }

@@ -180,17 +180,38 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
  *  outbound connections a Worker invocation may open. */
 const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
 // Tracks wall time inside one Worker request's pg Pool (numbers only; never inspects SQL or parameters).
+// Intervals and query timestamps are kept (bounded) so snapshot(since) scopes each internal or detached read
+// (e.g. mcp/events.ts long-poll loops and nested /mcp calls) to [since, now] without mutating outer request totals.
+const MAX_DB_TIMING_RECORDS = 2048;
+const trimTiming = <T>(list: T[]) => { if (list.length >= MAX_DB_TIMING_RECORDS) list.splice(0, MAX_DB_TIMING_RECORDS >> 1); };
 function dbTimer() {
   const span = () => {
-    let busy = 0, active = 0, started = 0;
+    let active = 0, started = 0;
+    const intervals: [number, number][] = [];
     return {
       enter: () => { if (active++ === 0) started = performance.now(); },
-      leave: () => { const now = performance.now(); if (active > 0 && --active === 0) busy += now - started; return now; },
-      ms: (now: number) => Math.max(0, Math.round(busy + (active > 0 ? now - started : 0))),
+      leave: () => {
+        const now = performance.now();
+        if (active > 0 && --active === 0) {
+          trimTiming(intervals);
+          intervals.push([started, now]);
+        }
+        return now;
+      },
+      ms: (since: number, now: number) => {
+        let busy = 0;
+        for (let i = intervals.length - 1; i >= 0; i--) {
+          const [s, e] = intervals[i]!;
+          if (e <= since) break;
+          busy += Math.min(e, now) - Math.max(s, since);
+        }
+        if (active > 0 && now > since) busy += now - Math.max(started, since);
+        return Math.max(0, Math.round(busy));
+      },
     };
   };
   const total = span(), connect = span();
-  let calls = 0, firstReturnedAt: number | undefined;
+  const queries: { startedAt: number; returnedAt?: number }[] = [];
   const attach = (pool: import('pg').Pool) => {
     const rawConnect = pool.connect.bind(pool);
     pool.connect = ((cb?: (err: Error | undefined, conn: import('pg').PoolClient | undefined, release: (release?: unknown) => void) => void) => {
@@ -212,7 +233,9 @@ function dbTimer() {
       conn.once('end', () => { for (const finish of [...pending]) finish(); });
       const rawQuery = conn.query.bind(conn) as (...args: unknown[]) => unknown;
       conn.query = ((...args: unknown[]) => {
-        calls++;
+        const record: { startedAt: number; returnedAt?: number } = { startedAt: performance.now() };
+        trimTiming(queries);
+        queries.push(record);
         total.enter();
         let settled = false;
         const finish = (returned: boolean) => {
@@ -220,7 +243,7 @@ function dbTimer() {
           settled = true;
           pending.delete(onEnd);
           const now = total.leave();
-          if (returned && firstReturnedAt === undefined) firstReturnedAt = now;
+          if (returned) record.returnedAt = now;
         };
         const onEnd = () => finish(false);
         pending.add(onEnd);
@@ -245,9 +268,16 @@ function dbTimer() {
   };
   const snapshot = (since: number) => {
     const now = performance.now();
+    let calls = 0, firstReturnedAt: number | undefined;
+    for (let i = queries.length - 1; i >= 0; i--) {
+      const q = queries[i]!;
+      if (q.startedAt < since) break;
+      calls++;
+      if (q.returnedAt !== undefined && (firstReturnedAt === undefined || q.returnedAt < firstReturnedAt)) firstReturnedAt = q.returnedAt;
+    }
     return {
-      totalMs: total.ms(now),
-      connectMs: connect.ms(now),
+      totalMs: total.ms(since, now),
+      connectMs: connect.ms(since, now),
       ...(firstReturnedAt !== undefined ? { firstMs: Math.max(0, Math.round(firstReturnedAt - since)) } : {}),
       calls,
     };
@@ -279,6 +309,9 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
       const target = getDb();
       const value: unknown = Reflect.get(target, prop, target);
       return typeof value === 'function' ? value.bind(target) : value;
+    },
+    has(_target, prop) {
+      return Reflect.has(getDb(), prop);
     },
   });
   const nudges: ((runtime: Runtime) => Promise<void>)[] = [];
@@ -602,8 +635,9 @@ export default {
   async scheduled(controller, env, ctx) {
     const { jobConcurrency, followDueJobs, core, metricsEffectiveLagMs } = await loadRuntimeDeps();
     stampLogs(env, core);
-    const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }] = await core.wrapModuleLoad(() => Promise.all([
+    const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }, { DLQ, QUEUES }, { FEEDBACK_LAG_MIN_DEPTH, recordFeedbackLag }] = await core.wrapModuleLoad(() => Promise.all([
       import('./dispatch.js'), import('./ses/byo/connections.js'), import('./mailbox/send.js'), import('./analytics/public-stats.js'),
+      import('./operator/health/thresholds.js'), import('./sending/events.js'),
     ]));
     const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
     await withRuntime(env, async runtime => {
@@ -638,7 +672,9 @@ export default {
       await Promise.all([['feedback',env.FEEDBACK_QUEUE],...(env.FEEDBACK_PRIORITY_QUEUE?[['feedback-priority',env.FEEDBACK_PRIORITY_QUEUE]]:[]),['feedback-dlq',env.FEEDBACK_DLQ],['legacy-feedback-dlq',env.LEGACY_FEEDBACK_DLQ],['work',env.WAKE_QUEUE],['webhooks',env.WEBHOOK_QUEUE]].map(async pair=>{
         const [name,q]=pair as [string,Queue]; if(!q?.metrics)return;
         try{const m=await q.metrics(),oldestMs=m.oldestMessageTimestamp?Math.max(0,Date.now()-m.oldestMessageTimestamp.getTime()):0;
-          const alarm=(name.endsWith('feedback-dlq') && m.backlogCount>0) || oldestMs>60000;
+          const dlq = name.endsWith('-dlq'), rule = QUEUES[name], limitSec = rule?.critical ?? rule?.warning;
+          const effectiveOldestMs = metricsEffectiveLagMs(m.backlogCount, m.oldestMessageTimestamp, FEEDBACK_LAG_MIN_DEPTH);
+          const alarm = (dlq && m.backlogCount >= DLQ.depth) || (limitSec !== undefined && effectiveOldestMs >= limitSec * 1000);
           core.log(alarm?'error':'info',{code:alarm?'QUEUE_BACKLOG_ALERT':'QUEUE_BACKLOG',queue:name,depth:m.backlogCount,oldestMs});
           queues.push({name,depth:m.backlogCount,oldestMs});
           if (name === 'feedback') lagSamples.push({ lane: 'routine', depth: m.backlogCount, oldestMessageTimestamp: m.oldestMessageTimestamp });
@@ -648,7 +684,6 @@ export default {
       try {
       if (lagSamples.length) {
         try {
-          const { recordFeedbackLag, FEEDBACK_LAG_MIN_DEPTH } = await import('./sending/events.js');
           // Apply a depth floor on queue-level metrics(): a few poison/unmatchable messages sitting in Cloudflare retry
           // backoff carry their original enqueue timestamp but do not represent a stalled consumer backlog.
           for (const sample of lagSamples) {

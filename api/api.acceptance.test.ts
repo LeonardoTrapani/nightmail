@@ -14044,7 +14044,7 @@ describe('Hosted MCP OAuth and tools', () => {
           assert.deepEqual((await confirmOf(overtaken.id)).preview, { text: 'Your domain is verified.', held: 'Held by a staff pause', blocked: null });
           // An older draft with no stored reason says so, never nothing.
           await db.query('UPDATE support_messages SET held_reason = NULL WHERE id = $1', [older.draft]);
-          assert.deepEqual((await confirmOf(older.id)).preview, { text: 'Your DKIM record is fine.', held: 'Reason not recorded', blocked: null });
+          assert.deepEqual((await confirmOf(older.id)).preview, { text: 'Your DKIM record is fine.', held: 'Reason not recorded', blocked: 'Why this answer was held isn’t known, so it can’t be sent. Write a fresh reply.' });
           assert.deepEqual(await staffReplies(fresh.id), [], 'Opening it sent nothing.');
           error(await send('POST', path, keyed(reader), { token, decision: 'approve' }), 403, 'OPERATOR_REQUIRED');
           const wakesBefore = wakes.length, approved = ok(await send('POST', path, keyed(operator), { token, decision: 'approve' }));
@@ -58319,8 +58319,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const {processJobs,WEBHOOK_ATTEMPTS}=await import('./src/core/jobs.js'),{operationJobs}=await import('./src/webhooks/operations.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const hook=ok(await local('POST','/v1/webhooks',{url:'https://example.com/fixture'}),201), delivery=ok(await local('POST',`/v1/webhooks/${hook.id}/test`),202);
-      // A plain 500: a 502, 503 or 504 would open the endpoint's breaker and defer attempts without counting them.
-      runtime.webhookFetch=async()=>({status:500}); let horizon=0;
+      // 408 is retried without tripping the endpoint's 429/5xx circuit breaker, so every attempt counts toward the horizon.
+      runtime.webhookFetch=async()=>({status:408}); let horizon=0;
       for(let i=1;i<=WEBHOOK_ATTEMPTS;i++) {
         await db.query("UPDATE jobs SET available_at=now() WHERE payload->>'deliveryId'=$1",[delivery.id]);
         const start=Date.now();assert.equal(await processJobs(runtime,operationJobs,1,1),1);
@@ -58486,9 +58486,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await local('POST', '/v1/endpoints/ops-test/test'), 500, 'INTERNAL_ERROR');
         error(await local('POST', '/v1/endpoints/hook-test/test'), 500, 'INTERNAL_ERROR');
 
-        // Three timeouts trip the circuit breaker; the next test reports WEBHOOK_COOLING_DOWN rather than NETWORK_ERROR.
+        // Three transport failures (ECONNREFUSED above + two timeouts) trip the breaker; the next test reports WEBHOOK_COOLING_DOWN.
         runtime.webhookFetch = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
-        for (let i = 0; i < 3; i++) assert.deepEqual(ok(await local('POST', '/v1/endpoints/ops-test/test')), { ok: false, status: null, error: 'NETWORK_ERROR' });
+        for (let i = 0; i < 2; i++) assert.deepEqual(ok(await local('POST', '/v1/endpoints/ops-test/test')), { ok: false, status: null, error: 'NETWORK_ERROR' });
         assert.deepEqual(ok(await local('POST', '/v1/endpoints/ops-test/test')), { ok: false, status: null, error: 'WEBHOOK_COOLING_DOWN' });
 
         // Server-side 5xx ApiErrors (such as decrypt failure) propagate instead of turning into 200 responses.

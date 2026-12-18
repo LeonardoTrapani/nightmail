@@ -116,6 +116,35 @@ export type JobHandlerResolver = Record<string, JobHandler> | ((type: string) =>
 export type JobPool = 'all' | 'work' | 'webhooks' | 'ingest' | 'abuseSample' | 'customerWork';
 const classes = (pool: JobPool) => pool === 'abuseSample' ? ['abuse_sample'] : pool === 'ingest' ? [] : pool === 'webhooks' ? ['hook'] : ['feedback','campaign','other','publish', ...(pool==='customerWork' ? [] : ['abuse']), ...(pool === 'all' ? ['hook'] : [])];
 const jobDue = sql`CASE WHEN j.status='running' THEN j.lease_until ELSE j.available_at END`;
+// A fenced delivery (routed or a rule action) counts the attempts that passed its fence. If
+// its last claim never got there (the runner was lost before anything left), one more claim is
+// allowed instead of dead-lettering mail that was never sent.
+const exhaustedLeaseSql = sql`j.attempts >= CASE WHEN j.type='mailbox.webhook' THEN coalesce((j.payload->>'maxAttempts')::int,${WEBHOOK_ATTEMPTS}::int) WHEN j.type='operation.webhook' THEN ${WEBHOOK_ATTEMPTS}::int ELSE ${MAX_ATTEMPTS}::int END AND j.last_error IS DISTINCT FROM 'JOB_FINALIZATION_FAILED'
+  AND NOT (j.type='mailbox.webhook' AND coalesce((j.payload->>'fenced')::boolean,false) AND j.attempts<=coalesce((j.payload->>'maxAttempts')::int,${WEBHOOK_ATTEMPTS}::int)
+    AND NOT EXISTS(SELECT FROM mail_action_attempts a WHERE a.workspace_id=j.workspace_id AND a.delivery_id=j.payload->>'deliveryId' AND a.attempts>=j.attempts))`;
+// Retire expired leases that spent their attempts, settling any parent campaign, scheduled email, or webhook delivery
+// in one statement. Kept out of the hot claim statement so 0-expired claims never run UPDATE sending_emails (7 statement triggers).
+async function reapExhaustedJobs(runtime: Runtime, pool: JobPool) {
+  await runtime.db.execute(sql`WITH exhausted AS (
+      SELECT j.id,j.workspace_id,CASE WHEN starts_with(j.type,'campaign.') THEN j.payload->>'campaignId' END AS campaign_id,CASE WHEN j.type='sending.release' THEN j.payload->>'emailId' END AS email_id
+      FROM jobs j WHERE j.status='running' AND j.lease_until < now() AND ${exhaustedLeaseSql} ${pool==='ingest'?sql`AND j.type='mailbox.ingest'`:sql``} ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE SKIP LOCKED
+    ), parents AS MATERIALIZED (
+      SELECT c.workspace_id,c.id FROM sending_campaigns c WHERE (c.workspace_id,c.id) IN (SELECT workspace_id,campaign_id FROM exhausted)
+      ORDER BY c.id FOR NO KEY UPDATE SKIP LOCKED
+    ), releases AS MATERIALIZED (
+      -- A scheduled email's release that ran out of leases ends with its email (failScheduledRelease), locked like a
+      -- campaign: one busy in a cancel, reschedule or release under way is left for the next claim.
+      SELECT e.workspace_id,e.id FROM sending_emails e WHERE (e.workspace_id,e.id) IN (SELECT workspace_id,email_id FROM exhausted)
+      ORDER BY e.id FOR NO KEY UPDATE SKIP LOCKED
+    ), failed AS (UPDATE jobs j SET status='failed',last_error='JOB_LEASE_EXHAUSTED',lease_until=NULL,available_at=now() /* when it failed, as above */ FROM exhausted x WHERE j.id=x.id AND
+      (x.campaign_id IS NULL OR EXISTS(SELECT FROM parents p WHERE (p.workspace_id,p.id)=(x.workspace_id,x.campaign_id)) OR NOT EXISTS(SELECT FROM sending_campaigns c WHERE (c.workspace_id,c.id)=(x.workspace_id,x.campaign_id)))
+      AND (x.email_id IS NULL OR EXISTS(SELECT FROM releases r WHERE (r.workspace_id,r.id)=(x.workspace_id,x.email_id)) OR NOT EXISTS(SELECT FROM sending_emails e WHERE (e.workspace_id,e.id)=(x.workspace_id,x.email_id)))
+      RETURNING j.workspace_id,j.type,j.payload,x.campaign_id,x.email_id), ${failScheduledRelease(sql`SELECT workspace_id,email_id AS id FROM failed WHERE email_id IS NOT NULL`)}, campaigns_failed AS (${failCampaign(sql`(workspace_id,id) IN (SELECT workspace_id,campaign_id FROM failed WHERE campaign_id IS NOT NULL)`,{code:'JOB_LEASE_EXHAUSTED',message:'The campaign worker exhausted its leases.'})}),
+    deliveries_failed AS (UPDATE operation_deliveries d SET status='failed',last_error='JOB_LEASE_EXHAUSTED',updated_at=now() FROM failed f
+      WHERE f.type='operation.webhook' AND d.workspace_id=f.workspace_id AND d.id=f.payload->>'deliveryId' AND to_jsonb(d.generation)=f.payload->'generation' AND d.status='pending'), mailbox_failed AS (
+      UPDATE mailbox_webhook_deliveries d SET status='failed',last_error='JOB_LEASE_EXHAUSTED',updated_at=now() FROM failed f WHERE f.type='mailbox.webhook' AND d.id=f.payload->>'deliveryId' AND d.workspace_id=f.workspace_id AND d.status='pending' AND d.generation=coalesce((f.payload->>'generation')::int,0))
+    SELECT 1`);
+}
 export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver, limit = 1, concurrency = 1, maxDurationMs = 20000, pool: JobPool = 'all') {
   const started = Date.now(); let processed = 0, claims = 0, claimRequests = 0, activeJobs = 0, peakActiveJobs = 0;
   const effectiveConcurrency = jobConcurrency(concurrency);
@@ -280,17 +309,14 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
       const claimBatchSize = Math.min(freeLanes.size, maximumClaims - claims);
       const activeAtClaim = active.size;
       const claimStarted = Date.now();
-      // The claim already charged the attempt before the isolate died. Retire exhausted
-      // leases separately from this batch's slots so healthy jobs can run in the same claim.
-      // A fenced delivery (routed or a rule action) counts the attempts that passed its fence. If
-      // its last claim never got there (the runner was lost before anything left), one more claim is
-      // allowed instead of dead-lettering mail that was never sent.
-      const exhausted=sql`j.attempts >= CASE WHEN j.type='mailbox.webhook' THEN coalesce((j.payload->>'maxAttempts')::int,${WEBHOOK_ATTEMPTS}::int) WHEN j.type='operation.webhook' THEN ${WEBHOOK_ATTEMPTS}::int ELSE ${MAX_ATTEMPTS}::int END AND j.last_error IS DISTINCT FROM 'JOB_FINALIZATION_FAILED'
-        AND NOT (j.type='mailbox.webhook' AND coalesce((j.payload->>'fenced')::boolean,false) AND j.attempts<=coalesce((j.payload->>'maxAttempts')::int,${WEBHOOK_ATTEMPTS}::int)
-          AND NOT EXISTS(SELECT FROM mail_action_attempts a WHERE a.workspace_id=j.workspace_id AND a.delivery_id=j.payload->>'deliveryId' AND a.attempts>=j.attempts))`;
+      // The claim already charged the attempt before the isolate died. Detect exhausted leases via
+      // the partial jobs_expired_page index and reap them in a separate statement only when present,
+      // keeping the 8 write/lock CTEs (and 7 sending_emails statement triggers) off the hot claim path.
+      const exhausted = exhaustedLeaseSql;
       const due = sql`((j.status='pending' AND j.available_at <= now()) OR (j.status='running' AND j.lease_until < now() AND NOT (${exhausted})))`;
       // Inbound never takes a drain's last lane (when concurrency >= 3), so campaign/other/publish/hook work always has a lane.
       const slots=pool==='webhooks'||pool==='abuseSample'?0:Math.max(0,Math.min(claimBatchSize,ingestSlots-ingestReserved,(effectiveConcurrency>2?effectiveConcurrency-1:effectiveConcurrency)-drainIngest));
+      const feedbackSlots=pool!=='webhooks' && pool!=='ingest' && pool!=='abuseSample' && effectiveConcurrency > 1 && activeFeedback === 0 ? 1 : 0;
       // Only the head of each class enters the preference sort. The expression matches
       // jobs_ready_page, even for an expired running lease (no OR/BitmapOr + wide sort).
       // Seek over distinct queued hook owners (not over their backlog). Each gets
@@ -313,40 +339,29 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
         WHERE public.job_class(j.type)=${kind} AND j.status IN ('pending','running') AND ${jobDue}<=now()
         AND (j.status='pending' OR NOT (${exhausted})) ORDER BY ${jobDue},j.id LIMIT ${n} FOR UPDATE SKIP LOCKED`;
       ingestReserved+=slots;
-      let claimed:{rows:(Claimed & {hook_cursor?:string})[]}|undefined;
-      try { claimed = await runtime.db.execute<Claimed>(sql`WITH RECURSIVE ${hookPage} exhausted AS (
-        SELECT j.id,j.workspace_id,CASE WHEN starts_with(j.type,'campaign.') THEN j.payload->>'campaignId' END AS campaign_id,CASE WHEN j.type='sending.release' THEN j.payload->>'emailId' END AS email_id
-        FROM jobs j WHERE j.status='running' AND j.lease_until < now() AND ${exhausted} ${pool==='ingest'?sql`AND j.type='mailbox.ingest'`:sql``} ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE SKIP LOCKED
-      ), parents AS MATERIALIZED (
-        SELECT c.workspace_id,c.id FROM sending_campaigns c WHERE (c.workspace_id,c.id) IN (SELECT workspace_id,campaign_id FROM exhausted)
-        ORDER BY c.id FOR NO KEY UPDATE SKIP LOCKED
-      ), releases AS MATERIALIZED (
-        -- A scheduled email's release that ran out of leases ends with its email (failScheduledRelease), locked like a
-        -- campaign: one busy in a cancel, reschedule or release under way is left for the next claim.
-        SELECT e.workspace_id,e.id FROM sending_emails e WHERE (e.workspace_id,e.id) IN (SELECT workspace_id,email_id FROM exhausted)
-        ORDER BY e.id FOR NO KEY UPDATE SKIP LOCKED
-      ), failed AS (UPDATE jobs j SET status='failed',last_error='JOB_LEASE_EXHAUSTED',lease_until=NULL,available_at=now() /* when it failed, as above */ FROM exhausted x WHERE j.id=x.id AND
-        (x.campaign_id IS NULL OR EXISTS(SELECT FROM parents p WHERE (p.workspace_id,p.id)=(x.workspace_id,x.campaign_id)) OR NOT EXISTS(SELECT FROM sending_campaigns c WHERE (c.workspace_id,c.id)=(x.workspace_id,x.campaign_id)))
-        AND (x.email_id IS NULL OR EXISTS(SELECT FROM releases r WHERE (r.workspace_id,r.id)=(x.workspace_id,x.email_id)) OR NOT EXISTS(SELECT FROM sending_emails e WHERE (e.workspace_id,e.id)=(x.workspace_id,x.email_id)))
-        RETURNING j.workspace_id,j.type,j.payload,x.campaign_id,x.email_id), ${failScheduledRelease(sql`SELECT workspace_id,email_id AS id FROM failed WHERE email_id IS NOT NULL`)}, campaigns_failed AS (${failCampaign(sql`(workspace_id,id) IN (SELECT workspace_id,campaign_id FROM failed WHERE campaign_id IS NOT NULL)`,{code:'JOB_LEASE_EXHAUSTED',message:'The campaign worker exhausted its leases.'})}),
-      deliveries_failed AS (UPDATE operation_deliveries d SET status='failed',last_error='JOB_LEASE_EXHAUSTED',updated_at=now() FROM failed f
-        WHERE f.type='operation.webhook' AND d.workspace_id=f.workspace_id AND d.id=f.payload->>'deliveryId' AND to_jsonb(d.generation)=f.payload->'generation' AND d.status='pending'), mailbox_failed AS (
-        UPDATE mailbox_webhook_deliveries d SET status='failed',last_error='JOB_LEASE_EXHAUSTED',updated_at=now() FROM failed f WHERE f.type='mailbox.webhook' AND d.id=f.payload->>'deliveryId' AND d.workspace_id=f.workspace_id AND d.status='pending' AND d.generation=coalesce((f.payload->>'generation')::int,0)), feedback AS (
-        SELECT id FROM (${head('feedback', pool!=='webhooks' && pool!=='ingest' && pool!=='abuseSample' && effectiveConcurrency > 1 && activeFeedback === 0 ? 1 : 0)}) f
-      ), ingest_head AS MATERIALIZED (
+      type ClaimedRow = Claimed & { hook_cursor?: string | null; has_expired?: boolean };
+      type SentinelRow = { id: null; workspace_id: null; type: null; payload: null; attempts: null; lease_fence: null; hook_cursor: null; webhook: null; ingest: null; delete_binding: null; has_expired: true };
+      let rawClaimed:{rows:(ClaimedRow | SentinelRow)[]}|undefined;
+      try { rawClaimed = await runtime.db.execute<ClaimedRow | SentinelRow>(sql`WITH RECURSIVE ${hookPage} exhausted AS (
+        SELECT EXISTS (
+          SELECT 1 FROM jobs j WHERE j.status='running' AND j.lease_until < now() AND ${exhausted} ${pool==='ingest'?sql`AND j.type='mailbox.ingest'`:sql``}
+        ) AS has_any
+      ), feedback AS (
+        ${feedbackSlots ? sql`SELECT id FROM (${head('feedback', 1)}) f` : sql`SELECT NULL::text AS id WHERE false`}
+      ), ${slots > 0 ? sql`ingest_head AS MATERIALIZED (
         SELECT t.workspace_id FROM mail_ingest_turns t WHERE t.active>0 AND EXISTS(
           SELECT FROM jobs j WHERE j.workspace_id=t.workspace_id AND j.type='mailbox.ingest' AND j.status IN ('pending','running') AND ${jobDue}<=now() AND (j.status='pending' OR NOT (${exhausted})))
         ORDER BY t.served_at,t.workspace_id LIMIT (SELECT least(${slots}::int,${claimBatchSize}-count(*)) FROM feedback) FOR UPDATE OF t SKIP LOCKED
       ), ingest_first AS MATERIALIZED (
         SELECT h.id FROM ingest_head t CROSS JOIN LATERAL (SELECT j.id FROM jobs j WHERE j.workspace_id=t.workspace_id AND j.type='mailbox.ingest' AND j.status IN ('pending','running') AND ${jobDue}<=now() AND (j.status='pending' OR NOT (${exhausted})) ORDER BY ${jobDue},j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED) h
-      ), regular AS MATERIALIZED (
+      ),` : sql``} regular AS MATERIALIZED (
         SELECT j.id FROM (${pool==='ingest'?sql`SELECT NULL::text AS id,NULL::text AS type,NULL::timestamptz AS available_at WHERE false`:sql.join(classes(pool).map(kind=>sql`SELECT * FROM (${head(kind,claimBatchSize)}) page`),sql` UNION ALL `)}) j
         WHERE NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = j.id)
         ORDER BY starts_with(j.type,'abuse.stage.'), CASE WHEN j.type IN ('operation.ses','operation.simulatedFeedback','operation.simulatedFeedbackRecovery','operation.publish','operation.publishBatch') THEN 1 ELSE 0 END,
           CASE WHEN ${Math.floor((rotation + claimRequests) / 4) % 2}::int = CASE WHEN starts_with(j.type, 'campaign.') THEN 1 ELSE 0 END THEN 0 ELSE 1 END,
           CASE WHEN starts_with(j.type, 'campaign.') THEN 1 WHEN j.type IN ('operation.ses','operation.simulatedFeedback','operation.simulatedFeedbackRecovery') THEN 2 WHEN j.type IN ('operation.publish','operation.publishBatch') THEN 3 ELSE 4 END,
-          j.available_at, j.id LIMIT (${claimBatchSize} - (SELECT count(*) FROM feedback) - (SELECT count(*) FROM ingest_first))
-      ), ingest_overflow_ws AS MATERIALIZED (
+          j.available_at, j.id LIMIT (${claimBatchSize} - (SELECT count(*) FROM feedback)${slots > 0 ? sql` - (SELECT count(*) FROM ingest_first)` : sql``})
+      ), ${slots > 0 ? sql`ingest_overflow_ws AS MATERIALIZED (
         -- When no regular work is due and slots remain, let busy workspaces borrow idle ingest slots
         -- round-robin without locking mail_ingest_turns (so sibling consumers never exit empty).
         SELECT t.workspace_id, t.served_at FROM mail_ingest_turns t
@@ -371,34 +386,45 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
         FOR UPDATE OF j SKIP LOCKED
       ), ingest AS (
         SELECT id FROM ingest_first UNION ALL SELECT id FROM ingest_overflow
-      ), due AS (
-        SELECT id FROM feedback UNION ALL SELECT id FROM ingest UNION ALL SELECT id FROM regular
+      ),` : sql``} due AS (
+        SELECT id FROM feedback ${slots > 0 ? sql`UNION ALL SELECT id FROM ingest` : sql``} UNION ALL SELECT id FROM regular
       ), claimed AS (UPDATE jobs SET status = 'running', attempts = jobs.attempts + 1, lease_until = clock_timestamp() + interval '3 minutes',
           -- An attempt whose runner is lost settles nothing. Record the endpoint's attempt budget (and
           -- whether the delivery is fenced) at its first claim, so the lease expiry after its last
           -- attempt dead-letters it.
-          payload = CASE WHEN jobs.type='mailbox.webhook' AND NOT jobs.payload ? 'maxAttempts' THEN jobs.payload||coalesce((SELECT jsonb_build_object('maxAttempts',1+h.retry_attempts,'fenced',d.routed OR d.payload ? 'ritualAction') FROM mailbox_webhook_deliveries d JOIN mailbox_webhooks h ON h.id=d.webhook_id WHERE d.workspace_id=jobs.workspace_id AND d.id=jobs.payload->>'deliveryId'),jsonb_build_object('maxAttempts',${WEBHOOK_ATTEMPTS}::int)) ELSE jobs.payload END
-        FROM due WHERE jobs.id = due.id RETURNING jobs.*,jobs.lease_until::text AS lease_fence), served AS (INSERT INTO mail_ingest_turns(workspace_id,served_at) SELECT DISTINCT ON (workspace_id) workspace_id,clock_timestamp() FROM claimed WHERE type='mailbox.ingest' AND workspace_id IN (SELECT workspace_id FROM ingest_head) ORDER BY workspace_id
-          ON CONFLICT(workspace_id) DO UPDATE SET served_at=excluded.served_at), ${!hooks?sql``:sql`hook_served AS (INSERT INTO webhook_turns SELECT DISTINCT workspace_id,statement_timestamp() FROM claimed WHERE public.job_class(type)='hook' ORDER BY 1
-          ON CONFLICT(workspace_id) DO UPDATE SET served_at=excluded.served_at),`} ${webhookClaimCtes},${inboundHookClaim}
-        SELECT j.id,j.workspace_id,j.type,j.payload,j.attempts,j.lease_fence,${!hooks?sql`NULL`:sql`(SELECT wid FROM owners WHERE step=${claimBatchSize*4})`} AS hook_cursor,coalesce(to_jsonb(h),to_jsonb(mh)) AS webhook,CASE WHEN j.type='mailbox.ingest' THEN ${ingestInput(runtime.config,sql`j.workspace_id`,sql`j.payload->>'sesMessageId'`)} END AS ingest,${runtime.config.multiTenant ? sql`CASE WHEN j.type='mail.deleteObjects' AND strpos(j.payload->>'bucket',':')=0 THEN ${storageBinding(sql`j.workspace_id`,sql`j.payload->>'region'`,sql`j.payload->>'bucket'`)} END` : sql`NULL`} AS delete_binding FROM claimed j ${hookJoin} LEFT JOIN inbound_hooks mh ON mh.job_id=j.id AND mh.blocked IS NULL`); }
-      finally { ingestReserved-=slots-(claimed?.rows.filter(j=>j.type==='mailbox.ingest').length??0); }
+          payload = ${hooks ? sql`CASE WHEN jobs.type='mailbox.webhook' AND NOT jobs.payload ? 'maxAttempts' THEN jobs.payload||coalesce((SELECT jsonb_build_object('maxAttempts',1+h.retry_attempts,'fenced',d.routed OR d.payload ? 'ritualAction') FROM mailbox_webhook_deliveries d JOIN mailbox_webhooks h ON h.id=d.webhook_id WHERE d.workspace_id=jobs.workspace_id AND d.id=jobs.payload->>'deliveryId'),jsonb_build_object('maxAttempts',${WEBHOOK_ATTEMPTS}::int)) ELSE jobs.payload END` : sql`jobs.payload`}
+        FROM due WHERE jobs.id = due.id RETURNING jobs.*,jobs.lease_until::text AS lease_fence)${slots > 0 ? sql`, served AS (INSERT INTO mail_ingest_turns(workspace_id,served_at) SELECT DISTINCT ON (workspace_id) workspace_id,clock_timestamp() FROM claimed WHERE type='mailbox.ingest' AND workspace_id IN (SELECT workspace_id FROM ingest_head) ORDER BY workspace_id
+          ON CONFLICT(workspace_id) DO UPDATE SET served_at=excluded.served_at)` : sql``}${hooks ? sql`, hook_served AS (INSERT INTO webhook_turns SELECT DISTINCT workspace_id,statement_timestamp() FROM claimed WHERE public.job_class(type)='hook' ORDER BY 1
+          ON CONFLICT(workspace_id) DO UPDATE SET served_at=excluded.served_at), ${webhookClaimCtes}, ${inboundHookClaim}` : sql`` }
+        SELECT j.id,j.workspace_id,j.type,j.payload,j.attempts,j.lease_fence,${!hooks?sql`NULL::text`:sql`(SELECT wid FROM owners WHERE step=${claimBatchSize*4})`} AS hook_cursor,${hooks?sql`coalesce(to_jsonb(h),to_jsonb(mh))`:sql`NULL::jsonb`} AS webhook,${slots>0?sql`CASE WHEN j.type='mailbox.ingest' THEN ${ingestInput(runtime.config,sql`j.workspace_id`,sql`j.payload->>'sesMessageId'`)} END`:sql`NULL::jsonb`} AS ingest,${runtime.config.multiTenant && pool!=='webhooks' && pool!=='ingest' && pool!=='abuseSample' ? sql`CASE WHEN j.type='mail.deleteObjects' AND strpos(j.payload->>'bucket',':')=0 THEN ${storageBinding(sql`j.workspace_id`,sql`j.payload->>'region'`,sql`j.payload->>'bucket'`)} END` : sql`NULL::jsonb`} AS delete_binding,(SELECT has_any FROM exhausted) AS has_expired FROM claimed j ${hooks ? sql`${hookJoin} LEFT JOIN inbound_hooks mh ON mh.job_id=j.id AND mh.blocked IS NULL` : sql``}
+        UNION ALL
+        SELECT NULL::text,NULL::text,NULL::text,NULL::jsonb,NULL::int,NULL::text,NULL::text,NULL::jsonb,NULL::jsonb,NULL::jsonb,true WHERE NOT EXISTS (SELECT 1 FROM claimed) AND (SELECT has_any FROM exhausted)`); }
+      finally { ingestReserved-=slots-(rawClaimed?.rows.filter(j=>j.type==='mailbox.ingest').length??0); }
+      const hasExpired = rawClaimed.rows.some(r => r.has_expired);
+      const claimedRows = rawClaimed.rows.filter((r): r is ClaimedRow => r.id !== null);
+      if (hasExpired) {
+        try { await reapExhaustedJobs(runtime, pool); }
+        catch (error) {
+          if (!claimedRows.length) throw error;
+          logError(error, { code: 'JOB_REAP_FAILED' }, 'warn');
+        }
+      }
       claimRequests++;
-      if(hooks)hookCursor=claimed.rows[0]?.hook_cursor??'';
+      if(hooks)hookCursor=claimedRows[0]?.hook_cursor??'';
       const claimMs = Date.now() - claimStarted;
-      if (!claimed.rows.length) {
+      if (!claimedRows.length) {
         // A finishing handler can enqueue more work after the claim's snapshot.
         if (active.size < activeAtClaim) continue;
         if (!active.size) break;
         await Promise.race(active);
         continue;
       }
-      claims += claimed.rows.length;
-      drainIngest += claimed.rows.filter(j=>j.type==='mailbox.ingest').length;
+      claims += claimedRows.length;
+      drainIngest += claimedRows.filter(j=>j.type==='mailbox.ingest').length;
       // Group >= 2 same-workspace mailbox.ingest jobs claimed together when the handler supports batching.
       const ingestByWs = new Map<string, Claimed[]>();
       const singles: Claimed[] = [];
-      for (const job of claimed.rows) {
+      for (const job of claimedRows) {
         if (job.type === 'mailbox.ingest') {
           let list = ingestByWs.get(job.workspace_id);
           if (!list) { list = []; ingestByWs.set(job.workspace_id, list); }
@@ -422,7 +448,7 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
             freeLanes.delete(idx);
             indices.push(idx);
           }
-          const task = handleBatch(group, indices, ingestBatchFn, claimMs, claimed.rows.length).catch(error => {
+          const task = handleBatch(group, indices, ingestBatchFn, claimMs, claimedRows.length).catch(error => {
             if (!failures.length) failures.push(error);
           }).finally(() => {
             active.delete(task);
@@ -439,7 +465,7 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
         freeLanes.delete(index);
         const feedback = job.type === 'operation.ses' || job.type === 'operation.simulatedFeedback' || job.type === 'operation.simulatedFeedbackRecovery';
         if (feedback) activeFeedback++;
-        const task = handle(job, index, claimMs, claimed.rows.length).catch(error => {
+        const task = handle(job, index, claimMs, claimedRows.length).catch(error => {
           // Observe failures immediately, but keep the database alive for siblings.
           if (!failures.length) failures.push(error);
         }).finally(() => {

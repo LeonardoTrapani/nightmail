@@ -324,7 +324,7 @@ export function AppShell() {
     document.title = `${pageTitle} · ${productName.toLowerCase()}`
   }, [location.pathname, location.search, location.hash, shownUnder, pageTitle])
   const [sidebarHidden, toggleSidebar] = useSidebarHidden()
-  const overlays = <><AgentWaiting />{connectHost}{support.mode && <SupportHost chat={support} />}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
+  const overlays = <><AgentWaiting connectOpen={connecting} />{connectHost}{support.mode && <SupportHost chat={support} />}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
   // Notices are the shell's, under the bar (the tabs below 900 px) and over the page: in one place on every page, so going from one page to
   // another never moves them (a page's own padding would: Overview's and Logs' run edge to edge, the rest keep a margin).
   const notices = <div className="app-notices">{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}<Notices /></div>

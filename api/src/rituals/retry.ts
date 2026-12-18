@@ -27,6 +27,13 @@ export function retryAfterMs(value?: string | null, now = Date.now()) {
   const ms = /^\d+(?:\.\d+)?$/.test(trimmed) ? Math.ceil(Number(trimmed) * 1000) : /[a-z]/i.test(trimmed) ? Date.parse(trimmed) - now : NaN;
   return Number.isFinite(ms) ? Math.max(0, Math.min(ms, 7 * 86400000)) : 0;
 }
+/** Origin TLS handshake / invalid-certificate failures (Cloudflare 525/526) will not heal in seconds;
+ *  hold the breaker and floor retries at 15 min so broken certs do not storm the queue. */
+export const ORIGIN_TLS_HOLD_MS = 15 * 60_000;
+export const isOriginTlsStatus = (status: number) => status === 525 || status === 526;
+/** Minimum retry wait for an HTTP status: the endpoint's Retry-After, or 15 min for origin TLS failures (525/526). */
+export const statusRetryAfterMs = (status: number, retryAfter?: string | null, now = Date.now()) =>
+  Math.max(retryAfterMs(retryAfter, now), isOriginTlsStatus(status) ? ORIGIN_TLS_HOLD_MS : 0);
 
 export type EndpointPolicy = { perMinute: number; retryOnTimeout: boolean; idempotent: boolean };
 /**

@@ -206,6 +206,16 @@ async function renewActiveLease(db: Runtime['db'], lease: ActiveLease | undefine
 const MAIL_REAL = sql`NOT e.simulated AND (${hasRealRecipient('e')})
   AND (e.feedback_topic_arn IS NULL OR EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=e.feedback_topic_arn AND h.kind='shared'))`;
 
+// Hourly for graded and idle calibrating workspaces; every 5 minutes only while a calibrating workspace is waiting on
+// graduation or has recent hosted activity (using the hourly tables' workspace_id-leading primary keys).
+const evidenceDue = (alias: 's' | 'c') => {
+  const col = (name: string) => sql.raw(`${alias}.${name}`);
+  return sql`(${col('evidence_at')} IS NULL OR ${col('evidence_at')}<now()-interval '1 hour' OR (${col('phase')}='calibrating' AND ${col('evidence_at')}<now()-interval '5 minutes' AND (${col('calibrated_at')} IS NOT NULL
+    OR EXISTS (SELECT 1 FROM hosted_usage_hourly u WHERE u.workspace_id=${col('workspace_id')} AND u.hour>=date_trunc('hour',now(),'UTC')-interval '23 hours')
+    OR EXISTS (SELECT 1 FROM hosted_health_hourly h WHERE h.workspace_id=${col('workspace_id')} AND h.hour>=date_trunc('hour',now(),'UTC')-interval '23 hours')
+    OR EXISTS (SELECT 1 FROM hosted_screen_hourly v WHERE v.workspace_id=${col('workspace_id')} AND v.hour>=date_trunc('hour',now(),'UTC')-interval '23 hours'))))`;
+};
+
 function parseCheckpoint(raw: string | null, due: DueWorkspace, defaultPageSize: number, minPageSize: number): { cp: EvidenceCheckpoint; persisted: boolean } {
   if (raw) {
     try {
@@ -473,11 +483,11 @@ async function refreshEvidence(
   for (;;) {
     try {
       due = (await boundedTx(db, { statementMs: discoveryMs, jitOff: true }, tx => tx.execute<DueWorkspace>(sql`WITH due AS MATERIALIZED (
-          SELECT workspace_id, evidence_at,
-            date_trunc('day', now(), 'UTC') - CASE WHEN evidence_at IS NULL THEN interval '30 days' ELSE interval '7 days' END AS since
-          FROM sender_standing
-          WHERE ${options.only ? sql`workspace_id=${options.only} AND ` : sql``}(evidence_at IS NULL OR evidence_at<now()-CASE WHEN phase='calibrating' THEN interval '5 minutes' ELSE interval '1 hour' END)
-          ORDER BY ${options.only ? sql`evidence_at NULLS FIRST` : sql`(workspace_id <= ${rotateAfter}), workspace_id ASC`}
+          SELECT s.workspace_id, s.evidence_at,
+            date_trunc('day', now(), 'UTC') - CASE WHEN s.evidence_at IS NULL THEN interval '30 days' ELSE interval '7 days' END AS since
+          FROM sender_standing s
+          WHERE ${options.only ? sql`s.workspace_id=${options.only} AND ` : sql``}${evidenceDue('s')}
+          ORDER BY ${options.only ? sql`s.evidence_at NULLS FIRST` : sql`(s.workspace_id <= ${rotateAfter}), s.workspace_id ASC`}
           LIMIT ${take}
         )
         SELECT d.workspace_id, d.since::text AS since,
@@ -622,7 +632,7 @@ async function candidates(runtime: Runtime, limit: number, filter: { only?: stri
       ORDER BY s.computed_at NULLS FIRST LIMIT ${take})
     SELECT c.*,pc.id AS connection_id,CASE WHEN pc.resume_pending_at IS NULL THEN pc.paused_at END AS paused_at,pc.pause_reason,
       pc.marketing_held_at IS NOT NULL AS legacy_hold,pc.marketing_hold_reason,(SELECT exempt_hosted_quotas FROM workspaces WHERE id=c.workspace_id) AS exempt,${screened} AND pc.kind='shared' AS screened_workspace,
-      (c.evidence_at IS NULL OR c.evidence_at<now()-CASE WHEN c.phase='calibrating' THEN interval '5 minutes' ELSE interval '1 hour' END) AS evidence_due,
+      ${evidenceDue('c')} AS evidence_due,
       (SELECT coalesce(sum(accepted),0)::int FROM sender_score_daily d WHERE d.workspace_id=c.workspace_id) AS accepted_total,
       -- What SES accepted in the rolling 24 hours: what a ladder step freezes a workspace without a limit at.
       hosted_accepted_day(c.workspace_id) AS accepted_day,(SELECT coalesce(quota_sponsor,id) FROM workspaces WHERE id=c.workspace_id) AS sponsor_key,hosted_minute_cap(c.workspace_id) AS pace,
@@ -1035,8 +1045,15 @@ export async function standingTick(runtime: Runtime) {
       }
       log('info', { code: 'STANDING_REFRESHED', evaluated: result.evaluated, changed: result.changed, ...(result.more ? { more: true } : {}) });
     } finally {
-      // Slow sign-in mail, after the run so it never delays it (src/operator/alerts.ts). Time-limited; it never throws.
-      if (!skipped) await checkSignInMail(runtime);
+      // Slow sign-in mail, at most once per 10-minute window (not on 30-second result.more continuations). Time-limited; it never throws.
+      if (!skipped && runtime.config.operatorSlackWebhookUrl) {
+        const { rows: due } = await runtime.db.execute(sql`INSERT INTO job_schedule(workspace_id,next_wake_at)
+          VALUES ('maintenance:sign-in-mail',${slot}::timestamptz)
+          ON CONFLICT(workspace_id) DO UPDATE SET next_wake_at=excluded.next_wake_at
+          WHERE job_schedule.next_wake_at IS NULL OR job_schedule.next_wake_at<=now()
+          RETURNING 1`).catch(() => ({ rows: [] as unknown[] }));
+        if (due.length) await checkSignInMail(runtime);
+      }
     }
   } catch (error) { log('warn', { code: 'STANDING_REFRESH_FAILED', message: error instanceof ApiError ? error.code : 'The next run retries.' }); }
 }

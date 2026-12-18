@@ -8,12 +8,13 @@ import { region } from '../core/ses.js';
 import { id, rowId, security, PageQuery, page, response, json, IdParams, chargeBudget, readCursor, nextCursor } from '../core/http.js';
 import type { Database, Actor, Runtime, DbExecutor, App, JobHandler } from '../core/types.js';
 import { chargeManualDelivery, enqueue, WEBHOOK_ATTEMPTS, JobDeferred, webhookClaimCtes, claimedWithWebhooks } from '../core/jobs.js';
-import { refusedForGood, retryAfterMs, ActionRetry } from '../rituals/retry.js';
+import { refusedForGood, ORIGIN_TLS_HOLD_MS, statusRetryAfterMs, ActionRetry } from '../rituals/retry.js';
 import { withRegionSettings } from '../ses/region-state.js';
 import { eventTypes, webhookSecretAudit, deliveries, webhooks, type PublishedEvent, deliveryAttempts } from '../db/operations.js';
 import { webhookUserAgent, webhookTestHeaders } from '../brand.js';
 import { eventSchema } from '../ses/feedback.js';
 import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, ownWebhook, decrypt, hmac, postWebhook } from './crypto.js';
+import { notSentTls } from './endpoint-delivery.js';
 
 const webhookSchema = z.object({ id: z.string(), url: WebhookUrlHint, description: z.string(), eventTypes: z.array(z.enum(eventTypes)), regions: z.array(z.string()).nullable(), paused: z.boolean(), headers: WebhookHeaderViews, createdAt: z.string(), updatedAt: z.string(), approval: approvalField }).openapi('Webhook');
 const webhookInput = z.object({ url: z.string().url().max(2048), description: z.string().max(500).default(''), eventTypes: z.array(z.enum(eventTypes)).min(1).max(eventTypes.length).default(['email.sent', 'email.delivered', 'email.bounced', 'email.complained', 'email.rejected', 'email.rendering_failed', 'email.delivery_delayed']), regions: z.array(z.string()).min(1).max(40).nullable().optional(), paused: z.boolean().default(false), headers: WebhookHeaders.optional() }).openapi('CreateWebhook');
@@ -209,8 +210,8 @@ export const webhookJob: JobHandler = async (runtime, payload, job) => {
     const signature = await hmac(secret, `${delivery.event_id}.${timestamp}.${body}`);
     const result = await postWebhook(runtime, url, { 'Webhook-Id': delivery.event_id, 'Webhook-Timestamp': timestamp, 'Webhook-Signature': `v1,${signature}`, 'User-Agent': webhookUserAgent, ...(delivery.synthetic ? Object.fromEntries(webhookTestHeaders.map(name => [name, 'true'])) : {}) }, body, delivery.encrypted_headers, binding);
     statusCode = result.status;
-    if (statusCode < 200 || statusCode >= 300) { error = 'WEBHOOK_HTTP_ERROR'; retryable = !refusedForGood(statusCode); afterMs = retryAfterMs(result.retryAfter); }
-  } catch (e) { if(e instanceof JobDeferred)throw e; error = e instanceof ApiError ? e.code : 'WEBHOOK_NETWORK_ERROR'; retryable = !(e instanceof ApiError) || e.retryable; }
+    if (statusCode < 200 || statusCode >= 300) { error = 'WEBHOOK_HTTP_ERROR'; retryable = !refusedForGood(statusCode); afterMs = statusRetryAfterMs(statusCode, result.retryAfter); }
+  } catch (e) { if(e instanceof JobDeferred)throw e; error = e instanceof ApiError ? e.code : 'WEBHOOK_NETWORK_ERROR'; retryable = !(e instanceof ApiError) || e.retryable; if (!(e instanceof ApiError) && notSentTls(e)) afterMs = ORIGIN_TLS_HOLD_MS; }
   const retry = Boolean(error) && retryable && job.attempts < WEBHOOK_ATTEMPTS;
   const records = sql`attempt AS (INSERT INTO operation_delivery_attempts(id,workspace_id,delivery_id,status_code,error,duration_ms)
     SELECT ${id('wha')},${job.workspaceId},${delivery.delivery_id},${statusCode}::int,${error}::text,${Date.now()-start}::int FROM settled),

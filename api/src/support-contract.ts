@@ -63,7 +63,7 @@ export type MirroredMessage = {
   id: string; author: 'customer' | 'agent' | 'system'; kind?: string | null; text: string;
   tools?: { label: string; ok: boolean }[]; attachments?: string[];
   files?: { id: string; name: string; type: string; size: number }[];
-  source?: string; delivery?: 'sent' | 'failed' | 'held'; reason?: HeldReason; at?: string;
+  source?: string; delivery?: 'sent' | 'failed' | 'held'; reason?: HeldReason | null; at?: string;
 };
 
 /** What the support platform mirrors about a conversation; each field is optional. */

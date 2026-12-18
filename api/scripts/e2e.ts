@@ -19,6 +19,7 @@ const shared = 'Would change shared domain, routing, provider or workspace confi
 const subdomain = 'Hosted receiving follows exact verified DNS; no wildcard/subdomain fixture.';
 const hostChange = 'Would add, change or remove a receiving host of the shared fixture domain.';
 const byoV2 = 'Regional BYO setup requires a dashboard owner and a customer AWS account, not the Hosted fixture.';
+const devBoundary = 'Exercised only in destructive mode (devBoundaries); skipped in safe mode.';
 // Deliberately enumerate IDs (not paths, tags or prefixes): a new endpoint must never auto-skip.
 const safeModeSkips: Partial<Record<Op, string>> = {
   bindMcpConnection: dashboard, listAgents: dashboard, revokeAgent: dashboard,
@@ -44,6 +45,11 @@ const safeModeSkips: Partial<Record<Op, string>> = {
   getInboundSubdomain: subdomain,
   addReceivingHost: hostChange, updateReceivingHost: hostChange, removeReceivingHost: hostChange,
   refreshConnectionScan: byoV2, importConnectionDomains: byoV2, getConnectionRegionStatus: byoV2, requestConnectionProductionAccess: byoV2, updateConnectionStack: byoV2,
+  getWorkspaceDeletionRequest: devBoundary, requestWorkspaceDeletion: devBoundary, cancelWorkspaceDeletionRequest: devBoundary,
+  createAgentSetupToken: devBoundary, getAgentSetupToken: devBoundary, exchangeAgentSetupToken: devBoundary,
+  startAgentDeviceAuthorization: devBoundary, pollAgentDeviceToken: devBoundary, lookUpAgentDevice: devBoundary,
+  listWaitingAgentDevices: devBoundary, approveAgentDevice: devBoundary, denyAgentDevice: devBoundary,
+  removeDomainMailFrom: devBoundary, listAppPasswords: devBoundary,
 };
 const env = (name: string) => envNames(name).map(k => process.env[k]).find(v => v !== undefined);
 const destructive = env('E2E_ALLOW_DESTRUCTIVE') === '1';

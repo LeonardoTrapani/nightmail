@@ -337,10 +337,12 @@ function Body({ m, c }: { m: SupportMessage; c: SupportConversation }) {
 }
 /** A held answer's label: Draft, not sent, until someone decides, then who decided what. Why it was held is the
  *  card's tooltip; only a reason that leaves just a fresh reply is spelled out, since it takes Send away. */
-const DraftLabel = ({ m }: { m: SupportMessage }) => <p className="sinbox-draft__label" data-decided={m.draft ? '' : undefined} title={!m.draft && m.heldReason ? heldWhy[m.heldReason] : m.draft ? when(m.draft.at) : undefined}>
+const DraftLabel = ({ m }: { m: SupportMessage }) => <p className="sinbox-draft__label" data-decided={m.draft ? '' : undefined} title={!m.draft ? (m.heldReason ? heldWhy[m.heldReason] ?? 'Held: reason not recorded.' : 'Held: reason not recorded.') : when(m.draft.at)}>
   <span aria-hidden="true" />{m.draft ? `${decidedText[m.draft.outcome]} ${m.draft.by.name ?? 'staff'}` : 'Draft, not sent'}</p>
+const freshMessage = (reason: HeldReason | null) => reason === 'gate' || reason === 'paused' ? undefined
+  : (reason && freshOnly[reason]) || (reason === 'closed' ? 'The conversation ended before it went out, so it can’t be sent. Write a fresh reply.' : 'Why this answer was held isn’t known, so it can’t be sent. Write a fresh reply.')
 function DraftFoot({ m, c, canAct, actions, onEdit }: { m: SupportMessage; c: SupportConversation; canAct: boolean; actions: Actions; onEdit: (m: SupportMessage, fresh: boolean) => void }) {
-  const fresh = !m.draft && m.heldReason ? freshOnly[m.heldReason] : undefined
+  const fresh = !m.draft ? freshMessage(m.heldReason) : undefined
   return <>
     {fresh && <p className="sinbox-held">{fresh}</p>}
     {!m.draft && canAct && c.status !== 'closed' && !m.id.startsWith('pending:') && <DraftActions m={m} c={c} actions={actions} onEdit={onEdit} />}
@@ -358,7 +360,7 @@ const decidedText = { sent: 'Sent as written by', edited: 'Edited and sent by', 
  *  once more). One that can't be sent offers only a fresh reply, from an empty reply box, or discarding it. */
 function DraftActions({ m, c, actions, onEdit }: { m: SupportMessage; c: SupportConversation; actions: Actions; onEdit: (m: SupportMessage, fresh: boolean) => void }) {
   const [confirming, setConfirming] = useState(false)
-  const fresh = m.heldReason ? freshOnly[m.heldReason] : undefined
+  const fresh = freshMessage(m.heldReason)
   return <div className="sinbox-draft" onKeyDown={event => { if (event.key === 'Escape' && confirming) { event.stopPropagation(); setConfirming(false) } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setConfirming(false) }}>
     <span className="cluster sinbox-draft__actions">
       {fresh ? <Button size="sm" onClick={() => { setConfirming(false); onEdit(m, true) }}>Write a fresh reply</Button> : <>
@@ -501,7 +503,7 @@ const Composer = forwardRef<ComposerHandle, { detail: SupportDetail; actions: Ac
       <Button size="sm" variant="ghost" onClick={() => { updateInboxDraft(user, c.id, () => ({ mode: 'note', draftOf: null })); requestAnimationFrame(() => field.current?.focus()) }}>Keep as a note</Button></p>}
     <div className="sinbox-composer__box sinbox-raised">
       {draft?.failed && <p className="sinbox-composer__failed" role="alert">Not sent: {draft.failed}</p>}
-      {editing && <p className="sinbox-composer__editing">{editing.heldReason && freshOnly[editing.heldReason] ? 'A fresh reply in place of the AI’s draft' : 'Editing the AI’s draft'} · <button type="button" onClick={() => updateInboxDraft(user, c.id, () => ({ draftOf: null }))}>Keep it separate</button></p>}
+      {editing && <p className="sinbox-composer__editing">{freshMessage(editing.heldReason) ? 'A fresh reply in place of the AI’s draft' : 'Editing the AI’s draft'} · <button type="button" onClick={() => updateInboxDraft(user, c.id, () => ({ draftOf: null }))}>Keep it separate</button></p>}
       <Textarea ref={field} aria-label={note ? 'Internal note' : 'Reply'} placeholder={note ? (feedback ? 'Add a note about this report' : 'Add a note for staff') : `Reply to ${name}`} value={text} maxLength={8000} disabled={offline} rows={1}
         onChange={event => { const value = event.target.value; updateInboxDraft(user, c.id, () => ({ text: value, key: crypto.randomUUID(), mode })) }}
         onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}

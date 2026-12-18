@@ -1,7 +1,7 @@
 const COLOR = /^#[0-9a-f]{3,8}$/i;
 const PX = (_minimum: number, _maximum: number, negative = false) => new RegExp(`^(?:0|${negative ? '-?' : ''}(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?px)$`);
 function color(value: string) { if (COLOR.test(value)) return true; const match = /^rgba?\(\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})(?:\s*,\s*(0|1|0?\.[0-9]+))?\s*\)$/.exec(value); return !!match && [match[1], match[2], match[3]].every(channel => Number(channel) <= 255); }
-const properties: Record<string, (value: string) => boolean> = {
+const properties: Record<string, (value: string) => boolean> = Object.assign(Object.create(null) as Record<string, (value: string) => boolean>, {
   color,
   'background-color': value => color(value) || value === 'transparent',
   'font-size': value => PX(1, 48).test(value) && parseFloat(value) >= 12 && parseFloat(value) <= 48,
@@ -20,7 +20,7 @@ const properties: Record<string, (value: string) => boolean> = {
   'border-style': borderStyle, 'border-top-style': borderStyle, 'border-right-style': borderStyle, 'border-bottom-style': borderStyle, 'border-left-style': borderStyle,
   'border-color': color, 'border-top-color': color, 'border-right-color': color, 'border-bottom-color': color, 'border-left-color': color,
   width: dimension, height: dimension,
-};
+} satisfies Record<string, (value: string) => boolean>);
 function spacing(value: string, negative: boolean, exact?: number) { const parts = value.split(/\s+/); return (!exact ? parts.length >= 1 && parts.length <= 4 : parts.length === exact) && parts.every(part => PX(0, 64, negative).test(part) && Math.abs(parseFloat(part)) <= 64); }
 function borderWidth(value: string) { return PX(0, 4).test(value) && parseFloat(value) <= 4; }
 function borderStyle(value: string) { return ['none', 'solid', 'dashed', 'dotted'].includes(value); }
@@ -33,7 +33,7 @@ export function sanitizeBlockStyle(value: string | null | undefined): string | n
     const separator = declaration.indexOf(':');
     if (separator < 1) return null;
     const property = declaration.slice(0, separator).trim().toLowerCase(), candidate = declaration.slice(separator + 1).trim().toLowerCase();
-    if (!properties[property]?.(candidate) || /(?:url|var|calc|expression|!important|[{}\\])/.test(candidate)) return null;
+    if (!Object.hasOwn(properties, property) || !properties[property]!(candidate) || /(?:url|var|calc|expression|!important|[{}\\"'<>])/.test(candidate)) return null;
     accepted.push([property, candidate]);
   }
   return accepted.length ? `${accepted.map(([property, candidate]) => `${property}:${candidate}`).join(';')};` : null;

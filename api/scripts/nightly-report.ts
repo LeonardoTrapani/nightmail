@@ -411,16 +411,20 @@ async function main() {
   }
   const ranked = [...merged.values()].sort((a, b) => b.severity - a.severity);
   const tracked = new Map<string, { number: number; state: string; url: string }>();
+  let dedupeOk = true;
   try {
     const issues = JSON.parse(gh(['issue', 'list', '--repo', repo, '--label', 'nightly', '--state', 'all', '--limit', '300', '--json', 'number,state,url,body'])) as Json[];
     for (const issue of issues) for (const match of String(issue.body).matchAll(/<!-- nightly-fingerprint: (.+?) -->/g)) if (!tracked.has(match[1]!) || issue.state === 'OPEN') tracked.set(match[1]!, issue as never);
-  } catch (error) { console.error(`listing nightly issues: ${(error as Error).message.split('\n')[0]}`); }
-  if (fileIssues) try { gh(['label', 'create', 'nightly', '--repo', repo, '--color', '5319e7', '--description', 'Opened by the nightly log report (docs/ci.md)', '--force']); } catch { /* Exists or no permission; filing reports it. */ }
+  } catch (error) {
+    dedupeOk = false;
+    console.error(`listing nightly issues: ${(error as Error).message.split('\n')[0]}; skipping issue filing because open issues could not be listed`);
+  }
+  if (fileIssues && dedupeOk) try { gh(['label', 'create', 'nightly', '--repo', repo, '--color', '5319e7', '--description', 'Opened by the nightly log report (docs/ci.md)', '--force']); } catch { /* Exists or no permission; filing reports it. */ }
   const filed: Json[] = [], open: Json[] = [], skipped: Problem[] = [];
   for (const problem of ranked) {
     const known = tracked.get(problem.fingerprint);
     if (known?.state === 'OPEN') { open.push({ ...problem, number: known.number, url: known.url }); continue; }
-    if (!fileIssues || filed.length >= maxIssues) { skipped.push(problem); continue; }
+    if (!fileIssues || !dedupeOk || filed.length >= maxIssues) { skipped.push(problem); continue; }
     const body = publicIssueBody(problem, iso(end)) + (known ? `\n\nRecurred after #${known.number} was closed.` : '');
     try {
       const url = gh(['issue', 'create', '--repo', repo, '--label', 'nightly', '--title', `Nightly: ${problem.title}${problem.stages.includes('production') ? '' : ' (dev)'}`, '--body-file', '-'], body).trim();
@@ -434,7 +438,7 @@ async function main() {
     '## Problems', '',
     `Filed now (${filed.length}):`, filed.length ? filed.map(issueLine).join('\n') : '- none', '',
     `Already tracked by an open issue (${open.length}):`, open.length ? open.map(issueLine).join('\n') : '- none', '',
-    `Not filed (${skipped.length})${fileIssues ? ` (cap of ${maxIssues} per night)` : ' (NIGHTLY_FILE_ISSUES is off)'}:`, skipped.length ? skipped.map(item => `- ${item.title} (${item.stages.join(', ')}; \`${item.fingerprint}\`)`).join('\n') : '- none', '',
+    `Not filed (${skipped.length})${!fileIssues ? ' (NIGHTLY_FILE_ISSUES is off)' : !dedupeOk ? ' (skipped: could not list open issues)' : ` (cap of ${maxIssues} per night)`}:`, skipped.length ? skipped.map(item => `- ${item.title} (${item.stages.join(', ')}; \`${item.fingerprint}\`)`).join('\n') : '- none', '',
     ...sections, '',
     '## Self-improve', '', '_The self-improve session appends its summary here._', '',
   ].join('\n');

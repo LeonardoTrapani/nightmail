@@ -470,15 +470,16 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     expired('sending_idempotency', 'sending_idempotency', at('created_at'), sql`created_at < ${cutoff} AND ${SEND_KEYS}`, sent),
     expired('sending_idempotency_scheduled', 'sending_idempotency', at('created_at'),
       sql`created_at < ${cutoff} - make_interval(secs => ${SEND_LIMITS.schedule.horizonSeconds}) AND ${SCHEDULED_KEYS}`, sent),
-    // Retire lightweight preparation rows after terminal/obsolete work ages out. Never purge a campaign's current
-    // snapshot or one with an outstanding reservation (including a failed launch).
+    // Retire lightweight preparation rows after terminal/obsolete work ages out. Protect active campaigns and
+    // non-terminal snapshots (including failed launches that may still resume), while allowing done/canceled
+    // campaigns past cutoff to purge their recipient rows and review attachment links (keeping the review metadata).
     { name: 'sending_review_recipients', ...sent, statement: () => sql`WITH expired AS (
         SELECT r.review_id, r.ordinal FROM sending_review_recipients r
         JOIN sending_campaign_reviews v ON v.id = r.review_id
         WHERE v.created_at < ${cutoff}
           AND NOT EXISTS (SELECT 1 FROM sending_emails e WHERE (e.review_id,e.review_ordinal)=(r.review_id,r.ordinal))
           AND NOT EXISTS (SELECT 1 FROM sending_campaigns c WHERE c.id = v.campaign_id AND c.workspace_id = v.workspace_id
-            AND (c.updated_at >= ${cutoff} OR ${campaignActive()} OR c.review_id = v.id))
+            AND (c.updated_at >= ${cutoff} OR ${campaignActive()} OR (c.review_id = v.id AND c.state NOT IN ('done', 'canceled'))))
         LIMIT ${RETENTION_BATCH} FOR UPDATE OF r SKIP LOCKED
       ), gone AS (DELETE FROM sending_review_recipients r USING expired e WHERE r.review_id = e.review_id AND r.ordinal = e.ordinal RETURNING 1)
       SELECT count(*)::int AS n FROM gone` },
@@ -489,7 +490,7 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
         AND NOT EXISTS (SELECT 1 FROM sending_review_recipients r WHERE r.review_id = v.id)
         AND NOT EXISTS (SELECT 1 FROM sending_emails e WHERE e.review_id = v.id)
         AND NOT EXISTS (SELECT 1 FROM sending_campaigns c WHERE c.id = v.campaign_id AND c.workspace_id = v.workspace_id
-          AND (${campaignActive()} OR c.review_id = v.id)) RETURNING 1) SELECT count(*)::int AS n FROM gone` },
+          AND (c.updated_at >= ${cutoff} OR ${campaignActive()} OR (c.review_id = v.id AND c.state NOT IN ('done', 'canceled')))) RETURNING 1) SELECT count(*)::int AS n FROM gone` },
     expired('operation_delivery_attempts', 'operation_delivery_attempts', at('created_at'), sql`created_at < ${cutoff}`, sent),
     // As in the inbound lane: a delivery still held for a paused endpoint after 30 days is dead-lettered with
     // ENDPOINT_PAUSED_EXPIRED (unpausing no longer resumes it) and kept 7 more days so the reason is seen. Only endpoints
