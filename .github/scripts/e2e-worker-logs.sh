@@ -3,7 +3,8 @@
 # carry a failed step's request ID, and every server-side error during the run (a numeric 5xx status, or an error line
 # without one, such as a failed job) with exceptions. A failed step's last request is often a successful poll that the
 # tail sampled away; the errors are what explain it. The result becomes part of a public issue, so it keeps only
-# Nightmail's structured fields: never headers, URLs, IPs or bodies, and no message text for lines of other requests.
+# Nightmail's structured fields: never headers, URLs, IPs or bodies, no message text for lines of other requests, and
+# never raw exception messages.
 #   e2e-worker-logs.sh <e2e-report.json> <tail.jsonl> <tail.err>  > e2e-worker-logs.json
 set -euo pipefail
 report=$1 tail=$2 err=$3
@@ -19,11 +20,12 @@ fi
 jq -sc --argjson ids "$ids" '
   def fields: {timestamp, level, event, requestId, route, operation, method, status, code, databaseCode, errorType, schema: ((.schema // "") | tostring | .[0:500]), jobId, message: ((.message // "") | tostring | .[0:300])} | with_entries(select(.value != null and .value != ""));
   def brief: {timestamp, level, event, requestId, route, operation, method, status, code, databaseCode, jobId} | with_entries(select(.value != null and .value != ""));
+  def exception: objects | {name, type, line, code, status, route, requestId} | with_entries(select(((.value | type) == "string" and .value != "") or (.value | type) == "number"));
   def mentions: tostring as $text | any($ids[]; . as $id | $text | contains($id));
   [ .[] | objects ] as $events
   | [ $events[] | (.logs // [])[] | .message[]? | (if type == "string" then (try fromjson catch null) else . end) | objects ] as $lines
   | {requestIds: $ids, available: true, events: ($events | length),
      lines: [ $lines[] | select(mentions) | fields ][0:200],
      errors: [ $lines[] | select((mentions | not) and (((.status | type) == "number" and .status >= 500) or (.level == "error" and ((.status | type) != "number")))) | brief ][0:50],
-     exceptions: [ $events[] | (.exceptions // [])[] | {name, message: ((.message // "") | tostring | .[0:300])} ][0:20]}
+     exceptions: [ $events[] | (.exceptions // [])[] | exception ][0:20]}
 ' "$tail"

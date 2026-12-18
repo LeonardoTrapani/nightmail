@@ -19,6 +19,9 @@ const argBase = process.argv.indexOf('--base');
 const base = argBase > 0 ? git('rev-parse', '--verify', `${process.argv[argBase + 1]}^{commit}`)
   : ['origin/dev', 'bane/dev', 'dev'].map(ref => tryGit('merge-base', 'HEAD', ref)).find(Boolean) ?? null;
 const atBase = (path: string) => base ? tryGit('show', `${base}:${path}`) : null;
+const changedPaths = (...scopes: string[]) => base
+  ? new Set(execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', base, '--', ...scopes], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 }).split('\0').filter(Boolean))
+  : null;
 let failed = 0;
 // GitHub annotations: the message shows on the PR's Files tab and in the job summary.
 function fail(check: string, message: string, file?: string, line?: number) {
@@ -191,15 +194,17 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   const byNumber = new Map<string, string[]>();
   for (const name of head) { const n = number(name); if (n) byNumber.set(n, [...byNumber.get(n) ?? [], name]); }
   const baseList = base ? (tryGit('ls-tree', '--name-only', `${base}:${dir}`) ?? '').split('\n').filter(Boolean) : [];
+  const baseSet = new Set(baseList), headSet = new Set(head);
+  const changed = baseList.length ? changedPaths(dir) : new Set<string>();
   const baseNumbers = new Map<string, string>();
   for (const name of baseList) { const n = number(name); if (n && !baseNumbers.has(n)) baseNumbers.set(n, name); }
   const baseMax = baseList.map(number).filter(Boolean).sort().at(-1) ?? '000';
-  const added = head.filter(n => !baseList.includes(n));
+  const added = head.filter(n => !baseSet.has(n));
   let next = Math.max(Number(baseMax), ...[...byNumber.keys()].map(Number)) + 1;
   const free = () => String(next++).padStart(3, '0');
   for (const name of baseList) {
-    if (!head.includes(name)) fail('Migrations', `${name} is on the base branch and was deleted or renamed. Applied migrations are permanent: restore it and add a new migration.`, `${dir}/${name}`);
-    else if (atBase(`${dir}/${name}`) !== readFileSync(new URL(`migrations/${name}`, api), 'utf8').trim()) fail('Migrations', `${name} is already on the base branch, and dev has applied it. Editing it fails every upgraded database with MIGRATION_CHANGED: revert the edit and add a new migration.`, `${dir}/${name}`);
+    if (!headSet.has(name)) fail('Migrations', `${name} is on the base branch and was deleted or renamed. Applied migrations are permanent: restore it and add a new migration.`, `${dir}/${name}`);
+    else if (changed?.has(`${dir}/${name}`) && atBase(`${dir}/${name}`) !== readFileSync(new URL(`migrations/${name}`, api), 'utf8').trim()) fail('Migrations', `${name} is already on the base branch, and dev has applied it. Editing it fails every upgraded database with MIGRATION_CHANGED: revert the edit and add a new migration.`, `${dir}/${name}`);
   }
   for (const name of added) {
     const n = number(name);
@@ -235,11 +240,12 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     return found;
   };
   const files = git('ls-files', '--', 'app/src/*.tsx', 'app/src/*.ts').split('\n').filter(Boolean);
+  const changed = changedPaths('app/src/');
   let total = 0, added = 0;
   for (const file of files) {
     const now = columns(file, readFileSync(new URL(file, root), 'utf8'));
     total += now.length;
-    if (!now.length) continue;
+    if (!now.length || (changed && !changed.has(file))) continue;
     const before = new Set(columns(file, atBase(file) ?? '').map(c => c.key));
     for (const column of now.filter(c => !before.has(c.key))) added++, fail('Card slots', `Table column ${column.key} has no card slot. Below 640 px DataTable renders each row as a card: set card to 'title', 'aside', 'line', 'inline', 'field', 'end' or 'hide' (see Column in app/src/components/ui/primitives.tsx).`, file, column.line);
   }
@@ -324,9 +330,10 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   const head = (() => { try { return readdirSync(new URL('byo-templates/', api)).filter(n => !n.startsWith('.')).sort(); } catch { return []; } })();
   for (const name of head) if (!named.test(name)) fail('BYO templates', `${name} must be named <major>.<minor>.yaml, the version its stack reports.`, `${dir}/${name}`);
   const baseList = base ? (tryGit('ls-tree', '--name-only', `${base}:${dir}`) ?? '').split('\n').filter(Boolean) : [];
+  const changed = baseList.length ? changedPaths(dir) : new Set<string>();
   for (const name of baseList) {
     if (!head.includes(name)) fail('BYO templates', `${name} is published and connected accounts may run it. Restore it; publish changes as a new version.`, `${dir}/${name}`);
-    else if (atBase(`${dir}/${name}`) !== readFileSync(new URL(`byo-templates/${name}`, api), 'utf8').trim()) fail('BYO templates', `${name} is published and connected accounts may run it. Revert the edit and publish the change as a new version.`, `${dir}/${name}`);
+    else if (changed?.has(`${dir}/${name}`) && atBase(`${dir}/${name}`) !== readFileSync(new URL(`byo-templates/${name}`, api), 'utf8').trim()) fail('BYO templates', `${name} is published and connected accounts may run it. Revert the edit and publish the change as a new version.`, `${dir}/${name}`);
   }
   const version = (name: string) => { const m = named.exec(name); return m ? Number(m[1]) * 1e6 + Number(m[2]) : -1; };
   const newest = Math.max(-1, ...baseList.map(version));
@@ -745,8 +752,13 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
 // The registry install is the only step that needs network access. The Rust token tests belong to gateway-work.
 {
   const mx = new URL('mx-infra/', root), manifest = 'mx-infra/package.json';
+  const mxInputs = ['mx-infra/', 'api/src/mail-controls.ts', 'gateway/mailgw/src/mx/records.schema.json', 'gateway/mailgw/src/mx/records.rs', 'gateway/core/src/reason.rs'];
+  const mxDiff = changedPaths(...mxInputs);
+  const mxUntracked = git('ls-files', '--others', '--exclude-standard', '--', 'mx-infra/');
   if (!existsSync(new URL(manifest, root))) {
     fail('MX infrastructure', 'Cannot find mx-infra/package.json. Restore the project or update this check for its new path.', manifest);
+  } else if (mxDiff && !mxDiff.size && !mxUntracked) {
+    console.log('MX infrastructure: skipped (no mx-infra/ changes against base).');
   } else {
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) {
@@ -765,9 +777,14 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
         throw new Error(`${cmd} ${args.join(' ')}: ${result.error?.message ?? result.signal ?? 'exit ' + result.status}. See the verifier output above.`);
     };
     try {
-      const install = performance.now();
-      run('bun', ['install', '--frozen-lockfile', '--ignore-scripts']);
-      console.log(`MX dependency install: ${seconds(install)}s.`);
+      const depsChanged = !mxDiff || mxDiff.has('mx-infra/package.json') || mxDiff.has('mx-infra/bun.lock');
+      if (depsChanged || !existsSync(new URL('node_modules/', mx))) {
+        const install = performance.now();
+        run('bun', ['install', '--frozen-lockfile', '--ignore-scripts']);
+        console.log(`MX dependency install: ${seconds(install)}s.`);
+      } else {
+        console.log('MX dependency install: skipped (mx-infra/node_modules present).');
+      }
       const suite = performance.now();
       run('bun', ['run', 'tsc', '--noEmit']);
       for (const stage of [[], ['--production']]) {
@@ -778,7 +795,7 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
       run('bun', ['--no-install', 'verify_records.ts']);
       run('shellcheck', readdirSync(new URL('host/', mx)).filter(f => f.endsWith('.sh')).map(f => 'host/' + f), true);
       console.log(`MX offline suite: passed in ${seconds(suite)}s.`);
-      if (!base || git('diff', '--name-only', '--no-renames', base, '--', 'mx-infra/')) {
+      if (!mxDiff || [...mxDiff].some(p => p.startsWith('mx-infra/')) || mxUntracked) {
         const start = performance.now();
         run('python3', ['-B', 'verify_reversions.py']);
         console.log(`MX non-Rust reversions: passed in ${seconds(start)}s.`);

@@ -51,6 +51,7 @@ jobs:
       attempt: ${{ steps.stage.outputs.attempt }}
       pulumi: ${{ steps.paths.outputs.pulumi }}
       tenant_status: ${{ steps.paths.outputs.tenant_status }}
+      support: ${{ steps.support-paths.outputs.support }}
     steps:
       - id: stage
         name: Pick the stage from the branch
@@ -161,6 +162,21 @@ jobs:
             echo 'Dispatch always runs Pulumi.' >> "$GITHUB_STEP_SUMMARY"
           else
             bash .github/scripts/pulumi-has-work.sh "$STAGE" "$GITHUB_SHA"
+          fi
+
+      - id: support-paths
+        name: Decide whether Deploy support has work
+        env:
+          EVENT: ${{ github.event_name }}
+          STAGE: ${{ steps.stage.outputs.stage }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $EVENT == workflow_dispatch ]]; then
+            echo 'support=true' >> "$GITHUB_OUTPUT"
+            echo 'Dispatch always runs Deploy support.' >> "$GITHUB_STEP_SUMMARY"
+          elif ! bash .github/scripts/support-has-work.sh "$STAGE" "$GITHUB_SHA"; then
+            echo 'support=true' >> "$GITHUB_OUTPUT"
+            echo 'Support path check failed; running Deploy support.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   pulumi:
@@ -390,7 +406,7 @@ jobs:
       # The deploy secrets live in AWS Secrets Manager as nightmail/<stage>/* and are
       # read by the environment's own role (github/nightmail-<stage>). That role also
       # mints the short-lived Cloudflare token; no Cloudflare credential is stored.
-      # Optional ones (MAILGW_API_TOKEN, OPERATOR_SLACK_WEBHOOK_URL, JEVF_API_KEY,
+      # Optional and stage-conditional ones (MAILGW_API_TOKEN, OPERATOR_SLACK_WEBHOOK_URL, JEVF_API_KEY,
       # NIGHTMAIL_POSTMASTER_CREDENTIALS, NIGHTMAIL_LIST_RISK, NIGHTMAIL_RAMP) are read by deploy-worker.sh instead: this action
       # fails on a secret that does not exist.
       - name: Configure AWS credentials
@@ -407,7 +423,6 @@ jobs:
             DATABASE_URL,nightmail/${{ env.STAGE }}/DATABASE_URL
             BANE_ROOT_SECRET,nightmail/${{ env.STAGE }}/BETTER_AUTH_SECRET
             ACCOUNT_CLIENT_PRIVATE_KEY,nightmail/${{ env.STAGE }}/ACCOUNT_CLIENT_PRIVATE_KEY
-            TYPESAFE_API_KEY,nightmail/${{ env.STAGE }}/TYPESAFE_API_KEY
             STRIPE_SECRET_KEY,nightmail/${{ env.STAGE }}/STRIPE_SECRET_KEY
             STRIPE_WEBHOOK_SECRET,nightmail/${{ env.STAGE }}/STRIPE_WEBHOOK_SECRET
           parse-json-secrets: false
@@ -617,7 +632,8 @@ jobs:
     if: >-
       !cancelled() && needs.authorize.result == 'success' &&
       (needs.pulumi.result == 'success' || needs.pulumi.result == 'skipped') &&
-      inputs.preview != true && vars.SUPPORT_DEPLOY == 'true'
+      inputs.preview != true && vars.SUPPORT_DEPLOY == 'true' &&
+      needs.authorize.outputs.support == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
